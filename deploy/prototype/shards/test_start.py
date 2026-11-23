@@ -99,11 +99,14 @@ def database_guid(name):
                f"select convert(varchar(36),database_guid) from sys.database_recovery_status where database_id=db_id(N'{name}')")
 
 
-def curl(url):
+def curl(url, *, strict=False):
     """Independent witness client: stock curl on the Windows trust store, no verification bypass."""
+    headers = ["-H", "Accept: application/fhir+json"]
+    if strict:
+        headers += ["-H", "Prefer: handling=strict"]
     done = subprocess.run(
         [str(CURL), "-q", "--silent", "--show-error", "--noproxy", "*", "--proto", "=https", "--max-time", "30",
-         "-H", "Accept: application/fhir+json", "-w", "\n%{http_code}", url], capture_output=True, timeout=45)
+         *headers, "-w", "\n%{http_code}", url], capture_output=True, timeout=45)
     if done.returncode:
         return None, None
     body, status = done.stdout.rsplit(b"\n", 1)
@@ -1446,6 +1449,23 @@ class NativeAcceptanceTests(unittest.TestCase):
         self.assertEqual(("Patient", "dup", [expected]),
                          (patient["resourceType"], patient["id"], patient["name"][0]["given"]))
 
+    def assert_patient_filters(self, side, base, local_given, other_given):
+        for filters, expected in (
+                ("_id=dup", ["dup"]),
+                (f"given={local_given}", ["dup"]),
+                (f"given={other_given}", [side + "-only"]),
+                (f"_id=dup&given={local_given}", ["dup"]),
+                (f"_id=dup&given={other_given}", [])):
+            with self.subTest(shard=side, filters=filters):
+                status, page = curl(f"{base}/Patient?{filters}&_count=1", strict=True)
+                self.assertEqual(200, status)
+                self.assertEqual(("Bundle", "searchset"), (page["resourceType"], page["type"]))
+                self.assertFalse(any(link["relation"].lower() == "next" for link in page.get("link", [])),
+                                 "the at-most-one-match witness must be complete on its first page")
+                self.assertEqual([("match", "Patient", id_) for id_ in expected],
+                                 [(entry["search"]["mode"], entry["resource"]["resourceType"], entry["resource"]["id"])
+                                  for entry in page.get("entry", [])])
+
     def test_run_mode_serves_the_collision_corpus_and_cleans_up_on_interrupt(self):
         instances, databases = localdb_instances(), developer_databases()
         run = RunningLauncher()
@@ -1464,6 +1484,9 @@ class NativeAcceptanceTests(unittest.TestCase):
 
             self.given(east, "Eli")
             self.given(west, "Gus")
+
+            self.assert_patient_filters("east", east, "Eli", "Fay")
+            self.assert_patient_filters("west", west, "Gus", "Ivy")
 
             self.assertEqual(200, curl(east + "/Patient/east-only")[0])
             self.assertEqual(200, curl(west + "/Patient/west-only")[0])

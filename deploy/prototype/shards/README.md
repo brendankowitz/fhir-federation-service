@@ -141,9 +141,12 @@ partial-enter case, and the native acceptance class. These need Windows, a local
 instance at `lpc:localhost` that your login may create and drop databases on, `SqlLocalDB` (it creates a
 version 15.0 instance) and `sqlcmd` on `PATH`, and the built artifacts above. They create and remove real
 `FedProto…` LocalDB instances and `FedProtoWest_…` catalogs and read the real inventory before and after, so run
-them only on a machine where that is acceptable. The acceptance tests use
-an independent `curl` witness to read the shards, then check teardown against canary LocalDB instances and
-Developer catalogs. On timeout, the test harness asks its launcher to stop and gives it up to 750 seconds
+them only on a machine where that is acceptable. The acceptance tests use an independent `curl` witness to read
+the shards. On each pinned build they also check exact Patient matches for `_id` and `given` separately and
+in combination: a matching pair returns the expected Patient, and a pair whose filters match different
+Patients returns none. This is a check on the synthetic corpus, not a probe on tenant data.
+The tests also check teardown against canary LocalDB instances and Developer catalogs. On timeout, the test
+harness asks its launcher to stop and gives it up to 750 seconds
 to finish in-flight work and clean up before force-stopping it. A forced stop fails the test and reports that
 cleanup may be incomplete.
 
