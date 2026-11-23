@@ -7,10 +7,12 @@ namespace Ignixa.Federation.Shards.Http;
 /// <para>The client calls this once per backend call, after the request and any cursor target have been validated, so a
 /// token is only acquired for a call that goes to the shard's own base URL. Implementations own caching and refresh.</para>
 /// <para>Failures propagate unchanged, so an implementation must keep secrets out of its exception messages. The token
-/// passed in is linked to the per-call deadline: a call that outlasts it fails as
+/// passed in is canceled when the per-call deadline passes or the caller cancels: a call that outlasts the deadline fails as
 /// <see cref="ShardCallFailure.Timeout"/>.</para>
 /// <para>The client invokes this on the thread pool and can stop waiting before the provider returns. Abandoned
-/// acquisitions still count toward the client's concurrency limit, so providers should honor cancellation.</para>
+/// acquisitions still count toward the client's concurrency limit, until the provider has returned and its own
+/// cancellation callbacks have finished, so providers should honor cancellation and keep callbacks short. The token is
+/// canceled asynchronously: the caller does not wait for the provider's callbacks.</para>
 /// </remarks>
 public interface IShardCredentialProvider
 {

@@ -773,7 +773,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                 // The credential is acquired by the first attempt that runs, so a call the circuit rejects acquires none, and
                 // a slow provider is the breaker's attempt to wait for, not a way past it. A timeout or failure here is the
                 // credential's, not the backend's, so it carries no fault tag; the provider runs off this thread within a
-                // bounded number of slots, and an abandoned acquisition is left to finish on its own.
+                // bounded number of slots, on a token of its own, and an abandoned acquisition is left to finish on its own.
                 token ??= await AcquireAsync(operation, deadline.Token, cancellationToken).ConfigureAwait(false);
                 using HttpRequestMessage message = CreateMessage(method, uri, formBody);
                 if (context.CallerId is { } callerId)
@@ -874,10 +874,14 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         {
             // A work item that starts only after its caller gave up (a starved pool, say) does not call the provider.
             deadline.ThrowIfCancellationRequested();
-            return await _credentials.GetAccessTokenAsync(_shard.Auth, deadline).ConfigureAwait(false);
+            var provider = new ProviderCancellation(deadline);
+            await using var lifetime = provider.ConfigureAwait(false);
+            provider.Token.ThrowIfCancellationRequested();
+            return await _credentials.GetAccessTokenAsync(_shard.Auth, provider.Token).ConfigureAwait(false);
         }
         finally
         {
+            // The slot is given back only when the provider and any cancellation callbacks it registered are both done.
             _acquisitionSlots.Release();
         }
     }
@@ -1061,6 +1065,34 @@ public sealed class HttpShardClient : IShardClient, IDisposable
 
     private ShardCallException Failure(ShardCallFailure failure, string reason, int? statusCode = null, ShardFault fault = ShardFault.Answered) =>
         new(_shard, failure, reason, statusCode, fault);
+
+    // Forward cancellation without running provider callbacks on the caller's token. Retain the cancellation task so
+    // the slot is not given back while a provider callback is still running.
+    private sealed class ProviderCancellation : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource _source = new();
+        private readonly CancellationTokenRegistration _forward;
+        private Task _cancellation = Task.CompletedTask;
+
+        // A token already canceled runs the forwarder here, before the provider is called.
+        internal ProviderCancellation(CancellationToken authority) =>
+            _forward = authority.UnsafeRegister(static self => ((ProviderCancellation)self!).Forward(), this);
+
+        internal CancellationToken Token => _source.Token;
+
+        // Joins the forwarder, which only starts the cancellation, then waits for it. A callback's fault is observed and
+        // dropped: it belongs to the provider, may carry its details, and must not replace the acquisition's own outcome.
+        public async ValueTask DisposeAsync()
+        {
+            await _forward.DisposeAsync().ConfigureAwait(false);
+            Task cancellation = _cancellation;
+            await Task.WhenAny(cancellation).ConfigureAwait(false);
+            _ = cancellation.Exception;
+            _source.Dispose();
+        }
+
+        private void Forward() => _cancellation = _source.CancelAsync();
+    }
 
     // A provider or meter may rethrow an earlier classified failure. The breaker must treat it as unobserved here.
     [SuppressMessage("Design", "CA1032:Implement standard exception constructors", Justification = "This marker always preserves the original exception.")]
