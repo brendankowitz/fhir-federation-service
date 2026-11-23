@@ -264,6 +264,21 @@ public sealed class BackendEvidenceTests
         Assert.Equal(BackendFailureKind.IncompleteSearch, failure.Kind);
     }
 
+    [Theory]
+    [InlineData("Next")]
+    [InlineData("NEXT")]
+    public void A_next_link_in_any_case_means_the_evidence_is_incomplete(string relation)
+    {
+        string body = Build(["obs-relative-dup"], nextLink: "http://127.0.0.1:1/Observation?_getpages=x")
+            .Replace("\"relation\":\"next\"", $"\"relation\":\"{relation}\"", StringComparison.Ordinal);
+        Assert.Contains(relation, body, StringComparison.Ordinal);
+
+        BackendEvidenceException failure = Assert.Throws<BackendEvidenceException>(() => SearchsetEvidence.Parse(body));
+
+        Assert.Equal(BackendFailureKind.IncompleteSearch, failure.Kind);
+        Assert.Contains("next link", failure.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void A_duplicate_link_cannot_hide_a_next_page()
     {

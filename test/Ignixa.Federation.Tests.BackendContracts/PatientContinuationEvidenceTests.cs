@@ -279,12 +279,26 @@ public sealed class PatientContinuationEvidenceTests
     [InlineData("""{"resourceType":"Bundle","type":"searchset","entry":[],"entry":[]}""")]
     [InlineData("""{"resourceType":"Bundle","type":"searchset","link":[{"url":"http://127.0.0.1:5000/Patient?x=1"}]}""")]
     [InlineData("""{"resourceType":"Bundle","type":"searchset","link":[{"relation":"next","url":"http://127.0.0.1:5000/Patient?a=1"},{"relation":"next","url":"http://127.0.0.1:5000/Patient?a=2"}]}""")]
+    [InlineData("""{"resourceType":"Bundle","type":"searchset","link":[{"relation":"next","url":"http://127.0.0.1:5000/Patient?a=1"},{"relation":"NEXT","url":"http://127.0.0.1:5000/Patient?a=2"}]}""")]
     public void A_page_that_is_not_a_searchset_with_at_most_one_safe_next_link_is_not_evidence(string body)
     {
         BackendEvidenceException failure = Assert.Throws<BackendEvidenceException>(() => ContinuationPage.Parse(body, Base));
 
         Assert.Equal(BackendFailureKind.IncompleteSearch, failure.Kind);
         Assert.DoesNotContain("Patient?a=", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("next")]
+    [InlineData("Next")]
+    public void A_next_relation_in_any_case_is_the_continuation(string relation)
+    {
+        string body = $$"""{"resourceType":"Bundle","type":"searchset","link":[{"relation":"{{relation}}","url":"http://127.0.0.1:5000/Patient?ct=1"}]}""";
+
+        ContinuationPage page = ContinuationPage.Parse(body, Base);
+
+        Assert.NotNull(page.Next);
+        Assert.Empty(page.Rows);
     }
 
     [Theory]

@@ -160,6 +160,18 @@ public sealed class PatientGivenEvidenceTests
     }
 
     [Fact]
+    public void A_capitalised_self_relation_is_still_the_self_link()
+    {
+        GivenCase given = GivenCases.For("and");
+        string body = CorrectBundle(given).Replace("\"relation\":\"self\"", "\"relation\":\"Self\"", StringComparison.Ordinal);
+
+        GivenEvidence evidence = GivenEvidence.Parse(body);
+
+        Assert.True(evidence.EchoesSelection(given));
+        Assert.True(evidence.IsAsExpected(given));
+    }
+
+    [Fact]
     public void Reports_never_hold_response_text_or_unreserved_ids_and_values()
     {
         GivenCase and = GivenCases.For("and");
@@ -187,6 +199,7 @@ public sealed class PatientGivenEvidenceTests
         return new TheoryData<string, string>
         {
             { "next link", Bundle(left.ExpectedIds, CorrectSelf(left), nextUrl: UntrustedUrl) },
+            { "capitalised next link", Bundle(left.ExpectedIds, CorrectSelf(left), nextUrl: UntrustedUrl).Replace("\"relation\":\"next\"", "\"relation\":\"Next\"", StringComparison.Ordinal) },
             { "total above the entries", Bundle(left.ExpectedIds, CorrectSelf(left), total: 5) },
             { "total below the entries", Bundle(left.ExpectedIds, CorrectSelf(left), total: 3) },
             { "total zero with entries", Bundle(left.ExpectedIds, CorrectSelf(left), total: 0) },

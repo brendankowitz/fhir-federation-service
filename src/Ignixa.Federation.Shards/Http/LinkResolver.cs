@@ -25,18 +25,24 @@ internal sealed class LinkResolver
     private readonly string _basePath;
     private readonly (string Host, int Port, string Path)[] _origins;
 
+    /// <exception cref="InvalidOperationException">A canonical base or alias of <paramref name="shard"/> is not an origin this resolver can read: the registry's canonical form and this parser have drifted apart.</exception>
     public LinkResolver(ShardDescriptor shard)
     {
         var origins = new List<(string Host, int Port, string Path)>();
+
+        // An entry that cannot be read must stop construction. Skipping it would drop an alias, or with a bad base promote
+        // an alias to be the base that links are redeemed at.
         foreach (string canonical in shard.CanonicalLinkBaseAliases.Prepend(shard.CanonicalBaseUrl))
         {
-            if (canonical.StartsWith("https://", StringComparison.Ordinal) && TryParseHierarchy(canonical.AsSpan(8), out var origin))
+            if (!canonical.StartsWith("https://", StringComparison.Ordinal) || !TryParseHierarchy(canonical.AsSpan(8), out var origin))
             {
-                origins.Add(origin);
+                throw new InvalidOperationException(
+                    $"Shard '{shard.Id.Value}' has a canonical base or link base alias that is not a link origin; the registry's canonical form and the link resolver disagree.");
             }
+
+            origins.Add(origin);
         }
 
-        // The registry guarantees an https base, so the first entry is always the base.
         _basePath = origins[0].Path;
         _origins = [.. origins];
     }

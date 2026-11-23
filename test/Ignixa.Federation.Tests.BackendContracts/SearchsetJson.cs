@@ -41,7 +41,7 @@ internal static class SearchsetJson
                     throw Incomplete("a searchset link has no relation");
                 }
 
-                if (relation == "next")
+                if (string.Equals(relation, "next", StringComparison.OrdinalIgnoreCase))
                 {
                     throw Incomplete("a next link is present, so one page does not hold every match");
                 }
@@ -72,7 +72,7 @@ internal static class SearchsetJson
     public static List<(string Name, string Value)> SelfQueryPairs(JsonElement root)
     {
         string[] selfUrls = [.. Array(root, "link")
-            .Where(link => StringMember(link, "relation") == "self")
+            .Where(link => string.Equals(StringMember(link, "relation"), "self", StringComparison.OrdinalIgnoreCase))
             .Select(link => StringMember(link, "url")!)];
         if (selfUrls.Length != 1)
         {

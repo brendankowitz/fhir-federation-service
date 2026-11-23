@@ -62,7 +62,7 @@ internal sealed class ContinuationPage
                     throw SearchsetJson.Incomplete("a searchset link has no relation");
                 }
 
-                if (relation != "next")
+                if (!string.Equals(relation, "next", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
