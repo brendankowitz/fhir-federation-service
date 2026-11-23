@@ -15,8 +15,9 @@ deployment, and it makes **no statement about any container image**.
 ## Prerequisites
 
 - Windows, Python 3 (tested with 3.12), `sqlcmd` and `SqlLocalDB` on `PATH`, the Windows `curl.exe` in `System32`.
-- A local SQL Server **Developer** edition instance reachable over shared memory (`lpc:localhost`) with
-  your Windows login allowed to create and drop databases.
+- A local SQL Server 2025-class **Developer** edition instance with vector support, reachable over shared memory
+  (`lpc:localhost`), with your Windows login allowed to create and drop databases. The pinned Microsoft schema
+  (migration 119) creates `vector(1536)` columns; the launcher does not infer a version number, it probes the type.
 - A `dotnet.exe` with the runtimes both hosts need (.NET 10 and .NET 11 runtimes).
 - A development HTTPS certificate trusted for your user (`dotnet dev-certs https --trust`).
 - Built stock artifacts (you build them; this folder does not):
@@ -33,8 +34,9 @@ deployment, and it makes **no statement about any container image**.
     the launcher.
 
 Before it creates anything the launcher checks: Windows, `dotnet.exe`, `sqlcmd`, `SqlLocalDB`, `curl.exe`,
-the committed corpus files, that both `.dll`s are built hosts whose runtimes are installed, and (read-only)
-that `lpc:localhost` answers and is a Developer edition. A failure there exits `2` with a `prerequisite: …`
+the committed corpus files, that both `.dll`s are built hosts whose runtimes are installed, and (read-only, in
+`master`) that `lpc:localhost` answers, is a Developer edition and accepts `declare @probe vector(1536);`. A failure
+there, including an instance without vector support, exits `2` with a bounded `prerequisite: …`
 message on stderr, having started and created nothing.
 
 Not checked in advance: the Python version, your permission to create and drop databases, and certificate
@@ -66,6 +68,8 @@ interrupt a resource halfway between being created and being registered. While a
 launcher acts on the press once that tool returns, at most its own timeout later. Repeated presses are harmless. While
 cleanup runs, presses are ignored. Setup and cleanup helpers such as `SqlLocalDB` and `sqlcmd` do not share the
 launcher's console, so a press cannot cut them off before the launcher can establish what they created.
+
+If interrupted during the final verification, the launcher exits `130` without advertising endpoints.
 
 `--verify` runs the identical launch, seed and live reads, then stops and cleans up. It prints
 `{"verified": true}` only after cleanup has finished without a problem; if any resource could not be removed
@@ -108,15 +112,20 @@ any other placeholder host fails the launch.
 - SQL traffic stays on local named pipe / shared memory. Because those transports never leave the machine,
   the connection strings use `Encrypt=false` (LocalDB) and `Encrypt=Optional` (Developer instance). That is a
   transport statement, not a certificate-validation bypass.
-- The Developer instance is touched only through `lpc:localhost` and only for one new catalog named
-  `FedProtoWest_<guid>`. Its `database_guid` is recorded at creation, and cleanup drops the catalog only if
-  the GUID still matches. Only a catalog the server verifiably reports as absent is ignored (and reported), and
-  an empty listing counts as absent only when the probe proves the login can see every database, offline ones
+- The Developer instance is written only through `lpc:localhost` and only for one new catalog named
+  `FedProtoWest_<guid>`; it is read in `master` for the prerequisite probes and the catalog identity checks
+  (`sys.databases`, `sys.database_recovery_status`). Cleanup checks the `database_guid` recorded at creation
+  before attempting to drop the catalog. Only a catalog the server verifiably reports as absent is ignored (and
+  reported). An empty listing counts as absent only when the probe proves the login can see every database, offline ones
   included (ALTER ANY DATABASE on the server, or CREATE DATABASE in `master`); otherwise `sys.databases` may be
   hiding it. A replaced catalog, one whose identity cannot be read, and one whose absence cannot be proven are
   refused and left in place; stderr names the catalog so you can remove it by hand once you know it is yours, and
   the launcher exits `3` if the run had otherwise succeeded (a run that already failed keeps its own exit code).
-  No other database is read or written.
+  No other database is written.
+- **Exclusive fixture required.** The GUID is checked in the same SQL batch immediately before `ALTER DATABASE`
+  and `DROP DATABASE`, not atomically with them. A concurrent drop and recreation of the run's catalog inside
+  that batch is not detected. Nothing else may create, drop or recreate `FedProtoWest_*` catalogs on this
+  instance while the launcher runs.
 - The east database lives on a private `FedProto<hex>` LocalDB instance created and deleted by the launcher.
 - Children receive an allow-listed environment (no inherited host overrides, credentials or proxies) and a
   fresh temporary working folder; their authority is an unroutable `.invalid` placeholder.

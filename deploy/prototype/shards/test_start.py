@@ -372,6 +372,56 @@ class DeveloperPrerequisiteTests(unittest.TestCase):
             with self.assertRaisesRegex(start.PrerequisiteError, "lpc:localhost"):
                 start.require_developer_edition()
 
+    def test_a_vector_capable_instance_passes_a_read_only_probe_in_master_over_shared_memory(self):
+        import start
+        with mock.patch.object(start, "sql", return_value="") as sql:
+            start.require_vector_support()
+        sql.assert_called_once_with(start.DEVELOPER_SERVER, "master", "declare @probe vector(1536);")
+
+    def test_an_instance_without_vector_support_is_a_bounded_prerequisite_failure(self):
+        import start
+        error = start.LaunchError("SQL Server did not complete the requested operation")
+        with mock.patch.object(start, "sql", side_effect=error):
+            with self.assertRaises(start.PrerequisiteError) as raised:
+                start.require_vector_support()
+        message = str(raised.exception)
+        self.assertIn("vector", message)
+        self.assertIn("lpc:localhost", message)
+        self.assertLess(len(message), 200)
+
+    def test_missing_vector_support_is_rejected_by_main_before_any_resource_is_created(self):
+        import start
+        queries = []
+
+        def sql(server, database, query):
+            queries.append(query)
+            if "vector" in query:
+                raise start.LaunchError("SQL Server did not complete the requested operation")
+            return "Developer Edition (64-bit)"
+
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("a resource was created or a tool was run")
+        err, out = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as root, preserved_signals(), contextlib.ExitStack() as patches:
+            dotnet = Path(root) / "dotnet.exe"
+            dotnet.write_bytes(b"")
+            for target, replacement in (
+                    ("sql", sql), ("installed_runtimes", mock.Mock(return_value=set())),
+                    ("require_artifact", lambda path, name, runtimes: path),
+                    ("private_localdb", forbidden), ("west_catalog", forbidden), ("run_tool", forbidden),
+                    ("start_child", forbidden)):
+                patches.enter_context(mock.patch.object(start, target, replacement))
+            patches.enter_context(mock.patch.object(start.shutil, "which", return_value="tool"))
+            patches.enter_context(contextlib.redirect_stderr(err))
+            patches.enter_context(contextlib.redirect_stdout(out))
+            status = start.main(["--dotnet", str(dotnet), "--ignixa-dll", "i", "--microsoft-dll", "m"])
+        self.assertEqual(2, status, err.getvalue())
+        self.assertEqual("", out.getvalue())
+        self.assertTrue(err.getvalue().startswith("prerequisite: "), err.getvalue())
+        self.assertIn("vector", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(2, len(queries), "the edition is read first, then the capability probe")
+
     @unittest.skipUnless(NATIVE, NATIVE_SKIP)
     def test_the_edition_is_checked_before_any_resource_is_created(self):
         import start
@@ -534,7 +584,7 @@ class FlowTests(unittest.TestCase):
                 raise self.start.CleanupError(cleanup_error)
         return manager
 
-    def run_main(self, *flags, west_cleanup_error=None, sleep=None, east=None, west=None):
+    def run_main(self, *flags, west_cleanup_error=None, sleep=None, east=None, west=None, verify=None):
         start, events = self.start, self.events
 
         class Stdout(io.StringIO):
@@ -559,7 +609,7 @@ class FlowTests(unittest.TestCase):
                     ("ignixa_command", mock.Mock(return_value=([], {}))),
                     ("microsoft_command", mock.Mock(return_value=([], {}))),
                     ("start_child", child), ("await_ready", ready),
-                    ("collision_corpus", mock.Mock(return_value=([], []))), ("verify", mock.Mock()),
+                    ("collision_corpus", mock.Mock(return_value=([], []))), ("verify", verify or mock.Mock()),
                     ("remove_tree", lambda path: (real_remove(path), events.append("remove workdir")))):
                 patches.enter_context(mock.patch.object(start, target, replacement))
             if sleep:
@@ -633,6 +683,20 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(1, len(out.splitlines()))
         self.assertLess(self.events.index(next(e for e in self.events if e.startswith("stdout "))), self.events.index("remove east"))
         self.assertIn("remove workdir", self.events)
+
+    def test_a_press_during_final_verification_exits_130_with_no_endpoints_and_cleans_up(self):
+        """The real handlers record the press while verify() runs; nothing may be advertised afterwards."""
+        for sig in (signal.SIGINT, signal.SIGBREAK):
+            for flags in ((), ("--verify",)):
+                with self.subTest(signal=sig.name, flags=flags):
+                    self.events.clear()
+                    status, out, err = self.run_main(*flags, verify=lambda east, west: signal.raise_signal(sig),
+                                                     sleep=lambda seconds: self.fail("the run loop must not be reached"))
+                    self.assertEqual(130, status, err)
+                    self.assertEqual("", out, "no endpoint and no verified line after an interrupt")
+                    self.assertNotIn("press Ctrl+C", err, "the ready banner must not be logged either")
+                    self.assertEqual(["remove west", "remove east", "remove workdir"],
+                                     [e for e in self.events if e.startswith("remove ")])
 
     def test_an_unreadable_localdb_listing_at_teardown_means_no_verified_line(self):
         start, calls, real_private_localdb = self.start, [], self.start.private_localdb

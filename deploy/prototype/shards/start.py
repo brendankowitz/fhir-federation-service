@@ -137,6 +137,19 @@ def require_developer_edition() -> None:
         raise PrerequisiteError("the local SQL Server instance is not a Developer edition")
 
 
+def require_vector_support() -> None:
+    """Read-only proof, before anything is created, that the Developer instance supports the vector type.
+
+    The pinned Microsoft FHIR Server schema creates vector(1536) columns, so an instance that rejects the type would
+    fail only after the catalog exists. Declaring a variable in master creates nothing.
+    """
+    try:
+        sql(DEVELOPER_SERVER, "master", "declare @probe vector(1536);")
+    except LaunchError:
+        raise PrerequisiteError(f"could not verify vector support at {DEVELOPER_SERVER}; "
+                                "a SQL Server 2025-class Developer instance with vector support is required") from None
+
+
 def check_prerequisites(args: argparse.Namespace) -> Prerequisites:
     if os.name != "nt":
         raise PrerequisiteError("this launcher is Windows only (integrated authentication, LocalDB)")
@@ -159,6 +172,7 @@ def check_prerequisites(args: argparse.Namespace) -> Prerequisites:
         microsoft_dll=require_artifact(Path(args.microsoft_dll), MICROSOFT_DLL_NAME, runtimes),
         curl=curl)
     require_developer_edition()
+    require_vector_support()
     return prerequisites
 
 
@@ -621,9 +635,9 @@ def launch(stack: contextlib.ExitStack, prereq: Prerequisites, verify_only: bool
             endpoint.put(resource)
     checkpoint()
     verify(east, west)
+    checkpoint()  # a press during final verification must exit 130 before any endpoint is advertised
 
     if verify_only:
-        checkpoint()
         return 0  # main reports success once cleanup has finished and succeeded
     print(json.dumps({"east": east.base, "west": west.base}), flush=True)
     log("serving; press Ctrl+C to stop and clean up")
