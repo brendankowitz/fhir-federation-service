@@ -796,15 +796,20 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                     message.Headers.Add(ShardRequestContext.CallerHeader, callerId);
                 }
 
+                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/fhir+json"));
+                message.Headers.TryAddWithoutValidation("Prefer", "handling=strict");
+
                 // An attempt is not sent once the deadline has passed or the caller has given up, whether the credential arrived
-                // late or a retry's backoff used up the time. Refused here, outside the try below, a never-sent attempt ends as
-                // the untagged timeout the outer catch makes, which the breaker does not count. Nothing awaits between this gate
-                // and the meter's RecordSend in SendAsync.
+                // late or a retry's backoff used up the time. Request preparation is complete before this check, and nothing
+                // awaits between it and the meter's RecordSend in SendAsync. Refused here, outside the try below, a never-sent
+                // attempt ends as the caller's cancellation if the caller gave up, otherwise as the untagged timeout the outer
+                // catch makes, which the breaker does not count.
                 ExpireIfElapsed();
                 deadline.Token.ThrowIfCancellationRequested();
                 try
                 {
-                    return await SendAsync(message, token, operation, interpret, callMeter, deadline, witness, cancellationToken).ConfigureAwait(false);
+                    return await SendAsync(message, operation, interpret, callMeter, deadline, witness, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
@@ -920,7 +925,6 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     // One actual send: the meter sees it, then the status and body are read and interpreted.
     private async ValueTask<T> SendAsync<T>(
         HttpRequestMessage message,
-        string token,
         Operation operation,
         Func<ReadOnlyMemory<byte>, T> interpret,
         IShardTransferMeter? meter,
@@ -928,10 +932,6 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         WireWitness? witness,
         CancellationToken cancellationToken)
     {
-        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/fhir+json"));
-        message.Headers.TryAddWithoutValidation("Prefer", "handling=strict");
-
         try
         {
             meter?.RecordSend(_shard.Id);
