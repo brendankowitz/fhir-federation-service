@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
@@ -69,6 +70,7 @@ internal sealed class RefreshHostFixture : IAsyncDisposable
     {
         var builder = new HostApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         builder.Services.AddSingleton(Registry);
+        builder.Services.AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4);
         builder.Services.AddSingleton<TimeProvider>(Time);
         builder.Services.Configure<HostOptions>(options =>
         {

@@ -819,6 +819,7 @@ public sealed class PrototypeShardBackendConfigurationTests
     private static IHost Build(IServiceCollection services)
     {
         var builder = new HostApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+        builder.Services.AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4);
         foreach (ServiceDescriptor descriptor in services)
         {
             builder.Services.Add(descriptor);

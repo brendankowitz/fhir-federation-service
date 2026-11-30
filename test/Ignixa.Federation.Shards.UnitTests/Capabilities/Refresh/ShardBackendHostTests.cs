@@ -1,5 +1,6 @@
 using System.Text;
 using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
@@ -132,7 +133,12 @@ public sealed class ShardBackendHostTests
             services.AddShardBackend(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1024, limits));
     }
 
-    private static HostApplicationBuilder NewHost() => new(new HostApplicationBuilderSettings { DisableDefaults = true });
+    private static HostApplicationBuilder NewHost()
+    {
+        var builder = new HostApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+        builder.Services.AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4);
+        return builder;
+    }
 
     private static ScriptedResponse Advertisement() => ScriptedResponse.Json(RefreshHostFixture.Statement).KeepingAlive();
 

@@ -1,3 +1,4 @@
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Shards.Capabilities;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
@@ -140,6 +141,63 @@ public sealed class ShardCapabilityRefreshHostTests
 
         fixture.Refresher.Current.Shards[westId].Evidence.ShouldNotBeSameAs(lastKnownGood);
         fixture.Refresher.Current.Shards[westId].Failure.ShouldBeNull();
+        await AssertReadyStatusAsync(fixture, HealthStatus.Healthy);
+    }
+
+    [Fact]
+    public async Task MismatchedVersionIsUnhealthyWithoutLeakingInputAndRemainsSoUntilReplaced()
+    {
+        const string Sentinel = "private-version-sentinel";
+        string incompatible = RefreshHostFixture.Statement.Replace("4.0.1", Sentinel, StringComparison.Ordinal);
+        string compatible = RefreshHostFixture.Statement.Replace("4.0.1", "4.0.0", StringComparison.Ordinal);
+        await using var fixture = new RefreshHostFixture();
+        fixture.East.Respond(ScriptedResponse.Json(incompatible), Failing(), ScriptedResponse.Json(compatible));
+        fixture.West.Respond(Advertisement(), Advertisement(), Advertisement());
+        fixture.BuildHost();
+        ShardCapabilitySnapshot before = fixture.Refresher.Current;
+
+        await fixture.Host.StartAsync(Ct);
+        await fixture.AwaitSweepAsync(before);
+        HealthReport first = await fixture.CheckAsync(RefreshHostFixture.ReadyTag, Ct);
+        HealthReportEntry entry = first.Entries.ShouldHaveSingleItem().Value;
+        first.Status.ShouldBe(HealthStatus.Unhealthy);
+        string description = entry.Description.ShouldNotBeNull();
+        description.ShouldBe("A shard reported a FHIR version not accepted by the federation view.");
+        description.ShouldNotContain(Sentinel);
+        entry.Exception.ShouldBeNull();
+        entry.Data.ShouldBeEmpty();
+
+        before = fixture.Refresher.Current;
+        fixture.Time.Advance(Interval);
+        await fixture.AwaitSweepAsync(before);
+        fixture.Refresher.Current.IsDegraded.ShouldBeTrue();
+        await AssertReadyStatusAsync(fixture, HealthStatus.Unhealthy);
+
+        before = fixture.Refresher.Current;
+        fixture.Time.Advance(Interval);
+        await fixture.AwaitSweepAsync(before);
+        await AssertReadyStatusAsync(fixture, HealthStatus.Healthy);
+    }
+
+    [Fact]
+    public async Task HealthUsesTheSelectedViewEvenWhenAnotherShardHasNotFetched()
+    {
+        string r5 = RefreshHostFixture.Statement.Replace("4.0.1", "5.0.0", StringComparison.Ordinal);
+        await using var fixture = new RefreshHostFixture();
+        fixture.East.Respond(Advertisement(), ScriptedResponse.Json(r5));
+        fixture.West.Respond(Failing(), ScriptedResponse.Json(r5));
+        fixture.BuildHost(configure: services => services.AddSingleton<IFederationSearchSpecification>(TestSpecifications.R5));
+        ShardCapabilitySnapshot before = fixture.Refresher.Current;
+
+        await fixture.Host.StartAsync(Ct);
+        await fixture.AwaitSweepAsync(before);
+        HealthReport report = await fixture.CheckAsync(RefreshHostFixture.ReadyTag, Ct);
+        report.Status.ShouldBe(HealthStatus.Unhealthy);
+        report.Entries.ShouldHaveSingleItem().Value.Description.ShouldBe("A shard reported a FHIR version not accepted by the federation view.");
+
+        before = fixture.Refresher.Current;
+        fixture.Time.Advance(Interval);
+        await fixture.AwaitSweepAsync(before);
         await AssertReadyStatusAsync(fixture, HealthStatus.Healthy);
     }
 
