@@ -43,7 +43,7 @@ public sealed class ShardCapabilityBridgeTests
         organization.Parameters.Select(p => (p.Code, p.Type, p.Definition))
             .ShouldBe([("_id", SearchParamType.Token, null), ("name", expectedType, expectedDefinition)], ignoreOrder: true);
 
-        var admitted = new SearchCapabilities(registry, [mapped]);
+        var admitted = new SearchCapabilities(registry, [mapped], TestSpecifications.R4);
         admitted.Resources.Single(r => r.Type.Value == "Patient").Parameters.Any(p => p.Code == "name").ShouldBeFalse();
     }
 
@@ -84,7 +84,7 @@ public sealed class ShardCapabilityBridgeTests
         ShardSearchCapability mapped = ShardCapabilityBridge.Create(registry.Shards.Single(), evidence, Certification());
 
         mapped.Resources.ShouldHaveSingleItem().Parameters.Single(p => p.Code == "family").Definition.ShouldBe(definition);
-        var planner = new SearchPlanner(new SearchCapabilities(registry, [mapped]), new ChainResolutionOptions(), new LimitOptions());
+        var planner = new SearchPlanner(new SearchCapabilities(registry, [mapped], TestSpecifications.R4), new ChainResolutionOptions(), new LimitOptions());
         Plan(planner, "family=Jones").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedParameter);
         Plan(planner, "name=Jones").Plan.ShouldNotBeNull();
     }
@@ -107,7 +107,7 @@ public sealed class ShardCapabilityBridgeTests
 
         mapped.Resources.ShouldHaveSingleItem().Parameters.Where(p => p.Code == "name").Select(p => p.Definition)
             .ShouldBe([NameDefinition, commonDefinition], ignoreOrder: true);
-        var planner = new SearchPlanner(new SearchCapabilities(registry, [mapped]), new ChainResolutionOptions(), new LimitOptions());
+        var planner = new SearchPlanner(new SearchCapabilities(registry, [mapped], TestSpecifications.R4), new ChainResolutionOptions(), new LimitOptions());
         SearchPlanResult name = Plan(planner, "name=Jones");
         if (nameSupported)
         {
@@ -139,7 +139,7 @@ public sealed class ShardCapabilityBridgeTests
         ResourceSearchSupport patient = mapped.Resources.ShouldHaveSingleItem();
         patient.SearchIncludes.ShouldBe(["Patient:organization", "Patient:general-practitioner:Practitioner"]);
         patient.SearchRevIncludes.ShouldBe(["Observation:subject:Patient", "Observation:subject"]);
-        var admitted = new SearchCapabilities(registry, [mapped]);
+        var admitted = new SearchCapabilities(registry, [mapped], TestSpecifications.R4);
         admitted.Resources.Single().Parameters.Select(p => p.Code).ShouldBe(["name"]);
         admitted.Resources.Single().SearchIncludes.ShouldBeEmpty();
         admitted.Resources.Single().SearchRevIncludes.ShouldBeEmpty();

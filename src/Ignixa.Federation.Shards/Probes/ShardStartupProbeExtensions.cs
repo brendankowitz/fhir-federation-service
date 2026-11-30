@@ -18,7 +18,8 @@ public static class ShardStartupProbeExtensions
     /// <remarks>
     /// <para><b>Work.</b> A one-shot hosted service uses the shared router's clients, one shard and method at a time: GET for
     /// every shard, and POST search where the shard's profile offers it. A method's replay probe runs only after its strict
-    /// probe is proven. A negative outcome is recorded and the work continues; a failure the probes do not classify faults the
+    /// probe is proven. Each method's fetched advertisement must have a version accepted by the selected search specification
+    /// before any search is sent. A negative outcome is recorded and the work continues; a failure the probes do not classify faults the
     /// hosted service under the host's <c>BackgroundServiceExceptionBehavior</c> and never marks a shard ready. The work adds no
     /// loop and no timeout of its own, and stopping the host cancels it and waits for it to end.</para>
     /// <para><b>Health.</b> Unhealthy until every required method has proven strict handling and shown a replay, otherwise

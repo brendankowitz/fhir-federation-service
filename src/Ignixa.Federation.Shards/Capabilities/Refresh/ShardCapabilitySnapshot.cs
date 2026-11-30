@@ -21,11 +21,13 @@ public sealed class ShardCapabilitySnapshot
 
     private readonly ShardRegistry _registry;
     private readonly ImmutableDictionary<ShardId, ShardCapabilityEntry> _shards;
+    private readonly IFederationSearchSpecification _specification;
 
-    internal ShardCapabilitySnapshot(ShardRegistry registry, ImmutableDictionary<ShardId, ShardCapabilityEntry> shards)
+    internal ShardCapabilitySnapshot(ShardRegistry registry, ImmutableDictionary<ShardId, ShardCapabilityEntry> shards, IFederationSearchSpecification specification)
     {
         _registry = registry;
         _shards = shards;
+        _specification = specification;
     }
 
     /// <summary>Gets one entry for every shard in the registry, keyed by shard identifier.</summary>
@@ -51,7 +53,7 @@ public sealed class ShardCapabilitySnapshot
     /// It never changes, whatever the refresher publishes later.
     /// </param>
     /// <returns>
-    /// <see langword="false"/> when a shard has never supplied evidence or has no proof for its current evidence instance.
+    /// <see langword="false"/> when a shard has never supplied evidence, reports a version outside this view, or has no proof for its current evidence instance.
     /// Never a partial view. This does not indicate readiness. Evidence kept through a failed fetch is the same instance
     /// and keeps its proof; a successful refetch yields a new instance that needs a new proof even if it reads the same.
     /// </returns>
@@ -71,7 +73,8 @@ public sealed class ShardCapabilitySnapshot
 
         capabilities = new SearchCapabilities(
             _registry,
-            bound.Select(proof => ShardCapabilityBridge.Create(proof.Shard, proof.Evidence, proof.Certification)));
+            bound.Select(proof => ShardCapabilityBridge.Create(proof.Shard, proof.Evidence, proof.Certification)),
+            _specification);
         return true;
     }
 
@@ -94,7 +97,7 @@ public sealed class ShardCapabilitySnapshot
     /// <returns>
     /// <see langword="false"/> when a shard has never supplied evidence, has no proof for its current evidence instance,
     /// advertises no searchable Patient, or when Core does not publish every required code: a code missing on any shard, or
-    /// one whose declarations disagree with the R4 meaning. Never a narrower, partially populated view. This does not
+    /// one whose declarations disagree with the selected release's meaning. Never a narrower, partially populated view. This does not
     /// indicate readiness.
     /// </returns>
     /// <remarks>
@@ -141,6 +144,7 @@ public sealed class ShardCapabilitySnapshot
         foreach (ShardDescriptor shard in _registry.Shards)
         {
             if (_shards[shard.Id].Evidence is not { } evidence
+                || !Accepts(evidence)
                 || !evidence.SearchableResources.TryGetValue(PatientType, out ResourceSearchEvidence? patient))
             {
                 return false;
@@ -155,10 +159,11 @@ public sealed class ShardCapabilitySnapshot
                         .Select(ShardCapabilityBridge.MapParameter),
                     [],
                     [])],
-                NoProof));
+                NoProof,
+                evidence.Version));
         }
 
-        var view = new SearchCapabilities(_registry, shards);
+        var view = new SearchCapabilities(_registry, shards, _specification);
         if (view.Resources.SingleOrDefault(resource => resource.Type == PatientType) is not { } published
             || !required.All(code => published.Parameters.Any(parameter => parameter.Code == code)))
         {
@@ -189,6 +194,7 @@ public sealed class ShardCapabilitySnapshot
         foreach (ShardDescriptor shard in _registry.Shards)
         {
             if (_shards[shard.Id].Evidence is not { } evidence
+                || !Accepts(evidence)
                 || proofs.SingleOrDefault(p => ReferenceEquals(p.Shard, shard) && ReferenceEquals(p.Evidence, evidence)) is not { } proof)
             {
                 return false;
@@ -204,5 +210,11 @@ public sealed class ShardCapabilitySnapshot
     /// <summary>The descriptors of this snapshot's registry, in ordinal order.</summary>
     internal IReadOnlyList<ShardDescriptor> Descriptors => _registry.Shards;
 
-    internal ShardCapabilitySnapshot With(ShardId shard, ShardCapabilityEntry entry) => new(_registry, _shards.SetItem(shard, entry));
+    internal bool Accepts(ShardCapabilityEvidence evidence) =>
+        _specification.AcceptedShardVersions.Any(version => string.Equals(version, evidence.Version, StringComparison.Ordinal));
+
+    internal bool HasVersionMismatch =>
+        _shards.Values.Any(entry => entry.Evidence is { } evidence && !Accepts(evidence));
+
+    internal ShardCapabilitySnapshot With(ShardId shard, ShardCapabilityEntry entry) => new(_registry, _shards.SetItem(shard, entry), _specification);
 }

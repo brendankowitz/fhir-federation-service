@@ -5,7 +5,7 @@ using Ignixa.Federation.Core.Identity;
 namespace Ignixa.Federation.Shards.Capabilities;
 
 /// <summary>
-/// Reads one shard's already-received R4 <c>CapabilityStatement</c> into <see cref="ShardCapabilityEvidence"/> (design
+/// Reads one shard's already-received <c>CapabilityStatement</c> into <see cref="ShardCapabilityEvidence"/> (design
 /// spec §9). A pure function of the bytes: no network, credentials, FHIR SDK, URI dereference, caching or intersection.
 /// </summary>
 /// <remarks>
@@ -27,7 +27,7 @@ public static class CapabilityStatementReader
     /// <param name="utf8Json">The UTF-8 JSON body of the shard's <c>/metadata</c> response.</param>
     /// <returns>What the statement advertises, as evidence only.</returns>
     /// <exception cref="FormatException">
-    /// The body is not an R4 (4.0.0 or 4.0.1) CapabilityStatement that advertises (<c>kind</c> other than
+    /// The body is not a CapabilityStatement that advertises (<c>kind</c> other than
     /// <c>requirements</c>), or a field this reader consumes is malformed or ambiguous.
     /// </exception>
     public static ShardCapabilityEvidence Read(ReadOnlyMemory<byte> utf8Json)
@@ -56,10 +56,7 @@ public static class CapabilityStatementReader
             throw Malformed(Root, "The body is not a CapabilityStatement.");
         }
 
-        if (RequiredString(statement, "fhirVersion", Root) is not ("4.0.0" or "4.0.1"))
-        {
-            throw Malformed(Root, "fhirVersion is not R4 (4.0.0 or 4.0.1).");
-        }
+        string version = RequiredString(statement, "fhirVersion", Root);
 
         // A statement of requirements says what a server shall do, not what this one does, so none of it is advertisement.
         if (RequiredString(statement, "kind", Root) is not ("instance" or "capability"))
@@ -72,14 +69,15 @@ public static class CapabilityStatementReader
         (JsonElement Block, string Path)? server = FindServerBlock(statement);
         if (server is not var (block, serverPath))
         {
-            return new ShardCapabilityEvidence(ImmutableDictionary<ResourceType, ResourceSearchEvidence>.Empty, [], software);
+            return new ShardCapabilityEvidence(ImmutableDictionary<ResourceType, ResourceSearchEvidence>.Empty, [], software, version);
         }
 
         RejectModifierExtension(block, serverPath);
         return new ShardCapabilityEvidence(
             ReadResources(block, serverPath),
             ReadSearchParameters(block, serverPath),
-            software);
+            software,
+            version);
     }
 
     private static SoftwareEvidence? ReadSoftware(JsonElement statement)
