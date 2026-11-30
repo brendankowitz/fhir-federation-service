@@ -7,7 +7,7 @@ namespace Ignixa.Federation.Core.Shards;
 internal static class ShardBaseUrl
 {
     /// <summary>
-    /// Canonicalises <paramref name="value"/>: https only; no userinfo, query, fragment, dot segments, empty inner
+    /// Canonicalises <paramref name="value"/>: https only; no userinfo, query, fragment, port 0, dot segments, empty inner
     /// segments or trailing-dot host; lowercase scheme and host; no default port; path case kept with uppercase
     /// percent-escape digits; no terminal slash.
     /// </summary>
@@ -27,6 +27,13 @@ internal static class ShardBaseUrl
         if (uri.UserInfo.Length > 0 || uri.Query.Length > 0 || uri.Fragment.Length > 0)
         {
             return "must not contain user info, a query or a fragment.";
+        }
+
+        // Port 0 is not a connectable port, and link text with ':0' is never read as a continuation, so a base on it
+        // could never match its own links.
+        if (uri.Port == 0)
+        {
+            return "must not use port 0.";
         }
 
         // 'host.' and 'host' name the same server; one spelling is accepted so they cannot pass as two bases.
