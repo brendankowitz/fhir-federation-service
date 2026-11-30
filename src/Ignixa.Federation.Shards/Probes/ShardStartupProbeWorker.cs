@@ -1,3 +1,4 @@
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Shards.Http;
 using Microsoft.Extensions.Hosting;
 
@@ -12,7 +13,10 @@ namespace Ignixa.Federation.Shards.Probes;
 /// <c>BackgroundServiceExceptionBehavior</c> applies and the unfinished steps stay not tested. The host's stopping token is
 /// forwarded unchanged, so shutdown cancels the exchange in flight and joins this worker.
 /// </remarks>
-internal sealed class ShardStartupProbeWorker(MultiShardHttpClient router, ShardStartupProbeOutcomes outcomes) : BackgroundService
+internal sealed class ShardStartupProbeWorker(
+    MultiShardHttpClient router,
+    ShardStartupProbeOutcomes outcomes,
+    IFederationSearchSpecification specification) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -22,7 +26,7 @@ internal sealed class ShardStartupProbeWorker(MultiShardHttpClient router, Shard
             HttpShardClient client = router.GetClient(step.Shard);
 
             StrictHandlingProbeResult strict =
-                await StrictHandlingProbe.ProbeAsync(client, step.Shard, step.Type, step.Method, stoppingToken).ConfigureAwait(false);
+                await StrictHandlingProbe.ProbeForViewAsync(client, step.Shard, step.Type, step.Method, specification, stoppingToken).ConfigureAwait(false);
             outcomes.Record(index, strict.Outcome, replay: null);
 
             // Replay is only meaningful where this method just proved the chosen type is advertised and strictly handled.

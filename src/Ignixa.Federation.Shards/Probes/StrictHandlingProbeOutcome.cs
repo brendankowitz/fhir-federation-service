@@ -27,4 +27,7 @@ public enum StrictHandlingProbeOutcome
 
     /// <summary>The challenge returned a valid search page rather than rejecting the parameter.</summary>
     ChallengeAccepted,
+
+    /// <summary>The advertisement's version is not accepted by the selected view. No search was sent.</summary>
+    VersionMismatch,
 }
