@@ -1,8 +1,12 @@
+using Ignixa.Abstractions;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Probes;
+using Ignixa.Federation.Shards.UnitTests.Capabilities;
 using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Shouldly;
@@ -24,6 +28,33 @@ public sealed class ShardStartupProbeTests
 
     private static string Datum(HealthReportEntry entry, string shard, string method) =>
         (string)entry.Data[$"{shard}/{method}"];
+
+    [Fact]
+    public async Task IncompatibleAdvertisement_IsNotProbed_WhileR4PatchVersionIsAccepted()
+    {
+        await using var fixture = new StartupProbeHost(ShardHarness.Follow, ShardHarness.GetOnly);
+        string rest = CapabilityJson.Arr($$"""{"mode":"server","resource":[{{CapabilityJson.SearchableResource(Patient)}}]}""");
+        fixture.EastRoutes.Advertisement = ScriptedResponse.Json(CapabilityJson.Statement(rest, fhirVersion: "5.0.0"));
+        fixture.WestRoutes.Advertisement = ScriptedResponse.Json(CapabilityJson.Statement(rest, fhirVersion: "4.0.0"));
+        fixture.EastRoutes.Succeed(Patient, ShardSearchMethod.Get, NextLinkRedemption.FollowGet);
+        fixture.EastRoutes.Succeed(Patient, ShardSearchMethod.PostSearch, NextLinkRedemption.FollowGet);
+        fixture.WestRoutes.Succeed(Patient, ShardSearchMethod.Get, NextLinkRedemption.FollowGet);
+        fixture.BuildHost();
+
+        await fixture.Host.StartAsync(Ct);
+        await fixture.AwaitPassAsync();
+        await fixture.AwaitRefreshAsync();
+
+        fixture.Host.Services.GetRequiredService<IFederationSearchSpecification>().Version.ShouldBe(FhirVersion.R4);
+        fixture.East.Requests.Select(ProbeScript.Wire).ShouldContain(ProbeRoutes.Metadata);
+        StartupProbeHost.ProbeWires(fixture.East).ShouldBeEmpty();
+        HealthReportEntry entry = await fixture.CheckAsync(Ct);
+        entry.Status.ShouldBe(HealthStatus.Unhealthy);
+        Datum(entry, "east", Get).ShouldBe("strict=VersionMismatch;replay=NotTested");
+        Datum(entry, "east", Post).ShouldBe("strict=VersionMismatch;replay=NotTested");
+        Datum(entry, "west", Get).ShouldBe("strict=Proven;replay=Observed");
+        StartupProbeHost.ProbeWires(fixture.West).Length.ShouldBe(5);
+    }
 
     [Fact]
     public async Task Untested_IsNotReady_AndReadingHealthSendsNothing()

@@ -23,14 +23,15 @@ internal sealed class AdmissionRig : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _run;
 
-    private AdmissionRig(ShardHarness shard, ProbeRoutes routes, ShardCapabilityFetch? fetch)
+    private AdmissionRig(ShardHarness shard, ProbeRoutes routes, ShardCapabilityFetch? fetch, IFederationSearchSpecification specification)
     {
         Shard = shard;
         Routes = routes;
         Refresher = new ShardCapabilityRefresher(
             shard.Registry,
             fetch ?? ((_, cancellationToken) => shard.Client.GetCapabilitiesAsync(cancellationToken)),
-            Time);
+            Time,
+            specification);
         _run = Refresher.RunAsync(_stop.Token);
     }
 
@@ -71,11 +72,12 @@ internal sealed class AdmissionRig : IAsyncDisposable
     public static async Task<AdmissionRig> StartAsync(
         BackendProfile? profile = null,
         ScriptedResponse? advertisement = null,
-        Func<ShardHarness, ShardCapabilityFetch>? fetch = null)
+        Func<ShardHarness, ShardCapabilityFetch>? fetch = null,
+        IFederationSearchSpecification? specification = null)
     {
         ShardHarness shard = ShardHarness.Start(profile);
         var routes = new ProbeRoutes(shard.Server) { Advertisement = advertisement ?? Advertise() };
-        var rig = new AdmissionRig(shard, routes, fetch?.Invoke(shard));
+        var rig = new AdmissionRig(shard, routes, fetch?.Invoke(shard), specification ?? TestSpecifications.R4);
         ShardId id = shard.Shard.Id;
         await Watchdog.EventuallyAsync(
             () => rig.Refresher.Current.Shards[id] is { Evidence: not null } or { Failure: not null },

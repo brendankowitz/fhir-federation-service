@@ -6,7 +6,7 @@ using static Ignixa.Federation.Shards.UnitTests.Capabilities.CapabilityJson;
 
 namespace Ignixa.Federation.Shards.UnitTests.Capabilities;
 
-/// <summary>Which statements are R4 advertisements at all, and which interactions count as advertising search-type.</summary>
+/// <summary>Which statements are advertisements at all, and which interactions count as advertising search-type.</summary>
 public sealed class CapabilityStatementAdvertisementTests
 {
     private static readonly ResourceType Patient = ResourceType.Parse("Patient");
@@ -20,16 +20,12 @@ public sealed class CapabilityStatementAdvertisementTests
             Arr($$"""{"mode":"server","resource":[{{SearchableResource("Patient")}}]}"""), fhirVersion: version));
 
         evidence.SearchableResources.Keys.ShouldBe([Patient]);
+        evidence.Version.ShouldBe(version);
     }
 
     [Theory]
-    [InlineData("4.3.0")]
-    [InlineData("5.0.0")]
-    [InlineData("3.0.2")]
-    [InlineData("4.0")]
-    [InlineData("4.0.1 ")]
     [InlineData("")]
-    public void OtherVersions_AreRefused(string version)
+    public void EmptyVersion_IsRefused(string version)
     {
         string json = Statement(
             Arr($$"""{"mode":"server","resource":[{{SearchableResource("Patient")}}]}"""), fhirVersion: version);

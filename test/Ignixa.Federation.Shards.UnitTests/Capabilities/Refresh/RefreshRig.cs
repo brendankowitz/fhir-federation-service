@@ -23,7 +23,7 @@ internal sealed class RefreshRig : IAsyncDisposable
     {
         Script = new FetchScript(honorsCancellation);
         Registry = ShardRegistry.Create(ShardNames.Select(Options), [Profile]);
-        Refresher = new ShardCapabilityRefresher(Registry, Script.Fetch, Time);
+        Refresher = new ShardCapabilityRefresher(Registry, Script.Fetch, Time, TestSpecifications.R4);
     }
 
     public ManualTimeProvider Time { get; } = new();

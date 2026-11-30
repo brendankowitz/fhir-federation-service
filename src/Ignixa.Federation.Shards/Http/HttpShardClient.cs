@@ -350,11 +350,11 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     /// </summary>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>
-    /// What the shard's R4 CapabilityStatement advertises, as read by <see cref="CapabilityStatementReader"/>. Advertised
+    /// What the shard's CapabilityStatement advertises, as read by <see cref="CapabilityStatementReader"/>. Advertised
     /// is not certified: nothing is compared with the shard's profile or any other shard.
     /// </returns>
     /// <exception cref="ShardCallException">
-    /// The exchange failed, or the body is not valid UTF-8 or not an R4 CapabilityStatement the reader accepts
+    /// The exchange failed, or the body is not valid UTF-8 or not a CapabilityStatement the reader accepts
     /// (<see cref="ShardCallFailure.MalformedResponse"/>). Any status other than 200, including 404 and 410, is a failure
     /// of the advertisement, not the absence of a resource; no error body is read, and nothing is retried. A
     /// <see cref="ShardCredentialException"/> from the credential provider is
@@ -399,7 +399,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         catch (FormatException)
         {
             // The reader's message is safe to log, but a fixed diagnostic keeps every failure of this kind identical.
-            throw Failure(ShardCallFailure.MalformedResponse, "The body is not an R4 CapabilityStatement that advertises.");
+            throw Failure(ShardCallFailure.MalformedResponse, "The body is not a CapabilityStatement that advertises.");
         }
     }
 

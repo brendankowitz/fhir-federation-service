@@ -4,7 +4,7 @@ using Ignixa.Specification.ValueSets.Normative;
 
 namespace Ignixa.Federation.Shards.Capabilities;
 
-/// <summary>Converts one shard's advertised R4 capabilities to planner input (design spec §9).</summary>
+/// <summary>Converts one shard's advertised capabilities to planner input (design spec §9).</summary>
 public static class ShardCapabilityBridge
 {
     /// <summary>Combines one registered shard's advertisement with separately supplied search proofs.</summary>
@@ -28,7 +28,8 @@ public static class ShardCapabilityBridge
                 common.Concat(resource.SearchParameters.Select(MapParameter)),
                 resource.Includes.Select(value => value.Value),
                 resource.RevIncludes.Select(value => value.Value))),
-            certification);
+            certification,
+            evidence.Version);
     }
 
     // Keep common and resource declarations even when their codes collide; Core owns admission.

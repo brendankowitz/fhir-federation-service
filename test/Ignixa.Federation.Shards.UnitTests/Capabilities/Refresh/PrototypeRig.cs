@@ -41,7 +41,8 @@ internal sealed class PrototypeRig : IAsyncDisposable
         Refresher = new ShardCapabilityRefresher(
             Registry,
             fetch?.Invoke(Router) ?? ((shard, cancellationToken) => Router.GetClient(shard).GetCapabilitiesAsync(cancellationToken)),
-            Time);
+            Time,
+            TestSpecifications.R4);
         _run = Refresher.RunAsync(_stop.Token);
     }
 
