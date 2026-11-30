@@ -56,7 +56,13 @@ public sealed class ForwardIncludeFitTests
 
         for (int i = 0; i < client.Calls.Count; i++)
         {
-            measured[i].ShouldBeSameAs(client.Calls[i].Search);
+            ShardSearchRequest submitted = client.Calls[i].Search.ShouldNotBeNull();
+            ShardSearchRequest expected = measured[i];
+            submitted.Shard.ShouldBe(expected.Shard);
+            submitted.Method.ShouldBe(expected.Method);
+            submitted.Type.ShouldBe(expected.Type);
+            submitted.Parameters.ShouldBe(expected.Parameters, ignoreOrder: false);
+            submitted.PageSize.ShouldBe(expected.PageSize);
         }
     }
 
