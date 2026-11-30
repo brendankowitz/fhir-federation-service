@@ -796,9 +796,10 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                     message.Headers.Add(ShardRequestContext.CallerHeader, callerId);
                 }
 
-                // A token that arrived as the deadline passed, or after the caller gave up, is not sent. Refused here, outside the
-                // try below, a never-sent attempt ends as the untagged timeout the outer catch makes, which the breaker does not
-                // count. Nothing awaits between this gate and the meter's RecordSend in SendAsync.
+                // An attempt is not sent once the deadline has passed or the caller has given up, whether the credential arrived
+                // late or a retry's backoff used up the time. Refused here, outside the try below, a never-sent attempt ends as
+                // the untagged timeout the outer catch makes, which the breaker does not count. Nothing awaits between this gate
+                // and the meter's RecordSend in SendAsync.
                 ExpireIfElapsed();
                 deadline.Token.ThrowIfCancellationRequested();
                 try

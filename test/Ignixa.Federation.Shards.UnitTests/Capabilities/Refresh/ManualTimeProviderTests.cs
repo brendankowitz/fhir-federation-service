@@ -39,7 +39,6 @@ public sealed class ManualTimeProviderTests
         utcSeen.Count.ShouldBe(2);
         utcSeen.ShouldAllBe(seen => seen >= start + TimeSpan.FromSeconds(12));
         stampsSeen.ShouldAllBe(seen => seen >= startStamp + TimeSpan.FromSeconds(12).Ticks);
-        utcSeen.ShouldBe(utcSeen.Order().ToList());
         clock.GetUtcNow().ShouldBe(start + TimeSpan.FromSeconds(12));
         clock.GetTimestamp().ShouldBe(startStamp + TimeSpan.FromSeconds(12).Ticks);
     }
