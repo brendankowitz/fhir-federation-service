@@ -6,13 +6,19 @@ on:
     paths:
       - 'test/Ignixa.Federation.Tests.BackendContracts/**'
       - '.github/workflows/backend-contracts.yml'
+      - 'Directory.Build.props'
       - 'Directory.Packages.props'
+      - 'global.json'
+      - 'nuget.config'
   pull_request:
     branches: [main]
     paths:
       - 'test/Ignixa.Federation.Tests.BackendContracts/**'
       - '.github/workflows/backend-contracts.yml'
+      - 'Directory.Build.props'
       - 'Directory.Packages.props'
+      - 'global.json'
+      - 'nuget.config'
   workflow_dispatch:
 
 permissions:
