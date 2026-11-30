@@ -1,9 +1,12 @@
 namespace Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 
 /// <summary>
-/// A clock that moves only when a test calls <see cref="Advance"/>. Timers fire synchronously on the advancing thread, in
-/// due-time order, and every due occurrence of a periodic timer fires, so a test can skip several ticks at once.
-/// <see cref="GetTimestamp"/> reads the same manual time, so elapsed time agrees with the timers.
+/// A clock that moves only when a test calls <see cref="Advance"/> or <see cref="AdvanceWithoutFiring"/>, and never
+/// backwards. <see cref="Advance"/> fires timers synchronously on the advancing thread, in due-time order with the clock at
+/// each due time, and every due occurrence of a periodic timer fires, so a test can skip several ticks at once.
+/// <see cref="AdvanceWithoutFiring"/> moves the clock and fires nothing, as when timer callbacks wait for a pool thread; the
+/// next <see cref="Advance"/> delivers those overdue occurrences late, in due order, each seeing the time the clock had
+/// already reached. <see cref="GetTimestamp"/> reads the same manual time, so elapsed time agrees with the timers.
 /// </summary>
 internal sealed class ManualTimeProvider : TimeProvider
 {
@@ -70,7 +73,14 @@ internal sealed class ManualTimeProvider : TimeProvider
             lock (_gate)
             {
                 next = _timers.Where(t => t.Due is { } due && due <= target).MinBy(t => t.Due);
-                _now = next?.Due ?? target;
+
+                // A timer made overdue by AdvanceWithoutFiring is delivered late, at the time the clock already reached, never
+                // at its earlier due time: the clock does not go backwards.
+                DateTimeOffset reached = next?.Due ?? target;
+                if (reached > _now)
+                {
+                    _now = reached;
+                }
             }
 
             if (next is null)
