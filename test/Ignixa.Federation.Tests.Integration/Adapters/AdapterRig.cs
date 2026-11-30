@@ -8,6 +8,7 @@ using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
+using Ignixa.Federation.Tests.Integration.Search;
 
 namespace Ignixa.Federation.Tests.Integration.Adapters;
 
@@ -41,7 +42,8 @@ internal sealed class AdapterRig : IAsyncDisposable
 
                 return evidence;
             },
-            Clock);
+            Clock,
+            TestSpecifications.R4);
         East.Router = request => Answer(East, "east", request);
         West.Router = request => Answer(West, "west", request);
     }
