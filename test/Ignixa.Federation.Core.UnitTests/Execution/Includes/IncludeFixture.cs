@@ -100,8 +100,9 @@ internal static class IncludeFixture
         [TestShards.East().WithProfile(profile.Name), TestShards.West().WithProfile(profile.Name)],
         [TestShards.MicrosoftFhirServer, profile]);
 
-    public static ForwardIncludeResolver Resolver(IShardClient client, ShardRegistry? registry = null, int maxIncludesPerPage = 1000) =>
-        new(client, registry ?? Registry(), maxIncludesPerPage, TestSearch.R4Specification);
+    public static ForwardIncludeResolver Resolver(IShardClient client, ShardRegistry? registry = null, int maxIncludesPerPage = 1000,
+        Func<ShardSearchRequest, bool>? fits = null) =>
+        new(client, registry ?? Registry(), maxIncludesPerPage, TestSearch.R4Specification, fits ?? (_ => true));
 
     /// <summary>Resolves with every test type authorized and a budget of 100 calls.</summary>
     public static Task<IncludeResult> ResolveAsync(

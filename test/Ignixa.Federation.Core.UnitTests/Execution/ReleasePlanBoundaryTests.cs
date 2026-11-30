@@ -47,7 +47,7 @@ public sealed class ReleasePlanBoundaryTests
             new ShardSearchCapability(s.Id, TestSearch.AllResources, TestSearch.Certification(), shardVersion)), other);
         QueryPlan plan = TestSearch.PlanOk("Observation", "_include=Observation:subject:Patient", TestSearch.Planner(capabilities));
         var client = new FakeShardClient();
-        var resolver = new ForwardIncludeResolver(client, registry, 100, TestSearch.R4Specification);
+        var resolver = new ForwardIncludeResolver(client, registry, 100, TestSearch.R4Specification, _ => true);
 
         var invalidMatch = IncludeFixture.Resource(
             IncludeFixture.East, IncludeFixture.Observation, "o1", "1", "\"subject\":{\"reference\":123}");

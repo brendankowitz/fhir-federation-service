@@ -236,10 +236,11 @@ Examples, with Sarah as `Patient/p1` on shard A and `Patient/p2` on shard B:
 ### 7.6 Includes and revincludes (targeted, per page)
 
 - Computed from **this page's matches only**, after the page cut. Includes never consume `_count` or a match cursor; a resource included on page 1 is included again on page 3 if it belongs there.
-- **`_include=Observation:subject[:Patient]`:** extract references (§7.7); each resolves to exactly one shard. Group by `(shard, type)` and fetch `POST [shard]/[type]/_search` with `_id=…` — **only the shards actually referenced**. Optional target type honoured.
+- **`_include=Observation:subject[:Patient]`:** extract references (§7.7) and group authorized, routable non-match targets by `(shard, type)`. For each nonempty group reached, request all its distinct ids with one `_id` search, by POST if supported, otherwise GET. Before its first fetch, the host fit predicate checks the exact POST form body or GET request-target with `_count = min(distinct ids, owner MaxCount, MaxIncludesPerPage − retained + 1)`. A request that does not fit refuses the whole search with 400 `too-costly`, without identifiers, partial results, splitting, retry or verb switch. Optional target type honoured.
 - **`_revinclude=Observation:subject[:Patient]`:** for page matches owned by shard X, query X with its proven own-side forms and every other shard with its proven registered-base absolute forms of X (`subject=https://X/Patient/a,…`), in parallel. See *Search-value forms* (§7.5).
 - `MaxIncludesPerPage` = 1000. On overflow: emit what was fetched, add `search.mode=outcome` (`code=incomplete`, "included resources truncated").
 - Dedup per page by `(shard, type, id, versionId)`; a resource that is a match is not repeated as an include.
+- For forward includes, filling the limit exactly is not truncation. Only a further distinct, validated resource proves overflow: keep the retained resources, add one `incomplete` warning and stop without measuring or fetching any later group.
 - Versioned references (`Patient/p/_history/2`): v1 includes the **current** version and adds an outcome warning **[call]** (vread includes are v2).
 
 ### 7.7 Reference classifier (shared)
