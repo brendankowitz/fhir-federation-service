@@ -770,12 +770,14 @@ public sealed class HttpShardClient : IShardClient, IDisposable
 
         // The expiry timer's callback runs on the thread pool and can be delivered after the deadline has really passed, so
         // a token's cancelled state alone cannot say whether a credential or a send is still in time. Before either is
-        // used, the elapsed time decides, and an elapsed deadline is cancelled here so the usual outcome applies.
+        // used, the elapsed time decides, and an elapsed deadline is cancelled here so the usual outcome applies. The linked
+        // source is cancelled, not the expiry: the gates and the catches read the linked source, which follows the expiry only
+        // when the timer's callback runs, and a Cancel that loses the race to that callback returns before it has.
         void ExpireIfElapsed()
         {
             if (_deadlineClock.GetElapsedTime(started) >= _callTimeout)
             {
-                expiry.Cancel();
+                deadline.Cancel();
             }
         }
 
