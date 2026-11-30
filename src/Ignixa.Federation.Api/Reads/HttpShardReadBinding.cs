@@ -2,6 +2,7 @@ using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.Http;
 
 namespace Ignixa.Federation.Api.Reads;
@@ -41,6 +42,14 @@ internal sealed class HttpShardReadBinding(MultiShardHttpClient router) : IShard
                 ShardCallFailure.MalformedResponse => throw new ShardFailureException(key.Shard, ShardFailureReason.ContractViolation, innerException: null),
                 _ => throw new ShardFailureException(key.Shard, ShardFailureReason.Failed, innerException: null),
             };
+        }
+        catch (ShardCredentialException failure)
+        {
+            // Request stops take precedence over credential outages. Retain only the owner and failure kind.
+            budget.Checkpoint();
+            throw new ShardFailureException(key.Shard,
+                failure.Failure == ShardCredentialFailure.TimedOut ? ShardFailureReason.Timeout : ShardFailureReason.Failed,
+                innerException: null);
         }
         catch (OperationCanceledException)
         {

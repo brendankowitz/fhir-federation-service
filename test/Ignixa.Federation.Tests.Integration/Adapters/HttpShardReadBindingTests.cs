@@ -4,6 +4,7 @@ using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Shouldly;
 
@@ -80,6 +81,126 @@ public sealed class HttpShardReadBindingTests
         failure.ToString().ShouldNotContain(rig.East.BaseUrl);
         budget.BackendCalls.ShouldBe(status == 503 ? 2 : 1);
         budget.ResponseBytes.ShouldBe(0);
+        rig.West.Requests.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(ShardCredentialFailure.InvalidConfiguration, ShardFailureReason.Failed)]
+    [InlineData(ShardCredentialFailure.SecretUnavailable, ShardFailureReason.Failed)]
+    [InlineData(ShardCredentialFailure.TokenUnavailable, ShardFailureReason.Failed)]
+    [InlineData(ShardCredentialFailure.InvalidToken, ShardFailureReason.Failed)]
+    [InlineData(ShardCredentialFailure.TimedOut, ShardFailureReason.Timeout)]
+    public async Task CredentialFailure_IsSanitizedAndNamesOnlyTheOwner(
+        ShardCredentialFailure credentialFailure, ShardFailureReason expectedReason)
+    {
+        await using var rig = new AdapterRig();
+        var credentialException = new ShardCredentialException(credentialFailure);
+        credentialException.Data["detail"] = "synthetic-credential-only-detail";
+        rig.Credentials.Acquire = _ => ValueTask.FromException<string>(credentialException);
+        using RequestBudget budget = AdapterRig.Budget(token: TestContext.Current.CancellationToken);
+
+        var failure = await Should.ThrowAsync<ShardFailureException>(async () =>
+            await new HttpShardReadBinding(rig.Router).ReadAsync(rig.Registry, rig.Key(1), budget, budget.Token));
+
+        failure.Shard.ShouldBe(rig.Key(1).Shard);
+        failure.Reason.ShouldBe(expectedReason);
+        failure.InnerException.ShouldBeNull();
+        failure.Data.Count.ShouldBe(0);
+        failure.ToString().ShouldNotContain("synthetic-credential-only-detail");
+        budget.Checkpoint();
+        budget.BackendCalls.ShouldBe(0);
+        budget.ResponseBytes.ShouldBe(0);
+        rig.East.Requests.ShouldBeEmpty();
+        rig.West.Requests.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(ShardCredentialFailure.TokenUnavailable)]
+    [InlineData(ShardCredentialFailure.TimedOut)]
+    public async Task CredentialFailure_AfterCallerCancellation_PreservesTheCallerStop(ShardCredentialFailure credentialFailure)
+    {
+        await using var rig = new AdapterRig();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using RequestBudget budget = AdapterRig.Budget(token: caller.Token);
+        rig.Credentials.Acquire = async _ =>
+        {
+            await caller.CancelAsync();
+            throw new ShardCredentialException(credentialFailure);
+        };
+
+        var stop = await Should.ThrowAsync<OperationCanceledException>(async () =>
+            await new HttpShardReadBinding(rig.Router).ReadAsync(rig.Registry, rig.Key(), budget, budget.Token));
+
+        stop.CancellationToken.ShouldBe(caller.Token);
+        budget.BackendCalls.ShouldBe(0);
+        budget.ResponseBytes.ShouldBe(0);
+        rig.East.Requests.ShouldBeEmpty();
+        rig.West.Requests.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(ShardCredentialFailure.SecretUnavailable)]
+    [InlineData(ShardCredentialFailure.TimedOut)]
+    public async Task CredentialFailure_AfterRequestDeadline_PreservesTheDeadlineStop(ShardCredentialFailure credentialFailure)
+    {
+        await using var rig = new AdapterRig();
+        var clock = new RequestClock();
+        using var budget = new RequestBudget(new LimitOptions(), new TimeoutOptions { Request = TimeSpan.FromSeconds(30) },
+            1, clock, TestContext.Current.CancellationToken);
+        rig.Credentials.Acquire = _ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(30));
+            return ValueTask.FromException<string>(new ShardCredentialException(credentialFailure));
+        };
+
+        await Should.ThrowAsync<RequestDeadlineExceededException>(async () =>
+            await new HttpShardReadBinding(rig.Router).ReadAsync(rig.Registry, rig.Key(), budget, budget.Token));
+
+        budget.BackendCalls.ShouldBe(0);
+        budget.ResponseBytes.ShouldBe(0);
+        rig.East.Requests.ShouldBeEmpty();
+        rig.West.Requests.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(ShardCredentialFailure.TokenUnavailable)]
+    [InlineData(ShardCredentialFailure.TimedOut)]
+    public async Task CredentialFailure_AfterBudgetExhaustion_PreservesTheCostStop(ShardCredentialFailure credentialFailure)
+    {
+        await using var rig = new AdapterRig();
+        using RequestBudget budget = AdapterRig.Budget(bytes: 1, token: TestContext.Current.CancellationToken);
+        rig.Credentials.Acquire = _ =>
+        {
+            // Another operation sharing the request can exhaust its budget while credentials are being acquired.
+            Should.Throw<RequestTooCostlyException>(() => budget.OnResponseBytesConsumed(2));
+            return ValueTask.FromException<string>(new ShardCredentialException(credentialFailure));
+        };
+
+        var stop = await Should.ThrowAsync<RequestTooCostlyException>(async () =>
+            await new HttpShardReadBinding(rig.Router).ReadAsync(rig.Registry, rig.Key(), budget, budget.Token));
+
+        stop.Resource.ShouldBe(BudgetResource.ResponseBytes);
+        budget.BackendCalls.ShouldBe(0);
+        budget.ResponseBytes.ShouldBe(2);
+        rig.East.Requests.ShouldBeEmpty();
+        rig.West.Requests.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task CredentialProviderProgrammingException_PropagatesUnchanged()
+    {
+        await using var rig = new AdapterRig();
+        var expected = new InvalidOperationException("synthetic provider programming defect");
+        rig.Credentials.Acquire = _ => ValueTask.FromException<string>(expected);
+        using RequestBudget budget = AdapterRig.Budget(token: TestContext.Current.CancellationToken);
+
+        var failure = await Should.ThrowAsync<InvalidOperationException>(async () =>
+            await new HttpShardReadBinding(rig.Router).ReadAsync(rig.Registry, rig.Key(), budget, budget.Token));
+
+        failure.ShouldBeSameAs(expected);
+        budget.BackendCalls.ShouldBe(0);
+        budget.ResponseBytes.ShouldBe(0);
+        rig.East.Requests.ShouldBeEmpty();
         rig.West.Requests.ShouldBeEmpty();
     }
 
@@ -251,5 +372,15 @@ public sealed class HttpShardReadBindingTests
         rig.East.Requests.ShouldBeEmpty();
         rig.Credentials.Calls.ShouldBe(0);
         budget.BackendCalls.ShouldBe(0);
+    }
+
+    // Move elapsed request time independently of timer delivery, as when a credential error wins a timer race.
+    private sealed class RequestClock : TimeProvider
+    {
+        private long _timestamp;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _timestamp;
+        public void Advance(TimeSpan elapsed) => _timestamp += elapsed.Ticks;
     }
 }
