@@ -6,6 +6,7 @@ using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Ignixa.Federation.Tests.Integration.Adapters;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -14,8 +15,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// <summary>
 /// The real <c>Program</c> with <c>Federation:Backend:Mode=PrototypeCatalog</c> over two synthetic prototype owners. Program
 /// composes the whole backend from ordinary configuration; <see cref="Start"/> replaces only its router with the same
-/// transport built over the container's own registry, trusting just the loopback leaf and presenting a synthetic token, so
-/// nothing touches the OS trust store or an identity service.
+/// transport built over the container's own registry and the configured per-call deadline and response limit, trusting
+/// just the loopback leaf and presenting a synthetic token, so nothing touches the OS trust store or an identity service.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -130,7 +131,9 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     }
 
     // Only a router Program registered is replaced. The factory registration keeps one owner: the container creates the
-    // router once and disposes it with the host.
+    // router once and disposes it with the host. Its per-call deadline and response limit come from the host's own
+    // Federation:Timeouts:BackendCall and Federation:Limits:MaxResponseBytes (their defaults when unset), which Program's
+    // composition has already validated, so a test sets them as a deployment does.
     private void UseLoopbackRouter(IServiceCollection services)
     {
         if (!services.Any(d => d.ServiceType == typeof(MultiShardHttpClient)))
@@ -139,11 +142,16 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
         }
 
         services.RemoveAll<MultiShardHttpClient>();
-        services.AddSingleton(provider => PrototypeOwners.CreateRouter(
-            provider.GetRequiredService<ShardRegistry>(),
-            Credentials,
-            TimeSpan.FromSeconds(10),
-            64L << 20,
-            new ShardRequestLimits(WireLimit, WireLimit)));
+        services.AddSingleton(provider =>
+        {
+            var options = new FederationOptions();
+            provider.GetRequiredService<IConfiguration>().GetSection(FederationOptions.SectionName).Bind(options);
+            return PrototypeOwners.CreateRouter(
+                provider.GetRequiredService<ShardRegistry>(),
+                Credentials,
+                options.Timeouts.BackendCall,
+                options.Limits.MaxResponseBytes,
+                new ShardRequestLimits(WireLimit, WireLimit));
+        });
     }
 }
