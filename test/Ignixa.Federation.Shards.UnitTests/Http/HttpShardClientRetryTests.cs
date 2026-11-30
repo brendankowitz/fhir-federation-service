@@ -516,6 +516,37 @@ public sealed class HttpShardClientRetryTests
     }
 
     [Fact]
+    public async Task ARetryTheDeadlineRefusesBeforeItIsSent_IsNotCountedAgainstTheBackend()
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        var deadline = new ManualTimeProvider();
+        var backoff = new BackoffClock();
+        await using var shard = ShardHarness.Start(callTimeout: timeout, clock: backoff, deadlineClock: deadline);
+        shard.Server.Respond(ScriptedResponse.Json(shard.SarahPage()));
+        await Guard(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
+
+        // Each call is one real 503 and then a retry refused before the wire. Counted as failures, the two refusals would make
+        // four failures in five attempts and open the circuit; the two real 503s are only two in five, which leaves it closed.
+        for (int i = 0; i < 2; i++)
+        {
+            shard.Server.Respond(ScriptedResponse.Status(503, SecretBody));
+            backoff.Rearm();
+            Task<ShardPage> call = shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+            await backoff.Armed.WaitAsync(TimeSpan.FromSeconds(15), Ct);
+            deadline.AdvanceWithoutFiring(timeout);
+            backoff.Advance(ShardResilience.RetryDelay * 2);
+
+            ShardCallException failure = await Should.ThrowAsync<ShardCallException>(() => Guard(call));
+            failure.Failure.ShouldBe(ShardCallFailure.Timeout);
+        }
+
+        shard.Server.Respond(ScriptedResponse.Json(shard.SarahPage()));
+        await Guard(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
+
+        shard.Server.Requests.Count.ShouldBe(4);
+    }
+
+    [Fact]
     public async Task TheRetry_WaitsOutItsBackoffOnTheResilienceClock()
     {
         var clock = new BackoffClock();
@@ -563,9 +594,12 @@ public sealed class HttpShardClientRetryTests
     private sealed class BackoffClock : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
-        private readonly TaskCompletionSource _armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private TaskCompletionSource _armed = NewSignal();
 
         public Task Armed => _armed.Task;
+
+        /// <summary>Forgets an earlier arming, so <see cref="Armed"/> completes for the next timer a test is about to cause.</summary>
+        public void Rearm() => _armed = NewSignal();
 
         public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
 
@@ -577,5 +611,7 @@ public sealed class HttpShardClientRetryTests
         }
 
         public void Advance(TimeSpan by) => _clock.Advance(by);
+
+        private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

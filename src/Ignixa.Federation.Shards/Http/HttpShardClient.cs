@@ -796,13 +796,18 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                     message.Headers.Add(ShardRequestContext.CallerHeader, callerId);
                 }
 
+                // A token that arrived as the deadline passed, or after the caller gave up, is not sent. Refused here, outside the
+                // try below, a never-sent attempt ends as the untagged timeout the outer catch makes, which the breaker does not
+                // count. Nothing awaits between this gate and the meter's RecordSend in SendAsync.
+                ExpireIfElapsed();
+                deadline.Token.ThrowIfCancellationRequested();
                 try
                 {
-                    return await SendAsync(message, token, operation, interpret, callMeter, deadline, ExpireIfElapsed, witness, cancellationToken).ConfigureAwait(false);
+                    return await SendAsync(message, token, operation, interpret, callMeter, deadline, witness, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
-                    // The breaker sees this one as the backend's slowness; the same outcome without a tag is not counted.
+                    // From the send onward the deadline is the backend's slowness, which the breaker counts.
                     throw Failure(ShardCallFailure.Timeout, "The call did not complete within its deadline.", fault: ShardFault.TimedOut);
                 }
             }
@@ -919,7 +924,6 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         Func<ReadOnlyMemory<byte>, T> interpret,
         IShardTransferMeter? meter,
         CancellationTokenSource deadline,
-        Action expireIfElapsed,
         WireWitness? witness,
         CancellationToken cancellationToken)
     {
@@ -927,9 +931,6 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/fhir+json"));
         message.Headers.TryAddWithoutValidation("Prefer", "handling=strict");
 
-        // A token that arrived after the deadline, or after the caller gave up, is not used.
-        expireIfElapsed();
-        deadline.Token.ThrowIfCancellationRequested();
         try
         {
             meter?.RecordSend(_shard.Id);
