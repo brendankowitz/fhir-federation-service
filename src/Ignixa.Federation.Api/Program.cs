@@ -44,6 +44,7 @@ builder.Services.AddSingleton<IFederationSearchSpecification>(services =>
     return new FederationSearchSpecification(schema.Version, schema, definitions, CreateCompiler);
 });
 builder.AddPrimarySearch();
+builder.AddPrototypeCatalogBackend();
 
 WebApplication app = builder.Build();
 

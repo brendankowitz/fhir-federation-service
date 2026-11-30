@@ -12,8 +12,9 @@ namespace Ignixa.Federation.Api.Reads;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The host registers no implementation. With one registered and <c>Federation:ProxyReads</c> on, each published
-/// capability view determines which types the route serves, the statement advertises for <c>read</c>, and search links to.
+/// The host registers the HTTP implementation only for <c>Federation:Backend:Mode=PrototypeCatalog</c>. With one registered
+/// and <c>Federation:ProxyReads</c> on, each published capability view determines which types the route serves, the
+/// statement advertises for <c>read</c>, and search links to.
 /// </para>
 /// <para>
 /// <b>Input.</b> Only a validated <see cref="ShardRegistry"/> (the current tenant's), the validated
