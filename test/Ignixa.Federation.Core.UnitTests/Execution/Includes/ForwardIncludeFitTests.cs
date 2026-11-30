@@ -67,6 +67,33 @@ public sealed class ForwardIncludeFitTests
     }
 
     [Fact]
+    public async Task Owner_max_count_makes_the_full_id_search_fit_at_the_byte_ceiling()
+    {
+        var profile = new BackendProfile("NineRows", SupportsPostSearch: true, MaxCount: 9, NextLinkRedemption.RepostToSearch, null);
+        ShardRegistry registry = Registry(profile);
+        string[] ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        int ceiling = Encoding.UTF8.GetByteCount($"_id={string.Join(",", ids)}&_count=9");
+        var client = new FakeShardClient();
+        client.ServeIds(East);
+        var measured = new List<ShardSearchRequest>();
+        bool Fits(ShardSearchRequest request)
+        {
+            measured.Add(request);
+            return request.WireBytes(registry) <= ceiling;
+        }
+
+        await Resolver(client, registry, maxIncludesPerPage: 10, fits: Fits).ResolveAsync(
+            [.. ids.Select(id => Obs(id, $"Patient/{id}"))], ObservationSubject);
+
+        ShardSearchRequest checkedRequest = measured.ShouldHaveSingleItem();
+        checkedRequest.WireBytes(registry).ShouldBe(ceiling);
+        checkedRequest.PageSize.ShouldBe(9);
+        ShardSearchRequest submitted = client.Calls.ShouldHaveSingleItem().Search.ShouldNotBeNull();
+        submitted.PageSize.ShouldBe(9);
+        RequestedIds(submitted).ShouldBe(ids, ignoreOrder: true);
+    }
+
+    [Fact]
     public async Task Cancellation_during_measurement_precedes_a_size_refusal()
     {
         var client = new FakeShardClient();
