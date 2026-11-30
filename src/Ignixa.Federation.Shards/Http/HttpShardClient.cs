@@ -762,10 +762,23 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         WireWitness? witness,
         CancellationToken cancellationToken)
     {
+        long started = _deadlineClock.GetTimestamp();
         using var expiry = new CancellationTokenSource(_callTimeout, _deadlineClock);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, expiry.Token);
         IShardTransferMeter? callMeter = context.Meter ?? _meter;
         string? token = null;
+
+        // The expiry timer's callback runs on the thread pool and can be delivered after the deadline has really passed, so
+        // a token's cancelled state alone cannot say whether a credential or a send is still in time. Before either is
+        // used, the elapsed time decides, and an elapsed deadline is cancelled here so the usual outcome applies.
+        void ExpireIfElapsed()
+        {
+            if (_deadlineClock.GetElapsedTime(started) >= _callTimeout)
+            {
+                expiry.Cancel();
+            }
+        }
+
         try
         {
             async ValueTask<T> AttemptAsync(CancellationToken _)
@@ -774,7 +787,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                 // a slow provider is the breaker's attempt to wait for, not a way past it. A timeout or failure here is the
                 // credential's, not the backend's, so it carries no fault tag; the provider runs off this thread within a
                 // bounded number of slots, on a token of its own, and an abandoned acquisition is left to finish on its own.
-                token ??= await AcquireAsync(operation, deadline.Token, cancellationToken).ConfigureAwait(false);
+                token ??= await AcquireAsync(operation, ExpireIfElapsed, deadline.Token, cancellationToken).ConfigureAwait(false);
                 using HttpRequestMessage message = CreateMessage(method, uri, formBody);
                 if (context.CallerId is { } callerId)
                 {
@@ -783,7 +796,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
 
                 try
                 {
-                    return await SendAsync(message, token, operation, interpret, callMeter, deadline, witness, cancellationToken).ConfigureAwait(false);
+                    return await SendAsync(message, token, operation, interpret, callMeter, deadline, ExpireIfElapsed, witness, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
@@ -813,7 +826,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
     }
 
-    private async Task<string> AcquireAsync(Operation operation, CancellationToken deadline, CancellationToken cancellationToken)
+    private async Task<string> AcquireAsync(Operation operation, Action expireIfElapsed, CancellationToken deadline, CancellationToken cancellationToken)
     {
         string token;
         try
@@ -833,6 +846,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
 
         // A token that arrived as the deadline passed, or after the caller gave up, is not used. Checked here, outside the
         // send, so the timeout is the credential's and the breaker does not count it.
+        expireIfElapsed();
         deadline.ThrowIfCancellationRequested();
         if (!IsBearerToken(token))
         {
@@ -903,6 +917,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         Func<ReadOnlyMemory<byte>, T> interpret,
         IShardTransferMeter? meter,
         CancellationTokenSource deadline,
+        Action expireIfElapsed,
         WireWitness? witness,
         CancellationToken cancellationToken)
     {
@@ -911,6 +926,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         message.Headers.TryAddWithoutValidation("Prefer", "handling=strict");
 
         // A token that arrived after the deadline, or after the caller gave up, is not used.
+        expireIfElapsed();
         deadline.Token.ThrowIfCancellationRequested();
         try
         {

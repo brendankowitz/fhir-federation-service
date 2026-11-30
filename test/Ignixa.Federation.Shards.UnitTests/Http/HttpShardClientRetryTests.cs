@@ -495,6 +495,27 @@ public sealed class HttpShardClientRetryTests
     }
 
     [Fact]
+    public async Task TheDeadlineElapsingDuringTheBackoff_WhoseTimerIsUndelivered_SendsNoSecondRequest()
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        var deadline = new ManualTimeProvider();
+        var backoff = new BackoffClock();
+        await using var shard = ShardHarness.Start(callTimeout: timeout, clock: backoff, deadlineClock: deadline);
+        shard.Server.Respond(ScriptedResponse.Status(503, SecretBody), ScriptedResponse.Json(shard.SarahPage()));
+
+        Task<ShardPage> call = shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        await backoff.Armed.WaitAsync(TimeSpan.FromSeconds(15), Ct);
+        // The time has passed but the deadline's timer callback has not been delivered: only the elapsed time can refuse the retry.
+        deadline.AdvanceWithoutFiring(timeout);
+        backoff.Advance(ShardResilience.RetryDelay * 2);
+
+        ShardCallException failure = await Should.ThrowAsync<ShardCallException>(() => Guard(call));
+        failure.Failure.ShouldBe(ShardCallFailure.Timeout);
+        shard.Server.Requests.ShouldHaveSingleItem();
+        shard.Meter.Sends.ShouldHaveSingleItem();
+    }
+
+    [Fact]
     public async Task TheRetry_WaitsOutItsBackoffOnTheResilienceClock()
     {
         var clock = new BackoffClock();
