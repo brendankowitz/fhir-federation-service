@@ -10,8 +10,8 @@ Scenario (oracle case collision.tagged-union): Patient?name=Orchid&_count=1 agai
 whose two shards both hold Patient/dup must return two match entries, one per shard, with distinct
 fullUrls <east base>Patient/dup and <west base>Patient/dup.
 
-The federation does not serve search yet (the merged API answers 404), so today a live run ends in
-FAIL. That is the honest result.
+An unconfigured host answers search with 503, and no passing run against a configured, seeded
+federation has been captured, so a live run today ends in FAIL. That is the honest result.
 
 Run: python -B docs/guides/client-acceptance/collision_walkthrough.py --help
 Exit codes: 0 PASS, 1 FAIL, 2 usage error.
@@ -33,7 +33,7 @@ RESOURCE = "Patient/dup"
 SAMPLE_EXIT_CODES = {
     2: "usage error",
     3: "continuation expired (410): restart the search",
-    4: "federation or HTTP error (for example 404: the federation does not serve search)",
+    4: "federation or HTTP error (for example 503: search is not configured on the host)",
     5: "link outside the allowed scope, or the first match has no alternate link",
 }
 

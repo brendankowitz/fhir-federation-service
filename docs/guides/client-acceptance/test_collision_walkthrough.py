@@ -75,8 +75,8 @@ class JudgeTests(unittest.TestCase):
 
     # FAIL cases
 
-    def test_exit_4_with_empty_stdout_explains_the_404(self):
-        self.assertFailsWith(judge("", exit_code=4), "exit code 4: federation or HTTP error", "404: the federation does not serve search")
+    def test_exit_4_with_empty_stdout_explains_the_http_error(self):
+            self.assertFailsWith(judge("", exit_code=4), "exit code 4: federation or HTTP error", "503: search is not configured on the host")
 
     def test_other_documented_exit_codes_are_explained(self):
         self.assertFailsWith(judge("", exit_code=3), "exit code 3: continuation expired", "410")

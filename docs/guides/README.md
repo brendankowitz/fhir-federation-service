@@ -1,12 +1,8 @@
 # Guides
 
-One guide is written. The others are planned.
+- [Run and operate the gateway](../site/operator.md)
+- [Build a client against the federation](client-developer-guide.md)
+- [Understand the search support matrix](../site/status.md)
+- [Caller correlation](CallerCorrelation.md)
 
-| Guide | Audience | Status |
-|---|---|---|
-| [Developer guide: build a client against the federation](client-developer-guide.md) | Client developers | Written; live search not available yet |
-| Run the federation locally | Contributors | Planned |
-| Add a backend profile | Contributors | Planned |
-| Operate the federation | Operators | Planned |
-
-For build and test commands today, see [AGENTS.md](../../AGENTS.md). For Docker, see [deploy/README.md](../../deploy/README.md).
+The [published documentation](https://brendankowitz.github.io/fhir-federation-service/) includes generated configuration and shard API references alongside these guides.
