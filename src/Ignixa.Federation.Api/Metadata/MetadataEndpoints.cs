@@ -116,15 +116,12 @@ internal static class MetadataEndpoints
         json.WriteEndObject();
         json.WriteEndArray();
 
-        if (executesReverseIncludes && resource.SearchRevIncludes.Count != 0)
+        // FHIR R4 orders CapabilityStatement.rest.resource as interaction, searchInclude, searchRevInclude, searchParam. The
+        // explicit values are exactly those the planner admits, which the route executes; forward includes need no resolver.
+        WriteStrings(json, "searchInclude", resource.SearchIncludes);
+        if (executesReverseIncludes)
         {
-            json.WriteStartArray("searchRevInclude");
-            foreach (string value in resource.SearchRevIncludes)
-            {
-                json.WriteStringValue(value);
-            }
-
-            json.WriteEndArray();
+            WriteStrings(json, "searchRevInclude", resource.SearchRevIncludes);
         }
 
         if (resource.Parameters.Count != 0)
@@ -143,6 +140,22 @@ internal static class MetadataEndpoints
         }
 
         json.WriteEndObject();
+    }
+
+    private static void WriteStrings(Utf8JsonWriter json, string name, IReadOnlyList<string> values)
+    {
+        if (values.Count == 0)
+        {
+            return;
+        }
+
+        json.WriteStartArray(name);
+        foreach (string value in values)
+        {
+            json.WriteStringValue(value);
+        }
+
+        json.WriteEndArray();
     }
 
     private static string ParameterTypeCode(SearchParamType type) => type switch

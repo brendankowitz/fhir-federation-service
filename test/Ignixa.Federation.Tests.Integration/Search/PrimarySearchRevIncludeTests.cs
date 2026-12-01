@@ -146,7 +146,6 @@ public sealed class PrimarySearchRevIncludeTests
     [InlineData("count zero")]
     [InlineData("summary count")]
     [InlineData("sort")]
-    [InlineData("true include")]
     [InlineData("reverse chain")]
     [InlineData("forward chain")]
     public async Task OnlyTheOrdinaryUnsortedPagedShapeIsAdmitted(string shape)
@@ -174,11 +173,6 @@ public sealed class PrimarySearchRevIncludeTests
                     // Every owner certifies a stable _lastUpdated order, so the planner admits the sort and the host decides.
                     s.Capabilities = SearchWorld.Capabilities(revInclude: true, registry: SearchWorld.SortableRegistry);
                     query = Paged + "&_sort=_lastUpdated";
-                    break;
-                case "true include":
-                    s.Capabilities = SearchWorld.Capabilities(revInclude: true, organizationInclude: true);
-                    s.Settings[$"Federation:Host:Roles:{SearchWorld.ReaderRole}:2"] = "Organization";
-                    query = Paged + "&_include=Patient:organization";
                     break;
                 case "reverse chain":
                     s.Capabilities = SearchWorld.Capabilities(revInclude: true, reverseChain: true, exactCountShapes: ["Patient?", "Patient?_id=,"]);
