@@ -56,10 +56,11 @@ Choose recovery from status **and operation**, not by matching diagnostics strin
 | Redirect, malformed success body, or non-FHIR error body | Do not follow a redirect or parse arbitrary text as a Bundle. Preserve status when available; do not log the raw body. |
 
 The gateway returns a local FHIR `OperationOutcome` for recognized unsupported interactions: `405` for writes
-such as create, update, patch and delete, and `501` for system or shard-scoped search, history, vread, and `$`
-operations. For batch and transaction, it returns `501` to an unqualified base `POST` with
-`application/fhir+json` unless `Content-Length` is zero. It does not read the body. An unrelated URL or
-method can still get a framework `404` or `405` without a FHIR body.
+such as create, update, patch and delete, and `501` for shard-scoped search, history, vread, and `$`
+operations. For system-level search, `GET [base]?_type=…` and `POST [base]/_search` return `501`; a base
+GET without `_type` returns an empty `404`. For batch and transaction, an unqualified base `POST` with
+`application/fhir+json` returns `501` unless `Content-Length` is zero. The gateway does not read the body.
+An unrelated URL or method can still get a framework `404` or `405` without a FHIR body.
 
 ## Translate failures for a CLI or library caller
 
