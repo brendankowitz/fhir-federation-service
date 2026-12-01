@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using Ignixa.Abstractions;
+using Ignixa.Federation.Api;
 using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
@@ -48,13 +49,16 @@ builder.AddPrototypeCatalogBackend();
 
 WebApplication app = builder.Build();
 
+// Refusals answer from the request line, ahead of routing, so they leave every other path to the routes below.
+app.UseUnsupportedInteractions();
+
 var live = new HealthCheckOptions { Predicate = _ => false };
 var ready = new HealthCheckOptions { Predicate = c => c.Tags.Contains("ready") };
 if (app.Services.GetService<SearchHostSettings>() is not null)
 {
     // Health must not enter bearer authentication, even when the probe sends a bearer token.
-    app.UseHealthChecks("/health/live", live);
-    app.UseHealthChecks("/health/ready", ready);
+    app.UseHealthChecks(HealthPaths.Live, live);
+    app.UseHealthChecks(HealthPaths.Ready, ready);
 
     app.UseRouting();
     app.UsePrimarySearchBudget();
@@ -62,8 +66,8 @@ if (app.Services.GetService<SearchHostSettings>() is not null)
 }
 else
 {
-    app.MapHealthChecks("/health/live", live);
-    app.MapHealthChecks("/health/ready", ready);
+    app.MapHealthChecks(HealthPaths.Live, live);
+    app.MapHealthChecks(HealthPaths.Ready, ready);
 }
 
 app.MapPrimarySearch();
