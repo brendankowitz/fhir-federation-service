@@ -62,7 +62,9 @@ Omit `Federation:Continuations:Redis` for inline-only paging: no store or Redis 
 
 These are the only accepted keys in the section. Set `Host` to one DNS name or IP address, not a connection string. `Port` is optional (default **6380**). `PasswordEnvironmentVariable` names a variable containing the nonblank password for Redis's `default` user; there is no username setting. The gateway reads the password at startup. To rotate it, have Redis accept both passwords if supported, update the injected secret, then restart replicas one at a time. Verify each replica is ready before admitting traffic to it; retire the old password on Redis only after all replicas are ready with the new one. If the passwords cannot overlap, schedule maintenance to change both sides together. Do not print the environment to verify rotation. [Startup binding][stock-redis].
 
-Use a **Redis 7+ standalone, unreplicated primary**. The gateway connects over TLS using OS certificate trust and online revocation checking according to platform behavior. The certificate's subject alternative name must match the configured DNS name or IP address. Ensure the gateway can reach issuer revocation services when the platform requires them. [TLS connection][redis-tls].
+Use a **Redis 7+ standalone, unreplicated primary**. The stock gateway presents no client certificate, so an endpoint that requires mutual TLS (mTLS) is incompatible. The gateway validates the server certificate chain against OS trust and checks that the certificate's subject alternative name matches the configured DNS name or IP address. It requests online revocation checking; behavior depends on the platform and issuer.
+
+Before authenticating to Redis, the gateway sends an unauthenticated `PING` over TLS and requires the Redis error `NOAUTH Authentication required.` in reply. A single two-second deadline covers the TLS handshake, the `PING` write and the reply read together. It starts after the socket connects; it is not a general connection timeout or a separate allowance for each step. [TLS connection][redis-tls].
 
 The `default` user must be allowed to run the adapter's scripts, including their `INFO` checks for server version and replication state, and their key operations in database 0. Cluster, Sentinel, replicas and failover are not supported topologies. [Server checks][redis-guard] · [adapter constraints][redis-tests].
 
@@ -76,7 +78,9 @@ The `default` user must be allowed to run the adapter's scripts, including their
 2. Pin a first-page GET to A. Use an admitted multi-shard search with more matches than fit on one page and enough replay streams to exceed the inline budget. In the client, parse the Bundle's `next` URL **in memory** and assert that its `ct` value starts with `r1.`. Record only pass/fail. A successful page with an inline link does not exercise Redis: increase the synthetic fan-out and repeat. Obtain a second confirmed reference from a form `POST …/_search` on A.
 3. Stop A. Route each unchanged next URL to B through the test ingress, using an authenticated **GET** with the same caller in both cases. Assert a 200 Bundle with the expected next synthetic matches, not a repeat of page one. Record replica labels, status and assertion results only; never record a link, token, payload or secret.
 
-This check was observed with two gateways and 50 synthetic shards, including replay after the issuer exited. A separate outage/recovery observation saw readiness change with Redis availability. Neither observation establishes Redis durability or failover support.
+A coordinator ran this demonstration outside the repository with two gateways and 50 synthetic owners. Both GET and form POST references replayed after the issuing gateway exited. A separate outage/recovery observation saw readiness change with Redis availability. These observations do not establish deployability, high availability, durability or failover support.
+
+The [committed interoperability fixture][redis-interop] is a separate, opt-in single-gateway test. It uses a loopback Redis process and trusts its self-signed server certificate directly. It exercises authentication failures and readiness loss and recovery, not cross-gateway replay or issuer-specific revocation behavior.
 
 ## Triage a failed next GET
 
@@ -109,4 +113,5 @@ This check was observed with two gateways and 50 synthetic shards, including rep
 [redis-tests]: ../../test/Ignixa.Federation.Tests.Integration/Continuations/RedisContinuationCache.md
 [stock-redis]: ../../src/Ignixa.Federation.Api/Continuations/StockRedisContinuations.cs
 [redis-tls]: ../../src/Ignixa.Federation.Api/Continuations/StockRedisTlsEndpoint.cs
+[redis-interop]: ../../test/Ignixa.Federation.Tests.Integration/Continuations/StockRedisInteropTests.cs
 [redis-guard]: ../../src/Ignixa.Federation.Api/Continuations/StockRedisDatabase.cs
