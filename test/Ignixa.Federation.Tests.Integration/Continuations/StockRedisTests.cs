@@ -91,7 +91,14 @@ public sealed class StockRedisTests
             IContinuationCache cache = host.Services.GetRequiredService<IContinuationCache>();
             cache.ShouldBeOfType<RedisContinuationCache>();
             await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("private-key", token), credential);
-            listener.Pending().ShouldBeTrue();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            using TcpClient peer = await listener.AcceptTcpClientAsync(deadline.Token);
+            // Inspect only the TLS handshake record prefix; never include wire bytes in assertion output.
+            byte[] prefix = new byte[2];
+            await peer.GetStream().ReadExactlyAsync(prefix, deadline.Token);
+            bool startsTlsHandshake = prefix[0] == 0x16 && prefix[1] == 0x03;
+            startsTlsHandshake.ShouldBeTrue("The stock Redis client must start with a TLS handshake record.");
         }
         finally
         {
