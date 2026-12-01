@@ -96,11 +96,14 @@ public sealed class CatalogBackendHostTests
         var evidence = new CapabilityPublicationWorkerTests.ProofEvidence();
         var clock = new CapabilityPublicationWorkerTests.StepClock(due => due == OneSecond);
         int seedResolutions = 0;
-        using SearchHost host = SearchHost.Start(setup =>
+
+        // Program composes the real backend over the rig's prototype rows; the scripted source and transport registered
+        // after it take precedence, and admitted views use the registry those rows configure.
+        await using var rig = new CatalogBackendRig();
+        SearchCapabilities Admitted() => SearchWorld.Capabilities(registry: rig.Registry);
+        using SearchHost host = rig.Start(setup =>
         {
-            setup.Settings[ModeKey] = PrototypeCatalog;
-            setup.Capabilities = null;
-            setup.WaitForReadiness = false;
+            setup.RegisterTransport = true;
             setup.Time = clock;
             setup.ConfigureServices = services =>
             {
@@ -121,7 +124,7 @@ public sealed class CatalogBackendHostTests
             seedResolutions.ShouldBe(0);
 
             // An admission warms the host; the worker then waits its fixed one-second cadence on the injected clock.
-            first.Release(evidence.Admit(SearchWorld.Capabilities()));
+            first.Release(evidence.Admit(Admitted()));
             CapabilityPublicationWorkerTests.StepTimer wait = await clock.NextWaitAsync();
             wait.Due.ShouldBe(OneSecond);
             await host.WaitForReadinessAsync();
@@ -143,7 +146,7 @@ public sealed class CatalogBackendHostTests
             wait.Due.ShouldBe(OneSecond);
             await AssertColdAsync(host);
             wait.Fire();
-            (await source.NextAsync()).Release(evidence.Admit(SearchWorld.Capabilities()));
+            (await source.NextAsync()).Release(evidence.Admit(Admitted()));
             await clock.NextWaitAsync();
             await host.WaitForReadinessAsync();
             (await host.GetAsync(Query)).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -284,6 +287,7 @@ public sealed class CatalogBackendHostTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
         return builder.AddPrimarySearch();
     }
 

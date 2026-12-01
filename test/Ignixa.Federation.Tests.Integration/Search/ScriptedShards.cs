@@ -33,6 +33,12 @@ internal sealed class ScriptedShards : IShardClientFactory
     /// <summary>Gets or sets the shard whose calls fail with a transport error.</summary>
     public string? FailingShard { get; set; }
 
+    /// <summary>
+    /// Gets or sets the exception a shard's call throws once charged, in place of its answer, such as a real transport
+    /// failure; <see langword="null"/> from it answers normally.
+    /// </summary>
+    public Func<ShardId, Exception?>? Fault { get; set; }
+
     /// <summary>Gets or sets the shard whose calls return an entry of the wrong type.</summary>
     public string? MalformedShard { get; set; }
 
@@ -158,6 +164,11 @@ internal sealed class ScriptedShards : IShardClientFactory
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (script.Fault?.Invoke(shard) is { } fault)
+            {
+                throw fault;
+            }
+
             if (shard.Value == script.FailingShard)
             {
                 throw new HttpRequestException("scripted transport failure at https://fhir-west.example.org/secret-path");
