@@ -155,6 +155,26 @@ public sealed class ForwardIncludeStageTests
     }
 
     [Fact]
+    public async Task AMissingVersionedTargetIsAskedForIncludesNothingAndTheWarningDoesNotClaimResolution()
+    {
+        var shards = new ForwardIncludeShards();
+        ForwardIncludeStage stage = Stage("_include=Patient:organization", "Patient", "Organization");
+
+        ForwardIncludePage page = await ResolveAsync(stage, shards, [Match("east", "p1", Org("Organization/missing/_history/2"))]);
+
+        shards.Calls.ShouldBe(["east Organization?_id=missing"]);
+        page.Includes.ShouldBeEmpty();
+        Same(page.Outcomes.ShouldHaveSingleItem(), IncludeOutcomes.VersionedReference);
+        using JsonDocument outcome = JsonDocument.Parse(page.Outcomes[0]);
+        JsonElement issue = outcome.RootElement.GetProperty("issue").EnumerateArray().Single();
+        issue.GetProperty("severity").GetString().ShouldBe("warning");
+        issue.GetProperty("code").GetString().ShouldBe("not-supported");
+        string diagnostics = issue.GetProperty("diagnostics").GetString().ShouldNotBeNull();
+        diagnostics.ShouldBe("Historical versions are not fetched. If the target is included, its current version is used.");
+        diagnostics.ShouldNotContain("resolved");
+    }
+
+    [Fact]
     public async Task ExactlyFillingTheCapIsNotIncomplete()
     {
         var shards = new ForwardIncludeShards();
