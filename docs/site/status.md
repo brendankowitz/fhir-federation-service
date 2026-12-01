@@ -6,9 +6,9 @@ sidebar_position: 4
 
 # Search support
 
-**A valid FHIR search is not necessarily an executable gateway search.** The [planner] validates the request against a particular capability view. The [HTTP dispatcher] then chooses an execution path. The matrix below describes that second step on a **configured, ready host** with the required permissions. It does not mean the stock container can connect to a FHIR server.
+**A valid FHIR search is not necessarily an executable gateway search.** The [planner] validates the request against a particular capability view. The [HTTP dispatcher] then chooses an execution path. The matrix below describes that second step on a **configured, ready host** with the required permissions. It does not mean the stock container can serve every row against a FHIR server.
 
-[PR #17](https://github.com/brendankowitz/fhir-federation-service/pull/17) supplied the API in this checkout. Integration tests compose it with a capability view and scripted shards. The stock executable does not register the production shard transport or admission source. The verified HTTPS backend proposed in [PR #19](https://github.com/brendankowitz/fhir-federation-service/pull/19) is not part of this baseline. See [Operate a gateway](operator.md) for the difference between an unconfigured, cold, and ready host, and [Configuration](https://brendankowitz.github.io/fhir-federation-service/configuration/) for option defaults.
+[PR #17](https://github.com/brendankowitz/fhir-federation-service/pull/17) supplied the API in this checkout. Integration tests compose it with a capability view and scripted shards. The verified HTTPS shard backend from [PR #19](https://github.com/brendankowitz/fhir-federation-service/pull/19) is merged, but the stock executable registers it, with its admission source, only under explicit `Federation:Backend:Mode=PrototypeCatalog`. That opt-in admits owners only against two pinned [prototype profiles][prototype], which allow Patient `_id` and `given` search plus qualified Patient read. Its evidence is offline integration tests with synthetic loopback owners, not a production certification. [Catalog backend][catalog-backend] · [Catalog backend tests][catalog-tests]. See [Operate a gateway](operator.md) for the difference between an unconfigured, cold, and ready host, and [Configuration](https://brendankowitz.github.io/fhir-federation-service/configuration/) for option defaults.
 
 ## What can run through the API?
 
@@ -65,3 +65,6 @@ Two shards' `Patient/42` entries are distinct: `entry.fullUrl` points to the act
 [metadata]: ../../src/Ignixa.Federation.Api/Metadata/MetadataEndpoints.cs
 [responses]: ../../test/Ignixa.Federation.Tests.Integration/Responses/SearchsetResponseTests.cs
 [reads]: ../../test/Ignixa.Federation.Tests.Integration/Reads/ProxiedReadRouteTests.cs
+[prototype]: ../../src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeBackendCatalog.cs
+[catalog-backend]: ../../src/Ignixa.Federation.Api/Search/PrototypeCatalogBackendExtensions.cs
+[catalog-tests]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrototypeCatalogBackendTests.cs

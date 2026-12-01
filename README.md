@@ -15,7 +15,7 @@
 
 ---
 
-> **Project status.** Core search planning and execution components are implemented and covered by scripted unit tests. The authenticated search API has merged ([#17](https://github.com/brendankowitz/fhir-federation-service/pull/17)); the verified HTTPS shard backend remains in review ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)). The earlier scaffold served health checks only. The merged API needs host configuration, a capability view, and a request-metered shard client to serve searches; the stock host does not supply a production shard transport. This is early implementation work, not a production-ready release. The [design spec](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md) defines intended behavior; the [status table](#project-status-by-capability) distinguishes implemented, in-review, and planned work.
+> **Project status.** Core search planning and execution components are implemented and covered by scripted unit tests. The authenticated search API ([#17](https://github.com/brendankowitz/fhir-federation-service/pull/17)) and the verified HTTPS shard backend ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)) have merged. The earlier scaffold served health checks only. The merged API needs host configuration, a capability view, and a request-metered shard client to serve searches. The stock host composes the shard backend and its admission source only when `Federation:Backend:Mode=PrototypeCatalog` is set, and admits only owners that match one of its pinned prototype profiles; offline integration tests with synthetic loopback owners cover that path, not live shards. This is early implementation work, not a production-ready release. The [design spec](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md) defines intended behavior; the [status table](#project-status-by-capability) distinguishes implemented and planned work.
 
 ---
 
@@ -25,7 +25,7 @@ Ignixa Federation is being built to present N FHIR R4 servers, called shards, as
 
 Large datasets outgrow a single FHIR server and its single write primary. Splitting the data across servers fixes the storage limit but leaves every client to query each server and combine the results. The federation does that work once, in one place, with defined behaviour for paging, ordering, and failure.
 
-The v1 service is designed to be read-only: it will never write to a shard, and a request it cannot answer completely will fail rather than return a partial Bundle. End-to-end behavior with live shards still depends on the backend integration.
+The v1 service is designed to be read-only: it will never write to a shard, and a request it cannot answer completely will fail rather than return a partial Bundle. End-to-end behavior with live shards has not been verified; the opt-in shard backend is tested offline with synthetic owners.
 
 ![Conceptual federated search: a client queries a gateway that fans out to independent FHIR servers and merges their results](assets/architecture/fhir-federated-querying-at-scale.svg)
 
@@ -33,7 +33,7 @@ This diagram illustrates the target search design. An entry's `fullUrl` identifi
 
 ## ✨ Key Features
 
-The components below describe what is implemented in Core and what remains in review or planned. Core tests use scripted shard clients; they do not prove that the current API runs these behaviors end to end. See the [status table](#project-status-by-capability).
+The components below describe what is implemented in Core and the API. Core tests use scripted shard clients; they do not prove that the current API runs these behaviors end to end. See the [status table](#project-status-by-capability).
 
 ### Implemented in Core
 
@@ -46,12 +46,9 @@ The API uses some Core capabilities, but does not directly call `ForwardChainRes
 ### Implemented in the API
 
 * Authenticated read-only FHIR R4 search routes, `/metadata`, and inline HTTP continuations ([#17](https://github.com/brendankowitz/fhir-federation-service/pull/17)). Redis continuation storage is a separate component; HTTP paging does not use it.
+* Verified HTTPS shard access and shard configuration ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)). The stock host composes it only when `Federation:Backend:Mode=PrototypeCatalog` is set, for owners that pass admission against its pinned prototype profiles.
 
-### In review
-
-* Verified HTTPS shard access and shard configuration ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)).
-
-FHIR R4 is the only certified release today. The VP1 follow-up will make search version-provider based, selected by `Federation:Version`.
+FHIR R4 is the only certified release today. `Federation:Version` selects the release through a version-neutral search specification ([#22](https://github.com/brendankowitz/fhir-federation-service/pull/22)); it defaults to `R4`, and an uncertified value fails startup.
 
 ## Project status by capability
 
@@ -65,24 +62,24 @@ FHIR R4 is the only certified release today. The VP1 follow-up will make search 
 | 🧭 Sorted `_lastUpdated` page executor | Done ([#16](https://github.com/brendankowitz/fhir-federation-service/pull/16)) | [§7.3](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#73-merge-sorted) |
 | 🧭 Exact federated count execution | Done ([#14](https://github.com/brendankowitz/fhir-federation-service/pull/14)) | [§7.1](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#71-primary-search-and-emission-order), [§7.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#72-count-only) |
 | 🛡️ Authenticated FHIR R4 search API, `/metadata`, and inline HTTP continuations; separate Redis continuation component | Done ([#17](https://github.com/brendankowitz/fhir-federation-service/pull/17)); Redis is not wired to HTTP paging | [§5](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#5-request-surface), [§7.4](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#74-continuation-tokens), [§9](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#9-capabilities), [§10](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#10-security) |
-| 🛡️ Verified HTTPS shard backend and configuration | In review ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)) | [§6.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#62-backend-strictness-fail-closed-on-dropped-filters), [§9.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#92-backend-profiles), [§10.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#102-backend-credentials) |
+| 🛡️ Verified HTTPS shard backend and configuration | Done ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)); the stock host composes it only in opt-in `PrototypeCatalog` mode; offline tests with synthetic owners only | [§6.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#62-backend-strictness-fail-closed-on-dropped-filters), [§9.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#92-backend-profiles), [§10.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#102-backend-credentials) |
 | 💻 Sample client | Done ([#8](https://github.com/brendankowitz/fhir-federation-service/pull/8)); scripted tests only | [samples/README.md](samples/README.md) |
 | 🧪 Live backend compatibility and differential federation tests | Planned | [§15](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#15-testing) |
 | 🧪 Load tests at 16 and 50 shards | Planned | [§3](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#3-constraints), [§15](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#15-testing) |
-| 🔎 Search version-provider selection via `Federation:Version` (VP1) | Planned | [§17](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#17-left-to-the-builder) |
+| 🔎 Search version-provider selection via `Federation:Version` (VP1) | Done ([#22](https://github.com/brendankowitz/fhir-federation-service/pull/22)); R4 is the only certified release | [§17](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#17-left-to-the-builder) |
 | 🚧 Write placement, import/export, and shard rebalancing | Proposed for vNext; not implemented | [Write placement](docs/vnext/write-placement.md), [Import and export](docs/vnext/import-export.md), [vNext overview](docs/vnext/README.md) |
 
 ## Architecture
 
-`Core` contains the domain contracts, planner, and execution components, with no HTTP code. The merged `Api` maps search and metadata routes, but needs a capability view and shard client factory supplied by the host. The verified HTTP client remains in review. The diagram below depicts the **earlier health-only scaffold**: its references to `main` and an unwired search path describe that older snapshot, not the merged API.
+`Core` contains the domain contracts, planner, and execution components, with no HTTP code. The merged `Api` maps search and metadata routes, but needs a capability view and shard client factory. `Shards` contains the verified HTTPS shard backend; the stock host composes it to supply both only when `Federation:Backend:Mode=PrototypeCatalog` is set. Otherwise a custom host must supply them.
 
 ```mermaid
 flowchart LR
-  Client[Client] --> Api[Api host: health endpoints only]
+  Client[Client] --> Api[Api host: search, metadata, health]
   Core[Core planner and execution components]
-  Api -. search not wired on main .-> Core
+  Api --> Core
   Core --> Contract[IShardClient contract]
-  Contract -. HTTPS implementation in review .-> Shards[Shard client: #19]
+  Contract -. PrototypeCatalog mode only .-> Shards[Verified HTTPS shard backend]
   Shards -.-> ShardA[(Shard A FHIR server)]
   Shards -.-> ShardB[(Shard B FHIR server)]
   Client -. follows fullUrl .-> ShardA
@@ -146,7 +143,7 @@ curl http://localhost:5201/health/live
 curl http://localhost:5201/health/ready
 ```
 
-The sample client builds with the solution. Print its usage with `dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --help`; its tests run with `dotnet test --project test/Ignixa.Federation.SampleClient.UnitTests/Ignixa.Federation.SampleClient.UnitTests.csproj -c Release`. A live federation requires the host bindings and a shard transport; the stock host does not provide a production transport. See [samples/README.md](samples/README.md).
+The sample client builds with the solution. Print its usage with `dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --help`; its tests run with `dotnet test --project test/Ignixa.Federation.SampleClient.UnitTests/Ignixa.Federation.SampleClient.UnitTests.csproj -c Release`. A live federation requires the host bindings and a shard transport; the stock host provides them only in opt-in `Federation:Backend:Mode=PrototypeCatalog` mode, against pinned prototype profiles. See [samples/README.md](samples/README.md).
 
 Docker instructions are in [deploy/README.md](deploy/README.md).
 
@@ -156,6 +153,7 @@ The `Federation` section describes the shard registry and query policy through `
 
 ```text
 Federation:
+  Version
   Shards[]: Id, Alias, BaseUrl, Profile, Auth, LinkBaseAliases[]
     Auth: Type, Resource, ClientId, TenantId, SecretName
   ProxyReads
@@ -167,7 +165,7 @@ Federation:
   Tokens: MaxInlineTokenBytes, SlidingLifetime, AbsoluteLifetime
 ```
 
-`Auth.Type` supports `ManagedIdentity` and `ClientCredentials`; `SecretName` points to an externally held secret, never a secret value. Defaults and validation are defined in the Core options types. `Federation:Version` is not currently an option; it is planned for VP1.
+`Auth.Type` supports `ManagedIdentity` and `ClientCredentials`; `SecretName` points to an externally held secret, never a secret value. Defaults and validation are defined in the Core options types. `Federation:Version` selects the FHIR release; it defaults to `R4`, the only certified value, and any other value fails startup.
 
 For example, the following two-owner registry and policy section is accepted by the Core options validator when the `MicrosoftFhirServer` profile is supplied:
 
@@ -190,7 +188,7 @@ For example, the following two-owner registry and policy section is accepted by 
 }
 ```
 
-The hostnames and token audiences are placeholders, not runnable endpoints. The passthrough paths are illustrative operator assertions that those references are shard-local; use them only when that is true. This section alone is not enough to serve searches: the merged API also needs `Federation:Host` settings, a capability view, and a request-metered shard client factory. The earlier health-only scaffold does not expose a search endpoint.
+The hostnames and token audiences are placeholders, not runnable endpoints. The passthrough paths are illustrative operator assertions that those references are shard-local; use them only when that is true. This section alone is not enough to serve searches: the merged API also needs `Federation:Host` settings, a capability view, and a request-metered shard client factory. A custom host can supply the last two, or `Federation:Backend:Mode=PrototypeCatalog` composes them from this section; that mode also needs per-shard `WireLimits`, mounted secret files for client credentials, and a pinned prototype `Profile` (`MicrosoftFhirServer` above is not one). See [binding](docs/site/binding.md). The earlier health-only scaffold does not expose a search endpoint.
 
 ## Repository layout
 
@@ -203,7 +201,7 @@ samples/
   Ignixa.Federation.SampleClient/   Standalone wire-contract client
 src/
   Ignixa.Federation.Core/     Domain logic, no HTTP or hosting
-  Ignixa.Federation.Shards/   Backend transport (HTTPS implementation in review)
+  Ignixa.Federation.Shards/   Backend transport (verified HTTPS shard backend)
   Ignixa.Federation.Api/      ASP.NET Core host (search and health endpoints)
 test/
   Ignixa.Federation.Core.UnitTests/

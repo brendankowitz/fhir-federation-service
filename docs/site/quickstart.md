@@ -37,7 +37,7 @@ If the first request cannot connect, inspect `docker compose -f deploy/compose.y
 
 ## 3. Verify the next state without connecting a shard
 
-Run the [configured-container example](deployment.md). With a complete `Federation:Host` section but no current view, expect **live 200, ready 503, metadata 503**. A partial section can fail startup instead. Do not enable `PrototypeCatalog` to fix readiness: without the admission service the stock executable cannot start in that mode. [Cold-host tests][cold] · [Catalog startup tests][catalog].
+Run the [configured-container example](deployment.md). With a complete `Federation:Host` section but no current view, expect **live 200, ready 503, metadata 503**. A partial section can fail startup instead. Do not enable `PrototypeCatalog` to fix readiness: that mode connects to the configured shards, needs valid shard settings and credentials, and stays cold until every owner passes admission against a pinned prototype profile. [Cold-host tests][cold] · [Catalog startup tests][catalog] · [Catalog backend tests][catalog-backend].
 
 To exercise a **successful search** in this checkout without mistaking a test double for a production backend, run the [primary search integration tests][search] with the [repository test runner][run]:
 
@@ -54,4 +54,5 @@ dotnet test --project test/Ignixa.Federation.Tests.Integration/Ignixa.Federation
 [metadata]: ../../src/Ignixa.Federation.Api/Metadata/MetadataEndpoints.cs
 [cold]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchColdHostTests.cs
 [catalog]: ../../test/Ignixa.Federation.Tests.Integration/Search/CatalogBackendHostTests.cs
+[catalog-backend]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrototypeCatalogBackendTests.cs
 [search]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchTests.cs
