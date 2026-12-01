@@ -48,7 +48,7 @@ Choose recovery from status **and operation**, not by matching diagnostics strin
 | --- | --- |
 | `400` invalid, not supported, or too costly | Correct or narrow the request. For an ambiguous bare read, use an entry's offered [read route](client-reads.md). |
 | `401` / `403` | On `401`, check token validity and audience. On `403`, check the role's type grants, SMART scopes, or caller binding on a continuation. Replaying the unchanged request does not grant access. |
-| `405` with a FHIR `not-supported` issue | The gateway is read-only. Use an offered read or search interaction; `Allow` lists the methods accepted on the path. |
+| `405` with a FHIR `not-supported` issue | The gateway is read-only. `Allow` lists methods for the path, but even a listed method can return `501`. Choose a supported read or search interaction. |
 | `410` | On a continuation, restart from the [original parameters](client-paging.md). On a qualified read, the resource was deleted. |
 | `413` / `414` / `415` | Reduce body or query size, or correct the media type. A form search is UTF-8; JSON is not a form body. |
 | `501` with a FHIR `not-supported` issue | Check the [support matrix](status.md). Choose a supported query or read route rather than retrying the same unsupported interaction. |

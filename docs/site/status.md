@@ -38,7 +38,7 @@ Examples assume the named types, parameters and reference paths are admitted. â€
 
 These refusals use `application/fhir+json` and issue code `not-supported`. Unrelated URLs and other methods can still receive a framework 404 or 405 without a FHIR body. See [client error handling](client-errors.md).
 
-For an authenticated search on a warm host, **400 `not-supported`** can mean the planner lacks proof for that parameter or shape. **501 `not-supported`** means the plan is valid but the host has no execution path for it. A **503** before planning can instead mean the generation or signing keys are unavailable. Narrowing the query will not fix a cold host.
+For an authenticated type search on a warm host, **400 `not-supported`** can mean the planner lacks proof for that parameter or shape. A **501 `not-supported`** from the type-search handler means the plan is valid but the host has no execution path for it. The local interaction refusals above do not reach the planner. A **503** before planning can instead mean the generation or signing keys are unavailable. Narrowing the query will not fix a cold host.
 
 ## Discovery, reads and identity
 
