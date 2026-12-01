@@ -5,6 +5,7 @@ using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Tests.Integration.Budgets;
 using Ignixa.Specification.ValueSets.Normative;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
@@ -94,6 +95,52 @@ public sealed class RevIncludePageResolverTests
         result.Body.ShouldNotContain("Bundle");
         result.Link("next").ShouldBeNull();
         Lookups(host).ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TooFewRemainingCallsForTheSourceLookupsIsTooCostlyBeforeAnyLookupIsSent(bool post)
+    {
+        // Two calls in all; the primary page spends one, so the two lookups, which fit their shards, would exceed the rest.
+        // The outer meter would refuse a sent lookup too, so only the full call log shows the allowance was honoured.
+        using SearchHost host = Start(s => s.Settings["Federation:Limits:BackendCallsPerShard"] = "1");
+
+        SearchResult result = await SendAsync(host, post, Paged);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        result.IssueCode.ShouldBe("too-costly");
+        result.Body.ShouldNotContain("Bundle");
+        result.Link("next").ShouldBeNull();
+        host.Shards.Calls.ShouldNotBeEmpty();
+        host.Shards.Calls.ShouldAllBe(c => c.Parameters != null && c.Parameters.StartsWith("name=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TheRequestDeadlineCancelsAParkedSourceLookupAndStartsNoOther()
+    {
+        var time = new ManualTimeProvider();
+        using SearchHost host = Start(s =>
+        {
+            s.Time = time;
+            s.Settings["Federation:Limits:MaxParallelBackendCalls"] = "1";
+
+            // The primary page is answered before any lookup is sent; from then on every call parks.
+            ScriptedShards shards = s.Shards;
+            shards.Answered = _ => shards.Hang = true;
+        });
+
+        Task<SearchResult> search = host.GetAsync("/Patient?" + Paged);
+        await host.Shards.Hanging.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        time.Advance(TimeSpan.FromMinutes(5));
+        SearchResult result = await search.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+        await host.Shards.ObservedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        result.StatusCode.ShouldBe(HttpStatusCode.GatewayTimeout);
+        result.IssueCode.ShouldBe("timeout");
+        result.Body.ShouldNotContain("Bundle");
+        result.Link("next").ShouldBeNull();
+        Lookups(host).ShouldBe([("east", ShardSearchMethod.PostSearch, "Patient/dup")]);
     }
 
     private static SearchCapabilities AliasOnlyOwnSide()
