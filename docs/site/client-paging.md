@@ -29,8 +29,9 @@ Host: fhir.example.test
 Authorization: Bearer REDACTED
 ```
 
-This is a GET even if the first page came from a form POST. `ct` must be the only parameter. The scoped URL,
-not a byte-for-byte copy of a string, is what the .NET client uses: `System.Uri` may normalize an escape.
+This is a GET even if the first page came from a form POST. `ct` must be the only parameter. Follow inline and
+cache-backed links the same way. The scoped URL, not a byte-for-byte copy of a string, is what the .NET client
+uses: `System.Uri` may normalize an escape.
 See the [client loop](../../samples/Ignixa.Federation.SampleClient/FederationClient.cs)
 and the [host continuation tests](../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchContinuationTests.cs).
 
@@ -61,8 +62,12 @@ actually want to consume every page.
 
 A `410 Gone` **on a continuation** ends that search. `SearchExpiredException` (CLI exit `3`) means start a new
 search with your original parameters and fresh result collections; the sample does not retry or restart for you.
-Do not silently combine the prefix of the old result with the suffix of a new one. A malformed continuation can
-instead get `400`, and a continuation belonging to a different caller can get `403`. They are not instructions to
-keep trying. The [host](../../src/Ignixa.Federation.Api/Search/PrimarySearch.cs)
-currently issues inline continuations: if a required next link cannot fit, it can return `503`, not a successful
-final page. For the same status on a **read**, use the [error guide](client-errors.md).
+Do not silently combine the prefix of the old result with the suffix of a new one. A cached link can return `410`
+when its store entry expires or disappears. After a response is lost, retry the same GET promptly: a cached link
+that already produced a successor may have at most 60 seconds of retry grace, and retrying does not renew it.
+
+A malformed or unsupported continuation can get `400`, and one belonging to a different caller can get `403`.
+Neither is an instruction to keep trying. The gateway withholds the page if it cannot issue a required next link:
+`503` can mean the link cannot fit or the continuation store is unavailable. A cached snapshot over the storage
+limit gets `500`. See [Paging and continuations](server-paging.md) for server-side triage and the
+[error guide](client-errors.md) for how these statuses differ on reads.
