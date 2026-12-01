@@ -62,8 +62,11 @@ namespace Ignixa.Federation.Api.Search;
 /// <b>Failure.</b> One <see cref="RequestBudget"/> spans authentication, body read, planning, shard work and
 /// materializing the page. Discovery runs separately from requests. Every failure is a whole-request <c>OperationOutcome</c>
 /// with fixed text that names no query value, token or backend detail; a failing shard is named only by its alias.
-/// A needed owner that ran out of its call deadline is 504 and one whose open circuit refused the call is 503; any other
-/// owner failure is 502 (<see cref="ShardFailureOutcome"/>). The live request budget is checked first, so the request's own
+/// A needed owner that ran out of its call deadline is 504, and so is one whose typed credential timeout
+/// (<see cref="Ignixa.Federation.Shards.Credentials.ShardCredentialFailure.TimedOut"/> as the failed call's direct cause)
+/// stopped the call; one whose open circuit refused this attempt without sending it is 503 (an earlier attempt may already
+/// have reached the owner); any other owner failure, including any other credential failure, is 502
+/// (<see cref="ShardFailureOutcome"/>). The live request budget is checked first, so the request's own
 /// cost or deadline stop outranks them. Caller cancellation propagates.
 /// </para>
 /// <para>Thread-safe: every field is immutable after construction; per-request state lives on the stack.</para>

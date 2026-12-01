@@ -18,12 +18,15 @@ using HeaderNames = Microsoft.Net.Http.Headers.HeaderNames;
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// A needed owner's failure, as the ordinary catalog composition meets it over the real scheduler and transport, is a
-/// whole-request outcome that says only what kind of failure it was: the owner's own call deadline is 504, its open circuit
-/// is 503 without sending that attempt (an earlier attempt may already have reached it), and anything else is 502. The
-/// request's own stop outranks all of them, and nothing of the owner's answer, address or the transport's classification
-/// reaches the caller. The count fan-out, which the catalog does not admit, gets the same translation for the real
-/// transport's failures thrown by scripted owners.
+/// A needed search owner's failure, as the ordinary catalog composition meets it over the real scheduler and transport,
+/// is a whole-request outcome that says only what kind of failure it was: the owner's own call deadline is 504, its typed
+/// credential timeout is 504 ("could not be authorized in time") without that call sending anything to the owner, its open
+/// circuit is 503 without sending that attempt (an earlier attempt may already have reached it), and anything else is 502,
+/// including any other credential failure. A qualified read of an owner whose credential times out keeps its 504 but says
+/// the owner did not respond in time. The request's own stop outranks all of them, and nothing of the owner's answer,
+/// address or the transport's classification reaches the caller. The count fan-out, which the catalog does not admit, gets
+/// the same translation for the real transport's failures and credential exceptions thrown by scripted owners; there, a
+/// credential timeout under another exception is 502.
 /// </summary>
 public sealed class PrototypeCatalogFailureStatusTests
 {

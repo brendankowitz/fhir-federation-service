@@ -16,9 +16,10 @@ internal static class PrototypeCatalogBackendExtensions
     /// <returns>The same builder.</returns>
     /// <remarks>
     /// Call it after <see cref="PrimarySearchEndpoints.AddPrimarySearch"/>, which owns the mode and host validation and so
-    /// reports those failures first. All three adapters share the one registry, router and refresher the backend registers;
-    /// the backend's mounted secret files are the only credential source, and nothing reads a secret or requests a token
-    /// before a shard call.
+    /// reports those failures first. All three adapters share the one registry, router and refresher the backend registers.
+    /// A client-credentials shard's secret comes only from the backend's mounted secret files and a managed-identity shard
+    /// uses the platform's managed identity; there is no other credential fallback, and nothing reads a secret or requests
+    /// a token before a shard call.
     /// </remarks>
     /// <exception cref="Microsoft.Extensions.Options.OptionsValidationException">
     /// The shard backend settings are invalid; the failures name configuration paths, never configured values.
