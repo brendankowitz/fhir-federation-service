@@ -102,9 +102,7 @@ public static class SearchsetResponse
     /// <param name="proxyReadBase">See the public <c>Create</c> overload.</param>
     /// <param name="alternateEligible">See the internal <c>Create</c> overload.</param>
     /// <param name="total">
-    /// The already established R4 <c>Bundle.total</c>, or <see langword="null"/> to omit it. It is never derived from the
-    /// page's entry count, and zero is written as a real value. A negative value throws
-    /// <see cref="ArgumentOutOfRangeException"/> here, before a <see cref="Staged"/> is issued and before any HTTP response exists.
+    /// See the public <c>Create</c> overload; a negative value throws here, before a <see cref="Staged"/> is issued.
     /// </param>
     /// <returns>The staged page; <see cref="Staged.Complete(Uri?)"/> inserts the next link without altering the total.</returns>
     internal static Staged Stage(

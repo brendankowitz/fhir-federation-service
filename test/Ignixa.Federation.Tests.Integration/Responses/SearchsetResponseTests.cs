@@ -388,7 +388,7 @@ public sealed class SearchsetResponseTests
     }
 
     private static SearchsetResponse.Staged Stage(ShardRegistry registry, IReadOnlyList<ShardEntry> matches, int? total = null) =>
-        SearchsetResponse.Stage(registry, new Uri(Self), matches, [], [], new Uri(ProxyBase),                 static _ => true, total);
+        SearchsetResponse.Stage(registry, new Uri(Self), matches, [], [], new Uri(ProxyBase), static _ => true, total);
 
     private static async Task<(DefaultHttpContext Context, byte[] Body)> ExecuteAsync(IResult result)
     {
