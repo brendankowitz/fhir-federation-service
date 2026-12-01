@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using Ignixa.Federation.Api.Continuations;
 
 namespace Ignixa.Federation.Api.Search;
@@ -35,6 +36,9 @@ internal sealed class SearchContinuationFrame
 
     /// <summary>Gets the encoded <see cref="UnsortedContinuationSnapshot"/> or <see cref="SortedContinuationSnapshot"/>.</summary>
     public byte[] Snapshot { get; }
+
+    /// <summary>Gets the encoded size so the envelope can be bounded before allocating the frame.</summary>
+    public int EncodedLength => HeaderBytes + Encoding.UTF8.GetByteCount(RawQuery) + Snapshot.Length;
 
     /// <summary>Reads a frame.</summary>
     /// <param name="bytes">Authenticated snapshot bytes.</param>

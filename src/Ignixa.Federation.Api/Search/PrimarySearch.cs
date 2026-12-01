@@ -63,11 +63,12 @@ namespace Ignixa.Federation.Api.Search;
 /// owner's current profile accepts (a saved first request within its maximum count, a saved cursor redeemed the same
 /// way); a profile changed in place is 410 before any client exists.
 /// A staged page with an already expired next link is 410 with no Bundle.
-/// A next link that would not fit this server's own query or request-line
-/// limits, or an inline token, is 503, never a truncated or partial page.
+/// The optional shared store holds protected snapshots that exceed the inline envelope limit. Store unavailability or
+/// a successor that cannot fit public ingress is 503, never a truncated or partial page. Without the store, overflowing
+/// the inline limit is also 503.
 /// </para>
 /// <para>
-/// <b>Failure.</b> One <see cref="RequestBudget"/> spans authentication, body read, planning, shard work and
+/// <b>Failure.</b> One <see cref="RequestBudget"/> spans authentication, body read, planning, shard and cache work and
 /// materializing the page. Discovery runs separately from requests. Every failure is a whole-request <c>OperationOutcome</c>
 /// with fixed text that names no query value, token or backend detail; a failing shard is named only by its alias.
 /// A needed owner that ran out of its call deadline is 504, and so is one whose typed credential timeout
@@ -101,6 +102,8 @@ internal sealed class PrimarySearch
     private readonly TimeoutOptions _timeouts;
     private readonly SearchPlanner _planner;
     private readonly ContinuationProtector _protector;
+    private readonly ContinuationTokenService? _continuations;
+    private readonly int _maxInlineTokenBytes;
     private readonly UnsortedSnapshotCodec _codec;
     private readonly SortedSnapshotCodec _sortedCodec;
     private readonly IShardClientFactory _clients;
@@ -128,6 +131,7 @@ internal sealed class PrimarySearch
         IRevIncludePageResolver? revIncludes,
         IDistributedForwardSearch? forward,
         IDataProtectionProvider protection,
+        IContinuationCache? continuationCache,
         TimeProvider time,
         int maxRequestLineBytes)
     {
@@ -146,8 +150,11 @@ internal sealed class PrimarySearch
         _timeouts = options.Timeouts;
         _planner = new SearchPlanner(capabilities, options.ChainResolution, options.Limits);
         _protector = new ContinuationProtector(protection, options.Tokens, time);
-        _codec = new UnsortedSnapshotCodec(options.Tokens.MaxInlineTokenBytes, _registry);
-        _sortedCodec = new SortedSnapshotCodec(options.Tokens.MaxInlineTokenBytes, _registry);
+        _maxInlineTokenBytes = options.Tokens.MaxInlineTokenBytes;
+        _continuations = continuationCache is null ? null : new ContinuationTokenService(protection, options.Tokens, time, continuationCache);
+        int snapshotLimit = _continuations is null ? _maxInlineTokenBytes : ContinuationTokenService.DefaultMaxCachedPlaintextBytes;
+        _codec = new UnsortedSnapshotCodec(snapshotLimit, _registry);
+        _sortedCodec = new SortedSnapshotCodec(snapshotLimit, _registry);
         _clients = clients;
         _countDialects = countDialects;
         _time = time;
@@ -224,6 +231,7 @@ internal sealed class PrimarySearch
             services.GetService<IRevIncludePageResolver>(),
             services.GetService<IDistributedForwardSearch>(),
             services.GetRequiredService<IDataProtectionProvider>(),
+            services.GetService<IContinuationCache>(),
             services.GetRequiredService<TimeProvider>(),
             services.GetRequiredService<IOptions<KestrelServerOptions>>().Value.Limits.MaxRequestLineSize);
     }
@@ -606,7 +614,11 @@ internal sealed class PrimarySearch
     {
         // Only expiry, relevant registry or plan drift, and a missing anchor are 410; authentic bytes this host cannot
         // read (malformed, or another frame or snapshot version) are 400, per the snapshot codec's outcomes.
-        ContinuationRedemption redemption = _protector.Redeem(token, binding, CurrentRevision);
+        budget.Checkpoint();
+        ContinuationRedemption redemption = _continuations is null
+            ? _protector.Redeem(token, binding, CurrentRevision)
+            : await _continuations.RedeemAsync(token, binding, CurrentRevision, budget.Token);
+        budget.Checkpoint();
         switch (redemption.Outcome)
         {
             case ContinuationRedemptionOutcome.Redeemed:
@@ -617,6 +629,8 @@ internal sealed class PrimarySearch
                 return SearchOutcome.Gone();
             case ContinuationRedemptionOutcome.Invalid:
                 return SearchOutcome.Invalid("The continuation is not valid.");
+            case ContinuationRedemptionOutcome.StoreUnavailable:
+                return ContinuationStoreUnavailable();
             default:
                 throw new InvalidOperationException("Unhandled continuation redemption outcome.");
         }
@@ -768,7 +782,7 @@ internal sealed class PrimarySearch
                 out snapshot);
             if (encoded == UnsortedSnapshotOutcome.TooLarge)
             {
-                return NextTooLarge();
+                return SnapshotTooLarge();
             }
 
             if (encoded != UnsortedSnapshotOutcome.Success)
@@ -777,7 +791,7 @@ internal sealed class PrimarySearch
             }
         }
 
-        return Respond(type, binding, search, predecessor, page.Matches, snapshot, staged);
+        return await RespondAsync(type, binding, search, predecessor, page.Matches, snapshot, staged, budget);
     }
 
     /// <summary>
@@ -890,7 +904,7 @@ internal sealed class PrimarySearch
             SortedSnapshotOutcome encoded = _sortedCodec.Encode(new SortedContinuationSnapshot(search.Streams, continuation), out snapshot);
             if (encoded == SortedSnapshotOutcome.TooLarge)
             {
-                return NextTooLarge();
+                return SnapshotTooLarge();
             }
 
             if (encoded != SortedSnapshotOutcome.Success)
@@ -899,42 +913,86 @@ internal sealed class PrimarySearch
             }
         }
 
-        return Respond(type, binding, search, predecessor, page.Matches, snapshot, StagedIncludes.None);
+        return await RespondAsync(type, binding, search, predecessor, page.Matches, snapshot, StagedIncludes.None, budget);
     }
 
     /// <summary>
     /// Links a complete page's successor from its encoded snapshot, if any, and materializes the searchset within the
     /// successor's deadline.
     /// </summary>
-    private IResult Respond(
+    private async Task<IResult> RespondAsync(
         ResourceType type,
         ContinuationBinding binding,
         PreparedSearch search,
         RedeemedContinuation? predecessor,
         IReadOnlyList<ShardEntry> matches,
         byte[]? snapshot,
-        StagedIncludes staged)
+        StagedIncludes staged,
+        RequestBudget budget)
     {
         Uri? next = null;
         long? nextDeadlineTicks = null;
         if (snapshot is not null)
         {
-            byte[] frame = new SearchContinuationFrame(search.Post, search.RawQuery, snapshot).ToArray();
-            ContinuationIssue issue = predecessor is null
-                ? _protector.Issue(binding, Dependencies(search), frame)
-                : _protector.IssueSuccessor(predecessor, frame);
-            if (issue.InlineToken is not { } token)
+            budget.Checkpoint();
+            var frame = new SearchContinuationFrame(search.Post, search.RawQuery, snapshot);
+            ContinuationDependencySet dependencies = predecessor?.Dependencies ?? Dependencies(search);
+            string token;
+            if (_continuations is null)
             {
-                return NextTooLarge();
+                byte[] bytes = frame.ToArray();
+                ContinuationIssue issue = predecessor is null
+                    ? _protector.Issue(binding, dependencies, bytes)
+                    : _protector.IssueSuccessor(predecessor, bytes);
+                if (issue.InlineToken is not { } inline)
+                {
+                    return NextTooLarge();
+                }
+
+                token = inline;
+                nextDeadlineTicks = issue.DeadlineTicks;
+            }
+            else
+            {
+                long envelopeBytes = ContinuationEnvelope.Measure(dependencies, frame.EncodedLength);
+                if (envelopeBytes > ContinuationTokenService.DefaultMaxCachedPlaintextBytes)
+                {
+                    return SnapshotTooLarge();
+                }
+
+                // The service writes before returning the reference. Require its entire reference-size allowance to
+                // fit ingress before calling it for an envelope that cannot go inline.
+                if (envelopeBytes > _maxInlineTokenBytes
+                    && !FitsIngress(ContinuationLink(type, new string('A', ContinuationTokenService.MaxReferenceLength))))
+                {
+                    return NextTooLarge();
+                }
+
+                byte[] bytes = frame.ToArray();
+                ContinuationIssuance issue = predecessor is null
+                    ? await _continuations.IssueAsync(binding, dependencies, bytes, budget.Token)
+                    : await _continuations.IssueSuccessorAsync(predecessor, bytes, budget.Token);
+                budget.Checkpoint();
+                if (!issue.IsIssued)
+                {
+                    return issue.Outcome switch
+                    {
+                        ContinuationIssuanceOutcome.TooLarge => SnapshotTooLarge(),
+                        ContinuationIssuanceOutcome.Gone => SearchOutcome.Gone(),
+                        ContinuationIssuanceOutcome.StoreUnavailable => ContinuationStoreUnavailable(),
+                        _ => throw new InvalidOperationException("Unhandled continuation issuance outcome."),
+                    };
+                }
+
+                token = issue.Token;
+                nextDeadlineTicks = issue.DeadlineTicks;
             }
 
-            next = new Uri($"{_settings.PublicBase}/{type.Value}?{ContinuationKey}={token}");
+            next = ContinuationLink(type, token);
             if (!FitsIngress(next))
             {
                 return NextTooLarge();
             }
-
-            nextDeadlineTicks = issue.DeadlineTicks;
         }
 
         IResult response;
@@ -961,6 +1019,11 @@ internal sealed class PrimarySearch
 
     private static IResult NextTooLarge() =>
         SearchOutcome.Unavailable("The next page cannot be linked: its continuation does not fit in a link this server accepts.");
+
+    private IResult SnapshotTooLarge() => _continuations is null ? NextTooLarge() :
+        SearchOutcome.Error(StatusCodes.Status500InternalServerError, "exception", "The next page exceeds the continuation storage limit.");
+
+    private static IResult ContinuationStoreUnavailable() => SearchOutcome.Unavailable("The continuation store is unavailable.");
 
     /// <summary>
     /// Resolves the reverse includes of exactly the emitted page, on the request's own client and within what its budget has left.
@@ -1305,6 +1368,9 @@ internal sealed class PrimarySearch
 
     private Uri SelfLink(ResourceType type, string raw) =>
         new($"{_settings.PublicBase}/{type.Value}" + (raw.Length == 0 ? string.Empty : "?" + raw));
+
+    private Uri ContinuationLink(ResourceType type, string token) =>
+        new($"{_settings.PublicBase}/{type.Value}?{ContinuationKey}={token}");
 
     private ContinuationDependencySet Dependencies(PreparedSearch search) =>
         // Even shards without a primary stream contributed to reverse-chain discovery.
