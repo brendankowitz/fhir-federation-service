@@ -40,17 +40,20 @@ evidence of a configured backend; see [Operate a gateway](../site/operator.md) a
 ## Walk the collision on the prototype catalog
 
 The shipped `PrototypeCatalog` profile admits only Patient `_id` and `given` search, plus the owner-qualified Patient
-read. It does not admit `name`, includes or chaining. So the shipped client can run the collision here by id or by
-given name, not by the oracle's `name=Orchid` query. For the mode and its registration, see
+read. It does not admit `name`, includes or chaining. So the shipped client can search by id, which returns both
+patients, or by given name, which selects one — not by the oracle's `name=Orchid` query. For the mode and its
+registration, see
 [Bind a backend](../site/binding.md) and [Search support](../site/status.md).
 
 You need:
 
 - A ready gateway in `Federation:Backend:Mode=PrototypeCatalog` whose two owners both passed admission, with proxy
   reads enabled for `--read alternate`. The [prototype shards README](../../deploy/prototype/shards/README.md) is one
-  way to start two seeded stock shards: east serves `Patient/dup` as Eli, and west serves `Patient/dup` as Gus.
+  way to start two seeded stock shards: east serves `Patient/dup` as Eli, and west serves `Patient/dup` as Gus. The
+  observed runs below used synthetic HTTPS owners instead.
 - A federation base reached over trusted HTTPS. The sample rejects other bases.
-- Tokens set without echo, as in "Prepare the fixture and credentials" below, and cleared when you finish.
+- `FEDERATION_ACCESS_TOKEN` is required here because the gateway authenticates callers; an anonymous search gets 401. Set
+  tokens without echo, as in "Prepare the fixture and credentials" below, and clear them when you finish.
   `FEDERATION_ACCESS_TOKEN` is the caller's federation bearer token: its audience is the federation application, and an
   app role grants `Patient`. A SMART scope in `scp` or `scope` is refused with 403, even alongside a granted role.
 
@@ -106,24 +109,33 @@ The run had one page and one match, and exited 0. In code, iterate the matches a
 
 | Route | Request target | Token variable | Who authenticates to the owner |
 | --- | --- | --- | --- |
-| `--read alternate` | `<federation base>shards/{alias}/{type}/{id}` on the gateway | `FEDERATION_ACCESS_TOKEN` | The gateway, with its own read-only identity for that shard. Your token is never passed through. |
+| `--read alternate` | `<federation base>shards/{alias}/{type}/{id}` on the gateway | `FEDERATION_ACCESS_TOKEN` | The gateway, with its own read-only identity for that shard. Your token is never passed through. See the backend contract in [Security](../site/security.md). |
 | `--read direct` | The match's `fullUrl` on the owner | `SHARD_ACCESS_TOKEN` | You, with your own credential for that owner. The federation token is never sent. |
 
 See [Send a search](../site/client-http.md) and [Security](../site/security.md) for the alternate route.
 
 `--read direct` is limited to owners you list with `--direct-shard <base>`. One `SHARD_ACCESS_TOKEN` applies to every
 listed owner in a run. When the owners need different credentials, run once per owner, or use a per-shard supplier in
-the library; [Read a match](../site/client-reads.md) has the code. Each run below used that owner's own credential:
+the library; [Read a match](../site/client-reads.md) has the code. Each run below uses that owner's own credential.
+For the first run, set `SHARD_ACCESS_TOKEN` to east's credential and use the east owner base printed on its `match`
+line as `--direct-shard`:
 
 ```powershell
 dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param _id=dup --param _count=1 --max-pages 10 --read direct --direct-shard 'https://fhir-east.example.org/'
+```
+
+For the second run, set `SHARD_ACCESS_TOKEN` to west's credential and use the west owner base printed on its `match`
+line as `--direct-shard`:
+
+```powershell
 dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param given=Gus --max-pages 10 --read direct --direct-shard 'https://fhir-west.example.org/'
 ```
 
 In the observed runs, the first read east's `Patient/dup` and the second read west's, and both exited 0. When
 `given=Gus` was run with `--read direct` and only east was listed, the sample refused with exit code 5 and sent no
 request to the owner. The same query with `--read alternate` still succeeded through the authorized gateway. Exit
-code 4 is a federation or HTTP error. See [Run or adapt the .NET sample](../site/sample-client.md).
+code 5 means a link was outside the allowed scope and nothing was sent; exit code 4 is a federation or HTTP error. See
+the sample's [exit codes](../../samples/Ignixa.Federation.SampleClient/README.md#exit-codes).
 
 ### Status
 
