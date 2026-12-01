@@ -191,15 +191,24 @@ public sealed class UnsupportedInteractionTests
     [InlineData("POST", "/")]
     [InlineData("PUT", "/")]
     [InlineData("DELETE", "/")]
+    [InlineData("HEAD", "/")]
+    [InlineData("OPTIONS", "/")]
+    [InlineData("HEAD", "/?_type=Patient")]
     [InlineData("POST", "/shards/k7q2")]
-    public async Task NonGetRootRequests_StayNotFound(string method, string path)
+    [InlineData("HEAD", "/shards/k7q2")]
+    [InlineData("OPTIONS", "/shards/k7q2")]
+    [InlineData("HEAD", "/shards/k7q2?_type=Patient")]
+    public async Task NonGetRootRequests_StayNotFound_WithoutAllow(string method, string path)
     {
         using SearchHost host = SearchHost.Start();
 
         using var request = new HttpRequestMessage(new HttpMethod(method), path);
         using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
 
-        response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        response.StatusCode.ShouldBe(HttpStatusCode.NotFound, $"{method} {path}");
+        response.Content.Headers.Allow.ShouldBeEmpty();
+        response.Headers.Contains("Allow").ShouldBeFalse();
+        host.Shards.Calls.ShouldBeEmpty();
     }
 
     [Fact]

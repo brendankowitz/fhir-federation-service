@@ -37,10 +37,11 @@ internal static class UnsupportedInteractions
         // The unqualified base is [base]; the owner-qualified base is [base]/shards/{alias}.
         foreach (string root in new[] { string.Empty, "/shards/{alias}" })
         {
-            // A system search is [base]?_type=…; without _type the root is nothing, as before.
-            app.MapGet(root.Length == 0 ? "/" : root, (HttpRequest request) =>
-                request.Query.ContainsKey("_type") ? NotImplemented(SearchRefused) : Results.NotFound());
-            app.MapMethods(root.Length == 0 ? "/" : root, Writes, () => Results.NotFound());
+            // A system search is GET [base]?_type=…. Every other request to the root, whatever its method, is nothing, as before.
+            app.Map(root.Length == 0 ? "/" : root, (HttpRequest request) =>
+                HttpMethods.IsGet(request.Method) && request.Query.ContainsKey("_type")
+                    ? NotImplemented(SearchRefused)
+                    : Results.NotFound());
 
             app.MapGet(root + "/_history", () => NotImplemented(HistoryRefused));
             app.MapPost(root + "/_search", () => NotImplemented(SearchRefused));
