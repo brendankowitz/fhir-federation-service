@@ -25,11 +25,17 @@ In catalog mode the source may decline admission, leaving the host cold (live 20
 | Any search page | A capability view whose registry matches the configured one, valid options, and an `IShardClientFactory`. Its client meters every physical send and consumed response chunk against the request budget; its fit check has no side effects. [Search construction][dispatch] · [Factory contract][factory] |
 | Exact count or distributed `_has` | A complete valid shard-to-`CountDialect` map. Paged distributed `_has` uses the map to measure generated requests; it need not execute a count. Count-only queries additionally need exact-count proof for the shape. [Dispatch][dispatch] · [Reverse-count tests][counts] |
 | Paged distributed forward chain | The configured host supplies a default `IDistributedForwardSearch` without replacing an explicit strategy. The query still needs an admitted depth-one path, a certified rewrite shape and read grants for the primary and target types. [Default strategy][forward-strategy] · [Forward tests][forward] |
-| Paged `_revinclude` | An `IRevIncludePageResolver`, admitted paths and read grants. Its absence does not disable ordinary searches. [Reverse-include tests][includes] |
+| Paged `_revinclude` | The configured host binds `RevIncludePageResolver` as its default `IRevIncludePageResolver` without replacing an explicit registration. The query still needs per-owner admitted paths and lookup forms, and read grants. Removing the binding refuses an admitted search with 501, first page and replay; it does not disable ordinary searches. [Default resolver][rev-resolver] · [Resolver tests][rev-resolver-tests] · [Reverse-include tests][includes] |
 | Owner-qualified reads | `ProxyReads`, an `IShardReadBinding` and an eligible searchable type. A proof-backed admission can restrict readable types further. Check the metadata `read` interaction, not just the setting. [Read eligibility tests][reads] · [Metadata generation][metadata] |
 
 For an admitted distributed forward chain, the default strategy searches for witnesses on the first page using the same metered client as primary paging. It checks request fit before sending each phase. A continuation rebuilds the owner-specific requests from the saved rewrites; it does not search for witnesses again. The stock Patient-only `PrototypeCatalog` does not certify forward chains, so it still refuses them before issuing any backend calls for the search.
 
+For an admitted `_revinclude` on a page with matches, the default resolver searches every registered shard, for each readable include source type, for sources that reference exactly the page's emitted matches. It uses the request's own client, outbound fit check, remaining fetch allowance and cancellation. A denied source type is omitted with an outcome and does not reject the primary search. A bound resolver is not proof, and the checks run in this order:
+1. A path the view cannot plan gets 400, or 410 on replay, before the resolver check.
+2. A plannable search with no binding gets 501 before primary paging, so the per-match check below never runs.
+3. With a resolver bound, a returned match that has no usable certified lookup form gets 400, or 410 on replay, after primary paging but before any source lookup.
+
+During a mixed-version rollout, a replica with no binding, such as an older binary whose host registered none, answers an otherwise valid reverse-include next link with 501 before any shard call. The protector and replan checks run first, so a wrong key ring still gets 400 and a view that no longer admits the query gets 410. The unchanged link can still be redeemed on a peer that passes those [replica checks](deployment.md) and has the default or a compatible host resolver, so an older peer with its own compatible resolver needs no extra step. The stock `PrototypeCatalog` admits no reverse includes, so it refuses `_revinclude` before owner search and metadata does not list it.
 ## Diagnose validation in the right order
 
 1. If the host **does not listen**, inspect the named `Federation:Host` key or explicit mode first; in catalog mode, also the named shard, timeout, limit or secret-file path. For a supplied startup view, also check missing transport and registry/profile mismatch. [Registration][routes] · [Search construction][dispatch].
@@ -53,6 +59,8 @@ For an admitted distributed forward chain, the default strategy searches for wit
 [counts]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchReverseCountTests.cs
 [forward-strategy]: ../../src/Ignixa.Federation.Api/Search/DistributedForwardSearch.cs
 [forward]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchDistributedForwardTests.cs
+[rev-resolver]: ../../src/Ignixa.Federation.Api/Search/RevIncludePageResolver.cs
+[rev-resolver-tests]: ../../test/Ignixa.Federation.Tests.Integration/Search/RevIncludePageResolverTests.cs
 [includes]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchRevIncludeTests.cs
 [reads]: ../../test/Ignixa.Federation.Tests.Integration/Reads/ProxiedReadEligibilityTests.cs
 [signing]: ../../test/Ignixa.Federation.Tests.Integration/Search/SigningReadinessTests.cs

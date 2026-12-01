@@ -68,6 +68,7 @@ internal static class PrimarySearchEndpoints
         builder.Logging.AddFilter(typeof(JwtBearerHandler).FullName, LogLevel.None);
         builder.Services.AddSingleton(settings);
         builder.Services.TryAddSingleton<IDistributedForwardSearch, DistributedForwardSearch>();
+        builder.Services.TryAddSingleton<IRevIncludePageResolver, RevIncludePageResolver>();
         if (catalog)
         {
             // The worker is the only publisher: no seed is resolved and no manual publisher exists. The source is resolved
