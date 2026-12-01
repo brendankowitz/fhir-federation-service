@@ -1045,18 +1045,22 @@ internal sealed class PrimarySearch
     /// same forward search alone would.
     /// </para>
     /// <para>
-    /// The reverse resolver then runs independently, under its own whole cap and the fetch allowance the forward calls left:
-    /// a stage given nothing could not prove overflow, and only a further distinct resource proves it. Its first lookup
-    /// pages, sent in successive batches, are mandatory and its cursor follows are budgeted, so even with the shared cap
-    /// already full it may still follow a cursor to settle its own cap, and that can exhaust the allowance and fail the
-    /// request as too costly. It is never asked when no requested source type is readable or the page has no match; a
+    /// The reverse resolver then runs under the same cap, given the forward includes as retained and whether the forward
+    /// stage proved overflow, with the fetch allowance the forward calls left. A reverse include already retained is a
+    /// duplicate, neither counted nor overflow, and filling the cap exactly proves nothing; only a further distinct
+    /// resource proves overflow. Its first lookup pages, sent in successive batches, are mandatory, but once either stage
+    /// has proved the shared cap exceeded it follows no cursor, so an optional follow cannot exhaust the allowance. While
+    /// overflow is unproved a follow is still needed to settle the cap, and one the allowance cannot afford fails the
+    /// request as too costly. A resolver that implements only the overload without the shared state settles its own whole
+    /// cap instead, as before. It is never asked when no requested source type is readable or the page has no match; a
     /// denied type is reported by one fixed outcome whatever the data holds. A <see langword="null"/> result is insufficient
     /// evidence, not an empty include set: a 400 not-supported outcome for a new search, or a 410 restart for a continuation.
     /// </para>
     /// <para>
     /// Forward includes are kept first, then reverse ones not already kept by <c>(key, versionId)</c>, up to the shared cap;
-    /// the page is incomplete when either stage proved overflow or the merge met a further distinct include. Every outcome
-    /// is reported at most once, in <see cref="IncludeOutcomes.Of"/> order.
+    /// the merge still dedupes and caps, as a resolver without the shared state can return a kept include or more than the
+    /// room. The page is incomplete when either stage proved overflow or the merge met a further distinct include. Every
+    /// outcome is reported at most once, in <see cref="IncludeOutcomes.Of"/> order.
     /// </para>
     /// </remarks>
     private async Task<StagedIncludes> StageIncludesAsync(
@@ -1068,6 +1072,7 @@ internal sealed class PrimarySearch
         bool redeemed)
     {
         List<ShardEntry> merged = [];
+        IReadOnlyList<ShardEntry> retained = [];
         bool suppressed = reverse is { Denied: true };
         bool versioned = false;
         bool truncated = false;
@@ -1085,6 +1090,7 @@ internal sealed class PrimarySearch
 
             // Work a resolver did past the budget is too costly, not a page.
             budget.Checkpoint();
+            retained = included.Includes;
             merged.AddRange(included.Includes);
             suppressed |= included.Suppressed;
             versioned = included.Versioned;
@@ -1102,6 +1108,8 @@ internal sealed class PrimarySearch
                 _limits.MaxParallelBackendCalls,
                 _clients.FitsSearchRequest,
                 _limits.MaxIncludesPerPage,
+                retained,
+                truncated,
                 RemainingFetches(),
                 budget.Token);
 

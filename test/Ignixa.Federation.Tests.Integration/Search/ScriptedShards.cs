@@ -17,6 +17,8 @@ internal sealed class ScriptedShards : IShardClientFactory
 {
     private readonly ConcurrentQueue<ShardCall> _calls = new();
     private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ConcurrentDictionary<string, Func<SearchWorld.SeedResource, bool>> _followFilters = new(StringComparer.Ordinal);
+    private int _followFilterCount;
 
     /// <summary>Gets every call that reached the transport, in arrival order.</summary>
     public IReadOnlyList<ShardCall> Calls => [.. _calls];
@@ -92,6 +94,12 @@ internal sealed class ScriptedShards : IShardClientFactory
     /// <summary>Gets or sets a per-resource filter applied to a search's first page, to model a backend that honours the request's predicates.</summary>
     public Func<ShardSearchRequest, SearchWorld.SeedResource, bool>? Matches { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether a cursor follow keeps applying <see cref="Matches"/> with its first page's
+    /// request, as a real backend continues the same search; otherwise a follow pages the shard's resources of the type unfiltered.
+    /// </summary>
+    public bool MatchFollows { get; set; }
+
     public bool FitsSearchRequest(ShardSearchRequest request) => RequestFits?.Invoke(request) ?? true;
 
     public IShardClient CreateClient(SearchCapabilities view, RequestBudget budget)
@@ -133,8 +141,9 @@ internal sealed class ScriptedShards : IShardClientFactory
                 .ToDictionary(p => p[0], p => p[1], StringComparer.Ordinal);
             int offset = int.Parse(query["_offset"], CultureInfo.InvariantCulture);
             int count = int.Parse(query["_count"], CultureInfo.InvariantCulture);
+            Func<SearchWorld.SeedResource, bool>? filter = query.TryGetValue("_match", out string? match) ? script._followFilters[match] : null;
             return Answered(Answer(Shard(cursor.Shard), cursor.Type, offset, count, query.GetValueOrDefault("_id"),
-                target => new ShardCursor(cursor.Shard, cursor.Type, target, cursor.Redemption)));
+                target => new ShardCursor(cursor.Shard, cursor.Type, target, cursor.Redemption), filter));
         }
 
         private ShardPage Answered(ShardPage page)
@@ -198,9 +207,22 @@ internal sealed class ScriptedShards : IShardClientFactory
             int end = offset + count;
             ShardCursor? next = end < all.Length
                 ? cursor($"{shard.BaseUrl}{type.Value}?_getpages=opaque-{shard.Id.Value}&_offset={end}&_count={count}"
-                    + (ids is null ? string.Empty : $"&_id={ids}"))
+                    + (ids is null ? string.Empty : $"&_id={ids}") + FollowFilter(matches))
                 : null;
             return new ShardPage(entries, next, null);
+        }
+
+        // Each filtered stream gets its own key, so two searches of one type on one shard never share a follow filter.
+        private string FollowFilter(Func<SearchWorld.SeedResource, bool>? matches)
+        {
+            if (matches is null || !script.MatchFollows)
+            {
+                return string.Empty;
+            }
+
+            string key = Interlocked.Increment(ref script._followFilterCount).ToString(CultureInfo.InvariantCulture);
+            script._followFilters[key] = matches;
+            return "&_match=" + key;
         }
     }
 }

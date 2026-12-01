@@ -447,6 +447,117 @@ public sealed class PrimarySearchForwardIncludeTests
         entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReverseIncludeThatProvesTheSharedCapExceededFollowsNoCursorWhenOnlyTheRequiredCallsFit(bool post)
+    {
+        // At cap 1 root links to east a, which the forward stage keeps, so the primary page, the forward fetch and the two
+        // reverse first pages spend all four calls. East b and c link to root, so the first east reverse page holds b and a
+        // cursor. b is a further distinct include, which already proves the shared cap exceeded: the cursor is optional, and
+        // following it would be too costly.
+        var corpus = Corpus(east:
+        [
+            Linking("root", "Patient/a"), new("Patient", "a", Linked("a")), Linking("b", "Patient/root"), Linking("c", "Patient/root"),
+        ]);
+        using SearchHost host = StartMixed(corpus, 1, s => s.Settings["Federation:Limits:BackendCallsPerShard"] = "2");
+
+        SearchResult result = await SendAsync(host, post, "_id=root&" + MixedIncludes + "&_count=1");
+
+        result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+        IReadOnlyList<Entry> entries = Parse(result);
+        entries.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe([East + "Patient/root"]);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a"]);
+        entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
+        Follows(host).ShouldBeEmpty();
+        host.Shards.Calls.Count.ShouldBe(4);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReverseIncludeFollowsNoCursorOnceTheForwardStageProvedTheSharedCapExceeded(bool post)
+    {
+        // At cap 1 root links to east a and a2: the forward stage keeps a and a2 proves overflow. East a and c link to root, so
+        // the first east reverse page holds only a, already kept, and a cursor. Nothing the cursor leads to could be kept and
+        // the page is already incomplete, so it is not followed, though the call budget would allow it.
+        var corpus = Corpus(east:
+        [
+            Linking("root", "Patient/a", "Patient/a2"), Linking("a", "Patient/root"), new("Patient", "a2", Linked("a2")),
+            Linking("c", "Patient/root"),
+        ]);
+        using SearchHost host = StartMixed(corpus, 1);
+
+        SearchResult result = await SendAsync(host, post, "_id=root&" + MixedIncludes + "&_count=1");
+
+        result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+        IReadOnlyList<Entry> entries = Parse(result);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a"]);
+        entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
+        Follows(host).ShouldBeEmpty();
+
+        // The reverse first pages were still sent, as they are required.
+        host.Shards.Calls.Count(c => c.Parameters != null && c.Parameters.StartsWith("link=", StringComparison.Ordinal)).ShouldBe(2);
+    }
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 3)]
+    [InlineData(false, 2)]
+    [InlineData(true, 2)]
+    public async Task AReverseFirstPageHoldingOnlyAKeptIncludeStillFollowsItsCursor(bool post, int callsPerShard)
+    {
+        // At cap 1 root links to east a, which the forward stage keeps, so four calls are required. East a and c link to
+        // root, so the first east reverse page holds only a, the very version already kept, and a cursor. A duplicate proves
+        // nothing: the cursor must be followed to learn whether a further distinct include exists. With a fifth call it is,
+        // and c makes the page incomplete; with only four the search is too costly.
+        var corpus = Corpus(east: [Linking("root", "Patient/a"), Linking("a", "Patient/root"), Linking("c", "Patient/root")]);
+        using SearchHost host = StartMixed(
+            corpus, 1, s => s.Settings["Federation:Limits:BackendCallsPerShard"] = callsPerShard.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        SearchResult result = await SendAsync(host, post, "_id=root&" + MixedIncludes + "&_count=1");
+
+        if (callsPerShard == 2)
+        {
+            result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
+            result.IssueCode.ShouldBe("too-costly");
+            result.Body.ShouldNotContain("Bundle");
+            Follows(host).ShouldBeEmpty();
+            return;
+        }
+
+        result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+        IReadOnlyList<Entry> entries = Parse(result);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a"]);
+        entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
+        Follows(host).ShouldHaveSingleItem().Shard.ShouldBe("east");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ExactlyFillingTheSharedCapIsNotOverflowSoTheReverseCursorIsFollowed(bool post, bool further)
+    {
+        // At cap 2 root links to east a, which the forward stage keeps. East b, then a, then maybe c link to root, so the first
+        // east reverse page holds b, which fills the cap exactly, and a cursor. Filling the cap proves nothing: the cursor is
+        // followed, a adds nothing as it is already kept, and only c, a further distinct include, makes the page incomplete.
+        SearchWorld.SeedResource[] sources = further
+            ? [Linking("b", "Patient/root"), Linking("a", "Patient/root"), Linking("c", "Patient/root")]
+            : [Linking("b", "Patient/root"), Linking("a", "Patient/root")];
+        var corpus = Corpus(east: [Linking("root", "Patient/a"), .. sources]);
+        using SearchHost host = StartMixed(corpus, 2);
+
+        SearchResult result = await SendAsync(host, post, "_id=root&" + MixedIncludes + "&_count=1");
+
+        result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+        IReadOnlyList<Entry> entries = Parse(result);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a", East + "Patient/b"]);
+        entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(further ? ["incomplete"] : []);
+        Follows(host).Count.ShouldBe(further ? 2 : 1);
+    }
+
     [Fact]
     public async Task DeniedReverseAndForwardTargetsAreReportedByOneSuppressedOutcome()
     {
@@ -619,18 +730,24 @@ public sealed class PrimarySearchForwardIncludeTests
         });
         using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         guard.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            Task<SearchResult> search = host.GetCancellableAsync("/Patient?" + Paged, host.Token(), guard.Token);
+            await host.Shards.Hanging.Task.WaitAsync(guard.Token);
+            time.Advance(TimeSpan.FromMinutes(5));
+            SearchResult result = await search.WaitAsync(guard.Token);
 
-        Task<SearchResult> search = host.GetCancellableAsync("/Patient?" + Paged, host.Token(), guard.Token);
-        await host.Shards.Hanging.Task.WaitAsync(guard.Token);
-        time.Advance(TimeSpan.FromMinutes(5));
-        SearchResult result = await search.WaitAsync(guard.Token);
-
-        result.StatusCode.ShouldBe(HttpStatusCode.GatewayTimeout, result.Body);
-        result.IssueCode.ShouldBe("timeout");
-        result.Body.ShouldNotContain("Bundle");
-        result.Link("next").ShouldBeNull();
-        IncludeCalls(host).ShouldHaveSingleItem();
-        await host.Shards.ObservedCancellation.Task.WaitAsync(guard.Token);
+            result.StatusCode.ShouldBe(HttpStatusCode.GatewayTimeout, result.Body);
+            result.IssueCode.ShouldBe("timeout");
+            result.Body.ShouldNotContain("Bundle");
+            result.Link("next").ShouldBeNull();
+            IncludeCalls(host).ShouldHaveSingleItem();
+            await host.Shards.ObservedCancellation.Task.WaitAsync(guard.Token);
+        }
+        finally
+        {
+            host.Shards.ReleaseParked();
+        }
     }
 
     [Fact]
@@ -750,6 +867,8 @@ public sealed class PrimarySearchForwardIncludeTests
 
     private static List<ShardCall> IncludeCalls(SearchHost host) => [.. host.Shards.Calls.Where(IsInclude)];
 
+    private static List<ShardCall> Follows(SearchHost host) => [.. host.Shards.Calls.Where(c => c.Target != null)];
+
     private static async Task<List<SearchResult>> WalkAsync(SearchHost host, bool post, string query, List<int>? fetchesAfter = null)
     {
         SearchResult first = await SendAsync(host, post, query);
@@ -815,6 +934,7 @@ public sealed class PrimarySearchForwardIncludeTests
             s.Capabilities = SearchWorld.Capabilities(selfRevInclude: true, patientLinkInclude: true);
             s.Settings["Federation:Limits:MaxIncludesPerPage"] = cap.ToString(System.Globalization.CultureInfo.InvariantCulture);
             s.Shards.Matches = LinksTo;
+            s.Shards.MatchFollows = true;
             configure?.Invoke(s);
         });
 
