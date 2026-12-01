@@ -52,7 +52,7 @@ Choose recovery from status **and operation**, not by matching diagnostics strin
 | `410` | On a continuation, restart from the [original parameters](client-paging.md). On a qualified read, the resource was deleted. |
 | `413` / `414` / `415` | Reduce body or query size, or correct the media type. A form search is UTF-8; JSON is not a form body. |
 | `501` with a FHIR `not-supported` issue | Check the [support matrix](status.md). Choose a supported query or read route rather than retrying the same unsupported interaction. |
-| `502` / `503` / `504` | A backend failure, unavailability, or timeout is not a complete set of results. Surface the failure. On `503`, check host readiness; a required continuation that is too large can also cause `503`, and a needed shard that is temporarily unavailable gets `503` naming its alias. |
+| `500` / `502` / `503` / `504` | Surface the failure; it is not a complete set of results. A cache-enabled host can return `500` if the next page exceeds its continuation storage limit. A `503` can mean a required link cannot fit or the continuation store is unavailable, even if the host is ready. A needed shard with an open circuit gets `503` naming its alias. See [paging recovery](client-paging.md). |
 | Redirect, malformed success body, or non-FHIR error body | Do not follow a redirect or parse arbitrary text as a Bundle. Preserve status when available; do not log the raw body. |
 
 The gateway returns a local FHIR `OperationOutcome` for recognized unsupported interactions: `405` for writes

@@ -48,6 +48,12 @@ internal sealed class SortedShards : IShardClientFactory
     /// <summary>Gets or sets the shard whose calls fail with a transport error.</summary>
     public string? FailingShard { get; set; }
 
+    /// <summary>Extra opaque query text to exercise replay cursor size limits.</summary>
+    public string CursorSuffix { get; set; } = string.Empty;
+
+    /// <summary>The owner whose otherwise usable entries carry an invalid resource representation.</summary>
+    public string? UnservableShard { get; set; }
+
     /// <summary>Gets or sets an unrelated internal error <see cref="CreateClient"/> throws instead of creating a client.</summary>
     public Func<Exception>? CreateFault { get; set; }
 
@@ -188,7 +194,7 @@ internal sealed class SortedShards : IShardClientFactory
             var entries = new List<ShardEntry>();
             foreach (Row row in all.Skip(offset).Take(count))
             {
-                byte[] json = Serialize(shard.Value, row);
+                byte[] json = shard.Value == script.UnservableShard ? "[]"u8.ToArray() : Serialize(shard.Value, row);
                 budget.OnResponseBytesConsumed(json.Length);
                 entries.Add(new ShardEntry(new ResourceKey(shard, type, ResourceId.Parse(row.Id)), null, row.LastUpdated, json));
             }
@@ -196,7 +202,7 @@ internal sealed class SortedShards : IShardClientFactory
             int end = offset + count;
             ShardCursor? next = end < all.Length
                 ? cursor($"https://fhir-{shard.Value}.example.org/{type.Value}?_getpages=sorted-{shard.Value}&_offset={end}&_count={count}"
-                    + (sort is null ? string.Empty : $"&_sort={sort}"))
+                    + (sort is null ? string.Empty : $"&_sort={sort}") + script.CursorSuffix)
                 : null;
             return new ShardPage(entries, next, null);
         }
