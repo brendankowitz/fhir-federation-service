@@ -18,8 +18,9 @@ The wire contract is `docs/superpowers/specs/2026-11-19-fhir-federation-service-
   entries. An include repeated on a later page is counted once.
 - **410 means restart, not replay.** An expired continuation ends the run (exit code 3). The client does not retry
   or restart; start a new search from the original query.
-- **Follow-up read, two ways.** The CLI finishes the search and prints the summary first. With `--read` other than
-  `none`, it then reads only the first match:
+- **Follow-up read, two ways.** The CLI pages until there is no `next` link or `--max-pages` is reached, then prints
+  the summary. Paging can stop with `next` still present, so the search may be incomplete at that point. With `--read`
+  other than `none`, it then reads only the first match among the pages it fetched:
   - `--read alternate`: `entry.link[relation=alternate]`, the federation's proxied route
     `shards/{alias}/{type}/{id}`, using the **federation** credential (`FEDERATION_ACCESS_TOKEN`). If the first match
     has no alternate link, no read request is sent.
@@ -43,9 +44,10 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- --help
 ```
 
 Search a federation. The stock host serves search only when you opt in with `Federation:Backend:Mode=PrototypeCatalog`.
-Its pinned prototype profiles allow Patient `_id` and `given` search with `_count` up to 1, and qualified Patient read,
-so the examples below use only `_id`, `given` and `_count=1`. The hosts (`fed.example`, `shard-*.example`) are
-placeholders; substitute your own gateway and owners.
+Its pinned prototype profiles allow Patient `_id` and `given` search and qualified Patient read, and cap each outbound
+request to an owner at one match. `_count=1` in the examples below is a different limit: the federation page size the
+client asks the gateway for, one match per federation page. The examples use only `_id`, `given` and `_count=1`. The
+hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
 See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).
 
 ```powershell
@@ -83,7 +85,7 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- `
 | Variable | Use |
 | --- | --- |
 | `FEDERATION_BASE_URL` | Default for `--base`. |
-| `FEDERATION_ACCESS_TOKEN` | Optional bearer token, sent only to the federation base. |
+| `FEDERATION_ACCESS_TOKEN` | Bearer token, sent only to the federation base. The CLI runs without it, but the stock gateway refuses anonymous search (401). |
 | `SHARD_ACCESS_TOKEN` | Optional bearer token, sent only to `--direct-shard` shards. |
 
 Credentials are never accepted as arguments (an option such as `--token` is a usage error), so they stay out of
@@ -121,7 +123,7 @@ The summary counts distinct matches and includes by `fullUrl`.
 | 2 | Usage error (including a non-HTTPS base URL, a credential passed as an argument, or a token with a line break). |
 | 3 | Continuation expired (HTTP 410). Restart the search from the original query. |
 | 4 | Federation or HTTP error: a non-2xx status or redirect (the status and parsed OperationOutcome issues are shown, not the body), a timeout, a response that could not be read, or one that is not a valid FHIR response. |
-| 5 | A link was outside the allowed scope and was not followed (for example a `next` link outside the federation base). Also, after a completed search: `--read direct` when the first match's shard was not given with `--direct-shard`, or `--read alternate` when the first match has no alternate link (the federation may have proxied reads disabled). In those read cases the search output and summary were already printed and no read request is sent. |
+| 5 | A link was outside the allowed scope and was not followed (for example a `next` link outside the federation base). Also, after paging stops and the summary is printed: `--read direct` when the first match's shard was not given with `--direct-shard`, or `--read alternate` when the first match has no alternate link (the federation may have proxied reads disabled). In those read cases the search output and summary were already printed and no read request is sent. |
 
 ## Tests
 
@@ -153,7 +155,7 @@ A manual run, outside these tests and not repeatable from this repository alone,
 `Federation:Backend:Mode=PrototypeCatalog` with two synthetic HTTPS owners. It observed:
 
 - `_id=dup` with `_count=1` reported two physical matches from two owners, with distinct `fullUrl`s.
-- `given=Gus` selected the west owner only.
+- `given=Gus` returned one match, owned by west.
 - The `name=Orchid` collision walkthrough in the [sample client guide](../../docs/site/sample-client.md) still gets
   HTTP 400 from the warm stock gateway.
 
