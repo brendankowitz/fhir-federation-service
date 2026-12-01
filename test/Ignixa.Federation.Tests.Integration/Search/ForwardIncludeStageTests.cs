@@ -192,7 +192,7 @@ public sealed class ForwardIncludeStageTests
     }
 
     [Fact]
-    public async Task OutcomesAreAtMostOneOfEachInAStableOrder()
+    public async Task AllThreeOutcomesAreReportedSuppressedThenVersionedReferenceThenIncomplete()
     {
         // The resolver itself reports denied paths first, versioned references while discovering and truncation last, so
         // this order cannot be told apart from the resolver's own; the one-of-each part is proven by the multi-path cases.
@@ -349,7 +349,6 @@ public sealed class ForwardIncludeStageTests
 
     private static SearchCapabilities Capabilities()
     {
-        ResourceType patient = Patient;
         ResourceType organization = ResourceType.Parse("Organization");
         ResourceType practitioner = ResourceType.Parse("Practitioner");
         List<SearchParameterSupport> patientParameters =
@@ -361,18 +360,18 @@ public sealed class ForwardIncludeStageTests
         ];
         ResourceSearchSupport[] resources =
         [
-            new(patient, patientParameters, ["Patient:organization", "Patient:general-practitioner", "Patient:link"], []),
+            new(Patient, patientParameters, ["Patient:organization", "Patient:general-practitioner", "Patient:link"], []),
             new(organization, [new("_id", SearchParamType.Token, null)], [], []),
             new(practitioner, [new("_id", SearchParamType.Token, null)], [], []),
         ];
         ReferencePathCertification Path(ResourceType target, string code) => new(
-            new ReferencePath(patient, code, target), ReferencePathOperations.IncludeExtraction, ReferenceSearchForms.None, ReferenceSearchForms.None);
+            new ReferencePath(Patient, code, target), ReferencePathOperations.IncludeExtraction, ReferenceSearchForms.None, ReferenceSearchForms.None);
         var certification = new SearchCertification(
             new Dictionary<SearchParamType, IReadOnlyCollection<string>> { [SearchParamType.String] = ["exact"] },
             [SearchParamType.String, SearchParamType.Token],
             [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference],
             ["Patient?"],
-            [Path(organization, "organization"), Path(practitioner, "general-practitioner"), Path(patient, "link")]);
+            [Path(organization, "organization"), Path(practitioner, "general-practitioner"), Path(Patient, "link")]);
         return new SearchCapabilities(
             SearchWorld.Registry,
             SearchWorld.Registry.Shards.Select(s => new ShardSearchCapability(s.Id, resources, certification, "4.0.1")),

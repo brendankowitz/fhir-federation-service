@@ -1,3 +1,4 @@
+using System.Text;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
 
@@ -26,7 +27,7 @@ internal sealed class ForwardIncludeShards : IShardClient
             new ResourceKey(ShardId.Parse(shard), ResourceType.Parse(type), ResourceId.Parse(id)),
             version,
             null,
-            System.Text.Encoding.UTF8.GetBytes($$"""{"resourceType":"{{type}}","id":"{{id}}","note":"{{shard}}"}"""));
+            Encoding.UTF8.GetBytes($$"""{"resourceType":"{{type}}","id":"{{id}}","note":"{{shard}}"}"""));
         _store.Add(entry);
         return entry;
     }

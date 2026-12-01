@@ -70,17 +70,15 @@ internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Incl
         CancellationToken cancellationToken)
     {
         var resolver = new ForwardIncludeResolver(client, registry, maxIncludesPerPage, specification, fits);
-        IncludeResult result;
         try
         {
-            result = await resolver.ResolveAsync(matches, Includes, Authorized, remainingFetches, cancellationToken);
+            IncludeResult result = await resolver.ResolveAsync(matches, Includes, Authorized, remainingFetches, cancellationToken);
+            return new ForwardIncludePage(result.Includes, OutcomesOf(result));
         }
         catch (ForwardIncludeRequestTooLargeException ex)
         {
             throw new FetchBudgetExhaustedException(ex.Message, ex);
         }
-
-        return new ForwardIncludePage(result.Includes, OutcomesOf(result));
     }
 
     private static List<ReadOnlyMemory<byte>> OutcomesOf(IncludeResult result)

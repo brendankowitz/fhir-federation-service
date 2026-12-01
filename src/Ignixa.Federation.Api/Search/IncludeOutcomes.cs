@@ -12,7 +12,7 @@ internal static class IncludeOutcomes
     public static ReadOnlyMemory<byte> Suppressed { get; } =
         Warning("suppressed", "Some included resources were omitted because the caller may not read their type.");
 
-    /// <summary>The outcome when a forward include followed a versioned reference but returned its target's current version.</summary>
+    /// <summary>The outcome when a forward include met a versioned reference; any target it includes is that target's current version.</summary>
     public static ReadOnlyMemory<byte> VersionedReference { get; } =
         Warning("not-supported", "A versioned reference was resolved to the current version of its target.");
 
