@@ -18,6 +18,7 @@ Exit codes: 0 PASS, 1 FAIL, 2 usage error.
 """
 
 import argparse
+import ipaddress
 import re
 import subprocess
 import sys
@@ -102,8 +103,29 @@ def sample_arguments(expectation: Expectation) -> list[str]:
 
 _USAGE_PATH_CHARS = r"A-Za-z0-9\-._~!$&'()*+,;=:@/"
 # The sample prints URLs through .NET Uri.GetComponents, which rewrites percent-encoding, backslashes,
-# spaces, non-ASCII and dot segments. A base is accepted only in a form that is printed unchanged.
+# spaces, non-ASCII, dot segments and unusual host spellings. A base is accepted only in a form that
+# is printed unchanged. IGNORECASE covers scheme and host case; canonical() folds those for comparison.
 _PLAIN_BASE = re.compile(rf"https://[A-Za-z0-9._:\[\]\-]+(/[{_USAGE_PATH_CHARS}]*)?", re.IGNORECASE)
+_NUMERIC_LABEL = re.compile(r"\d+|0x[0-9a-f]+")
+
+
+def _host_is_canonical(parts) -> bool:
+    """True if .NET prints the host as written (case aside): no empty labels, canonical IP literals."""
+    host = parts.hostname  # lowercased, brackets removed
+    if parts.netloc.startswith("["):
+        try:
+            return ipaddress.IPv6Address(host).compressed == host
+        except ValueError:
+            return False
+    labels = host.removesuffix(".").split(".")  # a single trailing dot is kept by .NET
+    if not all(labels):
+        return False
+    if all(_NUMERIC_LABEL.fullmatch(label) for label in labels):
+        try:
+            return str(ipaddress.IPv4Address(host)) == host
+        except ValueError:
+            return False
+    return True
 
 
 def _https_base(value: str) -> str:
@@ -121,7 +143,9 @@ def _https_base(value: str) -> str:
         raise problem
     if "@" in parts.netloc or "?" in value or "#" in value:
         raise problem
-    if not _PLAIN_BASE.fullmatch(value) or {".", ".."} & set(parts.path.split("/")):
+    if not value.isascii() or not _PLAIN_BASE.fullmatch(value) or {".", ".."} & set(parts.path.split("/")):
+        raise problem
+    if not _host_is_canonical(parts):
         raise problem
     return _with_slash(value)
 

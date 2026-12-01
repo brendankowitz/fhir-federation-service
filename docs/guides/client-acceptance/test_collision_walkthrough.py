@@ -300,14 +300,36 @@ class ParseArgumentsTests(unittest.TestCase):
             "non-ASCII path": "https://fed.example/f\u00edhir/",
             "non-ASCII host": "https://f\u00e9d.example/fhir/",
             "pipe": "https://fed.example/f|hir/",
+            "case-folding non-ASCII path": "https://fed.example/\u017f/",
+            "case-folding non-ASCII host": "https://fe\u212a.example/",
+            "short IPv4": "https://127.1/fhir/",
+            "hex IPv4": "https://0x7f.0.0.1/fhir/",
+            "integer IPv4": "https://2130706433/fhir/",
+            "octal IPv4": "https://017.0.0.1/fhir/",
+            "non-canonical IPv6": "https://[0:0::1]/fhir/",
+            "empty host label": "https://a..b/fhir/",
+            "dot host": "https://./fhir/",
+            "future IP literal": "https://[v1.x]/fhir/",
         }
         for name, base in spellings.items():
             with self.subTest(name):
                 self.usage_error(*self.valid(base=base))
 
-    def test_canonical_bases_are_accepted_unchanged(self):
-        parsed = self.parse(*self.valid("https://fed.example:8443/~fhir/a;x=1/", "https://a.example/", "https://b.example"))
-        self.assertEqual(parsed.expectation.federation_base, "https://fed.example:8443/~fhir/a;x=1/")
+    def test_canonical_bases_are_accepted(self):
+        spellings = [
+            "HTTPS://FED.EXAMPLE/fhir/",
+            "https://fed.example./fhir/",
+            "https://[::1]:8443/fhir/",
+            "https://127.0.0.1:8443/fhir/",
+            "https://fed.example:8443/~fhir/a;x=1/",
+        ]
+        for base in spellings:
+            with self.subTest(base):
+                parsed = self.parse(*self.valid(base=base))
+                self.assertEqual(parsed.expectation.federation_base, base)
+
+    def test_shard_bases_without_a_trailing_slash_get_one(self):
+        parsed = self.parse(*self.valid(east="https://a.example", west="https://b.example"))
         self.assertEqual(parsed.expectation.shard_bases, ("https://a.example/", "https://b.example/"))
 
     def test_unknown_arguments_are_rejected_without_echoing_them(self):

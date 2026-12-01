@@ -218,12 +218,14 @@ python -B docs/guides/client-acceptance/collision_walkthrough.py `
 | `--max-pages N` | Page limit passed to the sample. Default 10, minimum 3. |
 | `--dotnet PATH` | The `dotnet` to use. Default `dotnet`. |
 
-A base must be an absolute `https` URL with an ASCII host and a plain path, and no userinfo, query or fragment. The
-sample prints URLs through .NET's `Uri`, which rewrites some spellings, so the driver accepts only bases that print
-unchanged. The path may use only `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ /`, with no `.` or `..` segment: no
-percent-encoding, backslashes, spaces or non-ASCII characters. Any other spelling, such as
-`https://fed.example/gateway/../fhir/`, is a usage error (exit 2) before anything is built. The driver never rewrites
-a base.
+A base must be an absolute `https` URL with no userinfo, query or fragment. The host and path must already be in the
+form .NET prints, because the sample prints URLs through .NET's `Uri`, which rewrites some spellings. The driver adds a
+missing trailing `/` but otherwise passes a base to the sample as given; scheme and host case and port 443 are
+normalised only when it compares URLs. The host must be ASCII with no empty labels, and an IP literal must be in its
+canonical form (dotted-decimal IPv4 or compressed IPv6 in brackets). The path may use only
+`A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ /`, with no `.` or `..` segment: no percent-encoding, backslashes,
+spaces or non-ASCII characters. Any other spelling, such as `https://fed.example/gateway/../fhir/`, is a usage error
+(exit 2) before anything is built.
 
 The driver builds the sample in Release, then runs the equivalent of the sample command in
 [Run and adapt the .NET sample](../site/sample-client.md) and prints the sample's own stdout and stderr. It then
