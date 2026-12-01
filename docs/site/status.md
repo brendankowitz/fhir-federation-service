@@ -24,12 +24,12 @@ Examples assume the named types, parameters and reference paths are admitted. �
 | `Patient?_has:Observation:subject:status=final` | Conditional: depth-one **distributed** reverse chain | Pages owner-specific matches after witness discovery. Multiple `_has` clauses intersect by owner and ID, not ID alone. Requires the witness type grant and an explicit dialect map even for pages that never count. A valid **passthrough** `_has` plan is not executed. [Reverse-chain tests][reverse]. |
 | Same distributed `_has` with `_summary=count` or `_count=0` | Conditional: exact reverse-chain count | Resolves witnesses first, then counts on surviving owners within the remaining budget. No witness keys → exact zero; a dangling witness is not itself a match. [Reverse-count tests][reverse-count]. |
 | `Patient?_revinclude=Observation:subject` | Conditional: reverse includes for an ordinary unsorted page | `IRevIncludePageResolver` gets exactly the emitted matches; output keeps owning shard identities. A denied include type is omitted with a generic outcome, not a forbidden primary search. Overflow adds an incomplete outcome. No resolver → valid shape not executed; no count, paged total, sort, chain or forward include combination. [Endpoint tests][revinclude], [Core executor][revinclude-core]. |
+| `_sort=_lastUpdated` or `_sort=-_lastUpdated`, GET or form POST | Conditional: sorted ordinary search | Requires every shard profile to certify stable `_lastUpdated` order; the pinned prototype profiles do not, so the stock catalog host refuses the sort with 400. Merges owner pages by `_lastUpdated` and keeps every owner's resources distinct, even when instants or IDs coincide. Its next link keeps the page size and direction. A changed saved anchor or owner profile is 410. No total, count, include, revinclude or chain combination. Other sort keys and multi-key sort are outside v1. [Sorted endpoint tests][sorted], [Core merge tests][sort]. |
 
 ## Not available over HTTP
 
 | Request | What exists | What to expect |
 | --- | --- | --- |
-| `_sort=_lastUpdated` or `_sort=-_lastUpdated` | Certified planner shape and [Core sorted-page merge tests][sort]. | Even when certified, the dispatcher does not execute a sorted HTTP page. Other sort keys and multi-key sort are outside v1. |
 | `_total=accurate` or `_total=estimate` **on a page** | The [v1 design] calls for exact counts when certified, not a guessed total. | A paged plan with `IncludeTotal` is refused even when a count-only request works. Use a separate count-only query if needed; it is a separate observation, not a snapshot guarantee. [Paged-total refusal][count]. |
 | `Observation?_include=Observation:subject` | Planner admission and [forward-include fetch tests][include]. | No forward-include execution branch in the [HTTP dispatcher]. An explicit `_revinclude` is a different feature. |
 | Deeper chains, wildcard or `:iterate` includes, `_elements`, non-count `_summary`, non-JSON representation | Not supported in v1; see [control tests][controls], [include planner tests][include-plan] and the [v1 design]. | Unsupported search parameters are not forwarded as best effort. Unsupported representation or POST media type gets 415, not an XML Bundle. |
@@ -57,6 +57,7 @@ Two shards' `Patient/42` entries are distinct: `entry.fullUrl` points to the act
 [revinclude]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchRevIncludeTests.cs
 [revinclude-core]: ../../src/Ignixa.Federation.Core/Execution/References/RevIncludePageExecutor.cs
 [sort]: ../../test/Ignixa.Federation.Core.UnitTests/Execution/Sorted/SortedPageExecutorMergeTests.cs
+[sorted]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchSortedTests.cs
 [include]: ../../test/Ignixa.Federation.Core.UnitTests/Execution/Includes/ForwardIncludeFetchTests.cs
 [controls]: ../../test/Ignixa.Federation.Core.UnitTests/Search/SearchPlannerControlTests.cs
 [include-plan]: ../../test/Ignixa.Federation.Core.UnitTests/Search/SearchPlannerIncludeTests.cs
