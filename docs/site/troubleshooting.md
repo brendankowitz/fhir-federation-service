@@ -32,10 +32,12 @@ If the process **never starts**, compare [binding](binding.md) and [configuratio
 
 | Symptom | Check in order |
 | --- | --- |
-| 400 on the next GET | Follow the returned link unchanged: same type, `ct` only. If failures follow replica turnover rather than a particular client, test issuance on A and redemption on B. Check shared Data Protection keys and application name before changing JWT settings. [Route registration][routes] · [replay tests][replay] |
+| 400 on the next GET | Follow the returned link unchanged: same type, `ct` only. If failures follow replica turnover rather than a particular client, test issuance on A and redemption on B. Check shared Data Protection keys and application name before changing JWT settings. A cached reference sent to an older or no-store receiver gets 400 even with the right keys; check the serving pool. [Route registration][routes] · [replay tests][replay] · [server paging](server-paging.md) |
 | 403 on `next` | Check identity, roles and grants; decryption alone does not authorize replay. [Replay tests][replay] |
-| 410 `not-found` on `next` | Restart the original search. Check age against both token lifetimes, relevant definition changes, and a missing replay anchor. Save neither shard cursors nor offsets as substitutes. [Continuation tests][replay] · [lifetime tests][lifetime] |
-| 503 instead of a page with `next` | If readiness is green, check whether the successor exceeded inline or accepted query size. Reproduce with fewer synthetic predicates/streams; separate that result from a signing or capability outage. Public paging does not spill oversized state to Redis in this checkout. [Dispatcher][search] · [failure tests][failure] |
+| 410 `not-found` on `next` | Restart the original search. Check age against both token lifetimes, relevant definition changes, and a missing replay anchor. For a cached reference, check that the replicas use the same store and that the entry wasn't evicted or expired, including after predecessor shortening. Save neither shard cursors nor offsets as substitutes. [Continuation tests][replay] · [lifetime tests][lifetime] |
+| 503 `transient`: cannot link next page | Check the actual next GET against the gateway's query and request-line limits. On a no-store host, also check whether the next state exceeds the inline budget. Reproduce with fewer synthetic predicates or streams, and distinguish the failure from a signing or capability outage. Installing Redis does not change stock behavior. [Dispatcher][search] · [failure tests][failure] |
+| 503 `transient`: continuation store unavailable | This is not a cache miss. Check store connectivity and operation failures on cache-enabled replicas separately from readiness and shard health. [Server paging](server-paging.md) |
+| 500 `exception`: continuation storage limit | In the cache-enabled composition the next state exceeds the cached envelope limit. Narrow the search or its rewrites; the error is not an empty final page. [Limits and budgets](limits.md) |
 
 Confirm recovery by following two successive pages across replicas. See [server paging](server-paging.md) before rotating keys or changing token sizes.
 
