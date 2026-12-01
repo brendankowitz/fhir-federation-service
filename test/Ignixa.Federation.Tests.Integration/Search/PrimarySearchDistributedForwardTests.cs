@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -15,8 +16,11 @@ using Ignixa.Federation.Tests.Integration.Budgets;
 using Ignixa.Federation.Tests.Integration.Continuations;
 using Ignixa.Specification.ValueSets.Normative;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Net.Http.Headers;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
@@ -38,6 +42,11 @@ public sealed class PrimarySearchDistributedForwardTests
 
     private static readonly string EastRewrite = Subject("Patient/dup", EastPatient);
     private static readonly string WestRewrite = Subject(EastPatient);
+    private static readonly ShardCall EastWitness = new("east", ShardSearchMethod.PostSearch, Witness, 100, null);
+    private static readonly ShardCall EastWitnessNext = new("east", null, null,
+        0, "https://fhir-east.example.org/Patient?_getpages=opaque-east&_offset=1&_count=1");
+    private static readonly SearchWorld.SeedResource SecondEastWitness = new("Patient", "east-only",
+        """{"resourceType":"Patient","id":"east-only","name":[{"given":["Eli"]}]}"""u8.ToArray());
 
     [Theory]
     [InlineData(false)]
@@ -137,6 +146,149 @@ public sealed class PrimarySearchDistributedForwardTests
         result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
         result.IssueCode.ShouldBe("too-costly");
         host.Shards.Calls.Select(c => c.Parameters).ShouldBe(Enumerable.Repeat(Witness, witnesses));
+    }
+
+    [Fact]
+    public async Task DefaultBindingMetersWitnessBytesAcrossPages()
+    {
+        int firstBytes = SearchWorld.Slice("east", "Patient", "dup").Length;
+        long limit = (long)firstBytes + SecondEastWitness.Json.Length - 1;
+        var answeredAt = new List<long>();
+        using SearchHost host = StartWithPagedWitnesses(setup =>
+        {
+            setup.Settings["Federation:Limits:MaxResponseBytes"] = limit.ToString(CultureInfo.InvariantCulture);
+            setup.Shards.Answered = budget => answeredAt.Add(budget.ResponseBytes);
+        });
+
+        SearchResult result = await host.GetAsync("/Observation?" + Paged);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
+        result.IssueCode.ShouldBe("too-costly");
+        result.Entries.ShouldBeEmpty();
+        result.Link("next").ShouldBeNull();
+        host.Shards.Calls.ShouldBe([EastWitness, EastWitnessNext]);
+        // The continuation reached the transport but its bytes breached the request meter before Core got the page.
+        answeredAt.ShouldBe([(long)firstBytes]);
+    }
+
+    [Fact]
+    public async Task InstalledStrategyMapsLogicalWitnessPayloadRefusalToFetchBudgetExhaustion()
+    {
+        long firstBytes = SearchWorld.Slice("east", "Patient", "dup").Length;
+        long bothWitnessBytes = firstBytes + SecondEastWitness.Json.Length;
+        var answeredAt = new List<long>();
+        using SearchHost host = StartWithPagedWitnesses(setup =>
+        {
+            setup.Settings["Federation:Limits:MaxResponseBytes"] = bothWitnessBytes.ToString(CultureInfo.InvariantCulture);
+            setup.Shards.Answered = budget => answeredAt.Add(budget.ResponseBytes);
+        });
+        var strategy = host.Services.GetRequiredService<IDistributedForwardSearch>();
+        var view = host.Services.GetRequiredService<SearchCapabilities>();
+        var options = new FederationOptions();
+        host.Services.GetRequiredService<IConfiguration>().GetSection(FederationOptions.SectionName).Bind(options);
+        using var budget = new RequestBudget(options.Limits, options.Timeouts, view.Registry.Shards.Count,
+            host.Services.GetRequiredService<TimeProvider>(), TestContext.Current.CancellationToken);
+        IShardClient client = host.Shards.CreateClient(view, budget);
+        var primary = ResourceType.Parse("Observation");
+        var readable = new HashSet<ResourceType> { primary, ResourceType.Parse("Patient") };
+        var planner = new SearchPlanner(view, options.ChainResolution, options.Limits);
+        QueryPlan plan = planner.Plan(primary, SearchQuery.Parse("?" + Paged).Query.ShouldNotBeNull()).Plan.ShouldNotBeNull();
+
+        await Should.ThrowAsync<FetchBudgetExhaustedException>(() => strategy.ResolveAsync(
+            plan, view, readable, client, options.Limits, options.Timeouts, host.Shards.FitsSearchRequest,
+            fetchAllowance: 4, payloadByteAllowance: bothWitnessBytes - 1, budget.Token));
+
+        budget.Checkpoint();
+        answeredAt.ShouldBe([firstBytes, bothWitnessBytes]);
+        host.Shards.Calls.ShouldBe([EastWitness, EastWitnessNext]);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task DefaultBindingStopsWitnessDiscoveryAtTheLogicalOrPhysicalCallLimit(int sendsPerCall)
+    {
+        var answeredAt = new List<long>();
+        using SearchHost host = StartWithPagedWitnesses(setup =>
+        {
+            setup.Settings["Federation:Limits:BackendCallsPerShard"] = "1";
+            setup.Shards.SendsPerCall = sendsPerCall;
+            setup.Shards.Answered = budget =>
+            {
+                budget.Checkpoint();
+                answeredAt.Add(budget.BackendCalls);
+            };
+        });
+
+        SearchResult result = await host.GetAsync("/Observation?" + Paged);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
+        result.IssueCode.ShouldBe("too-costly");
+        result.Entries.ShouldBeEmpty();
+        result.Link("next").ShouldBeNull();
+        host.Shards.Calls.ShouldBe([EastWitness, EastWitnessNext]);
+        // With one send per call, both pages return and Core refuses before asking west. With a retry, the meter stops
+        // the continuation before it can return a page.
+        answeredAt.ShouldBe(sendsPerCall == 1 ? [1L, 2L] : [2L]);
+    }
+
+    [Fact]
+    public async Task DefaultBindingOverallDeadlineDuringWitnessSendReturnsGatewayTimeout()
+    {
+        var time = new ManualTimeProvider();
+        var deadline = TimeSpan.FromMinutes(1);
+        int answered = 0;
+        using SearchHost host = StartWithDefault(setup =>
+        {
+            setup.Time = time;
+            setup.Settings["Federation:Limits:MaxParallelBackendCalls"] = "1";
+            setup.Settings["Federation:Timeouts:Request"] = deadline.ToString("c", CultureInfo.InvariantCulture);
+            // Advance after the witness send is charged, before the transport checks its token or answers.
+            setup.Shards.DuringCall = () => time.Advance(deadline);
+            setup.Shards.Answered = _ => answered++;
+        });
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+
+        SearchResult result = await host.GetCancellableAsync("/Observation?" + Paged, host.Token(), guard.Token).WaitAsync(guard.Token);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.GatewayTimeout, result.Body);
+        result.IssueCode.ShouldBe("timeout");
+        result.Entries.ShouldBeEmpty();
+        result.Link("next").ShouldBeNull();
+        host.Shards.Calls.ShouldBe([EastWitness]);
+        answered.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task DefaultBindingCallerAbortDuringWitnessSendDoesNotReturnGatewayTimeout()
+    {
+        using var caller = new CancellationTokenSource();
+        int answered = 0;
+        using SearchHost host = StartWithDefault(setup =>
+        {
+            setup.Time = new ManualTimeProvider();
+            setup.Settings["Federation:Limits:MaxParallelBackendCalls"] = "1";
+            setup.Shards.DuringCall = caller.Cancel;
+            setup.Shards.Answered = _ => answered++;
+        });
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        string token = host.Token();
+
+        // Abort at the same in-call boundary. Keep the HTTP wait independent so a manufactured 504 would be visible.
+        HttpContext response = await host.Server.SendAsync(http =>
+        {
+            http.Request.Method = HttpMethods.Get;
+            http.Request.Path = "/Observation";
+            http.Request.QueryString = new QueryString("?" + Paged);
+            http.Request.Headers[HeaderNames.Authorization] = "Bearer " + token;
+            http.RequestAborted = caller.Token;
+        }, guard.Token).WaitAsync(guard.Token);
+
+        response.Response.StatusCode.ShouldBe(StatusCodes.Status499ClientClosedRequest);
+        host.Shards.Calls.ShouldBe([EastWitness]);
+        answered.ShouldBe(0);
     }
 
     [Fact]
@@ -992,6 +1144,18 @@ public sealed class PrimarySearchDistributedForwardTests
             setup.Settings.Remove("Federation:ChainResolution:Passthrough:0");
             setup.Shards.Matches = Matches;
             configure?.Invoke(setup);
+        });
+
+    private static SearchHost StartWithPagedWitnesses(Action<SearchHostSetup> configure) =>
+        StartWithDefault(setup =>
+        {
+            setup.Settings["Federation:Limits:MaxParallelBackendCalls"] = "1";
+            setup.Shards.PageSizeLimit = 1;
+            var resources = new Dictionary<string, IReadOnlyList<SearchWorld.SeedResource>>(SearchWorld.Resources, StringComparer.Ordinal);
+            resources["east"] = [.. resources["east"].Select(resource => resource is { Type: "Patient", Id: "east-only" }
+                ? SecondEastWitness : resource)];
+            setup.Shards.Resources = resources;
+            configure(setup);
         });
 
     private static SearchCapabilities Capabilities() => SearchWorld.Capabilities(distributedForward: true, patientGiven: true);
