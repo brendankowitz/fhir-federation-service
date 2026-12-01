@@ -25,7 +25,7 @@ If the process **never starts**, compare [binding](binding.md) and [configuratio
 ## “A basic search works, but my filter, count or sort doesn't”
 
 - [ ] Separate **400 `invalid`**, **400 `not-supported`**, **400 `too-costly`** and **501 `not-supported`** before changing configuration. With synthetic values, start with an admitted type and add one occurrence at a time. Check encoding, repetition and modifiers; don't remove a production predicate and present the result as equivalent. [Search handler][search] · [failure tests][failure]
-- [ ] For an unsupported shape, compare the current metadata and the [support matrix](status.md). A planner refusal for lack of proof is different from a valid plan with no HTTP executor. For example, a certified sort still does not imply sorted HTTP paging. Exact count requires its own proof and shard count dialects; paged `_total=accurate` is not a substitute for count-only. [Dispatcher][search] · [count tests][count]
+- [ ] For an unsupported shape, compare the current metadata and the [support matrix](status.md). A planner refusal for lack of proof is different from a valid plan with no HTTP executor. For example, a sort beside an include is refused even when every owner certifies the sort. Exact count requires its own proof and shard count dialects; paged `_total=accurate` is not a substitute for count-only. [Dispatcher][search] · [count tests][count]
 - [ ] For 413/414/415, check the request at ingress **and** the gateway. For an initial search, try a UTF-8 form POST to `/{type}/_search`; sending JSON is not a workaround. Never convert an opaque next link into a POST. [Ingress cases][failure] · [continuation tests][replay]
 
 ## “The first page worked, then paging broke”

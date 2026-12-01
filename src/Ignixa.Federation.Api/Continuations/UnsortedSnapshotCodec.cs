@@ -1,5 +1,3 @@
-using System.Buffers.Binary;
-using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Identity;
@@ -28,8 +26,6 @@ internal sealed class UnsortedSnapshotCodec
     private const byte AtStart = 0;
     private const byte AtSearch = 1;
     private const byte AtCursor = 2;
-    private const int MinimumRequestBytes = (4 * sizeof(int)) + sizeof(byte) + 2; // Two nonempty strings.
-    private const int MinimumOccurrenceBytes = (2 * sizeof(int)) + 1; // Nonempty key, possibly empty value.
     private const int RegistryVersionBytes = 32;
     private readonly int _byteLimit;
     private readonly ShardRegistry _registry;
@@ -48,13 +44,13 @@ internal sealed class UnsortedSnapshotCodec
         bytes = null;
         try
         {
-            var writer = new PayloadWriter(_byteLimit);
+            var writer = new SnapshotPayloadWriter(_byteLimit);
             writer.WriteByte(Version);
             writer.WriteInt32(snapshot.PageSize);
             writer.WriteInt32(snapshot.Streams.Count);
             foreach (ShardSearchRequest stream in snapshot.Streams)
             {
-                WriteRequest(writer, stream);
+                writer.WriteRequest(stream);
             }
 
             WriteContinuation(writer, snapshot.Continuation);
@@ -67,7 +63,7 @@ internal sealed class UnsortedSnapshotCodec
             bytes = writer.ToArray();
             return UnsortedSnapshotOutcome.Success;
         }
-        catch (PayloadTooLargeException)
+        catch (SnapshotPayloadTooLargeException)
         {
             return UnsortedSnapshotOutcome.TooLarge;
         }
@@ -103,9 +99,9 @@ internal sealed class UnsortedSnapshotCodec
 
         try
         {
-            var reader = new PayloadReader(bytes[1..^RegistryVersionBytes]);
+            var reader = new SnapshotPayloadReader(bytes[1..^RegistryVersionBytes]);
             int pageSize = reader.ReadInt32();
-            int streamCount = reader.ReadCount(MinimumRequestBytes);
+            int streamCount = reader.ReadCount(SnapshotPayloadReader.MinimumRequestBytes);
             if (streamCount == 0)
             {
                 return UnsortedSnapshotOutcome.Invalid;
@@ -114,7 +110,7 @@ internal sealed class UnsortedSnapshotCodec
             var streams = new List<ShardSearchRequest>();
             for (int i = 0; i < streamCount; i++)
             {
-                streams.Add(ReadRequest(ref reader));
+                streams.Add(reader.ReadRequest());
             }
 
             UnsortedContinuation continuation = ReadContinuation(ref reader);
@@ -157,42 +153,12 @@ internal sealed class UnsortedSnapshotCodec
         return Convert.FromHexString(_registry.ComputeVersion(streams.Select(stream => stream.Shard)));
     }
 
-    private static void WriteRequest(PayloadWriter writer, ShardSearchRequest request)
-    {
-        writer.WriteText(request.Shard.Value);
-        writer.WriteText(request.Type.Value);
-        writer.WriteInt32(request.PageSize);
-        writer.WriteByte(request.Method == ShardSearchMethod.Get ? (byte)0 : (byte)1);
-        writer.WriteInt32(request.Parameters.Count);
-        foreach (ParameterOccurrence occurrence in request.Parameters)
-        {
-            writer.WriteText(occurrence.Key);
-            writer.WriteText(occurrence.Value);
-        }
-    }
-
-    private static ShardSearchRequest ReadRequest(ref PayloadReader reader)
-    {
-        var shard = ShardId.Parse(reader.ReadText());
-        var type = ResourceType.Parse(reader.ReadText());
-        int count = reader.ReadInt32();
-        ShardSearchMethod method = reader.ReadFlag() ? ShardSearchMethod.PostSearch : ShardSearchMethod.Get;
-        int occurrenceCount = reader.ReadCount(MinimumOccurrenceBytes);
-        var occurrences = new List<ParameterOccurrence>();
-        for (int i = 0; i < occurrenceCount; i++)
-        {
-            occurrences.Add(new ParameterOccurrence(reader.ReadText(), reader.ReadText()));
-        }
-
-        return new ShardSearchRequest(shard, type, occurrences, count, method);
-    }
-
-    private static void WriteContinuation(PayloadWriter writer, UnsortedContinuation continuation)
+    private static void WriteContinuation(SnapshotPayloadWriter writer, UnsortedContinuation continuation)
     {
         if (continuation.Search is { } replay)
         {
             writer.WriteByte(AtSearch);
-            WriteRequest(writer, replay);
+            writer.WriteRequest(replay);
             WriteAnchor(writer, continuation.LastEmitted!);
         }
         else if (continuation.Cursor is { } cursor)
@@ -225,15 +191,15 @@ internal sealed class UnsortedSnapshotCodec
         }
     }
 
-    private static UnsortedContinuation ReadContinuation(ref PayloadReader reader) => reader.ReadByte() switch
+    private static UnsortedContinuation ReadContinuation(ref SnapshotPayloadReader reader) => reader.ReadByte() switch
     {
         AtStart => UnsortedContinuation.AtStart(ShardId.Parse(reader.ReadText())),
-        AtSearch => UnsortedContinuation.AtSearch(ReadRequest(ref reader), ReadAnchor(ref reader)),
+        AtSearch => UnsortedContinuation.AtSearch(reader.ReadRequest(), ReadAnchor(ref reader)),
         AtCursor => ReadCursor(ref reader),
         _ => throw new FormatException("Unknown continuation shape."),
     };
 
-    private static UnsortedContinuation ReadCursor(ref PayloadReader reader)
+    private static UnsortedContinuation ReadCursor(ref SnapshotPayloadReader reader)
     {
         var shard = ShardId.Parse(reader.ReadText());
         var type = ResourceType.Parse(reader.ReadText());
@@ -245,123 +211,13 @@ internal sealed class UnsortedSnapshotCodec
         return UnsortedContinuation.AtCursor(new ShardCursor(shard, type, target, redemption), anchor, cycle);
     }
 
-    private static void WriteAnchor(PayloadWriter writer, ResourceKey anchor)
+    private static void WriteAnchor(SnapshotPayloadWriter writer, ResourceKey anchor)
     {
         writer.WriteText(anchor.Shard.Value);
         writer.WriteText(anchor.Type.Value);
         writer.WriteText(anchor.Id.Value);
     }
 
-    private static ResourceKey ReadAnchor(ref PayloadReader reader) =>
+    private static ResourceKey ReadAnchor(ref SnapshotPayloadReader reader) =>
         new(ShardId.Parse(reader.ReadText()), ResourceType.Parse(reader.ReadText()), ResourceId.Parse(reader.ReadText()));
-
-    private ref struct PayloadReader(ReadOnlySpan<byte> bytes)
-    {
-        private ReadOnlySpan<byte> _remaining = bytes;
-
-        public readonly bool AtEnd => _remaining.IsEmpty;
-
-        public byte ReadByte() => Take(sizeof(byte))[0];
-
-        public int ReadInt32() => BinaryPrimitives.ReadInt32BigEndian(Take(sizeof(int)));
-
-        public ulong ReadUInt64() => BinaryPrimitives.ReadUInt64BigEndian(Take(sizeof(ulong)));
-
-        public bool ReadFlag() => ReadByte() switch
-        {
-            0 => false,
-            1 => true,
-            _ => throw new FormatException("Invalid snapshot flag."),
-        };
-
-        public int ReadCount(int minimumItemBytes)
-        {
-            int count = ReadInt32();
-            return count >= 0 && count <= _remaining.Length / minimumItemBytes
-                ? count
-                : throw new FormatException("Invalid snapshot count.");
-        }
-
-        public string ReadText() => StrictUtf8.TryGetString(Take(ReadInt32()), out string? text)
-            ? text
-            : throw new FormatException("Invalid snapshot text.");
-
-        private ReadOnlySpan<byte> Take(int length)
-        {
-            if ((uint)length > (uint)_remaining.Length)
-            {
-                throw new FormatException("Invalid snapshot length.");
-            }
-
-            ReadOnlySpan<byte> field = _remaining[..length];
-            _remaining = _remaining[length..];
-            return field;
-        }
-    }
-
-    private sealed class PayloadWriter(int byteLimit)
-    {
-        private static readonly UTF8Encoding Encoding = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-        private byte[] _buffer = [];
-        private int _written;
-
-        public byte[] ToArray() => _buffer.AsSpan(0, _written).ToArray();
-
-        public void WriteByte(byte value) => Reserve(sizeof(byte))[0] = value;
-
-        public void WriteBytes(ReadOnlySpan<byte> bytes) => bytes.CopyTo(Reserve(bytes.Length));
-
-        public void WriteFlag(bool value) => WriteByte(value ? (byte)1 : (byte)0);
-
-        public void WriteInt32(int value) => BinaryPrimitives.WriteInt32BigEndian(Reserve(sizeof(int)), value);
-
-        public void WriteUInt64(ulong value) => BinaryPrimitives.WriteUInt64BigEndian(Reserve(sizeof(ulong)), value);
-
-        public void WriteText(string value)
-        {
-            // Even surrogate pairs need at least one UTF-8 byte per UTF-16 code unit. Reject by this lower
-            // bound before scanning, then reserve the exact byte count before encoding into the buffer.
-            if (value.Length > byteLimit - _written - sizeof(int))
-            {
-                throw new PayloadTooLargeException();
-            }
-
-            int length;
-            try
-            {
-                length = Encoding.GetByteCount(value);
-            }
-            catch (ArgumentException exception) when (exception is not EncoderFallbackException)
-            {
-                // A UTF-8 byte count that overflows Int32 cannot fit any configured payload budget.
-                throw new PayloadTooLargeException();
-            }
-
-            WriteInt32(length);
-            Encoding.GetBytes(value.AsSpan(), Reserve(length));
-        }
-
-        private Span<byte> Reserve(int length)
-        {
-            if (length > byteLimit - _written)
-            {
-                throw new PayloadTooLargeException();
-            }
-
-            int used = _written + length;
-            if (used > _buffer.Length)
-            {
-                int grown = _buffer.Length + Math.Min(_buffer.Length, byteLimit - _buffer.Length);
-                Array.Resize(ref _buffer, Math.Max(used, Math.Max(grown, Math.Min(byteLimit, 256))));
-            }
-
-            Span<byte> field = _buffer.AsSpan(_written, length);
-            _written = used;
-            return field;
-        }
-    }
-
-    [SuppressMessage("Design", "CA1032:Implement standard exception constructors",
-        Justification = "Private control-flow signal classified by Encode; it carries no input data.")]
-    private sealed class PayloadTooLargeException : Exception;
 }
