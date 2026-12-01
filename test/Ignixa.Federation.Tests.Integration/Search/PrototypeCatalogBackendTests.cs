@@ -177,10 +177,11 @@ public sealed class PrototypeCatalogBackendTests
     [InlineData("unconfigured")]
     public async Task WithoutTheMode_NoBackendIsComposed(string start)
     {
-        await using var rig = new CatalogBackendRig();
+        // Only this row configures the rig's owners into the host, so only it can show they are never called.
+        await using CatalogBackendRig? rig = start == "prototype-rows-without-mode" ? new CatalogBackendRig() : null;
         using SearchHost host = start switch
         {
-            "prototype-rows-without-mode" => rig.Start(setup => setup.Settings.Remove("Federation:Backend:Mode")),
+            "prototype-rows-without-mode" when rig is not null => rig.Start(setup => setup.Settings.Remove("Federation:Backend:Mode")),
             "unconfigured" => SearchHost.Start(setup =>
             {
                 setup.Unconfigure();
@@ -198,8 +199,11 @@ public sealed class PrototypeCatalogBackendTests
         host.Services.GetService<IShardReadBinding>().ShouldBeNull();
         host.Services.GetServices<IShardClientFactory>().OfType<HttpShardClientFactory>().ShouldBeEmpty();
         BackendWorkers(host).ShouldBeEmpty();
-        rig.Owners.East.Requests.ShouldBeEmpty();
-        rig.Owners.West.Requests.ShouldBeEmpty();
+        if (rig is not null)
+        {
+            rig.Owners.East.Requests.ShouldBeEmpty();
+            rig.Owners.West.Requests.ShouldBeEmpty();
+        }
     }
 
     [Fact]
