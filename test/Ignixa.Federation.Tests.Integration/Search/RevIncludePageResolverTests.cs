@@ -5,6 +5,7 @@ using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Specification.ValueSets.Normative;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
@@ -75,6 +76,48 @@ public sealed class RevIncludePageResolverTests
         result.Body.ShouldNotContain("Bundle");
         result.Link("next").ShouldBeNull();
         Lookups(host).ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnOwnKeyWithNoCertifiedSpellingIsNotSupportedBeforeAnyLookupIsSent(bool post)
+    {
+        // Own keys are certified only through link base aliases, and no shard registers any, so the planner admits the stage
+        // but no lookup can spell the emitted owner.
+        using SearchHost host = Start(s => s.Capabilities = AliasOnlyOwnSide());
+
+        SearchResult result = await SendAsync(host, post, Paged);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        result.IssueCode.ShouldBe("not-supported");
+        result.Body.ShouldNotContain("Bundle");
+        result.Link("next").ShouldBeNull();
+        Lookups(host).ShouldBeEmpty();
+    }
+
+    private static SearchCapabilities AliasOnlyOwnSide()
+    {
+        ResourceType patient = ResourceType.Parse("Patient");
+        ResourceType observation = ResourceType.Parse("Observation");
+        ResourceSearchSupport[] resources =
+        [
+            new(patient, [new("_id", SearchParamType.Token, null), new("family", SearchParamType.String, null), new("name", SearchParamType.String, null)],
+                [], ["Observation:subject"]),
+            new(observation, [new("_id", SearchParamType.Token, null), new("subject", SearchParamType.Reference, null)], [], []),
+        ];
+        var subject = new ReferencePathCertification(new ReferencePath(observation, "subject", patient), ReferencePathOperations.RevIncludeSearch,
+            ReferenceSearchForms.LinkBaseAliases, ReferenceSearchForms.CanonicalAbsolute, SearchWorld.Registry.Version, null,
+            "Observation?@Observation.subject:Patient");
+        var certification = new SearchCertification(
+            new Dictionary<SearchParamType, IReadOnlyCollection<string>> { [SearchParamType.String] = ["exact"] },
+            [SearchParamType.String, SearchParamType.Token],
+            [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference],
+            ["Patient?"],
+            [subject]);
+        return new SearchCapabilities(SearchWorld.Registry,
+            SearchWorld.Registry.Shards.Select(s => new ShardSearchCapability(s.Id, resources, certification, "4.0.1")),
+            TestSpecifications.R4);
     }
 
     private static string Body(string shard, string id) => Encoding.UTF8.GetString(SearchWorld.Slice(shard, "Observation", id));
