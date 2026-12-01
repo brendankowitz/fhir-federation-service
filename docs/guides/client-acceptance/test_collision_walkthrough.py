@@ -274,7 +274,7 @@ class ParseArgumentsTests(unittest.TestCase):
 
     def test_base_with_query_is_rejected_without_echoing_it(self):
         message = self.usage_error(*self.valid(base="https://fed.example/fhir/?secret=abc"))
-        self.assertIn("--base", message)
+        self.assertIn("argument --base:", message)
         self.assertNotIn("secret", message)
 
     def test_base_with_userinfo_or_fragment_is_rejected(self):
@@ -284,11 +284,11 @@ class ParseArgumentsTests(unittest.TestCase):
     def test_base_with_dot_segments_is_a_usage_error_not_a_false_fail(self):
         # The sample prints /gateway/../fhir/ as /fhir/, so a verbatim comparison could never match.
         message = self.usage_error(*self.valid(base="https://fed.example/gateway/../fhir/"))
-        self.assertIn("--base", message)
+        self.assertIn("argument --base:", message)
 
     def test_shard_base_with_dot_segments_is_a_usage_error(self):
         message = self.usage_error(*self.valid(east="https://fhir-east.example.org/x/../"))
-        self.assertIn("--shard-base", message)
+        self.assertIn("argument --shard-base:", message)
 
     def test_bases_the_sample_would_print_differently_are_rejected(self):
         spellings = {
