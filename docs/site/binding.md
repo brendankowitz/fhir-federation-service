@@ -24,8 +24,11 @@ In catalog mode the source may decline admission, leaving the host cold (live 20
 | --- | --- |
 | Any search page | A capability view whose registry matches the configured one, valid options, and an `IShardClientFactory`. Its client meters every physical send and consumed response chunk against the request budget; its fit check has no side effects. [Search construction][dispatch] · [Factory contract][factory] |
 | Exact count or distributed `_has` | A complete valid shard-to-`CountDialect` map. Paged distributed `_has` uses the map to measure generated requests; it need not execute a count. Count-only queries additionally need exact-count proof for the shape. [Dispatch][dispatch] · [Reverse-count tests][counts] |
-| Distributed forward chain or paged `_revinclude` | `IDistributedForwardSearch` or `IRevIncludePageResolver`, respectively, plus admitted paths and grants. Their absence does not disable ordinary searches. [Forward tests][forward] · [Reverse-include tests][includes] |
+| Paged distributed forward chain | The configured host supplies a default `IDistributedForwardSearch` without replacing an explicit strategy. The query still needs an admitted depth-one path, a certified rewrite shape and read grants for the primary and target types. [Default strategy][forward-strategy] · [Forward tests][forward] |
+| Paged `_revinclude` | An `IRevIncludePageResolver`, admitted paths and read grants. Its absence does not disable ordinary searches. [Reverse-include tests][includes] |
 | Owner-qualified reads | `ProxyReads`, an `IShardReadBinding` and an eligible searchable type. A proof-backed admission can restrict readable types further. Check the metadata `read` interaction, not just the setting. [Read eligibility tests][reads] · [Metadata generation][metadata] |
+
+For an admitted distributed forward chain, the default strategy searches for witnesses on the first page using the same metered client as primary paging. It checks request fit before sending each phase. A continuation rebuilds the owner-specific requests from the saved rewrites; it does not search for witnesses again. The stock Patient-only `PrototypeCatalog` does not certify forward chains, so it still refuses them before issuing any backend calls for the search.
 
 ## Diagnose validation in the right order
 
@@ -48,6 +51,7 @@ In catalog mode the source may decline admission, leaving the host cold (live 20
 [metadata]: ../../src/Ignixa.Federation.Api/Metadata/MetadataEndpoints.cs
 [factory]: ../../src/Ignixa.Federation.Api/Search/IShardClientFactory.cs
 [counts]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchReverseCountTests.cs
+[forward-strategy]: ../../src/Ignixa.Federation.Api/Search/DistributedForwardSearch.cs
 [forward]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchDistributedForwardTests.cs
 [includes]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchRevIncludeTests.cs
 [reads]: ../../test/Ignixa.Federation.Tests.Integration/Reads/ProxiedReadEligibilityTests.cs
