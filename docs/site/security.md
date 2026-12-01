@@ -8,7 +8,7 @@ sidebar_position: 14
 
 **Grant a federation role only if its holder may read every resource of each granted type on every participating shard.** A `Patient` grant is not a grant to read *one* patient. If the deployment needs consent, compartment, tenant or record-level restrictions within that population, do not expose it through that role. Adding a shard changes what existing role holders can see; review it like a new grant. [Security design, §10][design] · [grant evaluator][grants]
 
-This guide covers `af1407f`, including the authenticated search API from #17. There are two separate release decisions: the API enforces caller access; the operator must supply and verify the backend that uses the gateway's authority. The [stock host][host] and [shard project][shards] do **not** include a production shard HTTP transport. Registry validation is not evidence that a secret was resolved, a shard accepted a token, or a backend link was safe to follow. [Search composition][search] · [cold-host tests][cold]
+This guide covers the authenticated search API from #17 and the verified HTTPS shard backend from #19. There are two separate release decisions: the API enforces caller access; the operator must enable and verify the backend that uses the gateway's authority. The [stock host][host] composes the [shard project's][shards] HTTPS transport only under explicit `Federation:Backend:Mode=PrototypeCatalog`, an opt-in prototype limited to pinned backend profiles rather than a certified production backend; without that mode it has no shard transport. [Catalog backend][catalog-backend]. Registry validation is not evidence that a secret was resolved, a shard accepted a token, or a backend link was safe to follow. [Search composition][search] · [cold-host tests][cold]
 
 ## Which credential goes where?
 
@@ -32,7 +32,7 @@ Check indirect access as well as the primary type:
 
 ## Confine the gateway's outgoing requests
 
-For each `Federation:Shards` entry, record the owner, canonical HTTPS `BaseUrl`, each approved `LinkBaseAliases` value, token resource and read-only grant. The registry checks canonical bases and rejects overlapping ownership across shards. `Auth` supports `ManagedIdentity` with `Resource` and optional `ClientId`, or `ClientCredentials` with `TenantId`, `ClientId`, `Resource` and `SecretName`. The last field names a secret; never put its value there. Prefer a managed identity where supported; otherwise restrict secret-store access to the owning workload and rehearse rotation. [Registry credential tests][registry-auth] · [base and alias tests][bases]
+For each `Federation:Shards` entry, record the owner, canonical HTTPS `BaseUrl`, each approved `LinkBaseAliases` value, token resource and read-only grant. The registry checks canonical bases and rejects overlapping ownership across shards. `Auth` supports `ManagedIdentity` with `Resource` and optional `ClientId`, or `ClientCredentials` with `TenantId`, `ClientId`, `Resource` and `SecretName`. The last field names a secret; never put its value there. Prefer a managed identity where supported; otherwise restrict secret-store access to the owning workload and rehearse rotation. In `PrototypeCatalog` mode a `ClientCredentials` secret comes only from a file mounted under `Federation:Backend:SecretMountRoot` and mapped by `Federation:Backend:SecretFiles`; it is read only when a call to that shard needs it, and resolution fails closed. [Backend settings][backend-settings] · [Registry credential tests][registry-auth] · [base and alias tests][bases]
 
 For a supplied transport, make [§10.2][design] an acceptance condition: before adding credentials to **each** outgoing request, including backend paging, match scheme, host, effective port and base **path segment boundary** to the selected shard's base or approved alias. Another registered shard is still the wrong owner. Reject ambiguous paths and foreign links; disable automatic redirects rather than retrying at `Location`. Restrict network egress independently to approved destinations and review alias/DNS changes with the shard owner. Do not copy inbound authorization headers into a shared HTTP client. For clients, the [sample confinement tests][client] demonstrate separate handlers, rejection before send and redirects disabled; they do not certify your gateway transport.
 
@@ -60,6 +60,8 @@ For the rollout, use [Authentication and authorization](authentication.md) to co
 [failure-design]: ../superpowers/specs/2026-11-19-fhir-federation-service-design.md#L250-L263
 [host]: ../../src/Ignixa.Federation.Api/Program.cs
 [shards]: ../../src/Ignixa.Federation.Shards
+[catalog-backend]: ../../src/Ignixa.Federation.Api/Search/PrototypeCatalogBackendExtensions.cs
+[backend-settings]: ../../src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeShardBackendSettings.cs
 [cold]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchColdHostTests.cs
 [search]: ../../src/Ignixa.Federation.Api/Search/PrimarySearch.cs
 [routes]: ../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs

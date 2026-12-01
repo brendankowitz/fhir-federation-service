@@ -51,7 +51,7 @@ Choose recovery from status **and operation**, not by matching diagnostics strin
 | `410` | On a continuation, restart from the [original parameters](client-paging.md). On a qualified read, the resource was deleted. |
 | `413` / `414` / `415` | Reduce body or query size, or correct the media type. A form search is UTF-8; JSON is not a form body. |
 | `501` for a valid but unimplemented search | Check [search support](status.md) and choose another supported query. Do not infer that all spec routes are implemented. |
-| `502` / `503` / `504` | A backend failure, unavailability, or timeout is not a complete set of results. Surface the failure. On `503`, check host readiness; a required continuation that is too large can also cause `503`. |
+| `502` / `503` / `504` | A backend failure, unavailability, or timeout is not a complete set of results. Surface the failure. On `503`, check host readiness; a required continuation that is too large can also cause `503`, and a needed shard that is temporarily unavailable gets `503` naming its alias. |
 | Redirect, malformed success body, or non-FHIR error body | Do not follow a redirect or parse arbitrary text as a Bundle. Preserve status when available; do not log the raw body. |
 
 These are [search handler](../../src/Ignixa.Federation.Api/Search/PrimarySearch.cs)

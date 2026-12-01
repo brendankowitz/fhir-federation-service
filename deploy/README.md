@@ -18,4 +18,15 @@ docker compose -f deploy/compose.yaml up --build
 ```
 
 The two shards in `compose.yaml` are placeholders: busybox containers, not FHIR servers. They exist so the shard
-registry settings have something to point at. Replace them with real FHIR R4 servers once a backend is wired in.
+registry settings have something to point at. `compose.yaml` sets neither `Federation:Host` nor
+`Federation:Backend:Mode`, so the federation starts but answers searches with 503.
+
+The stock host builds its shard backend only under `Federation:Backend:Mode=PrototypeCatalog`, which also needs
+`Federation:Host` and, per shard, an HTTPS base URL, a pinned prototype `Profile`, `WireLimits` and an `Auth` block
+(`ManagedIdentity` or `ClientCredentials`; there is no anonymous option); see [binding](../docs/site/binding.md).
+`compose.yaml` meets none of these: it uses `http://` base URLs, `Profile: MicrosoftFhirServer`, and no `WireLimits`
+or `Auth`. Even with all of them in place, the host stays cold, answering searches with 503, until every owner
+advertises its pinned profile's software and passes the admission probes.
+
+A `ClientCredentials` secret is read only from a file mounted under `Federation:Backend:SecretMountRoot` and mapped by
+`Federation:Backend:SecretFiles`; see [security](../docs/site/security.md).

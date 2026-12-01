@@ -81,9 +81,11 @@ Follow subsequent pages with GET, even after POST.
 
 The [routes](../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs)
 are mapped even on an unconfigured host. Search returns `503`, not `404`, and both health probes can still be green.
-A configured host without a current view stays live but not ready. Explicit `PrototypeCatalog` mode without
-its required admission source fails before listening. The merged API (#17) and its in-process test bindings are
-not a settings-only installation of the separate shard backend work (#19). Compare the
-[cold-host tests](../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchColdHostTests.cs)
-and [catalog startup tests](../../test/Ignixa.Federation.Tests.Integration/Search/CatalogBackendHostTests.cs)
-before diagnosing a `503` as a bad query.
+A configured host without a current view stays live but not ready. In explicit `PrototypeCatalog` mode the host
+also stays cold until every configured shard passes admission against a pinned prototype profile, so the `503` can
+mean a shard was refused rather than that your query is wrong. Compare the
+[cold-host tests](../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchColdHostTests.cs),
+[catalog startup tests](../../test/Ignixa.Federation.Tests.Integration/Search/CatalogBackendHostTests.cs)
+and [catalog backend tests](../../test/Ignixa.Federation.Tests.Integration/Search/PrototypeCatalogBackendTests.cs)
+before diagnosing a `503` as a bad query. On a ready host, a `503` whose diagnostics name a shard alias means that
+needed shard is temporarily unavailable; see [Handle errors and expiry](client-errors.md).

@@ -1,5 +1,6 @@
-# Skeleton for local runs. shard-a and shard-b are PLACEHOLDERS (busybox static file servers, not FHIR servers)
-# until PR p4/p9 wire a real backend. The federation starts against them but cannot answer searches yet.
+# Skeleton for local runs. shard-a and shard-b are PLACEHOLDERS (busybox static file servers, not FHIR servers).
+# Federation:Host and Federation:Backend:Mode are unset, so the federation starts but answers searches with 503.
+# See deploy/README.md for what the PrototypeCatalog backend needs.
 # Shard registry field names (Id, Alias, BaseUrl, Profile) follow spec section 4.2.
 services:
   federation:
