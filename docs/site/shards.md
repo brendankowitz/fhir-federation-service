@@ -10,7 +10,7 @@ sidebar_position: 7
 
 ## Describe each owner
 
-This illustrative configuration fragment describes one owner; it is **not a settings-only warm startup**. `Profile` must name a profile supplied by the composed host; in `PrototypeCatalog` mode that is one of its pinned [prototype profiles][prototype]. Use [Configuration](https://brendankowitz.github.io/fhir-federation-service/configuration/) for the generated option reference and [binding](binding.md) for service requirements. [Registry validator][registry] · [Credential tests][auth].
+This illustrative configuration fragment describes one owner; it is **not a settings-only warm startup**. `Profile` must name a profile supplied by the composed host; in `PrototypeCatalog` mode that is one of its pinned [prototype profiles][prototype]. The fragment is **not runnable as written** with the stock host: `MicrosoftFhirServer` is not a pinned prototype profile, and `Federation:Backend:Mode=PrototypeCatalog` also requires per-shard `WireLimits`, which the fragment omits (see [binding](binding.md)). Its `ManagedIdentity` block is accepted in that mode; only `ClientCredentials` needs mounted secret files. Use [Configuration](https://brendankowitz.github.io/fhir-federation-service/configuration/) for the generated option reference and [binding](binding.md) for service requirements. [Registry validator][registry] · [Credential tests][auth].
 
 ```json
 {

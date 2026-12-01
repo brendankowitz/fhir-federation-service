@@ -48,7 +48,10 @@ public interface IShardReadBinding
     /// <param name="cancellationToken">The request's token (<see cref="RequestBudget.Token"/>).</param>
     /// <returns>The resource as the owning shard holds it, or that it is absent or deleted.</returns>
     /// <exception cref="ShardFailureException">The owning shard could not be read.</exception>
-    /// <exception cref="ShardReadCircuitOpenException">The owning shard's circuit is open and no call was made.</exception>
+    /// <exception cref="ShardReadCircuitOpenException">
+    /// The owning shard's circuit is open and refused the read's current attempt; an earlier attempt of the same read may
+    /// already have reached the shard.
+    /// </exception>
     /// <exception cref="RequestTooCostlyException">A budget charge was refused.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     ValueTask<ShardReadResult> ReadAsync(ShardRegistry registry, ResourceKey key, RequestBudget budget, CancellationToken cancellationToken);

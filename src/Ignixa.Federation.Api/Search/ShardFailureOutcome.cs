@@ -10,8 +10,9 @@ namespace Ignixa.Federation.Api.Search;
 /// The executor reports a call it stopped at its own deadline as a timeout. Any other failed call carries the client's
 /// exception as its cause, and the HTTP transport's classified failure is a <see cref="ShardCallException"/> there. Only a
 /// classification the transport attributed to the same owner speaks for it: the owner's call deadline is 504, and its open
-/// circuit, which rejected the call before sending anything, is 503. Everything else is 502: another status, a malformed
-/// or oversized answer, a contract violation, and a cause attributed to another owner or to none.
+/// circuit, which refused this attempt without sending it (an earlier attempt may already have reached the owner), is
+/// 503. Everything else is 502: another status, a malformed or oversized answer, a contract violation, and a cause
+/// attributed to another owner or to none.
 /// </para>
 /// <para>
 /// Acquiring the owner's credential is an upstream dependency of the call, but it never reached the owner. A

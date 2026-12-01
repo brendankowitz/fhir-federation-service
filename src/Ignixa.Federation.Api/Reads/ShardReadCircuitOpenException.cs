@@ -4,8 +4,9 @@ using Ignixa.Federation.Core.Shards;
 namespace Ignixa.Federation.Api.Reads;
 
 /// <summary>
-/// Thrown by an <see cref="IShardReadBinding"/> when the owning shard's circuit breaker is open and no backend call was
-/// made. The proxied read answers 503 for it (design spec §8); every other owner failure is a
+/// Thrown by an <see cref="IShardReadBinding"/> when the owning shard's circuit breaker is open and refused the read's
+/// current attempt without sending it; an earlier attempt of the same read may already have reached the shard. The
+/// proxied read answers 503 for it (design spec §8); every other owner failure is a
 /// <see cref="Ignixa.Federation.Core.Execution.ShardFailureException"/>.
 /// </summary>
 [SuppressMessage("Design", "CA1515:Consider making public types internal", Justification = "Hosts and the integration test project implement the binding that throws this type; the host project has no InternalsVisibleTo.")]
