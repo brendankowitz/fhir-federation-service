@@ -5,7 +5,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
 /// A scripted shard client for forward includes: it answers an <c>_id</c> search with the stored resources of the searched
-/// type whose id was requested, in store order, on one terminal page, and records every search it was asked.
+/// type whose id was requested, in store order, on one terminal page, and records every search it was asked. A request
+/// whose <c>_count</c> is smaller than the rows it matches fails the test, because the double has no next link to offer.
 /// </summary>
 internal sealed class ForwardIncludeShards : IShardClient
 {
@@ -45,6 +46,11 @@ internal sealed class ForwardIncludeShards : IShardClient
         [
             .. _store.Where(e => e.Key.Shard == request.Shard && e.Key.Type == request.Type && wanted.Contains(e.Key.Id.Value)),
         ];
+        if (found.Length > request.PageSize)
+        {
+            throw new InvalidOperationException($"The request asked for {request.PageSize} rows but {found.Length} are stored; this double cannot page.");
+        }
+
         return Task.FromResult(new ShardPage(found, null, null));
     }
 

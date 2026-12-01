@@ -40,14 +40,24 @@ internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Incl
     /// <param name="matches">The authorized primary matches emitted on this page.</param>
     /// <param name="client">The request-bound client; it charges physical calls and bytes.</param>
     /// <param name="registry">The registry the plan was made against.</param>
-    /// <param name="specification">The search specification the plan was made with.</param>
+    /// <param name="specification">The search specification the plan was made with; it must be that same instance.</param>
     /// <param name="fits">The transport's side-effect-free fit check, applied to each request before it is sent.</param>
-    /// <param name="remainingFetches">The most shard calls still available.</param>
-    /// <param name="maxIncludesPerPage">The configured most included resources one page holds.</param>
+    /// <param name="remainingFetches">The most shard calls still available; not negative.</param>
+    /// <param name="maxIncludesPerPage">The configured most included resources one page holds; at least 1.</param>
     /// <param name="cancellationToken">The live request token, including its deadline.</param>
     /// <returns>The included resources with their physical identity and raw bytes, and the outcomes to report.</returns>
     /// <exception cref="FetchBudgetExhaustedException">The includes need more calls than remain, or a request cannot fit.</exception>
-    /// <exception cref="ShardFailureException">A needed shard failed or broke the transport contract, or a match is not readable.</exception>
+    /// <exception cref="ShardFailureException">
+    /// A needed shard failed or broke the transport contract, or a match is not a valid resource of its type or holds a
+    /// <c>Reference.reference</c> that is not a single string.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="specification"/> is not the instance the plan was made with, or <paramref name="matches"/> holds
+    /// <see langword="null"/>. These are caller errors, thrown before any shard call.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="remainingFetches"/> is negative or <paramref name="maxIncludesPerPage"/> is less than 1.
+    /// </exception>
     /// <exception cref="OperationCanceledException">The live request was canceled.</exception>
     public async Task<ForwardIncludePage> ResolveAsync(
         IReadOnlyList<ShardEntry> matches,

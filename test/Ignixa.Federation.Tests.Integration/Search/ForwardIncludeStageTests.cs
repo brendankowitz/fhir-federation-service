@@ -52,7 +52,6 @@ public sealed class ForwardIncludeStageTests
 
         page.Includes.Select(e => e.Key).ShouldBe([eastOrg.Key, westOrg.Key, westFar.Key]);
         page.Includes.Select(e => e.Resource.ToArray()).ShouldBe([eastOrg.Resource.ToArray(), westOrg.Resource.ToArray(), westFar.Resource.ToArray()]);
-        page.Includes[0].Key.ShouldNotBe(page.Includes[1].Key);
         page.Outcomes.ShouldBeEmpty();
         shards.Calls.ShouldBe(["east Organization?_id=o1", "west Organization?_id=o1,o9"]);
     }
@@ -99,6 +98,39 @@ public sealed class ForwardIncludeStageTests
         page.Includes.Select(e => e.Key).ShouldBe([doctor.Key]);
         shards.Calls.ShouldBe(["east Practitioner?_id=d1"]);
         Same(page.Outcomes.ShouldHaveSingleItem(), IncludeOutcomes.Suppressed);
+    }
+
+    [Fact]
+    public async Task SeveralDeniedPathsAreReportedAsOneSuppressedOutcome()
+    {
+        var shards = new ForwardIncludeShards();
+        shards.Add("east", "Organization", "o1");
+        shards.Add("east", "Practitioner", "d1");
+        ForwardIncludeStage stage = Stage("_include=Patient:organization&_include=Patient:general-practitioner:Practitioner", "Patient");
+
+        ForwardIncludePage page = await ResolveAsync(stage, shards, [Match("east", "p1", Org("Organization/o1"), Doctor("Practitioner/d1"))]);
+
+        page.Includes.ShouldBeEmpty();
+        shards.Calls.ShouldBeEmpty();
+        Same(page.Outcomes.ShouldHaveSingleItem(), IncludeOutcomes.Suppressed);
+    }
+
+    [Fact]
+    public async Task VersionedReferencesOnSeveralPathsAreReportedAsOneWarning()
+    {
+        var shards = new ForwardIncludeShards();
+        shards.Add("east", "Organization", "o1");
+        shards.Add("east", "Practitioner", "d1");
+        ForwardIncludeStage stage = Stage(
+            "_include=Patient:organization&_include=Patient:general-practitioner:Practitioner", "Patient", "Organization", "Practitioner");
+
+        ForwardIncludePage page = await ResolveAsync(
+            stage,
+            shards,
+            [Match("east", "p1", Org("Organization/o1/_history/2"), Doctor("Practitioner/d1/_history/1"))]);
+
+        page.Includes.Count.ShouldBe(2);
+        Same(page.Outcomes.ShouldHaveSingleItem(), IncludeOutcomes.VersionedReference);
     }
 
     [Fact]
@@ -162,6 +194,8 @@ public sealed class ForwardIncludeStageTests
     [Fact]
     public async Task OutcomesAreAtMostOneOfEachInAStableOrder()
     {
+        // The resolver itself reports denied paths first, versioned references while discovering and truncation last, so
+        // this order cannot be told apart from the resolver's own; the one-of-each part is proven by the multi-path cases.
         var shards = new ForwardIncludeShards();
         shards.Add("east", "Practitioner", "d1");
         shards.Add("east", "Practitioner", "d2");
