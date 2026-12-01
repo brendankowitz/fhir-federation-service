@@ -48,15 +48,19 @@ Choose recovery from status **and operation**, not by matching diagnostics strin
 | --- | --- |
 | `400` invalid, not supported, or too costly | Correct or narrow the request. For an ambiguous bare read, use an entry's offered [read route](client-reads.md). |
 | `401` / `403` | On `401`, check token validity and audience. On `403`, check the role's type grants, SMART scopes, or caller binding on a continuation. Replaying the unchanged request does not grant access. |
+| `405` with a FHIR `not-supported` issue | The gateway is read-only. `Allow` lists methods for the path, but even a listed method can return `501`. Choose a supported read or search interaction. |
 | `410` | On a continuation, restart from the [original parameters](client-paging.md). On a qualified read, the resource was deleted. |
 | `413` / `414` / `415` | Reduce body or query size, or correct the media type. A form search is UTF-8; JSON is not a form body. |
-| `501` for a valid but unimplemented search | Check [search support](status.md) and choose another supported query. Do not infer that all spec routes are implemented. |
+| `501` with a FHIR `not-supported` issue | Check the [support matrix](status.md). Choose a supported query or read route rather than retrying the same unsupported interaction. |
 | `502` / `503` / `504` | A backend failure, unavailability, or timeout is not a complete set of results. Surface the failure. On `503`, check host readiness; a required continuation that is too large can also cause `503`, and a needed shard that is temporarily unavailable gets `503` naming its alias. |
 | Redirect, malformed success body, or non-FHIR error body | Do not follow a redirect or parse arbitrary text as a Bundle. Preserve status when available; do not log the raw body. |
 
-These are [search handler](../../src/Ignixa.Federation.Api/Search/PrimarySearch.cs)
-behaviors, not a promise that every failure has a JSON body. For example, unmapped history, vread, operation
-or write paths can reach the router's empty `404` or `405`.
+The gateway returns a local FHIR `OperationOutcome` for recognized unsupported interactions: `405` for writes
+such as create, update, patch and delete, and `501` for shard-scoped search, history, vread, and `$`
+operations. For system-level search, `GET [base]?_type=…` and `POST [base]/_search` return `501`; a base
+GET without `_type` returns an empty `404`. For batch and transaction, an unqualified base `POST` with
+`application/fhir+json` returns `501` unless `Content-Length` is zero. The gateway does not read the body.
+An unrelated URL or method can still get a framework `404` or `405` without a FHIR body.
 
 ## Translate failures for a CLI or library caller
 
