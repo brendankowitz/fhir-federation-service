@@ -94,6 +94,19 @@ public static class SearchsetResponse
             ContentType);
 
     /// <summary>Validates and serializes a searchset before its next link is known, without touching the HTTP response.</summary>
+    /// <param name="registry">See the public <c>Create</c> overload.</param>
+    /// <param name="self">See the public <c>Create</c> overload.</param>
+    /// <param name="matches">See the public <c>Create</c> overload.</param>
+    /// <param name="includes">See the public <c>Create</c> overload.</param>
+    /// <param name="outcomes">See the public <c>Create</c> overload.</param>
+    /// <param name="proxyReadBase">See the public <c>Create</c> overload.</param>
+    /// <param name="alternateEligible">See the internal <c>Create</c> overload.</param>
+    /// <param name="total">
+    /// The already established R4 <c>Bundle.total</c>, or <see langword="null"/> to omit it. It is never derived from the
+    /// page's entry count, and zero is written as a real value. A negative value throws
+    /// <see cref="ArgumentOutOfRangeException"/> here, before a <see cref="Staged"/> is issued and before any HTTP response exists.
+    /// </param>
+    /// <returns>The staged page; <see cref="Staged.Complete(Uri?)"/> inserts the next link without altering the total.</returns>
     internal static Staged Stage(
         ShardRegistry registry,
         Uri self,
@@ -101,10 +114,11 @@ public static class SearchsetResponse
         IReadOnlyList<ShardEntry> includes,
         IReadOnlyList<ReadOnlyMemory<byte>> outcomes,
         Uri? proxyReadBase,
-        Func<ResourceType, bool> alternateEligible)
+        Func<ResourceType, bool> alternateEligible,
+        int? total = null)
     {
         ReadOnlyMemory<byte> page = Write(registry, self, matches, includes, outcomes, null, proxyReadBase, alternateEligible,
-            null, out int nextOffset);
+            total, out int nextOffset);
         return new Staged(page, nextOffset);
     }
 
