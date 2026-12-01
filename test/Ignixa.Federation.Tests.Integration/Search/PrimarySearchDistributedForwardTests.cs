@@ -9,30 +9,201 @@ using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Tests.Integration.Authentication;
 using Ignixa.Federation.Tests.Integration.Budgets;
 using Ignixa.Federation.Tests.Integration.Continuations;
+using Ignixa.Specification.ValueSets.Normative;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// The public HTTP slice of a distributed depth-one forward chain, driven through the real <c>Program</c> with a scripted host
-/// strategy. The strategy stands in for Core's join, so these tests pin what the host does around it: authorization and shape
-/// precedence, the one budget-bound client, canonical owner streams, the ordinary pager, and replay that is pure and client-free.
+/// The public HTTP slice of a distributed depth-one forward chain, driven through the real <c>Program</c>. Default binding
+/// tests exercise Core's join over synthetic shards; explicit strategies isolate the dispatcher's host-side contract.
 /// </summary>
 public sealed class PrimarySearchDistributedForwardTests
 {
     private const string Chain = "subject:Patient.given=Eli";
     private const string Paged = Chain + "&_count=1";
     private const string EastObservation = "https://fhir-east.example.org/Observation/obs-dup";
+    private const string WestObservation = "https://fhir-west.example.org/Observation/obs-dup";
     private const string WestCrossReference = "https://fhir-west.example.org/Observation/obs-dup-xref";
     private const string EastPatient = "https://fhir-east.example.org/Patient/dup";
     private const string EastCursorTarget = "https://fhir-east.example.org/Observation?_getpages=opaque-east&_offset=1&_count=1";
+    private const string Witness = "given=Eli&_elements=id";
 
     private static readonly string EastRewrite = Subject("Patient/dup", EastPatient);
     private static readonly string WestRewrite = Subject(EastPatient);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DefaultBindingPagesQualifiedOwnersUsingFrozenWitnessesEvenAfterTheyMove(bool post)
+    {
+        using SearchHost host = StartWithDefault();
+
+        SearchResult first = await SendAsync(host, post, Paged);
+
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        first.Entries.ShouldBe([(EastObservation, Body("east", "obs-dup"))]);
+        first.Link("self").ShouldBe(SearchWorld.PublicBase + "/Observation?" + Paged);
+        host.Shards.Views.ShouldHaveSingleItem();
+        host.Shards.Calls.Take(2).OrderBy(c => c.Shard, StringComparer.Ordinal).ShouldBe(
+        [
+            new ShardCall("east", ShardSearchMethod.PostSearch, Witness, 100, null),
+            new ShardCall("west", ShardSearchMethod.Get, Witness, 100, null),
+        ]);
+        host.Shards.Calls.Skip(2).ShouldHaveSingleItem()
+            .ShouldBe(new ShardCall("east", ShardSearchMethod.PostSearch, "subject=Patient%2Fdup", 1, null));
+
+        // The same Patient id now matches the terminal on west, not east. Its local Observation is not part of this token.
+        host.Shards.Matches = (request, resource) => request.Type.Value == "Patient"
+            ? request.Shard.Value == "west" && resource.Id == "dup"
+            : Matches(request, resource);
+        SearchResult second = await host.FollowAsync(first.Link("next").ShouldNotBeNull());
+
+        second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
+        second.Entries.ShouldBe([(WestCrossReference, Body("west", "obs-dup-xref"))]);
+        second.Link("next").ShouldBeNull();
+        host.Shards.Calls.Skip(3).ShouldHaveSingleItem()
+            .ShouldBe(new ShardCall("west", ShardSearchMethod.Get, "subject=https%3A%2F%2Ffhir-east.example.org%2FPatient%2Fdup", 1, null));
+
+        SearchResult fresh = await SendAsync(host, post, Paged);
+        fresh.StatusCode.ShouldBe(HttpStatusCode.OK, fresh.Body);
+        fresh.Entries.ShouldBe([(WestObservation, Body("west", "obs-dup"))]);
+    }
+
+    [Fact]
+    public async Task DefaultReplayRejectsFrozenWitnessesAboveTheCurrentKeyCapBeforeCreatingAClient()
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = StartWithDefault(setup =>
+        {
+            setup.Protection = ring.CreateProvider();
+            setup.Shards.Matches = MatchDuplicatePatients;
+        });
+        SearchResult first = await issuer.GetAsync("/Observation?" + Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        using SearchHost redeemer = StartWithDefault(setup =>
+        {
+            setup.Protection = ring.CreateProvider();
+            setup.Settings["Federation:Limits:MaxChainKeys"] = "1";
+        });
+
+        await AssertRestartWithoutClientAsync(redeemer, first.Link("next").ShouldNotBeNull());
+    }
+
+    [Fact]
+    public async Task DefaultBindingReturnsAnEmptySearchsetWhenNoWitnessMatchesEvenWithNoBudgetLeft()
+    {
+        using SearchHost host = StartWithDefault(setup => setup.Settings["Federation:Limits:BackendCallsPerShard"] = "1");
+        const string query = "subject:Patient.given=Nobody&_count=1";
+
+        SearchResult result = await host.GetAsync("/Observation?" + query);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+        result.Entries.ShouldBeEmpty();
+        result.Link("self").ShouldBe(SearchWorld.PublicBase + "/Observation?" + query);
+        result.Link("next").ShouldBeNull();
+        host.Shards.Calls.Select(c => c.Parameters).ShouldBe(["given=Nobody&_elements=id", "given=Nobody&_elements=id"]);
+    }
+
+    [Theory]
+    [InlineData("witness fit", 0)]
+    [InlineData("primary fit", 2)]
+    [InlineData("key cap", 2)]
+    public async Task DefaultBindingReportsWorkLimitRefusalsAsTooCostlyWithoutSendingAPrimary(string limit, int witnesses)
+    {
+        using SearchHost host = StartWithDefault(setup =>
+        {
+            if (limit == "key cap")
+            {
+                setup.Settings["Federation:Limits:MaxChainKeys"] = "1";
+                setup.Shards.Matches = MatchDuplicatePatients;
+            }
+            else
+            {
+                string refusedType = limit == "witness fit" ? "Patient" : "Observation";
+                setup.Shards.RequestFits = request => request.Type.Value != refusedType;
+            }
+        });
+
+        SearchResult result = await host.GetAsync("/Observation?" + Paged);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
+        result.IssueCode.ShouldBe("too-costly");
+        host.Shards.Calls.Select(c => c.Parameters).ShouldBe(Enumerable.Repeat(Witness, witnesses));
+    }
+
+    [Fact]
+    public async Task DefaultBindingRefusesAnUnspellableWitnessAsUnsupportedRatherThanDroppingIt()
+    {
+        using SearchHost host = StartWithDefault(setup => setup.Capabilities = AliasOnlyOwnSideCapabilities());
+
+        SearchResult result = await host.GetAsync("/Observation?" + Paged);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
+        result.IssueCode.ShouldBe("not-supported");
+        host.Shards.Calls.Select(c => c.Parameters).ShouldBe([Witness, Witness]);
+    }
+
+    [Theory]
+    [InlineData(false, HttpStatusCode.BadGateway, "exception")]
+    [InlineData(true, HttpStatusCode.GatewayTimeout, "timeout")]
+    public async Task DefaultBindingPreservesTypedWitnessTransportFailures(bool credentialTimeout, HttpStatusCode status, string code)
+    {
+        using SearchHost host = StartWithDefault(setup => setup.Shards.Fault = shard => shard.Value == "west"
+            ? credentialTimeout
+                ? new ShardCredentialException(ShardCredentialFailure.TimedOut)
+                : new HttpRequestException("Synthetic upstream failure.")
+            : null);
+
+        SearchResult result = await host.GetAsync("/Observation?" + Paged);
+
+        result.StatusCode.ShouldBe(status, result.Body);
+        result.IssueCode.ShouldBe(code);
+        result.Body.ShouldContain("p9xm");
+        result.Entries.ShouldBeEmpty();
+        host.Shards.Calls.ShouldAllBe(c => c.Parameters == Witness);
+    }
+
+    [Fact]
+    public async Task RegisteringConfiguredSearchKeepsAnExplicitStrategyAsTheOnlyBinding()
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        foreach ((string key, string value) in SearchWorld.Settings())
+        {
+            builder.Configuration[key] = value;
+        }
+
+        var strategy = new ScriptedDistributedForward();
+        builder.Services.AddSingleton<IDistributedForwardSearch>(strategy);
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        host.Services.GetServices<IDistributedForwardSearch>().ShouldHaveSingleItem().ShouldBeSameAs(strategy);
+    }
+
+    [Fact]
+    public async Task StockPatientCatalogRefusesAnUncertifiedChainWithoutSendingItToEitherShard()
+    {
+        await using var rig = new CatalogBackendRig();
+        using SearchHost host = rig.Start();
+        await host.WaitForReadinessAsync();
+        int east = rig.Owners.East.Requests.Count;
+        int west = rig.Owners.West.Requests.Count;
+
+        SearchResult result = await host.GetAsync("/Patient?organization:Organization.name=Example");
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
+        result.IssueCode.ShouldBe("not-supported");
+        rig.Owners.East.Requests.Count.ShouldBe(east);
+        rig.Owners.West.Requests.Count.ShouldBe(west);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -798,19 +969,54 @@ public sealed class PrimarySearchDistributedForwardTests
     }
 
     private static SearchHost Start(ScriptedDistributedForward? strategy, Action<SearchHostSetup>? configure = null) =>
+        StartWithDefault(setup =>
+        {
+            configure?.Invoke(setup);
+            setup.ConfigureServices = services =>
+            {
+                if (strategy is null)
+                {
+                    services.RemoveAll<IDistributedForwardSearch>();
+                }
+                else
+                {
+                    services.AddSingleton<IDistributedForwardSearch>(strategy);
+                }
+            };
+        });
+
+    private static SearchHost StartWithDefault(Action<SearchHostSetup>? configure = null) =>
         SearchHost.Start(setup =>
         {
             setup.Capabilities = Capabilities();
             setup.Settings.Remove("Federation:ChainResolution:Passthrough:0");
             setup.Shards.Matches = Matches;
             configure?.Invoke(setup);
-            if (strategy is not null)
-            {
-                setup.ConfigureServices = services => services.AddSingleton<IDistributedForwardSearch>(strategy);
-            }
         });
 
     private static SearchCapabilities Capabilities() => SearchWorld.Capabilities(distributedForward: true, patientGiven: true);
+
+    private static SearchCapabilities AliasOnlyOwnSideCapabilities()
+    {
+        ShardRegistry registry = SearchWorld.Registry;
+        var observation = ResourceType.Parse("Observation");
+        var patient = ResourceType.Parse("Patient");
+        ResourceSearchSupport[] resources =
+        [
+            new(observation, [new("subject", SearchParamType.Reference, null)], [], []),
+            new(patient, [new("given", SearchParamType.String, null)], [], []),
+        ];
+        var path = new ReferencePathCertification(new ReferencePath(observation, "subject", patient),
+            ReferencePathOperations.DistributedForward, ReferenceSearchForms.LinkBaseAliases, ReferenceSearchForms.CanonicalAbsolute,
+            registry.Version, ["Observation?@Observation.subject:Patient"]);
+        var certification = new SearchCertification(new Dictionary<SearchParamType, IReadOnlyCollection<string>>(),
+            [SearchParamType.String], [SearchParamType.Reference], [], [path]);
+        return new SearchCapabilities(registry, registry.Shards.Select(s => new ShardSearchCapability(s.Id, resources, certification, "4.0.1")),
+            TestSpecifications.R4);
+    }
+
+    private static bool MatchDuplicatePatients(ShardSearchRequest request, SearchWorld.SeedResource resource) =>
+        request.Type.Value == "Patient" ? resource.Id == "dup" : Matches(request, resource);
 
     private static Task<SearchResult> SendAsync(SearchHost host, bool post, string query) =>
         post ? host.PostFormAsync("/Observation/_search", query) : host.GetAsync("/Observation?" + query);
