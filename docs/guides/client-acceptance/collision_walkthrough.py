@@ -105,8 +105,9 @@ _USAGE_PATH_CHARS = r"A-Za-z0-9\-._~!$&'()*+,;=:@/"
 # The sample prints URLs through .NET Uri.GetComponents, which rewrites percent-encoding, backslashes,
 # spaces, non-ASCII, dot segments and unusual host spellings. A base is accepted only in a form that
 # is printed unchanged. IGNORECASE covers scheme and host case; canonical() folds those for comparison.
-_PLAIN_BASE = re.compile(rf"https://[A-Za-z0-9._:\[\]\-]+(/[{_USAGE_PATH_CHARS}]*)?", re.IGNORECASE)
+_PLAIN_BASE = re.compile(rf"https://[A-Za-z0-9.:\[\]\-]+(/[{_USAGE_PATH_CHARS}]*)?", re.IGNORECASE)
 _NUMERIC_LABEL = re.compile(r"\d+|0x[0-9a-f]+")
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 
 
 def _host_is_canonical(parts) -> bool:
@@ -129,12 +130,13 @@ def _host_is_canonical(parts) -> bool:
             return str(ipaddress.IPv4Address(host)) == host
         except ValueError:
             return False
-    return True
+    return all(_DNS_LABEL.fullmatch(label) for label in labels)
 
 
 def _https_base(value: str) -> str:
     problem = argparse.ArgumentTypeError(
-        "must be an absolute https URL with an ASCII host and a plain path (no '.' or '..' segments, "
+        "must be an absolute https URL with a DNS name (letters, digits and internal hyphens in each "
+        "dot-separated label) or a canonical IP literal, and a plain path (no '.' or '..' segments, "
         "percent-encoding, backslashes, spaces or other characters .NET rewrites), "
         "and no userinfo, query or fragment"
     )

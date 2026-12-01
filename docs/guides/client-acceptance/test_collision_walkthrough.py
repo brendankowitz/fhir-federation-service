@@ -12,6 +12,7 @@ import io
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -314,6 +315,12 @@ class ParseArgumentsTests(unittest.TestCase):
             "empty host label": "https://a..b/fhir/",
             "dot host": "https://./fhir/",
             "future IP literal": "https://[v1.x]/fhir/",
+            "later label starts with hyphen": "https://fed.-x.example/",
+            "later label starts with underscore": "https://fed._x.example/",
+            "label ends with hyphen": "https://fed.x-.example/",
+            "first label starts with hyphen": "https://-fed.example/",
+            "underscore in label": "https://fed_x.example/",
+            "label over 63 characters": "https://" + "a" * 64 + ".example/",
         }
         for name, base in spellings.items():
             with self.subTest(name):
@@ -326,11 +333,36 @@ class ParseArgumentsTests(unittest.TestCase):
             "https://[::1]:8443/fhir/",
             "https://127.0.0.1:8443/fhir/",
             "https://fed.example:8443/~fhir/a;x=1/",
+            "https://localhost:5001/fhir/",
+            "https://a.b-c.example:8443/fhir/",
+            "https://xn--fd-bja.example/",
+            "https://1a.example/",
         ]
         for base in spellings:
             with self.subTest(base):
                 parsed = self.parse(*self.valid(base=base))
                 self.assertEqual(parsed.expectation.federation_base, base)
+
+    def test_bad_host_is_rejected_for_each_base_option(self):
+        bad = "https://fed.-x.example/"
+        cases = [
+            ("--base", self.valid(base=bad)),
+            ("--shard-base", self.valid(east=bad)),
+            ("--shard-base", self.valid(west=bad)),
+        ]
+        for option, argv in cases:
+            with self.subTest(option=option, argv=argv):
+                self.assertIn(option, self.usage_error(*argv))
+
+    def test_main_rejects_bad_base_before_building(self):
+        with (
+            mock.patch.object(cw.sys, "stderr", mock.Mock()),
+            mock.patch.object(cw, "_build", side_effect=AssertionError("build should not run")) as build,
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                cw.main(["--base", "https://fed.-x.example/", "--shard-base", EAST, "--shard-base", WEST])
+        self.assertEqual(raised.exception.code, 2)
+        build.assert_not_called()
 
     def test_shard_bases_without_a_trailing_slash_get_one(self):
         parsed = self.parse(*self.valid(east="https://a.example", west="https://b.example"))
