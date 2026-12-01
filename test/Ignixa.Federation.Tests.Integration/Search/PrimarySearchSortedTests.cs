@@ -171,7 +171,8 @@ public sealed class PrimarySearchSortedTests
         var shards = new SortedShards();
         using var host = Sortable(shards);
         SearchResult first = await FirstAsync(host, post, Ascending, count: 3);
-        first.Entries.Select(e => SortedShards.Parse(e.FullUrl).Shard).Distinct().Order().ShouldBe(["east", "west"]);
+        // The exact page proves the rows touched below are each owner's saved anchor: east's dup and west's b.
+        first.Entries.Select(e => e.FullUrl).ShouldBe([SortedShards.Url("east", "a"), SortedShards.Url("west", "b"), SearchWorld.EastDupUrl]);
         string next = first.Link("next").ShouldNotBeNull();
         if (lowerOwnerAnchorMissing)
         {
