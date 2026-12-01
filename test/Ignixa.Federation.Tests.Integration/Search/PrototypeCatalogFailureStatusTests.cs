@@ -5,9 +5,11 @@ using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
+using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Ignixa.Federation.Tests.Integration.Adapters;
+using Ignixa.Federation.Tests.Integration.Reads;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
@@ -26,7 +28,9 @@ public sealed class PrototypeCatalogFailureStatusTests
 {
     private const string Search = "/Patient?_id=p1";
     private const string SearchTarget = "/fhir/Patient?_id=p1";
+    private const string PostSearchTarget = "/fhir/Patient/_search";
     private const string Count = "/Patient?name=Orchid&_summary=count";
+    private const string Read = "/shards/k7q2/Patient/p1";
 
     // Configuration refuses a call deadline longer than the request's, so the request deadline is passed on demand.
     private static readonly TimeSpan RequestDeadline = TimeSpan.FromSeconds(17);
@@ -161,22 +165,160 @@ public sealed class PrototypeCatalogFailureStatusTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NeededOwnersCredentialTimeout_IsAGatewayTimeout_WithoutSendingToIt(bool post)
+    {
+        // Both owners share one synthetic credential; the merge meets east, the first owner, first.
+        await using var rig = new CatalogBackendRig();
+        using SearchHost host = await StartWithCredentialsAsync(
+            rig, _ => throw new ShardCredentialException(ShardCredentialFailure.TimedOut));
+        int acquired = rig.Credentials.Calls;
+
+        Answer answer = await SearchAsync(host, post);
+
+        AssertOutcome(rig, answer, HttpStatusCode.GatewayTimeout, "timeout", "Shard k7q2 could not be authorized in time.");
+        rig.Credentials.Calls.ShouldBeGreaterThan(acquired);
+        OwnerSearches(rig).ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData(ShardCredentialFailure.InvalidConfiguration, false)]
+    [InlineData(ShardCredentialFailure.SecretUnavailable, false)]
+    [InlineData(ShardCredentialFailure.TokenUnavailable, false)]
+    [InlineData(ShardCredentialFailure.InvalidToken, false)]
+    [InlineData(ShardCredentialFailure.TokenUnavailable, true)]
+    public async Task NeededOwnersOtherCredentialFailure_IsABadGateway_WithoutSendingToIt(ShardCredentialFailure failure, bool post)
+    {
+        await using var rig = new CatalogBackendRig();
+        using SearchHost host = await StartWithCredentialsAsync(rig, _ => throw new ShardCredentialException(failure));
+        int acquired = rig.Credentials.Calls;
+
+        Answer answer = await SearchAsync(host, post);
+
+        AssertOutcome(rig, answer, HttpStatusCode.BadGateway, "exception", "Shard k7q2 failed.");
+        rig.Credentials.Calls.ShouldBeGreaterThan(acquired);
+        OwnerSearches(rig).ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RequestDeadline_OutranksTheNeededOwnersCredentialTimeout(bool timerDelivered)
+    {
+        // Delivered: the deadline's timer cancels the acquisition; the client usually stops waiting with a cancellation
+        // first, so the provider's late timeout may never be observed. Not delivered: the provider times out at once,
+        // after the request deadline has passed but before its timer has run, so its timeout does reach the mapping.
+        var clock = new DeadlineClock(RequestDeadline);
+        bool fired = false;
+        await using var rig = new CatalogBackendRig();
+        using SearchHost host = await StartWithCredentialsAsync(
+            rig,
+            async token =>
+            {
+                if (timerDelivered)
+                {
+                    fired |= clock.Expire();
+                    await Task.Delay(Timeout.Infinite, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
+                else
+                {
+                    clock.Pass();
+                }
+
+                throw new ShardCredentialException(ShardCredentialFailure.TimedOut);
+            },
+            setup =>
+            {
+                setup.Time = clock;
+                setup.Settings["Federation:Timeouts:Request"] = "00:00:17";
+            });
+
+        Answer answer = await SearchAsync(host);
+
+        AssertOutcome(rig, answer, HttpStatusCode.GatewayTimeout, "timeout", "The search did not complete in time.");
+        fired.ShouldBe(timerDelivered);
+        OwnerSearches(rig).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CallerAbort_WhileTheNeededOwnersCredentialIsAcquired_PropagatesCancellation()
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var rig = new CatalogBackendRig();
+        using SearchHost host = await StartWithCredentialsAsync(rig, async token =>
+        {
+            // The provider throws a late credential timeout after its token is canceled; the client usually has already
+            // stopped waiting with a cancellation, and either way the caller's stop wins.
+            arrived.TrySetResult();
+            await Task.Delay(Timeout.Infinite, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw new ShardCredentialException(ShardCredentialFailure.TimedOut);
+        });
+        using var caller = new CancellationTokenSource();
+        string token = host.Token();
+
+        Task<HttpContext> search = host.Server.SendAsync(http =>
+        {
+            http.Request.Method = HttpMethods.Get;
+            http.Request.Path = "/Patient";
+            http.Request.QueryString = new QueryString("?_id=p1");
+            http.Request.Headers[HeaderNames.Authorization] = "Bearer " + token;
+            http.RequestAborted = caller.Token;
+        }, TestContext.Current.CancellationToken);
+        await arrived.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        await caller.CancelAsync();
+
+        HttpContext response = await search.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        response.Response.StatusCode.ShouldBe(StatusCodes.Status499ClientClosedRequest);
+        OwnerSearches(rig).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task QualifiedRead_OfAnOwnerWhoseCredentialTimesOut_KeepsItsGatewayTimeout()
+    {
+        await using var rig = new CatalogBackendRig();
+        using SearchHost host = await StartWithCredentialsAsync(
+            rig, _ => throw new ShardCredentialException(ShardCredentialFailure.TimedOut));
+
+        ReadResponse read = await ReadResponse.GetAsync(host, Read, host.Token());
+
+        var answer = new Answer(
+            (HttpStatusCode)read.Status,
+            read.ContentType,
+            string.Join('\n', read.Headers.Select(h => $"{h.Key}: {h.Value}")),
+            read.Body);
+        AssertOutcome(rig, answer, HttpStatusCode.GatewayTimeout, "timeout", "Shard k7q2 did not respond in time.");
+        rig.Owners.East.Requests.ShouldNotContain(r => r.Target == "/fhir/Patient/p1");
+    }
+
+    [Theory]
     [InlineData("timeout", HttpStatusCode.GatewayTimeout, "timeout", "Shard p9xm did not respond in time.")]
     [InlineData("circuit", HttpStatusCode.ServiceUnavailable, "transient", "Shard p9xm is temporarily unavailable.")]
     [InlineData("status", HttpStatusCode.BadGateway, "exception", "Shard p9xm failed.")]
     [InlineData("another-owners-timeout", HttpStatusCode.BadGateway, "exception", "Shard p9xm failed.")]
     [InlineData("unclassified", HttpStatusCode.BadGateway, "exception", "Shard p9xm failed.")]
+    [InlineData("credential-timeout", HttpStatusCode.GatewayTimeout, "timeout", "Shard p9xm could not be authorized in time.")]
+    [InlineData("credential-refused", HttpStatusCode.BadGateway, "exception", "Shard p9xm failed.")]
+    [InlineData("credential-timeout-under-a-wrapper", HttpStatusCode.BadGateway, "exception", "Shard p9xm failed.")]
+    [InlineData("credential-timeout-under-a-transport-failure", HttpStatusCode.BadGateway, "exception", "Shard p9xm failed.")]
     public async Task CountFanOut_TranslatesOnlyTheNeededOwnersOwnTransportFailure(
         string failure, HttpStatusCode status, string code, string diagnostics)
     {
         // Real classified failures from the loopback transport, attributed to the owner that failed. West's count throws
-        // one; a failure attributed to east, or to no owner, says nothing about west.
-        ShardCallException thrown = failure switch
+        // one; a failure attributed to east, or to no owner, says nothing about west. A credential failure speaks for west
+        // only as the exception its own client threw, not from under another exception.
+        Exception thrown = failure switch
         {
             "timeout" => await TransportFailureAsync("west", ShardCallFailure.Timeout),
             "circuit" => await TransportFailureAsync("west", ShardCallFailure.CircuitOpen),
             "status" => await TransportFailureAsync("west", ShardCallFailure.UnexpectedStatus),
             "another-owners-timeout" => await TransportFailureAsync("east", ShardCallFailure.Timeout),
+            "credential-timeout" => new ShardCredentialException(ShardCredentialFailure.TimedOut),
+            "credential-refused" => new ShardCredentialException(ShardCredentialFailure.TokenUnavailable),
+            "credential-timeout-under-a-wrapper" => new InvalidOperationException(
+                "wrapped", new ShardCredentialException(ShardCredentialFailure.TimedOut)),
+            "credential-timeout-under-a-transport-failure" => new ShardCallException(
+                "transport failed", new ShardCredentialException(ShardCredentialFailure.TimedOut)),
             _ => new ShardCallException("transport failed at https://fhir-west.example.org/secret-path"),
         };
         using var host = SearchHost.Start(setup =>
@@ -234,9 +376,25 @@ public sealed class PrototypeCatalogFailureStatusTests
     private static int EastSearches(CatalogBackendRig rig) =>
         rig.Owners.East.Requests.Count(r => r.Target.StartsWith(SearchTarget, StringComparison.Ordinal));
 
-    private static async Task<Answer> SearchAsync(SearchHost host)
+    // Every search either owner was sent, by either verb.
+    private static int OwnerSearches(CatalogBackendRig rig) =>
+        new[] { rig.Owners.East, rig.Owners.West }.Sum(owner => owner.Requests.Count(r =>
+            r.Target.StartsWith(SearchTarget, StringComparison.Ordinal) || r.Target.StartsWith(PostSearchTarget, StringComparison.Ordinal)));
+
+    // Readiness has proved both owners with the synthetic token; only acquisitions after it see the scripted failure.
+    private static async Task<SearchHost> StartWithCredentialsAsync(
+        CatalogBackendRig rig, Func<CancellationToken, ValueTask<string>> acquire, Action<SearchHostSetup>? configure = null)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, Search);
+        SearchHost host = await StartAsync(rig, configure);
+        rig.Credentials.Acquire = acquire;
+        return host;
+    }
+
+    private static async Task<Answer> SearchAsync(SearchHost host, bool post = false)
+    {
+        using var request = post
+            ? new HttpRequestMessage(HttpMethod.Post, "/Patient/_search") { Content = new FormUrlEncodedContent([new("_id", "p1")]) }
+            : new HttpRequestMessage(HttpMethod.Get, Search);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", host.Token());
         using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
         string headers = string.Join('\n', response.Headers.Concat(response.Content.Headers).Select(h => $"{h.Key}: {string.Join(", ", h.Value)}"));
@@ -255,7 +413,8 @@ public sealed class PrototypeCatalogFailureStatusTests
         [
             "127.0.0.1", $":{rig.Owners.East.Port}", $":{rig.Owners.West.Port}", "/fhir/", "secret-path", "Scripted",
             "east", "west", "p5w8", nameof(ShardCallException), "(HTTP", "Timeout", "CircuitOpen", "UnexpectedStatus",
-            "MalformedResponse", "call failed",
+            "MalformedResponse", "call failed", "Credential", "credential", "TimedOut", "TokenUnavailable", "SecretUnavailable",
+            "InvalidConfiguration", "InvalidToken", "canceled", SyntheticCredentials.Token,
         ];
         foreach (string leak in leaks)
         {
