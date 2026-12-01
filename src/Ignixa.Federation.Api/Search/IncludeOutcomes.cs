@@ -3,14 +3,18 @@ using System.Text.Json;
 namespace Ignixa.Federation.Api.Search;
 
 /// <summary>
-/// The fixed informational outcomes a searchset page carries when its reverse includes are partial. The text names no
-/// resource type, identifier, query value or backend.
+/// The fixed warning outcomes a searchset page carries when its reverse or forward includes are partial or approximate. The
+/// text names no resource type, identifier, query value or backend.
 /// </summary>
 internal static class IncludeOutcomes
 {
-    /// <summary>The outcome when the caller may not read some requested include source type.</summary>
+    /// <summary>The outcome when the caller may not read some requested include source type (reverse) or target type (forward).</summary>
     public static ReadOnlyMemory<byte> Suppressed { get; } =
         Warning("suppressed", "Some included resources were omitted because the caller may not read their type.");
+
+    /// <summary>The outcome when a forward include followed a versioned reference but returned its target's current version.</summary>
+    public static ReadOnlyMemory<byte> VersionedReference { get; } =
+        Warning("not-supported", "A versioned reference was resolved to the current version of its target.");
 
     /// <summary>The outcome when more eligible includes exist than one page may carry.</summary>
     public static ReadOnlyMemory<byte> Incomplete { get; } =
