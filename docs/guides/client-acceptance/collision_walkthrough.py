@@ -111,8 +111,10 @@ _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 
 
 def _host_is_canonical(parts) -> bool:
-    """True if the host is a DNS name of ASCII letter/digit/internal-hyphen labels or a canonical IP literal; .NET \
-prints both as written (case aside)."""
+    """True if .NET prints the host as written (case aside).
+
+    The host must be a DNS name of ASCII letter/digit/internal-hyphen labels or a canonical IP literal.
+    """
     host = parts.hostname  # lowercased, brackets removed
     if parts.netloc.startswith("["):
         try:

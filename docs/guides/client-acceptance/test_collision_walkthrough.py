@@ -366,7 +366,7 @@ class ParseArgumentsTests(unittest.TestCase):
                 cw.main(["--base", "https://fed.-x.example/", "--shard-base", EAST, "--shard-base", WEST])
         self.assertEqual(raised.exception.code, 2)
         stderr.flush()
-        self.assertIn("--base", stderr.buffer.getvalue().decode("utf-8"))
+        self.assertIn("argument --base:", stderr.buffer.getvalue().decode("utf-8"))
         build.assert_not_called()
 
     def test_shard_bases_without_a_trailing_slash_get_one(self):

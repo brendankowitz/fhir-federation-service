@@ -224,7 +224,7 @@ missing trailing `/` but otherwise passes a base to the sample as given; scheme 
 normalised only when it compares URLs. A host name is dot-separated labels of ASCII letters, digits and internal
 hyphens (no underscores, no leading or trailing hyphen, at most 63 characters each), with a single trailing dot
 allowed; or an IP literal in its canonical form (dotted-decimal IPv4, or compressed IPv6 in brackets without an
-embedded IPv4 part); a name made only of digit labels is read as IPv4. The path may use only
+embedded IPv4 part); a name made only of decimal or `0x` hex labels is read as IPv4. The path may use only
 `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ /`, with no `.` or `..` segment: no percent-encoding, backslashes,
 spaces or non-ASCII characters. Any other spelling, such as `https://fed.example/gateway/../fhir/`, is a usage error
 (exit 2) before anything is built.
