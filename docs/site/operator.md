@@ -6,7 +6,7 @@ sidebar_position: 2
 
 # Operate a gateway
 
-**First decide what you are validating.** To prove that the image runs, use the [quickstart](quickstart.md). To serve FHIR traffic, you also need a host that supplies a current capabilities view and a shard transport. Adding shard URLs to the stock image does not supply either. The [host registration](../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs) and [cold-host tests](../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchColdHostTests.cs) explain why the distinction matters.
+**First decide what you are validating.** To prove that the image runs, use the [quickstart](quickstart.md). To serve FHIR traffic, you also need a current capabilities view and a shard transport. Adding shard URLs to the stock image does not supply either. The stock host composes both only when you set `Federation:Backend:Mode=PrototypeCatalog` with valid host and shard settings, and then only for owners that pass admission against its pinned prototype profiles; see [binding](binding.md). The [host registration](../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs), [catalog backend registration](../../src/Ignixa.Federation.Api/Search/PrototypeCatalogBackendExtensions.cs) and [cold-host tests](../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchColdHostTests.cs) explain why the distinction matters.
 
 | If you need to… | Read |
 | --- | --- |

@@ -21,7 +21,7 @@ docker run --rm -p 127.0.0.1:5201:8080 \
   ignixa-federation:local
 ```
 
-Leave `Federation__Backend__Mode` unset. Expect liveness 200 but readiness and metadata 503: no registry or transport is fabricated from the host settings. The authority must be reachable for signing discovery even after a view is supplied. [Cold-host tests][cold] · [Signing checks][signing]. See [binding](binding.md) for what it takes to serve traffic.
+Leave `Federation__Backend__Mode` unset. Expect liveness 200 but readiness and metadata 503: no registry or transport is fabricated from the host settings. Setting it to `PrototypeCatalog` instead composes the verified HTTPS shard backend from the `Federation:Shards` section and, for client credentials, mounted secret files; the replica stays cold until every owner passes admission. The authority must be reachable for signing discovery even after a view is supplied. [Cold-host tests][cold] · [Signing checks][signing] · [Catalog backend tests][catalog]. See [binding](binding.md) for what it takes to serve traffic.
 
 ## Ingress and probes
 
@@ -39,6 +39,7 @@ Use `/health/live` for process liveness and `/health/ready` for traffic admissio
 [image]: ../../deploy/Dockerfile
 [settings]: ../../src/Ignixa.Federation.Api/Search/SearchHostSettings.cs
 [cold]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchColdHostTests.cs
+[catalog]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrototypeCatalogBackendTests.cs
 [routes]: ../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs
 [startup]: ../../src/Ignixa.Federation.Api/Program.cs
 [signing]: ../../test/Ignixa.Federation.Tests.Integration/Search/SigningReadinessTests.cs

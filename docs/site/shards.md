@@ -10,7 +10,7 @@ sidebar_position: 7
 
 ## Describe each owner
 
-This illustrative configuration fragment describes one owner; it is **not a settings-only warm startup**. `Profile` must name a profile supplied by the composed host. Use [Configuration](https://brendankowitz.github.io/fhir-federation-service/configuration/) for the generated option reference and [binding](binding.md) for service requirements. [Registry validator][registry] · [Credential tests][auth].
+This illustrative configuration fragment describes one owner; it is **not a settings-only warm startup**. `Profile` must name a profile supplied by the composed host; in `PrototypeCatalog` mode that is one of its pinned [prototype profiles][prototype]. Use [Configuration](https://brendankowitz.github.io/fhir-federation-service/configuration/) for the generated option reference and [binding](binding.md) for service requirements. [Registry validator][registry] · [Credential tests][auth].
 
 ```json
 {
@@ -56,3 +56,4 @@ The [design's profile checks (§9.2)][design] call for matching backend software
 [chain]: ../../src/Ignixa.Federation.Core/Configuration/ChainResolutionOptions.cs
 [passthrough]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchForwardChainTests.cs
 [catalog]: ../../test/Ignixa.Federation.Tests.Integration/Search/CatalogBackendHostTests.cs
+[prototype]: ../../src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeBackendCatalog.cs
