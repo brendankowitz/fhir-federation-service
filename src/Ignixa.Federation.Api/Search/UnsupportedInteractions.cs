@@ -153,7 +153,8 @@ internal static partial class UnsupportedInteractions
     private static bool TrySplit(string? path, out string[] segments)
     {
         string trimmed = path is { Length: > 0 } ? path[1..] : string.Empty;
-        if (trimmed.Length > 0 && trimmed[^1] == '/')
+        // A single trailing slash is allowed, but not when it is all that follows the leading one: that is //, not /.
+        if (trimmed.Length > 1 && trimmed[^1] == '/')
         {
             trimmed = trimmed[..^1];
         }

@@ -457,6 +457,31 @@ public sealed class UnsupportedInteractionTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
+    [Theory]
+    [InlineData("GET", "//?_type=Patient")]
+    [InlineData("GET", "//")]
+    [InlineData("POST", "//")]
+    [InlineData("POST", "//?_type=Patient")]
+    [InlineData("GET", "///?_type=Patient")]
+    [InlineData("POST", "///")]
+    public async Task MalformedBasePaths_StayNotFound_AsTheyAlwaysWere(string method, string path)
+    {
+        using SearchHost host = SearchHost.Start();
+
+        // An absolute URI, so that the client sends exactly this path instead of reading // as a host.
+        using var request = new HttpRequestMessage(new HttpMethod(method), new Uri("http://localhost" + path))
+        {
+            Content = method == "POST" ? new StringContent(BatchBundle, System.Text.Encoding.UTF8, "application/fhir+json") : null,
+        };
+        using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.NotFound, $"{method} {path}");
+        response.Content.Headers.Allow.ShouldBeEmpty();
+        response.Content.Headers.ContentType.ShouldBeNull();
+        (await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)).ShouldBeEmpty();
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task ExistingRoutes_KeepTheirMeaning()
     {
