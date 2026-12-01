@@ -122,17 +122,10 @@ public sealed class PrimarySearchPagedTotalTests
     {
         using var ring = new IsolatedKeyRing();
         var cache = new ContractContinuationCache(TimeProvider.System);
-        void Cached(SearchHostSetup setup)
-        {
-            setup.Protection = ring.CreateProvider();
-            setup.Settings["Federation:Tokens:MaxInlineTokenBytes"] = "64";
-            setup.ConfigureServices = services => services
-                .AddSingleton<IReadOnlyDictionary<ShardId, CountDialect>>(Dialects())
-                .AddSingleton<IContinuationCache>(cache);
-        }
+        Action<SearchHostSetup> cached = CachedContinuations(ring, cache);
 
-        using var issuer = StartHost(Cached);
-        using var peer = StartHost(Cached);
+        using var issuer = StartHost(cached);
+        using var peer = StartHost(cached);
         const string query = "name=Orchid&_count=1&_total=accurate";
 
         SearchResult first = post
@@ -160,6 +153,38 @@ public sealed class PrimarySearchPagedTotalTests
         peer.Shards.Calls.ShouldContain(c => c.Shard == "east" && c.PageSize == 0 && c.Target == null);
         peer.Shards.Calls.ShouldContain(c => c.Shard == "west" && c.PageSize == 0 && c.Target == null);
         cache.Written.ShouldNotBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ContinuedPage_CarriesATotalCountedAgainForThatRequest(bool cached)
+    {
+        using var ring = new IsolatedKeyRing();
+        var cache = new ContractContinuationCache(TimeProvider.System);
+        using var host = cached ? StartHost(CachedContinuations(ring, cache)) : StartHost();
+
+        SearchResult first = await host.GetAsync("/Patient?name=Orchid&_count=1&_total=accurate");
+
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        first.Json.GetProperty("total").GetInt32().ShouldBe(5);
+        first.Entries.Select(e => e.FullUrl).ShouldBe([SearchWorld.EastDupUrl]);
+        string next = first.Link("next").ShouldNotBeNull();
+        new Uri(next).Query.StartsWith("?ct=" + ContinuationTokenService.ReferencePrefix, StringComparison.Ordinal)
+            .ShouldBe(cached, "only the cached setup issues a cached reference");
+
+        // East's page is already exhausted, and the page fixture (Matches) is unchanged; only the owners' counts move.
+        host.Shards.CountAnswer = request => new ShardPage([], null,
+            request.Parameters.Any(p => p.Key == "name" && p.Value == "Orchid")
+                ? (request.Shard.Value == "east" ? 7 : 3)
+                : 0);
+
+        SearchResult last = await host.FollowAsync(next);
+
+        last.StatusCode.ShouldBe(HttpStatusCode.OK, last.Body);
+        last.Entries.Select(e => e.FullUrl).ShouldBe([SearchWorld.WestDupUrl]);
+        last.Link("next").ShouldBeNull();
+        last.Json.GetProperty("total").GetInt32().ShouldBe(10);
     }
 
     [Fact]
@@ -244,6 +269,45 @@ public sealed class PrimarySearchPagedTotalTests
         AssertFailure(refused, HttpStatusCode.BadRequest, "too-costly");
     }
 
+    // The request's call allowance is Federation:Limits:BackendCallsPerShard times the two shards, one pool for the request,
+    // and every physical send is charged (ScriptedShards.SendAsync makes SendsPerCall sends per call). _count=2 over the
+    // collision pair needs both owners' first pages, so a requested total costs two counts plus two page calls: four calls,
+    // 4 * sendsPerCall sends. perShard * 2 equals that exactly, so the request fits with nothing to spare; one lower
+    // perShard is two sends short, the closest the per-shard granularity allows (the allowance is always even, so a limit
+    // of exactly one send fewer cannot be configured). The pair proves the page shares the counts' physical budget and is
+    // not given a fresh or zero allowance, and that a refusal at the lower limit returns no page. With sendsPerCall 2 each
+    // call is a retried call and every charge is a multiple of two, so the lower limit is the next one below the exact fit
+    // and the request's cost is pinned to the exact limit.
+    [Theory]
+    [InlineData(1, 2)]
+    [InlineData(2, 4)]
+    public async Task RequestedTotal_CountsAndPageCallsFitTheRequestsBudgetExactly(int sendsPerCall, int perShard)
+    {
+        const string query = "/Patient?name=Orchid&_count=2&_total=accurate";
+
+        using var exact = StartHost(setup =>
+        {
+            setup.Shards.SendsPerCall = sendsPerCall;
+            setup.Settings["Federation:Limits:BackendCallsPerShard"] = perShard.ToString(CultureInfo.InvariantCulture);
+        });
+        using var oneShardCallLower = StartHost(setup =>
+        {
+            setup.Shards.SendsPerCall = sendsPerCall;
+            setup.Settings["Federation:Limits:BackendCallsPerShard"] = (perShard - 1).ToString(CultureInfo.InvariantCulture);
+        });
+
+        SearchResult served = await exact.GetAsync(query);
+        SearchResult refused = await oneShardCallLower.GetAsync(query);
+
+        served.StatusCode.ShouldBe(HttpStatusCode.OK, served.Body);
+        served.Json.GetProperty("total").GetInt32().ShouldBe(ExpectedTotal);
+        served.Entries.Select(e => e.FullUrl).ShouldBe([SearchWorld.EastDupUrl, SearchWorld.WestDupUrl], ignoreOrder: true);
+        served.Link("next").ShouldBeNull();
+        exact.Shards.Calls.Count(c => c.PageSize == 0 && c.Target == null).ShouldBe(2, "one count per owner");
+        exact.Shards.Calls.Count(c => c.PageSize > 0).ShouldBe(2, "one page call per owner");
+        AssertFailure(refused, HttpStatusCode.BadRequest, "too-costly");
+    }
+
     [Fact]
     public async Task RequestedTotal_OnAHostWithoutCountDialects_IsRefusedBeforeAnyShardCall()
     {
@@ -281,6 +345,15 @@ public sealed class PrimarySearchPagedTotalTests
     {
         [ShardId.Parse("east")] = CountDialect.CountZeroWithSummaryCount,
         [ShardId.Parse("west")] = CountDialect.CountZero,
+    };
+
+    private static Action<SearchHostSetup> CachedContinuations(IsolatedKeyRing ring, IContinuationCache cache) => setup =>
+    {
+        setup.Protection = ring.CreateProvider();
+        setup.Settings["Federation:Tokens:MaxInlineTokenBytes"] = "64";
+        setup.ConfigureServices = services => services
+            .AddSingleton<IReadOnlyDictionary<ShardId, CountDialect>>(Dialects())
+            .AddSingleton<IContinuationCache>(cache);
     };
 
     private static void AssertFailure(SearchResult result, HttpStatusCode status, string issue)

@@ -183,7 +183,9 @@ internal sealed class PrimarySearch
     /// <remarks>
     /// To enable count-only searches, register an <see cref="IReadOnlyDictionary{TKey,TValue}"/> from <see cref="ShardId"/>
     /// to <see cref="CountDialect"/> for that view. A missing or invalid map disables count execution, including distributed
-    /// reverse-chain counts. It also gates paged reverse-chain entry and continuation redemption: those paths only need the
+    /// reverse-chain counts. The same registration serves a requested total (<c>_total=accurate</c> or <c>_total=estimate</c>)
+    /// on an ordinary paged search, which counts every owner before its page. It also gates paged reverse-chain entry and
+    /// continuation redemption: those paths only need the
     /// executor's explicit dialect map wired, to measure generated requests, and never execute counts.
     /// Paged <c>_revinclude</c> additionally requires an <see cref="IRevIncludePageResolver"/>. The configured host binds
     /// <see cref="RevIncludePageResolver"/> unless the host registers its own; without one such a search is a valid but
@@ -785,9 +787,10 @@ internal sealed class PrimarySearch
     /// <summary>Establishes a requested total from every owner's exact count, then serves the page carrying it.</summary>
     /// <remarks>
     /// The count runs first, through the same client and budget as the page, so its calls and bytes are charged to this
-    /// request's limits and a count that fails, is not certified, overflows or reports no total stops the request before any
-    /// page call. Only the primary type's owner-qualified matches are counted, never includes. Failures propagate to
-    /// <see cref="SearchAsync"/>, which classifies them.
+    /// request's limits, and a count that does not succeed stops the request before any page call. An uncertified count is
+    /// refused here (400 <c>not-supported</c>); a failing count, an overflowing or missing total, and a budget or deadline
+    /// breach propagate to <see cref="SearchAsync"/>, which classifies them. Only the primary type's owner-qualified matches
+    /// are counted, never includes.
     /// </remarks>
     private async Task<IResult> ExecuteTotalledAsync(
         QueryPlan plan,
@@ -1464,8 +1467,10 @@ internal sealed class PrimarySearch
         // One distributed forward chain stands alone: it is the only chain in the search.
         // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
         // A requested total is counted only on an ordinary unsorted search, the shape the ordinary count targets describe.
-        if ((staged && chained) || (distributed && (chains != 1 || reverse)) || (plan.Sort is not null && (staged || chained || reverse))
-            || (plan.IncludeTotal && (staged || chained || reverse || plan.Sort is not null)))
+        if ((staged && chained)
+            || (distributed && (chains != 1 || reverse))
+            || ((plan.Sort is not null || plan.IncludeTotal) && (staged || chained || reverse))
+            || (plan.Sort is not null && plan.IncludeTotal))
         {
             return false;
         }
