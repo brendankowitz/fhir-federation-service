@@ -6,8 +6,8 @@ using Ignixa.Federation.Core.Shards;
 
 namespace Ignixa.Federation.Api.Search;
 
-/// <summary>Resolves reverse includes for one emitted page. The host may explicitly register a thread-safe implementation.</summary>
-[SuppressMessage("Design", "CA1515:Consider making public types internal", Justification = "The host composition supplies the optional resolver.")]
+/// <summary>Resolves reverse includes for one emitted page. The configured host binds <see cref="RevIncludePageResolver"/> unless it registers its own thread-safe implementation.</summary>
+[SuppressMessage("Design", "CA1515:Consider making public types internal", Justification = "The host composition binds the resolver.")]
 public interface IRevIncludePageResolver
 {
     /// <summary>

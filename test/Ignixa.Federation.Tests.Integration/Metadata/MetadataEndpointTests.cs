@@ -8,6 +8,7 @@ using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Tests.Integration.Search;
 using Ignixa.Specification.ValueSets.Normative;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Metadata;
@@ -17,15 +18,14 @@ public sealed class MetadataEndpointTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task PublishesAdmittedReverseIncludesOnlyWhenResolverIsRegistered(bool registerResolver)
+    public async Task PublishesAdmittedReverseIncludesOnlyWhenAResolverIsBound(bool bound)
     {
         using var host = SearchHost.Start(setup =>
         {
             setup.Capabilities = SearchWorld.Capabilities(revInclude: true, organizationInclude: true, conditionRevInclude: true);
-            if (registerResolver)
+            if (!bound)
             {
-                setup.ConfigureServices = services =>
-                    services.AddSingleton<IRevIncludePageResolver>(new ScriptedRevIncludeResolver());
+                setup.ConfigureServices = services => services.RemoveAll<IRevIncludePageResolver>();
             }
         });
 
@@ -36,8 +36,8 @@ public sealed class MetadataEndpointTests
             .GetProperty("resource").EnumerateArray()];
         JsonElement patient = resources.Single(r => r.GetProperty("type").GetString() == "Patient");
         bool advertisesReverseIncludes = patient.TryGetProperty("searchRevInclude", out JsonElement reverseIncludes);
-        advertisesReverseIncludes.ShouldBe(registerResolver);
-        if (registerResolver)
+        advertisesReverseIncludes.ShouldBe(bound);
+        if (bound)
         {
             reverseIncludes.EnumerateArray().Select(i => i.GetString()).ShouldBe(["Condition:subject", "Observation:subject"]);
             patient.EnumerateObject().Select(p => p.Name).Where(name => name is "searchRevInclude" or "searchParam")
