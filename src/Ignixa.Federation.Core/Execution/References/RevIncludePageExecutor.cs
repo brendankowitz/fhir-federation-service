@@ -84,7 +84,8 @@ public sealed class RevIncludePageExecutor
     /// fill part of <paramref name="includeLimit"/>: a reverse include of the same key and version is a duplicate that is
     /// neither returned nor counted, and only a further distinct one proves the shared cap exceeded. Once it is proved,
     /// here or by the earlier stage, no further cursor is followed, while the mandatory first pages are still all sent and
-    /// validated. Filling the cap exactly proves nothing.
+    /// validated; with no room left, a further distinct include on a first page already fetched in the same batch proves it
+    /// before any cursor is followed. Filling the cap exactly proves nothing.
     /// </summary>
     /// <param name="plan">A plan from a planner over this executor's registry.</param>
     /// <param name="emittedMatches">The matches the page emitted, all of the plan's type and on registered shards.</param>
@@ -207,8 +208,7 @@ public sealed class RevIncludePageExecutor
             }
         }
 
-        ResourceKey[] targets = [.. emittedMatches.Select(match => match.Key).Distinct()];
-        if (targets.Length == 0 || authorized.Count == 0)
+        if (matchKeys.Count == 0 || authorized.Count == 0)
         {
             return new RevIncludePage([], omitted, overflowed, 0);
         }
@@ -225,7 +225,7 @@ public sealed class RevIncludePageExecutor
             cancellationToken.ThrowIfCancellationRequested();
             firstPages.Add(
             [
-                .. RevIncludeQueryCompiler.Compile(plan, occurrence, targets, owners, pageSize, _fits)
+                .. RevIncludeQueryCompiler.Compile(plan, occurrence, matchKeys, owners, pageSize, _fits)
                     .Select(request => new FirstPage(new ShardStream(request, Owner(request.Shard)), request)),
             ]);
         }
@@ -271,7 +271,10 @@ public sealed class RevIncludePageExecutor
     /// </summary>
     /// <param name="scheduler">The execution's scheduler, which counts every started call.</param>
     /// <param name="emitted">The keys of the page's matches, never included.</param>
-    /// <param name="retained">The includes an earlier stage kept, by key and version: duplicates, neither taken nor counted.</param>
+    /// <param name="retained">
+    /// The includes an earlier stage kept, by key and version: duplicates, neither taken nor counted. When there are any and
+    /// no room is left, a distinct entry on a later first page of the batch settles the overflow before a cursor is followed.
+    /// </param>
     /// <param name="room">The distinct includes this traversal may still take; zero leaves room for none.</param>
     /// <param name="overflowed">Whether the shared cap is already proved exceeded, so nothing is taken or followed.</param>
     /// <param name="allowance">The shard calls the execution may start in all.</param>
@@ -288,6 +291,7 @@ public sealed class RevIncludePageExecutor
         private static readonly IReadOnlySet<ShardCursor> NoneRedeemed = new HashSet<ShardCursor>();
 
         private readonly HashSet<(ResourceKey Key, string? VersionId)> _seen = retained;
+        private readonly bool _shared = retained.Count != 0;
         private readonly List<ShardEntry> _includes = [];
         private int _unstartedFirstPages = firstPages;
 
@@ -327,7 +331,7 @@ public sealed class RevIncludePageExecutor
 
             for (int i = 0; i < batch.Length && !Truncated; i++)
             {
-                await DrainAsync(batch[i].Stream, pages[i], cancellationToken);
+                await DrainAsync(batch[i].Stream, pages[i], new ArraySegment<ShardPage>(pages, i + 1, batch.Length - i - 1), cancellationToken);
             }
         }
 
@@ -335,7 +339,11 @@ public sealed class RevIncludePageExecutor
         /// Takes a validated first page and follows its cursors until the stream ends or the includes are truncated. Every
         /// redeemed cursor is remembered before its response is validated, so a replayed cursor is a contract violation.
         /// </summary>
-        private async Task DrainAsync(ShardStream stream, ShardPage page, CancellationToken cancellationToken)
+        /// <param name="stream">The stream <paramref name="page"/> starts.</param>
+        /// <param name="page">The stream's validated first page.</param>
+        /// <param name="later">The batch's validated first pages after this one, not yet taken.</param>
+        /// <param name="cancellationToken">The caller's token.</param>
+        private async Task DrainAsync(ShardStream stream, ShardPage page, ArraySegment<ShardPage> later, CancellationToken cancellationToken)
         {
             var redeemed = new HashSet<ShardCursor>();
             while (true)
@@ -344,6 +352,12 @@ public sealed class RevIncludePageExecutor
                 Take(page);
                 if (Truncated || page.Next is not { } next)
                 {
+                    return;
+                }
+
+                if (OverflowWitnessedIn(later))
+                {
+                    Truncated = true;
                     return;
                 }
 
@@ -368,7 +382,7 @@ public sealed class RevIncludePageExecutor
         {
             foreach (ShardEntry entry in page.Entries)
             {
-                if (emitted.Contains(entry.Key) || _seen.Contains((entry.Key, entry.VersionId)))
+                if (!IsNew(entry))
                 {
                     continue;
                 }
@@ -383,5 +397,16 @@ public sealed class RevIncludePageExecutor
                 _includes.Add(entry);
             }
         }
+
+        /// <summary>
+        /// Whether a shared cap has no room left and a later first page of the batch, already sent and validated, holds a
+        /// distinct eligible entry. With no room nothing more can be taken, so ordered draining would reach that entry and
+        /// truncate with the same includes: the overflow is settled without the optional follow. A reverse-only execution,
+        /// with nothing retained, keeps its ordered call sequence; while room remains a follow can change what is kept.
+        /// </summary>
+        private bool OverflowWitnessedIn(ArraySegment<ShardPage> later) =>
+            _shared && _includes.Count == room && later.Any(page => page.Entries.Any(IsNew));
+
+        private bool IsNew(ShardEntry entry) => !emitted.Contains(entry.Key) && !_seen.Contains((entry.Key, entry.VersionId));
     }
 }

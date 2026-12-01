@@ -55,6 +55,87 @@ public sealed class RevIncludePageExecutorSharedCapTests
         backend.Client.Calls.ShouldAllBe(call => call.Search != null);
     }
 
+    // With no room left, the east first page holds only the retained o1 and a cursor, but the west first page of the same
+    // batch, already sent and validated, holds a further distinct o9. That settles the overflow, so the cursor is neither
+    // followed nor, when only the mandatory calls fit, too costly.
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task WithNoRoomLeftAWitnessLaterInTheBatchSettlesTheOverflowWithoutAFollow(int remainingFetches)
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        backend.OnSearch(East, Observation, Page(Cursor(registry, East, Observation, "2"), Entry(East, Observation, "o1")));
+        backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9")));
+
+        RevIncludePage page = await Executor(backend.Client, registry, maxParallelFetches: 2).ExecuteAsync(
+            Plan(registry, Observations), [Match(East, "a")], ReadAll, 1, [Entry(East, Observation, "o1")], false, remainingFetches, Token);
+
+        page.Includes.ShouldBeEmpty();
+        page.Truncated.ShouldBeTrue();
+        page.Fetches.ShouldBe(2);
+        backend.Client.Calls.ShouldAllBe(call => call.Search != null);
+    }
+
+    // The room fills on the east first page itself, so the west witness of the same batch settles the overflow and the east
+    // cursor is not followed.
+    [Fact]
+    public async Task ARoomFilledWithinTheBatchLetsALaterWitnessSettleTheOverflowWithoutAFollow()
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        backend.OnSearch(East, Observation, Page(Cursor(registry, East, Observation, "2"), Entry(East, Observation, "o2")));
+        backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9")));
+
+        RevIncludePage page = await Executor(backend.Client, registry, maxParallelFetches: 2).ExecuteAsync(
+            Plan(registry, Observations), [Match(East, "a")], ReadAll, 2, [Entry(East, Observation, "o1")], false, 2, Token);
+
+        page.Rendered().ShouldBe(["east/Observation/o2/1/"]);
+        page.Truncated.ShouldBeTrue();
+        page.Fetches.ShouldBe(2);
+    }
+
+    // While room remains the cursor comes first: what it leads to is kept before the later first page of the batch, though
+    // that page alone already holds more distinct includes than the room.
+    [Fact]
+    public async Task WhileRoomRemainsTheEarlierCursorIsFollowedBeforeALaterFirstPageIsTaken()
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor second = Cursor(registry, East, Observation, "2");
+        backend.OnSearch(East, Observation, Page(second));
+        backend.OnContinue(second, Page(null, Entry(East, Observation, "o5")));
+        backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9"), Entry(West, Observation, "o8")));
+
+        RevIncludePage page = await Executor(backend.Client, registry, maxParallelFetches: 2).ExecuteAsync(
+            Plan(registry, Observations), [Match(East, "a")], ReadAll, 2, [Entry(East, Observation, "o1")], false, 3, Token);
+
+        page.Rendered().ShouldBe(["east/Observation/o5/1/"]);
+        page.Truncated.ShouldBeTrue();
+        page.Fetches.ShouldBe(3);
+    }
+
+    // Without a shared cap the batch is drained in order exactly as before: the filled room's cursor is still followed
+    // before the later first page proves the overflow.
+    [Fact]
+    public async Task NothingRetainedStillFollowsTheFilledRoomsCursorBeforeALaterWitness()
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor second = Cursor(registry, East, Observation, "2");
+        backend.OnSearch(East, Observation, Page(second, Entry(East, Observation, "o1")));
+        backend.OnContinue(second, Page(null));
+        backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9")));
+
+        RevIncludePage page = await Executor(backend.Client, registry, maxParallelFetches: 2).ExecuteAsync(
+            Plan(registry, Observations), [Match(East, "a")], ReadAll, 1, 3, Token);
+
+        page.Rendered().ShouldBe(["east/Observation/o1/1/"]);
+        page.Truncated.ShouldBeTrue();
+        page.Fetches.ShouldBe(3);
+        backend.Client.Calls.Count(call => call.Cursor != null).ShouldBe(1);
+    }
+
     // Filling the cap exactly proves nothing: a first page of retained duplicates is followed to learn whether a further
     // distinct include exists, and none does.
     [Fact]

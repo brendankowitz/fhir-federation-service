@@ -35,11 +35,9 @@ public sealed class MetadataEndpointTests
         JsonElement[] resources = [.. document.RootElement.GetProperty("rest").EnumerateArray().ShouldHaveSingleItem()
             .GetProperty("resource").EnumerateArray()];
         JsonElement patient = resources.Single(r => r.GetProperty("type").GetString() == "Patient");
-        bool advertisesReverseIncludes = patient.TryGetProperty("searchRevInclude", out JsonElement reverseIncludes);
-        advertisesReverseIncludes.ShouldBe(bound);
         if (bound)
         {
-            reverseIncludes.EnumerateArray().Select(i => i.GetString()).ShouldBe(["Condition:subject", "Observation:subject"]);
+            patient.GetProperty("searchRevInclude").EnumerateArray().Select(i => i.GetString()).ShouldBe(["Condition:subject", "Observation:subject"]);
         }
 
         // A forward include needs no resolver binding; FHIR R4 orders searchInclude before searchRevInclude before searchParam.

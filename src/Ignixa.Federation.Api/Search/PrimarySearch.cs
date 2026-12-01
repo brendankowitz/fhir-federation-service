@@ -1049,8 +1049,9 @@ internal sealed class PrimarySearch
     /// stage proved overflow, with the fetch allowance the forward calls left. A reverse include already retained is a
     /// duplicate, neither counted nor overflow, and filling the cap exactly proves nothing; only a further distinct
     /// resource proves overflow. Its first lookup pages, sent in successive batches, are mandatory, but once either stage
-    /// has proved the shared cap exceeded it follows no cursor, so an optional follow cannot exhaust the allowance. While
-    /// overflow is unproved a follow is still needed to settle the cap, and one the allowance cannot afford fails the
+    /// has proved the shared cap exceeded it follows no cursor, so an optional follow cannot exhaust the allowance; with the
+    /// cap full, a further distinct resource on a first page already fetched in the same batch proves it before any follow.
+    /// While overflow is unproved a follow is still needed to settle the cap, and one the allowance cannot afford fails the
     /// request as too costly. A resolver that implements only the overload without the shared state settles its own whole
     /// cap instead, as before. It is never asked when no requested source type is readable or the page has no match; a
     /// denied type is reported by one fixed outcome whatever the data holds. A <see langword="null"/> result is insufficient
@@ -1071,7 +1072,6 @@ internal sealed class PrimarySearch
         RequestBudget budget,
         bool redeemed)
     {
-        List<ShardEntry> merged = [];
         IReadOnlyList<ShardEntry> retained = [];
         bool suppressed = reverse is { Denied: true };
         bool versioned = false;
@@ -1091,12 +1091,12 @@ internal sealed class PrimarySearch
             // Work a resolver did past the budget is too costly, not a page.
             budget.Checkpoint();
             retained = included.Includes;
-            merged.AddRange(included.Includes);
             suppressed |= included.Suppressed;
             versioned = included.Versioned;
             truncated = included.Truncated;
         }
 
+        List<ShardEntry> merged = [.. retained];
         if (reverse is not null && reverse.Sources.Count != 0 && page.Matches.Count != 0)
         {
             RevIncludePageResult? result = await _revIncludes!.ResolveAsync(

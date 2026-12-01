@@ -476,6 +476,31 @@ public sealed class PrimarySearchForwardIncludeTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task AFurtherDistinctIncludeOnALaterReverseFirstPageSettlesTheSharedCapWithoutAFollow(bool post)
+    {
+        // At cap 1 root links to east a, which the forward stage keeps, so the primary page, the forward fetch and the two
+        // reverse first pages spend all four calls. East a and c link to root, so the east reverse first page holds only a,
+        // already kept, and a cursor; west b links to root, so the west first page of the same batch holds b. b already
+        // proves the shared cap exceeded, so the east cursor is optional and following it would be too costly.
+        var corpus = Corpus(
+            east: [Linking("root", "Patient/a"), Linking("a", "Patient/root"), Linking("c", "Patient/root")],
+            west: [Linking("b", East + "Patient/root")]);
+        using SearchHost host = StartMixed(corpus, 1, s => s.Settings["Federation:Limits:BackendCallsPerShard"] = "2");
+
+        SearchResult result = await SendAsync(host, post, "_id=root&" + MixedIncludes + "&_count=1");
+
+        result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+        IReadOnlyList<Entry> entries = Parse(result);
+        entries.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe([East + "Patient/root"]);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a"]);
+        entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
+        Follows(host).ShouldBeEmpty();
+        host.Shards.Calls.Count(c => c.Parameters != null && c.Parameters.StartsWith("link=", StringComparison.Ordinal)).ShouldBe(2);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task AReverseIncludeFollowsNoCursorOnceTheForwardStageProvedTheSharedCapExceeded(bool post)
     {
         // At cap 1 root links to east a and a2: the forward stage keeps a and a2 proves overflow. East a and c link to root, so
@@ -495,8 +520,6 @@ public sealed class PrimarySearchForwardIncludeTests
         entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a"]);
         entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
         Follows(host).ShouldBeEmpty();
-
-        // The reverse first pages were still sent, as they are required.
         host.Shards.Calls.Count(c => c.Parameters != null && c.Parameters.StartsWith("link=", StringComparison.Ordinal)).ShouldBe(2);
     }
 
