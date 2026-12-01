@@ -155,6 +155,38 @@ public sealed class RevIncludePageExecutorSharedCapTests
         backend.Client.Calls.Where(call => call.Cursor != null).Select(call => call.Cursor).ShouldBe([second]);
     }
 
+    // The cursors a stream redeemed while room remained stay its history when a later cursor is deferred: east redeems
+    // cursor A at once, A's page fills the room and yields B, which waits for the west first page (only an emitted match,
+    // no witness). B's page then offers A again, a replay: a contract violation, with A not redeemed a second time.
+    [Fact]
+    public async Task ADeferredFollowKeepsTheCursorsItsStreamRedeemedWhileRoomRemained()
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor a = Cursor(registry, East, Organization, "a");
+        ShardCursor b = Cursor(registry, East, Organization, "b");
+        backend.OnSearch(East, Organization, Page(a));
+        backend.OnContinue(a, Page(b, Entry(East, Organization, "o2")));
+        backend.OnContinue(b, Page(a));
+        backend.OnSearch(West, Organization, Page(null, Entry(West, Organization, "w-parent")));
+
+        ShardFailureException thrown = await Should.ThrowAsync<ShardFailureException>(Executor(backend.Client, registry).ExecuteAsync(
+            Plan(registry, "_revinclude=Organization:partof", "Organization"),
+            [Match(East, "parent", Organization), Match(West, "w-parent", Organization)],
+            ReadAll,
+            2,
+            [Entry(East, Organization, "r1")],
+            false,
+            10,
+            Token));
+
+        thrown.Shard.ShouldBe(East);
+        thrown.Reason.ShouldBe(ShardFailureReason.ContractViolation);
+        IReadOnlyList<FakeCall> calls = backend.Client.Calls;
+        calls.Select(call => call.Search?.Shard.Value ?? "cursor").ShouldBe(["east", "cursor", "west", "cursor"]);
+        calls.Where(call => call.Cursor != null).Select(call => call.Cursor).ShouldBe([a, b]);
+    }
+
     // No later first page holds a further distinct include (each holds a retained one), so the cursors still decide. They
     // are followed once every first page is checked, in stream order: what east's leads to decides whether west's is needed.
     [Theory]

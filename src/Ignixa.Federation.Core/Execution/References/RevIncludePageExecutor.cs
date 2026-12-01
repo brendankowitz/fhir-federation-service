@@ -84,9 +84,10 @@ public sealed class RevIncludePageExecutor
     /// fill part of <paramref name="includeLimit"/>: a reverse include of the same key and version is a duplicate that is
     /// neither returned nor counted, and only a further distinct one proves the shared cap exceeded. Once it is proved,
     /// here or by the earlier stage, no further cursor is followed, while the mandatory first pages are still all sent and
-    /// validated. With no room left, every remaining first page of every reverse include is sent, validated and checked for
-    /// a further distinct include before any cursor is followed; cursors are then followed in order only while none has
-    /// proved it. Filling the cap exactly proves nothing.
+    /// validated. Only when <paramref name="retained"/> is not empty and no room is left, every remaining first page of
+    /// every reverse include is sent, validated and checked for a further distinct include before any cursor is followed;
+    /// cursors are then followed in order only while none has proved it. With nothing retained, or while room remains,
+    /// cursors are followed in order as a reverse-only search does. Filling the cap exactly proves nothing.
     /// </summary>
     /// <param name="plan">A plan from a planner over this executor's registry.</param>
     /// <param name="emittedMatches">The matches the page emitted, all of the plan's type and on registered shards.</param>
