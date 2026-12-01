@@ -325,6 +325,93 @@ public sealed class UnsupportedInteractionTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
+    private const string BatchBundle =
+        """{"resourceType":"Bundle","type":"batch","entry":[{"request":{"method":"GET","url":"Patient/dup"}}]}""";
+
+    private const string TransactionBundle =
+        """{"resourceType":"Bundle","type":"transaction","entry":[{"request":{"method":"GET","url":"Patient/dup"}}]}""";
+
+    [Theory]
+    [InlineData(BatchBundle, "application/fhir+json")]
+    [InlineData(TransactionBundle, "application/fhir+json")]
+    [InlineData(BatchBundle, "application/fhir+json; charset=utf-8")]
+    [InlineData(TransactionBundle, "application/fhir+json; fhirVersion=4.0")]
+    [InlineData(TransactionBundle, "APPLICATION/FHIR+JSON;charset=utf-8;fhirVersion=4.0")]
+    public async Task RootFhirJsonPost_IsRefusedLocally_WithoutReadingTheBundle(string bundle, string contentType)
+    {
+        using SearchHost host = SearchHost.Start();
+        using var content = new StringContent(bundle);
+        content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
+
+        await AssertRefusedAsync(host, HttpMethod.Post, "/", HttpStatusCode.NotImplemented, allow: [], content);
+    }
+
+    [Fact]
+    public async Task RootFhirJsonPost_IsRefused_EvenWhenTheBodyIsNotABundle()
+    {
+        using SearchHost host = SearchHost.Start();
+        using var content = new StringContent("this is not json", System.Text.Encoding.UTF8, "application/fhir+json");
+
+        await AssertRefusedAsync(host, HttpMethod.Post, "/", HttpStatusCode.NotImplemented, allow: [], content);
+    }
+
+    [Theory]
+    [InlineData("/", "application/json")]
+    [InlineData("/", "application/fhir+xml")]
+    [InlineData("/", "text/plain")]
+    [InlineData("/", "application/fhir+jsonx")]
+    [InlineData("/", "application/x-www-form-urlencoded")]
+    [InlineData("/?_type=Patient", "application/json")]
+    [InlineData("/shards/k7q2", "application/fhir+json")]
+    [InlineData("/ordinary/status", "application/fhir+json")]
+    [InlineData("/ordinary", "application/fhir+json")]
+    [InlineData("/health/live", "application/fhir+json")]
+    public async Task OtherPostsWithABundleBody_KeepTheirStockResult(string path, string contentType)
+    {
+        using SearchHost host = SearchHost.Start();
+        using var request = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = new StringContent(BatchBundle, System.Text.Encoding.UTF8, "text/plain"),
+        };
+        request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
+        using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        (int Status, string Allow) expected = path switch
+        {
+            "/" or "/?_type=Patient" => (404, string.Empty),
+            "/health/live" => (200, string.Empty),
+            _ => (405, "GET"),
+        };
+        ((int)response.StatusCode).ShouldBe(expected.Status, $"POST {path} {contentType}");
+        string.Join(',', response.Content.Headers.Allow).ShouldBe(expected.Allow, $"POST {path} {contentType}");
+        if (expected.Status != 200)
+        {
+            response.Content.Headers.ContentType.ShouldBeNull($"POST {path} {contentType}");
+            (await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)).ShouldBeEmpty();
+        }
+
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("PUT")]
+    [InlineData("PATCH")]
+    [InlineData("DELETE")]
+    [InlineData("GET")]
+    public async Task RootFhirJsonRequestsOtherThanPost_StayNotFound(string method)
+    {
+        using SearchHost host = SearchHost.Start();
+        using var request = new HttpRequestMessage(new HttpMethod(method), "/")
+        {
+            Content = new StringContent(BatchBundle, System.Text.Encoding.UTF8, "application/fhir+json"),
+        };
+        using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        response.Content.Headers.Allow.ShouldBeEmpty();
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task ExistingRoutes_KeepTheirMeaning()
     {
@@ -399,9 +486,9 @@ public sealed class UnsupportedInteractionTests
     }
 
     private static async Task AssertRefusedAsync(
-        SearchHost host, HttpMethod method, string path, HttpStatusCode status, string[] allow)
+        SearchHost host, HttpMethod method, string path, HttpStatusCode status, string[] allow, HttpContent? content = null)
     {
-        using var request = new HttpRequestMessage(method, path);
+        using var request = new HttpRequestMessage(method, path) { Content = content };
         using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
         string[] allowed = [.. response.Content.Headers.Allow];
         SearchResult result = await SearchResult.ReadAsync(response);

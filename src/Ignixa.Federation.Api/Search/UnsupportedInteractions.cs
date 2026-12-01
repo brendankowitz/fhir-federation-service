@@ -1,11 +1,12 @@
 using System.Text.RegularExpressions;
 using Ignixa.Federation.Core.Identity;
+using Microsoft.Net.Http.Headers;
 
 namespace Ignixa.Federation.Api.Search;
 
 /// <summary>
 /// The public interactions the federation refuses (design spec §5): <c>501</c> for system and shard-scoped search,
-/// versioned reads, history and operations, and <c>405</c> for writes.
+/// batch and transaction, versioned reads, history and operations, and <c>405</c> for writes.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -26,6 +27,7 @@ internal static partial class UnsupportedInteractions
     private const string SearchRefused = "System and shard-scoped search is not supported by this host.";
     private const string HistoryRefused = "Versioned reads and history are not supported by this host.";
     private const string OperationRefused = "Operations are not supported by this host.";
+    private const string BundleRefused = "Batch and transaction are not supported by this host.";
     private const string WriteRefused = "This host is read-only: it does not create, update or delete resources.";
 
     /// <summary>Starts answering the refused interactions ahead of routing, authentication and every other middleware.</summary>
@@ -70,8 +72,15 @@ internal static partial class UnsupportedInteractions
         switch (path.Length)
         {
             case 0:
-                // A system search is GET [base]?_type=…. Every other request to the base is nothing, as before.
-                return get && http.Request.Query.ContainsKey("_type") ? NotImplemented(SearchRefused) : null;
+                // A system search is GET [base]?_type=…. A FHIR JSON POST to the unqualified base is a batch or transaction,
+                // refused from the media type alone: the body is neither read nor parsed. Every other request to the base is
+                // nothing, as before.
+                if (get)
+                {
+                    return http.Request.Query.ContainsKey("_type") ? NotImplemented(SearchRefused) : null;
+                }
+
+                return post && !qualified && IsFhirJson(http.Request.ContentType) ? NotImplemented(BundleRefused) : null;
             case 1:
                 string single = path[0];
                 if (Is(single, "_history"))
@@ -151,6 +160,11 @@ internal static partial class UnsupportedInteractions
     }
 
     private static bool Is(string segment, string literal) => segment.Equals(literal, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True when the media type, ignoring its parameters and case, is <c>application/fhir+json</c>.</summary>
+    private static bool IsFhirJson(string? contentType) =>
+        MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? parsed)
+        && parsed.MediaType.Equals("application/fhir+json", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsType(string segment) => ResourceType.TryParse(segment, out _);
 
