@@ -55,20 +55,24 @@ public sealed class RevIncludePageExecutorSharedCapTests
         backend.Client.Calls.ShouldAllBe(call => call.Search != null);
     }
 
-    // With no room left, the east first page holds only the retained o1 and a cursor, but the west first page of the same
-    // batch, already sent and validated, holds a further distinct o9. That settles the overflow, so the cursor is neither
-    // followed nor, when only the mandatory calls fit, too costly.
+    // With no room left, the east first page holds only the retained o1 and a cursor, but the west first page, sent and
+    // validated in the same batch or the next one, holds a further distinct o9. That settles the overflow, so the cursor is
+    // neither followed nor, when only the mandatory calls fit, too costly, however many calls run at once.
     [Theory]
-    [InlineData(2)]
-    [InlineData(3)]
-    public async Task WithNoRoomLeftAWitnessLaterInTheBatchSettlesTheOverflowWithoutAFollow(int remainingFetches)
+    [InlineData(1, 2)]
+    [InlineData(1, 3)]
+    [InlineData(2, 2)]
+    [InlineData(2, 3)]
+    public async Task WithNoRoomLeftAWitnessOnALaterFirstPageSettlesTheOverflowWithoutAFollow(int parallelism, int remainingFetches)
     {
         ShardRegistry registry = Registry();
         var backend = new RevIncludeBackend();
-        backend.OnSearch(East, Observation, Page(Cursor(registry, East, Observation, "2"), Entry(East, Observation, "o1")));
+        ShardCursor second = Cursor(registry, East, Observation, "2");
+        backend.OnSearch(East, Observation, Page(second, Entry(East, Observation, "o1")));
+        backend.OnContinue(second, Page(null));
         backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9")));
 
-        RevIncludePage page = await Executor(backend.Client, registry, maxParallelFetches: 2).ExecuteAsync(
+        RevIncludePage page = await Executor(backend.Client, registry, parallelism).ExecuteAsync(
             Plan(registry, Observations), [Match(East, "a")], ReadAll, 1, [Entry(East, Observation, "o1")], false, remainingFetches, Token);
 
         page.Includes.ShouldBeEmpty();
@@ -77,22 +81,154 @@ public sealed class RevIncludePageExecutorSharedCapTests
         backend.Client.Calls.ShouldAllBe(call => call.Search != null);
     }
 
-    // The room fills on the east first page itself, so the west witness of the same batch settles the overflow and the east
-    // cursor is not followed.
-    [Fact]
-    public async Task ARoomFilledWithinTheBatchLetsALaterWitnessSettleTheOverflowWithoutAFollow()
+    // The witness is on another include's first page: the Observation streams hold only the retained o1 and a cursor, and
+    // the west Encounter first page holds a further distinct e9. Every first page is mandatory, so it settles the overflow
+    // before the optional cursor is followed, whether the Encounter pages run in the next batch or after both Observation ones.
+    [Theory]
+    [InlineData(1, 4)]
+    [InlineData(1, 5)]
+    [InlineData(2, 4)]
+    [InlineData(2, 5)]
+    public async Task WithNoRoomLeftAWitnessOnAnotherIncludesFirstPageSettlesTheOverflowWithoutAFollow(int parallelism, int remainingFetches)
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor second = Cursor(registry, East, Observation, "2");
+        backend.OnSearch(East, Observation, Page(second, Entry(East, Observation, "o1")));
+        backend.OnContinue(second, Page(null));
+        backend.OnSearch(West, Observation, Page(null));
+        backend.OnSearch(East, Encounter, Page(null));
+        backend.OnSearch(West, Encounter, Page(null, Entry(West, Encounter, "e9")));
+
+        RevIncludePage page = await Executor(backend.Client, registry, parallelism).ExecuteAsync(
+            Plan(registry, Both), [Match(East, "a")], ReadAll, 1, [Entry(East, Observation, "o1")], false, remainingFetches, Token);
+
+        page.Includes.ShouldBeEmpty();
+        page.Truncated.ShouldBeTrue();
+        page.Fetches.ShouldBe(4);
+        backend.Client.Calls.ShouldAllBe(call => call.Search != null);
+    }
+
+    // The room fills on the east first page itself, so the west witness settles the overflow and the east cursor is not
+    // followed.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ARoomFilledOnAFirstPageLetsALaterWitnessSettleTheOverflowWithoutAFollow(int parallelism)
     {
         ShardRegistry registry = Registry();
         var backend = new RevIncludeBackend();
         backend.OnSearch(East, Observation, Page(Cursor(registry, East, Observation, "2"), Entry(East, Observation, "o2")));
         backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9")));
 
-        RevIncludePage page = await Executor(backend.Client, registry, maxParallelFetches: 2).ExecuteAsync(
+        RevIncludePage page = await Executor(backend.Client, registry, parallelism).ExecuteAsync(
             Plan(registry, Observations), [Match(East, "a")], ReadAll, 2, [Entry(East, Observation, "o1")], false, 2, Token);
 
         page.Rendered().ShouldBe(["east/Observation/o2/1/"]);
         page.Truncated.ShouldBeTrue();
         page.Fetches.ShouldBe(2);
+    }
+
+    // Room remains after the east first page, so its cursor is followed at once; the page it leads to fills the room and
+    // has a further cursor. From then on nothing more can be kept, so that cursor waits for the west first page, whose o9
+    // settles the overflow: it is never followed, and the mandatory west page is still affordable.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ARoomFilledByAFollowLetsALaterWitnessSettleTheOverflowBeforeTheNextFollow(int parallelism)
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor second = Cursor(registry, East, Observation, "2");
+        ShardCursor third = Cursor(registry, East, Observation, "3");
+        backend.OnSearch(East, Observation, Page(second));
+        backend.OnContinue(second, Page(third, Entry(East, Observation, "o2")));
+        backend.OnContinue(third, Page(null));
+        backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9")));
+
+        RevIncludePage page = await Executor(backend.Client, registry, parallelism).ExecuteAsync(
+            Plan(registry, Observations), [Match(East, "a")], ReadAll, 2, [Entry(East, Observation, "o1")], false, 3, Token);
+
+        page.Rendered().ShouldBe(["east/Observation/o2/1/"]);
+        page.Truncated.ShouldBeTrue();
+        page.Fetches.ShouldBe(3);
+        backend.Client.Calls.Where(call => call.Cursor != null).Select(call => call.Cursor).ShouldBe([second]);
+    }
+
+    // No later first page holds a further distinct include (each holds a retained one), so the cursors still decide. They
+    // are followed once every first page is checked, in stream order: what east's leads to decides whether west's is needed.
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    [InlineData(2, false)]
+    public async Task WithNoRoomLeftTheCursorsAreFollowedInOrderOnceNoFirstPageSettlesTheOverflow(int parallelism, bool eastLeadsToAFurtherOne)
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor east = Cursor(registry, East, Observation, "2");
+        ShardCursor west = Cursor(registry, West, Observation, "2");
+        backend.OnSearch(East, Observation, Page(east, Entry(East, Observation, "o1")));
+        backend.OnContinue(east, eastLeadsToAFurtherOne ? Page(null, Entry(East, Observation, "o3")) : Page(null, Entry(East, Observation, "o1")));
+        backend.OnSearch(West, Observation, Page(west, Entry(West, Observation, "w1")));
+        backend.OnContinue(west, Page(null));
+        backend.OnSearch(East, Encounter, Page(null));
+        backend.OnSearch(West, Encounter, Page(null));
+
+        RevIncludePage page = await Executor(backend.Client, registry, parallelism).ExecuteAsync(
+            Plan(registry, Both), [Match(East, "a")], ReadAll, 2, [Entry(East, Observation, "o1"), Entry(West, Observation, "w1")], false, 10, Token);
+
+        page.Includes.ShouldBeEmpty();
+        page.Truncated.ShouldBe(eastLeadsToAFurtherOne);
+        IReadOnlyList<FakeCall> calls = backend.Client.Calls;
+        calls.Take(4).ShouldAllBe(call => call.Search != null);
+        calls.Skip(4).Select(call => call.Cursor).ShouldBe(eastLeadsToAFurtherOne ? [east] : [east, west]);
+        page.Fetches.ShouldBe(calls.Count);
+    }
+
+    // The cursor is still needed, but only the mandatory calls fit: every first page of every include is sent and checked
+    // first, and then the follow is too costly, unsent.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task WithNoRoomLeftANeededCursorTheBudgetCannotAffordIsTooCostlyAfterEveryFirstPage(int parallelism)
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        backend.OnSearch(East, Observation, Page(Cursor(registry, East, Observation, "2"), Entry(East, Observation, "o1")));
+        backend.OnSearch(West, Observation, Page(null));
+        backend.OnSearch(East, Encounter, Page(null));
+        backend.OnSearch(West, Encounter, Page(null));
+
+        await Should.ThrowAsync<FetchBudgetExhaustedException>(Executor(backend.Client, registry, parallelism).ExecuteAsync(
+            Plan(registry, Both), [Match(East, "a")], ReadAll, 1, [Entry(East, Observation, "o1")], false, 4, Token));
+
+        backend.Client.Calls.Count.ShouldBe(4);
+        backend.Client.Calls.ShouldAllBe(call => call.Search != null);
+    }
+
+    // A later first page that breaks the shard contract fails the page, though the earlier east page settled nothing and
+    // its cursor could be afforded: the cursor waited for the mandatory pages and is never followed.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task WithNoRoomLeftAMalformedLaterFirstPageStillFailsBeforeAnyFollow(int parallelism)
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor second = Cursor(registry, East, Observation, "2");
+        backend.OnSearch(East, Observation, Page(second, Entry(East, Observation, "o1")));
+        backend.OnContinue(second, Page(null));
+        backend.OnSearch(West, Observation, Page(null));
+        backend.OnSearch(East, Encounter, Page(null));
+        backend.OnSearch(West, Encounter, Page(null, Entry(East, Encounter, "e2")));
+
+        ShardFailureException thrown = await Should.ThrowAsync<ShardFailureException>(Executor(backend.Client, registry, parallelism).ExecuteAsync(
+            Plan(registry, Both), [Match(East, "a")], ReadAll, 1, [Entry(East, Observation, "o1")], false, 10, Token));
+
+        thrown.Shard.ShouldBe(West);
+        thrown.Reason.ShouldBe(ShardFailureReason.ContractViolation);
+        backend.Client.Calls.ShouldAllBe(call => call.Search != null);
     }
 
     // While room remains the cursor comes first: what it leads to is kept before the later first page of the batch, though
@@ -134,6 +270,25 @@ public sealed class RevIncludePageExecutorSharedCapTests
         page.Truncated.ShouldBeTrue();
         page.Fetches.ShouldBe(3);
         backend.Client.Calls.Count(call => call.Cursor != null).ShouldBe(1);
+    }
+
+    // One call at a time, a lone reverse stage drains each stream before the next first page is sent, as ever.
+    [Fact]
+    public async Task NothingRetainedSeriallyFollowsTheFilledRoomsCursorBeforeTheNextFirstPage()
+    {
+        ShardRegistry registry = Registry();
+        var backend = new RevIncludeBackend();
+        ShardCursor second = Cursor(registry, East, Observation, "2");
+        backend.OnSearch(East, Observation, Page(second, Entry(East, Observation, "o1")));
+        backend.OnContinue(second, Page(null));
+        backend.OnSearch(West, Observation, Page(null, Entry(West, Observation, "o9")));
+
+        RevIncludePage page = await Executor(backend.Client, registry).ExecuteAsync(
+            Plan(registry, Observations), [Match(East, "a")], ReadAll, 1, 3, Token);
+
+        page.Rendered().ShouldBe(["east/Observation/o1/1/"]);
+        page.Truncated.ShouldBeTrue();
+        backend.Client.Calls.Select(call => call.Search?.Shard.Value ?? "cursor").ShouldBe(["east", "cursor", "west"]);
     }
 
     // Filling the cap exactly proves nothing: a first page of retained duplicates is followed to learn whether a further

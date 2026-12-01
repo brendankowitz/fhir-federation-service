@@ -474,18 +474,30 @@ public sealed class PrimarySearchForwardIncludeTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFurtherDistinctIncludeOnALaterReverseFirstPageSettlesTheSharedCapWithoutAFollow(bool post)
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 2)]
+    [InlineData(true, 2)]
+    public async Task AFurtherDistinctIncludeOnALaterReverseFirstPageSettlesTheSharedCapWithoutAFollow(bool post, int? parallel)
     {
         // At cap 1 root links to east a, which the forward stage keeps, so the primary page, the forward fetch and the two
         // reverse first pages spend all four calls. East a and c link to root, so the east reverse first page holds only a,
-        // already kept, and a cursor; west b links to root, so the west first page of the same batch holds b. b already
-        // proves the shared cap exceeded, so the east cursor is optional and following it would be too costly.
+        // already kept, and a cursor; west b links to root, so the west first page holds b. b already proves the shared cap
+        // exceeded, so the east cursor is optional and following it would be too costly. That holds however many backend
+        // calls run at once: with one, the west page is sent after the east one, and still before any follow.
         var corpus = Corpus(
             east: [Linking("root", "Patient/a"), Linking("a", "Patient/root"), Linking("c", "Patient/root")],
             west: [Linking("b", East + "Patient/root")]);
-        using SearchHost host = StartMixed(corpus, 1, s => s.Settings["Federation:Limits:BackendCallsPerShard"] = "2");
+        using SearchHost host = StartMixed(corpus, 1, s =>
+        {
+            s.Settings["Federation:Limits:BackendCallsPerShard"] = "2";
+            if (parallel is { } calls)
+            {
+                s.Settings["Federation:Limits:MaxParallelBackendCalls"] = calls.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+        });
 
         SearchResult result = await SendAsync(host, post, "_id=root&" + MixedIncludes + "&_count=1");
 
@@ -495,7 +507,7 @@ public sealed class PrimarySearchForwardIncludeTests
         entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a"]);
         entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
         Follows(host).ShouldBeEmpty();
-        host.Shards.Calls.Count(c => c.Parameters != null && c.Parameters.StartsWith("link=", StringComparison.Ordinal)).ShouldBe(2);
+        ReverseLookups(host).Select(c => c.Shard).ShouldBe(["east", "west"], ignoreOrder: true);
     }
 
     [Theory]
@@ -524,22 +536,38 @@ public sealed class PrimarySearchForwardIncludeTests
     }
 
     [Theory]
-    [InlineData(false, 3)]
-    [InlineData(true, 3)]
-    [InlineData(false, 2)]
-    [InlineData(true, 2)]
-    public async Task AReverseFirstPageHoldingOnlyAKeptIncludeStillFollowsItsCursor(bool post, int callsPerShard)
+    [InlineData(false, 3, null)]
+    [InlineData(true, 3, null)]
+    [InlineData(false, 2, null)]
+    [InlineData(true, 2, null)]
+    [InlineData(false, 3, 1)]
+    [InlineData(true, 3, 1)]
+    [InlineData(false, 2, 1)]
+    [InlineData(true, 2, 1)]
+    [InlineData(false, 3, 2)]
+    [InlineData(true, 3, 2)]
+    [InlineData(false, 2, 2)]
+    [InlineData(true, 2, 2)]
+    public async Task AReverseFirstPageHoldingOnlyAKeptIncludeStillFollowsItsCursor(bool post, int callsPerShard, int? parallel)
     {
         // At cap 1 root links to east a, which the forward stage keeps, so four calls are required. East a and c link to
         // root, so the first east reverse page holds only a, the very version already kept, and a cursor. A duplicate proves
-        // nothing: the cursor must be followed to learn whether a further distinct include exists. With a fifth call it is,
-        // and c makes the page incomplete; with only four the search is too costly.
+        // nothing, and the empty west first page settles nothing either: the cursor must be followed to learn whether a
+        // further distinct include exists. With a fifth call it is, after both first pages, and c makes the page incomplete;
+        // with only four the search is too costly. However many backend calls run at once, both first pages are sent.
         var corpus = Corpus(east: [Linking("root", "Patient/a"), Linking("a", "Patient/root"), Linking("c", "Patient/root")]);
-        using SearchHost host = StartMixed(
-            corpus, 1, s => s.Settings["Federation:Limits:BackendCallsPerShard"] = callsPerShard.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        using SearchHost host = StartMixed(corpus, 1, s =>
+        {
+            s.Settings["Federation:Limits:BackendCallsPerShard"] = callsPerShard.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (parallel is { } calls)
+            {
+                s.Settings["Federation:Limits:MaxParallelBackendCalls"] = calls.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+        });
 
         SearchResult result = await SendAsync(host, post, "_id=root&" + MixedIncludes + "&_count=1");
 
+        ReverseLookups(host).Select(c => c.Shard).ShouldBe(["east", "west"], ignoreOrder: true);
         if (callsPerShard == 2)
         {
             result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, result.Body);
@@ -554,6 +582,7 @@ public sealed class PrimarySearchForwardIncludeTests
         entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/a"]);
         entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
         Follows(host).ShouldHaveSingleItem().Shard.ShouldBe("east");
+        host.Shards.Calls[^1].Target.ShouldNotBeNull();
     }
 
     [Theory]
@@ -891,6 +920,9 @@ public sealed class PrimarySearchForwardIncludeTests
     private static List<ShardCall> IncludeCalls(SearchHost host) => [.. host.Shards.Calls.Where(IsInclude)];
 
     private static List<ShardCall> Follows(SearchHost host) => [.. host.Shards.Calls.Where(c => c.Target != null)];
+
+    private static List<ShardCall> ReverseLookups(SearchHost host) =>
+        [.. host.Shards.Calls.Where(c => c.Parameters?.StartsWith("link=", StringComparison.Ordinal) == true)];
 
     private static async Task<List<SearchResult>> WalkAsync(SearchHost host, bool post, string query, List<int>? fetchesAfter = null)
     {

@@ -1050,7 +1050,8 @@ internal sealed class PrimarySearch
     /// duplicate, neither counted nor overflow, and filling the cap exactly proves nothing; only a further distinct
     /// resource proves overflow. Its first lookup pages, sent in successive batches, are mandatory, but once either stage
     /// has proved the shared cap exceeded it follows no cursor, so an optional follow cannot exhaust the allowance; with the
-    /// cap full, a further distinct resource on a first page already fetched in the same batch proves it before any follow.
+    /// cap full, every remaining first lookup page is checked before any follow, and a further distinct resource on any of
+    /// them proves it.
     /// While overflow is unproved a follow is still needed to settle the cap, and one the allowance cannot afford fails the
     /// request as too costly. A resolver that implements only the overload without the shared state settles its own whole
     /// cap instead, as before. It is never asked when no requested source type is readable or the page has no match; a

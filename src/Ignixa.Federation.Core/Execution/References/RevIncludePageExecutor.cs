@@ -84,8 +84,9 @@ public sealed class RevIncludePageExecutor
     /// fill part of <paramref name="includeLimit"/>: a reverse include of the same key and version is a duplicate that is
     /// neither returned nor counted, and only a further distinct one proves the shared cap exceeded. Once it is proved,
     /// here or by the earlier stage, no further cursor is followed, while the mandatory first pages are still all sent and
-    /// validated; with no room left, a further distinct include on a first page already fetched in the same batch proves it
-    /// before any cursor is followed. Filling the cap exactly proves nothing.
+    /// validated. With no room left, every remaining first page of every reverse include is sent, validated and checked for
+    /// a further distinct include before any cursor is followed; cursors are then followed in order only while none has
+    /// proved it. Filling the cap exactly proves nothing.
     /// </summary>
     /// <param name="plan">A plan from a planner over this executor's registry.</param>
     /// <param name="emittedMatches">The matches the page emitted, all of the plan's type and on registered shards.</param>
@@ -244,6 +245,8 @@ public sealed class RevIncludePageExecutor
                         await traversal.RunBatchAsync(batch, cancellationToken);
                     }
                 }
+
+                await traversal.FollowDeferredAsync(cancellationToken);
             }
             catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
@@ -273,7 +276,8 @@ public sealed class RevIncludePageExecutor
     /// <param name="emitted">The keys of the page's matches, never included.</param>
     /// <param name="retained">
     /// The includes an earlier stage kept, by key and version: duplicates, neither taken nor counted. When there are any and
-    /// no room is left, a distinct entry on a later first page of the batch settles the overflow before a cursor is followed.
+    /// no room is left, cursors wait until every first page is taken, so a distinct entry on any of them settles the overflow
+    /// without a follow.
     /// </param>
     /// <param name="room">The distinct includes this traversal may still take; zero leaves room for none.</param>
     /// <param name="overflowed">Whether the shared cap is already proved exceeded, so nothing is taken or followed.</param>
@@ -293,6 +297,7 @@ public sealed class RevIncludePageExecutor
         private readonly HashSet<(ResourceKey Key, string? VersionId)> _seen = retained;
         private readonly bool _shared = retained.Count != 0;
         private readonly List<ShardEntry> _includes = [];
+        private readonly List<DeferredFollow> _deferred = [];
         private int _unstartedFirstPages = firstPages;
 
         public IReadOnlyList<ShardEntry> Includes => _includes.AsReadOnly();
@@ -331,21 +336,43 @@ public sealed class RevIncludePageExecutor
 
             for (int i = 0; i < batch.Length && !Truncated; i++)
             {
-                await DrainAsync(batch[i].Stream, pages[i], new ArraySegment<ShardPage>(pages, i + 1, batch.Length - i - 1), cancellationToken);
+                await DrainAsync(batch[i].Stream, pages[i], [], deferWhenFull: true, cancellationToken);
             }
         }
 
         /// <summary>
-        /// Takes a validated first page and follows its cursors until the stream ends or the includes are truncated. Every
-        /// redeemed cursor is remembered before its response is validated, so a replayed cursor is a contract violation.
+        /// Follows, in stream order, the cursors deferred while every first page was taken, until the includes are truncated.
+        /// Call once, after the last first-page batch.
         /// </summary>
-        /// <param name="stream">The stream <paramref name="page"/> starts.</param>
-        /// <param name="page">The stream's validated first page.</param>
-        /// <param name="later">The batch's validated first pages after this one, not yet taken.</param>
-        /// <param name="cancellationToken">The caller's token.</param>
-        private async Task DrainAsync(ShardStream stream, ShardPage page, ArraySegment<ShardPage> later, CancellationToken cancellationToken)
+        public async Task FollowDeferredAsync(CancellationToken cancellationToken)
         {
-            var redeemed = new HashSet<ShardCursor>();
+            foreach (DeferredFollow deferred in _deferred)
+            {
+                if (Truncated)
+                {
+                    return;
+                }
+
+                ShardPage page = await FollowAsync(deferred.Stream, deferred.Next, deferred.Redeemed, cancellationToken);
+                await DrainAsync(deferred.Stream, page, deferred.Redeemed, deferWhenFull: false, cancellationToken);
+            }
+        }
+
+        /// <summary>
+        /// Takes a validated page and follows its cursors until the stream ends or the includes are truncated. With
+        /// <paramref name="deferWhenFull"/>, a shared cap with no room left defers the next cursor instead: nothing more can
+        /// be taken, so only truncation is still open, and any remaining first page, mandatory anyway, may settle it.
+        /// A reverse-only execution, with nothing retained, keeps its ordered call sequence; while room remains a follow
+        /// can change what is kept, so it is not deferred.
+        /// </summary>
+        /// <param name="stream">The stream <paramref name="page"/> belongs to.</param>
+        /// <param name="page">The stream's latest validated page.</param>
+        /// <param name="redeemed">The stream's cursors redeemed so far.</param>
+        /// <param name="deferWhenFull">Whether first pages remain to be taken, so a follow with no room left can wait.</param>
+        /// <param name="cancellationToken">The caller's token.</param>
+        private async Task DrainAsync(
+            ShardStream stream, ShardPage page, HashSet<ShardCursor> redeemed, bool deferWhenFull, CancellationToken cancellationToken)
+        {
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -355,23 +382,34 @@ public sealed class RevIncludePageExecutor
                     return;
                 }
 
-                if (OverflowWitnessedIn(later))
+                if (deferWhenFull && _shared && _includes.Count == room)
                 {
-                    Truncated = true;
+                    // Room never grows again, so every later stream defers too and the list stays in stream order.
+                    _deferred.Add(new DeferredFollow(stream, next, redeemed));
                     return;
                 }
 
-                cancellationToken.ThrowIfCancellationRequested();
-                // A follow that would leave a mandatory first page unaffordable cannot lead to a result: fail unsent.
-                if ((long)scheduler.Started + _unstartedFirstPages + 1 > allowance)
-                {
-                    throw new FetchBudgetExhaustedException(allowance);
-                }
-
-                redeemed.Add(next);
-                page = await scheduler.ContinueAsync(next);
-                stream.Validate(page, redeemed);
+                page = await FollowAsync(stream, next, redeemed, cancellationToken);
             }
+        }
+
+        /// <summary>
+        /// Redeems <paramref name="next"/> and validates its response. The cursor is remembered before its response is
+        /// validated, so a replayed cursor is a contract violation.
+        /// </summary>
+        private async Task<ShardPage> FollowAsync(ShardStream stream, ShardCursor next, HashSet<ShardCursor> redeemed, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // A follow that would leave a mandatory first page unaffordable cannot lead to a result: fail unsent.
+            if ((long)scheduler.Started + _unstartedFirstPages + 1 > allowance)
+            {
+                throw new FetchBudgetExhaustedException(allowance);
+            }
+
+            redeemed.Add(next);
+            ShardPage page = await scheduler.ContinueAsync(next);
+            stream.Validate(page, redeemed);
+            return page;
         }
 
         /// <summary>
@@ -398,15 +436,9 @@ public sealed class RevIncludePageExecutor
             }
         }
 
-        /// <summary>
-        /// Whether a shared cap has no room left and a later first page of the batch, already sent and validated, holds a
-        /// distinct eligible entry. With no room nothing more can be taken, so ordered draining would reach that entry and
-        /// truncate with the same includes: the overflow is settled without the optional follow. A reverse-only execution,
-        /// with nothing retained, keeps its ordered call sequence; while room remains a follow can change what is kept.
-        /// </summary>
-        private bool OverflowWitnessedIn(ArraySegment<ShardPage> later) =>
-            _shared && _includes.Count == room && later.Any(page => page.Entries.Any(IsNew));
-
         private bool IsNew(ShardEntry entry) => !emitted.Contains(entry.Key) && !_seen.Contains((entry.Key, entry.VersionId));
+
+        /// <summary>A stream's next cursor, not yet redeemed, and the cursors it already redeemed; never a page payload.</summary>
+        private sealed record DeferredFollow(ShardStream Stream, ShardCursor Next, HashSet<ShardCursor> Redeemed);
     }
 }
