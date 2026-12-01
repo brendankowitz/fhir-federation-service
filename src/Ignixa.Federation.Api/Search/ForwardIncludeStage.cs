@@ -37,8 +37,10 @@ internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Incl
     /// </summary>
     /// <remarks>
     /// The planner admits a forward include on the packaged definition, not on an advertised parameter, and an untyped
-    /// include takes its target from that definition's target list. The revision therefore covers the list in packaged
-    /// order as well as the identity and expression, so a list change, which can rebind an untyped include, is drift.
+    /// include takes its target from that definition's target list. The revision therefore covers the list as well as the
+    /// identity and expression, so a list change, which can rebind an untyped include, is drift. The planner reads the list
+    /// only by membership or as its single element, so the targets are hashed in ordinal order: two packages that list the
+    /// same targets in another order plan the same include and keep its continuations redeemable.
     /// </remarks>
     public static string? SourceRevision(IFederationSearchSpecification specification, string key)
     {
@@ -47,21 +49,20 @@ internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Incl
             return null;
         }
 
-        string name = key[SourceKeyPrefix.Length..];
-        int dot = name.IndexOf('.', StringComparison.Ordinal);
-        if (dot <= 0
-            || !ResourceType.TryParse(name[..dot], out ResourceType? source)
-            || specification.FindDefinition(source, name[(dot + 1)..]) is not { } definition)
+        int dot = key.IndexOf('.', StringComparison.Ordinal);
+        if (dot <= SourceKeyPrefix.Length
+            || !ResourceType.TryParse(key[SourceKeyPrefix.Length..dot], out ResourceType? source)
+            || specification.FindDefinition(source, key[(dot + 1)..]) is not { } definition)
         {
             return null;
         }
 
         // No identity field or target name contains NUL, and the target count precedes the targets, so only the expression,
-        // which is last and hashed verbatim, may hold any text.
+        // which is last and hashed verbatim, may hold any text. Sorting keeps a repeated target, so the count stays exact.
         string value = string.Join('\0', [
             "Ignixa.Federation.Search.IncludeSource.v1", source.Value, definition.Code, definition.Type.ToString(),
             definition.Url.OriginalString, definition.TargetResourceTypes.Count.ToString(CultureInfo.InvariantCulture),
-            .. definition.TargetResourceTypes, definition.Expression]);
+            .. definition.TargetResourceTypes.Order(StringComparer.Ordinal), definition.Expression]);
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     }
 

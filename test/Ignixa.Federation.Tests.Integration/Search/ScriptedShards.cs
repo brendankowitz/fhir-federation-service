@@ -48,7 +48,9 @@ internal sealed class ScriptedShards : IShardClientFactory
     /// </summary>
     public string? UnshapeableShard { get; set; }
 
-    /// <summary>Gets or sets a value indicating whether calls wait for cancellation instead of answering.</summary>
+    /// <summary>
+    /// Gets or sets a value indicating whether calls wait for cancellation, or <see cref="ReleaseParked"/>, instead of answering.
+    /// </summary>
     public bool Hang { get; set; }
 
     /// <summary>
@@ -57,7 +59,10 @@ internal sealed class ScriptedShards : IShardClientFactory
     /// </summary>
     public bool ParkCounts { get; set; }
 
-    /// <summary>Lets every parked count call continue, so a test can always tear its host down. Safe to call more than once.</summary>
+    /// <summary>
+    /// Lets every parked call, hanging or count, continue and answer, so a test can always tear its host down. Safe to call
+    /// more than once.
+    /// </summary>
     public void ReleaseParked() => _released.TrySetResult();
 
     /// <summary>Gets a signal set when a hanging call has started waiting.</summary>
@@ -154,7 +159,7 @@ internal sealed class ScriptedShards : IShardClientFactory
                 script.Hanging.TrySetResult();
                 try
                 {
-                    await (script.Hang ? Task.Delay(Timeout.Infinite, cancellationToken) : script._released.Task.WaitAsync(cancellationToken));
+                    await script._released.Task.WaitAsync(cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {

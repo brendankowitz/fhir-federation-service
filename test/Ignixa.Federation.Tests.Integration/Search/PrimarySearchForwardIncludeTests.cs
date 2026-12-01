@@ -26,6 +26,7 @@ public sealed class PrimarySearchForwardIncludeTests
 {
     private const string Include = "_include=Patient:organization";
     private const string Paged = "family=Doe&" + Include + "&_count=1";
+    private const string TypedPaged = "family=Doe&_include=Patient:organization:Organization&_count=1";
     private const string OrganizationGrant = $"Federation:Host:Roles:{SearchWorld.ReaderRole}:2";
     private const string East = "https://fhir-east.example.org/";
     private const string West = "https://fhir-west.example.org/";
@@ -93,7 +94,6 @@ public sealed class PrimarySearchForwardIncludeTests
         second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
         replay.StatusCode.ShouldBe(HttpStatusCode.OK, replay.Body);
         Parse(second).Select(e => e.Mode).ShouldBe(["match", "include"]);
-        replay.Entries.ShouldBe(second.Entries);
         Parse(replay).ShouldBe(Parse(second));
         Matches(second).ShouldNotBe(Matches(first));
         IncludeCalls(peer).ShouldHaveSingleItem();
@@ -415,9 +415,36 @@ public sealed class PrimarySearchForwardIncludeTests
         }
 
         // Each search sent the same forward fetches, and none to the owner of c.
-        string[] Fetches(SearchHost host) => [.. host.Shards.Calls.Where(c => c.Parameters != "_id=root" && IsInclude(c)).Select(c => $"{c.Shard}?{c.Parameters}")];
+        string[] Fetches(SearchHost host) => [.. IncludeCalls(host).Where(c => c.Parameters != "_id=root").Select(c => $"{c.Shard}?{c.Parameters}")];
         Fetches(mixed).ShouldBe(Fetches(alone));
         Fetches(alone).ShouldAllBe(f => f.StartsWith("east?", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReverseIncludeMetOnceAForwardIncludeFilledTheCapIsIncomplete(bool post)
+    {
+        // At cap 1 root links to east b alone and east a alone links to root, so neither stage exceeds the cap by itself: only
+        // the merge meets a second distinct include.
+        var corpus = Corpus(east: [Linking("root", "Patient/b"), new("Patient", "b", Linked("b")), Linking("a", "Patient/root")]);
+        using SearchHost host = StartMixed(corpus, 1);
+
+        SearchResult forward = await SendAsync(host, post, "_id=root&_include=Patient:link:Patient");
+        SearchResult reverse = await SendAsync(host, post, "_id=root&_revinclude=Patient:link");
+        SearchResult both = await SendAsync(host, post, "_id=root&" + MixedIncludes);
+
+        foreach ((SearchResult alone, string kept) in ((SearchResult, string)[])[(forward, "b"), (reverse, "a")])
+        {
+            alone.StatusCode.ShouldBe(HttpStatusCode.OK, alone.Body);
+            Parse(alone).Where(e => e.Mode != "match").Select(e => (e.Mode, e.FullUrl)).ShouldBe([("include", East + "Patient/" + kept)]);
+        }
+
+        both.StatusCode.ShouldBe(HttpStatusCode.OK, both.Body);
+        IReadOnlyList<Entry> entries = Parse(both);
+        entries.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe([East + "Patient/root"]);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([East + "Patient/b"]);
+        entries.Where(e => e.Mode == "outcome").Select(e => e.Code).ShouldBe(["incomplete"]);
     }
 
     [Fact]
@@ -465,33 +492,60 @@ public sealed class PrimarySearchForwardIncludeTests
     }
 
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    public async Task AnUntypedIncludeThatWouldBindToAnotherTargetOnRedemptionIsGone(bool post, bool advertised)
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    public async Task AnUntypedIncludeThatWouldBindToAnotherTargetOnRedemptionIsGone(bool post, bool advertised, bool cached)
     {
         // The upgraded host's package retargets Patient.organization to Practitioner, which it also certifies, so the same
         // stored untyped include would now fetch Practitioners. Organization._id and the reference's identity are unchanged.
         using var ring = new IsolatedKeyRing();
-        using SearchHost issuer = Start(Owners(), s =>
+        var cache = new ContractContinuationCache(TimeProvider.System);
+        void Tokens(SearchHostSetup s)
         {
             s.Protection = ring.CreateProvider();
+            if (cached)
+            {
+                s.Settings["Federation:Tokens:MaxInlineTokenBytes"] = "64";
+            }
+        }
+
+        void Services(IServiceCollection services)
+        {
+            if (cached)
+            {
+                services.AddSingleton<IContinuationCache>(cache);
+            }
+        }
+
+        using SearchHost issuer = Start(Owners(), s =>
+        {
+            Tokens(s);
             s.Capabilities = SearchWorld.Capabilities(organizationInclude: true, organizationParameter: advertised);
+            s.ConfigureServices = Services;
         });
         var retargeted = new RetargetedSpecification(TestSpecifications.R4, ResourceType.Parse("Patient"), "organization", "Practitioner");
         using SearchHost upgraded = Start(Owners(), s =>
         {
-            s.Protection = ring.CreateProvider();
+            Tokens(s);
             s.Capabilities = SearchWorld.Capabilities(organizationInclude: true, organizationParameter: advertised, practitionerInclude: true,
                 specification: retargeted);
             s.Settings[$"Federation:Host:Roles:{SearchWorld.ReaderRole}:3"] = "Practitioner";
-            s.ConfigureServices = services => services.AddSingleton<IFederationSearchSpecification>(retargeted);
+            s.ConfigureServices = services =>
+            {
+                Services(services);
+                services.AddSingleton<IFederationSearchSpecification>(retargeted);
+            };
         });
         SearchResult first = await SendAsync(issuer, post, Paged);
         first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        string next = first.Link("next").ShouldNotBeNull();
+        new Uri(next).Query.StartsWith("?ct=" + ContinuationTokenService.ReferencePrefix, StringComparison.Ordinal).ShouldBe(cached);
 
-        SearchResult gone = await upgraded.FollowAsync(first.Link("next").ShouldNotBeNull());
+        SearchResult gone = await upgraded.FollowAsync(next);
 
         gone.StatusCode.ShouldBe(HttpStatusCode.Gone, gone.Body);
         gone.Body.ShouldNotContain("Bundle");
@@ -499,6 +553,59 @@ public sealed class PrimarySearchForwardIncludeTests
 
         // The upgraded host really plans the reference to the new target only.
         (await upgraded.GetAsync("/Patient?family=Doe&_include=Patient:organization:Organization")).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ReplayingAPageOnAGatewayWhosePackageListsTheSameTargetsInAnotherOrderYieldsTheSamePage(bool post, bool cached)
+    {
+        // The planner reads a reference's target list by membership, so the same typed include plans and executes the same
+        // on both gateways; only the order of Patient.organization's targets differs between their packages.
+        using var ring = new IsolatedKeyRing();
+        var cache = new ContractContinuationCache(TimeProvider.System);
+        SearchHost Gateway(params string[] targets)
+        {
+            var specification = new RetargetedSpecification(TestSpecifications.R4, ResourceType.Parse("Patient"), "organization", targets);
+            return Start(Owners(), s =>
+            {
+                s.Protection = ring.CreateProvider();
+                s.Capabilities = SearchWorld.Capabilities(organizationInclude: true, specification: specification);
+                if (cached)
+                {
+                    s.Settings["Federation:Tokens:MaxInlineTokenBytes"] = "64";
+                }
+
+                s.ConfigureServices = services =>
+                {
+                    services.AddSingleton<IFederationSearchSpecification>(specification);
+                    if (cached)
+                    {
+                        services.AddSingleton<IContinuationCache>(cache);
+                    }
+                };
+            });
+        }
+
+        using SearchHost issuer = Gateway("Organization", "Practitioner");
+        using SearchHost peer = Gateway("Practitioner", "Organization");
+        SearchResult first = await SendAsync(issuer, post, TypedPaged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        string next = first.Link("next").ShouldNotBeNull();
+        new Uri(next).Query.StartsWith("?ct=" + ContinuationTokenService.ReferencePrefix, StringComparison.Ordinal).ShouldBe(cached);
+
+        SearchResult second = await issuer.FollowAsync(next);
+        SearchResult replay = await peer.FollowAsync(next);
+
+        second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
+        replay.StatusCode.ShouldBe(HttpStatusCode.OK, replay.Body);
+        IReadOnlyList<Entry> entries = Parse(second);
+        entries.Select(e => e.Mode).ShouldBe(["match", "include"]);
+        entries[1].FullUrl.ShouldBe(TargetOf[entries[0].FullUrl]);
+        Parse(replay).ShouldBe(entries);
+        IncludeCalls(peer).ShouldHaveSingleItem();
     }
 
     [Fact]
@@ -529,17 +636,31 @@ public sealed class PrimarySearchForwardIncludeTests
     [Fact]
     public async Task CallerCancellationReachesAParkedIncludeFetch()
     {
-        using SearchHost host = Start(Owners(), s => ParkIncludeFetches(s.Shards));
-        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        caller.CancelAfter(TimeSpan.FromSeconds(30));
+        // Server time is frozen, so the request deadline cannot fire: only the caller's abort can reach the parked fetch.
+        using SearchHost host = Start(Owners(), s =>
+        {
+            s.Time = new ManualTimeProvider();
+            ParkIncludeFetches(s.Shards);
+        });
+        TimeSpan bound = TimeSpan.FromSeconds(30);
+        CancellationToken test = TestContext.Current.CancellationToken;
+        using var caller = new CancellationTokenSource();
+        try
+        {
+            Task<SearchResult> search = host.GetCancellableAsync("/Patient?" + Paged, host.Token(), caller.Token);
+            await host.Shards.Hanging.Task.WaitAsync(bound, test);
+            IncludeCalls(host).ShouldHaveSingleItem();
+            await caller.CancelAsync();
 
-        Task<SearchResult> search = host.GetCancellableAsync("/Patient?" + Paged, host.Token(), caller.Token);
-        await host.Shards.Hanging.Task.WaitAsync(caller.Token);
-        IncludeCalls(host).ShouldHaveSingleItem();
-        await caller.CancelAsync();
-
-        await Should.ThrowAsync<OperationCanceledException>(search);
-        await host.Shards.ObservedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            // Observe the shard first: the in-memory client answers only once the server has finished. A bound that elapses
+            // throws TimeoutException, which no cancellation assertion accepts.
+            await host.Shards.ObservedCancellation.Task.WaitAsync(bound, test);
+            await Should.ThrowAsync<OperationCanceledException>(search.WaitAsync(bound, test));
+        }
+        finally
+        {
+            host.Shards.ReleaseParked();
+        }
     }
 
     [Theory]

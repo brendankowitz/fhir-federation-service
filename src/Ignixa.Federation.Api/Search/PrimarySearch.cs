@@ -1045,18 +1045,18 @@ internal sealed class PrimarySearch
     /// same forward search alone would.
     /// </para>
     /// <para>
-    /// The reverse resolver then runs with the fetch allowance the forward calls left. It issues its lookups as one batch, so
-    /// there is no later group to spare, and it is given the whole cap as well: a stage given nothing could not prove
-    /// overflow, and only a further distinct resource proves it. It is never asked when no requested source type is readable
-    /// or the page has no match; a denied type is reported by one fixed outcome whatever the data holds. A
-    /// <see langword="null"/> result is insufficient evidence, not an empty include set: a 400 not-supported outcome for a
-    /// new search, or a 410 restart for a continuation.
+    /// The reverse resolver then runs independently, under its own whole cap and the fetch allowance the forward calls left:
+    /// a stage given nothing could not prove overflow, and only a further distinct resource proves it. Its first lookup
+    /// pages, sent in successive batches, are mandatory and its cursor follows are budgeted, so even with the shared cap
+    /// already full it may still follow a cursor to settle its own cap, and that can exhaust the allowance and fail the
+    /// request as too costly. It is never asked when no requested source type is readable or the page has no match; a
+    /// denied type is reported by one fixed outcome whatever the data holds. A <see langword="null"/> result is insufficient
+    /// evidence, not an empty include set: a 400 not-supported outcome for a new search, or a 410 restart for a continuation.
     /// </para>
     /// <para>
-    /// The merge keeps the forward includes in the resolver's order, then the reverse ones, skips any
-    /// <c>(key, versionId)</c> already kept, and stops at the cap. The page is incomplete when either stage proved overflow
-    /// alone or a distinct reverse include remained once the cap was full. Every outcome is reported at most once, in
-    /// <see cref="IncludeOutcomes.Of"/> order, whichever stage raised it.
+    /// Forward includes are kept first, then reverse ones not already kept by <c>(key, versionId)</c>, up to the shared cap;
+    /// the page is incomplete when either stage proved overflow or the merge met a further distinct include. Every outcome
+    /// is reported at most once, in <see cref="IncludeOutcomes.Of"/> order.
     /// </para>
     /// </remarks>
     private async Task<StagedIncludes> StageIncludesAsync(
@@ -1123,7 +1123,7 @@ internal sealed class PrimarySearch
             HashSet<(ResourceKey, string?)> kept = [.. merged.Select(e => (e.Key, e.VersionId))];
             foreach (ShardEntry entry in result.Includes)
             {
-                if (kept.Contains((entry.Key, entry.VersionId)))
+                if (!kept.Add((entry.Key, entry.VersionId)))
                 {
                     continue;
                 }
@@ -1134,7 +1134,6 @@ internal sealed class PrimarySearch
                     break;
                 }
 
-                kept.Add((entry.Key, entry.VersionId));
                 merged.Add(entry);
             }
         }
@@ -1290,8 +1289,7 @@ internal sealed class PrimarySearch
         }
 
         var revisions = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        bool revIncluded = false;
-        bool forwardIncluded = false;
+        bool staged = false;
         bool chained = false;
         bool distributed = false;
         int chains = 0;
@@ -1307,7 +1305,7 @@ internal sealed class PrimarySearch
                 case (OccurrenceKind.RevInclude, OccurrenceAction.Remove):
                     // The caller's grants decide later which sources run; every requested source reference is pinned
                     // regardless, because the planner consulted it for all of them.
-                    revIncluded = true;
+                    staged = true;
                     ReferenceHop included = occurrence.Hop!;
                     if (!Pin(included.Path.Source, included.Path.Code))
                     {
@@ -1319,7 +1317,7 @@ internal sealed class PrimarySearch
                     // As for a reverse include, the grants decide later which targets are fetched, and every include is
                     // pinned regardless. The planner admits a forward include on the packaged source definition, which need
                     // not be advertised, and on the target's common _id, so those are what is pinned.
-                    forwardIncluded = true;
+                    staged = true;
                     ReferenceHop extracted = occurrence.Hop!;
                     string source = ForwardIncludeStage.SourceKey(extracted.Path);
                     if (ForwardIncludeStage.SourceRevision(_capabilities.Specification, source) is not { } sourceRevision
@@ -1388,7 +1386,6 @@ internal sealed class PrimarySearch
         // An include of either direction next to any chain would need the chain's own evidence and joins; it is not combined.
         // One distributed forward chain stands alone: it is the only chain in the search.
         // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
-        bool staged = revIncluded || forwardIncluded;
         if ((staged && chained) || (distributed && (chains != 1 || reverse)) || (plan.Sort is not null && (staged || chained || reverse)))
         {
             return false;
