@@ -99,7 +99,6 @@ public sealed class MetadataEndpointTests
 
         (await host.GetAsync("/Patient?_sort=_lastUpdated")).IssueCode.ShouldBe("not-supported");
         host.Shards.Calls.ShouldBeEmpty();
-        (await host.GetAsync("/Patient?_include=Patient:organization")).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     [Fact]

@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Execution.Includes;
@@ -16,6 +19,52 @@ namespace Ignixa.Federation.Api.Search;
 /// <param name="Authorized">The include target types the caller may read, which is all the resolver may fetch.</param>
 internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Includes, IReadOnlySet<ResourceType> Authorized)
 {
+    // Disjoint from the "{type}.{code}" keys of common definitions: a resource type never contains ':'.
+    private const string SourceKeyPrefix = "include:";
+
+    /// <summary>
+    /// The continuation dependency key that pins the packaged source definition an include on <paramref name="path"/> was
+    /// admitted on. It differs from the key of the common definition with the same code, which a reverse include pins.
+    /// </summary>
+    public static string SourceKey(ReferencePath path) => $"{SourceKeyPrefix}{path.Source.Value}.{path.Code}";
+
+    /// <summary>Whether <paramref name="key"/> is in the namespace of <see cref="SourceKey"/>.</summary>
+    public static bool IsSourceKey(string key) => key.StartsWith(SourceKeyPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The current revision of the packaged definition a <see cref="SourceKey"/> names, or <see langword="null"/> when the
+    /// key is malformed or <paramref name="specification"/> no longer defines it.
+    /// </summary>
+    /// <remarks>
+    /// The planner admits a forward include on the packaged definition, not on an advertised parameter, and an untyped
+    /// include takes its target from that definition's target list. The revision therefore covers the list in packaged
+    /// order as well as the identity and expression, so a list change, which can rebind an untyped include, is drift.
+    /// </remarks>
+    public static string? SourceRevision(IFederationSearchSpecification specification, string key)
+    {
+        if (!IsSourceKey(key))
+        {
+            return null;
+        }
+
+        string name = key[SourceKeyPrefix.Length..];
+        int dot = name.IndexOf('.', StringComparison.Ordinal);
+        if (dot <= 0
+            || !ResourceType.TryParse(name[..dot], out ResourceType? source)
+            || specification.FindDefinition(source, name[(dot + 1)..]) is not { } definition)
+        {
+            return null;
+        }
+
+        // No identity field or target name contains NUL, and the target count precedes the targets, so only the expression,
+        // which is last and hashed verbatim, may hold any text.
+        string value = string.Join('\0', [
+            "Ignixa.Federation.Search.IncludeSource.v1", source.Value, definition.Code, definition.Type.ToString(),
+            definition.Url.OriginalString, definition.TargetResourceTypes.Count.ToString(CultureInfo.InvariantCulture),
+            .. definition.TargetResourceTypes, definition.Expression]);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    }
+
     /// <summary>Builds the stage for a plan.</summary>
     /// <param name="plan">The current plan.</param>
     /// <param name="access">The caller's current grants.</param>

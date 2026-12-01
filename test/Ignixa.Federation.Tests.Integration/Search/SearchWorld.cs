@@ -133,6 +133,15 @@ internal static class SearchWorld
     /// Whether <c>Observation</c> is searchable at all. Leave it on with <paramref name="reverseChain"/>, <paramref name="forwardChain"/>,
     /// <paramref name="distributedForward"/> and <paramref name="revInclude"/>, which certify paths from <c>Observation</c>.
     /// </param>
+    /// <param name="organizationParameter">
+    /// Whether <c>Patient.organization</c> is an advertised search parameter when <paramref name="organizationInclude"/> alone asks
+    /// for it; the planner admits the include on the packaged definition without it.
+    /// </param>
+    /// <param name="practitionerInclude">
+    /// Whether <c>Practitioner</c> is searchable by <c>_id</c> and <c>Patient.organization:Practitioner</c> is certified for
+    /// <c>_include</c> extraction, for a view whose <paramref name="specification"/> retargets that reference.
+    /// </param>
+    /// <param name="specification">The release semantics of the view; the packaged R4 definitions by default.</param>
     public static SearchCapabilities Capabilities(
         bool patientName = true,
         IEnumerable<string>? exactCountShapes = null,
@@ -150,7 +159,10 @@ internal static class SearchWorld
         bool selfRevInclude = false,
         bool patientLinkInclude = false,
         bool patientGiven = false,
-        bool observation = true)
+        bool observation = true,
+        bool organizationParameter = true,
+        bool practitionerInclude = false,
+        IFederationSearchSpecification? specification = null)
     {
         registry ??= Registry;
         List<SearchParameterSupport> patientParameters =
@@ -173,7 +185,7 @@ internal static class SearchWorld
             patientParameters.Add(new("link", SearchParamType.Reference, null));
         }
 
-        if (organizationMissing || organizationForward || organizationInclude)
+        if (organizationMissing || organizationForward || (organizationInclude && organizationParameter))
         {
             patientParameters.Add(new("organization", SearchParamType.Reference, null));
         }
@@ -286,6 +298,13 @@ internal static class SearchWorld
                 organization, ReferenceSearchForms.None, ReferenceSearchForms.None));
         }
 
+        if (practitionerInclude)
+        {
+            resources.Add(new(ResourceType.Parse("Practitioner"), [new("_id", SearchParamType.Token, null)], [], []));
+            paths.Add(new(new ReferencePath(ResourceType.Parse("Patient"), "organization", ResourceType.Parse("Practitioner")),
+                ReferencePathOperations.IncludeExtraction, ReferenceSearchForms.None, ReferenceSearchForms.None));
+        }
+
         SearchCertification Certify(IEnumerable<string> countShapes) => new(
             new Dictionary<SearchParamType, IReadOnlyCollection<string>> { [SearchParamType.String] = ["exact"], [SearchParamType.Reference] = ["missing"] },
             [SearchParamType.String, SearchParamType.Token],
@@ -297,7 +316,7 @@ internal static class SearchWorld
             registry,
             registry.Shards.Select(s => new ShardSearchCapability(s.Id, resources,
                 Certify(s.Id.Value == withoutExactCountProof ? [] : exactCountShapes ?? ["Patient?"]), "4.0.1")),
-            TestSpecifications.R4);
+            specification ?? TestSpecifications.R4);
     }
 
     public static ShardRegistry ReverseRegistry(bool extraWitnessShard, BackendProfile? east = null) =>
