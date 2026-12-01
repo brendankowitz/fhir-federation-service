@@ -151,6 +151,48 @@ public sealed class PrimarySearchSortedTests
         result.Body.ShouldNotContain("Bundle");
     }
 
+    public static TheoryData<bool, bool, HttpStatusCode> OwnerOutcomeOrder => new()
+    {
+        { false, true, HttpStatusCode.Gone },
+        { false, false, HttpStatusCode.BadGateway },
+        { true, true, HttpStatusCode.Gone },
+        { true, false, HttpStatusCode.BadGateway },
+    };
+
+    [Theory]
+    [MemberData(nameof(OwnerOutcomeOrder))]
+    public async Task OwnersFailingDifferentlyOnRedemption_ReportTheLowestRegistryOrdinalOutcome_NeverAPartialPage(
+        bool post,
+        bool lowerOwnerAnchorMissing,
+        HttpStatusCode expected)
+    {
+        // Ascending with three rows, the first page is a (east), b (west), east/dup: both owners emit an anchor, and the
+        // second page replays and awaits both again. East is the lower registry ordinal.
+        var shards = new SortedShards();
+        using var host = Sortable(shards);
+        SearchResult first = await FirstAsync(host, post, Ascending, count: 3);
+        first.Entries.Select(e => SortedShards.Parse(e.FullUrl).Shard).Distinct().Order().ShouldBe(["east", "west"]);
+        string next = first.Link("next").ShouldNotBeNull();
+        if (lowerOwnerAnchorMissing)
+        {
+            shards.Touch("east", "dup", 10);
+            shards.FailingShard = "west";
+        }
+        else
+        {
+            shards.Touch("west", "b", 10);
+            shards.FailingShard = "east";
+        }
+
+        int before = shards.Calls.Count;
+        SearchResult result = await host.FollowAsync(next);
+
+        result.StatusCode.ShouldBe(expected);
+        result.Body.ShouldNotContain("Bundle");
+        result.Body.ShouldNotContain("secret-path");
+        shards.Calls.Skip(before).Select(c => c.Shard).Distinct().Order().ShouldBe(["east", "west"]);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
