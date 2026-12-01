@@ -25,11 +25,12 @@ In catalog mode the source may decline admission, leaving the host cold (live 20
 | Any search page | A capability view whose registry matches the configured one, valid options, and an `IShardClientFactory`. Its client meters every physical send and consumed response chunk against the request budget; its fit check has no side effects. [Search construction][dispatch] · [Factory contract][factory] |
 | Exact count or distributed `_has` | A complete valid shard-to-`CountDialect` map. Paged distributed `_has` uses the map to measure generated requests; it need not execute a count. Count-only queries additionally need exact-count proof for the shape. [Dispatch][dispatch] · [Reverse-count tests][counts] |
 | Paged distributed forward chain | The configured host supplies a default `IDistributedForwardSearch` without replacing an explicit strategy. The query still needs an admitted depth-one path, a certified rewrite shape and read grants for the primary and target types. [Default strategy][forward-strategy] · [Forward tests][forward] |
-| Paged `_revinclude` | An `IRevIncludePageResolver`, admitted paths and read grants. Its absence does not disable ordinary searches. [Reverse-include tests][includes] |
+| Paged `_revinclude` | The configured host binds `RevIncludePageResolver` as its default `IRevIncludePageResolver` without replacing an explicit registration. The query still needs per-owner admitted paths and lookup forms, and read grants. Removing the binding refuses an admitted search with 501, first page and replay; it does not disable ordinary searches. [Default resolver][rev-resolver] · [Resolver tests][rev-resolver-tests] · [Reverse-include tests][includes] |
 | Owner-qualified reads | `ProxyReads`, an `IShardReadBinding` and an eligible searchable type. A proof-backed admission can restrict readable types further. Check the metadata `read` interaction, not just the setting. [Read eligibility tests][reads] · [Metadata generation][metadata] |
 
 For an admitted distributed forward chain, the default strategy searches for witnesses on the first page using the same metered client as primary paging. It checks request fit before sending each phase. A continuation rebuilds the owner-specific requests from the saved rewrites; it does not search for witnesses again. The stock Patient-only `PrototypeCatalog` does not certify forward chains, so it still refuses them before issuing any backend calls for the search.
 
+For an admitted `_revinclude`, the default resolver looks up sources only for the owners of the page's emitted matches, through the request's own client, outbound fit check, remaining fetch allowance and cancellation. A bound resolver is not proof: an owner without admitted evidence for the path is refused with 400, or 410 on replay, not 501. The stock `PrototypeCatalog` admits no reverse includes, so it refuses `_revinclude` before owner search and metadata does not list it.
 ## Diagnose validation in the right order
 
 1. If the host **does not listen**, inspect the named `Federation:Host` key or explicit mode first; in catalog mode, also the named shard, timeout, limit or secret-file path. For a supplied startup view, also check missing transport and registry/profile mismatch. [Registration][routes] · [Search construction][dispatch].
@@ -53,6 +54,8 @@ For an admitted distributed forward chain, the default strategy searches for wit
 [counts]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchReverseCountTests.cs
 [forward-strategy]: ../../src/Ignixa.Federation.Api/Search/DistributedForwardSearch.cs
 [forward]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchDistributedForwardTests.cs
+[rev-resolver]: ../../src/Ignixa.Federation.Api/Search/RevIncludePageResolver.cs
+[rev-resolver-tests]: ../../test/Ignixa.Federation.Tests.Integration/Search/RevIncludePageResolverTests.cs
 [includes]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchRevIncludeTests.cs
 [reads]: ../../test/Ignixa.Federation.Tests.Integration/Reads/ProxiedReadEligibilityTests.cs
 [signing]: ../../test/Ignixa.Federation.Tests.Integration/Search/SigningReadinessTests.cs
