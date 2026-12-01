@@ -173,8 +173,9 @@ public sealed class ProxiedReadTests
         ReadResponse versioned = await ReadResponse.GetAsync(host, "/Patient/dup/_history/1", host.Token());
 
         // GET [type]/_search was 405 before the unqualified read route existed; it is now one of that route's non-matches.
+        // History and versioned reads are refused, not searched or read (design spec §5).
         getSearch.Status.ShouldBe(404);
-        history.Status.ShouldBe(404);
-        versioned.Status.ShouldBe(404);
+        history.Status.ShouldBe(501);
+        versioned.Status.ShouldBe(501);
     }
 }

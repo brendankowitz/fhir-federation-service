@@ -67,6 +67,7 @@ else
 }
 
 app.MapPrimarySearch();
+app.MapUnsupportedInteractions();
 app.MapFederatedMetadata();
 
 app.Run();
