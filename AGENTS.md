@@ -4,7 +4,7 @@ Conventions for humans and coding agents working in this repository. Read it bef
 
 ## What this is
 
-Ignixa Federation is a read-only FHIR R4 search federation gateway. It fans a search out across shard FHIR servers and merges the results. Today the scaffold exists (three projects, two health endpoints, telemetry names, CI, and a Docker skeleton), plus the shard contract, registry model, and options validation in `Core`.
+Ignixa Federation is a read-only FHIR R4 search federation gateway. It fans a search out across shard FHIR servers and merges the results. Core search planning and execution are implemented, with an authenticated search API and an HTTPS shard backend. The stock host serves searches only when `Federation:Backend:Mode=PrototypeCatalog` is set. This is early implementation work, not a production-ready release.
 
 The design spec is the authority for behaviour: [docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md). Code that conflicts with the spec is a bug, or a spec change that the pull request must call out. [REVIEW.md](REVIEW.md) lists the invariants that reviewers check.
 
@@ -105,7 +105,7 @@ curl http://localhost:5201/health/live
 curl http://localhost:5201/health/ready
 ```
 
-Both health endpoints return 200. The host maps only `/health/live`, which runs no checks, and `/health/ready`, which runs checks tagged `ready`. No checks are registered yet. The host does not read the `Federation` section yet.
+With no `Federation` settings, both health endpoints return 200. The host maps two health endpoints: `/health/live`, which runs no checks, and `/health/ready`, which runs checks tagged `ready`. Without `Federation:Host` no checks are registered. A configured host registers `ready` checks for caller signing keys and the capability view, and `Federation:Backend:Mode=PrototypeCatalog` adds one for shard capabilities. The host always reads `Federation:Version` and `Federation:Backend:Mode`; with `Federation:Host` it also reads the search options and, in catalog mode, the shard backend settings.
 
 ## Telemetry
 

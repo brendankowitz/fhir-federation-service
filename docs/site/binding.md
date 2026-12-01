@@ -1,0 +1,54 @@
+---
+title: Bind the API to a backend
+description: Identify the services a host must supply, when configuration is validated, and how a generation becomes eligible to serve.
+sidebar_position: 6
+---
+
+# Bind the API to a backend
+
+**Binding is host composition, not a connection string.** `Federation:Host` configures the public surface; `Federation:Shards` describes the owners. Neither setting alone creates an `IShardClientFactory` nor proves that any shard supports a query. The ordinary executable registers the API and, only under an explicit `PrototypeCatalog` mode, the verified HTTPS shard backend; the [integration host][fixture] shows how tests supply the pieces for other compositions. Its scripted transport is not a deployable backend. [Startup registration][routes] · [Catalog backend registration][catalog-backend] · [Search construction][dispatch].
+
+## Choose one publication path
+
+| Host composition | Result |
+| --- | --- |
+| No `Federation:Host`, no explicit backend mode | The probes run, but search and metadata return 503. [Endpoint registration][routes] · [Metadata][metadata] |
+| Host settings; no explicit backend mode | With no registered `SearchCapabilities`, the host listens cold. A trusted component can publish a view later through `IFederationCapabilityPublisher`. A supplied startup view is prepared eagerly; invalid settings or a missing transport fail startup. Withdrawing the view does not restore the seed. [Generation state][state] · [Publication tests][publication] |
+| Host settings; explicit `Federation:Backend:Mode=PrototypeCatalog` | One worker owns publication. It ignores a registered seed and does not register the manual publisher. The stock host builds one shard backend from `Federation:Shards`, `Timeouts` and `Limits`, plus per-shard wire limits and, for client credentials, mounted secret files. It registers the catalog admission source, search transport and read binding over that backend. Invalid backend settings fail startup naming paths, never values. A custom host that selects the mode without an `ICapabilityAdmissionSource` fails before listening. [Mode selection and registration][routes] · [Catalog backend][catalog-backend] · [Backend settings][backend-settings] · [Catalog startup tests][catalog] · [Catalog backend tests][catalog-tests] |
+
+In catalog mode the source may decline admission, leaving the host cold (live 200, ready 503, metadata 503). Each shard's `Profile` must name one of two pinned [prototype profiles][prototype], or startup fails; the stock source then admits only when every shard advertises that profile's software and passes the strict and `_lastUpdated`-replay probes. Those profiles allow Patient `_id` and `given` search plus qualified Patient read. When it supplies evidence, the worker prepares search and metadata together, then asks the source to install the result **only if the evidence is still current**. A request cannot capture a stale generation merely because the worker has not yet withdrawn it. This is a contract with the source, not a substitute for verifying real servers. [Admission contract][source] · [Worker][worker] · [Generation state][state].
+
+## Check what the host actually registered
+
+| To serve… | Required binding or evidence |
+| --- | --- |
+| Any search page | A capability view whose registry matches the configured one, valid options, and an `IShardClientFactory`. Its client meters every physical send and consumed response chunk against the request budget; its fit check has no side effects. [Search construction][dispatch] · [Factory contract][factory] |
+| Exact count or distributed `_has` | A complete valid shard-to-`CountDialect` map. Paged distributed `_has` uses the map to measure generated requests; it need not execute a count. Count-only queries additionally need exact-count proof for the shape. [Dispatch][dispatch] · [Reverse-count tests][counts] |
+| Distributed forward chain or paged `_revinclude` | `IDistributedForwardSearch` or `IRevIncludePageResolver`, respectively, plus admitted paths and grants. Their absence does not disable ordinary searches. [Forward tests][forward] · [Reverse-include tests][includes] |
+| Owner-qualified reads | `ProxyReads`, an `IShardReadBinding` and an eligible searchable type. A proof-backed admission can restrict readable types further. Check the metadata `read` interaction, not just the setting. [Read eligibility tests][reads] · [Metadata generation][metadata] |
+
+## Diagnose validation in the right order
+
+1. If the host **does not listen**, inspect the named `Federation:Host` key or explicit mode first; in catalog mode, also the named shard, timeout, limit or secret-file path. For a supplied startup view, also check missing transport and registry/profile mismatch. [Registration][routes] · [Search construction][dispatch].
+2. If it **listens but stays cold**, do not treat that as successful shard validation. The state captures raw startup options; binding and validation wait for a view. Correct the deployment settings and rebuild the generation with the intended registry. [Generation state][state].
+3. If **metadata works but search does not**, check signer readiness, type grants, then the [search support matrix](status.md). Adding a serializer, count map or resolver cannot make an arbitrary combination executable. [Signing tests][signing] · [Dispatch][dispatch].
+
+[fixture]: ../../test/Ignixa.Federation.Tests.Integration/Search/SearchHost.cs
+[routes]: ../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs
+[dispatch]: ../../src/Ignixa.Federation.Api/Search/PrimarySearch.cs
+[state]: ../../src/Ignixa.Federation.Api/Search/PrimarySearchState.cs
+[source]: ../../src/Ignixa.Federation.Api/Search/ICapabilityAdmissionSource.cs
+[worker]: ../../src/Ignixa.Federation.Api/Search/CapabilityPublicationWorker.cs
+[catalog]: ../../test/Ignixa.Federation.Tests.Integration/Search/CatalogBackendHostTests.cs
+[catalog-backend]: ../../src/Ignixa.Federation.Api/Search/PrototypeCatalogBackendExtensions.cs
+[backend-settings]: ../../src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeShardBackendSettings.cs
+[prototype]: ../../src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeBackendCatalog.cs
+[catalog-tests]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrototypeCatalogBackendTests.cs
+[publication]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchCapabilityPublicationTests.cs
+[metadata]: ../../src/Ignixa.Federation.Api/Metadata/MetadataEndpoints.cs
+[factory]: ../../src/Ignixa.Federation.Api/Search/IShardClientFactory.cs
+[counts]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchReverseCountTests.cs
+[forward]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchDistributedForwardTests.cs
+[includes]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchRevIncludeTests.cs
+[reads]: ../../test/Ignixa.Federation.Tests.Integration/Reads/ProxiedReadEligibilityTests.cs
+[signing]: ../../test/Ignixa.Federation.Tests.Integration/Search/SigningReadinessTests.cs

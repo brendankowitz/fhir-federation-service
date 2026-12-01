@@ -48,6 +48,9 @@ public sealed class ShardRegistryBaseUrlTests
         "https://east.example/a\\..\\fhir",
         "https://east.example./fhir",
         "https://east.example.:8443/fhir",
+        "https://east.example:0/fhir",
+        "https://east.example:0",
+        "https://[::1]:0/fhir",
     };
 
     [Theory]
