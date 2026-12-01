@@ -55,6 +55,13 @@ internal static partial class UnsupportedInteractions
 
     private static IResult? Refuse(HttpContext http)
     {
+        // The health routes match their path case-insensitively, whatever follows, so a spelling like /Health/live, which is
+        // also a lexically valid type and id, belongs to them and is never read as a write or a read of a resource.
+        if (http.Request.Path.StartsWithSegments(HealthPaths.Live, StringComparison.OrdinalIgnoreCase)
+            || http.Request.Path.StartsWithSegments(HealthPaths.Ready, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
         if (!TrySplit(http.Request.Path.Value, out string[] segments))
         {
             return null;

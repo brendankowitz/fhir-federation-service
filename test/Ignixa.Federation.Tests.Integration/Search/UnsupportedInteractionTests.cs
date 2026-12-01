@@ -304,6 +304,59 @@ public sealed class UnsupportedInteractionTests
     }
 
     [Theory]
+    [InlineData(true, "/Health/live", "/health/live")]
+    [InlineData(true, "/HEALTH/ready", "/health/ready")]
+    [InlineData(true, "/Health/Live", "/health/live")]
+    [InlineData(true, "/Health/live/_history", "/health/live/_history")]
+    [InlineData(true, "/Health/live/$op", "/health/live/$op")]
+    [InlineData(true, "/Health/ready/_history/1", "/health/ready/_history/1")]
+    [InlineData(false, "/Health/live", "/health/live")]
+    [InlineData(false, "/HEALTH/ready", "/health/ready")]
+    [InlineData(false, "/Health/ready/", "/health/ready/")]
+    [InlineData(false, "/Health/live/_history", "/health/live/_history")]
+    [InlineData(false, "/Health/live/$op", "/health/live/$op")]
+    [InlineData(false, "/Health/ready/_history/1", "/health/ready/_history/1")]
+    public async Task HealthPaths_KeepTheirCaseInsensitiveRoutes_WhateverTheSpelling(bool configured, string path, string reference)
+    {
+        using SearchHost host = configured ? SearchHost.Start() : SearchHost.Start(setup => setup.Unconfigure());
+
+        foreach (string method in new[] { "GET", "POST", "PUT", "PATCH", "DELETE" })
+        {
+            (int Status, string Allow, string? Type, byte[] Body) expected = await SendAsync(method, reference);
+            (int Status, string Allow, string? Type, byte[] Body) actual = await SendAsync(method, path);
+
+            actual.Status.ShouldBe(expected.Status, $"{method} {path} configured={configured}");
+            actual.Allow.ShouldBe(expected.Allow, $"{method} {path} configured={configured}");
+            actual.Type.ShouldBe(expected.Type, $"{method} {path} configured={configured}");
+            actual.Body.ShouldBe(expected.Body, $"{method} {path} configured={configured}");
+        }
+
+        host.Shards.Calls.ShouldBeEmpty();
+
+        async Task<(int, string, string?, byte[])> SendAsync(string method, string target)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), target);
+            using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+            return (
+                (int)response.StatusCode,
+                string.Join(',', response.Content.Headers.Allow),
+                response.Content.Headers.ContentType?.ToString(),
+                await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken));
+        }
+    }
+
+    [Theory]
+    [InlineData("POST", "/Health/other")]
+    [InlineData("PUT", "/Health/liver")]
+    [InlineData("DELETE", "/Health/live2")]
+    public async Task ResourcesNamedLikeTheHealthPaths_AreStillRefused(string method, string path)
+    {
+        using SearchHost host = SearchHost.Start();
+
+        await AssertRefusedAsync(host, new HttpMethod(method), path, HttpStatusCode.MethodNotAllowed, allow: ["GET"]);
+    }
+
+    [Theory]
     [InlineData("POST", "/")]
     [InlineData("PUT", "/")]
     [InlineData("PATCH", "/")]
