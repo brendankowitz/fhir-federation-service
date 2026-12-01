@@ -355,13 +355,18 @@ class ParseArgumentsTests(unittest.TestCase):
                 self.assertIn(option, self.usage_error(*argv))
 
     def test_main_rejects_bad_base_before_building(self):
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
         with (
-            mock.patch.object(cw.sys, "stderr", mock.Mock()),
+            mock.patch.object(cw.sys, "stdout", stdout),
+            mock.patch.object(cw.sys, "stderr", stderr),
             mock.patch.object(cw, "_build", side_effect=AssertionError("build should not run")) as build,
         ):
             with self.assertRaises(SystemExit) as raised:
                 cw.main(["--base", "https://fed.-x.example/", "--shard-base", EAST, "--shard-base", WEST])
         self.assertEqual(raised.exception.code, 2)
+        stderr.flush()
+        self.assertIn("--base", stderr.buffer.getvalue().decode("utf-8"))
         build.assert_not_called()
 
     def test_shard_bases_without_a_trailing_slash_get_one(self):
