@@ -1,5 +1,8 @@
 using System.Net;
+using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Execution.Counts;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
@@ -203,6 +206,41 @@ public sealed class PrimarySearchSortedTests
         result.Body.ShouldNotContain("Bundle");
         unproven.ClientsCreated.ShouldBe(0);
         unproven.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, Ascending)]
+    [InlineData(true, Descending)]
+    public async Task SortedTokenWhoseDependencyManifestDoesNotMatchTheReplay_IsInvalid_WithoutAnyShardCall(bool post, string sort)
+    {
+        // Every carried revision is current, so this is not drift: the sorted replay simply does not depend on the extra
+        // definition, and the same token genuinely issued still redeems.
+        using var ring = new IsolatedKeyRing();
+        using var issuer = Sortable(new SortedShards(), s => s.Protection = ring.CreateProvider());
+        var shards = new SortedShards();
+        using var redeemer = Sortable(shards, s => s.Protection = ring.CreateProvider());
+        string next = (await FirstAsync(issuer, post, sort, count: 3)).Link("next").ShouldNotBeNull();
+
+        SearchCapabilities view = SearchWorld.Capabilities(registry: SearchWorld.SortableRegistry);
+        Dictionary<string, string> revisions = view.Registry.Shards.ToDictionary(s => s.Id.Value, s => view.Registry.ComputeVersion([s.Id]), StringComparer.Ordinal);
+        var protector = new ContinuationProtector(ring.CreateProvider(), new TokenOptions(), TimeProvider.System);
+        var caller = ContinuationBinding.Create(SyntheticIdentityProvider.TrustedIssuer, "synthetic-subject",
+            SearchWorld.CallerObjectId, null, [SearchWorld.ReaderRole]);
+        RedeemedContinuation issued = protector.Redeem(new Uri(next).Query["?ct=".Length..], caller, (group, key) =>
+            group == ContinuationDependencyGroup.Shard ? revisions.GetValueOrDefault(key) : null)
+            .Continuation.ShouldNotBeNull();
+        string nameRevision = view.GetResolvedDefinitionRevision(ResourceType.Parse("Patient"), "name").ShouldNotBeNull();
+        var manifest = ContinuationDependencySet.Create(revisions, [KeyValuePair.Create("Patient.name", nameRevision)]);
+
+        ContinuationIssue reissued = protector.Issue(issued.Binding, manifest, issued.Snapshot.AsSpan());
+        SearchResult result = await redeemer.GetAsync("/Patient?ct=" + reissued.InlineToken.ShouldNotBeNull());
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        result.IssueCode.ShouldBe("invalid");
+        result.Body.ShouldNotContain("Bundle");
+        shards.ClientsCreated.ShouldBe(0);
+        shards.Calls.ShouldBeEmpty();
+        (await redeemer.FollowAsync(next)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     [Theory]
