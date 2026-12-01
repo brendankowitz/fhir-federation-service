@@ -43,8 +43,8 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- --help
 ```
 
 Search a federation. The stock host serves search only when you opt in with `Federation:Backend:Mode=PrototypeCatalog`.
-Its pinned prototype profiles allow Patient `_id` and `given` search and qualified Patient read, so the examples below
-use only those. The hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
+Its pinned prototype profiles allow Patient `_id` and `given` search with `_count` up to 1, and qualified Patient read,
+so the examples below use only `_id`, `given` and `_count=1`. The hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
 See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).
 
 ```powershell
@@ -120,7 +120,7 @@ The summary counts distinct matches and includes by `fullUrl`.
 | 2 | Usage error (including a non-HTTPS base URL, a credential passed as an argument, or a token with a line break). |
 | 3 | Continuation expired (HTTP 410). Restart the search from the original query. |
 | 4 | Federation or HTTP error: a non-2xx status or redirect (the status and parsed OperationOutcome issues are shown, not the body), a timeout, a response that could not be read, or one that is not a valid FHIR response. |
-| 5 | A link was outside the allowed scope and was not followed, including `--read direct` when the first match's shard was not given with `--direct-shard`. Also `--read alternate` when the first match has no alternate link (the federation may have proxied reads disabled). The search has already run and its output was printed; no read request is sent to that owner. |
+| 5 | A link was outside the allowed scope and was not followed (for example a `next` link outside the federation base). Also, after a completed search: `--read direct` when the first match's shard was not given with `--direct-shard`, or `--read alternate` when the first match has no alternate link (the federation may have proxied reads disabled). In those read cases the search output and summary were already printed and no read request is sent. |
 
 ## Tests
 
@@ -151,11 +151,11 @@ They show that, for the responses the spec describes, the client:
 A manual run, outside these tests and not repeatable from this repository alone, used an authenticated stock gateway in
 `Federation:Backend:Mode=PrototypeCatalog` with two synthetic HTTPS owners. It observed:
 
-- `_id=dup` with `_count=1` returned two physical matches: two owners, with distinct `fullUrl`s.
+- `_id=dup` with `_count=1` reported two physical matches from two owners, with distinct `fullUrl`s.
 - `given=Gus` selected the west owner only.
 - The `name=Orchid` collision walkthrough in the [sample client guide](../../docs/site/sample-client.md) still gets
   HTTP 400 from the warm stock gateway.
 
-So there is no positive claim of a current run against two real FHIR servers. The run says nothing here about 410,
-multi-page `next` links, includes or outcomes. A passing unit test run says the client follows the contract as written;
-it does not show that a particular deployment does.
+This is not a current run against two real FHIR servers, and it is not evidence about 410 handling, includes or
+outcomes. A passing unit test run says the client follows the contract as written; it does not show that a particular
+deployment does.
