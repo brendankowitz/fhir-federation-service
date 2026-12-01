@@ -19,6 +19,8 @@ namespace Ignixa.Federation.Api.Search;
 /// <see cref="ShardCredentialException"/> names no shard, so it speaks for the owner only as the failed call's direct cause,
 /// where the executors put the owner's own client exception: its <see cref="ShardCredentialFailure.TimedOut"/> is a 504 that
 /// says the owner could not be authorized in time, and any other credential failure is 502. One found deeper is 502.
+/// The call deadline also covers credential acquisition, so a credential that does not arrive before it surfaces as the
+/// owner's call timeout (did not respond in time); "could not be authorized in time" is only the provider's own timeout.
 /// </para>
 /// <para>
 /// The outcome names the owner only by its registry alias. It never carries the cause's message, status, address or type.
