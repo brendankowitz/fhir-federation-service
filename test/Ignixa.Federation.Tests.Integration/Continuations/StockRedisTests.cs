@@ -42,11 +42,12 @@ public sealed class StockRedisTests
     public void InvalidConfiguration_FailsWithoutRepeatingValues(string key, string value)
     {
         string variable = "CYPRESS_" + Guid.NewGuid().ToString("N");
-        Environment.SetEnvironmentVariable(variable, Guid.NewGuid().ToString("N"));
+        string credential = Guid.NewGuid().ToString("N");
+        Environment.SetEnvironmentVariable(variable, credential);
         try
         {
             using var ring = new IsolatedKeyRing();
-            InvalidOperationException error = Should.Throw<InvalidOperationException>(() =>
+            Exception? error = Record.Exception(() =>
             {
                 using SearchHost host = SearchHost.Start(s =>
                 {
@@ -57,8 +58,10 @@ public sealed class StockRedisTests
                     s.Settings[Section + key] = value;
                 });
             });
-            error.Message.ShouldContain("Federation:Continuations:Redis");
-            error.ToString().ShouldNotContain(value);
+            StockRedisAssertions.Redacted(error?.ToString() ?? string.Empty, credential);
+            StockRedisAssertions.Redacted(error?.ToString() ?? string.Empty, value);
+            (error is InvalidOperationException).ShouldBeTrue();
+            error!.Message.ShouldContain("Federation:Continuations:Redis");
         }
         finally
         {
@@ -72,7 +75,8 @@ public sealed class StockRedisTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         string variable = "CYPRESS_" + Guid.NewGuid().ToString("N");
-        Environment.SetEnvironmentVariable(variable, Guid.NewGuid().ToString("N"));
+        string credential = Guid.NewGuid().ToString("N");
+        Environment.SetEnvironmentVariable(variable, credential);
         try
         {
             using SearchHost host = SearchHost.Start(s =>
@@ -83,23 +87,26 @@ public sealed class StockRedisTests
                 s.Settings[Section + "PasswordEnvironmentVariable"] = variable;
             });
             CancellationToken token = TestContext.Current.CancellationToken;
-            using HttpResponseMessage live = await host.Client.GetAsync(new Uri("/health/live", UriKind.Relative), token);
-            live.StatusCode.ShouldBe(HttpStatusCode.OK);
+            await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, credential);
             IContinuationCache cache = host.Services.GetRequiredService<IContinuationCache>();
             cache.ShouldBeOfType<RedisContinuationCache>();
-            ConfigurationOptions options = host.Services.GetRequiredKeyedService<ConfigurationOptions>(StockRedisContinuations.Section);
-            var allowed = (IPEndPoint)listener.LocalEndpoint;
-            (await options.Tunnel!.GetSocketConnectEndpointAsync(allowed, token)).ShouldBe(allowed);
-            (await options.Tunnel.GetSocketConnectEndpointAsync(new IPEndPoint(IPAddress.Loopback, allowed.Port == 1 ? 2 : 1), token)).ShouldBeNull();
-            (await options.Tunnel.GetSocketConnectEndpointAsync(new DnsEndPoint("localhost", allowed.Port), token)).ShouldBeNull();
-            using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), token);
-            ready.StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
-            await Should.ThrowAsync<ContinuationCacheUnavailableException>(() => cache.GetAsync("private-key", token));
+            await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("private-key", token), credential);
             listener.Pending().ShouldBeTrue();
         }
         finally
         {
             Environment.SetEnvironmentVariable(variable, null);
         }
+    }
+
+    [Fact]
+    public async Task Tunnel_OnlyDialsTheConfiguredEndpoint()
+    {
+        var allowed = new IPEndPoint(IPAddress.Loopback, 6380);
+        var tunnel = new StockRedisTlsEndpoint(allowed, allowed.Address.ToString(), null);
+        CancellationToken token = TestContext.Current.CancellationToken;
+        (await tunnel.GetSocketConnectEndpointAsync(allowed, token)).ShouldBe(allowed);
+        (await tunnel.GetSocketConnectEndpointAsync(new IPEndPoint(IPAddress.Loopback, 6381), token)).ShouldBeNull();
+        (await tunnel.GetSocketConnectEndpointAsync(new DnsEndPoint("localhost", allowed.Port), token)).ShouldBeNull();
     }
 }

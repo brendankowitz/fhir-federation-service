@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Net;
-using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using Ignixa.Federation.Api.Search;
 using StackExchange.Redis;
@@ -25,14 +24,14 @@ internal static class StockRedisContinuations
             throw Invalid("requires a configured search host");
         }
 
-        ConfigurationOptions options = Read(section);
-        builder.Services.AddKeyedSingleton(Section, options);
+        var createOptions = Read(section);
         builder.Services.AddKeyedSingleton(Section, (services, _) =>
         {
             // The container owns exactly one reconnecting multiplexer. Do not send queued operations on recovery.
             try
             {
-                return ConnectionMultiplexer.Connect(services.GetRequiredKeyedService<ConfigurationOptions>(Section));
+                var anchor = services.GetKeyedService<X509Certificate2>(typeof(StockRedisTlsEndpoint));
+                return ConnectionMultiplexer.Connect(createOptions(anchor));
             }
             catch (RedisException)
             {
@@ -46,7 +45,7 @@ internal static class StockRedisContinuations
             timeout: TimeSpan.FromSeconds(5));
     }
 
-    private static ConfigurationOptions Read(IConfigurationSection section)
+    private static Func<X509Certificate2?, ConfigurationOptions> Read(IConfigurationSection section)
     {
         string[] fields = ["Host", "Port", "PasswordEnvironmentVariable"];
         if (!string.IsNullOrEmpty(section.Value) || section.GetChildren().Any(s => !fields.Contains(s.Key, StringComparer.OrdinalIgnoreCase)
@@ -77,17 +76,13 @@ internal static class StockRedisContinuations
         }
 
         EndPoint endpoint = IPAddress.TryParse(host, out IPAddress? ip) ? new IPEndPoint(ip, port) : new DnsEndPoint(host, port);
-        var options = new ConfigurationOptions
+        return anchor => new ConfigurationOptions
         {
             EndPoints = { endpoint },
             Password = password,
             // The tunnel supplies the authenticated TLS stream, not a plaintext stream to wrap a second time.
             Ssl = false,
-            SslClientAuthenticationOptions = target => new SslClientAuthenticationOptions
-            {
-                TargetHost = target,
-                CertificateRevocationCheckMode = X509RevocationMode.Online,
-            },
+            Tunnel = new StockRedisTlsEndpoint(endpoint, host, anchor),
             Protocol = RedisProtocol.Resp2,
             AbortOnConnectFail = false,
             BacklogPolicy = BacklogPolicy.FailFast,
@@ -98,8 +93,6 @@ internal static class StockRedisContinuations
             ConfigurationChannel = string.Empty,
             TieBreaker = string.Empty,
         };
-        options.Tunnel = new StockRedisTlsEndpoint(endpoint, () => options.SslClientAuthenticationOptions(host)!);
-        return options;
     }
 
     private static InvalidOperationException Invalid(string reason) => new($"{Section}: {reason}.");

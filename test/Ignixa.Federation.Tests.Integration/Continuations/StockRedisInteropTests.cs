@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
-using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -16,7 +15,7 @@ using StackExchange.Redis;
 namespace Ignixa.Federation.Tests.Integration.Continuations;
 
 /// <summary>Opt in with a path to a TLS-enabled redis-server executable, never a connection string or port.
-/// Each test owns the process, keys, private CA and credential. No machine trust or services are changed.</summary>
+/// Each test owns the process, keys, trust anchor and credential. No machine trust or services are changed.</summary>
 public sealed class StockRedisInteropTests
 {
     private const string PagedQuery = "/Patient?name=Orchid&_count=1";
@@ -28,8 +27,7 @@ public sealed class StockRedisInteropTests
         using var fixture = new PrivateRedis();
         await fixture.StartAsync(disableInfo: true);
         using SearchHost host = fixture.Host(trustRoot: true);
-        (await StatusAsync(host, "/health/live")).ShouldBe(HttpStatusCode.OK);
-        (await StatusAsync(host, "/health/ready")).ShouldBe(HttpStatusCode.ServiceUnavailable);
+        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         fixture.Stop();
         await fixture.StartAsync();
@@ -50,12 +48,11 @@ public sealed class StockRedisInteropTests
         cache.Set("owned", [1], expiry);
 
         fixture.Stop();
-        (await StatusAsync(host, "/health/live")).ShouldBe(HttpStatusCode.OK);
-        (await StatusAsync(host, "/health/ready")).ShouldBe(HttpStatusCode.ServiceUnavailable);
+        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         (await host.FollowAsync(bookmark)).StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
-        await Should.ThrowAsync<ContinuationCacheUnavailableException>(() => cache.GetAsync("owned", token));
-        await Should.ThrowAsync<ContinuationCacheUnavailableException>(() => cache.SetAsync("new", [2], expiry, token));
+        await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("owned", token), fixture.ClientCredential);
+        await StockRedisAssertions.UnavailableAsync(() => cache.SetAsync("new", [2], expiry, token), fixture.ClientCredential);
 
         await fixture.StartAsync();
         await host.WaitForReadinessAsync();
@@ -75,10 +72,10 @@ public sealed class StockRedisInteropTests
         using var fixture = new PrivateRedis(correctName);
         await fixture.StartAsync(requiresPassword: requiresPassword);
         using SearchHost host = fixture.Host(trustRoot, correctPassword);
-        (await StatusAsync(host, "/health/live")).ShouldBe(HttpStatusCode.OK);
-        (await StatusAsync(host, "/health/ready")).ShouldBe(HttpStatusCode.ServiceUnavailable);
+        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
+        await AssertNoBookmarkAsync(host);
         IContinuationCache cache = host.Services.GetRequiredService<IContinuationCache>();
-        await Should.ThrowAsync<ContinuationCacheUnavailableException>(() => cache.GetAsync("owned", TestContext.Current.CancellationToken));
+        await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("owned", TestContext.Current.CancellationToken), fixture.ClientCredential);
     }
 
     [Fact]
@@ -117,15 +114,9 @@ public sealed class StockRedisInteropTests
                 continue;
             }
 
-            await Should.ThrowAsync<ContinuationCacheUnavailableException>(() => cache.SetAsync("refused", [1], expiry, TestContext.Current.CancellationToken));
+            await StockRedisAssertions.UnavailableAsync(() => cache.SetAsync("refused", [1], expiry, TestContext.Current.CancellationToken), fixture.ClientCredential);
             (await database.KeyExistsAsync("refused")).ShouldBeFalse();
         }
-    }
-
-    private static async Task<HttpStatusCode> StatusAsync(SearchHost host, string path)
-    {
-        using HttpResponseMessage response = await host.Client.GetAsync(new Uri(path, UriKind.Relative), TestContext.Current.CancellationToken);
-        return response.StatusCode;
     }
 
     private static async Task AssertNoBookmarkAsync(SearchHost host)
@@ -146,6 +137,8 @@ public sealed class StockRedisInteropTests
         private readonly int _port;
         private Process? _process;
 
+        public string ClientCredential { get; private set; } = null!;
+
         public PrivateRedis(bool correctName = true)
         {
             string? binary = Environment.GetEnvironmentVariable("CYPRESS_PRIVATE_REDIS_EXECUTABLE");
@@ -156,16 +149,14 @@ public sealed class StockRedisInteropTests
             reservation.Start();
             _port = ((IPEndPoint)reservation.LocalEndpoint).Port;
 
-            using RSA caKey = RSA.Create(2048);
-            var ca = new CertificateRequest("CN=Private fixture CA", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-            ca.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
-            _root = ca.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+            // Trust this single self-signed peer. No issuer or private CRL service is needed.
             using RSA key = RSA.Create(2048);
             var leaf = new CertificateRequest("CN=Private server", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             var names = new SubjectAlternativeNameBuilder();
             names.AddIpAddress(correctName ? IPAddress.Loopback : IPAddress.IPv6Loopback);
             leaf.CertificateExtensions.Add(names.Build());
-            using X509Certificate2 certificate = leaf.Create(_root, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1), [1]);
+            using X509Certificate2 certificate = leaf.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+            _root = X509CertificateLoader.LoadCertificate(certificate.RawData);
             File.WriteAllText(Path.Combine(_directory.FullName, "ca.pem"), _root.ExportCertificatePem());
             File.WriteAllText(Path.Combine(_directory.FullName, "server.pem"), certificate.ExportCertificatePem());
             File.WriteAllText(Path.Combine(_directory.FullName, "key.pem"), key.ExportPkcs8PrivateKeyPem());
@@ -216,7 +207,8 @@ public sealed class StockRedisInteropTests
 
         public SearchHost Host(bool trustRoot, bool correctPassword = true)
         {
-            Environment.SetEnvironmentVariable(_variable, correctPassword ? _password : Guid.NewGuid().ToString("N"));
+            ClientCredential = correctPassword ? _password : Guid.NewGuid().ToString("N");
+            Environment.SetEnvironmentVariable(_variable, ClientCredential);
             return SearchHost.Start(s =>
             {
                 s.WaitForReadiness = false;
@@ -225,25 +217,15 @@ public sealed class StockRedisInteropTests
                 s.Settings[prefix + "Host"] = "127.0.0.1";
                 s.Settings[prefix + "Port"] = _port.ToString(CultureInfo.InvariantCulture);
                 s.Settings[prefix + "PasswordEnvironmentVariable"] = _variable;
-                if (trustRoot)
+                s.ConfigureServices = services =>
                 {
-                    s.ConfigureServices = services =>
+                    // Composition must already have captured the credential, before the singleton is resolved.
+                    Environment.SetEnvironmentVariable(_variable, null);
+                    if (trustRoot)
                     {
-                        // Test-local CA trust only; no permissive certificate callback or change to machine trust.
-                        var options = (ConfigurationOptions)services.Single(d => Equals(d.ServiceKey, StockRedisContinuations.Section)
-                            && d.ServiceType == typeof(ConfigurationOptions)).KeyedImplementationInstance!;
-                        options.SslClientAuthenticationOptions = target => new SslClientAuthenticationOptions
-                        {
-                            TargetHost = target,
-                            CertificateChainPolicy = new X509ChainPolicy
-                            {
-                                TrustMode = X509ChainTrustMode.CustomRootTrust,
-                                CustomTrustStore = { _root },
-                                RevocationMode = X509RevocationMode.NoCheck,
-                            },
-                        };
-                    };
-                }
+                        services.AddKeyedSingleton<X509Certificate2>(typeof(StockRedisTlsEndpoint), _root);
+                    }
+                };
             });
         }
 

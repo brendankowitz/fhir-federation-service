@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using StackExchange.Redis;
 using StackExchange.Redis.Configuration;
 
@@ -9,7 +10,7 @@ namespace Ignixa.Federation.Api.Continuations;
 
 /// <summary>Returns only a TLS stream for the configured endpoint on which Redis has demanded authentication.
 /// The client's built-in AUTH is fire-and-forget: configuring a password alone permits a nopass server.</summary>
-internal sealed class StockRedisTlsEndpoint(EndPoint allowed, Func<SslClientAuthenticationOptions> tlsOptions) : Tunnel
+internal sealed class StockRedisTlsEndpoint(EndPoint allowed, string host, X509Certificate2? anchor) : Tunnel
 {
     private static readonly byte[] Ping = "*1\r\n$4\r\nPING\r\n"u8.ToArray();
     private static readonly byte[] NoAuth = "-NOAUTH Authentication required.\r\n"u8.ToArray();
@@ -32,7 +33,22 @@ internal sealed class StockRedisTlsEndpoint(EndPoint allowed, Func<SslClientAuth
         var stream = new SslStream(new NetworkStream(socket, ownsSocket: false));
         try
         {
-            await stream.AuthenticateAsClientAsync(tlsOptions(), deadline.Token);
+            var tls = new SslClientAuthenticationOptions
+            {
+                TargetHost = host,
+                CertificateRevocationCheckMode = X509RevocationMode.Online,
+            };
+            if (anchor is not null)
+            {
+                tls.CertificateChainPolicy = new X509ChainPolicy
+                {
+                    TrustMode = X509ChainTrustMode.CustomRootTrust,
+                    CustomTrustStore = { anchor },
+                    RevocationMode = X509RevocationMode.Online,
+                };
+            }
+
+            await stream.AuthenticateAsClientAsync(tls, deadline.Token);
             await stream.WriteAsync(Ping, deadline.Token);
             byte[] reply = new byte[NoAuth.Length];
             for (int offset = 0; offset < reply.Length;)
