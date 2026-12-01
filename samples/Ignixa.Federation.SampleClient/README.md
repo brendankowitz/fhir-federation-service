@@ -44,7 +44,8 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- --help
 
 Search a federation. The stock host serves search only when you opt in with `Federation:Backend:Mode=PrototypeCatalog`.
 Its pinned prototype profiles allow Patient `_id` and `given` search with `_count` up to 1, and qualified Patient read,
-so the examples below use only `_id`, `given` and `_count=1`. The hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
+so the examples below use only `_id`, `given` and `_count=1`. The hosts (`fed.example`, `shard-*.example`) are
+placeholders; substitute your own gateway and owners.
 See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).
 
 ```powershell
