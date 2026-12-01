@@ -26,7 +26,7 @@ public sealed class RevIncludePageResolver : IRevIncludePageResolver
     }
 
     /// <inheritdoc/>
-    public async Task<RevIncludePageResult?> ResolveAsync(
+    public Task<RevIncludePageResult?> ResolveAsync(
         QueryPlan plan,
         IReadOnlyList<ShardEntry> emittedMatches,
         IReadOnlySet<ResourceType> readableTypes,
@@ -36,12 +36,29 @@ public sealed class RevIncludePageResolver : IRevIncludePageResolver
         Func<ShardSearchRequest, bool> fits,
         int includeLimit,
         int remainingFetches,
+        CancellationToken cancellationToken) =>
+        ResolveAsync(plan, emittedMatches, readableTypes, client, registry, maxParallelFetches, fits, includeLimit, [], false, remainingFetches, cancellationToken);
+
+    /// <inheritdoc/>
+    public async Task<RevIncludePageResult?> ResolveAsync(
+        QueryPlan plan,
+        IReadOnlyList<ShardEntry> emittedMatches,
+        IReadOnlySet<ResourceType> readableTypes,
+        IShardClient client,
+        ShardRegistry registry,
+        int maxParallelFetches,
+        Func<ShardSearchRequest, bool> fits,
+        int includeLimit,
+        IReadOnlyList<ShardEntry> retained,
+        bool overflowed,
+        int remainingFetches,
         CancellationToken cancellationToken)
     {
         var executor = new RevIncludePageExecutor(client, registry, _specification, maxParallelFetches, fits);
         try
         {
-            RevIncludePage page = await executor.ExecuteAsync(plan, emittedMatches, readableTypes, includeLimit, remainingFetches, cancellationToken);
+            RevIncludePage page = await executor.ExecuteAsync(
+                plan, emittedMatches, readableTypes, includeLimit, retained, overflowed, remainingFetches, cancellationToken);
             return new RevIncludePageResult(page.Includes, page.Truncated);
         }
         catch (RevIncludeCompilationException ex) when (ex.Reason == RevIncludeCompilationReason.UnsupportedEvidence)

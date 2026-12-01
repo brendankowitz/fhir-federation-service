@@ -260,6 +260,27 @@ public sealed class PrototypeCatalogBackendTests
         host.Services.GetServices<IRevIncludePageResolver>().ShouldHaveSingleItem().ShouldBeOfType<RevIncludePageResolver>();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StockForwardInclude_IsRefusedBeforeAnyOwnerIo(bool post)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.Owners.Override = (server, request) => Answers(rig, server, request);
+        using SearchHost host = rig.Start();
+        await host.WaitForReadinessAsync();
+        const string Query = "_id=p1&_include=Patient:organization";
+
+        SearchResult refused = post ? await host.PostFormAsync("/Patient/_search", Query) : await host.GetAsync("/Patient?" + Query);
+
+        // The stock profile certifies no include extraction, so the planner refuses as it did before the route served any.
+        refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        refused.IssueCode.ShouldBe("not-supported");
+        refused.Body.ShouldNotContain("Bundle");
+        SearchesOnTheWire(rig).ShouldBe(0);
+        (await host.GetAsync("/metadata", token: null)).Body.ShouldNotContain("searchInclude");
+    }
+
     private static StepClock HostClock() => new(due => due == RefreshInterval || due == WorkerCadence);
 
     // Starting the host creates the refresher's one periodic timer and, once its first attempt ends, the worker's first

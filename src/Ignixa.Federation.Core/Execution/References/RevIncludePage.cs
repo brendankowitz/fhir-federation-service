@@ -14,8 +14,9 @@ public sealed class RevIncludePage
     }
 
     /// <summary>
-    /// Gets the read-only included resources, each distinct by key and version and none a page match, in occurrence, then source
-    /// shard ordinal, then backend order. At most the include limit; the first copy returned wins.
+    /// Gets the read-only included resources, each distinct by key and version and none a page match or a retained include,
+    /// in occurrence, then source shard ordinal, then backend order. At most the room the include limit leaves beside the
+    /// retained includes; the first copy returned wins.
     /// </summary>
     public IReadOnlyList<ShardEntry> Includes { get; }
 
@@ -23,8 +24,9 @@ public sealed class RevIncludePage
     public bool OmittedUnauthorized { get; }
 
     /// <summary>
-    /// Gets a value indicating whether at least one further distinct eligible resource exists beyond <see cref="Includes"/>:
-    /// set only once one was seen, never because the limit was merely reached.
+    /// Gets a value indicating whether at least one further distinct eligible resource exists beyond <see cref="Includes"/>
+    /// and the retained includes: set only once one was seen, here or by the earlier stage, never because the limit was
+    /// merely reached.
     /// </summary>
     public bool Truncated { get; }
 

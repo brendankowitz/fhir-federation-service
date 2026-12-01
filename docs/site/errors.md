@@ -23,7 +23,7 @@ A handled gateway refusal replaces the page or resource with `Content-Type: appl
 }
 ```
 
-**A warning inside a successful searchset is different.** For `_revinclude`, an entry with `search.mode=outcome` and severity `warning` can mean `suppressed` (caller cannot read an include source) or `incomplete` (page include limit). Keep the primary matches; do not represent the included resources as complete. A failure of a shard *needed for the page* instead fails the whole search. A shard not needed for that page need not be contacted. [Warning payloads][warnings] · [reverse-include tests][includes] · [whole-page failure tests][failures]
+**A warning inside a successful searchset is different.** For `_include` or `_revinclude`, an entry with `search.mode=outcome` and severity `warning` can mean `suppressed` (caller cannot read an include target or source type) or `incomplete` (page include limit). For `_include`, `not-supported` means a versioned reference was answered with the current version, if the target was included at all. Keep the primary matches; do not represent the included resources as complete. A failure of a shard *needed for the page* instead fails the whole search. A shard not needed for that page need not be contacted. [Warning payloads][warnings] · [reverse-include tests][includes] · [forward-include tests][forward-includes] · [whole-page failure tests][failures]
 
 ## Map the status to an action
 
@@ -72,6 +72,7 @@ For client recovery see [Handle errors and expiry](client-errors.md); for furthe
 [startup]: ../../src/Ignixa.Federation.Api/Program.cs
 [failures]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchFailureTests.cs
 [includes]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchRevIncludeTests.cs
+[forward-includes]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchForwardIncludeTests.cs
 [auth]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchAuthorizationTests.cs
 [replay]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchContinuationTests.cs
 [cached-paging]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchCachedContinuationTests.cs
