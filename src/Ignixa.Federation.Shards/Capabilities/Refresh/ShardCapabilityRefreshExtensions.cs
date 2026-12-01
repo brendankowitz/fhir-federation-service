@@ -1,4 +1,5 @@
 using System.Security.Cryptography.X509Certificates;
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -21,7 +22,7 @@ public static class ShardCapabilityRefreshExtensions
     /// router at startup, where its transport settings are validated, and disposes it at teardown. Request handlers
     /// resolve <see cref="MultiShardHttpClient"/> and borrow a view with <see cref="MultiShardHttpClient.ForRequest"/>;
     /// refresh uses the same clients without a meter.
-    /// The refresh health check reports advertisements, not backend admission or verification.
+    /// The refresh health check reports advertisement fetches and version compatibility, not backend admission or verification.
     /// </remarks>
     /// <exception cref="ArgumentNullException">A required argument is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">A registry, router or refresher is already registered.</exception>
@@ -72,9 +73,10 @@ public static class ShardCapabilityRefreshExtensions
     /// </param>
     /// <returns><paramref name="services"/>, for chaining.</returns>
     /// <remarks>
-    /// <para><b>Composition.</b> The host must already register the validated <see cref="ShardRegistry"/>, and may register
-    /// a <see cref="TimeProvider"/> (the system clock is used otherwise). Let this method register the refresher;
-    /// applications read its <see cref="ShardCapabilityRefresher.Current"/> snapshot.</para>
+    /// <para><b>Composition.</b> The host must already register the validated <see cref="ShardRegistry"/> and the selected
+    /// <see cref="IFederationSearchSpecification"/>. It may also register a <see cref="TimeProvider"/> (the system clock is
+    /// used otherwise). Let this method register the refresher; applications read its
+    /// <see cref="ShardCapabilityRefresher.Current"/> snapshot.</para>
     /// <para><b>Ownership.</b> The host creates, reuses and disposes the clients; this registration only borrows them and
     /// never disposes one. A client must be built for the very <see cref="ShardDescriptor"/> it is returned for. Any other
     /// client is refused with an <see cref="InvalidOperationException"/> before anything is sent, so evidence can never be
@@ -84,8 +86,9 @@ public static class ShardCapabilityRefreshExtensions
     /// Stopping the host cancels the loop and any fetch in flight, and the host waits for the loop to end within its
     /// shutdown timeout.</para>
     /// <para><b>Health.</b> The check reads the published snapshot once and never calls a backend. It says only whether
-    /// advertisements were fetched: <see cref="Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy"/> until
-    /// every shard has succeeded once, <see cref="Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Degraded"/>
+    /// advertisements were fetched and whether their versions are compatible with the selected view:
+    /// <see cref="Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy"/> when any available evidence
+    /// reports an incompatible version or until every shard has succeeded once, <see cref="Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Degraded"/>
     /// while any shard's latest fetch failed and its earlier advertisement is retained, otherwise
     /// <see cref="Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy"/>. It does not verify a backend
     /// profile, a credential, or that a shard behaves as it advertises.</para>
@@ -125,7 +128,8 @@ public static class ShardCapabilityRefreshExtensions
             return new ShardCapabilityRefresher(
                 provider.GetRequiredService<ShardRegistry>(),
                 (shard, cancellationToken) => Fetch(clientForShard, shard, cancellationToken),
-                provider.GetService<TimeProvider>() ?? TimeProvider.System);
+                provider.GetService<TimeProvider>() ?? TimeProvider.System,
+                provider.GetRequiredService<IFederationSearchSpecification>());
         });
         services.AddHostedService<ShardCapabilityRefreshWorker>();
         services.AddHealthChecks().AddCheck<ShardCapabilityHealthCheck>("shard-capabilities", tags: ["ready"]);

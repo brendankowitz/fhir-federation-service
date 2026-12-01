@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
 
@@ -33,19 +34,22 @@ public sealed class ShardCapabilityRefresher
     /// <param name="registry">The shards to refresh.</param>
     /// <param name="fetch">Fetches one shard's advertisement; it must honor the contract in <see cref="ShardCapabilityFetch"/>.</param>
     /// <param name="timeProvider">Supplies the sweep timer.</param>
+    /// <param name="specification">The immutable search specification selected for this federation view.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
-    public ShardCapabilityRefresher(ShardRegistry registry, ShardCapabilityFetch fetch, TimeProvider timeProvider)
+    public ShardCapabilityRefresher(ShardRegistry registry, ShardCapabilityFetch fetch, TimeProvider timeProvider, IFederationSearchSpecification specification)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(fetch);
         ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(specification);
 
         _registry = registry;
         _fetch = fetch;
         _timeProvider = timeProvider;
         _current = new ShardCapabilitySnapshot(
             registry,
-            registry.Shards.ToImmutableDictionary(s => s.Id, _ => new ShardCapabilityEntry(evidence: null, failure: null)));
+            registry.Shards.ToImmutableDictionary(s => s.Id, _ => new ShardCapabilityEntry(evidence: null, failure: null)),
+            specification);
     }
 
     /// <summary>Gets the latest published snapshot; it never changes, so keep or compare it freely.</summary>

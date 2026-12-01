@@ -46,7 +46,6 @@ public sealed class HttpShardClientMetadataTests
         "[]",
         "{\"resourceType\":\"Patient\",\"id\":\"p1\"}",
         "{\"resourceType\":\"Bundle\",\"type\":\"searchset\"}",
-        "{\"resourceType\":\"CapabilityStatement\",\"fhirVersion\":\"5.0.0\",\"kind\":\"instance\"}",
         "{\"resourceType\":\"CapabilityStatement\",\"fhirVersion\":\"4.0.1\",\"kind\":\"requirements\"}",
         "{\"resourceType\":\"CapabilityStatement\",\"fhirVersion\":\"4.0.1\",\"kind\":\"instance\",\"kind\":\"instance\"}",
         "{\"resourceType\":\"CapabilityStatement\",\"fhirVersion\":\"4.0.1\",\"kind\":\"instance\",\"rest\":[{\"mode\":\"server\"},{\"mode\":\"server\"}]}",
@@ -118,7 +117,7 @@ public sealed class HttpShardClientMetadataTests
 
     [Theory]
     [MemberData(nameof(MalformedStatements))]
-    public async Task BodyThatIsNotAnAdvertisingR4Statement_IsMalformedAndLeaksNothing(string body)
+    public async Task BodyThatIsNotAnAdvertisement_IsMalformedAndLeaksNothing(string body)
     {
         await using var shard = ShardHarness.Start();
         shard.Server.Respond(ScriptedResponse.Json(body));

@@ -350,11 +350,11 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     /// </summary>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>
-    /// What the shard's R4 CapabilityStatement advertises, as read by <see cref="CapabilityStatementReader"/>. Advertised
+    /// What the shard's CapabilityStatement advertises, as read by <see cref="CapabilityStatementReader"/>. Advertised
     /// is not certified: nothing is compared with the shard's profile or any other shard.
     /// </returns>
     /// <exception cref="ShardCallException">
-    /// The exchange failed, or the body is not valid UTF-8 or not an R4 CapabilityStatement the reader accepts
+    /// The exchange failed, or the body is not valid UTF-8 or not a CapabilityStatement the reader accepts
     /// (<see cref="ShardCallFailure.MalformedResponse"/>). Any status other than 200, including 404 and 410, is a failure
     /// of the advertisement, not the absence of a resource; no error body is read, and nothing is retried. A
     /// <see cref="ShardCredentialException"/> from the credential provider is
@@ -399,7 +399,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         catch (FormatException)
         {
             // The reader's message is safe to log, but a fixed diagnostic keeps every failure of this kind identical.
-            throw Failure(ShardCallFailure.MalformedResponse, "The body is not an R4 CapabilityStatement that advertises.");
+            throw Failure(ShardCallFailure.MalformedResponse, "The body is not a CapabilityStatement that advertises.");
         }
     }
 
@@ -762,10 +762,25 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         WireWitness? witness,
         CancellationToken cancellationToken)
     {
+        long started = _deadlineClock.GetTimestamp();
         using var expiry = new CancellationTokenSource(_callTimeout, _deadlineClock);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, expiry.Token);
         IShardTransferMeter? callMeter = context.Meter ?? _meter;
         string? token = null;
+
+        // The expiry timer's callback runs on the thread pool and can be delivered after the deadline has really passed, so
+        // a token's cancelled state alone cannot say whether a credential or a send is still in time. Before either is
+        // used, the elapsed time decides, and an elapsed deadline is cancelled here so the usual outcome applies. The linked
+        // source is cancelled, not the expiry: the gates and the catches read the linked source, which follows the expiry only
+        // when the timer's callback runs, and a Cancel that loses the race to that callback returns before it has.
+        void ExpireIfElapsed()
+        {
+            if (_deadlineClock.GetElapsedTime(started) >= _callTimeout)
+            {
+                deadline.Cancel();
+            }
+        }
+
         try
         {
             async ValueTask<T> AttemptAsync(CancellationToken _)
@@ -774,20 +789,31 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                 // a slow provider is the breaker's attempt to wait for, not a way past it. A timeout or failure here is the
                 // credential's, not the backend's, so it carries no fault tag; the provider runs off this thread within a
                 // bounded number of slots, on a token of its own, and an abandoned acquisition is left to finish on its own.
-                token ??= await AcquireAsync(operation, deadline.Token, cancellationToken).ConfigureAwait(false);
+                token ??= await AcquireAsync(operation, ExpireIfElapsed, deadline.Token, cancellationToken).ConfigureAwait(false);
                 using HttpRequestMessage message = CreateMessage(method, uri, formBody);
                 if (context.CallerId is { } callerId)
                 {
                     message.Headers.Add(ShardRequestContext.CallerHeader, callerId);
                 }
 
+                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/fhir+json"));
+                message.Headers.TryAddWithoutValidation("Prefer", "handling=strict");
+
+                // An attempt is not sent once the deadline has passed or the caller has given up, whether the credential arrived
+                // late or a retry's backoff used up the time. Request preparation is complete before this check, and nothing
+                // awaits between it and the meter's RecordSend in SendAsync. Refused here, outside the try below, a never-sent
+                // attempt ends as the caller's cancellation if the caller gave up, otherwise as the untagged timeout the outer
+                // catch makes, which the breaker does not count.
+                ExpireIfElapsed();
+                deadline.Token.ThrowIfCancellationRequested();
                 try
                 {
-                    return await SendAsync(message, token, operation, interpret, callMeter, deadline, witness, cancellationToken).ConfigureAwait(false);
+                    return await SendAsync(message, operation, interpret, callMeter, deadline, witness, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
-                    // The breaker sees this one as the backend's slowness; the same outcome without a tag is not counted.
+                    // From the send onward the deadline is the backend's slowness, which the breaker counts.
                     throw Failure(ShardCallFailure.Timeout, "The call did not complete within its deadline.", fault: ShardFault.TimedOut);
                 }
             }
@@ -813,7 +839,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
     }
 
-    private async Task<string> AcquireAsync(Operation operation, CancellationToken deadline, CancellationToken cancellationToken)
+    private async Task<string> AcquireAsync(Operation operation, Action expireIfElapsed, CancellationToken deadline, CancellationToken cancellationToken)
     {
         string token;
         try
@@ -833,6 +859,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
 
         // A token that arrived as the deadline passed, or after the caller gave up, is not used. Checked here, outside the
         // send, so the timeout is the credential's and the breaker does not count it.
+        expireIfElapsed();
         deadline.ThrowIfCancellationRequested();
         if (!IsBearerToken(token))
         {
@@ -898,7 +925,6 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     // One actual send: the meter sees it, then the status and body are read and interpreted.
     private async ValueTask<T> SendAsync<T>(
         HttpRequestMessage message,
-        string token,
         Operation operation,
         Func<ReadOnlyMemory<byte>, T> interpret,
         IShardTransferMeter? meter,
@@ -906,12 +932,6 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         WireWitness? witness,
         CancellationToken cancellationToken)
     {
-        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/fhir+json"));
-        message.Headers.TryAddWithoutValidation("Prefer", "handling=strict");
-
-        // A token that arrived after the deadline, or after the caller gave up, is not used.
-        deadline.Token.ThrowIfCancellationRequested();
         try
         {
             meter?.RecordSend(_shard.Id);

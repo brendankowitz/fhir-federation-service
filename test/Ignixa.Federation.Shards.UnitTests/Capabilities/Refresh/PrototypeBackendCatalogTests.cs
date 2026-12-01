@@ -79,6 +79,7 @@ public sealed class PrototypeBackendCatalogTests
         rig.WestWires.ShouldBe([ProbeRoutes.Metadata, .. SuccessfulWires()]);
         admission.IsCurrent().ShouldBeTrue();
         admission.SearchCapabilities.Registry.ShouldBeSameAs(rig.Registry);
+        admission.SearchCapabilities.Specification.ShouldBeSameAs(TestSpecifications.R4);
         admission.SearchCapabilities.SupportsLastUpdatedSort.ShouldBeFalse("sampling is not sort certification");
     }
 

@@ -1,9 +1,11 @@
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.Probes;
+using Ignixa.Federation.Shards.UnitTests.Capabilities;
 using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -68,6 +70,7 @@ internal sealed class StartupProbeHost : IAsyncDisposable
     {
         var builder = new HostApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         builder.Services.AddSingleton<TimeProvider>(new ManualTimeProvider());
+        builder.Services.AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4);
         builder.Services.Configure<HostOptions>(options =>
         {
             options.ShutdownTimeout = TimeSpan.FromSeconds(10);

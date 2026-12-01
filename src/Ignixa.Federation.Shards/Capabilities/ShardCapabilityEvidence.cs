@@ -5,7 +5,7 @@ using Ignixa.Federation.Core.Shards;
 namespace Ignixa.Federation.Shards.Capabilities;
 
 /// <summary>
-/// What one shard's R4 CapabilityStatement advertises (design spec §9). Advertised is not certified: nothing here says the
+/// What one shard's CapabilityStatement advertises (design spec §9). Advertised is not certified: nothing here says the
 /// shard behaves as it claims, and nothing is intersected with another shard or a support matrix.
 /// </summary>
 /// <remarks>Immutable; produced by <see cref="CapabilityStatementReader"/>.</remarks>
@@ -14,11 +14,13 @@ public sealed class ShardCapabilityEvidence
     internal ShardCapabilityEvidence(
         ImmutableDictionary<ResourceType, ResourceSearchEvidence> searchableResources,
         ImmutableArray<SearchParameterEvidence> commonSearchParameters,
-        SoftwareEvidence? software)
+        SoftwareEvidence? software,
+        string version)
     {
         SearchableResources = searchableResources;
         CommonSearchParameters = commonSearchParameters;
         Software = software;
+        Version = version;
     }
 
     private ShardCapabilityEvidence(ShardCapabilityEvidence source, ShardDescriptor transportedFrom)
@@ -27,6 +29,7 @@ public sealed class ShardCapabilityEvidence
         SearchableResources = source.SearchableResources;
         CommonSearchParameters = source.CommonSearchParameters;
         Software = source.Software;
+        Version = source.Version;
         TransportedFrom = transportedFrom;
     }
 
@@ -53,4 +56,7 @@ public sealed class ShardCapabilityEvidence
 
     /// <summary>Gets the reported software, or <see langword="null"/> when the statement reported neither name nor version.</summary>
     public SoftwareEvidence? Software { get; }
+
+    /// <summary>Gets the exact reported FHIR version, before view-specific admission.</summary>
+    public string Version { get; }
 }

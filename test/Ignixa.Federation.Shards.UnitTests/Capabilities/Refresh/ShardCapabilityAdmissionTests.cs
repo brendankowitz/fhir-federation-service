@@ -30,6 +30,58 @@ public sealed class ShardCapabilityAdmissionTests
         ProbeRoutes.RedeemWire(Patient, method, redemption),
     ];
 
+    [Theory]
+    [InlineData("4.0.0")]
+    [InlineData("4.0.1")]
+    public async Task AcceptedVersion_IsAdmittedAndProjectionUsesTheSameView(string version)
+    {
+        string statement = AdmissionRig.Statement().Replace("\"fhirVersion\":\"4.0.1\"", $"\"fhirVersion\":\"{version}\"", StringComparison.Ordinal);
+        await using AdmissionRig rig = await AdmissionRig.StartAsync(ShardHarness.GetOnly, ScriptedResponse.Json(statement));
+        rig.Routes.Succeed(Patient, ShardSearchMethod.Get, Follow);
+
+        ShardCapabilityProof proof = (await rig.ProveAsync(Ct)).ShouldNotBeNull();
+        rig.Refresher.Current.TryCreateSearchCapabilities([proof], out var view).ShouldBeTrue();
+        view.ShouldNotBeNull().Specification.ShouldBeSameAs(TestSpecifications.R4);
+    }
+
+    [Theory]
+    [InlineData("5.0.0")]
+    [InlineData("4.0.1 ")]
+    public async Task OtherVersion_IsRefusedBeforeProbes(string version)
+    {
+        string statement = AdmissionRig.Statement().Replace("\"fhirVersion\":\"4.0.1\"", $"\"fhirVersion\":\"{version}\"", StringComparison.Ordinal);
+        await using AdmissionRig rig = await AdmissionRig.StartAsync(ShardHarness.GetOnly, ScriptedResponse.Json(statement));
+
+        (await rig.ProveAsync(Ct)).ShouldBeNull();
+        rig.Wires.ShouldBe([ProbeRoutes.Metadata]);
+    }
+
+    [Fact]
+    public async Task R5View_AdmitsR5AndPreservesSpecification()
+    {
+        string statement = AdmissionRig.Statement().Replace("\"fhirVersion\":\"4.0.1\"", "\"fhirVersion\":\"5.0.0\"", StringComparison.Ordinal);
+        await using AdmissionRig rig = await AdmissionRig.StartAsync(
+            ShardHarness.GetOnly, ScriptedResponse.Json(statement), specification: TestSpecifications.R5);
+        rig.Routes.Succeed(Patient, ShardSearchMethod.Get, Follow);
+
+        ShardCapabilityProof proof = (await rig.ProveAsync(Ct)).ShouldNotBeNull();
+        rig.Refresher.Current.TryCreateSearchCapabilities([proof], out var view).ShouldBeTrue();
+        view.ShouldNotBeNull().Specification.ShouldBeSameAs(TestSpecifications.R5);
+    }
+
+    [Fact]
+    public async Task R5View_RefusesR4EvenIfAProofIsSupplied()
+    {
+        await using AdmissionRig rig = await AdmissionRig.StartAsync(ShardHarness.GetOnly, specification: TestSpecifications.R5);
+        ShardCapabilityEvidence evidence = rig.Evidence.ShouldNotBeNull();
+        var proof = new ShardCapabilityProof(rig.Shard.Shard, evidence, rig.Certification);
+
+        (await rig.ProveAsync(Ct)).ShouldBeNull();
+        rig.Refresher.Current.TryCreateSearchCapabilities([proof], out _).ShouldBeFalse();
+        rig.Refresher.Current.TryCreatePatientSearchCapabilities([proof], ["_id"], out _).ShouldBeFalse();
+        rig.Wires.ShouldBe([ProbeRoutes.Metadata]);
+    }
+
     [Fact]
     public async Task GetOnlyShard_WithMatchingIdentityAndPassingProbes_YieldsAProofForTheRefreshersExactEvidence()
     {

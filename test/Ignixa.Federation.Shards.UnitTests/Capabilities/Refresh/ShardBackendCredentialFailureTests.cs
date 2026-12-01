@@ -139,6 +139,7 @@ public sealed class ShardBackendCredentialFailureTests
     {
         var limits = registry.Shards.ToDictionary(s => s.Id, _ => SyntheticLimits.Generous);
         var builder = new HostApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
+        builder.Services.AddSingleton<Ignixa.Federation.Core.Search.IFederationSearchSpecification>(TestSpecifications.R4);
         builder.Services.AddSingleton(time);
         // A faulted worker is asserted explicitly, not left to stop the test host.
         builder.Services.Configure<HostOptions>(o => o.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore);

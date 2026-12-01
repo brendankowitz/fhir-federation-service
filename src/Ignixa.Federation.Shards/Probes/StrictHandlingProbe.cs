@@ -68,8 +68,18 @@ public static class StrictHandlingProbe
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        return await ProbeCoreAsync(client, shard, type, method, advertisement: null, cancellationToken).ConfigureAwait(false);
+        return await ProbeCoreAsync(client, shard, type, method, advertisement: null, specification: null, cancellationToken).ConfigureAwait(false);
     }
+
+    // The startup worker must check the version of the exact advertisement fetched for this probe.
+    internal static Task<StrictHandlingProbeResult> ProbeForViewAsync(
+        HttpShardClient client,
+        ShardDescriptor shard,
+        ResourceType type,
+        ShardSearchMethod method,
+        IFederationSearchSpecification specification,
+        CancellationToken cancellationToken) =>
+        ProbeCoreAsync(client, shard, type, method, advertisement: null, specification, cancellationToken);
 
     // Same probe against an advertisement the caller already holds, so the evidence it vouches for is the evidence used
     // and no second metadata fetch can supply a different one.
@@ -80,7 +90,7 @@ public static class StrictHandlingProbe
         ShardSearchMethod method,
         ShardCapabilityEvidence advertisement,
         CancellationToken cancellationToken) =>
-        ProbeCoreAsync(client, shard, type, method, advertisement, cancellationToken);
+        ProbeCoreAsync(client, shard, type, method, advertisement, specification: null, cancellationToken);
 
     private static async Task<StrictHandlingProbeResult> ProbeCoreAsync(
         HttpShardClient client,
@@ -88,6 +98,7 @@ public static class StrictHandlingProbe
         ResourceType type,
         ShardSearchMethod method,
         ShardCapabilityEvidence? advertisement,
+        IFederationSearchSpecification? specification,
         CancellationToken cancellationToken)
     {
         StrictHandlingProbeResult Result(StrictHandlingProbeOutcome outcome)
@@ -111,6 +122,12 @@ public static class StrictHandlingProbe
             {
                 return Result(StrictHandlingProbeOutcome.AdvertisementUnavailable);
             }
+        }
+
+        if (specification is not null
+            && !specification.AcceptedShardVersions.Any(version => string.Equals(version, advertisement.Version, StringComparison.Ordinal)))
+        {
+            return Result(StrictHandlingProbeOutcome.VersionMismatch);
         }
 
         if (!advertisement.SearchableResources.TryGetValue(type, out ResourceSearchEvidence? resource))

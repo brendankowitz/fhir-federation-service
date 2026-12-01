@@ -47,7 +47,7 @@ public static class ShardCapabilityAdmission
     /// <param name="cancellationToken">Cancels the admission. Cancellation is thrown, never reported as a refusal.</param>
     /// <returns>
     /// A proof bound to <paramref name="shard"/> and the exact evidence instance probed, or <see langword="null"/> when
-    /// there is no evidence, it is not from this descriptor, the identity does not match, the type is not advertised, any
+    /// there is no evidence, its version is not accepted by the view, it is not from this descriptor, the identity does not match, the type is not advertised, any
     /// probe fails, or the evidence was replaced while probing.
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
@@ -78,6 +78,7 @@ public static class ShardCapabilityAdmission
 
         ShardCapabilityEvidence? evidence = refresher.EvidenceFor(shard);
         if (evidence is null
+            || !refresher.Current.Accepts(evidence)
             || !ReferenceEquals(evidence.TransportedFrom, shard)
             || identity.Match(evidence) != SoftwareIdentityMatch.Matched
             || !evidence.SearchableResources.ContainsKey(probeType))
