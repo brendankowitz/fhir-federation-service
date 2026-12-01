@@ -73,14 +73,17 @@ internal static partial class UnsupportedInteractions
         {
             case 0:
                 // A system search is GET [base]?_type=…. A FHIR JSON POST to the unqualified base is a batch or transaction,
-                // refused from the media type alone: the body is neither read nor parsed. Every other request to the base is
-                // nothing, as before.
+                // refused from the request line and headers alone: the body is neither read nor parsed. A body declared empty
+                // (Content-Length: 0) carries no Bundle, so it is not that interaction; an unknown length (chunked) may, and is
+                // refused. Every other request to the base is nothing, as before.
                 if (get)
                 {
                     return http.Request.Query.ContainsKey("_type") ? NotImplemented(SearchRefused) : null;
                 }
 
-                return post && !qualified && IsFhirJson(http.Request.ContentType) ? NotImplemented(BundleRefused) : null;
+                return post && !qualified && http.Request.ContentLength is not 0 && IsFhirJson(http.Request.ContentType)
+                    ? NotImplemented(BundleRefused)
+                    : null;
             case 1:
                 string single = path[0];
                 if (Is(single, "_history"))

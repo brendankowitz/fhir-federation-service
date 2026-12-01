@@ -346,6 +346,51 @@ public sealed class UnsupportedInteractionTests
         await AssertRefusedAsync(host, HttpMethod.Post, "/", HttpStatusCode.NotImplemented, allow: [], content);
     }
 
+    [Theory]
+    [InlineData("application/fhir+json")]
+    [InlineData("application/fhir+json; charset=utf-8")]
+    [InlineData("APPLICATION/FHIR+JSON;fhirVersion=4.0")]
+    public async Task RootFhirJsonPost_WithAnExplicitlyEmptyBody_StaysNotFound(string contentType)
+    {
+        using SearchHost host = SearchHost.Start();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/") { Content = new StringContent(string.Empty) };
+        request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
+        request.Content.Headers.ContentLength.ShouldBe(0);
+        using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        response.Content.Headers.Allow.ShouldBeEmpty();
+        response.Content.Headers.ContentType.ShouldBeNull();
+        (await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)).ShouldBeEmpty();
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(BatchBundle)]
+    [InlineData(TransactionBundle)]
+    public async Task RootFhirJsonPost_OfUnknownLength_IsRefusedLocally(string bundle)
+    {
+        using SearchHost host = SearchHost.Start();
+        using var content = new UnknownLengthContent(System.Text.Encoding.UTF8.GetBytes(bundle));
+        content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("application/fhir+json; charset=utf-8");
+        content.Headers.ContentLength.ShouldBeNull();
+
+        await AssertRefusedAsync(host, HttpMethod.Post, "/", HttpStatusCode.NotImplemented, allow: [], content);
+    }
+
+    /// <summary>A body whose size is not known up front, as a chunked request has: it sends no <c>Content-Length</c>.</summary>
+    private sealed class UnknownLengthContent(byte[] bytes) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            stream.WriteAsync(bytes, TestContext.Current.CancellationToken).AsTask();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
     [Fact]
     public async Task RootFhirJsonPost_IsRefused_EvenWhenTheBodyIsNotABundle()
     {
