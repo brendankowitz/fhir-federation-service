@@ -134,10 +134,10 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base
 In the observed runs, the first read east's `Patient/dup` and the second read west's, and both exited 0. When
 `given=Gus` was run with `--read direct` and only east was listed, the search returned the west match and the summary
 as usual, then the sample refused the direct read with exit code 5 and sent no read request to west. The same query with
-`--read alternate` still succeeded through the authorized gateway. Exit code 5 means the read was refused before any
-read request was sent: the match's link was outside the allowed scope, or, for `--read alternate`, the match had no
-alternate link (for example, proxy reads are off). Exit code 4 is a federation or HTTP error. See the sample's [exit
-codes](../../samples/Ignixa.Federation.SampleClient/README.md#exit-codes).
+`--read alternate` still succeeded through the authorized gateway. Exit code 5 means a link was refused before it was
+requested: a `next` link or the match's read link was outside the allowed scope, or, for `--read alternate`, the match
+had no alternate link (for example, proxy reads are off). Exit code 4 is a federation or HTTP error. See the sample's
+[exit codes](../../samples/Ignixa.Federation.SampleClient/README.md#exit-codes).
 
 ### Status
 
