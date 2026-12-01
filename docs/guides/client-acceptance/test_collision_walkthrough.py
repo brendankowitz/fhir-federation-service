@@ -352,7 +352,7 @@ class ParseArgumentsTests(unittest.TestCase):
         ]
         for option, argv in cases:
             with self.subTest(option=option, argv=argv):
-                self.assertIn(option, self.usage_error(*argv))
+                self.assertIn(f"argument {option}:", self.usage_error(*argv))
 
     def test_main_rejects_bad_base_before_building(self):
         stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
