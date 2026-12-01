@@ -917,8 +917,7 @@ internal sealed class PrimarySearch
     }
 
     /// <summary>
-    /// Links a complete page's successor from its encoded snapshot, if any, and materializes the searchset within the
-    /// successor's deadline.
+    /// Stages a complete searchset before issuing its successor, then links it within the successor's deadline.
     /// </summary>
     private async Task<IResult> RespondAsync(
         ResourceType type,
@@ -930,6 +929,21 @@ internal sealed class PrimarySearch
         StagedIncludes staged,
         RequestBudget budget)
     {
+        SearchsetResponse.Staged page;
+        try
+        {
+            page = SearchsetResponse.Stage(_registry, SelfLink(type, search.RawQuery), matches, staged.Includes, staged.Outcomes,
+                Reads.AlternateBase, Reads.Serves);
+        }
+        catch (SearchsetEntryException ex) when (_registry.TryGetById(ex.Key.Shard, out ShardDescriptor? shard))
+        {
+            return SearchOutcome.Error(StatusCodes.Status502BadGateway, "exception", $"Shard {shard.Alias.Value} returned a resource the federation cannot serve.");
+        }
+        catch (ArgumentException)
+        {
+            return SearchOutcome.Error(StatusCodes.Status502BadGateway, "exception", "A shard returned a resource the federation cannot serve.");
+        }
+
         Uri? next = null;
         long? nextDeadlineTicks = null;
         if (snapshot is not null)
@@ -995,20 +1009,7 @@ internal sealed class PrimarySearch
             }
         }
 
-        IResult response;
-        try
-        {
-            response = SearchsetResponse.Create(_registry, SelfLink(type, search.RawQuery), matches, staged.Includes, staged.Outcomes, next, Reads.AlternateBase, Reads.Serves, total: null);
-        }
-        catch (SearchsetEntryException ex) when (_registry.TryGetById(ex.Key.Shard, out ShardDescriptor? shard))
-        {
-            return SearchOutcome.Error(StatusCodes.Status502BadGateway, "exception", $"Shard {shard.Alias.Value} returned a resource the federation cannot serve.");
-        }
-        catch (ArgumentException)
-        {
-            return SearchOutcome.Error(StatusCodes.Status502BadGateway, "exception", "A shard returned a resource the federation cannot serve.");
-        }
-
+        IResult response = page.Complete(next);
         if (nextDeadlineTicks is long deadline && _time.GetUtcNow().UtcTicks >= deadline)
         {
             return SearchOutcome.Gone();

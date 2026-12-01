@@ -51,6 +51,9 @@ internal sealed class SortedShards : IShardClientFactory
     /// <summary>Extra opaque query text to exercise replay cursor size limits.</summary>
     public string CursorSuffix { get; set; } = string.Empty;
 
+    /// <summary>The owner whose otherwise usable entries carry an invalid resource representation.</summary>
+    public string? UnservableShard { get; set; }
+
     /// <summary>Gets or sets an unrelated internal error <see cref="CreateClient"/> throws instead of creating a client.</summary>
     public Func<Exception>? CreateFault { get; set; }
 
@@ -191,7 +194,7 @@ internal sealed class SortedShards : IShardClientFactory
             var entries = new List<ShardEntry>();
             foreach (Row row in all.Skip(offset).Take(count))
             {
-                byte[] json = Serialize(shard.Value, row);
+                byte[] json = shard.Value == script.UnservableShard ? "[]"u8.ToArray() : Serialize(shard.Value, row);
                 budget.OnResponseBytesConsumed(json.Length);
                 entries.Add(new ShardEntry(new ResourceKey(shard, type, ResourceId.Parse(row.Id)), null, row.LastUpdated, json));
             }

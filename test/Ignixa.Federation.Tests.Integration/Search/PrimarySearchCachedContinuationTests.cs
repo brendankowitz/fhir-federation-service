@@ -226,6 +226,53 @@ public sealed class PrimarySearchCachedContinuationTests
     }
 
     [Fact]
+    public async Task UnservablePage_DoesNotWriteASuccessorOrShortenItsCachedPredecessor()
+    {
+        using var rig = new Rig();
+        string next = await rig.ComponentLinkAsync();
+        string key = rig.Store.Written.Single();
+        DateTimeOffset? originalExpiry = rig.Store.ExpiryOf(key);
+        using var host = rig.Start();
+        rig.Shards.UnservableShard = "east";
+
+        SearchResult result = await host.FollowAsync(next);
+
+        AssertOutcome(result, HttpStatusCode.BadGateway, "exception");
+        result.Body.ShouldContain("Shard k7q2 returned a resource the federation cannot serve.");
+        rig.Store.Shortens.ShouldBe(0);
+        rig.Store.Sets.ShouldBe(1);
+        rig.Store.Written.ShouldBe([key]);
+        rig.Store.ExpiryOf(key).ShouldBe(originalExpiry);
+    }
+
+    [Fact]
+    public async Task EnvelopeOverTheCachedLimit_WithFittingSnapshot_Is500WithCacheAnd503WithoutIt()
+    {
+        using var rig = new Rig();
+        const string query = "_count=3";
+        const int cap = ContinuationTokenService.DefaultMaxCachedPlaintextBytes;
+        rig.Shards.CursorSuffix = "&pad=";
+        RedeemedContinuation measured = await rig.MeasureAsync(false, query);
+        SearchContinuationFrame.TryRead(measured.Snapshot.AsSpan(), out SearchContinuationFrame? frame)
+            .ShouldBe(UnsortedSnapshotOutcome.Success);
+        // The suffix appears once in the saved replay cursor. ASCII padding adds one byte per character to its
+        // length-prefixed field, without changing the frame header or dependency bytes.
+        int padding = cap - 1 - frame!.Snapshot.Length;
+        (frame.Snapshot.Length + padding).ShouldBe(cap - 1);
+        (EnvelopeBytes(measured) + padding).ShouldBeGreaterThan(cap);
+        rig.Shards.CursorSuffix += new string('a', padding);
+        using var cached = rig.Start();
+        using var legacy = rig.Start(registerCache: false);
+
+        SearchResult withCache = await InitialAsync(cached, false, query);
+        SearchResult withoutCache = await InitialAsync(legacy, false, query);
+
+        AssertOutcome(withCache, HttpStatusCode.InternalServerError, "exception");
+        AssertOutcome(withoutCache, HttpStatusCode.ServiceUnavailable, "transient");
+        rig.Store.Sets.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task SnapshotOverTheCachedLimit_WithholdsTheWholePageWithoutAStoreWrite()
     {
         using var rig = new Rig();
