@@ -777,6 +777,12 @@ internal sealed class PrimarySearch
         // The stored query still requests its total, so each continued page counts again; no total is carried in the token.
         if (plan.IncludeTotal)
         {
+            // The recount must not start for an owner input the executor would then refuse, so that drift is 410 before any client.
+            if (!OwnerStillAccepts(snapshot.Continuation, prepared.Streams))
+            {
+                return SearchOutcome.Gone();
+            }
+
             return await ExecuteTotalledAsync(plan, binding, prepared, predecessor, snapshot.Continuation, budget);
         }
 
@@ -958,6 +964,23 @@ internal sealed class PrimarySearch
         }
 
         return true;
+    }
+
+    /// <summary>Whether the saved unsorted owner input is still one its owner's current profile accepts, as <see cref="OwnersStillAccept"/> decides for a sorted one.</summary>
+    /// <remarks>
+    /// A saved first request must be within the owner's maximum count, and a saved cursor must be redeemed the way the owner now
+    /// redeems cursors of its stream's method; the executor refuses anything else with an argument fault.
+    /// </remarks>
+    private bool OwnerStillAccepts(UnsortedContinuation saved, IReadOnlyList<ShardSearchRequest> streams)
+    {
+        if (!_registry.TryGetById(saved.Shard, out ShardDescriptor? shard)
+            || streams.FirstOrDefault(stream => stream.Shard == saved.Shard) is not { } stream)
+        {
+            return false;
+        }
+
+        return !((saved.Search is { } search && search.PageSize > shard.Profile.MaxCount)
+            || (saved.Cursor is { } cursor && cursor.Redemption != shard.Profile.RedemptionFor(stream.Method)));
     }
 
     /// <summary>Merges the owners' sorted streams into one page, links its successor, and materializes the response.</summary>

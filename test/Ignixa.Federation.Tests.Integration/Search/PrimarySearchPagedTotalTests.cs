@@ -77,8 +77,7 @@ public sealed class PrimarySearchPagedTotalTests
 
         SearchResult result = await host.GetAsync("/Patient?name=Orchid&_count=1&_total=accurate");
 
-        ((int)result.StatusCode).ShouldBeGreaterThanOrEqualTo(400, result.Body);
-        AssertNoPartialPage(result);
+        AssertFailure(result, HttpStatusCode.BadGateway, "exception");
         westAnsweredWithoutATotal.ShouldBeTrue("the west owner's count, which carries no total, must be what fails the request");
     }
 
@@ -185,6 +184,59 @@ public sealed class PrimarySearchPagedTotalTests
         last.Entries.Select(e => e.FullUrl).ShouldBe([SearchWorld.WestDupUrl]);
         last.Link("next").ShouldBeNull();
         last.Json.GetProperty("total").GetInt32().ShouldBe(10);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PostOriginContinuation_WhoseOwnerNoLongerRedeemsItsSavedCursor_IsGoneBeforeAnyCount(bool ownerProfileDrifted)
+    {
+        using var ring = new IsolatedKeyRing();
+
+        // Every Patient matches, so east still has a second match after a one-entry page: its page leaves a real saved cursor.
+        Action<SearchHostSetup> everyPatientMatches = setup =>
+        {
+            setup.Protection = ring.CreateProvider();
+            setup.Shards.Matches = (_, _) => true;
+        };
+        using var issuer = StartHost(everyPatientMatches);
+
+        SearchResult first = await issuer.PostFormAsync("/Patient/_search", "name=Orchid&_count=1&_total=accurate");
+
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        first.Json.GetProperty("total").GetInt32().ShouldBe(ExpectedTotal);
+        first.Entries.Select(e => e.FullUrl).ShouldBe([SearchWorld.EastDupUrl]);
+        string next = first.Link("next").ShouldNotBeNull();
+        issuer.Shards.Calls.ShouldContain(c => c.Shard == "east" && c.Method == ShardSearchMethod.PostSearch && c.PageSize > 0);
+
+        // The same profile name and registry revision, still POST-capable, still certified; only how east redeems the cursors
+        // of its POST streams changed in place, so the FollowGet cursor saved above is no longer one east accepts.
+        using var redeemer = StartHost(setup =>
+        {
+            everyPatientMatches(setup);
+            if (ownerProfileDrifted)
+            {
+                var drifted = new BackendProfile(SearchWorld.PostCapable.Name, SupportsPostSearch: true, 100, NextLinkRedemption.RepostToSearch, null);
+                setup.Capabilities = SearchWorld.Capabilities(
+                    exactCountShapes: ["Patient?name"], registry: SearchWorld.ReverseRegistry(extraWitnessShard: false, drifted));
+            }
+        });
+
+        SearchResult followed = await redeemer.FollowAsync(next);
+
+        if (ownerProfileDrifted)
+        {
+            AssertFailure(followed, HttpStatusCode.Gone, "not-found");
+            redeemer.Shards.Views.ShouldBeEmpty();
+            redeemer.Shards.Calls.ShouldBeEmpty();
+            return;
+        }
+
+        followed.StatusCode.ShouldBe(HttpStatusCode.OK, followed.Body);
+        followed.Entries.Select(e => e.FullUrl).ShouldBe(["https://fhir-east.example.org/Patient/east-only"]);
+        followed.Json.GetProperty("total").GetInt32().ShouldBe(ExpectedTotal);
+        redeemer.Shards.Calls.Count(c => c.PageSize == 0 && c.Target == null).ShouldBe(2, "one fresh count per owner");
+        redeemer.Shards.Calls.ShouldContain(c => c.Shard == "east" && c.Target != null);
     }
 
     [Fact]
