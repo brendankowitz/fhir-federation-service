@@ -49,7 +49,7 @@ placeholders; substitute your own gateway and owners.
 See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).
 
 ```powershell
-$env:FEDERATION_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Federation token')).Password   # optional; omit for anonymous
+$env:FEDERATION_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Federation token')).Password   # the gateway refuses anonymous search (401)
 dotnet run --project samples/Ignixa.Federation.SampleClient -- `
     --base https://fed.example/fhir/ --type Patient --param _id=dup --param _count=1 --max-pages 3
 ```
