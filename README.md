@@ -21,7 +21,7 @@
 
 ## Overview
 
-Ignixa Federation is being built to present N FHIR R4 servers, called shards, as one read-only search endpoint. A configured host can fan out supported searches, merge the answers, and return a `searchset` Bundle with paging links. The merged API uses the Core planner and unsorted executor; not every Core execution stage is wired into HTTP.
+Ignixa Federation is being built to present N FHIR R4 servers, called shards, as one read-only search endpoint. A configured host can fan out supported searches, merge the answers, and return a `searchset` Bundle with paging links. The merged API uses the Core planner and the unsorted and sorted executors; not every Core execution stage is wired into HTTP.
 
 Large datasets outgrow a single FHIR server and its single write primary. Splitting the data across servers fixes the storage limit but leaves every client to query each server and combine the results. The federation does that work once, in one place, with defined behaviour for paging, ordering, and failure.
 

@@ -40,7 +40,7 @@ The gateway does not validate a proxy's limits, an extra public base-path prefix
 
 ## Where Redis fits (and where it does not)
 
-The [design][spec] describes spilling large snapshots to a distributed store. There **is** a tested token service and a native Redis adapter. The public route, however, constructs `ContinuationProtector` and `UnsortedSnapshotCodec` directly; it does not issue or redeem the service's `r1.` references. There is no Redis connection setting to turn HTTP spillover on. Do not diagnose an oversized-link 503 by restarting Redis or assume Redis is an inline paging readiness dependency. [Route construction and issuance][route] · [host registration][host] · [cached token service][cached].
+The [design][spec] describes spilling large snapshots to a distributed store. There **is** a tested token service and a native Redis adapter. The public route, however, constructs `ContinuationProtector`, `UnsortedSnapshotCodec` and `SortedSnapshotCodec` directly; it does not issue or redeem the service's `r1.` references. There is no Redis connection setting to turn HTTP spillover on. Do not diagnose an oversized-link 503 by restarting Redis or assume Redis is an inline paging readiness dependency. [Route construction and issuance][route] · [host registration][host] · [cached token service][cached].
 
 For teams evaluating a separate host integration, the component contract differs from inline paging:
 
