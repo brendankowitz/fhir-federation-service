@@ -103,7 +103,6 @@ internal sealed class PrimarySearch
     private readonly SearchPlanner _planner;
     private readonly ContinuationProtector _protector;
     private readonly ContinuationTokenService? _continuations;
-    private readonly int _maxInlineTokenBytes;
     private readonly UnsortedSnapshotCodec _codec;
     private readonly SortedSnapshotCodec _sortedCodec;
     private readonly IShardClientFactory _clients;
@@ -150,9 +149,8 @@ internal sealed class PrimarySearch
         _timeouts = options.Timeouts;
         _planner = new SearchPlanner(capabilities, options.ChainResolution, options.Limits);
         _protector = new ContinuationProtector(protection, options.Tokens, time);
-        _maxInlineTokenBytes = options.Tokens.MaxInlineTokenBytes;
         _continuations = continuationCache is null ? null : new ContinuationTokenService(protection, options.Tokens, time, continuationCache);
-        int snapshotLimit = _continuations is null ? _maxInlineTokenBytes : ContinuationTokenService.DefaultMaxCachedPlaintextBytes;
+        int snapshotLimit = _continuations is null ? options.Tokens.MaxInlineTokenBytes : ContinuationTokenService.DefaultMaxCachedPlaintextBytes;
         _codec = new UnsortedSnapshotCodec(snapshotLimit, _registry);
         _sortedCodec = new SortedSnapshotCodec(snapshotLimit, _registry);
         _clients = clients;
@@ -974,18 +972,11 @@ internal sealed class PrimarySearch
                     return SnapshotTooLarge();
                 }
 
-                // The service writes before returning the reference. Require its entire reference-size allowance to
-                // fit ingress before calling it for an envelope that cannot go inline.
-                if (envelopeBytes > _maxInlineTokenBytes
-                    && !FitsIngress(ContinuationLink(type, new string('A', ContinuationTokenService.MaxReferenceLength))))
-                {
-                    return NextTooLarge();
-                }
-
                 byte[] bytes = frame.ToArray();
+                bool AdmitToken(string candidate) => FitsIngress(ContinuationLink(type, candidate));
                 ContinuationIssuance issue = predecessor is null
-                    ? await _continuations.IssueAsync(binding, dependencies, bytes, budget.Token)
-                    : await _continuations.IssueSuccessorAsync(predecessor, bytes, budget.Token);
+                    ? await _continuations.IssueAsync(binding, dependencies, bytes, budget.Token, AdmitToken)
+                    : await _continuations.IssueSuccessorAsync(predecessor, bytes, budget.Token, AdmitToken);
                 budget.Checkpoint();
                 if (!issue.IsIssued)
                 {
@@ -994,6 +985,7 @@ internal sealed class PrimarySearch
                         ContinuationIssuanceOutcome.TooLarge => SnapshotTooLarge(),
                         ContinuationIssuanceOutcome.Gone => SearchOutcome.Gone(),
                         ContinuationIssuanceOutcome.StoreUnavailable => ContinuationStoreUnavailable(),
+                        ContinuationIssuanceOutcome.TokenRejected => NextTooLarge(),
                         _ => throw new InvalidOperationException("Unhandled continuation issuance outcome."),
                     };
                 }

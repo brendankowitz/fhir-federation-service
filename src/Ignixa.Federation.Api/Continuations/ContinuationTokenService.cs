@@ -143,8 +143,12 @@ internal sealed class ContinuationTokenService
     /// <param name="dependencies">Exactly the shards the streams read and the definitions the query resolved, with their planned revisions.</param>
     /// <param name="snapshot">Trusted internal plan and replay bytes.</param>
     /// <param name="cancellationToken">Cancels the store write; cancellation propagates.</param>
+    /// <param name="admitToken">
+    /// Optional pure check of the actual selected token before any store mutation. A refusal does not try another format.
+    /// </param>
     /// <returns>
     /// The token; <see cref="ContinuationIssuanceOutcome.TooLarge"/> over the cached limit;
+    /// <see cref="ContinuationIssuanceOutcome.TokenRejected"/> when the caller refused the token;
     /// <see cref="ContinuationIssuanceOutcome.Gone"/> when no deadline after now is representable; or
     /// <see cref="ContinuationIssuanceOutcome.StoreUnavailable"/> when the write failed or its outcome is unknown.
     /// </returns>
@@ -152,16 +156,17 @@ internal sealed class ContinuationTokenService
         ContinuationBinding caller,
         ContinuationDependencySet dependencies,
         ReadOnlyMemory<byte> snapshot,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, bool>? admitToken = null)
     {
         ContinuationIssue inline = _inline.Issue(caller, dependencies, snapshot.Span);
         if (!inline.NeedsCachedReference)
         {
-            return ContinuationIssuance.Issued(inline.InlineToken, inline.DeadlineTicks);
+            return AdmitInline(inline.InlineToken, inline.DeadlineTicks, admitToken);
         }
 
         long now = _time.GetUtcNow().UtcTicks;
-        return await IssueCachedAsync(now, now, SaturatingAdd(now, _absoluteTicks), caller, dependencies, snapshot, cancellationToken)
+        return await IssueCachedAsync(now, now, SaturatingAdd(now, _absoluteTicks), caller, dependencies, snapshot, admitToken, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -173,8 +178,13 @@ internal sealed class ContinuationTokenService
     /// <param name="predecessor">The redeemed continuation the next page was produced from.</param>
     /// <param name="snapshot">Trusted internal plan and replay bytes for the next page.</param>
     /// <param name="cancellationToken">Cancels until the successor is durable; cancellation propagates.</param>
+    /// <param name="admitToken">
+    /// Optional pure check of the actual successor before writing it or shortening the predecessor. A refusal does not try
+    /// another format or change the predecessor's expiry.
+    /// </param>
     /// <returns>
     /// The successor; <see cref="ContinuationIssuanceOutcome.TooLarge"/> over the cached limit;
+    /// <see cref="ContinuationIssuanceOutcome.TokenRejected"/> when the caller refused the token;
     /// <see cref="ContinuationIssuanceOutcome.Gone"/> when the predecessor is no longer live or the successor expires
     /// during the store operations; or <see cref="ContinuationIssuanceOutcome.StoreUnavailable"/> when a write or
     /// shortening failed or its outcome is unknown. An unpublished successor entry expires at its own deadline.
@@ -182,7 +192,8 @@ internal sealed class ContinuationTokenService
     public async Task<ContinuationIssuance> IssueSuccessorAsync(
         RedeemedContinuation predecessor,
         ReadOnlyMemory<byte> snapshot,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, bool>? admitToken = null)
     {
         ArgumentNullException.ThrowIfNull(predecessor);
 
@@ -198,18 +209,14 @@ internal sealed class ContinuationTokenService
             // As for inline successors, a clock behind the chain start yields a not-yet-valid token, never a malformed one.
             long now = Math.Max(_time.GetUtcNow().UtcTicks, predecessor.ChainIssuedTicks);
             successor = await IssueCachedAsync(predecessor.ChainIssuedTicks, now, predecessor.ChainDeadlineTicks, predecessor.Binding,
-                predecessor.Dependencies, snapshot, cancellationToken).ConfigureAwait(false);
-            if (!successor.IsIssued)
-            {
-                return successor;
-            }
+                predecessor.Dependencies, snapshot, admitToken, cancellationToken).ConfigureAwait(false);
         }
         else
         {
-            successor = ContinuationIssuance.Issued(inline.InlineToken, inline.DeadlineTicks);
+            successor = AdmitInline(inline.InlineToken, inline.DeadlineTicks, admitToken);
         }
 
-        if (predecessor.CacheKey is null)
+        if (!successor.IsIssued || predecessor.CacheKey is null)
         {
             return successor;
         }
@@ -233,6 +240,9 @@ internal sealed class ContinuationTokenService
         return live && _time.GetUtcNow().UtcTicks < successor.DeadlineTicks ? successor
             : ContinuationIssuance.Gone;
     }
+
+    private static ContinuationIssuance AdmitInline(string token, long deadlineTicks, Func<string, bool>? admitToken) =>
+        admitToken?.Invoke(token) == false ? ContinuationIssuance.TokenRejected : ContinuationIssuance.Issued(token, deadlineTicks);
 
     /// <summary>Redeems a presented inline token or cached reference for a caller.</summary>
     /// <param name="token">The presented token, or <see langword="null"/> when none was presented.</param>
@@ -301,6 +311,7 @@ internal sealed class ContinuationTokenService
         ContinuationBinding binding,
         ContinuationDependencySet dependencies,
         ReadOnlyMemory<byte> snapshot,
+        Func<string, bool>? admitToken,
         CancellationToken cancellationToken)
     {
         ContinuationIssuance? refusal = Prepare(chainIssuedTicks, issuedTicks, chainDeadlineTicks, binding, dependencies, snapshot.Span, out Entry? entry);
@@ -311,6 +322,11 @@ internal sealed class ContinuationTokenService
 
         Debug.Assert(entry is not null, "A prepared issue yields its entry.");
         cancellationToken.ThrowIfCancellationRequested();
+        if (admitToken?.Invoke(entry.Reference) == false)
+        {
+            return ContinuationIssuance.TokenRejected;
+        }
+
         var options = new DistributedCacheEntryOptions { AbsoluteExpiration = entry.Expiry };
         (bool available, bool stored) = await CallStoreAsync(
             async t =>

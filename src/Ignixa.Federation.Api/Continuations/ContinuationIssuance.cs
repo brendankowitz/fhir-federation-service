@@ -17,6 +17,9 @@ internal sealed class ContinuationIssuance
     /// <summary>The refusal for an unavailable store or an unknown store outcome.</summary>
     internal static readonly ContinuationIssuance StoreUnavailable = new(ContinuationIssuanceOutcome.StoreUnavailable, null, 0);
 
+    /// <summary>The caller refused the selected token before any store mutation.</summary>
+    internal static readonly ContinuationIssuance TokenRejected = new(ContinuationIssuanceOutcome.TokenRejected, null, 0);
+
     private ContinuationIssuance(ContinuationIssuanceOutcome outcome, string? token, long deadlineTicks)
     {
         Outcome = outcome;

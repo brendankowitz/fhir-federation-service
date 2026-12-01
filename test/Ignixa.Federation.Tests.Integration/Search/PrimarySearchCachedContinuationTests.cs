@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
@@ -225,6 +226,71 @@ public sealed class PrimarySearchCachedContinuationTests
         rig.Store.Sets.ShouldBe(0);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task CachedReference_UsesItsActualRequestLineSizeBeforeWriting(int bytesOver)
+    {
+        using var rig = new Rig();
+        int lineLimit = RequestLineBytes(await rig.ComponentLinkAsync()) - bytesOver;
+        using var host = rig.Start(maxRequestLine: lineLimit);
+
+        SearchResult result = await InitialAsync(host, true, Query(false, LargeSnapshot));
+
+        if (bytesOver == 0)
+        {
+            result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+            string next = result.Link("next").ShouldNotBeNull();
+            IsReference(next).ShouldBeTrue();
+            RequestLineBytes(next).ShouldBe(lineLimit);
+            rig.Store.Sets.ShouldBe(2); // measurement and actual issue
+            using var peer = rig.Start(maxRequestLine: lineLimit);
+            (await peer.FollowAsync(next)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        else
+        {
+            AssertOutcome(result, HttpStatusCode.ServiceUnavailable, "transient");
+            rig.Store.Sets.ShouldBe(1); // measurement only
+        }
+    }
+
+    [Fact]
+    public async Task UnlinkableInlineSuccessor_DoesNotShortenCachedPredecessorOrFallBackToCache()
+    {
+        using var rig = new Rig();
+        const int inline = 5800;
+        int lineBytes;
+        using (var measure = rig.Start(inline: inline, registerCache: false))
+        {
+            SearchResult initial = await InitialAsync(measure, false, Query(false, LargeSnapshot));
+            initial.StatusCode.ShouldBe(HttpStatusCode.OK, initial.Body);
+            SearchResult second = await measure.FollowAsync(initial.Link("next").ShouldNotBeNull());
+            second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
+            lineBytes = RequestLineBytes(second.Link("next").ShouldNotBeNull());
+        }
+
+        string original = await rig.ComponentLinkAsync();
+        string key = rig.Store.Written.Single();
+        DateTimeOffset? originalExpiry = rig.Store.ExpiryOf(key);
+        using var tooShort = rig.Start(inline: inline, maxRequestLine: lineBytes - 1);
+        using var exact = rig.Start(inline: inline, maxRequestLine: lineBytes);
+
+        AssertOutcome(await tooShort.FollowAsync(original), HttpStatusCode.ServiceUnavailable, "transient");
+        rig.Store.Sets.ShouldBe(1);
+        rig.Store.Shortens.ShouldBe(0);
+        rig.Store.ExpiryOf(key).ShouldBe(originalExpiry);
+
+        rig.Clock.Now += TimeSpan.FromSeconds(61);
+        SearchResult retry = await exact.FollowAsync(original);
+        retry.StatusCode.ShouldBe(HttpStatusCode.OK, retry.Body);
+        string next = retry.Link("next").ShouldNotBeNull();
+        IsReference(next).ShouldBeFalse();
+        RequestLineBytes(next).ShouldBe(lineBytes);
+        rig.Store.Sets.ShouldBe(1);
+        rig.Store.Shortens.ShouldBe(1);
+        rig.Store.ExpiryOf(key).ShouldBe(rig.Clock.Now.AddMinutes(1));
+    }
+
     [Fact]
     public async Task UnservablePage_DoesNotWriteASuccessorOrShortenItsCachedPredecessor()
     {
@@ -331,6 +397,9 @@ public sealed class PrimarySearchCachedContinuationTests
 
     private static bool IsReference(string link) =>
         new Uri(link).Query.StartsWith("?ct=r1.", StringComparison.Ordinal);
+
+    private static int RequestLineBytes(string link) =>
+        Encoding.UTF8.GetByteCount($"GET {new Uri(link).PathAndQuery} HTTP/1.1\r\n");
 
     private static string Query(bool sorted, int padding) =>
         (sorted ? "_sort=_lastUpdated&" : string.Empty) + "_count=3&name=" + new string('a', padding);
