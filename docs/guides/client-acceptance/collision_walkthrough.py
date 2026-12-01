@@ -114,7 +114,11 @@ def _host_is_canonical(parts) -> bool:
     host = parts.hostname  # lowercased, brackets removed
     if parts.netloc.startswith("["):
         try:
-            return ipaddress.IPv6Address(host).compressed == host
+            address = ipaddress.IPv6Address(host)
+            # .NET prints IPv4-compatible, IPv4-mapped and SIIT IPv6 addresses with a dotted IPv4 tail.
+            if int(address) >> 32 in (0, 0xFFFF, 0xFFFF_0000) and int(address) > 1:
+                return False
+            return address.compressed == host
         except ValueError:
             return False
     labels = host.removesuffix(".").split(".")  # a single trailing dot is kept by .NET

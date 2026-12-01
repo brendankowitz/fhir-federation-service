@@ -221,8 +221,9 @@ python -B docs/guides/client-acceptance/collision_walkthrough.py `
 A base must be an absolute `https` URL with no userinfo, query or fragment. The host and path must already be in the
 form .NET prints, because the sample prints URLs through .NET's `Uri`, which rewrites some spellings. The driver adds a
 missing trailing `/` but otherwise passes a base to the sample as given; scheme and host case and port 443 are
-normalised only when it compares URLs. The host must be ASCII with no empty labels, and an IP literal must be in its
-canonical form (dotted-decimal IPv4 or compressed IPv6 in brackets). The path may use only
+normalised only when it compares URLs. The host must be ASCII with no empty labels (a single trailing dot is allowed),
+and an IP literal must be in its canonical form (dotted-decimal IPv4, or compressed IPv6 in brackets without an
+embedded IPv4 part). The path may use only
 `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ /`, with no `.` or `..` segment: no percent-encoding, backslashes,
 spaces or non-ASCII characters. Any other spelling, such as `https://fed.example/gateway/../fhir/`, is a usage error
 (exit 2) before anything is built.
