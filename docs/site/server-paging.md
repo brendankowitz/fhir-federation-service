@@ -6,7 +6,7 @@ sidebar_position: 10
 
 # Paging and continuations
 
-**The stock executable still issues only inline next links.** The same HTTP search route can issue and redeem cache-backed references when its internal host composition supplies a continuation store. For cached links, replicas need the same Data Protection keys, a compatible search configuration **and** access to the same store. If the gateway cannot issue a required next link, it fails the whole page rather than returning a successful Bundle without `next`. [HTTP implementation][route] · [host registration][host] · [cached HTTP tests][cached-http].
+**Stock paging is inline by default; Redis is opt-in.** With Redis configured, the same search route can issue a short reference when the replay state outgrows the inline budget. If the gateway cannot issue a required next link, it fails the whole page rather than returning a successful Bundle without `next`. [HTTP implementation][route] · [Redis registration][stock-redis] · [cached HTTP tests][cached-http].
 
 ## Follow a page, not a shard cursor
 
@@ -40,12 +40,41 @@ For example, if the first inline link is issued at 10:00 UTC, it expires at 10:1
 
 The gateway does not validate a proxy's limits, an extra public base-path prefix, or HTTP/2 header limits. For sizing, follow a returned next link through the **actual ingress**, using the deployed protocol, longest public base path and realistic chain rewrites. A 2,100-byte plaintext envelope misses the default **inline** limit before encryption, regardless of how few matches the client asked for. Narrow the original search or its resolved key set first. If you raise the inline limit, verify the complete next GET on every hop; increasing it alone cannot raise a proxy's request-line ceiling. See [Limits and budgets](limits.md) and [Configuration binding](binding.md). [Size decision][protector] · [link and ingress checks][route].
 
-## Where Redis fits (and where it does not)
+<a id="where-redis-fits-and-where-it-does-not"></a>
 
-- **Stock setup:** The stock executable, including `PrototypeCatalog`, neither registers a continuation store nor checks one in `/health/ready`. There is no public Redis configuration for paging. The store contract and Redis adapter are internal, not a public extension point or a setup recipe. Installing Redis alone changes nothing. [Host registration][host] · [route composition][route] · [Redis adapter and provider validation][redis-tests].
-- **Format choice:** With a store supplied by the internal composition, the route still issues inline links when the plaintext envelope fits the inline budget. When it exceeds that budget, the route can protect a reference (`r1.`) to a separately protected envelope in the shared store. The cached plaintext envelope ceiling is **256 KiB**. The resulting URL must still fit the gateway's limits: an inline link rejected for URL length is **not** retried as a cached reference. [Token service][cached] · [cached issuance tests][cache-tests] · [cached HTTP tests][cached-http].
+## Configure stock Redis paging
+
+Omit `Federation:Continuations:Redis` for inline-only paging: no store or Redis readiness check is registered. To opt in on a configured search host, merge the following settings into its configuration and have your secret manager inject `FEDERATION_PAGING_REDIS_PASSWORD` into the gateway process environment:
+
+```json
+{
+  "Federation": {
+    "Continuations": {
+      "Redis": {
+        "Host": "paging.internal.example",
+        "Port": 6380,
+        "PasswordEnvironmentVariable": "FEDERATION_PAGING_REDIS_PASSWORD"
+      }
+    }
+  }
+}
+```
+
+These are the only accepted keys in the section. Set `Host` to one DNS name or IP address, not a connection string. `Port` is optional (default **6380**). `PasswordEnvironmentVariable` is the **name** of a variable containing a nonblank credential, not the credential itself. The gateway captures the settings and credential at startup: to rotate, update the injected secret and restart each replica with the new environment. Check readiness on each before routing traffic to it. Do not print the environment to verify rotation. [Startup binding][stock-redis].
+
+Use a password-authenticated **Redis 7+ standalone, unreplicated primary**. The gateway connects over TLS; its host name must match the server certificate and the gateway must trust the chain. Store operations use database 0 and scripts that check server version and replication state on the server executing the operation. Cluster, Sentinel, replicas and failover are not supported topologies. [TLS connection][redis-tls] · [server checks][redis-guard] · [adapter constraints][redis-tests].
+
+- **Format choice:** Even with Redis enabled, the route issues inline links when the plaintext envelope fits the inline budget. When it exceeds that budget, the route can protect a reference (`r1.`) to a separately protected envelope in the shared store. The cached plaintext envelope ceiling is **256 KiB**. The resulting URL must still fit the gateway's limits: an inline link rejected for URL length is **not** retried as a cached reference. [Token service][cached] · [cached issuance tests][cache-tests] · [cached HTTP tests][cached-http].
 - **Replica compatibility:** A cache-enabled replica can redeem compatible inline tokens without consulting the store. A receiver on an older binary without cached-reference support, or a current receiver without a store registered, rejects a reference with **400 `invalid`** before calling any owner, even with the right keys. A cache-enabled receiver with the right keys but a different, empty store gets a miss (**410**), not a format error. Before issuing references, verify that every receiver on the public base can redeem them using the same store and keys. See [Deployment and replicas](deployment.md). [HTTP dispatcher][route] · [cached HTTP tests][cached-http].
 - **Retry grace:** Reading a link never refreshes its lifetime. When a cached predecessor yields a servable page with an accepted successor link, the gateway shortens the predecessor's remaining store TTL to **at most 60 seconds**. This applies whether the successor is inline or cached; a cached successor must be stored first. A terminal page, an unservable page, or a rejected successor URL does not shorten the predecessor. The grace allows a prompt retry after a lost response, not a guaranteed minute: shortening never extends or recreates an entry, and the original token deadline still applies. An inline predecessor is not shortened. [Cached successor tests][successors] · [cached HTTP tests][cached-http].
+
+### Prove cached replay across replicas
+
+1. Use a private test pool with the same public base and ingress path handling, shared Data Protection ring, compatible search configuration and **the same Redis store on every receiver**. Use only synthetic records and suppress URL, query, header and body logging throughout the smoke test.
+2. Pin a first-page GET to A. Use an admitted multi-shard search with more matches than fit on one page and enough replay streams to exceed the inline budget. In the client, parse the Bundle's `next` URL **in memory** and assert that its `ct` value starts with `r1.`. Record only pass/fail. A successful page with an inline link does not exercise Redis: increase the synthetic fan-out and repeat. Obtain a second confirmed reference from a form `POST …/_search` on A.
+3. Stop A. Route each unchanged next URL to B through the test ingress, using an authenticated **GET** with the same caller in both cases. Assert a 200 Bundle with the expected next synthetic matches, not a repeat of page one. Record replica labels, status and assertion results only; never record a link, token, payload or secret.
+
+This check was observed with two gateways and 50 synthetic shards, including replay after the issuer exited. A separate outage/recovery observation saw readiness change with Redis availability. Neither observation establishes Redis durability or failover support.
 
 ## Triage a failed next GET
 
@@ -55,7 +84,7 @@ The gateway does not validate a proxy's limits, an extra public base-path prefix
 | **401 / 403** | Authenticate the request first. For 403, compare the caller binding and current read grants, including any witness types. Refreshing credentials is useful only if the caller still has the required identity and access. [Auth and grant checks][route] · [binding tests on the route][http-tests]. |
 | **410 `not-found`** | Restart the original search, not the failed next URL. Compare clocks and elapsed time, then check relevant revision/plan drift or a missing replay anchor. For cached links, check for a missing or evicted entry, including expiration after predecessor shortening. An unrelated definition change alone does not invalidate the link. Do not splice a restarted result set onto an old one as if they were a single snapshot. When the owners a sorted page needs fail differently, registry order, not timing, decides: the calls of one fetch batch are all joined and then examined in registry order, and the first unsuccessful slot decides, whether its call failed or its reply was invalid (a missing anchor is such a reply), regardless of which call finished first. A request-wide deadline that has passed (504) or a recorded budget breach (400) overrides those outcomes, whereas a fetch the page's allowance refuses is never sent and is just an unsuccessful slot, giving 400 only if it is the first one. No partial page is returned. A 410 on a sorted link is therefore final even if a later owner in that batch was also failing, while an owner's transport failure, timeout or open circuit (502, 504 or 503 naming that shard) may be retried with the same link while it remains valid. [HTTP replay tests][http-tests] · [cached HTTP tests][cached-http] · [sorted precedence tests][sorted-tests]. |
 | **503 `transient`: cannot link next page** | Without a store, the next state may exceed the inline limit. With or without a store, the resulting URL may fail the gateway's query or request-line check. Check the saved query size, rewrites and public path. There is no partial or successful last page. [Issuance and `NextTooLarge`][route]. |
-| **503 `transient`: continuation store unavailable** | On a cache-enabled deployment, check the store separately from host readiness and shard health. A failed or unconfirmed read, write or predecessor shortening is not a cache miss. An unchanged retry may work after recovery if the link is still valid; a failed response does not prove that the store made no change. [Token service][cached] · [cached HTTP tests][cached-http]. |
+| **503 `transient`: continuation store unavailable** | Check the `continuation-redis` readiness check and store access. A failed or unconfirmed read, write or predecessor shortening is not a cache miss. An unchanged retry may work after recovery if the link is still valid; a failed response does not prove that the store made no change. [Token service][cached] · [cached HTTP tests][cached-http]. |
 | **500 `exception`: continuation storage limit** | The required replay state exceeds the cache-enabled route's 256 KiB ceiling; the page is withheld. Narrow the original search or its rewrites; retrying the same request does not raise the ceiling. [Dispatcher][route] · [cached HTTP tests][cached-http]. |
 
 [route]: ../../src/Ignixa.Federation.Api/Search/PrimarySearch.cs
@@ -76,3 +105,6 @@ The gateway does not validate a proxy's limits, an extra public base-path prefix
 [cache-tests]: ../../test/Ignixa.Federation.Tests.Integration/Continuations/CachedContinuationIssuanceTests.cs
 [successors]: ../../test/Ignixa.Federation.Tests.Integration/Continuations/CachedContinuationSuccessorTests.cs
 [redis-tests]: ../../test/Ignixa.Federation.Tests.Integration/Continuations/RedisContinuationCache.md
+[stock-redis]: ../../src/Ignixa.Federation.Api/Continuations/StockRedisContinuations.cs
+[redis-tls]: ../../src/Ignixa.Federation.Api/Continuations/StockRedisTlsEndpoint.cs
+[redis-guard]: ../../src/Ignixa.Federation.Api/Continuations/StockRedisDatabase.cs
