@@ -41,7 +41,7 @@ namespace Ignixa.Federation.Api.Search;
 /// Ordinary count-only searches require exact shape proof and an explicit dialect for each shard. Count-only searches
 /// with admitted distributed reverse chains resolve witnesses and then count every owner's generated request through the
 /// same exact executor, within the remaining physical allowance. Ordinary unsorted paged <c>_revinclude</c> is staged by
-/// the optional <see cref="IRevIncludePageResolver"/> from exactly the emitted page; it does not combine with a chain, a
+/// the host's <see cref="IRevIncludePageResolver"/> from exactly the emitted page; it does not combine with a chain, a
 /// total, a count, a sort or <c>_include</c>. An ordinary paged search the planner certified for <c>_sort=_lastUpdated</c>
 /// or <c>_sort=-_lastUpdated</c> merges the owners' sorted streams through <see cref="SortedPageExecutor"/>; a sort does
 /// not combine with a chain, a total, a count, <c>_include</c> or <c>_revinclude</c>. Other chains, includes, sorts and
@@ -167,8 +167,9 @@ internal sealed class PrimarySearch
     /// to <see cref="CountDialect"/> for that view. A missing or invalid map disables count execution, including distributed
     /// reverse-chain counts. It also gates paged reverse-chain entry and continuation redemption: those paths only need the
     /// executor's explicit dialect map wired, to measure generated requests, and never execute counts.
-    /// Paged <c>_revinclude</c> additionally requires an explicitly registered <see cref="IRevIncludePageResolver"/>;
-    /// without one such a search is a valid but unsupported request.
+    /// Paged <c>_revinclude</c> additionally requires an <see cref="IRevIncludePageResolver"/>. The configured host binds
+    /// <see cref="RevIncludePageResolver"/> unless the host registers its own; without one such a search is a valid but
+    /// unsupported request.
     /// </remarks>
     /// <param name="services">The application services.</param>
     /// <param name="settings">The validated host settings.</param>

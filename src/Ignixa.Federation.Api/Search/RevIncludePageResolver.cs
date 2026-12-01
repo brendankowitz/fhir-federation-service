@@ -11,7 +11,7 @@ namespace Ignixa.Federation.Api.Search;
 /// Resolves the reverse includes of one emitted page with <see cref="RevIncludePageExecutor"/> (design spec §7.6), over the
 /// request's own client, registry and fit check. It holds no per-request state, so one instance serves concurrent requests.
 /// </summary>
-[SuppressMessage("Design", "CA1515:Consider making public types internal", Justification = "The host composition supplies the optional resolver.")]
+[SuppressMessage("Design", "CA1515:Consider making public types internal", Justification = "The host composition binds the resolver by default.")]
 public sealed class RevIncludePageResolver : IRevIncludePageResolver
 {
     private readonly IFederationSearchSpecification _specification;

@@ -1,11 +1,14 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Tests.Integration.Budgets;
+using Ignixa.Federation.Tests.Integration.Continuations;
+using Ignixa.Federation.Tests.Integration.Reads;
 using Ignixa.Specification.ValueSets.Normative;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
@@ -13,9 +16,10 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// The production <see cref="RevIncludePageResolver"/>, registered explicitly, behind the real HTTP pipeline. The scripted
-/// shards answer a source lookup with the Observations whose literal <c>subject</c> is one of the requested spellings, so an
-/// include appears only when the adapter asked the right shard for the right owner.
+/// The production <see cref="RevIncludePageResolver"/> as the configured host binds it by default, behind the real HTTP
+/// pipeline; no test here registers a resolver unless it overrides the default. The scripted shards answer a source lookup
+/// with the Observations whose literal <c>subject</c> is one of the requested spellings, so an include appears only when the
+/// adapter asked the right shard for the right owner.
 /// </summary>
 public sealed class RevIncludePageResolverTests
 {
@@ -143,6 +147,50 @@ public sealed class RevIncludePageResolverTests
         Lookups(host).ShouldBe([("east", ShardSearchMethod.PostSearch, "Patient/dup")]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APeerSharingTheKeysRedeemsTheNextPageThroughItsOwnDefaultBinding(bool post)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(s => s.Protection = ring.CreateProvider());
+        using SearchHost peer = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.ConfigureServices = services => services.AddSingleton<IShardReadBinding>(new ScriptedReadBinding());
+        });
+        string next = (await SendAsync(issuer, post, Paged)).Link("next").ShouldNotBeNull();
+        int issued = issuer.Shards.Calls.Count;
+
+        SearchResult second = await peer.FollowAsync(next);
+
+        second.StatusCode.ShouldBe(HttpStatusCode.OK);
+        Parse(second).ShouldBe([("match", SearchWorld.WestDupUrl), ("include", WestObservation)]);
+        Resources(second).Skip(1).ShouldBe([Body("west", "obs-dup")]);
+        Alternates(second).ShouldBe(
+            [SearchWorld.PublicBase + "/shards/p9xm/Patient/dup", SearchWorld.PublicBase + "/shards/p9xm/Observation/obs-dup"]);
+        Lookups(peer).ShouldBe(
+            [("east", ShardSearchMethod.PostSearch, SearchWorld.WestDupUrl), ("west", ShardSearchMethod.Get, "Patient/dup")],
+            ignoreOrder: true);
+        issuer.Shards.Calls.Count.ShouldBe(issued);
+        peer.Services.GetServices<IRevIncludePageResolver>().ShouldHaveSingleItem().ShouldBeOfType<RevIncludePageResolver>();
+    }
+
+    [Fact]
+    public async Task AnExplicitHostRegistrationIsTheOnlyResolverThatRunsOnEitherPage()
+    {
+        var resolver = new ScriptedRevIncludeResolver();
+        using SearchHost host = Start(s => s.ConfigureServices = services => services.AddSingleton<IRevIncludePageResolver>(resolver));
+
+        SearchResult first = await SendAsync(host, false, Paged);
+        SearchResult second = await host.FollowAsync(first.Link("next").ShouldNotBeNull());
+
+        Parse(first).ShouldBe([("match", SearchWorld.EastDupUrl), ("include", EastObservation)]);
+        Parse(second).ShouldBe([("match", SearchWorld.WestDupUrl), ("include", EastObservation)]);
+        resolver.Calls.Count.ShouldBe(2);
+        Lookups(host).ShouldBeEmpty();
+    }
+
     private static SearchCapabilities AliasOnlyOwnSide()
     {
         ResourceType patient = ResourceType.Parse("Patient");
@@ -196,6 +244,10 @@ public sealed class RevIncludePageResolverTests
 
     private static IEnumerable<string> Resources(SearchResult result) => result.Entries.Select(e => e.Resource);
 
+    private static IEnumerable<string?> Alternates(SearchResult result) =>
+        result.Json.GetProperty("entry").EnumerateArray().Select(e => e.GetProperty("link").EnumerateArray()
+            .Single(l => l.GetProperty("relation").GetString() == "alternate").GetProperty("url").GetString());
+
     private static IEnumerable<string?> Codes(SearchResult result) =>
         result.Json.GetProperty("entry").EnumerateArray()
             .Where(e => e.GetProperty("search").GetProperty("mode").GetString() == "outcome")
@@ -210,12 +262,5 @@ public sealed class RevIncludePageResolverTests
             setup.Capabilities = SearchWorld.Capabilities(revInclude: true);
             setup.Shards.Matches = Answers;
             configure?.Invoke(setup);
-            Action<IServiceCollection>? prior = setup.ConfigureServices;
-            setup.ConfigureServices = services =>
-            {
-                prior?.Invoke(services);
-                services.AddSingleton<IRevIncludePageResolver>(sp =>
-                    new RevIncludePageResolver(sp.GetRequiredService<IFederationSearchSpecification>()));
-            };
         });
 }

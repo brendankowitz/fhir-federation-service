@@ -15,14 +15,16 @@ using Ignixa.Federation.Tests.Integration.Budgets;
 using Ignixa.Federation.Tests.Integration.Continuations;
 using Ignixa.Federation.Tests.Integration.Reads;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// Public paged <c>_revinclude</c> on the unsorted search path: what the host admits, what it hands the optional page
+/// Public paged <c>_revinclude</c> on the unsorted search path: what the host admits, what it hands the page
 /// resolver (only the emitted page, the current plan and grants, the request's own client and budget), and how every failure
-/// of the extra stage is a whole-request outcome. The resolver is scripted; no traversal is re-implemented here.
+/// of the extra stage is a whole-request outcome. The resolver is scripted in place of the default; no traversal is
+/// re-implemented here.
 /// </summary>
 public sealed class PrimarySearchRevIncludeTests
 {
@@ -660,14 +662,16 @@ public sealed class PrimarySearchRevIncludeTests
         {
             setup.Capabilities = Capabilities();
             configure?.Invoke(setup);
-            if (resolver is not null)
+            Action<IServiceCollection>? prior = setup.ConfigureServices;
+            setup.ConfigureServices = services =>
             {
-                Action<IServiceCollection>? prior = setup.ConfigureServices;
-                setup.ConfigureServices = services =>
+                prior?.Invoke(services);
+                // No resolver means the host default is removed too, so the binding is genuinely absent.
+                services.RemoveAll<IRevIncludePageResolver>();
+                if (resolver is not null)
                 {
-                    prior?.Invoke(services);
                     services.AddSingleton<IRevIncludePageResolver>(resolver);
-                };
-            }
+                }
+            };
         });
 }
