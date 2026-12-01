@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using Ignixa.Federation.Api.Continuations;
+using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution.Counts;
 using Ignixa.Federation.Core.Identity;
@@ -9,6 +10,7 @@ using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Tests.Integration.Authentication;
 using Ignixa.Federation.Tests.Integration.Continuations;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
@@ -237,12 +239,13 @@ public sealed class PrimarySearchForwardChainTests
     }
 
     [Fact]
-    public async Task DistributedModeIsStillNotExecuted()
+    public async Task DistributedModeWithoutAStrategyIsNotExecuted()
     {
         using SearchHost host = Start(s =>
         {
             s.Capabilities = SearchWorld.Capabilities(distributedForward: true);
             s.Settings.Remove(PassthroughKey);
+            s.ConfigureServices = services => services.RemoveAll<IDistributedForwardSearch>();
         });
 
         SearchResult refused = await host.GetAsync("/Observation?" + Paged);

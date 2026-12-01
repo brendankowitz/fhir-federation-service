@@ -36,12 +36,20 @@ internal static class SearchWorld
     /// The same two shards, each with a certified stable <c>_lastUpdated</c> order, so the planner admits
     /// <c>_sort=_lastUpdated</c> and only the host's own admission decides what happens next.
     /// </summary>
-    public static ShardRegistry SortableRegistry { get; } = ShardRegistry.Create(
-        ShardOptions(),
-        [
-            new BackendProfile(PostCapable.Name, PostCapable.SupportsPostSearch, PostCapable.MaxCount, PostCapable.NextLinkRedemption, StableOrder),
-            new BackendProfile(GetOnly.Name, GetOnly.SupportsPostSearch, GetOnly.MaxCount, GetOnly.NextLinkRedemption, StableOrder),
-        ]);
+    public static ShardRegistry SortableRegistry { get; } = SortableRegistryWith();
+
+    /// <summary>
+    /// The sortable shards with the <c>post-capable</c> (east) profile changed in place under the same name, as a
+    /// redeploy that lowers its <c>_count</c> ceiling or changes how its POST-started next links are redeemed would.
+    /// The registry version covers profile names only, so tokens issued before the change still decode.
+    /// </summary>
+    public static ShardRegistry SortableRegistryWith(int eastMaxCount = 100, NextLinkRedemption eastRedemption = NextLinkRedemption.FollowGet) =>
+        ShardRegistry.Create(
+            ShardOptions(),
+            [
+                new BackendProfile(PostCapable.Name, PostCapable.SupportsPostSearch, eastMaxCount, eastRedemption, StableOrder),
+                new BackendProfile(GetOnly.Name, GetOnly.SupportsPostSearch, GetOnly.MaxCount, GetOnly.NextLinkRedemption, StableOrder),
+            ]);
 
     /// <summary>Gets each shard's seed resources in file order, as exact raw UTF-8 slices.</summary>
     public static IReadOnlyDictionary<string, IReadOnlyList<SeedResource>> Resources => Seeds.Value.Resources;

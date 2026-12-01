@@ -21,7 +21,7 @@
 
 ## Overview
 
-Ignixa Federation is being built to present N FHIR R4 servers, called shards, as one read-only search endpoint. A configured host can fan out supported searches, merge the answers, and return a `searchset` Bundle with paging links. The merged API uses the Core planner and unsorted executor; not every Core execution stage is wired into HTTP.
+Ignixa Federation is being built to present N FHIR R4 servers, called shards, as one read-only search endpoint. A configured host can fan out supported searches, merge the answers, and return a `searchset` Bundle with paging links. The merged API uses the Core planner and the unsorted and sorted executors; not every Core execution stage is wired into HTTP.
 
 Large datasets outgrow a single FHIR server and its single write primary. Splitting the data across servers fixes the storage limit but leaves every client to query each server and combine the results. The federation does that work once, in one place, with defined behaviour for paging, ordering, and failure.
 
@@ -41,12 +41,11 @@ The components below describe what is implemented in Core and the API. Core test
 * Unsorted and `_lastUpdated` sorted page executors, exact federated count execution, and page-scoped include / reverse-include execution.
 * Distributed forward-chain and depth-one reverse-chain (`_has`) resolution.
 
-The API uses some Core capabilities, but does not directly call `ForwardChainResolver`, `RevIncludePageExecutor`, or `SortedPageExecutor`. Distributed forward chains and reverse includes require optional host-provided strategies; sorted HTTP pages are not implemented.
-
 ### Implemented in the API
 
 * Authenticated read-only FHIR R4 search routes, `/metadata`, and inline HTTP continuations ([#17](https://github.com/brendankowitz/fhir-federation-service/pull/17)). Redis continuation storage is a separate component; HTTP paging does not use it.
 * Verified HTTPS shard access and shard configuration ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)). The stock host composes it only when `Federation:Backend:Mode=PrototypeCatalog` is set, for owners that pass admission against its pinned prototype profiles.
+* Configured hosts install a default strategy for one distributed forward hop. It uses `ForwardChainResolver` to find target witnesses on the first page and reuses saved owner-specific requests on continuation without rediscovering witnesses. The binding does not certify reference paths or query shapes: the pinned Patient-only prototype catalog still refuses reference chains before shard search calls. Reverse includes still require a separate host-provided `IRevIncludePageResolver`.
 
 FHIR R4 is the only certified release today. `Federation:Version` selects the release through a version-neutral search specification ([#22](https://github.com/brendankowitz/fhir-federation-service/pull/22)); it defaults to `R4`, and an uncertified value fails startup.
 
@@ -89,7 +88,7 @@ The `Core` components are exercised with scripted clients, not live shard server
 
 ## How a search runs
 
-This is the target flow for a sorted search across two shards, not a request the current host can serve. The sorted executor exists in `Core`, but the API does not call it; `ForwardChainResolver` and `RevIncludePageExecutor` are likewise not called directly. The merged API can execute supported unsorted searches when its required host bindings are supplied. See [§7.1](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#71-primary-search-and-emission-order), [§7.3](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#73-merge-sorted), and [§7.4](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#74-continuation-tokens) for intended behavior.
+This is the flow for a sorted search across two shards. The API runs it through `SortedPageExecutor` only when every shard profile certifies stable `_lastUpdated` order and the search has no total, count, include or chain; the stock host's pinned prototype profiles do not certify that order. The sorted flow has been verified with synthetic in-process shards, not live servers. See [§7.1](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#71-primary-search-and-emission-order), [§7.3](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#73-merge-sorted), and [§7.4](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#74-continuation-tokens) for intended behavior.
 
 ```mermaid
 sequenceDiagram
