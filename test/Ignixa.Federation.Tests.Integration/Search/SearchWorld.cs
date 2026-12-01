@@ -113,8 +113,8 @@ internal static class SearchWorld
     /// advertise <c>Patient</c>'s <c>searchRevInclude</c> <c>Observation:subject</c>.
     /// </param>
     /// <param name="organizationInclude">
-    /// Whether <c>Patient.organization:Organization</c> is certified for <c>_include</c> extraction and advertised, so a
-    /// true include is a valid but unexecuted request.
+    /// Whether <c>Patient.organization:Organization</c> is certified for <c>_include</c> extraction and advertised, and
+    /// <c>Organization</c> is searchable by <c>_id</c>, so the include is served.
     /// </param>
     /// <param name="conditionRevInclude">
     /// Whether <c>Condition.subject:Patient</c> is a second <c>_revinclude</c> source, advertised on <c>Patient</c>, so a request can
@@ -123,6 +123,10 @@ internal static class SearchWorld
     /// <param name="selfRevInclude">
     /// Whether <c>Patient.link:Patient</c> is a <c>_revinclude</c> source, advertised on <c>Patient</c>, so the source type is the
     /// primary type and a resolver can return a resource that is also a match.
+    /// </param>
+    /// <param name="patientLinkInclude">
+    /// Whether <c>Patient.link:Patient</c> is also certified for <c>_include</c> extraction and advertised. With
+    /// <paramref name="selfRevInclude"/>, one resource can be both a reverse and a forward include of the same page.
     /// </param>
     /// <param name="patientGiven">Whether <c>Patient.given</c> is searchable, which tells the two collision patients apart.</param>
     /// <param name="observation">
@@ -144,6 +148,7 @@ internal static class SearchWorld
         bool organizationInclude = false,
         bool conditionRevInclude = false,
         bool selfRevInclude = false,
+        bool patientLinkInclude = false,
         bool patientGiven = false,
         bool observation = true)
     {
@@ -163,7 +168,7 @@ internal static class SearchWorld
             patientParameters.Add(new("name", SearchParamType.String, null));
         }
 
-        if (selfRevInclude)
+        if (selfRevInclude || patientLinkInclude)
         {
             patientParameters.Add(new("link", SearchParamType.Reference, null));
         }
@@ -231,7 +236,18 @@ internal static class SearchWorld
                 revIncludes.Add("Patient:link");
             }
 
-            resources.Insert(0, new(ResourceType.Parse("Patient"), patientParameters, organizationInclude ? ["Patient:organization"] : [], revIncludes));
+            List<string> includes = [];
+            if (organizationInclude)
+            {
+                includes.Add("Patient:organization");
+            }
+
+            if (patientLinkInclude)
+            {
+                includes.Add("Patient:link");
+            }
+
+            resources.Insert(0, new(ResourceType.Parse("Patient"), patientParameters, includes, revIncludes));
         }
 
         if (conditionRevInclude)
@@ -246,8 +262,13 @@ internal static class SearchWorld
         if (selfRevInclude)
         {
             paths.Add(new(new ReferencePath(ResourceType.Parse("Patient"), "link", ResourceType.Parse("Patient")),
-                ReferencePathOperations.RevIncludeSearch, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute,
-                registry.Version, null, "Patient?@Patient.link:Patient"));
+                ReferencePathOperations.RevIncludeSearch | (patientLinkInclude ? ReferencePathOperations.IncludeExtraction : ReferencePathOperations.None),
+                ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute, registry.Version, null, "Patient?@Patient.link:Patient"));
+        }
+        else if (patientLinkInclude)
+        {
+            paths.Add(new(new ReferencePath(ResourceType.Parse("Patient"), "link", ResourceType.Parse("Patient")),
+                ReferencePathOperations.IncludeExtraction, ReferenceSearchForms.None, ReferenceSearchForms.None));
         }
 
         if (organizationForward || organizationInclude)

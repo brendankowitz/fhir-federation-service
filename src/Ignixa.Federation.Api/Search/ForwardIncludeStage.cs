@@ -12,7 +12,6 @@ namespace Ignixa.Federation.Api.Search;
 /// <see cref="ForwardIncludeResolver"/>, which does all classification, extraction, fetching, deduplication and overflow.
 /// Never carried in a continuation: each page decides it again, so a downgrade takes effect on the next page.
 /// </summary>
-/// <remarks>This stage is not yet called by the search route.</remarks>
 /// <param name="Includes">The plan's forward includes in query order, including those whose target type the caller may not read.</param>
 /// <param name="Authorized">The include target types the caller may read, which is all the resolver may fetch.</param>
 internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Includes, IReadOnlySet<ResourceType> Authorized)
@@ -73,7 +72,11 @@ internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Incl
         try
         {
             IncludeResult result = await resolver.ResolveAsync(matches, Includes, Authorized, remainingFetches, cancellationToken);
-            return new ForwardIncludePage(result.Includes, OutcomesOf(result));
+            return new ForwardIncludePage(
+                result.Includes,
+                Reports(result, IncludeOutcomeKind.UnauthorizedType),
+                Reports(result, IncludeOutcomeKind.VersionedReference),
+                Reports(result, IncludeOutcomeKind.Truncated));
         }
         catch (ForwardIncludeRequestTooLargeException ex)
         {
@@ -81,24 +84,5 @@ internal sealed record ForwardIncludeStage(IReadOnlyList<PlannedOccurrence> Incl
         }
     }
 
-    private static List<ReadOnlyMemory<byte>> OutcomesOf(IncludeResult result)
-    {
-        List<ReadOnlyMemory<byte>> outcomes = [];
-        if (result.Outcomes.Any(o => o.Kind == IncludeOutcomeKind.UnauthorizedType))
-        {
-            outcomes.Add(IncludeOutcomes.Suppressed);
-        }
-
-        if (result.Outcomes.Any(o => o.Kind == IncludeOutcomeKind.VersionedReference))
-        {
-            outcomes.Add(IncludeOutcomes.VersionedReference);
-        }
-
-        if (result.Outcomes.Any(o => o.Kind == IncludeOutcomeKind.Truncated))
-        {
-            outcomes.Add(IncludeOutcomes.Incomplete);
-        }
-
-        return outcomes;
-    }
+    private static bool Reports(IncludeResult result, IncludeOutcomeKind kind) => result.Outcomes.Any(o => o.Kind == kind);
 }

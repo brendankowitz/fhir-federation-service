@@ -23,6 +23,28 @@ internal static class IncludeOutcomes
     public static ReadOnlyMemory<byte> Incomplete { get; } =
         Warning("incomplete", "Included resources were truncated at the configured limit.");
 
+    /// <summary>The outcomes one page reports, at most one of each kind, always in this order whichever stage raised them.</summary>
+    public static IReadOnlyList<ReadOnlyMemory<byte>> Of(bool suppressed, bool versioned, bool incomplete)
+    {
+        List<ReadOnlyMemory<byte>> outcomes = [];
+        if (suppressed)
+        {
+            outcomes.Add(Suppressed);
+        }
+
+        if (versioned)
+        {
+            outcomes.Add(VersionedReference);
+        }
+
+        if (incomplete)
+        {
+            outcomes.Add(Incomplete);
+        }
+
+        return outcomes;
+    }
+
     private static byte[] Warning(string code, string diagnostics)
     {
         using var buffer = new MemoryStream();

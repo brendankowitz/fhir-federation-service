@@ -54,7 +54,7 @@ public sealed class MetadataEndpointTests
     public async Task ConfiguredHostPublishesOnlyCommonSearchCapabilitiesWithoutCallingShards()
     {
         SearchCapabilities capabilities = UnlikeShards();
-        // Even a planner-admitted include must stay out until the host actually executes it.
+        // The host executes this planner-admitted include, but the statement does not advertise it yet.
         capabilities.Resources.Single(r => r.Type.Value == "Patient").SearchIncludes.ShouldBe(["Patient:organization"]);
         using var host = SearchHost.Start(setup => setup.Capabilities = capabilities);
 
@@ -97,9 +97,9 @@ public sealed class MetadataEndpointTests
         organizationParameter.GetProperty("type").GetString().ShouldBe("token");
         host.Shards.Views.ShouldBeEmpty();
 
-        (await host.GetAsync("/Patient?_include=Patient:organization")).IssueCode.ShouldBe("not-supported");
         (await host.GetAsync("/Patient?_sort=_lastUpdated")).IssueCode.ShouldBe("not-supported");
         host.Shards.Calls.ShouldBeEmpty();
+        (await host.GetAsync("/Patient?_include=Patient:organization")).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     [Fact]

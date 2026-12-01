@@ -41,8 +41,11 @@ namespace Ignixa.Federation.Api.Search;
 /// Ordinary count-only searches require exact shape proof and an explicit dialect for each shard. Count-only searches
 /// with admitted distributed reverse chains resolve witnesses and then count every owner's generated request through the
 /// same exact executor, within the remaining physical allowance. Ordinary unsorted paged <c>_revinclude</c> is staged by
-/// the host's <see cref="IRevIncludePageResolver"/> from exactly the emitted page; it does not combine with a chain, a
-/// total, a count, a sort or <c>_include</c>. An ordinary paged search the planner certified for <c>_sort=_lastUpdated</c>
+/// the host's <see cref="IRevIncludePageResolver"/>, and a certified <c>_include</c> by <see cref="ForwardIncludeStage"/>,
+/// from exactly the emitted page, on every page including a continued one; neither combines with a chain, a total, a count
+/// or a sort. Both may appear in one search: the reverse includes are staged first, then the forward ones, under one
+/// per-page cap with one copy of each resource and of each outcome. A denied include type is a generic suppressed outcome,
+/// never a 403. An ordinary paged search the planner certified for <c>_sort=_lastUpdated</c>
 /// or <c>_sort=-_lastUpdated</c> merges the owners' sorted streams through <see cref="SortedPageExecutor"/>; a sort does
 /// not combine with a chain, a total, a count, <c>_include</c> or <c>_revinclude</c>. Other chains, includes, sorts and
 /// paged totals are not executed.
@@ -56,6 +59,8 @@ namespace Ignixa.Federation.Api.Search;
 /// (<see cref="ResolvedDefinitionRevisions.GetResolvedDefinitionRevision"/>), independent of the discovery projection;
 /// only those definitions are compared. A forward chain pins its source reference and its target terminal definitions,
 /// and redemption plans it again: a path no longer certified natively is 410, and the target-type permission is rechecked.
+/// A forward include pins its source reference and its target's <c>_id</c> definitions, as a reverse include pins its
+/// source reference; a redeemed page stages its includes again under the current grants, so a downgrade applies to it.
 /// Reverse-chain continuations also pin the witness definitions and all discovery
 /// shards, recheck source-type permission, and replay frozen owner streams without repeating witness discovery.
 /// A sorted token carries the sorted executor's snapshot in the same frame; its family is told apart by the snapshot's
@@ -400,15 +405,16 @@ internal sealed class PrimarySearch
                 : UnsupportedShape();
         }
         // Fixed by grants and plan, so a host without the resolver refuses before any client or shard exists.
-        RevIncludeStage? includes = RevIncludeStage.Create(plan, access);
-        if (includes is not null && _revIncludes is null)
+        RevIncludeStage? revIncludes = RevIncludeStage.Create(plan, access);
+        if (revIncludes is not null && _revIncludes is null)
         {
             return UnsupportedShape();
         }
 
         if (sources.Length == 0)
         {
-            return await ExecuteAsync(type, binding, prepared, predecessor: null, resumeFrom: null, budget, includes: includes);
+            return await ExecuteAsync(type, binding, prepared, predecessor: null, resumeFrom: null, budget,
+                revIncludes: revIncludes, forwardIncludes: ForwardIncludeStage.Create(plan, access));
         }
 
         return _countDialects is { } dialects
@@ -735,13 +741,15 @@ internal sealed class PrimarySearch
         }
 
         // Genuine plan, proof or registry drift was decided above; a host that cannot stage includes is merely unconfigured.
-        RevIncludeStage? includes = RevIncludeStage.Create(plan, access);
-        if (includes is not null && _revIncludes is null)
+        // Both include stages are decided again from this page's plan and grants; neither is carried in the token.
+        RevIncludeStage? revIncludes = RevIncludeStage.Create(plan, access);
+        if (revIncludes is not null && _revIncludes is null)
         {
             return UnsupportedShape();
         }
 
-        return await ExecuteAsync(type, binding, prepared, predecessor, snapshot.Continuation, budget, includes: includes);
+        return await ExecuteAsync(type, binding, prepared, predecessor, snapshot.Continuation, budget,
+            revIncludes: revIncludes, forwardIncludes: ForwardIncludeStage.Create(plan, access));
     }
 
     /// <summary>Runs the shards for one page, links its successor, and materializes the response within the deadline.</summary>
@@ -755,7 +763,8 @@ internal sealed class PrimarySearch
         RequestBudget budget,
         IShardClient? client = null,
         int? remainingFetches = null,
-        RevIncludeStage? includes = null)
+        RevIncludeStage? revIncludes = null,
+        ForwardIncludeStage? forwardIncludes = null)
     {
         // A request whose deadline passed while its body was read or planned never reaches a shard.
         budget.Checkpoint();
@@ -767,7 +776,9 @@ internal sealed class PrimarySearch
         budget.Checkpoint();
 
         // The page is complete here: its includes are staged from exactly its matches, before any successor is issued.
-        StagedIncludes staged = includes is null ? StagedIncludes.None : await StageIncludesAsync(includes, page, client, budget, predecessor is not null);
+        StagedIncludes staged = revIncludes is null && forwardIncludes is null
+            ? StagedIncludes.None
+            : await StageIncludesAsync(revIncludes, forwardIncludes, page, client, budget, predecessor is not null);
         if (staged.Refusal is { } refusal)
         {
             return refusal;
@@ -1020,30 +1031,46 @@ internal sealed class PrimarySearch
     private static IResult ContinuationStoreUnavailable() => SearchOutcome.Unavailable("The continuation store is unavailable.");
 
     /// <summary>
-    /// Resolves the reverse includes of exactly the emitted page, on the request's own client and within what its budget has left.
+    /// Stages the includes of exactly the emitted page, on the request's own client and within what its budget has left:
+    /// the reverse includes first, then the forward includes, under the one per-page cap.
     /// </summary>
     /// <remarks>
-    /// The resolver is never asked when no requested source type is readable or the page has no match; a denied type is
-    /// reported by one fixed outcome whatever the data holds. A <see langword="null"/> result is insufficient evidence, not
+    /// <para>
+    /// The reverse resolver is never asked when no requested source type is readable or the page has no match; a denied type
+    /// is reported by one fixed outcome whatever the data holds. A <see langword="null"/> result is insufficient evidence, not
     /// an empty include set: a 400 not-supported outcome for a new search, or a 410 restart for a continuation.
+    /// </para>
+    /// <para>
+    /// The forward stage is asked even for a page without matches, so a denied target type is still reported. Each stage is
+    /// given the whole cap rather than what the other left: a stage given nothing could not prove overflow, and only a
+    /// further distinct resource proves it. The merge keeps the reverse includes, then the forward ones in the resolver's
+    /// order, skips any <c>(key, versionId)</c> already kept, and stops at the cap. The page is incomplete when either stage
+    /// proved overflow alone or a distinct forward include remained once the cap was full. Every outcome is reported at most
+    /// once, in <see cref="IncludeOutcomes.Of"/> order, whichever stage raised it.
+    /// </para>
     /// </remarks>
-    private async Task<StagedIncludes> StageIncludesAsync(RevIncludeStage stage, UnsortedPage page, IShardClient client, RequestBudget budget, bool redeemed)
+    private async Task<StagedIncludes> StageIncludesAsync(
+        RevIncludeStage? reverse,
+        ForwardIncludeStage? forward,
+        UnsortedPage page,
+        IShardClient client,
+        RequestBudget budget,
+        bool redeemed)
     {
-        List<ReadOnlyMemory<byte>> outcomes = [];
-        IReadOnlyList<ShardEntry> entries = [];
-        if (stage.Sources.Count != 0 && page.Matches.Count != 0)
+        IReadOnlyList<ShardEntry> reversed = [];
+        bool truncated = false;
+        if (reverse is not null && reverse.Sources.Count != 0 && page.Matches.Count != 0)
         {
-            int remaining = (int)Math.Max(0, FetchAllowance - Math.Max(budget.BackendCalls, page.Fetches));
             RevIncludePageResult? result = await _revIncludes!.ResolveAsync(
-                stage.Plan,
+                reverse.Plan,
                 page.Matches,
-                stage.Readable,
+                reverse.Readable,
                 client,
                 _registry,
                 _limits.MaxParallelBackendCalls,
                 _clients.FitsSearchRequest,
                 _limits.MaxIncludesPerPage,
-                remaining,
+                RemainingFetches(),
                 budget.Token);
 
             // Work the resolver did past the budget is too costly, not a page.
@@ -1055,25 +1082,59 @@ internal sealed class PrimarySearch
                     : SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "The required reverse-include reference forms are not certified."));
             }
 
-            if (!stage.Accepts(result, _limits.MaxIncludesPerPage, page.Matches))
+            if (!reverse.Accepts(result, _limits.MaxIncludesPerPage, page.Matches))
             {
                 return StagedIncludes.Refused(SearchOutcome.Error(
                     StatusCodes.Status502BadGateway, "exception", "The included resources cannot be served."));
             }
 
-            entries = result.Includes;
-            if (result.Truncated)
-            {
-                outcomes.Add(IncludeOutcomes.Incomplete);
-            }
+            reversed = result.Includes;
+            truncated = result.Truncated;
         }
 
-        if (stage.Denied)
+        bool suppressed = reverse is { Denied: true };
+        if (forward is null)
         {
-            outcomes.Add(IncludeOutcomes.Suppressed);
+            return new StagedIncludes(reversed, IncludeOutcomes.Of(suppressed, versioned: false, truncated), null);
         }
 
-        return new StagedIncludes(entries, outcomes, null);
+        ForwardIncludePage included = await forward.ResolveAsync(
+            page.Matches,
+            client,
+            _registry,
+            _capabilities.Specification,
+            _clients.FitsSearchRequest,
+            RemainingFetches(),
+            _limits.MaxIncludesPerPage,
+            budget.Token);
+
+        // As for the reverse stage, work past the budget is too costly, not a page.
+        budget.Checkpoint();
+        List<ShardEntry> merged = [.. reversed];
+        HashSet<(ResourceKey, string?)> kept = [.. reversed.Select(e => (e.Key, e.VersionId))];
+        foreach (ShardEntry entry in included.Includes)
+        {
+            if (kept.Contains((entry.Key, entry.VersionId)))
+            {
+                continue;
+            }
+
+            if (merged.Count == _limits.MaxIncludesPerPage)
+            {
+                truncated = true;
+                break;
+            }
+
+            kept.Add((entry.Key, entry.VersionId));
+            merged.Add(entry);
+        }
+
+        return new StagedIncludes(
+            merged,
+            IncludeOutcomes.Of(suppressed || included.Suppressed, included.Versioned, truncated || included.Truncated),
+            null);
+
+        int RemainingFetches() => (int)Math.Max(0, FetchAllowance - Math.Max(budget.BackendCalls, page.Fetches));
     }
 
     /// <summary>The includes and outcomes of one page, or the refusal that replaces it.</summary>
@@ -1223,6 +1284,7 @@ internal sealed class PrimarySearch
 
         var revisions = new SortedDictionary<string, string>(StringComparer.Ordinal);
         bool revIncluded = false;
+        bool forwardIncluded = false;
         bool chained = false;
         bool distributed = false;
         int chains = 0;
@@ -1241,6 +1303,17 @@ internal sealed class PrimarySearch
                     revIncluded = true;
                     ReferenceHop included = occurrence.Hop!;
                     if (!Pin(included.Path.Source, included.Path.Code))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case (OccurrenceKind.Include, OccurrenceAction.Remove):
+                    // As for a reverse include, the grants decide later which targets are fetched; the source reference
+                    // and the target's _id are pinned regardless, because the planner and the resolver rely on both.
+                    forwardIncluded = true;
+                    ReferenceHop extracted = occurrence.Hop!;
+                    if (!Pin(extracted.Path.Source, extracted.Path.Code) || !Pin(extracted.Path.Target, "_id"))
                     {
                         return false;
                     }
@@ -1301,10 +1374,11 @@ internal sealed class PrimarySearch
             }
         }
 
-        // A reverse include next to any chain would need the chain's own evidence and joins; it is not combined.
+        // An include of either direction next to any chain would need the chain's own evidence and joins; it is not combined.
         // One distributed forward chain stands alone: it is the only chain in the search.
         // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
-        if ((revIncluded && chained) || (distributed && (chains != 1 || reverse)) || (plan.Sort is not null && (revIncluded || chained || reverse)))
+        bool staged = revIncluded || forwardIncluded;
+        if ((staged && chained) || (distributed && (chains != 1 || reverse)) || (plan.Sort is not null && (staged || chained || reverse)))
         {
             return false;
         }
