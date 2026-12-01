@@ -100,9 +100,17 @@ def sample_arguments(expectation: Expectation) -> list[str]:
     return args
 
 
+_USAGE_PATH_CHARS = r"A-Za-z0-9\-._~!$&'()*+,;=:@/"
+# The sample prints URLs through .NET Uri.GetComponents, which rewrites percent-encoding, backslashes,
+# spaces, non-ASCII and dot segments. A base is accepted only in a form that is printed unchanged.
+_PLAIN_BASE = re.compile(rf"https://[A-Za-z0-9._:\[\]\-]+(/[{_USAGE_PATH_CHARS}]*)?", re.IGNORECASE)
+
+
 def _https_base(value: str) -> str:
     problem = argparse.ArgumentTypeError(
-        "must be an absolute https URL with no userinfo, query or fragment"
+        "must be an absolute https URL with an ASCII host and a plain path (no '.' or '..' segments, "
+        "percent-encoding, backslashes, spaces or other characters .NET rewrites), "
+        "and no userinfo, query or fragment"
     )
     try:
         parts = urlsplit(value)
@@ -112,6 +120,8 @@ def _https_base(value: str) -> str:
     if parts.scheme.lower() != "https" or not parts.hostname:
         raise problem
     if "@" in parts.netloc or "?" in value or "#" in value:
+        raise problem
+    if not _PLAIN_BASE.fullmatch(value) or {".", ".."} & set(parts.path.split("/")):
         raise problem
     return _with_slash(value)
 

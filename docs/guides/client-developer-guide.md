@@ -187,6 +187,12 @@ $env:FEDERATION_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSe
 $env:SHARD_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Shard token')).Password   # only for --read direct
 ```
 
+The driver's `--read direct` lists both shards, so the single `SHARD_ACCESS_TOKEN` goes to whichever owner holds the
+first match. Use `direct` only when one credential is safe and intended for either owner, or when neither owner
+requires one. When the owners need separate credentials, run the driver with `--read alternate` (the gateway reads with
+its own identity) and use the per-owner direct commands in "Choose a read route and its credential" above. A
+well-scoped `FEDERATION_ACCESS_TOKEN` remains separate either way and is never sent to an owner.
+
 The driver inherits that environment. Clear the tokens when you finish:
 
 ```powershell
@@ -206,11 +212,18 @@ python -B docs/guides/client-acceptance/collision_walkthrough.py `
 
 | Option | Meaning |
 |---|---|
-| `--base <url>` | The federation base URL. |
-| `--shard-base <url>` | A shard base URL; give it twice, once per shard. |
-| `--read alternate\|direct` | Default `alternate`. `direct` passes both shard bases to the sample as `--direct-shard` and uses `SHARD_ACCESS_TOKEN`. |
+| `--base <url>` | The federation base URL, in the plain form described below the table. |
+| `--shard-base <url>` | A shard base URL, in the same plain form; give it twice, once per shard. |
+| `--read alternate\|direct` | Default `alternate`. `direct` passes both shard bases to the sample as `--direct-shard` and sends the one `SHARD_ACCESS_TOKEN` to whichever owner holds the first match, so use it only with a credential intended for both owners (see "Prepare the fixture and credentials" above). |
 | `--max-pages N` | Page limit passed to the sample. Default 10, minimum 3. |
 | `--dotnet PATH` | The `dotnet` to use. Default `dotnet`. |
+
+A base must be an absolute `https` URL with an ASCII host and a plain path, and no userinfo, query or fragment. The
+sample prints URLs through .NET's `Uri`, which rewrites some spellings, so the driver accepts only bases that print
+unchanged. The path may use only `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ /`, with no `.` or `..` segment: no
+percent-encoding, backslashes, spaces or non-ASCII characters. Any other spelling, such as
+`https://fed.example/gateway/../fhir/`, is a usage error (exit 2) before anything is built. The driver never rewrites
+a base.
 
 The driver builds the sample in Release, then runs the equivalent of the sample command in
 [Run and adapt the .NET sample](../site/sample-client.md) and prints the sample's own stdout and stderr. It then

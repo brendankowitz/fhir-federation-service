@@ -280,6 +280,36 @@ class ParseArgumentsTests(unittest.TestCase):
         self.usage_error(*self.valid(base="https://user:pw@fed.example/fhir/"))
         self.usage_error(*self.valid(base="https://fed.example/fhir/#frag"))
 
+    def test_base_with_dot_segments_is_a_usage_error_not_a_false_fail(self):
+        # The sample prints /gateway/../fhir/ as /fhir/, so a verbatim comparison could never match.
+        message = self.usage_error(*self.valid(base="https://fed.example/gateway/../fhir/"))
+        self.assertIn("--base", message)
+
+    def test_shard_base_with_dot_segments_is_a_usage_error(self):
+        message = self.usage_error(*self.valid(east="https://fhir-east.example.org/x/../"))
+        self.assertIn("--shard-base", message)
+
+    def test_bases_the_sample_would_print_differently_are_rejected(self):
+        spellings = {
+            "dot segment": "https://fed.example/./fhir/",
+            "trailing dot-dot": "https://fed.example/fhir/..",
+            "percent-encoded unreserved": "https://fed.example/%7Efhir/",
+            "percent-encoded dot": "https://fed.example/fhir/%2e/",
+            "backslash": "https://fed.example/f\\hir/",
+            "space": "https://fed.example/f hir/",
+            "non-ASCII path": "https://fed.example/f\u00edhir/",
+            "non-ASCII host": "https://f\u00e9d.example/fhir/",
+            "pipe": "https://fed.example/f|hir/",
+        }
+        for name, base in spellings.items():
+            with self.subTest(name):
+                self.usage_error(*self.valid(base=base))
+
+    def test_canonical_bases_are_accepted_unchanged(self):
+        parsed = self.parse(*self.valid("https://fed.example:8443/~fhir/a;x=1/", "https://a.example/", "https://b.example"))
+        self.assertEqual(parsed.expectation.federation_base, "https://fed.example:8443/~fhir/a;x=1/")
+        self.assertEqual(parsed.expectation.shard_bases, ("https://a.example/", "https://b.example/"))
+
     def test_unknown_arguments_are_rejected_without_echoing_them(self):
         message = self.usage_error(*self.valid(FED, EAST, WEST, "--token", "s3cr3t-value"))
         self.assertIn("unrecognised argument(s)", message)
