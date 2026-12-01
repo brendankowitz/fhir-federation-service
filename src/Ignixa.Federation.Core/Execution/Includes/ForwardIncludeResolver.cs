@@ -27,9 +27,8 @@ namespace Ignixa.Federation.Core.Execution.Includes;
 /// current version. Shard faults, contract violations and budget exhaustion fail the call; they are never outcomes.
 /// </para>
 /// <para>
-/// Each group's <c>_id</c> list is sent in one request whatever its length. <see cref="BackendProfile.MaxCount"/> bounds
-/// only the page size asked for, not the size of the request. Request-size enforcement (a GET request line or POST body
-/// the backend accepts) is a prerequisite for public use and is not provided here.
+/// Each reached group's entire <c>_id</c> list must fit one initial request. The host checks the final GET request-target
+/// or POST body, including the clamped page size, before the resolver sends it.
 /// </para>
 /// <para>The resolver is stateless between calls and safe to share.</para>
 /// </remarks>
@@ -39,22 +38,31 @@ public sealed class ForwardIncludeResolver
     private readonly ShardRegistry _registry;
     private readonly ReferenceClassifier _classifier;
     private readonly int _maxIncludesPerPage;
+    private readonly IFederationSearchSpecification _specification;
+    private readonly Func<ShardSearchRequest, bool> _fits;
 
     /// <summary>Initializes a new instance of the <see cref="ForwardIncludeResolver"/> class.</summary>
     /// <param name="client">The client that calls shards.</param>
     /// <param name="registry">The registry that routes references and holds each shard's backend profile.</param>
     /// <param name="maxIncludesPerPage">The most included resources one page holds.</param>
-    /// <exception cref="ArgumentNullException"><paramref name="client"/> or <paramref name="registry"/> is <see langword="null"/>.</exception>
+    /// <param name="specification">The federation view's search specification and schema.</param>
+    /// <param name="fits">The host's side-effect-free size check for the exact initial request and its method.</param>
+    /// <exception cref="ArgumentNullException">A required dependency is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxIncludesPerPage"/> is less than 1.</exception>
-    public ForwardIncludeResolver(IShardClient client, ShardRegistry registry, int maxIncludesPerPage)
+    public ForwardIncludeResolver(IShardClient client, ShardRegistry registry, int maxIncludesPerPage,
+        IFederationSearchSpecification specification, Func<ShardSearchRequest, bool> fits)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(specification);
+        ArgumentNullException.ThrowIfNull(fits);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxIncludesPerPage, 1);
         _client = client;
         _registry = registry;
         _classifier = new ReferenceClassifier(registry);
         _maxIncludesPerPage = maxIncludesPerPage;
+        _specification = specification;
+        _fits = fits;
     }
 
     /// <summary>Resolves the forward includes of one page.</summary>
@@ -75,7 +83,7 @@ public sealed class ForwardIncludeResolver
     /// </exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="matches"/> holds <see langword="null"/>, or <paramref name="forwardIncludes"/> holds an occurrence that
-    /// is not a planned forward include. Thrown before any shard call.
+    /// is not a planned forward include from this view. Thrown before any shard call.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="fetchBudget"/> is negative.</exception>
     /// <exception cref="ShardFailureException">
@@ -85,6 +93,7 @@ public sealed class ForwardIncludeResolver
     /// that repeats or cycles.
     /// </exception>
     /// <exception cref="FetchBudgetExhaustedException">The includes need a shard call beyond <paramref name="fetchBudget"/>.</exception>
+    /// <exception cref="ForwardIncludeRequestTooLargeException">A reached group's initial request does not fit; no partial result is returned.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public async Task<IncludeResult> ResolveAsync(
         IReadOnlyList<ShardEntry> matches,
@@ -148,15 +157,16 @@ public sealed class ForwardIncludeResolver
         return new IncludeResult(includes.AsReadOnly(), outcomes.AsReadOnly(), scheduler.Started);
     }
 
-    private static ReferenceHop[] HopsOf(IReadOnlyList<PlannedOccurrence> forwardIncludes)
+    private ReferenceHop[] HopsOf(IReadOnlyList<PlannedOccurrence> forwardIncludes)
     {
         ArgumentNullException.ThrowIfNull(forwardIncludes);
         var hops = new ReferenceHop[forwardIncludes.Count];
         for (int i = 0; i < hops.Length; i++)
         {
-            hops[i] = forwardIncludes[i] is { Kind: OccurrenceKind.Include, Hop: { } hop }
+            hops[i] = forwardIncludes[i] is { Kind: OccurrenceKind.Include, Hop: { } hop } occurrence
+                && ReferenceEquals(occurrence.Specification, _specification)
                 ? hop
-                : throw new ArgumentException("Every occurrence must be a planned forward include.", nameof(forwardIncludes));
+                : throw new ArgumentException("Every occurrence must be a planned forward include from this view.", nameof(forwardIncludes));
         }
 
         return hops;
@@ -201,7 +211,7 @@ public sealed class ForwardIncludeResolver
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                foreach (string literal in IncludeReferenceExtractor.Extract(match, expression))
+                foreach (string literal in IncludeReferenceExtractor.Extract(match, expression, _specification.Schema))
                 {
                     ReferenceClassification classification = _classifier.Classify(match.Key.Shard, literal);
                     if (classification is not { Kind: ReferenceKind.Relative or ReferenceKind.KnownAbsolute, Target: { } target }
@@ -263,6 +273,13 @@ public sealed class ForwardIncludeResolver
         // One more than the free slots, so a full answer can prove overflow; long, because the limit may be int.MaxValue.
         int wanted = (int)Math.Min(group.Count, (long)_maxIncludesPerPage - includes.Count + 1);
         ShardSearchRequest first = stream.FirstPage(wanted);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_fits(first))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new ForwardIncludeRequestTooLargeException();
+        }
+
         var redeemed = new HashSet<ShardCursor>();
         CursorCycleState cycle = CursorCycleState.Initial;
         ShardCursor? cursor = null;
