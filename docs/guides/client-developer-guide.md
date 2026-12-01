@@ -39,29 +39,98 @@ evidence of a configured backend; see [Operate a gateway](../site/operator.md) a
 
 ## Walk the collision on the prototype catalog
 
-The shipped `PrototypeCatalog` profile proves only Patient `_id` and `given` search, plus the owner-qualified Patient
-read. It does not admit `name`. So this walkthrough searches by id, not by name. The
-[prototype shards README](../../deploy/prototype/shards/README.md) starts two stock shards seeded with the collision
-corpus: east serves `Patient/dup` as Eli, and west serves `Patient/dup` as Gus. For the mode and its registration, see
-[Bind a backend](../site/binding.md).
+The shipped `PrototypeCatalog` profile admits only Patient `_id` and `given` search, plus the owner-qualified Patient
+read. It does not admit `name`, includes or chaining. So the shipped client can run the collision here by id or by
+given name, not by the oracle's `name=Orchid` query. For the mode and its registration, see
+[Bind a backend](../site/binding.md) and [Search support](../site/status.md).
 
-Run the sample against your federation. Replace the example base with yours. Set the token as in
-"Prepare the fixture and credentials" below, and clear it when you finish:
+You need:
+
+- A ready gateway in `Federation:Backend:Mode=PrototypeCatalog` whose two owners both passed admission, with proxy
+  reads enabled for `--read alternate`. The [prototype shards README](../../deploy/prototype/shards/README.md) is one
+  way to start two seeded stock shards: east serves `Patient/dup` as Eli, and west serves `Patient/dup` as Gus.
+- A federation base reached over trusted HTTPS. The sample rejects other bases.
+- Tokens set without echo, as in "Prepare the fixture and credentials" below, and cleared when you finish.
+  `FEDERATION_ACCESS_TOKEN` is the caller's federation bearer token: its audience is the federation application, and an
+  app role grants `Patient`. A SMART scope in `scp` or `scope` is refused with 403, even alongside a granted role.
+
+### Search by id
+
+Run the sample against your federation. Replace the example base with yours:
 
 ```powershell
 dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param _id=dup --param _count=1 --max-pages 10 --read alternate
 ```
 
-This is what to expect, not captured output. You should see two matches, one per page. Each is a `Patient/dup` with a
-different owner and a different shard alias: east's is Eli, and west's is Gus. Each match carries an owner-qualified
-alternate link, `<federation base>shards/<alias>/Patient/dup`. The two alternates differ only by alias.
+This is an observed run, not a copy of your output. The owner bases were replaced with placeholders, and the shard
+aliases are specific to that fixture; yours will differ:
 
-The CLI reads only the first match, through its alternate. To read the other owner's alternate, use library code
-(`FederatedEntry.Alternate`; see [Read a match](../site/client-reads.md)). The CLI omits resource bodies, so confirm
-Eli and Gus in the page stream or in the read result. If you collapsed the two matches by `Patient/dup`, you would
-lose one patient.
+```text
+page 1: matches=1 includes=0 outcomes=0
+match  <east owner base>Patient/dup  (shard=k7q2)
+page 2: matches=1 includes=0 outcomes=0
+match  <west owner base>Patient/dup  (shard=p9xm)
+summary: pages=2 matches=2 includes=0 outcomes=0
+Patient/dup read via alternate from <federation base>shards/k7q2/Patient/dup
+```
 
-This guide has not yet run this walkthrough against a configured prototype federation. No output is shown.
+The sample exited 0. What this output shows:
+
+- Two raw matches, one per page, with distinct owner URLs and distinct shard aliases.
+- Paging ended: no `stopped after` line.
+- The first match was read through its owner-qualified alternate, `<federation base>shards/<alias>/Patient/dup`.
+
+What it does not show:
+
+- Resource bodies. The CLI prints none, so Eli and Gus were not confirmed by this output. In the observed run, separate
+  wire checks compared the exact resource bytes, the owner URLs and `Content-Location` on the reads.
+- The `name=Orchid` oracle case. A passing `_id` search is not a pass of the
+  [acceptance driver](#check-the-collision-with-the-acceptance-driver).
+- Behaviour against native FHIR servers. The observed owners were synthetic HTTPS simulators.
+
+If you collapsed the two matches by `Patient/dup`, you would lose one patient.
+
+### Select the other patient
+
+The CLI reads only the first match. To read the other physical `Patient/dup`, narrow the query so that it is the only
+match. In the observed run, `given=Gus` selected west alone, and the alternate read through west's alias succeeded:
+
+```powershell
+dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param given=Gus --max-pages 10 --read alternate
+```
+
+The run had one page and one match, and exited 0. In code, iterate the matches and read each one through its
+`FederatedEntry.Alternate`, or with `ReadDirectAsync`. See [Read a match](../site/client-reads.md).
+
+### Choose a read route and its credential
+
+| Route | Request target | Token variable | Who authenticates to the owner |
+| --- | --- | --- | --- |
+| `--read alternate` | `<federation base>shards/{alias}/{type}/{id}` on the gateway | `FEDERATION_ACCESS_TOKEN` | The gateway, with its own read-only identity for that shard. Your token is never passed through. |
+| `--read direct` | The match's `fullUrl` on the owner | `SHARD_ACCESS_TOKEN` | You, with your own credential for that owner. The federation token is never sent. |
+
+See [Send a search](../site/client-http.md) and [Security](../site/security.md) for the alternate route.
+
+`--read direct` is limited to owners you list with `--direct-shard <base>`. One `SHARD_ACCESS_TOKEN` applies to every
+listed owner in a run. When the owners need different credentials, run once per owner, or use a per-shard supplier in
+the library; [Read a match](../site/client-reads.md) has the code. Each run below used that owner's own credential:
+
+```powershell
+dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param _id=dup --param _count=1 --max-pages 10 --read direct --direct-shard 'https://fhir-east.example.org/'
+dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param given=Gus --max-pages 10 --read direct --direct-shard 'https://fhir-west.example.org/'
+```
+
+In the observed runs, the first read east's `Patient/dup` and the second read west's, and both exited 0. When
+`given=Gus` was run with `--read direct` and only east was listed, the sample refused with exit code 5 and sent no
+request to the owner. The same query with `--read alternate` still succeeded through the authorized gateway. Exit
+code 4 is a federation or HTTP error. See [Run or adapt the .NET sample](../site/sample-client.md).
+
+### Status
+
+This was observed against the stock authenticated gateway in `PrototypeCatalog` mode, with the unmodified sample and
+two synthetic HTTPS owners. The observed runs also saw an anonymous search get 401, a caller without a granted role get
+403, and the Patient-only profile refuse forward include, reverse include and chaining with 400. Positive acceptance
+against native FHIR servers, and the stronger `name=Orchid` driver acceptance, remain open.
 
 ## Check the collision with the acceptance driver
 
@@ -75,10 +144,12 @@ It does not load fixtures, provision services, or read, set or print credentials
 Against a host with no search configured, the sample gets HTTP 503 with the message "Search is not configured on
 this host." and exits 4. The driver then prints `verdict: FAIL` and exits 1. A configured host also needs caller
 authentication and a backend; see [Operate a gateway](../site/operator.md) and [Search support](../site/status.md).
-The shipped `PrototypeCatalog` profile does not admit `name`. Against a prototype-catalog federation, the driver's
-search is refused and it reports FAIL. A PASS needs a federation whose shards are admitted for `name`.
-No passing run against a configured, seeded federation has been captured yet, so do not treat the walkthrough as
-green.
+The shipped `PrototypeCatalog` profile does not admit `name`. Against a ready `PrototypeCatalog` gateway (the same one
+used for the `_id` walkthrough above), the `name=Orchid` search was refused with HTTP 400 `not-supported` before any
+owner was searched or read. The sample printed no matches and no summary and exited 4, and the driver printed
+`verdict: FAIL` and exited 1. A PASS needs a federation whose owners are admitted for `name`.
+The `_id` walkthrough above was observed, but it does not exercise `name` and is not a driver pass. No passing driver
+run (`name=Orchid`) has been captured, so do not treat the driver walkthrough as green.
 
 ### Prepare the fixture and credentials
 
