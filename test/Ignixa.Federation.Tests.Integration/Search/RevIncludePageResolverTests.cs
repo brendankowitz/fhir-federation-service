@@ -10,6 +10,8 @@ using Ignixa.Federation.Tests.Integration.Budgets;
 using Ignixa.Federation.Tests.Integration.Continuations;
 using Ignixa.Federation.Tests.Integration.Reads;
 using Ignixa.Specification.ValueSets.Normative;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
@@ -189,6 +191,23 @@ public sealed class RevIncludePageResolverTests
         Parse(second).ShouldBe([("match", SearchWorld.WestDupUrl), ("include", EastObservation)]);
         resolver.Calls.Count.ShouldBe(2);
         Lookups(host).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task AResolverRegisteredBeforeConfiguredSearchIsTheOnlyBinding()
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        foreach ((string key, string value) in SearchWorld.Settings())
+        {
+            builder.Configuration[key] = value;
+        }
+
+        var resolver = new ScriptedRevIncludeResolver();
+        builder.Services.AddSingleton<IRevIncludePageResolver>(resolver);
+        builder.AddPrimarySearch();
+        await using WebApplication app = builder.Build();
+
+        app.Services.GetServices<IRevIncludePageResolver>().ShouldHaveSingleItem().ShouldBeSameAs(resolver);
     }
 
     private static SearchCapabilities AliasOnlyOwnSide()
