@@ -48,6 +48,9 @@ builder.AddPrototypeCatalogBackend();
 
 WebApplication app = builder.Build();
 
+// Refusals answer from the request line, ahead of routing, so they leave every other path to the routes below.
+app.UseUnsupportedInteractions();
+
 var live = new HealthCheckOptions { Predicate = _ => false };
 var ready = new HealthCheckOptions { Predicate = c => c.Tags.Contains("ready") };
 if (app.Services.GetService<SearchHostSettings>() is not null)
@@ -67,7 +70,6 @@ else
 }
 
 app.MapPrimarySearch();
-app.MapUnsupportedInteractions();
 app.MapFederatedMetadata();
 
 app.Run();

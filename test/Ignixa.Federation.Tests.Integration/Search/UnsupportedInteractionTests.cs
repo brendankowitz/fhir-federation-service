@@ -187,18 +187,132 @@ public sealed class UnsupportedInteractionTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
+    /// <summary>
+    /// A request off the FHIR grammar is not ours to refuse: it gets whatever the host's own routes answer, as it did before
+    /// any refusal existed. These are the stock results, recorded as (status, Allow). Nearly all of the <c>405</c>s are the
+    /// framework rejecting the method of a path shape (<c>/{x}</c>, <c>/{x}/{y}</c>) before it looks at what the segments are.
+    /// </summary>
+    public static TheoryData<string, string, int, string> OffGrammarRequests
+    {
+        get
+        {
+            var cases = new TheoryData<string, string, int, string>();
+            string[] writes = ["POST", "PUT", "PATCH", "DELETE"];
+
+            // The shape of a read or a type search: the method is rejected whatever the segments are.
+            foreach (string path in new[]
+            {
+                "/ordinary", "/ordinary/status", "/ordinary/_history", "/ordinary/$op", "/patient", "/patient/dup", "/Patient/bad!",
+                "/_history", "/$bad!", "/metadata/x", "/health/other", "/shards", "/shards/k7q2", "/shards/k7q2?_type=Patient",
+                "/shards/k7q2/ordinary/status", "/shards/k7q2/ordinary/_search", "/shards/k7q2/ordinary/$op", "/shards/k7q2/Patient/_history",
+            })
+            {
+                foreach (string method in writes)
+                {
+                    cases.Add(method, path, 405, "GET");
+                }
+            }
+
+            // POST /_search is the refused system search; the other writes were never routed.
+            foreach (string method in new[] { "PUT", "PATCH", "DELETE" })
+            {
+                cases.Add(method, "/_search", 405, "GET");
+            }
+
+            // A literal _search sibling is served by POST, so the other writes are rejected naming both methods.
+            foreach (string path in new[] { "/ordinary/_search", "/patient/_search" })
+            {
+                cases.Add("POST", path, 404, string.Empty);
+                foreach (string method in new[] { "PUT", "PATCH", "DELETE" })
+                {
+                    cases.Add(method, path, 405, "GET,POST");
+                }
+            }
+
+            // Shapes no route has: nothing matches, whatever the method.
+            foreach (string path in new[]
+            {
+                "/ordinary/status/$op", "/ordinary/status/_history", "/ordinary/status/_history/1", "/a/b/c/d", "/Patient/bad!/$op",
+                "/Patient/dup/_history", "/Patient/dup/_history/1", "/shards/k7q2/ordinary/status/$op", "/shards/k7q2/Patient/dup/_history",
+            })
+            {
+                foreach (string method in writes)
+                {
+                    cases.Add(method, path, 404, string.Empty);
+                }
+            }
+
+            foreach (string method in new[] { "PUT", "PATCH", "DELETE" })
+            {
+                cases.Add(method, "/Patient/dup/$everything", 404, string.Empty);
+            }
+
+            // A GET of these was never a route.
+            foreach (string path in new[]
+            {
+                "/ordinary", "/ordinary/status", "/ordinary/_search", "/ordinary/status/$op", "/_search", "/$bad!", "/metadata/x", "/health/other", "/shards",
+                "/shards/k7q2", "/a/b/c/d", "/patient/dup", "/Patient/_search",
+            })
+            {
+                cases.Add("GET", path, 404, string.Empty);
+            }
+
+            // HEAD and OPTIONS are rejected by the same path shapes, and are nothing on the base itself.
+            foreach (string method in new[] { "HEAD", "OPTIONS" })
+            {
+                cases.Add(method, "/ordinary/status", 405, "GET");
+                cases.Add(method, "/shards/k7q2", 405, "GET");
+                cases.Add(method, "/shards/k7q2?_type=Patient", 405, "GET");
+                cases.Add(method, "/ordinary/status/$op", 404, string.Empty);
+            }
+
+            return cases;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(OffGrammarRequests))]
+    public async Task OffGrammarRequest_KeepsTheHostsOwnStatusAndAllow_WithAnEmptyBody(string method, string path, int status, string allow)
+    {
+        using SearchHost host = SearchHost.Start();
+
+        using var request = new HttpRequestMessage(new HttpMethod(method), path);
+        using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        ((int)response.StatusCode).ShouldBe(status, $"{method} {path}");
+        string[] allowed = [.. response.Content.Headers.Allow];
+        string.Join(',', allowed).ShouldBe(allow, $"{method} {path}");
+        response.Content.Headers.ContentType.ShouldBeNull($"{method} {path}");
+        (await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)).ShouldBeEmpty($"{method} {path}");
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("/health/live")]
+    [InlineData("/health/ready")]
+    public async Task HealthEndpoints_AnswerEveryMethod_AsBefore(string path)
+    {
+        using SearchHost host = SearchHost.Start();
+
+        foreach (string method in new[] { "GET", "POST", "PUT", "PATCH", "DELETE" })
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            using HttpResponseMessage response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+
+            response.StatusCode.ShouldBe(HttpStatusCode.OK, $"{method} {path}");
+        }
+    }
+
     [Theory]
     [InlineData("POST", "/")]
     [InlineData("PUT", "/")]
+    [InlineData("PATCH", "/")]
     [InlineData("DELETE", "/")]
     [InlineData("HEAD", "/")]
     [InlineData("OPTIONS", "/")]
     [InlineData("HEAD", "/?_type=Patient")]
-    [InlineData("POST", "/shards/k7q2")]
-    [InlineData("HEAD", "/shards/k7q2")]
-    [InlineData("OPTIONS", "/shards/k7q2")]
-    [InlineData("HEAD", "/shards/k7q2?_type=Patient")]
-    public async Task NonGetRootRequests_StayNotFound_WithoutAllow(string method, string path)
+    [InlineData("POST", "/?_type=Patient")]
+    public async Task NonGetRequestsToTheBase_StayNotFound_WithoutAllow(string method, string path)
     {
         using SearchHost host = SearchHost.Start();
 

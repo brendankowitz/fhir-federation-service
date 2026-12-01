@@ -1,4 +1,5 @@
-using Ignixa.Federation.Api.Reads;
+using System.Text.RegularExpressions;
+using Ignixa.Federation.Core.Identity;
 
 namespace Ignixa.Federation.Api.Search;
 
@@ -7,79 +8,158 @@ namespace Ignixa.Federation.Api.Search;
 /// versioned reads, history and operations, and <c>405</c> for writes.
 /// </summary>
 /// <remarks>
-/// Every route is explicit and fixed. A refusal needs no search state, so it carries no search marker: it starts no budget,
-/// needs no authentication and answers the same on a cold or unconfigured host. The shard alias is only a path
-/// segment; it is never looked up. Constraints keep each route to its FHIR grammar, so a request off that grammar is
-/// still a 404. The methods a path serves are those mapped for it, whether it answers or refuses as not implemented; the
-/// <c>Allow</c> header of a <c>405</c> names them.
+/// <para>
+/// A refusal is answered before routing, from the request line alone. It needs no search state, so it carries no search
+/// marker: it starts no budget, needs no authentication and answers the same on a cold or unconfigured host. The shard
+/// alias is only a path segment; it is never looked up. A request that is not exactly one of these FHIR interactions,
+/// with a lexically valid type, id and version, is not ours to answer: it falls through untouched to the host's own
+/// routes, so it keeps the status, <c>Allow</c> header and empty body it has always had. Refusals are deliberately not
+/// mapped as endpoints. The framework rejects the method of a path <i>shape</i> before it evaluates route constraints,
+/// so an extra constrained endpoint would turn the <c>405</c> or <c>404</c> of an unrelated path into something else.
+/// </para>
+/// <para>
+/// The <c>Allow</c> header of a <c>405</c> names the methods that FHIR path serves.
+/// </para>
 /// </remarks>
-internal static class UnsupportedInteractions
+internal static partial class UnsupportedInteractions
 {
     private const string SearchRefused = "System and shard-scoped search is not supported by this host.";
     private const string HistoryRefused = "Versioned reads and history are not supported by this host.";
     private const string OperationRefused = "Operations are not supported by this host.";
     private const string WriteRefused = "This host is read-only: it does not create, update or delete resources.";
 
-    private static readonly string[] Writes = ["POST", "PUT", "PATCH", "DELETE"];
-
-    /// <summary>A FHIR operation name segment: <c>$</c> then a code.</summary>
-    private const string Operation = "{operation:regex(^\\$[A-Za-z][A-Za-z0-9-]*$)}";
-
-    private const string Type = "{type:" + ResourceTypeRouteConstraint.Name + "}";
-    private const string Id = "{id:" + ResourceIdRouteConstraint.Name + "}";
-    private const string VersionId = "{versionId:" + ResourceIdRouteConstraint.Name + "}";
-
-    /// <summary>Maps the refused interactions on the federation base and on each owner-qualified base.</summary>
+    /// <summary>Starts answering the refused interactions ahead of routing, authentication and every other middleware.</summary>
     /// <param name="app">The built application.</param>
     /// <returns>The same application.</returns>
-    public static WebApplication MapUnsupportedInteractions(this WebApplication app)
+    public static WebApplication UseUnsupportedInteractions(this WebApplication app)
     {
-        // The unqualified base is [base]; the owner-qualified base is [base]/shards/{alias}.
-        foreach (string root in new[] { string.Empty, "/shards/{alias}" })
+        app.Use(async (http, next) =>
         {
-            // A system search is GET [base]?_type=…. Every other request to the root, whatever its method, is nothing, as before.
-            app.Map(root.Length == 0 ? "/" : root, (HttpRequest request) =>
-                HttpMethods.IsGet(request.Method) && request.Query.ContainsKey("_type")
-                    ? NotImplemented(SearchRefused)
-                    : Results.NotFound());
-
-            app.MapGet(root + "/_history", () => NotImplemented(HistoryRefused));
-            app.MapPost(root + "/_search", () => NotImplemented(SearchRefused));
-            MapOperation(app, root + "/" + Operation);
-
-            app.MapGet(root + "/" + Type + "/_history", () => NotImplemented(HistoryRefused));
-            MapOperation(app, root + "/" + Type + "/" + Operation);
-
-            app.MapGet(root + "/" + Type + "/" + Id + "/_history", () => NotImplemented(HistoryRefused));
-            app.MapGet(root + "/" + Type + "/" + Id + "/_history/" + VersionId, () => NotImplemented(HistoryRefused));
-            MapOperation(app, root + "/" + Type + "/" + Id + "/" + Operation);
-
-            // [type] and [type]/[id] are served by GET only, so a write is refused whichever base it names.
-            app.MapMethods(root + "/" + Type, Writes, MethodNotAllowed("GET"));
-            app.MapMethods(root + "/" + Type + "/" + Id, Writes, MethodNotAllowed("GET"));
-
-            // These literal siblings of [type] and [type]/[id] must answer a write themselves. Left to routing, a write
-            // that the constrained write routes above also match is a 404, whatever the sibling serves.
-            app.MapMethods(root + "/" + Type + "/_search", ["PUT", "PATCH", "DELETE"], MethodNotAllowed("POST"));
-        }
-
-        app.MapMethods("/metadata", Writes, MethodNotAllowed("GET"));
-
-        // Only the owner-qualified base needs its type search refused; the unqualified one is the federated search.
-        app.MapGet("/shards/{alias}/" + Type, () => NotImplemented(SearchRefused));
-        app.MapPost("/shards/{alias}/" + Type + "/_search", () => NotImplemented(SearchRefused));
+            if (Refuse(http) is { } refusal)
+            {
+                await refusal.ExecuteAsync(http);
+            }
+            else
+            {
+                await next(http);
+            }
+        });
         return app;
     }
 
-    private static void MapOperation(WebApplication app, string pattern) =>
-        app.MapMethods(pattern, ["GET", "POST"], () => NotImplemented(OperationRefused));
+    /// <summary>A FHIR operation name segment: <c>$</c> then a code.</summary>
+    [GeneratedRegex("^\\$[A-Za-z][A-Za-z0-9-]*$", RegexOptions.CultureInvariant)]
+    private static partial Regex OperationName();
+
+    private static IResult? Refuse(HttpContext http)
+    {
+        if (!TrySplit(http.Request.Path.Value, out string[] segments))
+        {
+            return null;
+        }
+
+        // The unqualified base is [base]; the owner-qualified base is [base]/shards/{alias}.
+        bool qualified = segments.Length >= 2 && Is(segments[0], "shards");
+        ReadOnlySpan<string> path = qualified ? segments.AsSpan(2) : segments;
+        string method = http.Request.Method;
+        bool get = HttpMethods.IsGet(method);
+        bool post = HttpMethods.IsPost(method);
+        bool write = post || HttpMethods.IsPut(method) || HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method);
+        bool operation = get || post;
+
+        switch (path.Length)
+        {
+            case 0:
+                // A system search is GET [base]?_type=…. Every other request to the base is nothing, as before.
+                return get && http.Request.Query.ContainsKey("_type") ? NotImplemented(SearchRefused) : null;
+            case 1:
+                string single = path[0];
+                if (Is(single, "_history"))
+                {
+                    return get ? NotImplemented(HistoryRefused) : null;
+                }
+
+                if (Is(single, "_search"))
+                {
+                    return post ? NotImplemented(SearchRefused) : null;
+                }
+
+                if (OperationName().IsMatch(single))
+                {
+                    return operation ? NotImplemented(OperationRefused) : null;
+                }
+
+                // [type] and metadata are served by GET only, so a write is refused whichever base it names.
+                if (qualified && get && IsType(single))
+                {
+                    return NotImplemented(SearchRefused);
+                }
+
+                return write && (IsType(single) || (!qualified && Is(single, "metadata"))) ? MethodNotAllowed(http, "GET") : null;
+            case 2 when IsType(path[0]):
+                string second = path[1];
+                if (Is(second, "_history"))
+                {
+                    return get ? NotImplemented(HistoryRefused) : null;
+                }
+
+                if (OperationName().IsMatch(second))
+                {
+                    return operation ? NotImplemented(OperationRefused) : null;
+                }
+
+                if (Is(second, "_search"))
+                {
+                    // Unqualified, POST [type]/_search is the federated search itself.
+                    if (post)
+                    {
+                        return qualified ? NotImplemented(SearchRefused) : null;
+                    }
+
+                    return write ? MethodNotAllowed(http, "POST") : null;
+                }
+
+                return write && ResourceId.TryParse(second, out _) ? MethodNotAllowed(http, "GET") : null;
+            case 3 when IsType(path[0]) && ResourceId.TryParse(path[1], out _):
+                if (Is(path[2], "_history"))
+                {
+                    return get ? NotImplemented(HistoryRefused) : null;
+                }
+
+                return operation && OperationName().IsMatch(path[2]) ? NotImplemented(OperationRefused) : null;
+            case 4 when IsType(path[0]) && ResourceId.TryParse(path[1], out _) && Is(path[2], "_history") && ResourceId.TryParse(path[3], out _):
+                return get ? NotImplemented(HistoryRefused) : null;
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// Splits a request path into its segments, ignoring one trailing slash as routing does. A path with an empty segment
+    /// is not a FHIR path.
+    /// </summary>
+    private static bool TrySplit(string? path, out string[] segments)
+    {
+        string trimmed = path is { Length: > 0 } ? path[1..] : string.Empty;
+        if (trimmed.Length > 0 && trimmed[^1] == '/')
+        {
+            trimmed = trimmed[..^1];
+        }
+
+        segments = trimmed.Length == 0 ? [] : trimmed.Split('/');
+        return !segments.Contains(string.Empty);
+    }
+
+    private static bool Is(string segment, string literal) => segment.Equals(literal, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsType(string segment) => ResourceType.TryParse(segment, out _);
 
     private static IResult NotImplemented(string diagnostics) =>
         SearchOutcome.NotSupported(StatusCodes.Status501NotImplemented, diagnostics);
 
-    private static Func<HttpContext, IResult> MethodNotAllowed(string allow) => http =>
+    private static IResult MethodNotAllowed(HttpContext http, string allow)
     {
         http.Response.Headers.Allow = allow;
         return SearchOutcome.NotSupported(StatusCodes.Status405MethodNotAllowed, WriteRefused);
-    };
+    }
 }
