@@ -150,17 +150,6 @@ public sealed class PrimarySearchCountTests
         await host.Shards.ObservedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
     }
 
-    [Fact]
-    public async Task PagedTotal_RemainsUnsupportedEvenWithCountProofAndDialects()
-    {
-        using var host = StartCountHost();
-
-        SearchResult result = await host.GetAsync("/Patient?name=Orchid&_total=accurate");
-
-        AssertFailure(result, HttpStatusCode.NotImplemented, "not-supported");
-        host.Shards.Calls.ShouldBeEmpty();
-    }
-
     private static SearchHost StartCountHost(Action<SearchHostSetup>? configure = null) =>
         SearchHost.Start(setup =>
         {

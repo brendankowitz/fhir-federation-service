@@ -259,6 +259,55 @@ public sealed class SearchsetResponseTests
     }
 
     [Fact]
+    public async Task StagedLinkedPage_CarriesTheSuppliedTotalNotTheEntryCount()
+    {
+        Collision collision = LoadCollision();
+
+        IResult result = Stage(collision.Registry, [collision.East, collision.West], total: 37).Complete(new Uri(Next));
+
+        byte[] body = await BodyAsync(result);
+        using JsonDocument document = JsonDocument.Parse(body);
+        JsonElement bundle = document.RootElement;
+        bundle.GetProperty("total").GetInt32().ShouldBe(37);
+        bundle.GetProperty("entry").GetArrayLength().ShouldBe(2);
+        Links(bundle).ShouldBe([("self", Self), ("next", Next)]);
+        CountOccurrences(body, EastBytes).ShouldBe(1);
+        CountOccurrences(body, WestBytes).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task StagedTerminalPage_EmitsAZeroTotalAsARealValue()
+    {
+        Collision collision = LoadCollision();
+
+        JsonElement bundle = await BundleAsync(Stage(collision.Registry, [], total: 0).Complete(null));
+
+        bundle.GetProperty("total").GetInt32().ShouldBe(0);
+        Links(bundle).ShouldBe([("self", Self)]);
+    }
+
+    [Fact]
+    public async Task StagedPageWithoutATotal_OmitsTotal()
+    {
+        Collision collision = LoadCollision();
+
+        JsonElement terminal = await BundleAsync(Stage(collision.Registry, [collision.East]).Complete(null));
+        JsonElement linked = await BundleAsync(Stage(collision.Registry, [collision.East]).Complete(new Uri(Next)));
+
+        terminal.TryGetProperty("total", out _).ShouldBeFalse();
+        linked.TryGetProperty("total", out _).ShouldBeFalse();
+        Links(linked).ShouldBe([("self", Self), ("next", Next)]);
+    }
+
+    [Fact]
+    public void StagedNegativeTotal_IsRejectedBeforeAStagedPageExists()
+    {
+        Collision collision = LoadCollision();
+
+        Should.Throw<ArgumentOutOfRangeException>(() => Stage(collision.Registry, [], total: -1));
+    }
+
+    [Fact]
     public async Task Result_IsOkFhirJsonUtf8WithTheExactBufferedLength()
     {
         Collision collision = LoadCollision();
@@ -337,6 +386,9 @@ public sealed class SearchsetResponseTests
             proxyReads ? proxyReadBase ?? new Uri(ProxyBase) : null,
             total);
     }
+
+    private static SearchsetResponse.Staged Stage(ShardRegistry registry, IReadOnlyList<ShardEntry> matches, int? total = null) =>
+        SearchsetResponse.Stage(registry, new Uri(Self), matches, [], [], new Uri(ProxyBase), static _ => true, total);
 
     private static async Task<(DefaultHttpContext Context, byte[] Body)> ExecuteAsync(IResult result)
     {

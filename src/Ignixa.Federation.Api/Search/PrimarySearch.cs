@@ -31,7 +31,7 @@ namespace Ignixa.Federation.Api.Search;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Scope.</b> Unsorted pages without a total support ordinary predicates, certified distributed reverse chains and
+/// <b>Scope.</b> Unsorted pages support ordinary predicates, certified distributed reverse chains and
 /// depth-one native forward chains the operator listed as passthrough paths. A passthrough forward chain keeps its raw
 /// occurrences and each owner joins locally, as an operator promise for that path only; the caller must be able to read the
 /// target type. Native forward chains do not combine with reverse chains in one search.
@@ -40,7 +40,12 @@ namespace Ignixa.Federation.Api.Search;
 /// its own canonical rewrite of the chain, never the raw chain. A host without that strategy refuses it before any client exists.
 /// Ordinary count-only searches require exact shape proof and an explicit dialect for each shard. Count-only searches
 /// with admitted distributed reverse chains resolve witnesses and then count every owner's generated request through the
-/// same exact executor, within the remaining physical allowance. Ordinary unsorted paged <c>_revinclude</c> is staged by
+/// same exact executor, within the remaining physical allowance. A requested total (<c>_total=accurate</c> or
+/// <c>_total=estimate</c>) is served only on an ordinary unsorted paged search: every owner first counts the search's own
+/// predicates through that executor, on the page's client and budget, and the page carries their sum, zero included. As for
+/// count-only, a host without a dialect for every shard refuses it before any shard call, and a count that fails or cannot
+/// be represented fails the whole request. A continued page counts again from its stored query; no total is carried in a
+/// continuation. Ordinary unsorted paged <c>_revinclude</c> is staged by
 /// the host's <see cref="IRevIncludePageResolver"/>, and a certified <c>_include</c> by <see cref="ForwardIncludeStage"/>,
 /// from exactly the emitted page, on every page including a continued one; neither combines with a chain, a total, a count
 /// or a sort. Both may appear in one search: the forward includes are staged first, then the reverse ones, under one
@@ -48,7 +53,7 @@ namespace Ignixa.Federation.Api.Search;
 /// never a 403. An ordinary paged search the planner certified for <c>_sort=_lastUpdated</c>
 /// or <c>_sort=-_lastUpdated</c> merges the owners' sorted streams through <see cref="SortedPageExecutor"/>; a sort does
 /// not combine with a chain, a total, a count, <c>_include</c> or <c>_revinclude</c>. Other chains, includes, sorts and
-/// paged totals are not executed.
+/// totals on any other shape are not executed.
 /// </para>
 /// <para>
 /// <b>Continuations.</b> A token carries the stored original raw query and the executor's snapshot. Redemption
@@ -178,7 +183,9 @@ internal sealed class PrimarySearch
     /// <remarks>
     /// To enable count-only searches, register an <see cref="IReadOnlyDictionary{TKey,TValue}"/> from <see cref="ShardId"/>
     /// to <see cref="CountDialect"/> for that view. A missing or invalid map disables count execution, including distributed
-    /// reverse-chain counts. It also gates paged reverse-chain entry and continuation redemption: those paths only need the
+    /// reverse-chain counts. The same registration serves a requested total (<c>_total=accurate</c> or <c>_total=estimate</c>)
+    /// on an ordinary paged search, which counts every owner before its page. It also gates paged reverse-chain entry and
+    /// continuation redemption: those paths only need the
     /// executor's explicit dialect map wired, to measure generated requests, and never execute counts.
     /// Paged <c>_revinclude</c> additionally requires an <see cref="IRevIncludePageResolver"/>. The configured host binds
     /// <see cref="RevIncludePageResolver"/> unless the host registers its own; without one such a search is a valid but
@@ -414,6 +421,12 @@ internal sealed class PrimarySearch
             return UnsupportedShape();
         }
 
+        // TryPrepare admits a requested total only on an ordinary unsorted search, so it never meets an include here.
+        if (plan.IncludeTotal)
+        {
+            return await ExecuteTotalledAsync(plan, binding, prepared, predecessor: null, resumeFrom: null, budget);
+        }
+
         if (sources.Length == 0)
         {
             return await ExecuteAsync(type, binding, prepared, predecessor: null, resumeFrom: null, budget,
@@ -457,7 +470,7 @@ internal sealed class PrimarySearch
     {
         if (_countDialects is not { } dialects)
         {
-            return SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not configured on every shard.");
+            return CountNotConfigured();
         }
 
         budget.Checkpoint();
@@ -467,7 +480,7 @@ internal sealed class PrimarySearch
         int allowance = FetchAllowance;
         if (sources.Length == 0)
         {
-            targets = [.. _registry.Shards.Select(s => ShardCountTarget.Search(s.Id, SearchMethod(post, s), NoReplacements))];
+            targets = OrdinaryCountTargets(post);
         }
         else
         {
@@ -496,12 +509,22 @@ internal sealed class PrimarySearch
         }
         catch (ExactCountNotCertifiedException)
         {
-            return SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not certified for this query on every shard.");
+            return CountNotCertified();
         }
 
         budget.Checkpoint();
         return SearchsetResponse.Create(_registry, SelfLink(plan.Type, raw), [], [], [], total: total);
     }
+
+    // Every owner counts the search's own predicates on its own resources, so owner-qualified identities count separately.
+    private ShardCountTarget[] OrdinaryCountTargets(bool post) =>
+        [.. _registry.Shards.Select(s => ShardCountTarget.Search(s.Id, SearchMethod(post, s), NoReplacements))];
+
+    private static IResult CountNotConfigured() =>
+        SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not configured on every shard.");
+
+    private static IResult CountNotCertified() =>
+        SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not certified for this query on every shard.");
 
     private async Task<(ReverseChainResolution? Resolved, IResult? Refused)> ResolveReverseAsync(
         QueryPlan plan, ResourceType[] sources, FederatedCountExecutor counts, IShardClient client, RequestBudget budget)
@@ -751,8 +774,59 @@ internal sealed class PrimarySearch
             return UnsupportedShape();
         }
 
+        // The stored query still requests its total, so each continued page counts again; no total is carried in the token.
+        if (plan.IncludeTotal)
+        {
+            // The recount must not start for an owner input the executor would then refuse, so that drift is 410 before any client.
+            if (!OwnerStillAccepts(snapshot.Continuation, prepared.Streams))
+            {
+                return SearchOutcome.Gone();
+            }
+
+            return await ExecuteTotalledAsync(plan, binding, prepared, predecessor, snapshot.Continuation, budget);
+        }
+
         return await ExecuteAsync(type, binding, prepared, predecessor, snapshot.Continuation, budget,
             revIncludes: revIncludes, forwardIncludes: ForwardIncludeStage.Create(plan, access));
+    }
+
+    /// <summary>Establishes a requested total from every owner's exact count, then serves the page carrying it.</summary>
+    /// <remarks>
+    /// The count runs first, through the same client and budget as the page, so its calls and bytes are charged to this
+    /// request's limits, and a count that does not succeed stops the request before any page call. An uncertified count is
+    /// refused here (400 <c>not-supported</c>); a failing count, an overflowing or missing total, and a budget or deadline
+    /// breach propagate to <see cref="SearchAsync"/>, which classifies them. Only the primary type's owner-qualified matches
+    /// are counted, never includes.
+    /// </remarks>
+    private async Task<IResult> ExecuteTotalledAsync(
+        QueryPlan plan,
+        ContinuationBinding binding,
+        PreparedSearch search,
+        RedeemedContinuation? predecessor,
+        UnsortedContinuation? resumeFrom,
+        RequestBudget budget)
+    {
+        if (_countDialects is not { } dialects)
+        {
+            return CountNotConfigured();
+        }
+
+        budget.Checkpoint();
+        IShardClient client = _clients.CreateClient(_capabilities, budget);
+        var counts = new FederatedCountExecutor(client, _capabilities, dialects, _limits.MaxParallelBackendCalls);
+        int total;
+        try
+        {
+            total = await counts.ExecuteAsync(plan, OrdinaryCountTargets(search.Post), RemainingPhysicalFetches(budget), budget.Token)
+                ?? throw new InvalidOperationException("A plan with a requested total returned no total.");
+        }
+        catch (ExactCountNotCertifiedException)
+        {
+            return CountNotCertified();
+        }
+
+        return await ExecuteAsync(plan.Type, binding, search, predecessor, resumeFrom, budget, client, RemainingPhysicalFetches(budget),
+            total: total);
     }
 
     /// <summary>Runs the shards for one page, links its successor, and materializes the response within the deadline.</summary>
@@ -767,7 +841,8 @@ internal sealed class PrimarySearch
         IShardClient? client = null,
         int? remainingFetches = null,
         RevIncludeStage? revIncludes = null,
-        ForwardIncludeStage? forwardIncludes = null)
+        ForwardIncludeStage? forwardIncludes = null,
+        int? total = null)
     {
         // A request whose deadline passed while its body was read or planned never reaches a shard.
         budget.Checkpoint();
@@ -804,7 +879,7 @@ internal sealed class PrimarySearch
             }
         }
 
-        return await RespondAsync(type, binding, search, predecessor, page.Matches, snapshot, staged, budget);
+        return await RespondAsync(type, binding, search, predecessor, page.Matches, snapshot, staged, budget, total);
     }
 
     /// <summary>
@@ -891,6 +966,23 @@ internal sealed class PrimarySearch
         return true;
     }
 
+    /// <summary>Whether the saved unsorted owner input is still one its owner's current profile accepts, as <see cref="OwnersStillAccept"/> decides for a sorted one.</summary>
+    /// <remarks>
+    /// A saved first request must be within the owner's maximum count, and a saved cursor must be redeemed the way the owner now
+    /// redeems cursors of its stream's method; the executor refuses anything else with an argument fault.
+    /// </remarks>
+    private bool OwnerStillAccepts(UnsortedContinuation saved, IReadOnlyList<ShardSearchRequest> streams)
+    {
+        if (!_registry.TryGetById(saved.Shard, out ShardDescriptor? shard)
+            || streams.FirstOrDefault(stream => stream.Shard == saved.Shard) is not { } stream)
+        {
+            return false;
+        }
+
+        return !((saved.Search is { } search && search.PageSize > shard.Profile.MaxCount)
+            || (saved.Cursor is { } cursor && cursor.Redemption != shard.Profile.RedemptionFor(stream.Method)));
+    }
+
     /// <summary>Merges the owners' sorted streams into one page, links its successor, and materializes the response.</summary>
     /// <remarks>Budget, deadline and shard failures propagate to <see cref="SearchAsync"/>, which classifies them.</remarks>
     private async Task<IResult> ExecuteSortedAsync(
@@ -940,13 +1032,14 @@ internal sealed class PrimarySearch
         IReadOnlyList<ShardEntry> matches,
         byte[]? snapshot,
         StagedIncludes staged,
-        RequestBudget budget)
+        RequestBudget budget,
+        int? total = null)
     {
         SearchsetResponse.Staged page;
         try
         {
             page = SearchsetResponse.Stage(_registry, SelfLink(type, search.RawQuery), matches, staged.Includes, staged.Outcomes,
-                Reads.AlternateBase, Reads.Serves);
+                Reads.AlternateBase, Reads.Serves, total);
         }
         catch (SearchsetEntryException ex) when (_registry.TryGetById(ex.Key.Shard, out ShardDescriptor? shard))
         {
@@ -1293,7 +1386,7 @@ internal sealed class PrimarySearch
     private bool TryPrepare(bool post, string raw, QueryPlan plan, bool reverse, [NotNullWhen(true)] out PreparedSearch? prepared)
     {
         prepared = null;
-        if (plan.PageSize is not { } pageSize || plan.IncludeTotal)
+        if (plan.PageSize is not { } pageSize)
         {
             return false;
         }
@@ -1396,7 +1489,11 @@ internal sealed class PrimarySearch
         // An include of either direction next to any chain would need the chain's own evidence and joins; it is not combined.
         // One distributed forward chain stands alone: it is the only chain in the search.
         // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
-        if ((staged && chained) || (distributed && (chains != 1 || reverse)) || (plan.Sort is not null && (staged || chained || reverse)))
+        // A requested total is counted only on an ordinary unsorted search, the shape the ordinary count targets describe.
+        if ((staged && chained)
+            || (distributed && (chains != 1 || reverse))
+            || ((plan.Sort is not null || plan.IncludeTotal) && (staged || chained || reverse))
+            || (plan.Sort is not null && plan.IncludeTotal))
         {
             return false;
         }
