@@ -38,11 +38,11 @@ The token saves **how to resume**, not the results. The protected state includes
 
 For example, if the first inline link is issued at 10:00 UTC, it expires at 10:15. A successor issued at 10:12 expires at 10:27; the first link still expires at 10:15. If the client keeps paging in time and receives another successor at 10:55, that link expires at **11:00**, not 11:10. Cached links have the same token deadlines, but the store can expire a predecessor sooner, as described below. The host also checks the next link's deadline before returning a staged Bundle. [Lifetime rules][protector] · [boundary tests on the HTTP route][http-tests].
 
-<a id="drain-deadline"></a>
+The gateway does not validate a proxy's limits, an extra public base-path prefix, or HTTP/2 header limits. For sizing, follow a returned next link through the **actual ingress**, using the deployed protocol, longest public base path and realistic chain rewrites. A 2,100-byte plaintext envelope misses the default **inline** limit before encryption, regardless of how few matches the client asked for. Narrow the original search or its resolved key set first. If you raise the inline limit, verify the complete next GET on every hop; increasing it alone cannot raise a proxy's request-line ceiling. See [Limits and budgets](limits.md) and [Configuration binding](binding.md). [Size decision][protector] · [link and ingress checks][route].
 
 ### Drain deadline
 
-A rollback or cutover that must keep outstanding links redeemable (sorted links, disabling Redis, paged totals, and the `_has` mode change in [status](status.md)) waits for a **drain deadline**. It is not a fresh `AbsoluteLifetime` counted from now, from the admission cutoff, or taken from the default.
+A rollback or cutover that must keep outstanding links redeemable (sorted links, disabling Redis, paged totals, and the `_has` mode change in [status](status.md#changing-a-_has-paths-resolution-mode)) waits for a **drain deadline**. It is not a fresh `AbsoluteLifetime` counted from now, from the admission cutoff, or taken from the default.
 
 - **Per chain.** A chain's deadline is the time its **first** token was issued plus the `AbsoluteLifetime` the issuing replica used at that moment. Successors carry it forward unchanged, and neither a later change to the setting nor a receiver's shorter `AbsoluteLifetime` moves it.
 - **Drain deadline.** The latest such deadline among the affected chains that may still be live. Sliding expiry is distinct: it can end an individual link sooner, but it does not extend or shorten the chain's deadline, so do not use it as the drain deadline.
@@ -51,8 +51,6 @@ A rollback or cutover that must keep outstanding links redeemable (sorted links,
 - **If it cannot be bounded,** retain compatible routing until it can. Establishing a bound that is still in the future is not a reason to switch; switch only after it has passed.
 
 Illustration, in seconds: a chain first issued at +2 under a 120 s lifetime ends at +122, and a chain first issued at +3 under a 60 s lifetime ends at +63. The exact drain deadline is +122. The conservative bound is the last first issuance (+3) plus the longest lifetime (120), which is +123.
-
-The gateway does not validate a proxy's limits, an extra public base-path prefix, or HTTP/2 header limits. For sizing, follow a returned next link through the **actual ingress**, using the deployed protocol, longest public base path and realistic chain rewrites. A 2,100-byte plaintext envelope misses the default **inline** limit before encryption, regardless of how few matches the client asked for. Narrow the original search or its resolved key set first. If you raise the inline limit, verify the complete next GET on every hop; increasing it alone cannot raise a proxy's request-line ceiling. See [Limits and budgets](limits.md) and [Configuration binding](binding.md). [Size decision][protector] · [link and ingress checks][route].
 
 <a id="where-redis-fits-and-where-it-does-not"></a>
 
