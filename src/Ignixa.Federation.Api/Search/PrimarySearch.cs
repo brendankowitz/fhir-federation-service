@@ -76,7 +76,8 @@ namespace Ignixa.Federation.Api.Search;
 /// Reverse-chain continuations also pin the witness definitions and all discovery
 /// shards, recheck source-type permission, and replay frozen owner streams without repeating witness discovery. A
 /// passthrough <c>_has</c> pins its source reference and terminal definition, rechecks source-type permission, and replays
-/// its ordinary streams; a path now resolved in the other mode is 410.
+/// its ordinary streams; a path now resolved in the other mode is 410, as is a saved owner input its owner's current
+/// profile no longer accepts (a first request beyond its maximum count, or a cursor it now redeems another way), before any client.
 /// A sorted token carries the sorted executor's snapshot in the same frame; its family is told apart by the snapshot's
 /// version byte. Its redemption also requires the saved direction, and that every saved owner input is still one the
 /// owner's current profile accepts (a saved first request within its maximum count, a saved cursor redeemed the same
@@ -785,15 +786,17 @@ internal sealed class PrimarySearch
             return UnsupportedShape();
         }
 
+        // Neither a recount nor a replayed native _has may start for an owner input its owner's current profile no longer
+        // accepts: the executor would refuse it only after a client exists, or resend a first request beyond the owner's
+        // maximum count. Either is the same owner drift as a changed profile name, so it is 410 before any client.
+        if ((plan.IncludeTotal || IsPassthroughReverse(plan)) && !OwnerStillAccepts(snapshot.Continuation, prepared.Streams))
+        {
+            return SearchOutcome.Gone();
+        }
+
         // The stored query still requests its total, so each continued page counts again; no total is carried in the token.
         if (plan.IncludeTotal)
         {
-            // The recount must not start for an owner input the executor would then refuse, so that drift is 410 before any client.
-            if (!OwnerStillAccepts(snapshot.Continuation, prepared.Streams))
-            {
-                return SearchOutcome.Gone();
-            }
-
             return await ExecuteTotalledAsync(plan, binding, prepared, predecessor, snapshot.Continuation, budget);
         }
 
@@ -1558,6 +1561,10 @@ internal sealed class PrimarySearch
     /// <summary>Whether the plan discovers reverse-chain witnesses itself, as opposed to passing a native <c>_has</c> through.</summary>
     private static bool IsDistributedReverse(QueryPlan plan) =>
         plan.Occurrences.Any(o => (o.Kind, o.Action) is (OccurrenceKind.ReverseChain, OccurrenceAction.Replace));
+
+    /// <summary>Whether the plan passes a native <c>_has</c> through to its owners' ordinary streams.</summary>
+    private static bool IsPassthroughReverse(QueryPlan plan) =>
+        plan.Occurrences.Any(o => (o.Kind, o.Action) is (OccurrenceKind.ReverseChain, OccurrenceAction.Keep));
 
     private static bool IsDistributedForward(QueryPlan plan) =>
         plan.Occurrences.Any(o => (o.Kind, o.Action) is (OccurrenceKind.ForwardChain, OccurrenceAction.Replace));

@@ -4,6 +4,7 @@ using System.Text.Json;
 using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Execution.Counts;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
@@ -425,6 +426,130 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         redeemer.Shards.Calls.ShouldBeEmpty();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APostOriginLinkWhoseOwnerNowRedeemsItsSavedCursorAnotherWayRestartsBeforeAnyClient(bool policyChanged)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Shards.Resources = CorpusWithSecondEastMatch();
+
+            // A cursor's follow filter would be registered in this host's script only; every east patient is a local match
+            // here, so an unfiltered cursor pages the same patients in the redeeming host.
+            s.Shards.MatchFollows = false;
+        });
+
+        // East joins two local matches, so its one-entry page leaves a saved cursor of its POST stream, followed with GET.
+        SearchResult first = await issuer.PostFormAsync("/Patient/_search", Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        first.Entries.ShouldBe([(SearchWorld.EastDupUrl, Body("east"))]);
+        issuer.Shards.Calls.ShouldBe([new ShardCall("east", ShardSearchMethod.PostSearch, Has, 1, null)]);
+        string next = first.Link("next").ShouldNotBeNull();
+
+        // The same profile name, so the same registry revision and the same replanned streams; only how east redeems the
+        // cursors of its POST streams may have changed in place.
+        var east = new BackendProfile(SearchWorld.PostCapable.Name, SupportsPostSearch: true, SearchWorld.PostCapable.MaxCount,
+            policyChanged ? NextLinkRedemption.RepostToSearch : NextLinkRedemption.FollowGet, null);
+        using SearchHost redeemer = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Shards.Resources = CorpusWithSecondEastMatch();
+            s.Capabilities = Capabilities(registry: SearchWorld.ReverseRegistry(extraWitnessShard: false, east));
+        });
+
+        SearchResult followed = await redeemer.FollowAsync(next);
+
+        if (policyChanged)
+        {
+            followed.StatusCode.ShouldBe(HttpStatusCode.Gone, followed.Body);
+            followed.IssueCode.ShouldBe("not-found");
+            redeemer.Shards.Views.ShouldBeEmpty();
+            redeemer.Shards.Calls.ShouldBeEmpty();
+            return;
+        }
+
+        followed.StatusCode.ShouldBe(HttpStatusCode.OK, followed.Body);
+        followed.Entries.ShouldBe([(EastOnlyUrl, Body("east", "east-only"))]);
+        ShardCall follow = redeemer.Shards.Calls.ShouldHaveSingleItem();
+        (follow.Shard, follow.Method, follow.Parameters).ShouldBe(("east", (ShardSearchMethod?)null, (string?)null));
+        follow.Target.ShouldNotBeNull();
+
+        SearchResult last = await redeemer.FollowAsync(followed.Link("next").ShouldNotBeNull());
+
+        last.StatusCode.ShouldBe(HttpStatusCode.OK, last.Body);
+        last.Entries.ShouldBe([(SearchWorld.WestDupUrl, Body("west"))]);
+        last.Link("next").ShouldBeNull();
+        redeemer.Shards.Calls[^1].ShouldBe(new ShardCall("west", ShardSearchMethod.Get, Has, 1, null));
+    }
+
+    [Theory]
+    [InlineData(100)]
+    [InlineData(2)]
+    [InlineData(1)]
+    public async Task ASavedOwnerSearchBeyondTheOwnersCurrentMaxCountRestartsBeforeAnyClient(int eastMaxCount)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Shards.Resources = CorpusWithSecondEastMatch();
+        });
+        SearchResult first = await issuer.GetAsync("/Patient?" + Has + "&_count=2");
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        issuer.Shards.Calls.ShouldBe([new ShardCall("east", ShardSearchMethod.Get, Has, 2, null)]);
+
+        // Two owners never fill a page inside a speculative owner page, so the bookmark that replays east's sent first request
+        // past dup (what the executor saves when a page fills inside a third owner's page, or inside a page larger than asked)
+        // is issued here, signed by the same keys, around the real token's stored query and streams.
+        ContinuationProtector protector = Protector(ring);
+        SearchCapabilities view = Capabilities();
+        RedeemedContinuation issued = protector.Redeem(Token(first.Link("next").ShouldNotBeNull()), Binding(),
+            (group, key) => Revision(view, group, key)).Continuation.ShouldNotBeNull();
+        SearchContinuationFrame.TryRead(issued.Snapshot.AsSpan(), out SearchContinuationFrame? frame).ShouldBe(UnsortedSnapshotOutcome.Success);
+        var codec = new UnsortedSnapshotCodec(new TokenOptions().MaxInlineTokenBytes, view.Registry);
+        codec.Decode(frame!.Snapshot, out UnsortedContinuationSnapshot? saved).ShouldBe(UnsortedSnapshotOutcome.Success);
+        ShardSearchRequest sent = saved!.Streams.Single(stream => stream.Shard.Value == "east");
+        sent.PageSize.ShouldBe(2);
+        var resume = UnsortedContinuation.AtSearch(sent, new ResourceKey(sent.Shard, sent.Type, ResourceId.Parse("dup")));
+        codec.Encode(new UnsortedContinuationSnapshot(saved.Streams, saved.PageSize, resume), out byte[]? encoded)
+            .ShouldBe(UnsortedSnapshotOutcome.Success);
+        string token = protector.IssueSuccessor(issued, new SearchContinuationFrame(frame.Post, frame.RawQuery, encoded!).ToArray())
+            .InlineToken.ShouldNotBeNull();
+
+        // The same profile name, so the same registry revision and the same replanned streams; only east's _count ceiling moves.
+        var east = new BackendProfile(SearchWorld.PostCapable.Name, SupportsPostSearch: true, eastMaxCount,
+            NextLinkRedemption.FollowGet, null);
+        using SearchHost redeemer = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Shards.Resources = CorpusWithSecondEastMatch();
+            s.Capabilities = Capabilities(registry: SearchWorld.ReverseRegistry(extraWitnessShard: false, east));
+        });
+
+        SearchResult replayed = await redeemer.GetAsync("/Patient?ct=" + token);
+
+        if (eastMaxCount < sent.PageSize)
+        {
+            replayed.StatusCode.ShouldBe(HttpStatusCode.Gone, replayed.Body);
+            replayed.IssueCode.ShouldBe("not-found");
+            redeemer.Shards.Views.ShouldBeEmpty();
+            redeemer.Shards.Calls.ShouldBeEmpty();
+            return;
+        }
+
+        replayed.StatusCode.ShouldBe(HttpStatusCode.OK, replayed.Body);
+        replayed.Entries.ShouldBe([(EastOnlyUrl, Body("east", "east-only")), (SearchWorld.WestDupUrl, Body("west"))]);
+        replayed.Link("next").ShouldBeNull();
+        redeemer.Shards.Calls.ShouldBe(
+        [
+            new ShardCall("east", ShardSearchMethod.Get, Has, 2, null),
+            new ShardCall("west", ShardSearchMethod.Get, Has, 1, null),
+        ]);
+    }
+
     private static SearchHost Start(Action<SearchHostSetup>? configure = null, bool dialects = true) =>
         SearchHost.Start(setup =>
         {
@@ -440,9 +565,10 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         });
 
     private static SearchCapabilities Capabilities(
-        IEnumerable<string>? countShapes = null, string? withoutNativeReverse = null, string? tokenModifier = null) =>
+        IEnumerable<string>? countShapes = null, string? withoutNativeReverse = null, string? tokenModifier = null,
+        ShardRegistry? registry = null) =>
         SearchWorld.Capabilities(exactCountShapes: ["Patient?", "Patient?_id=,", .. countShapes ?? []], reverseChain: true,
-            withoutNativeReverse: withoutNativeReverse, tokenModifier: tokenModifier);
+            withoutNativeReverse: withoutNativeReverse, tokenModifier: tokenModifier, registry: registry);
 
     /// <summary>
     /// Models a native reverse-chain owner: a <c>Patient</c> search carrying the <c>_has</c>, however its key is spelled and
@@ -481,12 +607,24 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         return resources;
     }
 
+    /// <summary>The collision corpus with a local witness of east's <c>east-only</c> patient, so east joins two matches.</summary>
+    private static Dictionary<string, IReadOnlyList<SearchWorld.SeedResource>> CorpusWithSecondEastMatch()
+    {
+        var resources = SearchWorld.Resources.ToDictionary(StringComparer.Ordinal);
+        const string witness = """
+            {"resourceType":"Observation","id":"east-only-witness","code":{"coding":[{"code":"oracle-code"}]},
+            "subject":{"reference":"Patient/east-only"}}
+            """;
+        resources["east"] = [.. resources["east"], new("Observation", "east-only-witness", Encoding.UTF8.GetBytes(witness))];
+        return resources;
+    }
+
     private static void RestrictSource(SearchHostSetup setup) => setup.Settings.Remove($"Federation:Host:Roles:{SearchWorld.ReaderRole}:1");
 
     private static Task<SearchResult> SendAsync(SearchHost host, bool post, string query) =>
         post ? host.PostFormAsync("/Patient/_search", query) : host.GetAsync("/Patient?" + query);
 
-    private static string Body(string shard) => Encoding.UTF8.GetString(SearchWorld.Slice(shard, "Patient", "dup"));
+    private static string Body(string shard, string id = "dup") => Encoding.UTF8.GetString(SearchWorld.Slice(shard, "Patient", id));
 
     private static ContinuationProtector Protector(IsolatedKeyRing ring) =>
         new(ring.CreateProvider(), new TokenOptions(), TimeProvider.System);
