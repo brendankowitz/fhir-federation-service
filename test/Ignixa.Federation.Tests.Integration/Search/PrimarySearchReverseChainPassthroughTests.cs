@@ -1,10 +1,14 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution.Counts;
+using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Tests.Integration.Authentication;
 using Ignixa.Federation.Tests.Integration.Continuations;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
@@ -123,11 +127,12 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     public async Task AFalseLocalityPromiseMissesACrossOwnerWitnessThatDistributedResolutionFinds()
     {
         // West holds the only witness of east's east-only patient, by canonical absolute reference: no owner joins it locally.
-        using SearchHost passthrough = Start(s => s.Shards.Resources = CorpusWithForeignWitness());
+        Dictionary<string, IReadOnlyList<SearchWorld.SeedResource>> corpus = CorpusWithForeignWitness();
+        using SearchHost passthrough = Start(s => s.Shards.Resources = corpus);
         using SearchHost distributed = Start(s =>
         {
             s.Settings.Remove(PassthroughKey);
-            s.Shards.Resources = CorpusWithForeignWitness();
+            s.Shards.Resources = corpus;
             s.Shards.FilterGeneratedIds = true;
         });
 
@@ -180,9 +185,8 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     [InlineData("&_total=accurate", HttpStatusCode.NotImplemented)]
     [InlineData("&_count=0", HttpStatusCode.NotImplemented)]
     [InlineData("&_summary=count", HttpStatusCode.NotImplemented)]
-    [InlineData("&_sort=_lastUpdated", HttpStatusCode.BadRequest)]
     [InlineData("&_has:Observation:subject:_id=obs-dup", HttpStatusCode.NotImplemented)]
-    public async Task CountTotalSortAndSecondChainShapesAreStillRefusedWithoutAClient(string controls, HttpStatusCode status)
+    public async Task CountTotalAndSecondChainShapesAreStillRefusedWithoutAClient(string controls, HttpStatusCode status)
     {
         using SearchHost host = Start(s => s.Capabilities = Capabilities(countShapes: ["Patient?_has:Observation:subject:code"]));
 
@@ -193,14 +197,39 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
-    [Fact]
-    public async Task AReverseIncludeNextToThePassthroughChainIsStillRefusedWithoutAClient()
+    /// <summary>
+    /// Each combination carries the proof the planner needs to admit it, so the refusal is the route's own 501 for an
+    /// unsupported shape, not the planner's 400 for a missing proof.
+    /// </summary>
+    [Theory]
+    [InlineData("sort")]
+    [InlineData("include")]
+    [InlineData("revinclude")]
+    [InlineData("distributed _has")]
+    public async Task APlannableSortIncludeOrDistributedReverseChainBesideThePassthroughChainIsRefusedWithoutAClient(string combination)
     {
-        using SearchHost host = Start(s => s.Capabilities = SearchWorld.Capabilities(reverseChain: true, revInclude: true));
+        using SearchHost host = Start(s =>
+        {
+            s.Capabilities = SearchWorld.Capabilities(
+                exactCountShapes: ["Patient?", "Patient?_id=,"],
+                reverseChain: true,
+                registry: combination == "sort" ? SearchWorld.SortableRegistry : null,
+                organizationInclude: combination == "include",
+                revInclude: combination == "revinclude",
+                conditionReverseChain: combination == "distributed _has");
+            s.Settings[$"Federation:Host:Roles:{SearchWorld.ReaderRole}:2"] = "Condition";
+        });
+        string query = combination switch
+        {
+            "sort" => "&_sort=_lastUpdated",
+            "include" => "&_include=Patient:organization",
+            "revinclude" => "&_revinclude=Observation:subject",
+            _ => "&_has:Condition:subject:_id=condition-1",
+        };
 
-        SearchResult refused = await host.GetAsync("/Patient?" + Paged + "&_revinclude=Observation:subject");
+        SearchResult refused = await host.GetAsync("/Patient?" + Paged + query);
 
-        refused.StatusCode.ShouldBe(HttpStatusCode.NotImplemented);
+        refused.StatusCode.ShouldBe(HttpStatusCode.NotImplemented, combination);
         host.Shards.Views.ShouldBeEmpty();
         host.Shards.Calls.ShouldBeEmpty();
     }
@@ -267,6 +296,111 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACertifiedModifierKeepsItsNoncanonicalRawSpellingOnEveryOwnerRequestAndReplay(bool post)
+    {
+        // Encoded colons in the key, and in a form body an encoded unreserved hyphen in the value: each owner must get these
+        // exact bytes. A GET URL keeps only the colons, because the client's Uri unescapes unreserved characters before sending.
+        string raw = "_has%3AObservation%3Asubject%3Acode%3Atext=" + (post ? "oracle%2Dcode" : "oracle-code");
+        using SearchHost host = Start(s => s.Capabilities = Capabilities(tokenModifier: "text"));
+
+        SearchResult first = await SendAsync(host, post, raw + "&_count=1");
+
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        first.Entries.ShouldBe([(SearchWorld.EastDupUrl, Body("east"))]);
+        first.Link("self").ShouldBe(SearchWorld.PublicBase + "/Patient?" + raw + "&_count=1");
+        host.Shards.Calls.ShouldBe([new ShardCall("east", post ? ShardSearchMethod.PostSearch : ShardSearchMethod.Get, raw, 1, null)]);
+        string next = first.Link("next").ShouldNotBeNull();
+
+        SearchResult second = await host.FollowAsync(next);
+        SearchResult replayed = await host.FollowAsync(next);
+
+        second.StatusCode.ShouldBe(HttpStatusCode.OK);
+        second.Entries.ShouldBe([(SearchWorld.WestDupUrl, Body("west"))]);
+        replayed.StatusCode.ShouldBe(HttpStatusCode.OK);
+        replayed.Entries.ShouldBe(second.Entries);
+        host.Shards.Calls.Skip(1).ShouldBe(
+        [
+            new ShardCall("west", ShardSearchMethod.Get, raw, 1, null),
+            new ShardCall("west", ShardSearchMethod.Get, raw, 1, null),
+        ]);
+    }
+
+    [Fact]
+    public async Task TheTokenPinsTheSourceReferenceAndTheTerminalDefinitionUnderAModifier()
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost host = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Capabilities = Capabilities(tokenModifier: "text");
+        });
+        SearchResult first = await host.GetAsync("/Patient?_has:Observation:subject:code:text=oracle-code&_count=1");
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var consulted = new HashSet<(ContinuationDependencyGroup, string)>();
+        SearchCapabilities view = Capabilities(tokenModifier: "text");
+
+        Protector(ring).Redeem(Token(first.Link("next").ShouldNotBeNull()), Binding(), (group, key) =>
+        {
+            consulted.Add((group, key));
+            return Revision(view, group, key);
+        }).Outcome.ShouldBe(ContinuationRedemptionOutcome.Redeemed);
+
+        // Owners join locally, so the primary _id the distributed mode pins is not consulted.
+        consulted.ShouldBe(new HashSet<(ContinuationDependencyGroup, string)>
+        {
+            (ContinuationDependencyGroup.Shard, "east"), (ContinuationDependencyGroup.Shard, "west"),
+            (ContinuationDependencyGroup.Definition, "Observation.subject"), (ContinuationDependencyGroup.Definition, "Observation.code"),
+        }, ignoreOrder: true);
+    }
+
+    [Theory]
+    [InlineData("Observation.subject", true)]
+    [InlineData("Observation.code", true)]
+    [InlineData("Observation.subject", false)]
+    [InlineData("Observation.code", false)]
+    public async Task EachPinnedDefinitionIsComparedBeforeAnyClient(string definition, bool stale)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(s => s.Protection = ring.CreateProvider());
+        using SearchHost redeemer = Start(s => s.Protection = ring.CreateProvider());
+        SearchResult first = await issuer.GetAsync("/Patient?" + Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        string next = first.Link("next").ShouldNotBeNull();
+        ContinuationProtector protector = Protector(ring);
+        SearchCapabilities view = Capabilities();
+        RedeemedContinuation issued = protector.Redeem(Token(next), Binding(), (group, key) => Revision(view, group, key))
+            .Continuation.ShouldNotBeNull();
+        var shards = view.Registry.Shards.ToDictionary(s => s.Id.Value, s => view.Registry.ComputeVersion([s.Id]), StringComparer.Ordinal);
+        List<KeyValuePair<string, string>> definitions = [];
+        foreach (string key in new[] { "Observation.subject", "Observation.code" })
+        {
+            string[] parts = key.Split('.');
+            string revision = view.GetResolvedDefinitionRevision(ResourceType.Parse(parts[0]), parts[1]).ShouldNotBeNull();
+            if (key != definition)
+            {
+                definitions.Add(KeyValuePair.Create(key, revision));
+            }
+            else if (stale)
+            {
+                definitions.Add(KeyValuePair.Create(key, "prior-expression-revision"));
+            }
+        }
+
+        ContinuationIssue forged = protector.Issue(Binding(), ContinuationDependencySet.Create(shards, definitions), issued.Snapshot.AsSpan());
+        SearchResult refused = await redeemer.GetAsync("/Patient?ct=" + forged.InlineToken.ShouldNotBeNull());
+
+        // The query still plans here, so only the pinned revision decides: drift restarts the search, and a manifest that
+        // omits a pin is not one this plan produces.
+        refused.StatusCode.ShouldBe(stale ? HttpStatusCode.Gone : HttpStatusCode.BadRequest);
+        refused.IssueCode.ShouldBe(stale ? "not-found" : "invalid");
+        redeemer.Shards.Views.ShouldBeEmpty();
+        redeemer.Shards.Calls.ShouldBeEmpty();
+        (await redeemer.FollowAsync(next)).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
     [Fact]
     public async Task APassthroughTokenOnADistributedHostWithoutADialectMapRestartsBeforeAnyClient()
     {
@@ -305,20 +439,23 @@ public sealed class PrimarySearchReverseChainPassthroughTests
             }
         });
 
-    private static SearchCapabilities Capabilities(IEnumerable<string>? countShapes = null, string? withoutNativeReverse = null) =>
+    private static SearchCapabilities Capabilities(
+        IEnumerable<string>? countShapes = null, string? withoutNativeReverse = null, string? tokenModifier = null) =>
         SearchWorld.Capabilities(exactCountShapes: ["Patient?", "Patient?_id=,", .. countShapes ?? []], reverseChain: true,
-            withoutNativeReverse: withoutNativeReverse);
+            withoutNativeReverse: withoutNativeReverse, tokenModifier: tokenModifier);
 
     /// <summary>
-    /// Models a native reverse-chain owner: a <c>Patient</c> search carrying the <c>_has</c> keeps only the patients that an
-    /// <c>oracle-code</c> <c>Observation</c> on the same shard references relatively. Every other search is unaffected.
+    /// Models a native reverse-chain owner: a <c>Patient</c> search carrying the <c>_has</c>, however its key is spelled and
+    /// whatever terminal modifier it has, keeps only the patients that an <c>oracle-code</c> <c>Observation</c> on the same shard
+    /// references relatively. Every other search is unaffected.
     /// </summary>
     private static void JoinLocally(ScriptedShards shards)
     {
         shards.MatchFollows = true;
         shards.Matches = (request, resource) =>
             request.Type.Value != "Patient"
-            || !request.Parameters.Any(p => p.Key == "_has:Observation:subject:code" && p.Value == "oracle-code")
+            || !request.Parameters.Any(p => WebUtility.UrlDecode(p.Key).Split(':') is ["_has", "Observation", "subject", "code", ..]
+                && WebUtility.UrlDecode(p.Value) == "oracle-code")
             || shards.Resources[request.Shard.Value].Any(o => o.Type == "Observation" && Witnesses(o, resource.Id));
     }
 
@@ -350,4 +487,20 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         post ? host.PostFormAsync("/Patient/_search", query) : host.GetAsync("/Patient?" + query);
 
     private static string Body(string shard) => Encoding.UTF8.GetString(SearchWorld.Slice(shard, "Patient", "dup"));
+
+    private static ContinuationProtector Protector(IsolatedKeyRing ring) =>
+        new(ring.CreateProvider(), new TokenOptions(), TimeProvider.System);
+
+    private static string Token(string next) => new Uri(next).Query["?ct=".Length..];
+
+    private static ContinuationBinding Binding() =>
+        ContinuationBinding.Create(SyntheticIdentityProvider.TrustedIssuer, "synthetic-subject",
+            SearchWorld.CallerObjectId, null, [SearchWorld.ReaderRole]);
+
+    private static string? Revision(SearchCapabilities view, ContinuationDependencyGroup group, string key) =>
+        group == ContinuationDependencyGroup.Shard
+            ? view.Registry.ComputeVersion([ShardId.Parse(key)])
+            : key.Split('.', 2) is [string type, string code]
+                ? view.GetResolvedDefinitionRevision(ResourceType.Parse(type), code)
+                : null;
 }
