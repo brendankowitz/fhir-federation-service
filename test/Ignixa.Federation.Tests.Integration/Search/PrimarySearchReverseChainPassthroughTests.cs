@@ -29,7 +29,187 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     private const string Path = "Observation.subject:Patient";
     private const string Has = "_has:Observation:subject:code=oracle-code";
     private const string Paged = Has + "&_count=1";
+    private const string AlphaCode = "alpha-code";
+    private const string BetaCode = "beta-code";
+    private const string Alpha = "_has:Observation:subject:code=" + AlphaCode;
+    private const string RepeatedPaged = Alpha + "&_has%3AObservation%3Asubject%3Acode=beta-code&_count=1";
     private const string EastOnlyUrl = "https://fhir-east.example.org/Patient/east-only";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RepeatsOfTheSameHasAreIndependentExistentialsSentUnchangedInOrderToEveryOwner(bool post)
+    {
+        // The second occurrence keeps its encoded key (and, in a form body, an encoded unreserved hyphen in its value); each owner
+        // must get both occurrences, in order and uncombined. A GET URL keeps only the colons, because the client's Uri
+        // unescapes unreserved characters before sending.
+        string beta = "_has%3AObservation%3Asubject%3Acode=beta" + (post ? "%2D" : "-") + "code";
+        string raw = Alpha + "&" + beta;
+        using SearchHost host = Start(s => s.Shards.Resources = CorpusWithTwoWitnesses());
+
+        SearchResult first = await SendAsync(host, post, raw + "&_count=1");
+
+        // east/dup is witnessed by two different observations, one per occurrence; east-only has only the alpha witness.
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        first.Entries.ShouldBe([(SearchWorld.EastDupUrl, Body("east"))]);
+        first.Link("self").ShouldBe(SearchWorld.PublicBase + "/Patient?" + raw + "&_count=1");
+        host.Shards.Views.Count.ShouldBe(1);
+        host.Shards.Calls.ShouldBe([new ShardCall("east", post ? ShardSearchMethod.PostSearch : ShardSearchMethod.Get, raw, 1, null)]);
+        string next = first.Link("next").ShouldNotBeNull();
+        next.ShouldStartWith(SearchWorld.PublicBase + "/Patient?ct=");
+
+        // west's same-id patient is a separate resource; west-only has only the beta witness and is not returned.
+        SearchResult second = await host.FollowAsync(next);
+
+        second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
+        second.Entries.ShouldBe([(SearchWorld.WestDupUrl, Body("west"))]);
+        second.Link("next").ShouldBeNull();
+        host.Shards.Calls[^1].ShouldBe(new ShardCall("west", ShardSearchMethod.Get, raw, 1, null));
+    }
+
+    [Fact]
+    public async Task FormPostKeepsAHasInTheUrlAndAHasInTheBodyInThatOrderAndContinuesWithGet()
+    {
+        const string urlHas = "_has%3AObservation%3Asubject%3Acode=alpha-code";
+        const string bodyHas = "_has:Observation:subject:code=beta-code";
+        using SearchHost host = Start(s => s.Shards.Resources = CorpusWithTwoWitnesses());
+
+        SearchResult first = await host.PostFormAsync("/Patient/_search?" + urlHas, bodyHas + "&_count=1");
+
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        first.Entries.ShouldBe([(SearchWorld.EastDupUrl, Body("east"))]);
+        first.Link("self").ShouldBe(SearchWorld.PublicBase + "/Patient?" + urlHas + "&" + bodyHas + "&_count=1");
+        host.Shards.Calls.ShouldBe([new ShardCall("east", ShardSearchMethod.PostSearch, urlHas + "&" + bodyHas, 1, null)]);
+
+        SearchResult second = await host.FollowAsync(first.Link("next").ShouldNotBeNull());
+
+        second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
+        second.Entries.ShouldBe([(SearchWorld.WestDupUrl, Body("west"))]);
+        host.Shards.Calls[^1].ShouldBe(new ShardCall("west", ShardSearchMethod.Get, urlHas + "&" + bodyHas, 1, null));
+    }
+
+    [Fact]
+    public async Task ARepeatedHasContinuationReplaysOnAPeerHostWithTheSameOrderedOccurrences()
+    {
+        const string raw = Alpha + "&_has%3AObservation%3Asubject%3Acode=beta-code";
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(s => Peer(s, ring));
+        using SearchHost peer = Start(s => Peer(s, ring));
+        SearchResult first = await issuer.GetAsync("/Patient?" + raw + "&_count=1");
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        string next = first.Link("next").ShouldNotBeNull();
+
+        SearchResult second = await peer.FollowAsync(next);
+        SearchResult replayed = await peer.FollowAsync(next);
+
+        second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
+        second.Entries.ShouldBe([(SearchWorld.WestDupUrl, Body("west"))]);
+        replayed.StatusCode.ShouldBe(HttpStatusCode.OK, replayed.Body);
+        replayed.Entries.ShouldBe(second.Entries);
+        peer.Shards.Calls.ShouldBe(
+        [
+            new ShardCall("west", ShardSearchMethod.Get, raw, 1, null),
+            new ShardCall("west", ShardSearchMethod.Get, raw, 1, null),
+        ]);
+
+        static void Peer(SearchHostSetup setup, IsolatedKeyRing keys)
+        {
+            setup.Protection = keys.CreateProvider();
+            setup.Shards.Resources = CorpusWithTwoWitnesses();
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ARepeatedHasNeedsEveryOwnersRepetitionProofAndTheSourceGrantBeforeAnyClient(bool post, bool oneOwnerProves)
+    {
+        string[] proof = oneOwnerProves ? ["east"] : [];
+        using SearchHost missing = Start(s => s.Capabilities = Capabilities(repeatProof: proof));
+        using SearchHost withoutGrant = Start(RestrictSource);
+
+        SearchResult unproven = await SendAsync(missing, post, RepeatedPaged);
+        SearchResult denied = await SendAsync(withoutGrant, post, RepeatedPaged);
+
+        unproven.StatusCode.ShouldBe(HttpStatusCode.BadRequest, unproven.Body);
+        missing.Shards.Views.ShouldBeEmpty();
+        missing.Shards.Calls.ShouldBeEmpty();
+        denied.StatusCode.ShouldBe(HttpStatusCode.Forbidden, denied.Body);
+        withoutGrant.Shards.Views.ShouldBeEmpty();
+        withoutGrant.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task ARepeatedHasWhereOneOwnerLacksNativeReverseProofIsRefusedBeforeAnyClient()
+    {
+        using SearchHost host = Start(s => s.Capabilities = Capabilities(withoutNativeReverse: "west"));
+
+        SearchResult refused = await host.GetAsync("/Patient?" + RepeatedPaged);
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest, refused.Body);
+        host.Shards.Views.ShouldBeEmpty();
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("repetition proof lost", HttpStatusCode.Gone)]
+    [InlineData("native proof lost", HttpStatusCode.Gone)]
+    [InlineData("source grant lost", HttpStatusCode.Forbidden)]
+    public async Task ARepeatedHasContinuationRedeemedWhereAProofOrGrantWasLostIsRefusedBeforeAnyClient(string lost, HttpStatusCode status)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Shards.Resources = CorpusWithTwoWitnesses();
+        });
+        using SearchHost peer = Start(s =>
+        {
+            s.Protection = ring.CreateProvider();
+            switch (lost)
+            {
+                case "repetition proof lost":
+                    s.Capabilities = Capabilities(repeatProof: ["east"]);
+                    break;
+                case "native proof lost":
+                    s.Capabilities = Capabilities(withoutNativeReverse: "west");
+                    break;
+                default:
+                    RestrictSource(s);
+                    break;
+            }
+        });
+        SearchResult first = await issuer.GetAsync("/Patient?" + RepeatedPaged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+
+        SearchResult refused = await peer.FollowAsync(first.Link("next").ShouldNotBeNull());
+
+        refused.StatusCode.ShouldBe(status, lost + ": " + refused.Body);
+        peer.Shards.Views.ShouldBeEmpty();
+        peer.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("&_has:Observation:subject:_id=obs-dup")]
+    [InlineData("&_has:Observation:subject:code:text=alpha-code")]
+    [InlineData("&_total=accurate")]
+    [InlineData("&_sort=_lastUpdated")]
+    public async Task ARepeatedHasBesideAnotherChainATotalOrASortIsStillRefusedWithoutAClient(string beside)
+    {
+        const string shape = "Patient?_has:Observation:subject:code&_has:Observation:subject:code";
+        using SearchHost host = Start(s => s.Capabilities = Capabilities(
+            countShapes: [shape, shape + "&_has:Observation:subject:_id", shape + "&_has:Observation:subject:code:text"],
+            tokenModifier: "text",
+            registry: beside.Contains("_sort", StringComparison.Ordinal) ? SearchWorld.SortableRegistry : null));
+
+        SearchResult refused = await host.GetAsync("/Patient?" + RepeatedPaged + beside);
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.NotImplemented, refused.Body);
+        host.Shards.Views.ShouldBeEmpty();
+        host.Shards.Calls.ShouldBeEmpty();
+    }
 
     [Theory]
     [InlineData(false)]
@@ -565,26 +745,29 @@ public sealed class PrimarySearchReverseChainPassthroughTests
 
     private static SearchCapabilities Capabilities(
         IEnumerable<string>? countShapes = null, string? withoutNativeReverse = null, string? tokenModifier = null,
-        ShardRegistry? registry = null) =>
+        ShardRegistry? registry = null, IReadOnlyCollection<string>? repeatProof = null) =>
         SearchWorld.Capabilities(exactCountShapes: ["Patient?", "Patient?_id=,", .. countShapes ?? []], reverseChain: true,
-            withoutNativeReverse: withoutNativeReverse, tokenModifier: tokenModifier, registry: registry);
+            withoutNativeReverse: withoutNativeReverse, tokenModifier: tokenModifier, registry: registry,
+            referenceRepetition: repeatProof ?? ["east", "west"]);
 
     /// <summary>
-    /// Models a native reverse-chain owner: a <c>Patient</c> search carrying the <c>_has</c>, however its key is spelled and
-    /// whatever terminal modifier it has, keeps only the patients that an <c>oracle-code</c> <c>Observation</c> on the same shard
-    /// references relatively. Every other search is unaffected.
+    /// Models a native reverse-chain owner: a <c>Patient</c> search carrying <c>_has</c> occurrences, however a key is spelled and
+    /// whatever terminal modifier it has, keeps only the patients for which every occurrence is its own existential over the
+    /// <c>Observation</c>s on the same shard that reference the patient relatively and carry that occurrence's code. Two
+    /// occurrences may be satisfied by two different witnesses. Every other search is unaffected.
     /// </summary>
     private static void JoinLocally(ScriptedShards shards)
     {
         shards.MatchFollows = true;
         shards.Matches = (request, resource) =>
             request.Type.Value != "Patient"
-            || !request.Parameters.Any(p => WebUtility.UrlDecode(p.Key).Split(':') is ["_has", "Observation", "subject", "code", ..]
-                && WebUtility.UrlDecode(p.Value) == "oracle-code")
-            || shards.Resources[request.Shard.Value].Any(o => o.Type == "Observation" && Witnesses(o, resource.Id));
+            || request.Parameters
+                .Where(p => WebUtility.UrlDecode(p.Key).Split(':') is ["_has", "Observation", "subject", "code", ..])
+                .All(p => shards.Resources[request.Shard.Value]
+                    .Any(o => o.Type == "Observation" && Witnesses(o, resource.Id, WebUtility.UrlDecode(p.Value))));
     }
 
-    private static bool Witnesses(SearchWorld.SeedResource observation, string patient)
+    private static bool Witnesses(SearchWorld.SeedResource observation, string patient, string wanted)
     {
         using JsonDocument document = JsonDocument.Parse(observation.Json);
         JsonElement root = document.RootElement;
@@ -592,7 +775,36 @@ public sealed class PrimarySearchReverseChainPassthroughTests
             && subject.TryGetProperty("reference", out JsonElement reference)
             && reference.GetString() == "Patient/" + patient
             && root.GetProperty("code").GetProperty("coding").EnumerateArray()
-                .Any(c => c.TryGetProperty("code", out JsonElement code) && code.GetString() == "oracle-code");
+                .Any(c => c.TryGetProperty("code", out JsonElement code) && code.GetString() == wanted);
+    }
+
+    /// <summary>
+    /// East and west each hold a <c>dup</c> patient witnessed by two different <c>Observation</c>s, one per code, plus a patient
+    /// witnessed by only one of the two codes (<c>east-only</c> by alpha, <c>west-only</c> by beta).
+    /// </summary>
+    private static Dictionary<string, IReadOnlyList<SearchWorld.SeedResource>> CorpusWithTwoWitnesses()
+    {
+        return new(StringComparer.Ordinal)
+        {
+            ["east"] =
+            [
+                .. SearchWorld.Resources["east"].Where(r => r.Type != "Observation"),
+                Witness("obs-alpha-dup", AlphaCode, "dup"),
+                Witness("obs-beta-dup", BetaCode, "dup"),
+                Witness("obs-alpha-east-only", AlphaCode, "east-only"),
+            ],
+            ["west"] =
+            [
+                .. SearchWorld.Resources["west"].Where(r => r.Type != "Observation"),
+                Witness("obs-beta-dup", BetaCode, "dup"),
+                Witness("obs-alpha-dup", AlphaCode, "dup"),
+                Witness("obs-beta-west-only", BetaCode, "west-only"),
+            ],
+        };
+
+        static SearchWorld.SeedResource Witness(string id, string code, string patient) => new("Observation", id,
+            Encoding.UTF8.GetBytes(
+                $$$"""{"resourceType":"Observation","id":"{{{id}}}","code":{"coding":[{"code":"{{{code}}}"}]},"subject":{"reference":"Patient/{{{patient}}}"}}"""));
     }
 
     private static Dictionary<string, IReadOnlyList<SearchWorld.SeedResource>> CorpusWithForeignWitness()

@@ -37,8 +37,9 @@ namespace Ignixa.Federation.Api.Search;
 /// target type. Native forward chains do not combine with reverse chains in one search.
 /// One depth-one <c>_has</c> on a listed path every shard proves natively is likewise passed through unchanged to every
 /// owner as an ordinary unsorted paged search, with no witness discovery; a witness that references a match on another
-/// owner is therefore missed, as the operator's promise accepts. The caller must be able to read the source type, and the
-/// chain is the only one in its search.
+/// owner is therefore missed, as the operator's promise accepts. The caller must be able to read the source type. The
+/// <c>_has</c> parameter is the only chain in its search, though it may repeat: each occurrence of the same key is an independent
+/// existential, and every owner receives all of them unchanged and in order.
 /// One distributed depth-one forward chain with only ordinary predicates executes through the optional
 /// <see cref="IDistributedForwardSearch"/>: its resolver gets this request's one budget-bound client, and every owner then pages
 /// its own canonical rewrite of the chain, never the raw chain. A host without that strategy refuses it before any client exists.
@@ -1410,6 +1411,7 @@ internal sealed class PrimarySearch
         bool distributed = false;
         bool nativeReverse = false;
         int chains = 0;
+        string? localReverseKey = null;
         foreach (PlannedOccurrence occurrence in plan.Occurrences)
         {
             switch (occurrence.Kind, occurrence.Action)
@@ -1464,7 +1466,14 @@ internal sealed class PrimarySearch
 
                     break;
                 case (OccurrenceKind.ReverseChain, OccurrenceAction.Keep):
-                    chains++;
+                    // Repeats of one decoded key are one chain: each is an independent existential the owner joins locally,
+                    // and the planner has already required every owner's repetition proof. Any other key is another chain.
+                    if (localReverseKey != occurrence.Occurrence.Key)
+                    {
+                        chains++;
+                        localReverseKey = occurrence.Occurrence.Key;
+                    }
+
                     chained = true;
                     nativeReverse = true;
                     // Each owner joins the raw _has locally, so the primary _id is never consulted. A passthrough hop has no
@@ -1519,7 +1528,7 @@ internal sealed class PrimarySearch
 
         // An include of either direction next to any chain would need the chain's own evidence and joins; it is not combined.
         // One distributed forward chain stands alone: it is the only chain in the search. So does one passthrough reverse
-        // chain: its owners' local joins are not combined with any other chain's.
+        // chain, including repeats of that same _has parameter: its owners' local joins are not combined with any other chain's.
         // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
         // A requested total is counted only on an ordinary unsorted search, the shape the ordinary count targets describe.
         if ((staged && chained)

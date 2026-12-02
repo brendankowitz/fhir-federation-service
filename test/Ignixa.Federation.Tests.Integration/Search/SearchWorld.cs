@@ -151,6 +151,10 @@ internal static class SearchWorld
     /// Whether <c>Condition</c> is searchable by <c>_id</c> and <c>Condition.subject:Patient</c> is certified for distributed
     /// reverse chains, a second <c>_has</c> path beside <c>Observation.subject:Patient</c>.
     /// </param>
+    /// <param name="referenceRepetition">
+    /// The shards that prove AND repetition of a reference parameter (<c>a=1&amp;a=2</c>), such as a repeated native <c>_has</c>;
+    /// none by default.
+    /// </param>
     public static SearchCapabilities Capabilities(
         bool patientName = true,
         IEnumerable<string>? exactCountShapes = null,
@@ -174,7 +178,8 @@ internal static class SearchWorld
         IFederationSearchSpecification? specification = null,
         string? withoutNativeReverse = null,
         string? tokenModifier = null,
-        bool conditionReverseChain = false)
+        bool conditionReverseChain = false,
+        IReadOnlyCollection<string>? referenceRepetition = null)
     {
         registry ??= Registry;
         List<SearchParameterSupport> patientParameters =
@@ -339,7 +344,9 @@ internal static class SearchWorld
         IReadOnlyList<ReferencePathCertification> pathsWithoutNativeReverse = PathsWithSubject(subject & ~ReferencePathOperations.NativeReverse);
         SearchCertification Certify(string shard, IEnumerable<string> countShapes) => new(
             modifiers,
-            [SearchParamType.String, SearchParamType.Token],
+            referenceRepetition?.Contains(shard) == true
+                ? [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference]
+                : [SearchParamType.String, SearchParamType.Token],
             distributedForward || revInclude || conditionRevInclude || selfRevInclude ? [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference] : [SearchParamType.String, SearchParamType.Token],
             countShapes,
             shard == withoutNativeReverse ? pathsWithoutNativeReverse : allPaths);
