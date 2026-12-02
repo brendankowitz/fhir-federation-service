@@ -24,7 +24,7 @@ These are the defaults under **`Federation:Limits`**. Every value must be positi
 | `BackendCallsPerShard` | 40 attempts | Multiplier for **one pool**: a busy owner can use more than 40. A granted send is never refunded; the first attempt over the pool must not be sent. [Request budget][budget] · [transport contract][transport]. |
 | `MaxResponseBytes` | 67,108,864 bytes (64 MiB) | Sum of backend response bodies consumed, not the size of the outgoing Bundle, nor an allowance per shard. Exactly 64 MiB fits; the full chunk that crosses the limit is charged. [Request budget][budget] · [budget tests][budget-tests]. |
 | `MaxParallelBackendCalls` | 16 | Per request, not a process-wide throttle or a promise of 16 concurrent calls. Unsorted paging fetches the first active stream alone; one slot stays available for it if later streams are fetched speculatively. Setting 1 disables that speculation. Count and reverse-witness fan-out also take this setting. [Page executor][page] · [dispatcher][route]. |
-| `ShardCountWarningThreshold` | 16 shards | Soft planning threshold, **not** a hard cap. The option declares a startup warning, but the validator only checks positivity; there is no warning emitter wired in this revision. Set your own registry-size alert. The design's 16- and 50-shard load targets are not measured capacity. [Limit options][limits] · [validator][validation] · [host startup][startup] · [design, D6][design]. |
+| `ShardCountWarningThreshold` | 16 shards | Soft planning threshold, **not** a hard cap. The option declares a startup warning, but the validator only checks positivity; there is no warning emitter wired in this revision. Set your own registry-size alert. The [16- and 50-shard measurements](#measured-all-shard-searches) are not capacity targets. [Limit options][limits] · [validator][validation] · [host startup][startup] · [design, D6][design]. |
 
 ### Check who enforces time and cost
 
@@ -33,6 +33,21 @@ Under **`Federation:Timeouts`**, the defaults are `Request = 00:00:30`, `Backend
 - **Host:** The request clock covers authentication, reading the form, planning, shard work and materializing the result. The final checkpoint prevents a latched cost breach from becoming a successful response. Request expiry returns 504 `timeout`; caller cancellation propagates separately. The elapsed deadline is checked even if the timer callback has not fired. [Request budget][budget] · [dispatcher][route] · [HTTP failure tests][failures].
 - **Executor:** A chain subquery deadline bounds witness discovery, not each witness page afresh. The Core forward resolver wraps its client with the backend-call deadline; the HTTP reverse resolver receives the chain deadline. The ordinary search route does **not** install a universal 10-second timer around every physical send. Verify per-call cancellation on the client your host supplies. [Forward resolver][forward] · [deadline wrapper][call-deadline] · [reverse deadline tests][reverse-deadline] · [dispatcher][route].
 - **Transport:** The executor limits logical fetches. The composed search client must also charge the live budget **before every physical attempt**, including retries, and report each consumed response chunk. The qualified-read binding has the same obligation. Without those callbacks the host cannot infer physical cost from a result. Test a retried call and an oversized body on the actual binding; do not assume the design's GET retry and breaker policy is installed by setting a timeout. [Search transport contract][transport] · [read contract][read] · [HTTP failure tests][failures] · [design, §8][design].
+
+## Measured all-shard searches
+
+A single match still depended on every owner. In the [design §15, item 6][design] workload, four concurrent callers alternated signed GET and form POST searches for a Patient by `_id` with `_count=1`. Only the last owner had the match; each successful search contacted every owner exactly once. The stock Release gateway (`2f49bd7`, `PrototypeCatalog`) called synthetic loopback HTTPS owners in a separate simulator process. Each owner delayed its response by 3–8 ms and had an independent 1-in-1,000 chance of permanent failure per request (seed 71269).
+
+At each size, eight warmups preceded three batches of 64 measured requests. Latency is end to end, including response parsing, across **all attempts**, not just successes.
+
+| Owners | Successful searches | 502 (no partial result) | p50 | p95 | Max concurrent owner calls per request | Peak gateway working set |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 187/192 (97.4%) | 5 | 31.6 ms | 44.9 ms | 15 | 161.7 MiB |
+| 50 | 186/192 (96.9%) | 6 | 77.3 ms | 89.5 ms | 16 | 174.4 MiB |
+
+All 11 unsuccessful measured searches returned 502; none returned a partial result. Separate controls, excluded from the table, distinguished cost from time: exceeding a 1 MiB cumulative owner-response budget returned 400 `too-costly` at both sizes; a slow required owner returned 504 `timeout` after 2,041.5 ms at 16 owners and 2,081.1 ms at 50 (2 s per call, 8 s overall).
+
+These observations are **not capacity targets** or service-level objectives. They do not establish achievable uptime, native backend latency or a hard memory bound. They do not measure cold starts, large-result paging, chains or includes. Measure your own workload before changing defaults.
 
 ## Work a request budget before changing it
 
