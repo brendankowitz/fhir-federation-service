@@ -267,15 +267,42 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         }
     }
 
-    private static SearchHost Start(Action<SearchHostSetup>? configure = null) =>
+    [Fact]
+    public async Task APassthroughTokenOnADistributedHostWithoutADialectMapRestartsBeforeAnyClient()
+    {
+        // The saved owner streams carry the raw _has, which no distributed replay produces: that mismatch is a restart, decided
+        // before the host's missing dialect map could make the replay merely unsupported. A valid distributed token on such a
+        // host stays 501 (PrimarySearchReverseChainTests.RedemptionWithoutAnExplicitDialectMapRefusesBeforeClientCreation).
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(s => s.Protection = ring.CreateProvider());
+        using SearchHost redeemer = Start(dialects: false, configure: s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Settings.Remove(PassthroughKey);
+        });
+        SearchResult first = await issuer.GetAsync("/Patient?" + Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        SearchResult refused = await redeemer.FollowAsync(first.Link("next").ShouldNotBeNull());
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.Gone);
+        refused.IssueCode.ShouldBe("not-found");
+        redeemer.Shards.Views.ShouldBeEmpty();
+        redeemer.Shards.Calls.ShouldBeEmpty();
+    }
+
+    private static SearchHost Start(Action<SearchHostSetup>? configure = null, bool dialects = true) =>
         SearchHost.Start(setup =>
         {
             setup.Capabilities = Capabilities();
             setup.Settings[PassthroughKey] = Path;
             JoinLocally(setup.Shards);
             configure?.Invoke(setup);
-            setup.ConfigureServices = services => services.AddSingleton<IReadOnlyDictionary<ShardId, CountDialect>>(
-                setup.Capabilities!.Registry.Shards.ToDictionary(s => s.Id, _ => CountDialect.CountZero));
+            if (dialects)
+            {
+                setup.ConfigureServices = services => services.AddSingleton<IReadOnlyDictionary<ShardId, CountDialect>>(
+                    setup.Capabilities!.Registry.Shards.ToDictionary(s => s.Id, _ => CountDialect.CountZero));
+            }
         });
 
     private static SearchCapabilities Capabilities(IEnumerable<string>? countShapes = null, string? withoutNativeReverse = null) =>

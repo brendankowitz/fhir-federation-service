@@ -747,11 +747,6 @@ internal sealed class PrimarySearch
         }
         else if (reverse)
         {
-            if (_countDialects is null)
-            {
-                return UnsupportedShape();
-            }
-
             if (!ReverseChainReplay.TryRebuild(
                 _registry, plan, snapshot, _limits.MaxChainKeys, _clients.FitsSearchRequest, out ShardSearchRequest[]? rebuilt))
             {
@@ -764,6 +759,13 @@ internal sealed class PrimarySearch
         if (!prepared.Streams.SequenceEqual(snapshot.Streams, SameRequest.Instance))
         {
             return SearchOutcome.Gone();
+        }
+
+        // Only a token whose saved streams this host would replay is merely unsupported without a dialect map; any other
+        // saved shape, such as a passthrough _has redeemed where the path is now distributed, was a restart above.
+        if (reverse && _countDialects is null)
+        {
+            return UnsupportedShape();
         }
 
         // Redemption proved the carried revisions still current, not that they cover the whole witness registry.
@@ -1519,8 +1521,7 @@ internal sealed class PrimarySearch
         // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
         // A requested total is counted only on an ordinary unsorted search, the shape the ordinary count targets describe.
         if ((staged && chained)
-            || (distributed && (chains != 1 || reverse))
-            || (nativeReverse && (chains != 1 || reverse))
+            || ((distributed || nativeReverse) && (chains != 1 || reverse))
             || ((plan.Sort is not null || plan.IncludeTotal) && (staged || chained || reverse))
             || (plan.Sort is not null && plan.IncludeTotal))
         {
