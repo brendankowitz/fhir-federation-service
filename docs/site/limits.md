@@ -36,18 +36,18 @@ Under **`Federation:Timeouts`**, the defaults are `Request = 00:00:30`, `Backend
 
 ## Measured all-shard searches
 
-A single match still depended on every owner. In the [design §15, item 6][design] workload, four concurrent callers alternated signed GET and form POST searches for a Patient by `_id` with `_count=1`. Only the last owner had the match; each successful search contacted every owner exactly once. The stock Release gateway (`ac7876a`, `PrototypeCatalog`) called synthetic loopback HTTPS owners in a separate simulator process. Each owner delayed its response by 3–8 ms and had an independent 1-in-1,000 chance of permanent failure per request (seed 71269).
+A single match still depended on every owner. In the [design §15, item 6][design] workload, four concurrent callers alternated signed GET and form POST searches for a Patient by `_id` with `_count=1`. Only the last owner had the match; each successful search contacted every owner exactly once. The stock Release gateway (`4b83a7a`, `PrototypeCatalog`) called synthetic loopback HTTPS owners in a separate simulator process. Each owner delayed its response by 3–8 ms and had an independent 1-in-1,000 chance of permanent failure per request (seed 71269).
 
 At each size, eight warmups preceded three batches of 64 measured requests. Latency is end to end, including response parsing, across **all attempts**, not just successes.
 
 | Owners | Successful searches | 502 (no partial result) | p50 | p95 | Max concurrent owner calls per request | Peak gateway working set |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 187/192 (97.4%) | 5 | 31.3 ms | 43.7 ms | 15 | 162.1 MiB |
-| 50 | 186/192 (96.9%) | 6 | 76.9 ms | 87.3 ms | 16 | 174.5 MiB |
+| 16 | 187/192 (97.4%) | 5 | 32.8 ms | 53.2 ms | 15 | 161.5 MiB |
+| 50 | 186/192 (96.9%) | 6 | 77.0 ms | 95.1 ms | 16 | 176.2 MiB |
 
-All 11 unsuccessful measured searches returned 502; none returned a partial result. Separate controls, excluded from the table, distinguished cost from time: exceeding a 1 MiB cumulative owner-response budget returned 400 `too-costly`; a slow required owner returned 504 `timeout` after 2,043.0 ms at 16 owners and 2,068.7 ms at 50 (2 s per call, 8 s overall).
+All 11 unsuccessful measured searches returned 502; none returned a partial result. Separate controls, excluded from the table, distinguished cost from time: exceeding a 1 MiB cumulative owner-response budget returned 400 `too-costly` at both sizes; a slow required owner returned 504 `timeout` after 2,035.0 ms at 16 owners and 2,062.8 ms at 50 (2 s per call, 8 s overall).
 
-These observations are **not capacity targets**, achievable uptime, native backend latency or a hard memory bound. They do not measure cold starts, large-result paging, chains or includes. Measure your own workload before changing defaults.
+These observations are **not capacity targets** or service-level objectives. They do not establish achievable uptime, native backend latency or a hard memory bound. They do not measure cold starts, large-result paging, chains or includes. Measure your own workload before changing defaults.
 
 ## Work a request budget before changing it
 
