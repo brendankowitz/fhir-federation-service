@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using Ignixa.Abstractions;
 using Ignixa.Federation.Api;
+using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
@@ -45,6 +46,7 @@ builder.Services.AddSingleton<IFederationSearchSpecification>(services =>
     return new FederationSearchSpecification(schema.Version, schema, definitions, CreateCompiler);
 });
 builder.AddPrimarySearch();
+builder.AddStockRedisContinuations();
 builder.AddPrototypeCatalogBackend();
 
 WebApplication app = builder.Build();
