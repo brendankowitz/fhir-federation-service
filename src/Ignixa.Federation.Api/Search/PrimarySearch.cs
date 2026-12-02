@@ -35,6 +35,10 @@ namespace Ignixa.Federation.Api.Search;
 /// depth-one native forward chains the operator listed as passthrough paths. A passthrough forward chain keeps its raw
 /// occurrences and each owner joins locally, as an operator promise for that path only; the caller must be able to read the
 /// target type. Native forward chains do not combine with reverse chains in one search.
+/// One depth-one <c>_has</c> on a listed path every shard proves natively is likewise passed through unchanged to every
+/// owner as an ordinary unsorted paged search, with no witness discovery; a witness that references a match on another
+/// owner is therefore missed, as the operator's promise accepts. The caller must be able to read the source type, and the
+/// chain is the only one in its search.
 /// One distributed depth-one forward chain with only ordinary predicates executes through the optional
 /// <see cref="IDistributedForwardSearch"/>: its resolver gets this request's one budget-bound client, and every owner then pages
 /// its own canonical rewrite of the chain, never the raw chain. A host without that strategy refuses it before any client exists.
@@ -70,7 +74,9 @@ namespace Ignixa.Federation.Api.Search;
 /// therefore 410. A reverse include pins its common source reference. A redeemed page stages its includes again under the
 /// current grants, so a downgrade applies to it.
 /// Reverse-chain continuations also pin the witness definitions and all discovery
-/// shards, recheck source-type permission, and replay frozen owner streams without repeating witness discovery.
+/// shards, recheck source-type permission, and replay frozen owner streams without repeating witness discovery. A
+/// passthrough <c>_has</c> pins its source reference and terminal definition, rechecks source-type permission, and replays
+/// its ordinary streams; a path now resolved in the other mode is 410.
 /// A sorted token carries the sorted executor's snapshot in the same frame; its family is told apart by the snapshot's
 /// version byte. Its redemption also requires the saved direction, and that every saved owner input is still one the
 /// owner's current profile accepts (a saved first request within its maximum count, a saved cursor redeemed the same
@@ -396,7 +402,8 @@ internal sealed class PrimarySearch
             return await ExecuteCountAsync(plan, sources, post, raw, budget);
         }
 
-        if (!TryPrepare(post, raw, plan, sources.Length != 0, out PreparedSearch? prepared))
+        bool distributedReverse = IsDistributedReverse(plan);
+        if (!TryPrepare(post, raw, plan, distributedReverse, out PreparedSearch? prepared))
         {
             return UnsupportedShape();
         }
@@ -427,7 +434,8 @@ internal sealed class PrimarySearch
             return await ExecuteTotalledAsync(plan, binding, prepared, predecessor: null, resumeFrom: null, budget);
         }
 
-        if (sources.Length == 0)
+        // A passthrough _has is an ordinary search: every owner joins the raw occurrence itself.
+        if (!distributedReverse)
         {
             return await ExecuteAsync(type, binding, prepared, predecessor: null, resumeFrom: null, budget,
                 revIncludes: revIncludes, forwardIncludes: ForwardIncludeStage.Create(plan, access));
@@ -709,7 +717,8 @@ internal sealed class PrimarySearch
             return ForwardDenied();
         }
 
-        bool reverse = sources.Length != 0;
+        // Only witness discovery has evidence to rebuild; a passthrough _has replays as the ordinary streams it planned.
+        bool reverse = IsDistributedReverse(plan);
         if (!TryPrepare(frame.Post, frame.RawQuery, plan, reverse, out PreparedSearch? prepared)
             || prepared.PageSize != snapshot.PageSize)
         {
@@ -918,7 +927,7 @@ internal sealed class PrimarySearch
         // _sort occurrence, so equal requests also mean the saved page cut and direction.
         if (!TryParse(frame.Post, frame.RawQuery, out SearchQuery? stored, out _)
             || _planner.Plan(type, stored).Plan is not { } plan
-            || !TryPrepare(frame.Post, frame.RawQuery, plan, ReverseSources(plan).Length != 0, out PreparedSearch? prepared)
+            || !TryPrepare(frame.Post, frame.RawQuery, plan, IsDistributedReverse(plan), out PreparedSearch? prepared)
             || !prepared.Streams.SequenceEqual(snapshot.Streams, SameRequest.Instance))
         {
             return SearchOutcome.Gone();
@@ -1395,6 +1404,7 @@ internal sealed class PrimarySearch
         bool staged = false;
         bool chained = false;
         bool distributed = false;
+        bool nativeReverse = false;
         int chains = 0;
         foreach (PlannedOccurrence occurrence in plan.Occurrences)
         {
@@ -1449,6 +1459,23 @@ internal sealed class PrimarySearch
                     }
 
                     break;
+                case (OccurrenceKind.ReverseChain, OccurrenceAction.Keep):
+                    chains++;
+                    chained = true;
+                    nativeReverse = true;
+                    // Each owner joins the raw _has locally, so the primary _id is never consulted. A passthrough hop has no
+                    // Terminal: the source's terminal definition is the fourth segment of the planned decoded key
+                    // _has:Source:code:terminal[:modifier] (the planner admitted no deeper path).
+                    ReferenceHop local = occurrence.Hop!;
+                    if (local.Mode != ChainResolutionMode.Passthrough
+                        || occurrence.Occurrence.Key.Split(':') is not [_, _, _, string terminal, ..]
+                        || !Pin(local.Path.Source, local.Path.Code)
+                        || !Pin(local.Path.Source, terminal))
+                    {
+                        return false;
+                    }
+
+                    break;
                 case (OccurrenceKind.ForwardChain, OccurrenceAction.Keep):
                     chains++;
                     chained = true;
@@ -1487,11 +1514,13 @@ internal sealed class PrimarySearch
         }
 
         // An include of either direction next to any chain would need the chain's own evidence and joins; it is not combined.
-        // One distributed forward chain stands alone: it is the only chain in the search.
+        // One distributed forward chain stands alone: it is the only chain in the search. So does one passthrough reverse
+        // chain: its owners' local joins are not combined with any other chain's.
         // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
         // A requested total is counted only on an ordinary unsorted search, the shape the ordinary count targets describe.
         if ((staged && chained)
             || (distributed && (chains != 1 || reverse))
+            || (nativeReverse && (chains != 1 || reverse))
             || ((plan.Sort is not null || plan.IncludeTotal) && (staged || chained || reverse))
             || (plan.Sort is not null && plan.IncludeTotal))
         {
@@ -1524,6 +1553,10 @@ internal sealed class PrimarySearch
 
     private static ResourceType[] ReverseSources(QueryPlan plan) =>
         [.. plan.Occurrences.Where(o => o.Kind == OccurrenceKind.ReverseChain).Select(o => o.Hop!.Path.Source).Distinct()];
+
+    /// <summary>Whether the plan discovers reverse-chain witnesses itself, as opposed to passing a native <c>_has</c> through.</summary>
+    private static bool IsDistributedReverse(QueryPlan plan) =>
+        plan.Occurrences.Any(o => (o.Kind, o.Action) is (OccurrenceKind.ReverseChain, OccurrenceAction.Replace));
 
     private static bool IsDistributedForward(QueryPlan plan) =>
         plan.Occurrences.Any(o => (o.Kind, o.Action) is (OccurrenceKind.ForwardChain, OccurrenceAction.Replace));

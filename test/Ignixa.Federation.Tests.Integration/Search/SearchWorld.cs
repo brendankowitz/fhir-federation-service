@@ -142,6 +142,10 @@ internal static class SearchWorld
     /// <c>_include</c> extraction, for a view whose <paramref name="specification"/> retargets that reference.
     /// </param>
     /// <param name="specification">The release semantics of the view; the packaged R4 definitions by default.</param>
+    /// <param name="withoutNativeReverse">
+    /// The shard whose <c>Observation.subject:Patient</c> certification omits <see cref="ReferencePathOperations.NativeReverse"/>,
+    /// if any, so one owner lacks the native proof a Passthrough <c>_has</c> needs.
+    /// </param>
     public static SearchCapabilities Capabilities(
         bool patientName = true,
         IEnumerable<string>? exactCountShapes = null,
@@ -162,7 +166,8 @@ internal static class SearchWorld
         bool observation = true,
         bool organizationParameter = true,
         bool practitionerInclude = false,
-        IFederationSearchSpecification? specification = null)
+        IFederationSearchSpecification? specification = null,
+        string? withoutNativeReverse = null)
     {
         registry ??= Registry;
         List<SearchParameterSupport> patientParameters =
@@ -213,15 +218,27 @@ internal static class SearchWorld
             subject |= ReferencePathOperations.RevIncludeSearch;
         }
 
+        ReferencePathCertification? subjectCertification = null;
+        ReferencePathCertification? subjectWithoutNativeReverse = null;
         if (subject != ReferencePathOperations.None)
         {
             observationParameters.Add(new("subject", SearchParamType.Reference, null));
+            subjectCertification = SubjectPath(subject);
+            paths.Add(subjectCertification);
+            if ((subject & ~ReferencePathOperations.NativeReverse) is var weaker && weaker != ReferencePathOperations.None)
+            {
+                subjectWithoutNativeReverse = SubjectPath(weaker);
+            }
+        }
+
+        ReferencePathCertification SubjectPath(ReferencePathOperations operations)
+        {
             ReferencePath subjectPath = new(ResourceType.Parse("Observation"), "subject", ResourceType.Parse("Patient"));
-            paths.Add(distributedForward || revInclude
-                ? new(subjectPath, subject, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute, registry.Version,
+            return distributedForward || revInclude
+                ? new(subjectPath, operations, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute, registry.Version,
                     distributedForward ? ["Observation?@Observation.subject:Patient", "Observation?code=oracle-code&@Observation.subject:Patient"] : null,
                     revInclude ? "Observation?@Observation.subject:Patient" : null)
-                : new(subjectPath, subject, ReferenceSearchForms.None, ReferenceSearchForms.None));
+                : new(subjectPath, operations, ReferenceSearchForms.None, ReferenceSearchForms.None);
         }
 
         List<ResourceSearchSupport> resources = [];
@@ -305,17 +322,19 @@ internal static class SearchWorld
                 ReferencePathOperations.IncludeExtraction, ReferenceSearchForms.None, ReferenceSearchForms.None));
         }
 
-        SearchCertification Certify(IEnumerable<string> countShapes) => new(
+        SearchCertification Certify(string shard, IEnumerable<string> countShapes) => new(
             new Dictionary<SearchParamType, IReadOnlyCollection<string>> { [SearchParamType.String] = ["exact"], [SearchParamType.Reference] = ["missing"] },
             [SearchParamType.String, SearchParamType.Token],
             distributedForward || revInclude || conditionRevInclude || selfRevInclude ? [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference] : [SearchParamType.String, SearchParamType.Token],
             countShapes,
-            paths);
+            shard == withoutNativeReverse
+                ? [.. paths.Select(p => ReferenceEquals(p, subjectCertification) ? subjectWithoutNativeReverse : p).OfType<ReferencePathCertification>()]
+                : paths);
 
         return new SearchCapabilities(
             registry,
             registry.Shards.Select(s => new ShardSearchCapability(s.Id, resources,
-                Certify(s.Id.Value == withoutExactCountProof ? [] : exactCountShapes ?? ["Patient?"]), "4.0.1")),
+                Certify(s.Id.Value, s.Id.Value == withoutExactCountProof ? [] : exactCountShapes ?? ["Patient?"]), "4.0.1")),
             specification ?? TestSpecifications.R4);
     }
 

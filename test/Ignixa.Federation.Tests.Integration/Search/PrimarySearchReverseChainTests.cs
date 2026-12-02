@@ -77,27 +77,6 @@ public sealed class PrimarySearchReverseChainTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
-    [Theory]
-    [InlineData(false, HttpStatusCode.NotImplemented)]
-    [InlineData(true, HttpStatusCode.Forbidden)]
-    public async Task ValidPassthroughPlanIsNotExecutedAndStillChecksSourcePermission(bool restricted, HttpStatusCode status)
-    {
-        using SearchHost host = Start(configure: s =>
-        {
-            s.Settings["Federation:ChainResolution:Passthrough:0"] = "Observation.subject:Patient";
-            if (restricted)
-            {
-                RestrictSource(s);
-            }
-        });
-
-        SearchResult result = await SendAsync(host, true, Has);
-
-        result.StatusCode.ShouldBe(status);
-        host.Shards.Views.ShouldBeEmpty();
-        host.Shards.Calls.ShouldBeEmpty();
-    }
-
     [Fact]
     public async Task UncertifiedCountShapeRetainsThePlannerRefusal()
     {
