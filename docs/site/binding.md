@@ -23,7 +23,7 @@ In catalog mode the source may decline admission, leaving the host cold (live 20
 | To serve… | Required binding or evidence |
 | --- | --- |
 | Any search page | A capability view whose registry matches the configured one, valid options, and an `IShardClientFactory`. Its client meters every physical send and consumed response chunk against the request budget; its fit check has no side effects. [Search construction][dispatch] · [Factory contract][factory] |
-| Exact count or distributed `_has` | A complete valid shard-to-`CountDialect` map. Paged distributed `_has` uses the map to measure generated requests; it need not execute a count. Count-only queries additionally need exact-count proof for the shape. [Dispatch][dispatch] · [Reverse-count tests][counts] |
+| Exact count or distributed `_has` | A complete valid shard-to-`CountDialect` map. Paged distributed `_has` uses the map to measure generated requests; it need not execute a count. Count-only queries additionally need exact-count proof for the shape. A requested total on an ordinary unsorted paged search uses the same dialect map and the same exact-count proof, and counts every owner on each page, so it costs one count call per owner per page. [Dispatch][dispatch] · [Reverse-count tests][counts] · [Paged-total tests][paged-total] |
 | Paged distributed forward chain | The configured host supplies a default `IDistributedForwardSearch` without replacing an explicit strategy. The query still needs an admitted depth-one path, a certified rewrite shape and read grants for the primary and target types. [Default strategy][forward-strategy] · [Forward tests][forward] |
 | Paged `_revinclude` | The configured host binds `RevIncludePageResolver` as its default `IRevIncludePageResolver` without replacing an explicit registration. The query still needs per-owner admitted paths and lookup forms, and read grants. Removing the binding refuses an admitted search with 501, first page and replay; it does not disable ordinary searches. [Default resolver][rev-resolver] · [Resolver tests][rev-resolver-tests] · [Reverse-include tests][includes] |
 | Owner-qualified reads | `ProxyReads`, an `IShardReadBinding` and an eligible searchable type. A proof-backed admission can restrict readable types further. Check the metadata `read` interaction, not just the setting. [Read eligibility tests][reads] · [Metadata generation][metadata] |
@@ -57,6 +57,7 @@ During a mixed-version rollout, a replica with no binding, such as an older bina
 [metadata]: ../../src/Ignixa.Federation.Api/Metadata/MetadataEndpoints.cs
 [factory]: ../../src/Ignixa.Federation.Api/Search/IShardClientFactory.cs
 [counts]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchReverseCountTests.cs
+[paged-total]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchPagedTotalTests.cs
 [forward-strategy]: ../../src/Ignixa.Federation.Api/Search/DistributedForwardSearch.cs
 [forward]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchDistributedForwardTests.cs
 [rev-resolver]: ../../src/Ignixa.Federation.Api/Search/RevIncludePageResolver.cs
