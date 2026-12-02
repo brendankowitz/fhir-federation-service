@@ -45,7 +45,7 @@ At each size, eight warmups preceded three batches of 64 measured requests. Late
 | 16 | 187/192 (97.4%) | 5 | 31.3 ms | 43.7 ms | 15 | 162.1 MiB |
 | 50 | 186/192 (96.9%) | 6 | 76.9 ms | 87.3 ms | 16 | 174.5 MiB |
 
-Every injected failure accounted for a failed search. Separate controls, excluded from the table, distinguished cost from time: exhausting a 1 MiB cumulative owner-response budget returned 400 `too-costly`; a slow required owner returned 504 `timeout` after 2,043.0 ms at 16 owners and 2,068.7 ms at 50 (2 s per call, 8 s overall).
+All 11 unsuccessful measured searches returned 502; none returned a partial result. Separate controls, excluded from the table, distinguished cost from time: exceeding a 1 MiB cumulative owner-response budget returned 400 `too-costly`; a slow required owner returned 504 `timeout` after 2,043.0 ms at 16 owners and 2,068.7 ms at 50 (2 s per call, 8 s overall).
 
 These observations are **not capacity targets**, achievable uptime, native backend latency or a hard memory bound. They do not measure cold starts, large-result paging, chains or includes. Measure your own workload before changing defaults.
 
