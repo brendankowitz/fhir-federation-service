@@ -38,8 +38,8 @@ namespace Ignixa.Federation.Api.Search;
 /// A depth-one <c>_has</c> on a listed path every shard proves natively is likewise passed through unchanged to every
 /// owner as an ordinary unsorted paged search, with no witness discovery; a witness that references a match on another
 /// owner is therefore missed, as the operator's promise accepts. The caller must be able to read the source type. The
-/// <c>_has</c> key is the only chain in its search, though the same key may repeat: each occurrence is an independent
-/// existential, and every owner receives all of them unchanged and in order.
+/// decoded <c>_has</c> key is the only chain in its search, though it may repeat: every owner receives all occurrences
+/// unchanged and in order, and evaluates each as its own existential.
 /// One distributed depth-one forward chain with only ordinary predicates executes through the optional
 /// <see cref="IDistributedForwardSearch"/>: its resolver gets this request's one budget-bound client, and every owner then pages
 /// its own canonical rewrite of the chain, never the raw chain. A host without that strategy refuses it before any client exists.

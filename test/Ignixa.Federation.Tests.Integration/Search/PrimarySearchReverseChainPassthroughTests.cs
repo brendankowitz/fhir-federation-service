@@ -224,7 +224,7 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     {
         const string shape = "Patient?_has:Observation:subject:code&_has:Observation:subject:code";
         using SearchHost host = Start(s => s.Capabilities = Capabilities(
-            countShapes: [shape, shape + "&_has:Observation:subject:_id", shape + "&_has:Observation:subject:code:text"],
+            countShapes: [shape],
             tokenModifier: "text",
             registry: search.Contains("_sort", StringComparison.Ordinal) ? SearchWorld.SortableRegistry : null,
             repeatProof: BothOwners));
