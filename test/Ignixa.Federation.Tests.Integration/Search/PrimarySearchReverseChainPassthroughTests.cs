@@ -34,6 +34,7 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     private const string Alpha = "_has:Observation:subject:code=" + AlphaCode;
     private const string RepeatedPaged = Alpha + "&_has%3AObservation%3Asubject%3Acode=beta-code&_count=1";
     private const string EastOnlyUrl = "https://fhir-east.example.org/Patient/east-only";
+    private static readonly string[] BothOwners = ["east", "west"];
 
     [Theory]
     [InlineData(false)]
@@ -45,7 +46,7 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         // unescapes unreserved characters before sending.
         string beta = "_has%3AObservation%3Asubject%3Acode=beta" + (post ? "%2D" : "-") + "code";
         string raw = Alpha + "&" + beta;
-        using SearchHost host = Start(s => s.Shards.Resources = CorpusWithTwoWitnesses());
+        using SearchHost host = StartRepeated(s => s.Shards.Resources = CorpusWithTwoWitnesses());
 
         SearchResult first = await SendAsync(host, post, raw + "&_count=1");
 
@@ -64,7 +65,11 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
         second.Entries.ShouldBe([(SearchWorld.WestDupUrl, Body("west"))]);
         second.Link("next").ShouldBeNull();
-        host.Shards.Calls[^1].ShouldBe(new ShardCall("west", ShardSearchMethod.Get, raw, 1, null));
+        host.Shards.Calls.ShouldBe(
+        [
+            new ShardCall("east", post ? ShardSearchMethod.PostSearch : ShardSearchMethod.Get, raw, 1, null),
+            new ShardCall("west", ShardSearchMethod.Get, raw, 1, null),
+        ]);
     }
 
     [Fact]
@@ -72,7 +77,7 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     {
         const string urlHas = "_has%3AObservation%3Asubject%3Acode=alpha-code";
         const string bodyHas = "_has:Observation:subject:code=beta-code";
-        using SearchHost host = Start(s => s.Shards.Resources = CorpusWithTwoWitnesses());
+        using SearchHost host = StartRepeated(s => s.Shards.Resources = CorpusWithTwoWitnesses());
 
         SearchResult first = await host.PostFormAsync("/Patient/_search?" + urlHas, bodyHas + "&_count=1");
 
@@ -85,7 +90,11 @@ public sealed class PrimarySearchReverseChainPassthroughTests
 
         second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
         second.Entries.ShouldBe([(SearchWorld.WestDupUrl, Body("west"))]);
-        host.Shards.Calls[^1].ShouldBe(new ShardCall("west", ShardSearchMethod.Get, urlHas + "&" + bodyHas, 1, null));
+        host.Shards.Calls.ShouldBe(
+        [
+            new ShardCall("east", ShardSearchMethod.PostSearch, urlHas + "&" + bodyHas, 1, null),
+            new ShardCall("west", ShardSearchMethod.Get, urlHas + "&" + bodyHas, 1, null),
+        ]);
     }
 
     [Fact]
@@ -93,8 +102,8 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     {
         const string raw = Alpha + "&_has%3AObservation%3Asubject%3Acode=beta-code";
         using var ring = new IsolatedKeyRing();
-        using SearchHost issuer = Start(s => Peer(s, ring));
-        using SearchHost peer = Start(s => Peer(s, ring));
+        using SearchHost issuer = StartRepeated(s => Peer(s, ring));
+        using SearchHost peer = StartRepeated(s => Peer(s, ring));
         SearchResult first = await issuer.GetAsync("/Patient?" + raw + "&_count=1");
         first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
         string next = first.Link("next").ShouldNotBeNull();
@@ -124,48 +133,61 @@ public sealed class PrimarySearchReverseChainPassthroughTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task ARepeatedHasNeedsEveryOwnersRepetitionProofAndTheSourceGrantBeforeAnyClient(bool post, bool oneOwnerProves)
+    public async Task ARepeatedHasNeedsEveryOwnersRepetitionProofBeforeAnyClient(bool post, bool oneOwnerProves)
     {
-        string[] proof = oneOwnerProves ? ["east"] : [];
-        using SearchHost missing = Start(s => s.Capabilities = Capabilities(repeatProof: proof));
-        using SearchHost withoutGrant = Start(RestrictSource);
+        using SearchHost host = Start(s => s.Capabilities = Capabilities(repeatProof: oneOwnerProves ? ["east"] : []));
 
-        SearchResult unproven = await SendAsync(missing, post, RepeatedPaged);
-        SearchResult denied = await SendAsync(withoutGrant, post, RepeatedPaged);
-
-        unproven.StatusCode.ShouldBe(HttpStatusCode.BadRequest, unproven.Body);
-        missing.Shards.Views.ShouldBeEmpty();
-        missing.Shards.Calls.ShouldBeEmpty();
-        denied.StatusCode.ShouldBe(HttpStatusCode.Forbidden, denied.Body);
-        withoutGrant.Shards.Views.ShouldBeEmpty();
-        withoutGrant.Shards.Calls.ShouldBeEmpty();
-    }
-
-    [Fact]
-    public async Task ARepeatedHasWhereOneOwnerLacksNativeReverseProofIsRefusedBeforeAnyClient()
-    {
-        using SearchHost host = Start(s => s.Capabilities = Capabilities(withoutNativeReverse: "west"));
-
-        SearchResult refused = await host.GetAsync("/Patient?" + RepeatedPaged);
+        SearchResult refused = await SendAsync(host, post, RepeatedPaged);
 
         refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest, refused.Body);
+        refused.IssueCode.ShouldBe("not-supported");
+        refused.Body.ShouldContain("repeating", Case.Insensitive);
         host.Shards.Views.ShouldBeEmpty();
         host.Shards.Calls.ShouldBeEmpty();
     }
 
     [Theory]
-    [InlineData("repetition proof lost", HttpStatusCode.Gone)]
-    [InlineData("native proof lost", HttpStatusCode.Gone)]
-    [InlineData("source grant lost", HttpStatusCode.Forbidden)]
-    public async Task ARepeatedHasContinuationRedeemedWhereAProofOrGrantWasLostIsRefusedBeforeAnyClient(string lost, HttpStatusCode status)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARepeatedHasNeedsTheSourceTypeGrantBeforeAnyClient(bool post)
+    {
+        using SearchHost host = StartRepeated(RestrictSource);
+
+        SearchResult denied = await SendAsync(host, post, RepeatedPaged);
+
+        denied.StatusCode.ShouldBe(HttpStatusCode.Forbidden, denied.Body);
+        denied.IssueCode.ShouldBe("forbidden");
+        host.Shards.Views.ShouldBeEmpty();
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task ARepeatedHasWhereOneOwnerLacksNativeReverseProofIsRefusedBeforeAnyClient()
+    {
+        using SearchHost host = Start(s => s.Capabilities = Capabilities(withoutNativeReverse: "west", repeatProof: BothOwners));
+
+        SearchResult refused = await host.GetAsync("/Patient?" + RepeatedPaged);
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest, refused.Body);
+        refused.IssueCode.ShouldBe("not-supported");
+        host.Shards.Views.ShouldBeEmpty();
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("repetition proof lost", HttpStatusCode.Gone, "not-found")]
+    [InlineData("native proof lost", HttpStatusCode.Gone, "not-found")]
+    [InlineData("source grant lost", HttpStatusCode.Forbidden, "forbidden")]
+    public async Task ARepeatedHasContinuationRedeemedWhereAProofOrGrantWasLostIsRefusedBeforeAnyClient(
+        string lost, HttpStatusCode status, string issueCode)
     {
         using var ring = new IsolatedKeyRing();
-        using SearchHost issuer = Start(s =>
+        using SearchHost issuer = StartRepeated(s =>
         {
             s.Protection = ring.CreateProvider();
             s.Shards.Resources = CorpusWithTwoWitnesses();
         });
-        using SearchHost peer = Start(s =>
+        using SearchHost peer = StartRepeated(s =>
         {
             s.Protection = ring.CreateProvider();
             switch (lost)
@@ -174,7 +196,7 @@ public sealed class PrimarySearchReverseChainPassthroughTests
                     s.Capabilities = Capabilities(repeatProof: ["east"]);
                     break;
                 case "native proof lost":
-                    s.Capabilities = Capabilities(withoutNativeReverse: "west");
+                    s.Capabilities = Capabilities(withoutNativeReverse: "west", repeatProof: BothOwners);
                     break;
                 default:
                     RestrictSource(s);
@@ -187,26 +209,30 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         SearchResult refused = await peer.FollowAsync(first.Link("next").ShouldNotBeNull());
 
         refused.StatusCode.ShouldBe(status, lost + ": " + refused.Body);
+        refused.IssueCode.ShouldBe(issueCode, lost);
         peer.Shards.Views.ShouldBeEmpty();
         peer.Shards.Calls.ShouldBeEmpty();
     }
 
     [Theory]
-    [InlineData("&_has:Observation:subject:_id=obs-dup")]
-    [InlineData("&_has:Observation:subject:code:text=alpha-code")]
-    [InlineData("&_total=accurate")]
-    [InlineData("&_sort=_lastUpdated")]
-    public async Task ARepeatedHasBesideAnotherChainATotalOrASortIsStillRefusedWithoutAClient(string beside)
+    [InlineData(RepeatedPaged + "&_has:Observation:subject:_id=obs-dup")]
+    [InlineData(RepeatedPaged + "&_has:Observation:subject:code:text=alpha-code")]
+    [InlineData(Alpha + "&_has:Observation:subject:_id=obs-dup&_has%3AObservation%3Asubject%3Acode=beta-code&_count=1")]
+    [InlineData(RepeatedPaged + "&_total=accurate")]
+    [InlineData(RepeatedPaged + "&_sort=_lastUpdated")]
+    public async Task ARepeatedHasBesideAnotherChainATotalOrASortIsStillRefusedWithoutAClient(string search)
     {
         const string shape = "Patient?_has:Observation:subject:code&_has:Observation:subject:code";
         using SearchHost host = Start(s => s.Capabilities = Capabilities(
             countShapes: [shape, shape + "&_has:Observation:subject:_id", shape + "&_has:Observation:subject:code:text"],
             tokenModifier: "text",
-            registry: beside.Contains("_sort", StringComparison.Ordinal) ? SearchWorld.SortableRegistry : null));
+            registry: search.Contains("_sort", StringComparison.Ordinal) ? SearchWorld.SortableRegistry : null,
+            repeatProof: BothOwners));
 
-        SearchResult refused = await host.GetAsync("/Patient?" + RepeatedPaged + beside);
+        SearchResult refused = await host.GetAsync("/Patient?" + search);
 
         refused.StatusCode.ShouldBe(HttpStatusCode.NotImplemented, refused.Body);
+        refused.IssueCode.ShouldBe("not-supported");
         host.Shards.Views.ShouldBeEmpty();
         host.Shards.Calls.ShouldBeEmpty();
     }
@@ -743,12 +769,19 @@ public sealed class PrimarySearchReverseChainPassthroughTests
             }
         });
 
+    private static SearchHost StartRepeated(Action<SearchHostSetup>? configure = null) =>
+        Start(setup =>
+        {
+            setup.Capabilities = Capabilities(repeatProof: BothOwners);
+            configure?.Invoke(setup);
+        });
+
     private static SearchCapabilities Capabilities(
         IEnumerable<string>? countShapes = null, string? withoutNativeReverse = null, string? tokenModifier = null,
         ShardRegistry? registry = null, IReadOnlyCollection<string>? repeatProof = null) =>
         SearchWorld.Capabilities(exactCountShapes: ["Patient?", "Patient?_id=,", .. countShapes ?? []], reverseChain: true,
             withoutNativeReverse: withoutNativeReverse, tokenModifier: tokenModifier, registry: registry,
-            referenceRepetition: repeatProof ?? ["east", "west"]);
+            referenceRepetition: repeatProof);
 
     /// <summary>
     /// Models a native reverse-chain owner: a <c>Patient</c> search carrying <c>_has</c> occurrences, however a key is spelled and

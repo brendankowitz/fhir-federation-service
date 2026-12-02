@@ -35,10 +35,10 @@ namespace Ignixa.Federation.Api.Search;
 /// depth-one native forward chains the operator listed as passthrough paths. A passthrough forward chain keeps its raw
 /// occurrences and each owner joins locally, as an operator promise for that path only; the caller must be able to read the
 /// target type. Native forward chains do not combine with reverse chains in one search.
-/// One depth-one <c>_has</c> on a listed path every shard proves natively is likewise passed through unchanged to every
+/// A depth-one <c>_has</c> on a listed path every shard proves natively is likewise passed through unchanged to every
 /// owner as an ordinary unsorted paged search, with no witness discovery; a witness that references a match on another
 /// owner is therefore missed, as the operator's promise accepts. The caller must be able to read the source type. The
-/// <c>_has</c> parameter is the only chain in its search, though it may repeat: each occurrence of the same key is an independent
+/// <c>_has</c> key is the only chain in its search, though the same key may repeat: each occurrence is an independent
 /// existential, and every owner receives all of them unchanged and in order.
 /// One distributed depth-one forward chain with only ordinary predicates executes through the optional
 /// <see cref="IDistributedForwardSearch"/>: its resolver gets this request's one budget-bound client, and every owner then pages
@@ -1411,7 +1411,7 @@ internal sealed class PrimarySearch
         bool distributed = false;
         bool nativeReverse = false;
         int chains = 0;
-        string? localReverseKey = null;
+        string? firstLocalReverseKey = null;
         foreach (PlannedOccurrence occurrence in plan.Occurrences)
         {
             switch (occurrence.Kind, occurrence.Action)
@@ -1466,12 +1466,18 @@ internal sealed class PrimarySearch
 
                     break;
                 case (OccurrenceKind.ReverseChain, OccurrenceAction.Keep):
-                    // Repeats of one decoded key are one chain: each is an independent existential the owner joins locally,
-                    // and the planner has already required every owner's repetition proof. Any other key is another chain.
-                    if (localReverseKey != occurrence.Occurrence.Key)
+                    // The first occurrence counts one chain and records its decoded key. A later occurrence with an equal key is
+                    // a repeat of that chain and counts nothing: each is an independent existential the owner joins locally,
+                    // and the planner has already required every owner's repetition proof. A key that differs ordinally from
+                    // the first counts another chain, which is refused below.
+                    if (firstLocalReverseKey is null)
+                    {
+                        firstLocalReverseKey = occurrence.Occurrence.Key;
+                        chains++;
+                    }
+                    else if (!string.Equals(firstLocalReverseKey, occurrence.Occurrence.Key, StringComparison.Ordinal))
                     {
                         chains++;
-                        localReverseKey = occurrence.Occurrence.Key;
                     }
 
                     chained = true;
