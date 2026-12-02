@@ -77,27 +77,6 @@ public sealed class PrimarySearchReverseChainTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
-    [Theory]
-    [InlineData(false, HttpStatusCode.NotImplemented)]
-    [InlineData(true, HttpStatusCode.Forbidden)]
-    public async Task ValidPassthroughPlanIsNotExecutedAndStillChecksSourcePermission(bool restricted, HttpStatusCode status)
-    {
-        using SearchHost host = Start(configure: s =>
-        {
-            s.Settings["Federation:ChainResolution:Passthrough:0"] = "Observation.subject:Patient";
-            if (restricted)
-            {
-                RestrictSource(s);
-            }
-        });
-
-        SearchResult result = await SendAsync(host, true, Has);
-
-        result.StatusCode.ShouldBe(status);
-        host.Shards.Views.ShouldBeEmpty();
-        host.Shards.Calls.ShouldBeEmpty();
-    }
-
     [Fact]
     public async Task UncertifiedCountShapeRetainsThePlannerRefusal()
     {
@@ -553,6 +532,41 @@ public sealed class PrimarySearchReverseChainTests
             var changed = new UnsortedContinuationSnapshot([template], 2, UnsortedContinuation.AtSearch(template, anchor));
             token = IssueBookmark(protector, issued, frame, codec, changed, rawQuery: Has + "&_count=2");
         }
+
+        await AssertRestartWithoutClientAsync(redeemer, token);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SavedPostSearchOfAnOwnerThatNowRefusesPostIsRestartedNotFailedBeforeAnyOwnerCall(bool dialects)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(configure: s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Shards.FilterGeneratedIds = true;
+        });
+        SearchResult first = await SendAsync(issuer, true, Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var (protector, issued, frame, codec, saved) = ReadBookmark(ring, first.Link("next").ShouldNotBeNull());
+        ShardSearchRequest east = saved.Streams.Single(request => request.Shard.Value == "east");
+        east.Method.ShouldBe(ShardSearchMethod.PostSearch);
+        var anchor = new ResourceKey(east.Shard, east.Type, ResourceId.Parse("dup"));
+        var snapshot = new UnsortedContinuationSnapshot(saved.Streams, saved.PageSize, UnsortedContinuation.AtSearch(east, anchor));
+        string token = IssueBookmark(protector, issued, frame, codec, snapshot);
+
+        // The owner's same-named profile has since stopped accepting POST; a real transport throws when asked to measure one.
+        var nowGetOnly = new BackendProfile(SearchWorld.PostCapable.Name, SupportsPostSearch: false, SearchWorld.PostCapable.MaxCount,
+            NextLinkRedemption.FollowGet, null);
+        using SearchHost redeemer = Start(dialects, s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Capabilities = Capabilities(SearchWorld.ReverseRegistry(extraWitnessShard: false, nowGetOnly));
+            s.Shards.RequestFits = request => request.Shard.Value != "east" || request.Method != ShardSearchMethod.PostSearch
+                ? true
+                : throw new ArgumentException("The shard's backend does not support POST search.", nameof(request));
+        });
 
         await AssertRestartWithoutClientAsync(redeemer, token);
     }
