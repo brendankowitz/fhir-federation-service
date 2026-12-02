@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Core.Configuration;
 using StackExchange.Redis;
 
 namespace Ignixa.Federation.Api.Continuations;
@@ -9,6 +10,7 @@ namespace Ignixa.Federation.Api.Continuations;
 internal static class StockRedisContinuations
 {
     internal const string Section = "Federation:Continuations:Redis";
+    private const string InlineLimit = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Tokens)}:{nameof(TokenOptions.MaxInlineTokenBytes)}";
 
     internal static void AddStockRedisContinuations(this WebApplicationBuilder builder)
     {
@@ -25,6 +27,22 @@ internal static class StockRedisContinuations
         }
 
         var createOptions = Read(section);
+        int inlineLimit;
+        try
+        {
+            inlineLimit = builder.Configuration.GetValue(InlineLimit, new TokenOptions().MaxInlineTokenBytes);
+        }
+        catch (InvalidOperationException)
+        {
+            // Conversion exceptions can include the raw setting in their inner exception.
+            throw Invalid($"{InlineLimit} must be an integer");
+        }
+
+        if (inlineLimit > ContinuationTokenService.DefaultMaxCachedPlaintextBytes)
+        {
+            throw Invalid($"reduce {InlineLimit} to at most {ContinuationTokenService.DefaultMaxCachedPlaintextBytes} bytes or omit the Redis section");
+        }
+
         builder.Services.AddKeyedSingleton(Section, (services, _) =>
         {
             // The container owns exactly one reconnecting multiplexer. Do not send queued operations on recovery.
