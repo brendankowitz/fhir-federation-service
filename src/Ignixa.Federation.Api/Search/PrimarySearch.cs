@@ -786,9 +786,8 @@ internal sealed class PrimarySearch
             return UnsupportedShape();
         }
 
-        // Neither a recount nor a replayed native _has may start for an owner input its owner's current profile no longer
-        // accepts: the executor would refuse it only after a client exists, or resend a first request beyond the owner's
-        // maximum count. Either is the same owner drift as a changed profile name, so it is 410 before any client.
+        // Registry revisions miss in-place profile changes. Reject stale cursors or oversized saved requests
+        // before a recount or native _has replay creates a client.
         if ((plan.IncludeTotal || IsPassthroughReverse(plan)) && !OwnerStillAccepts(snapshot.Continuation, prepared.Streams))
         {
             return SearchOutcome.Gone();

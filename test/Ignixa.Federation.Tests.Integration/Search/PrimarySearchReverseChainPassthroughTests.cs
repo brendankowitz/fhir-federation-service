@@ -443,7 +443,7 @@ public sealed class PrimarySearchReverseChainPassthroughTests
         });
 
         // East joins two local matches, so its one-entry page leaves a saved cursor of its POST stream, followed with GET.
-        SearchResult first = await issuer.PostFormAsync("/Patient/_search", Paged);
+        SearchResult first =         await SendAsync(issuer, post: true, Paged);
         first.StatusCode.ShouldBe(HttpStatusCode.OK);
         first.Entries.ShouldBe([(SearchWorld.EastDupUrl, Body("east"))]);
         issuer.Shards.Calls.ShouldBe([new ShardCall("east", ShardSearchMethod.PostSearch, Has, 1, null)]);
@@ -497,13 +497,12 @@ public sealed class PrimarySearchReverseChainPassthroughTests
             s.Protection = ring.CreateProvider();
             s.Shards.Resources = CorpusWithSecondEastMatch();
         });
-        SearchResult first = await issuer.GetAsync("/Patient?" + Has + "&_count=2");
+        SearchResult first = await SendAsync(issuer, post: false, Has + "&_count=2");
         first.StatusCode.ShouldBe(HttpStatusCode.OK);
         issuer.Shards.Calls.ShouldBe([new ShardCall("east", ShardSearchMethod.Get, Has, 2, null)]);
 
-        // Two owners never fill a page inside a speculative owner page, so the bookmark that replays east's sent first request
-        // past dup (what the executor saves when a page fills inside a third owner's page, or inside a page larger than asked)
-        // is issued here, signed by the same keys, around the real token's stored query and streams.
+        // This fixture fills the page at an owner-page boundary. To test replay from inside an owner page, keep
+        // the real token's query and streams and sign a bookmark that replays east's first request past dup.
         ContinuationProtector protector = Protector(ring);
         SearchCapabilities view = Capabilities();
         RedeemedContinuation issued = protector.Redeem(Token(first.Link("next").ShouldNotBeNull()), Binding(),
