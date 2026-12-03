@@ -44,7 +44,7 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- --help
 ```
 
 Search a federation. The stock host serves search only when you opt in with `Federation:Backend:Mode=PrototypeCatalog`.
-Its pinned prototype profiles allow Patient `_id` and `given` search and qualified Patient read, and cap each outbound
+Its pinned prototype profiles allow Patient `_id`, `given` and `name` search and qualified Patient read, and cap each outbound
 request to an owner at one match. `_count=1` in the examples below is a different limit: the federation page size the
 client asks the gateway for, one match per federation page. The examples use only `_id`, `given` and `_count=1`. The
 hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
