@@ -272,7 +272,8 @@ spaces or non-ASCII characters. Any other spelling, such as `https://fed.example
 The driver builds the sample in Release, then runs the three sample commands from the table above, the equivalent of
 the commands in [Run and adapt the .NET sample](../site/sample-client.md). Before each run it prints a header such as
 `== walk: Patient?name=Orchid&_count=1 ==`, followed by the sample's own stdout and stderr. It then prints
-`verdict: PASS` or `verdict: FAIL`, with one `- <run>: <reason>` line per failed check. PASS needs all three runs to
+`verdict: PASS` or `verdict: FAIL`, with one `- <reason>` line per failed check; a reason from one of the runs starts
+with that run's label, such as `- given=Gus: …`, and a build failure has none. PASS needs all three runs to
 pass. Exit code: 0 for PASS, 1 for FAIL, 2 for a usage error.
 
 The sample omits the access tokens it is given and resource bodies, but anything the server supplied can appear in its
