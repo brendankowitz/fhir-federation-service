@@ -89,7 +89,48 @@ public static class SearchsetResponse
         Uri? next,
         Uri? proxyReadBase,
         Func<ResourceType, bool> alternateEligible,
-        int? total)
+        int? total) =>
+        Results.Bytes(Write(registry, self, matches, includes, outcomes, next, proxyReadBase, alternateEligible, total, out _),
+            ContentType);
+
+    /// <summary>Validates and serializes a searchset before its next link is known, without touching the HTTP response.</summary>
+    /// <param name="registry">See the public <c>Create</c> overload.</param>
+    /// <param name="self">See the public <c>Create</c> overload.</param>
+    /// <param name="matches">See the public <c>Create</c> overload.</param>
+    /// <param name="includes">See the public <c>Create</c> overload.</param>
+    /// <param name="outcomes">See the public <c>Create</c> overload.</param>
+    /// <param name="proxyReadBase">See the public <c>Create</c> overload.</param>
+    /// <param name="alternateEligible">See the internal <c>Create</c> overload.</param>
+    /// <param name="total">
+    /// See the public <c>Create</c> overload; a negative value throws here, before a <see cref="Staged"/> is issued.
+    /// </param>
+    /// <returns>The staged page; <see cref="Staged.Complete(Uri?)"/> inserts the next link without altering the total.</returns>
+    internal static Staged Stage(
+        ShardRegistry registry,
+        Uri self,
+        IReadOnlyList<ShardEntry> matches,
+        IReadOnlyList<ShardEntry> includes,
+        IReadOnlyList<ReadOnlyMemory<byte>> outcomes,
+        Uri? proxyReadBase,
+        Func<ResourceType, bool> alternateEligible,
+        int? total = null)
+    {
+        ReadOnlyMemory<byte> page = Write(registry, self, matches, includes, outcomes, null, proxyReadBase, alternateEligible,
+            total, out int nextOffset);
+        return new Staged(page, nextOffset);
+    }
+
+    private static ReadOnlyMemory<byte> Write(
+        ShardRegistry registry,
+        Uri self,
+        IReadOnlyList<ShardEntry> matches,
+        IReadOnlyList<ShardEntry> includes,
+        IReadOnlyList<ReadOnlyMemory<byte>> outcomes,
+        Uri? next,
+        Uri? proxyReadBase,
+        Func<ResourceType, bool> alternateEligible,
+        int? total,
+        out int nextOffset)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(self);
@@ -115,6 +156,7 @@ public static class SearchsetResponse
 
             writer.WriteStartArray("link");
             WriteLink(writer, "self", self.OriginalString);
+            nextOffset = checked((int)(writer.BytesCommitted + writer.BytesPending));
             if (next is not null)
             {
                 WriteLink(writer, "next", next.OriginalString);
@@ -142,7 +184,33 @@ public static class SearchsetResponse
             writer.WriteEndObject();
         }
 
-        return Results.Bytes(buffer.WrittenMemory, ContentType);
+        return buffer.WrittenMemory;
+    }
+
+    /// <summary>The already serialized page and the insertion point for a next link, immediately after the self link.</summary>
+    internal sealed class Staged(ReadOnlyMemory<byte> page, int nextOffset)
+    {
+        public IResult Complete(Uri? next)
+        {
+            if (next is null)
+            {
+                return Results.Bytes(page, ContentType);
+            }
+
+            var link = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(link))
+            {
+                WriteLink(writer, "next", next.OriginalString);
+            }
+
+            // Keep the original JSON ordering and raw resource bytes; only the new link is serialized here.
+            byte[] result = new byte[page.Length + 1 + link.WrittenCount];
+            page.Span[..nextOffset].CopyTo(result);
+            result[nextOffset] = (byte)',';
+            link.WrittenSpan.CopyTo(result.AsSpan(nextOffset + 1));
+            page.Span[nextOffset..].CopyTo(result.AsSpan(nextOffset + 1 + link.WrittenCount));
+            return Results.Bytes(result, ContentType);
+        }
     }
 
     private static void WriteLink(Utf8JsonWriter writer, string relation, string url)

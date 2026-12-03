@@ -27,6 +27,8 @@ curl -si http://localhost:5201/metadata
 
 Use liveness for process restarts and readiness for traffic selection. Probe per replica so one cold instance does not hide behind a warm one. The HTTP health body is an aggregate (`Healthy`/`Unhealthy` in the cold-host test), not a per-shard diagnostic report. To distinguish failing checks in a custom host, inspect the named entries of `HealthCheckService` internally, as the [cold-host test][cold] does; do not expose identities or backend details on the public probe.
 
+With [stock Redis paging](server-paging.md#configure-stock-redis-paging) enabled, `continuation-redis` writes and reads a short-lived synthetic entry, shortens its expiry and removes it. A Redis outage can therefore give **ready 503, live 200**. After recovery, ready returns 200 when this and all other readiness checks pass. Without the Redis section there is no such check. A healthy probe does not prove that a particular reference still exists. [Readiness operation](../../src/Ignixa.Federation.Api/Continuations/StockRedisReadiness.cs) · [Health routing][program].
+
 ## Know what you can collect
 
 | Signal in this checkout | How to use it |
@@ -35,7 +37,7 @@ Use liveness for process restarts and readiness for traffic selection. Probe per
 | Client activity `shard {stage}` | The shard-call helper sets `federation.shard.alias` and `federation.stage` (e.g. `alpha`, `search`). Have your transport start and dispose the activity around each actual attempt. A subscribed listener can measure duration; the helper alone is not proof that a request reached a backend. It returns no activity without an interested listener. [Helper][activity] · [listener test][activity-test] |
 | Observable counter `federation.request.deadline_callback_faults` | A process-wide count of deadline timer cancellations whose callbacks threw an aggregate exception. A positive **increase** is a reason to inspect cancellation handling. It is **not** a count of slow searches, 504 responses or all exhausted budgets. `BackendCalls` and `ResponseBytes` on a request budget are request-local accounting, not exported histograms. [Counter, timer and accounting][budget] |
 
-The [design, §14][spec] calls for per-shard latency, calls per request, truncations, strictness failures, breaker state, cache hits/misses and credential health. Treat these as instrumentation requirements for your binding, **not** default dashboards or promised instruments. In particular, an absent cache metric does not diagnose failed public paging: the [HTTP continuation path][search] issues inline tokens.
+The [design, §14][spec] calls for per-shard latency, calls per request, truncations, strictness failures, breaker state, cache hits/misses and credential health. Treat these as instrumentation requirements, **not** default dashboards or promised instruments. An absent cache metric does not diagnose failed paging. [HTTP continuation path][search].
 
 ## Acceptance test for your instrumentation
 

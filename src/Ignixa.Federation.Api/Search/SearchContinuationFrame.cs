@@ -1,17 +1,19 @@
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using Ignixa.Federation.Api.Continuations;
 
 namespace Ignixa.Federation.Api.Search;
 
 /// <summary>
 /// The snapshot a primary search continuation carries: how the search arrived, its stored raw query, and the
-/// executor's unsorted snapshot. Redemption replans the stored query against the current view and requires it to
-/// admit exactly the saved shard requests, so a drifted planner or view is refused before any shard call.
+/// executor's unsorted or sorted snapshot. Redemption replans the stored query against the current view and requires
+/// it to admit exactly the saved shard requests, so a drifted planner or view is refused before any shard call.
 /// </summary>
 /// <remarks>
 /// Big-endian v1: version byte, origin byte (0 <c>GET</c>, 1 <c>POST</c>), signed 32-bit byte length, the stored
-/// raw query in strict UTF-8 (without <c>?</c>), then the <see cref="UnsortedSnapshotCodec"/> bytes. Read only from
+/// raw query in strict UTF-8 (without <c>?</c>), then the <see cref="UnsortedSnapshotCodec"/> or
+/// <see cref="SortedSnapshotCodec"/> bytes, told apart by the snapshot's own disjoint version byte. Read only from
 /// authenticated bytes; nothing may trail the codec bytes, which the codec itself bounds.
 /// </remarks>
 internal sealed class SearchContinuationFrame
@@ -32,8 +34,11 @@ internal sealed class SearchContinuationFrame
     /// <summary>Gets the original raw query (URL query, then form body), without <c>?</c>; also the page's <c>self</c> query.</summary>
     public string RawQuery { get; }
 
-    /// <summary>Gets the encoded <see cref="UnsortedContinuationSnapshot"/>.</summary>
+    /// <summary>Gets the encoded <see cref="UnsortedContinuationSnapshot"/> or <see cref="SortedContinuationSnapshot"/>.</summary>
     public byte[] Snapshot { get; }
+
+    /// <summary>Gets the encoded size so the envelope can be bounded before allocating the frame.</summary>
+    public int EncodedLength => HeaderBytes + Encoding.UTF8.GetByteCount(RawQuery) + Snapshot.Length;
 
     /// <summary>Reads a frame.</summary>
     /// <param name="bytes">Authenticated snapshot bytes.</param>

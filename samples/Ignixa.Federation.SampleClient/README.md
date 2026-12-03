@@ -18,11 +18,15 @@ The wire contract is `docs/superpowers/specs/2026-11-19-fhir-federation-service-
   entries. An include repeated on a later page is counted once.
 - **410 means restart, not replay.** An expired continuation ends the run (exit code 3). The client does not retry
   or restart; start a new search from the original query.
-- **Follow-up read, two ways** (the CLI reads the first match):
+- **Follow-up read, two ways.** The CLI pages until there is no `next` link or `--max-pages` is reached, then prints
+  the summary. Paging can stop with `next` still present, so the search may be incomplete at that point. With `--read`
+  other than `none`, it then reads only the first match among the pages it fetched:
   - `--read alternate`: `entry.link[relation=alternate]`, the federation's proxied route
-    `shards/{alias}/{type}/{id}`, using the **federation** credential.
+    `shards/{alias}/{type}/{id}`, using the **federation** credential (`FEDERATION_ACCESS_TOKEN`). If the first match
+    has no alternate link, no read request is sent.
   - `--read direct`: `GET entry.fullUrl` on the shard itself. Opt-in: the shard must be listed with
-    `--direct-shard`. It uses the client's own **shard** credential and never the federation token.
+    `--direct-shard`; if the first match's owner is not listed, no read request is sent to it. It uses the client's
+    own **shard** credential (`SHARD_ACCESS_TOKEN`) and never the federation token.
 - **Credential confinement.** A token is attached only after the target is checked to be inside its configured HTTPS
   base (same host and port, path on a segment boundary: `/fhir/` allows `/fhir/Patient`, not `/fhirx/Patient`). A
   link that points elsewhere is rejected before any request is sent (exit code 5).
@@ -39,26 +43,29 @@ dotnet build samples/Ignixa.Federation.SampleClient
 dotnet run --project samples/Ignixa.Federation.SampleClient -- --help
 ```
 
-Search a federation (the host below is an example):
-
-No federation serves search yet, so these commands show the shape of a run rather than something you can run against a live service today.
+Search a federation. The stock host serves search only when you opt in with `Federation:Backend:Mode=PrototypeCatalog`.
+Its pinned prototype profiles allow Patient `_id`, `given` and `name` search and qualified Patient read, and cap each outbound
+request to an owner at one match. `_count=1` in the examples below is a different limit: the federation page size the
+client asks the gateway for, one match per federation page. The examples use only `_id`, `given` and `_count=1`. The
+hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
+See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).
 
 ```powershell
-$env:FEDERATION_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Federation token')).Password   # optional; omit for anonymous
+$env:FEDERATION_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Federation token')).Password   # the gateway refuses anonymous search (401)
 dotnet run --project samples/Ignixa.Federation.SampleClient -- `
-    --base https://fed.example/fhir/ --type Patient --param name=smith --max-pages 3
+    --base https://fed.example/fhir/ --type Patient --param _id=dup --param _count=1 --max-pages 3
 ```
 
 Read the first match through the federation, or directly from its shard:
 
 ```powershell
 dotnet run --project samples/Ignixa.Federation.SampleClient -- `
-    --base https://fed.example/fhir/ --type Patient --param name=smith --read alternate
+    --base https://fed.example/fhir/ --type Patient --param _id=dup --param _count=1 --read alternate
 
 $env:SHARD_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Shard token')).Password   # optional; used only for --direct-shard shards
 dotnet run --project samples/Ignixa.Federation.SampleClient -- `
-    --base https://fed.example/fhir/ --type Patient --param name=smith `
-    --read direct --direct-shard https://shard-east.example/fhir/
+    --base https://fed.example/fhir/ --type Patient --param given=Gus `
+    --read direct --direct-shard https://shard-west.example/fhir/
 ```
 
 ### Options
@@ -78,7 +85,7 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- `
 | Variable | Use |
 | --- | --- |
 | `FEDERATION_BASE_URL` | Default for `--base`. |
-| `FEDERATION_ACCESS_TOKEN` | Optional bearer token, sent only to the federation base. |
+| `FEDERATION_ACCESS_TOKEN` | Bearer token, sent only to the federation base. The CLI runs without it, but the stock gateway refuses anonymous search (401). |
 | `SHARD_ACCESS_TOKEN` | Optional bearer token, sent only to `--direct-shard` shards. |
 
 Credentials are never accepted as arguments (an option such as `--token` is a usage error), so they stay out of
@@ -116,7 +123,7 @@ The summary counts distinct matches and includes by `fullUrl`.
 | 2 | Usage error (including a non-HTTPS base URL, a credential passed as an argument, or a token with a line break). |
 | 3 | Continuation expired (HTTP 410). Restart the search from the original query. |
 | 4 | Federation or HTTP error: a non-2xx status or redirect (the status and parsed OperationOutcome issues are shown, not the body), a timeout, a response that could not be read, or one that is not a valid FHIR response. |
-| 5 | A link was outside the allowed scope and was not followed, including `--read direct` for a shard not given with `--direct-shard`. Also `--read alternate` when the first match has no alternate link (the federation may have proxied reads disabled); no request is sent. |
+| 5 | A link was outside the allowed scope and was not followed (for example a `next` link outside the federation base). Also, after paging stops and the summary is printed: `--read direct` when the first match's shard was not given with `--direct-shard`, or `--read alternate` when the first match has no alternate link (the federation may have proxied reads disabled). In those read cases the search output and summary were already printed and no read request is sent. |
 
 ## Tests
 
@@ -142,8 +149,14 @@ They show that, for the responses the spec describes, the client:
 - keeps each token on its own endpoint and rejects out-of-scope links before sending;
 - gives the CLI the documented output and exit codes, with no token or `ct` on stdout or stderr.
 
-### Live-service validation (not covered here)
+### Live-service validation
 
-Checking the sample against a running federation and real shards (actual `next` and 410 behavior, proxied reads,
-shard authorization) needs a deployed service and is **not** part of these tests. It comes later. A passing unit test
-run says the client follows the contract as written; it does not show that a particular deployment does.
+A manual run, outside these tests and not repeatable from this repository alone, used an authenticated stock gateway in
+`Federation:Backend:Mode=PrototypeCatalog` with two synthetic HTTPS owners. It observed:
+
+- `_id=dup` with `_count=1` reported two physical matches from two owners, with distinct `fullUrl`s.
+- `given=Gus` returned one match, owned by west.
+
+This is not a current run against two real FHIR servers, and it is not evidence about 410 handling, includes or
+outcomes. A passing unit test run says the client follows the contract as written; it does not show that a particular
+deployment does.

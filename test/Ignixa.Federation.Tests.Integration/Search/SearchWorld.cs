@@ -36,12 +36,20 @@ internal static class SearchWorld
     /// The same two shards, each with a certified stable <c>_lastUpdated</c> order, so the planner admits
     /// <c>_sort=_lastUpdated</c> and only the host's own admission decides what happens next.
     /// </summary>
-    public static ShardRegistry SortableRegistry { get; } = ShardRegistry.Create(
-        ShardOptions(),
-        [
-            new BackendProfile(PostCapable.Name, PostCapable.SupportsPostSearch, PostCapable.MaxCount, PostCapable.NextLinkRedemption, StableOrder),
-            new BackendProfile(GetOnly.Name, GetOnly.SupportsPostSearch, GetOnly.MaxCount, GetOnly.NextLinkRedemption, StableOrder),
-        ]);
+    public static ShardRegistry SortableRegistry { get; } = SortableRegistryWith();
+
+    /// <summary>
+    /// The sortable shards with the <c>post-capable</c> (east) profile changed in place under the same name, as a
+    /// redeploy that lowers its <c>_count</c> ceiling or changes how its POST-started next links are redeemed would.
+    /// The registry version covers profile names only, so tokens issued before the change still decode.
+    /// </summary>
+    public static ShardRegistry SortableRegistryWith(int eastMaxCount = 100, NextLinkRedemption eastRedemption = NextLinkRedemption.FollowGet) =>
+        ShardRegistry.Create(
+            ShardOptions(),
+            [
+                new BackendProfile(PostCapable.Name, PostCapable.SupportsPostSearch, eastMaxCount, eastRedemption, StableOrder),
+                new BackendProfile(GetOnly.Name, GetOnly.SupportsPostSearch, GetOnly.MaxCount, GetOnly.NextLinkRedemption, StableOrder),
+            ]);
 
     /// <summary>Gets each shard's seed resources in file order, as exact raw UTF-8 slices.</summary>
     public static IReadOnlyDictionary<string, IReadOnlyList<SeedResource>> Resources => Seeds.Value.Resources;
@@ -105,8 +113,8 @@ internal static class SearchWorld
     /// advertise <c>Patient</c>'s <c>searchRevInclude</c> <c>Observation:subject</c>.
     /// </param>
     /// <param name="organizationInclude">
-    /// Whether <c>Patient.organization:Organization</c> is certified for <c>_include</c> extraction and advertised, so a
-    /// true include is a valid but unexecuted request.
+    /// Whether <c>Patient.organization:Organization</c> is certified for <c>_include</c> extraction and advertised, and
+    /// <c>Organization</c> is searchable by <c>_id</c>, so the include is served.
     /// </param>
     /// <param name="conditionRevInclude">
     /// Whether <c>Condition.subject:Patient</c> is a second <c>_revinclude</c> source, advertised on <c>Patient</c>, so a request can
@@ -116,10 +124,36 @@ internal static class SearchWorld
     /// Whether <c>Patient.link:Patient</c> is a <c>_revinclude</c> source, advertised on <c>Patient</c>, so the source type is the
     /// primary type and a resolver can return a resource that is also a match.
     /// </param>
+    /// <param name="patientLinkInclude">
+    /// Whether <c>Patient.link:Patient</c> is also certified for <c>_include</c> extraction and advertised. With
+    /// <paramref name="selfRevInclude"/>, one resource can be both a reverse and a forward include of the same page.
+    /// </param>
     /// <param name="patientGiven">Whether <c>Patient.given</c> is searchable, which tells the two collision patients apart.</param>
     /// <param name="observation">
     /// Whether <c>Observation</c> is searchable at all. Leave it on with <paramref name="reverseChain"/>, <paramref name="forwardChain"/>,
     /// <paramref name="distributedForward"/> and <paramref name="revInclude"/>, which certify paths from <c>Observation</c>.
+    /// </param>
+    /// <param name="organizationParameter">
+    /// Whether <c>Patient.organization</c> is an advertised search parameter when <paramref name="organizationInclude"/> alone asks
+    /// for it; the planner admits the include on the packaged definition without it.
+    /// </param>
+    /// <param name="practitionerInclude">
+    /// Whether <c>Practitioner</c> is searchable by <c>_id</c> and <c>Patient.organization:Practitioner</c> is certified for
+    /// <c>_include</c> extraction, for a view whose <paramref name="specification"/> retargets that reference.
+    /// </param>
+    /// <param name="specification">The release semantics of the view; the packaged R4 definitions by default.</param>
+    /// <param name="withoutNativeReverse">
+    /// The shard whose <c>Observation.subject:Patient</c> certification omits <see cref="ReferencePathOperations.NativeReverse"/>,
+    /// if any, so one owner lacks the native proof a Passthrough <c>_has</c> needs.
+    /// </param>
+    /// <param name="tokenModifier">A token modifier every shard certifies, such as <c>text</c>, if any.</param>
+    /// <param name="conditionReverseChain">
+    /// Whether <c>Condition</c> is searchable by <c>_id</c> and <c>Condition.subject:Patient</c> is certified for distributed
+    /// reverse chains, a second <c>_has</c> path beside <c>Observation.subject:Patient</c>.
+    /// </param>
+    /// <param name="referenceRepetition">
+    /// The shards that prove AND repetition of a reference parameter (<c>a=1&amp;a=2</c>), such as a repeated native <c>_has</c>;
+    /// none by default.
     /// </param>
     public static SearchCapabilities Capabilities(
         bool patientName = true,
@@ -136,8 +170,16 @@ internal static class SearchWorld
         bool organizationInclude = false,
         bool conditionRevInclude = false,
         bool selfRevInclude = false,
+        bool patientLinkInclude = false,
         bool patientGiven = false,
-        bool observation = true)
+        bool observation = true,
+        bool organizationParameter = true,
+        bool practitionerInclude = false,
+        IFederationSearchSpecification? specification = null,
+        string? withoutNativeReverse = null,
+        string? tokenModifier = null,
+        bool conditionReverseChain = false,
+        IReadOnlyCollection<string>? referenceRepetition = null)
     {
         registry ??= Registry;
         List<SearchParameterSupport> patientParameters =
@@ -155,12 +197,12 @@ internal static class SearchWorld
             patientParameters.Add(new("name", SearchParamType.String, null));
         }
 
-        if (selfRevInclude)
+        if (selfRevInclude || patientLinkInclude)
         {
             patientParameters.Add(new("link", SearchParamType.Reference, null));
         }
 
-        if (organizationMissing || organizationForward || organizationInclude)
+        if (organizationMissing || organizationForward || (organizationInclude && organizationParameter))
         {
             patientParameters.Add(new("organization", SearchParamType.Reference, null));
         }
@@ -191,12 +233,20 @@ internal static class SearchWorld
         if (subject != ReferencePathOperations.None)
         {
             observationParameters.Add(new("subject", SearchParamType.Reference, null));
+        }
+
+        // The subject path is certified first, ahead of every other path; one shard may lack only its native reverse proof.
+        IReadOnlyList<ReferencePathCertification> PathsWithSubject(ReferencePathOperations operations) =>
+            operations == ReferencePathOperations.None ? paths : [SubjectPath(operations), .. paths];
+
+        ReferencePathCertification SubjectPath(ReferencePathOperations operations)
+        {
             ReferencePath subjectPath = new(ResourceType.Parse("Observation"), "subject", ResourceType.Parse("Patient"));
-            paths.Add(distributedForward || revInclude
-                ? new(subjectPath, subject, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute, registry.Version,
+            return distributedForward || revInclude
+                ? new(subjectPath, operations, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute, registry.Version,
                     distributedForward ? ["Observation?@Observation.subject:Patient", "Observation?code=oracle-code&@Observation.subject:Patient"] : null,
                     revInclude ? "Observation?@Observation.subject:Patient" : null)
-                : new(subjectPath, subject, ReferenceSearchForms.None, ReferenceSearchForms.None));
+                : new(subjectPath, operations, ReferenceSearchForms.None, ReferenceSearchForms.None);
         }
 
         List<ResourceSearchSupport> resources = [];
@@ -223,23 +273,43 @@ internal static class SearchWorld
                 revIncludes.Add("Patient:link");
             }
 
-            resources.Insert(0, new(ResourceType.Parse("Patient"), patientParameters, organizationInclude ? ["Patient:organization"] : [], revIncludes));
+            List<string> includes = [];
+            if (organizationInclude)
+            {
+                includes.Add("Patient:organization");
+            }
+
+            if (patientLinkInclude)
+            {
+                includes.Add("Patient:link");
+            }
+
+            resources.Insert(0, new(ResourceType.Parse("Patient"), patientParameters, includes, revIncludes));
         }
 
-        if (conditionRevInclude)
+        if (conditionRevInclude || conditionReverseChain)
         {
             resources.Add(new(ResourceType.Parse("Condition"),
                 [new("_id", SearchParamType.Token, null), new("subject", SearchParamType.Reference, null)], [], []));
-            paths.Add(new(new ReferencePath(ResourceType.Parse("Condition"), "subject", ResourceType.Parse("Patient")),
-                ReferencePathOperations.RevIncludeSearch, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute,
-                registry.Version, null, "Condition?@Condition.subject:Patient"));
+            ReferencePath conditionSubject = new(ResourceType.Parse("Condition"), "subject", ResourceType.Parse("Patient"));
+            ReferencePathOperations condition = (conditionRevInclude ? ReferencePathOperations.RevIncludeSearch : ReferencePathOperations.None)
+                | (conditionReverseChain ? ReferencePathOperations.DistributedReverse : ReferencePathOperations.None);
+            paths.Add(conditionRevInclude
+                ? new(conditionSubject, condition, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute,
+                    registry.Version, null, "Condition?@Condition.subject:Patient")
+                : new(conditionSubject, condition, ReferenceSearchForms.None, ReferenceSearchForms.None));
         }
 
         if (selfRevInclude)
         {
             paths.Add(new(new ReferencePath(ResourceType.Parse("Patient"), "link", ResourceType.Parse("Patient")),
-                ReferencePathOperations.RevIncludeSearch, ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute,
-                registry.Version, null, "Patient?@Patient.link:Patient"));
+                ReferencePathOperations.RevIncludeSearch | (patientLinkInclude ? ReferencePathOperations.IncludeExtraction : ReferencePathOperations.None),
+                ReferenceSearchForms.Relative, ReferenceSearchForms.CanonicalAbsolute, registry.Version, null, "Patient?@Patient.link:Patient"));
+        }
+        else if (patientLinkInclude)
+        {
+            paths.Add(new(new ReferencePath(ResourceType.Parse("Patient"), "link", ResourceType.Parse("Patient")),
+                ReferencePathOperations.IncludeExtraction, ReferenceSearchForms.None, ReferenceSearchForms.None));
         }
 
         if (organizationForward || organizationInclude)
@@ -257,22 +327,43 @@ internal static class SearchWorld
                 organization, ReferenceSearchForms.None, ReferenceSearchForms.None));
         }
 
-        SearchCertification Certify(IEnumerable<string> countShapes) => new(
-            new Dictionary<SearchParamType, IReadOnlyCollection<string>> { [SearchParamType.String] = ["exact"], [SearchParamType.Reference] = ["missing"] },
-            [SearchParamType.String, SearchParamType.Token],
+        if (practitionerInclude)
+        {
+            resources.Add(new(ResourceType.Parse("Practitioner"), [new("_id", SearchParamType.Token, null)], [], []));
+            paths.Add(new(new ReferencePath(ResourceType.Parse("Patient"), "organization", ResourceType.Parse("Practitioner")),
+                ReferencePathOperations.IncludeExtraction, ReferenceSearchForms.None, ReferenceSearchForms.None));
+        }
+
+        var modifiers = new Dictionary<SearchParamType, IReadOnlyCollection<string>> { [SearchParamType.String] = ["exact"], [SearchParamType.Reference] = ["missing"] };
+        if (tokenModifier is not null)
+        {
+            modifiers[SearchParamType.Token] = [tokenModifier];
+        }
+
+        IReadOnlyList<ReferencePathCertification> allPaths = PathsWithSubject(subject);
+        IReadOnlyList<ReferencePathCertification> pathsWithoutNativeReverse = PathsWithSubject(subject & ~ReferencePathOperations.NativeReverse);
+        SearchCertification Certify(string shard, IEnumerable<string> countShapes) => new(
+            modifiers,
+            referenceRepetition?.Contains(shard) == true
+                ? [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference]
+                : [SearchParamType.String, SearchParamType.Token],
             distributedForward || revInclude || conditionRevInclude || selfRevInclude ? [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference] : [SearchParamType.String, SearchParamType.Token],
             countShapes,
-            paths);
+            shard == withoutNativeReverse ? pathsWithoutNativeReverse : allPaths);
 
         return new SearchCapabilities(
             registry,
             registry.Shards.Select(s => new ShardSearchCapability(s.Id, resources,
-                Certify(s.Id.Value == withoutExactCountProof ? [] : exactCountShapes ?? ["Patient?"]), "4.0.1")),
-            TestSpecifications.R4);
+                Certify(s.Id.Value, s.Id.Value == withoutExactCountProof ? [] : exactCountShapes ?? ["Patient?"]), "4.0.1")),
+            specification ?? TestSpecifications.R4);
     }
 
-    public static ShardRegistry ReverseRegistry(bool extraWitnessShard, BackendProfile? east = null) =>
-        ShardRegistry.Create(ShardOptions(extraWitnessShard), [east ?? PostCapable, GetOnly]);
+    /// <summary>
+    /// The shards, optionally with a third witness, and with the <c>post-capable</c> (east) or <c>get-only</c> (west and the
+    /// witness) profile replaced; a replacement that keeps the profile's name is a change in place the registry version does not see.
+    /// </summary>
+    public static ShardRegistry ReverseRegistry(bool extraWitnessShard, BackendProfile? east = null, BackendProfile? west = null) =>
+        ShardRegistry.Create(ShardOptions(extraWitnessShard), [east ?? PostCapable, west ?? GetOnly]);
 
     private static List<ShardOptions> ShardOptions(bool extraWitnessShard = false)
     {

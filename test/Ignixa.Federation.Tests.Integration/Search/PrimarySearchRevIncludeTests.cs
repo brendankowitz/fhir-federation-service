@@ -15,14 +15,16 @@ using Ignixa.Federation.Tests.Integration.Budgets;
 using Ignixa.Federation.Tests.Integration.Continuations;
 using Ignixa.Federation.Tests.Integration.Reads;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// Public paged <c>_revinclude</c> on the unsorted search path: what the host admits, what it hands the optional page
+/// Public paged <c>_revinclude</c> on the unsorted search path: what the host admits, what it hands the page
 /// resolver (only the emitted page, the current plan and grants, the request's own client and budget), and how every failure
-/// of the extra stage is a whole-request outcome. The resolver is scripted; no traversal is re-implemented here.
+/// of the extra stage is a whole-request outcome. The resolver is scripted in place of the default; no traversal is
+/// re-implemented here.
 /// </summary>
 public sealed class PrimarySearchRevIncludeTests
 {
@@ -144,7 +146,6 @@ public sealed class PrimarySearchRevIncludeTests
     [InlineData("count zero")]
     [InlineData("summary count")]
     [InlineData("sort")]
-    [InlineData("true include")]
     [InlineData("reverse chain")]
     [InlineData("forward chain")]
     public async Task OnlyTheOrdinaryUnsortedPagedShapeIsAdmitted(string shape)
@@ -172,11 +173,6 @@ public sealed class PrimarySearchRevIncludeTests
                     // Every owner certifies a stable _lastUpdated order, so the planner admits the sort and the host decides.
                     s.Capabilities = SearchWorld.Capabilities(revInclude: true, registry: SearchWorld.SortableRegistry);
                     query = Paged + "&_sort=_lastUpdated";
-                    break;
-                case "true include":
-                    s.Capabilities = SearchWorld.Capabilities(revInclude: true, organizationInclude: true);
-                    s.Settings[$"Federation:Host:Roles:{SearchWorld.ReaderRole}:2"] = "Organization";
-                    query = Paged + "&_include=Patient:organization";
                     break;
                 case "reverse chain":
                     s.Capabilities = SearchWorld.Capabilities(revInclude: true, reverseChain: true, exactCountShapes: ["Patient?", "Patient?_id=,"]);
@@ -301,6 +297,51 @@ public sealed class PrimarySearchRevIncludeTests
         call.Plan.Type.Value.ShouldBe("Patient");
         call.Plan.Occurrences.Count(o => o.Kind == OccurrenceKind.RevInclude).ShouldBe(1);
         Urls(call.Matches).ShouldBe(Parse(second).Where(e => e.Mode == "match").Select(e => e.FullUrl));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APostOriginCursorWhoseOwnerNowRedeemsItAnotherWayIsGoneBeforeAnyClientOrResolverWork(bool policyChanged)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(new ScriptedRevIncludeResolver(), s => s.Protection = ring.CreateProvider());
+
+        // East holds two matches, so its one-entry page leaves a saved cursor of its POST stream, followed with GET.
+        SearchResult first = await SendAsync(issuer, true, Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        Parse(first).Select(e => (e.Mode, e.FullUrl)).ShouldBe([("match", SearchWorld.EastDupUrl), ("include", EastObservation)]);
+        string next = first.Link("next").ShouldNotBeNull();
+
+        // Same profile name, so the same registry revision, certified path and replanned streams; only how east redeems its
+        // POST cursors moves.
+        var east = new BackendProfile(SearchWorld.PostCapable.Name, SupportsPostSearch: true, SearchWorld.PostCapable.MaxCount,
+            policyChanged ? NextLinkRedemption.RepostToSearch : NextLinkRedemption.FollowGet, null);
+        var resolver = new ScriptedRevIncludeResolver();
+        using SearchHost redeemer = Start(resolver, s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Capabilities = SearchWorld.Capabilities(revInclude: true, registry: SearchWorld.ReverseRegistry(extraWitnessShard: false, east));
+        });
+
+        SearchResult followed = await redeemer.FollowAsync(next);
+
+        if (policyChanged)
+        {
+            followed.StatusCode.ShouldBe(HttpStatusCode.Gone, followed.Body);
+            followed.IssueCode.ShouldBe("not-found");
+            redeemer.Shards.Views.ShouldBeEmpty();
+            redeemer.Shards.Calls.ShouldBeEmpty();
+            resolver.Calls.ShouldBeEmpty();
+            return;
+        }
+
+        followed.StatusCode.ShouldBe(HttpStatusCode.OK, followed.Body);
+        Parse(followed).Select(e => (e.Mode, e.FullUrl))
+            .ShouldBe([("match", "https://fhir-east.example.org/Patient/east-only"), ("include", EastObservation)]);
+        ShardCall follow = redeemer.Shards.Calls.ShouldHaveSingleItem();
+        (follow.Shard, follow.Target is null).ShouldBe(("east", false));
+        Urls(resolver.Calls.ShouldHaveSingleItem().Matches).ShouldBe(["https://fhir-east.example.org/Patient/east-only"]);
     }
 
     [Fact]
@@ -660,14 +701,16 @@ public sealed class PrimarySearchRevIncludeTests
         {
             setup.Capabilities = Capabilities();
             configure?.Invoke(setup);
-            if (resolver is not null)
+            Action<IServiceCollection>? prior = setup.ConfigureServices;
+            setup.ConfigureServices = services =>
             {
-                Action<IServiceCollection>? prior = setup.ConfigureServices;
-                setup.ConfigureServices = services =>
+                prior?.Invoke(services);
+                // No resolver means the host default is removed too, so the binding is genuinely absent.
+                services.RemoveAll<IRevIncludePageResolver>();
+                if (resolver is not null)
                 {
-                    prior?.Invoke(services);
                     services.AddSingleton<IRevIncludePageResolver>(resolver);
-                };
-            }
+                }
+            };
         });
 }

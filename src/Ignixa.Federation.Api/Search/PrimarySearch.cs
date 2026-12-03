@@ -13,6 +13,7 @@ using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Execution.Counts;
 using Ignixa.Federation.Core.Execution.ReverseChains;
+using Ignixa.Federation.Core.Execution.Sorted;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
@@ -30,18 +31,34 @@ namespace Ignixa.Federation.Api.Search;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Scope.</b> Unsorted pages without a total support ordinary predicates, certified distributed reverse chains and
+/// <b>Scope.</b> Unsorted pages support ordinary predicates, certified distributed reverse chains and
 /// depth-one native forward chains the operator listed as passthrough paths. A passthrough forward chain keeps its raw
 /// occurrences and each owner joins locally, as an operator promise for that path only; the caller must be able to read the
 /// target type. Native forward chains do not combine with reverse chains in one search.
+/// A depth-one <c>_has</c> on a listed path every shard proves natively is likewise passed through unchanged to every
+/// owner as an ordinary unsorted paged search, with no witness discovery; a witness that references a match on another
+/// owner is therefore missed, as the operator's promise accepts. The caller must be able to read the source type. The
+/// decoded <c>_has</c> key is the only chain in its search, though it may repeat: every owner receives all occurrences
+/// unchanged and in order, and evaluates each as its own existential.
 /// One distributed depth-one forward chain with only ordinary predicates executes through the optional
 /// <see cref="IDistributedForwardSearch"/>: its resolver gets this request's one budget-bound client, and every owner then pages
 /// its own canonical rewrite of the chain, never the raw chain. A host without that strategy refuses it before any client exists.
 /// Ordinary count-only searches require exact shape proof and an explicit dialect for each shard. Count-only searches
 /// with admitted distributed reverse chains resolve witnesses and then count every owner's generated request through the
-/// same exact executor, within the remaining physical allowance. Ordinary unsorted paged <c>_revinclude</c> is staged by
-/// the optional <see cref="IRevIncludePageResolver"/> from exactly the emitted page; it does not combine with a chain, a
-/// total, a count, a sort or <c>_include</c>. Other chains, includes, sort and paged totals are not executed.
+/// same exact executor, within the remaining physical allowance. A requested total (<c>_total=accurate</c> or
+/// <c>_total=estimate</c>) is served only on an ordinary unsorted paged search: every owner first counts the search's own
+/// predicates through that executor, on the page's client and budget, and the page carries their sum, zero included. As for
+/// count-only, a host without a dialect for every shard refuses it before any shard call, and a count that fails or cannot
+/// be represented fails the whole request. A continued page counts again from its stored query; no total is carried in a
+/// continuation. Ordinary unsorted paged <c>_revinclude</c> is staged by
+/// the host's <see cref="IRevIncludePageResolver"/>, and a certified <c>_include</c> by <see cref="ForwardIncludeStage"/>,
+/// from exactly the emitted page, on every page including a continued one; neither combines with a chain, a total, a count
+/// or a sort. Both may appear in one search: the forward includes are staged first, then the reverse ones, under one
+/// per-page cap with one copy of each resource version and of each outcome. A denied include type is a generic suppressed outcome,
+/// never a 403. An ordinary paged search the planner certified for <c>_sort=_lastUpdated</c>
+/// or <c>_sort=-_lastUpdated</c> merges the owners' sorted streams through <see cref="SortedPageExecutor"/>; a sort does
+/// not combine with a chain, a total, a count, <c>_include</c> or <c>_revinclude</c>. Other chains, includes, sorts and
+/// totals on any other shape are not executed.
 /// </para>
 /// <para>
 /// <b>Continuations.</b> A token carries the stored original raw query and the executor's snapshot. Redemption
@@ -52,14 +69,29 @@ namespace Ignixa.Federation.Api.Search;
 /// (<see cref="ResolvedDefinitionRevisions.GetResolvedDefinitionRevision"/>), independent of the discovery projection;
 /// only those definitions are compared. A forward chain pins its source reference and its target terminal definitions,
 /// and redemption plans it again: a path no longer certified natively is 410, and the target-type permission is rechecked.
+/// A forward include pins its packaged source definition with that definition's target list
+/// (<see cref="ForwardIncludeStage.SourceRevision"/>), which the planner consults even when the source reference is not an
+/// advertised parameter, and its target's common <c>_id</c>; an untyped include that would bind to another target is
+/// therefore 410. A reverse include pins its common source reference. A redeemed page stages its includes again under the
+/// current grants, so a downgrade applies to it.
 /// Reverse-chain continuations also pin the witness definitions and all discovery
-/// shards, recheck source-type permission, and replay frozen owner streams without repeating witness discovery.
+/// shards, recheck source-type permission, and replay frozen owner streams without repeating witness discovery. A
+/// passthrough <c>_has</c> pins its source reference and terminal definition, rechecks source-type permission, and replays
+/// its ordinary streams; a path now resolved in the other mode is 410.
+/// The registry revision covers profile names only, so a profile changed in place still redeems: any unsorted continuation
+/// whose saved owner input its owner's current profile no longer accepts (a first request beyond its maximum count, or a
+/// cursor it now redeems another way) is 410 before any client.
+/// A sorted token carries the sorted executor's snapshot in the same frame; its family is told apart by the snapshot's
+/// version byte. Its redemption also requires the saved direction, and that every saved owner input is still one the
+/// owner's current profile accepts (a saved first request within its maximum count, a saved cursor redeemed the same
+/// way); a profile changed in place is 410 before any client exists.
 /// A staged page with an already expired next link is 410 with no Bundle.
-/// A next link that would not fit this server's own query or request-line
-/// limits, or an inline token, is 503, never a truncated or partial page.
+/// The optional shared store holds protected snapshots that exceed the inline envelope limit. Store unavailability or
+/// a successor that cannot fit public ingress is 503, never a truncated or partial page. Without the store, overflowing
+/// the inline limit is also 503.
 /// </para>
 /// <para>
-/// <b>Failure.</b> One <see cref="RequestBudget"/> spans authentication, body read, planning, shard work and
+/// <b>Failure.</b> One <see cref="RequestBudget"/> spans authentication, body read, planning, shard and cache work and
 /// materializing the page. Discovery runs separately from requests. Every failure is a whole-request <c>OperationOutcome</c>
 /// with fixed text that names no query value, token or backend detail; a failing shard is named only by its alias.
 /// A needed owner that ran out of its call deadline is 504, and so is one whose typed credential timeout
@@ -93,7 +125,9 @@ internal sealed class PrimarySearch
     private readonly TimeoutOptions _timeouts;
     private readonly SearchPlanner _planner;
     private readonly ContinuationProtector _protector;
+    private readonly ContinuationTokenService? _continuations;
     private readonly UnsortedSnapshotCodec _codec;
+    private readonly SortedSnapshotCodec _sortedCodec;
     private readonly IShardClientFactory _clients;
     private readonly TimeProvider _time;
     private readonly int _maxRequestLineBytes;
@@ -119,6 +153,7 @@ internal sealed class PrimarySearch
         IRevIncludePageResolver? revIncludes,
         IDistributedForwardSearch? forward,
         IDataProtectionProvider protection,
+        IContinuationCache? continuationCache,
         TimeProvider time,
         int maxRequestLineBytes)
     {
@@ -137,7 +172,10 @@ internal sealed class PrimarySearch
         _timeouts = options.Timeouts;
         _planner = new SearchPlanner(capabilities, options.ChainResolution, options.Limits);
         _protector = new ContinuationProtector(protection, options.Tokens, time);
-        _codec = new UnsortedSnapshotCodec(options.Tokens.MaxInlineTokenBytes, _registry);
+        _continuations = continuationCache is null ? null : new ContinuationTokenService(protection, options.Tokens, time, continuationCache);
+        int snapshotLimit = _continuations is null ? options.Tokens.MaxInlineTokenBytes : ContinuationTokenService.DefaultMaxCachedPlaintextBytes;
+        _codec = new UnsortedSnapshotCodec(snapshotLimit, _registry);
+        _sortedCodec = new SortedSnapshotCodec(snapshotLimit, _registry);
         _clients = clients;
         _countDialects = countDialects;
         _time = time;
@@ -155,10 +193,13 @@ internal sealed class PrimarySearch
     /// <remarks>
     /// To enable count-only searches, register an <see cref="IReadOnlyDictionary{TKey,TValue}"/> from <see cref="ShardId"/>
     /// to <see cref="CountDialect"/> for that view. A missing or invalid map disables count execution, including distributed
-    /// reverse-chain counts. It also gates paged reverse-chain entry and continuation redemption: those paths only need the
+    /// reverse-chain counts. The same registration serves a requested total (<c>_total=accurate</c> or <c>_total=estimate</c>)
+    /// on an ordinary paged search, which counts every owner before its page. It also gates paged reverse-chain entry and
+    /// continuation redemption: those paths only need the
     /// executor's explicit dialect map wired, to measure generated requests, and never execute counts.
-    /// Paged <c>_revinclude</c> additionally requires an explicitly registered <see cref="IRevIncludePageResolver"/>;
-    /// without one such a search is a valid but unsupported request.
+    /// Paged <c>_revinclude</c> additionally requires an <see cref="IRevIncludePageResolver"/>. The configured host binds
+    /// <see cref="RevIncludePageResolver"/> unless the host registers its own; without one such a search is a valid but
+    /// unsupported request.
     /// </remarks>
     /// <param name="services">The application services.</param>
     /// <param name="settings">The validated host settings.</param>
@@ -214,6 +255,7 @@ internal sealed class PrimarySearch
             services.GetService<IRevIncludePageResolver>(),
             services.GetService<IDistributedForwardSearch>(),
             services.GetRequiredService<IDataProtectionProvider>(),
+            services.GetService<IContinuationCache>(),
             services.GetRequiredService<TimeProvider>(),
             services.GetRequiredService<IOptions<KestrelServerOptions>>().Value.Limits.MaxRequestLineSize);
     }
@@ -364,9 +406,16 @@ internal sealed class PrimarySearch
             return await ExecuteCountAsync(plan, sources, post, raw, budget);
         }
 
-        if (!TryPrepare(post, raw, plan, sources.Length != 0, out PreparedSearch? prepared))
+        bool distributedReverse = IsDistributedReverse(plan);
+        if (!TryPrepare(post, raw, plan, distributedReverse, out PreparedSearch? prepared))
         {
             return UnsupportedShape();
+        }
+
+        // TryPrepare admits a sort only on an ordinary search: no chain, reverse chain or include of any kind.
+        if (prepared.Sort is { } direction)
+        {
+            return await ExecuteSortedAsync(type, binding, prepared, direction, predecessor: null, resumeFrom: null, budget);
         }
 
         // Fixed by plan and host composition, so a host without the strategy refuses before any client or shard exists.
@@ -377,15 +426,23 @@ internal sealed class PrimarySearch
                 : UnsupportedShape();
         }
         // Fixed by grants and plan, so a host without the resolver refuses before any client or shard exists.
-        RevIncludeStage? includes = RevIncludeStage.Create(plan, access);
-        if (includes is not null && _revIncludes is null)
+        RevIncludeStage? revIncludes = RevIncludeStage.Create(plan, access);
+        if (revIncludes is not null && _revIncludes is null)
         {
             return UnsupportedShape();
         }
 
-        if (sources.Length == 0)
+        // TryPrepare admits a requested total only on an ordinary unsorted search, so it never meets an include here.
+        if (plan.IncludeTotal)
         {
-            return await ExecuteAsync(type, binding, prepared, predecessor: null, resumeFrom: null, budget, includes: includes);
+            return await ExecuteTotalledAsync(plan, binding, prepared, predecessor: null, resumeFrom: null, budget);
+        }
+
+        // A passthrough _has is an ordinary search: every owner joins the raw occurrence itself.
+        if (!distributedReverse)
+        {
+            return await ExecuteAsync(type, binding, prepared, predecessor: null, resumeFrom: null, budget,
+                revIncludes: revIncludes, forwardIncludes: ForwardIncludeStage.Create(plan, access));
         }
 
         return _countDialects is { } dialects
@@ -425,7 +482,7 @@ internal sealed class PrimarySearch
     {
         if (_countDialects is not { } dialects)
         {
-            return SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not configured on every shard.");
+            return CountNotConfigured();
         }
 
         budget.Checkpoint();
@@ -435,7 +492,7 @@ internal sealed class PrimarySearch
         int allowance = FetchAllowance;
         if (sources.Length == 0)
         {
-            targets = [.. _registry.Shards.Select(s => ShardCountTarget.Search(s.Id, SearchMethod(post, s), NoReplacements))];
+            targets = OrdinaryCountTargets(post);
         }
         else
         {
@@ -464,12 +521,22 @@ internal sealed class PrimarySearch
         }
         catch (ExactCountNotCertifiedException)
         {
-            return SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not certified for this query on every shard.");
+            return CountNotCertified();
         }
 
         budget.Checkpoint();
         return SearchsetResponse.Create(_registry, SelfLink(plan.Type, raw), [], [], [], total: total);
     }
+
+    // Every owner counts the search's own predicates on its own resources, so owner-qualified identities count separately.
+    private ShardCountTarget[] OrdinaryCountTargets(bool post) =>
+        [.. _registry.Shards.Select(s => ShardCountTarget.Search(s.Id, SearchMethod(post, s), NoReplacements))];
+
+    private static IResult CountNotConfigured() =>
+        SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not configured on every shard.");
+
+    private static IResult CountNotCertified() =>
+        SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "An exact count is not certified for this query on every shard.");
 
     private async Task<(ReverseChainResolution? Resolved, IResult? Refused)> ResolveReverseAsync(
         QueryPlan plan, ResourceType[] sources, FederatedCountExecutor counts, IShardClient client, RequestBudget budget)
@@ -590,7 +657,11 @@ internal sealed class PrimarySearch
     {
         // Only expiry, relevant registry or plan drift, and a missing anchor are 410; authentic bytes this host cannot
         // read (malformed, or another frame or snapshot version) are 400, per the snapshot codec's outcomes.
-        ContinuationRedemption redemption = _protector.Redeem(token, binding, CurrentRevision);
+        budget.Checkpoint();
+        ContinuationRedemption redemption = _continuations is null
+            ? _protector.Redeem(token, binding, CurrentRevision)
+            : await _continuations.RedeemAsync(token, binding, CurrentRevision, budget.Token);
+        budget.Checkpoint();
         switch (redemption.Outcome)
         {
             case ContinuationRedemptionOutcome.Redeemed:
@@ -601,6 +672,8 @@ internal sealed class PrimarySearch
                 return SearchOutcome.Gone();
             case ContinuationRedemptionOutcome.Invalid:
                 return SearchOutcome.Invalid("The continuation is not valid.");
+            case ContinuationRedemptionOutcome.StoreUnavailable:
+                return ContinuationStoreUnavailable();
             default:
                 throw new InvalidOperationException("Unhandled continuation redemption outcome.");
         }
@@ -611,12 +684,15 @@ internal sealed class PrimarySearch
             return SearchOutcome.Invalid("The continuation is not valid.");
         }
 
+        // The two snapshot families have disjoint version bytes, so each is an unsupported version to the other's codec.
         switch (_codec.Decode(frame!.Snapshot, out UnsortedContinuationSnapshot? snapshot))
         {
             case UnsortedSnapshotOutcome.Success:
                 break;
             case UnsortedSnapshotOutcome.Gone:
                 return SearchOutcome.Gone();
+            case UnsortedSnapshotOutcome.UnsupportedVersion:
+                return await ContinueSortedAsync(type, binding, predecessor, frame, budget);
             default:
                 return SearchOutcome.Invalid("The continuation is not valid.");
         }
@@ -645,7 +721,8 @@ internal sealed class PrimarySearch
             return ForwardDenied();
         }
 
-        bool reverse = sources.Length != 0;
+        // Only witness discovery has evidence to rebuild; a passthrough _has replays as the ordinary streams it planned.
+        bool reverse = IsDistributedReverse(plan);
         if (!TryPrepare(frame.Post, frame.RawQuery, plan, reverse, out PreparedSearch? prepared)
             || prepared.PageSize != snapshot.PageSize)
         {
@@ -674,11 +751,6 @@ internal sealed class PrimarySearch
         }
         else if (reverse)
         {
-            if (_countDialects is null)
-            {
-                return UnsupportedShape();
-            }
-
             if (!ReverseChainReplay.TryRebuild(
                 _registry, plan, snapshot, _limits.MaxChainKeys, _clients.FitsSearchRequest, out ShardSearchRequest[]? rebuilt))
             {
@@ -693,6 +765,13 @@ internal sealed class PrimarySearch
             return SearchOutcome.Gone();
         }
 
+        // Only a token whose saved streams this host would replay is merely unsupported without a dialect map; any other
+        // saved shape, such as a passthrough _has redeemed where the path is now distributed, was a restart above.
+        if (reverse && _countDialects is null)
+        {
+            return UnsupportedShape();
+        }
+
         // Redemption proved the carried revisions still current, not that they cover the whole witness registry.
         // An intact old manifest can therefore be stale even when the owner streams still match.
         if (!SameDependencies(predecessor.Dependencies, Dependencies(prepared)))
@@ -703,13 +782,67 @@ internal sealed class PrimarySearch
         }
 
         // Genuine plan, proof or registry drift was decided above; a host that cannot stage includes is merely unconfigured.
-        RevIncludeStage? includes = RevIncludeStage.Create(plan, access);
-        if (includes is not null && _revIncludes is null)
+        // Both include stages are decided again from this page's plan and grants; neither is carried in the token.
+        RevIncludeStage? revIncludes = RevIncludeStage.Create(plan, access);
+        if (revIncludes is not null && _revIncludes is null)
         {
             return UnsupportedShape();
         }
 
-        return await ExecuteAsync(type, binding, prepared, predecessor, snapshot.Continuation, budget, includes: includes);
+        // Registry revisions miss in-place profile changes. Whatever the plan, the resume owner's saved request or cursor is
+        // replayed as saved, so reject one the owner no longer accepts before a recount or any page call creates a client.
+        if (!OwnerStillAccepts(snapshot.Continuation, prepared.Streams))
+        {
+            return SearchOutcome.Gone();
+        }
+
+        // The stored query still requests its total, so each continued page counts again; no total is carried in the token.
+        if (plan.IncludeTotal)
+        {
+            return await ExecuteTotalledAsync(plan, binding, prepared, predecessor, snapshot.Continuation, budget);
+        }
+
+        return await ExecuteAsync(type, binding, prepared, predecessor, snapshot.Continuation, budget,
+            revIncludes: revIncludes, forwardIncludes: ForwardIncludeStage.Create(plan, access));
+    }
+
+    /// <summary>Establishes a requested total from every owner's exact count, then serves the page carrying it.</summary>
+    /// <remarks>
+    /// The count runs first, through the same client and budget as the page, so its calls and bytes are charged to this
+    /// request's limits, and a count that does not succeed stops the request before any page call. An uncertified count is
+    /// refused here (400 <c>not-supported</c>); a failing count, an overflowing or missing total, and a budget or deadline
+    /// breach propagate to <see cref="SearchAsync"/>, which classifies them. Only the primary type's owner-qualified matches
+    /// are counted, never includes.
+    /// </remarks>
+    private async Task<IResult> ExecuteTotalledAsync(
+        QueryPlan plan,
+        ContinuationBinding binding,
+        PreparedSearch search,
+        RedeemedContinuation? predecessor,
+        UnsortedContinuation? resumeFrom,
+        RequestBudget budget)
+    {
+        if (_countDialects is not { } dialects)
+        {
+            return CountNotConfigured();
+        }
+
+        budget.Checkpoint();
+        IShardClient client = _clients.CreateClient(_capabilities, budget);
+        var counts = new FederatedCountExecutor(client, _capabilities, dialects, _limits.MaxParallelBackendCalls);
+        int total;
+        try
+        {
+            total = await counts.ExecuteAsync(plan, OrdinaryCountTargets(search.Post), RemainingPhysicalFetches(budget), budget.Token)
+                ?? throw new InvalidOperationException("A plan with a requested total returned no total.");
+        }
+        catch (ExactCountNotCertifiedException)
+        {
+            return CountNotCertified();
+        }
+
+        return await ExecuteAsync(plan.Type, binding, search, predecessor, resumeFrom, budget, client, RemainingPhysicalFetches(budget),
+            total: total);
     }
 
     /// <summary>Runs the shards for one page, links its successor, and materializes the response within the deadline.</summary>
@@ -723,7 +856,9 @@ internal sealed class PrimarySearch
         RequestBudget budget,
         IShardClient? client = null,
         int? remainingFetches = null,
-        RevIncludeStage? includes = null)
+        RevIncludeStage? revIncludes = null,
+        ForwardIncludeStage? forwardIncludes = null,
+        int? total = null)
     {
         // A request whose deadline passed while its body was read or planned never reaches a shard.
         budget.Checkpoint();
@@ -735,51 +870,192 @@ internal sealed class PrimarySearch
         budget.Checkpoint();
 
         // The page is complete here: its includes are staged from exactly its matches, before any successor is issued.
-        StagedIncludes staged = includes is null ? StagedIncludes.None : await StageIncludesAsync(includes, page, client, budget, predecessor is not null);
+        StagedIncludes staged = revIncludes is null && forwardIncludes is null
+            ? StagedIncludes.None
+            : await StageIncludesAsync(revIncludes, forwardIncludes, page, client, budget, predecessor is not null);
         if (staged.Refusal is { } refusal)
         {
             return refusal;
         }
 
-        Uri? next = null;
-        long? nextDeadlineTicks = null;
+        byte[]? snapshot = null;
         if (page.Next is { } continuation)
         {
             UnsortedSnapshotOutcome encoded = _codec.Encode(
                 new UnsortedContinuationSnapshot(search.Streams, search.PageSize, continuation),
-                out byte[]? snapshot);
+                out snapshot);
             if (encoded == UnsortedSnapshotOutcome.TooLarge)
             {
-                return NextTooLarge();
+                return SnapshotTooLarge();
             }
 
             if (encoded != UnsortedSnapshotOutcome.Success)
             {
                 throw new InvalidOperationException("The executor's continuation could not be encoded.");
             }
-
-            byte[] frame = new SearchContinuationFrame(search.Post, search.RawQuery, snapshot!).ToArray();
-            ContinuationIssue issue = predecessor is null
-                ? _protector.Issue(binding, Dependencies(search), frame)
-                : _protector.IssueSuccessor(predecessor, frame);
-            if (issue.InlineToken is not { } token)
-            {
-                return NextTooLarge();
-            }
-
-            next = new Uri($"{_settings.PublicBase}/{type.Value}?{ContinuationKey}={token}");
-            if (!FitsIngress(next))
-            {
-                return NextTooLarge();
-            }
-
-            nextDeadlineTicks = issue.DeadlineTicks;
         }
 
-        IResult response;
+        return await RespondAsync(type, binding, search, predecessor, page.Matches, snapshot, staged, budget, total);
+    }
+
+    /// <summary>
+    /// Redeems a sorted token: the stored query must replan on this host's view to exactly the saved direction, page size
+    /// and shard requests, and every saved owner input must still be one the owner's current profile accepts.
+    /// </summary>
+    /// <remarks>
+    /// Every refusal is decided purely, before any client exists. A host that no longer certifies the sort cannot plan the
+    /// stored query, which is 410 like any other plan drift.
+    /// </remarks>
+    private async Task<IResult> ContinueSortedAsync(
+        ResourceType type,
+        ContinuationBinding binding,
+        RedeemedContinuation predecessor,
+        SearchContinuationFrame frame,
+        RequestBudget budget)
+    {
+        switch (_sortedCodec.Decode(frame.Snapshot, out SortedContinuationSnapshot? snapshot))
+        {
+            case SortedSnapshotOutcome.Success:
+                break;
+            case SortedSnapshotOutcome.Gone:
+                return SearchOutcome.Gone();
+            default:
+                return SearchOutcome.Invalid("The continuation is not valid.");
+        }
+
+        SortedContinuation saved = snapshot!.Continuation;
+        if (saved.Type != type)
+        {
+            return SearchOutcome.Invalid("The continuation belongs to another resource type.");
+        }
+
+        // A sorted search has no chain or include, so no other type's grant is involved; anything but the same ordinary
+        // sorted plan with the same owner requests is drift. Each ordinary owner request carries the page size and the
+        // _sort occurrence, so equal requests also mean the saved page cut and direction.
+        if (!TryParse(frame.Post, frame.RawQuery, out SearchQuery? stored, out _)
+            || _planner.Plan(type, stored).Plan is not { } plan
+            || !TryPrepare(frame.Post, frame.RawQuery, plan, IsDistributedReverse(plan), out PreparedSearch? prepared)
+            || !prepared.Streams.SequenceEqual(snapshot.Streams, SameRequest.Instance))
+        {
+            return SearchOutcome.Gone();
+        }
+
+        if (!SameDependencies(predecessor.Dependencies, Dependencies(prepared)))
+        {
+            return SearchOutcome.Invalid("The continuation is not valid.");
+        }
+
+        if (!OwnersStillAccept(saved, prepared.Streams))
+        {
+            return SearchOutcome.Gone();
+        }
+
+        return await ExecuteSortedAsync(type, binding, prepared, saved.Direction, predecessor, saved, budget);
+    }
+
+    /// <summary>
+    /// Whether every saved owner input is still one the owner's current profile accepts: a saved first request within its
+    /// maximum count, and a saved cursor redeemed the way the owner now redeems cursors of its stream's method.
+    /// </summary>
+    /// <remarks>
+    /// The registry revision a token carries covers profile names only, so a profile changed in place still redeems. This
+    /// is the executor's own plan check, decided here so that such drift is 410 rather than an argument fault; the shards,
+    /// order, type, direction, page size and templates were already compared with the replanned search.
+    /// </remarks>
+    private bool OwnersStillAccept(SortedContinuation saved, IReadOnlyList<ShardSearchRequest> streams)
+    {
+        foreach (SortedStreamContinuation owner in saved.Streams)
+        {
+            if (!_registry.TryGetById(owner.Shard, out ShardDescriptor? shard)
+                || streams.FirstOrDefault(stream => stream.Shard == owner.Shard) is not { } stream)
+            {
+                return false;
+            }
+
+            if ((owner.Search is { } search && search.PageSize > shard.Profile.MaxCount)
+                || (owner.Cursor is { } cursor && cursor.Redemption != shard.Profile.RedemptionFor(stream.Method)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether the saved unsorted owner input is still one its owner's current profile accepts, as <see cref="OwnersStillAccept"/> decides for a sorted one.</summary>
+    /// <remarks>
+    /// A saved first request must be within the owner's maximum count, and a saved cursor must be redeemed the way the owner now
+    /// redeems cursors of its stream's method; the executor refuses anything else with an argument fault.
+    /// </remarks>
+    private bool OwnerStillAccepts(UnsortedContinuation saved, IReadOnlyList<ShardSearchRequest> streams)
+    {
+        if (!_registry.TryGetById(saved.Shard, out ShardDescriptor? shard)
+            || streams.FirstOrDefault(stream => stream.Shard == saved.Shard) is not { } stream)
+        {
+            return false;
+        }
+
+        return !((saved.Search is { } search && search.PageSize > shard.Profile.MaxCount)
+            || (saved.Cursor is { } cursor && cursor.Redemption != shard.Profile.RedemptionFor(stream.Method)));
+    }
+
+    /// <summary>Merges the owners' sorted streams into one page, links its successor, and materializes the response.</summary>
+    /// <remarks>Budget, deadline and shard failures propagate to <see cref="SearchAsync"/>, which classifies them.</remarks>
+    private async Task<IResult> ExecuteSortedAsync(
+        ResourceType type,
+        ContinuationBinding binding,
+        PreparedSearch search,
+        LastUpdatedSort direction,
+        RedeemedContinuation? predecessor,
+        SortedContinuation? resumeFrom,
+        RequestBudget budget)
+    {
+        // A request whose deadline passed while its body was read or planned never reaches a shard.
+        budget.Checkpoint();
+        IShardClient client = _clients.CreateClient(_capabilities, budget);
+        var executor = new SortedPageExecutor(client, _registry, _limits.MaxParallelBackendCalls);
+        SortedPage page = await executor.ExecuteAsync(search.Streams, direction, search.PageSize, resumeFrom, FetchAllowance, budget.Token);
+
+        // A page that exceeded the cost budget is too costly, not a page with an unlinkable successor.
+        budget.Checkpoint();
+
+        byte[]? snapshot = null;
+        if (page.Next is { } continuation)
+        {
+            SortedSnapshotOutcome encoded = _sortedCodec.Encode(new SortedContinuationSnapshot(search.Streams, continuation), out snapshot);
+            if (encoded == SortedSnapshotOutcome.TooLarge)
+            {
+                return SnapshotTooLarge();
+            }
+
+            if (encoded != SortedSnapshotOutcome.Success)
+            {
+                throw new InvalidOperationException("The executor's continuation could not be encoded.");
+            }
+        }
+
+        return await RespondAsync(type, binding, search, predecessor, page.Matches, snapshot, StagedIncludes.None, budget);
+    }
+
+    /// <summary>
+    /// Stages a complete searchset before issuing its successor, then links it within the successor's deadline.
+    /// </summary>
+    private async Task<IResult> RespondAsync(
+        ResourceType type,
+        ContinuationBinding binding,
+        PreparedSearch search,
+        RedeemedContinuation? predecessor,
+        IReadOnlyList<ShardEntry> matches,
+        byte[]? snapshot,
+        StagedIncludes staged,
+        RequestBudget budget,
+        int? total = null)
+    {
+        SearchsetResponse.Staged page;
         try
         {
-            response = SearchsetResponse.Create(_registry, SelfLink(type, search.RawQuery), page.Matches, staged.Includes, staged.Outcomes, next, Reads.AlternateBase, Reads.Serves, total: null);
+            page = SearchsetResponse.Stage(_registry, SelfLink(type, search.RawQuery), matches, staged.Includes, staged.Outcomes,
+                Reads.AlternateBase, Reads.Serves, total);
         }
         catch (SearchsetEntryException ex) when (_registry.TryGetById(ex.Key.Shard, out ShardDescriptor? shard))
         {
@@ -790,6 +1066,66 @@ internal sealed class PrimarySearch
             return SearchOutcome.Error(StatusCodes.Status502BadGateway, "exception", "A shard returned a resource the federation cannot serve.");
         }
 
+        Uri? next = null;
+        long? nextDeadlineTicks = null;
+        if (snapshot is not null)
+        {
+            budget.Checkpoint();
+            var frame = new SearchContinuationFrame(search.Post, search.RawQuery, snapshot);
+            ContinuationDependencySet dependencies = predecessor?.Dependencies ?? Dependencies(search);
+            string token;
+            if (_continuations is null)
+            {
+                byte[] bytes = frame.ToArray();
+                ContinuationIssue issue = predecessor is null
+                    ? _protector.Issue(binding, dependencies, bytes)
+                    : _protector.IssueSuccessor(predecessor, bytes);
+                if (issue.InlineToken is not { } inline)
+                {
+                    return NextTooLarge();
+                }
+
+                token = inline;
+                nextDeadlineTicks = issue.DeadlineTicks;
+            }
+            else
+            {
+                long envelopeBytes = ContinuationEnvelope.Measure(dependencies, frame.EncodedLength);
+                if (envelopeBytes > ContinuationTokenService.DefaultMaxCachedPlaintextBytes)
+                {
+                    return SnapshotTooLarge();
+                }
+
+                byte[] bytes = frame.ToArray();
+                bool AdmitToken(string candidate) => FitsIngress(ContinuationLink(type, candidate));
+                ContinuationIssuance issue = predecessor is null
+                    ? await _continuations.IssueAsync(binding, dependencies, bytes, budget.Token, AdmitToken)
+                    : await _continuations.IssueSuccessorAsync(predecessor, bytes, budget.Token, AdmitToken);
+                budget.Checkpoint();
+                if (!issue.IsIssued)
+                {
+                    return issue.Outcome switch
+                    {
+                        ContinuationIssuanceOutcome.TooLarge => SnapshotTooLarge(),
+                        ContinuationIssuanceOutcome.Gone => SearchOutcome.Gone(),
+                        ContinuationIssuanceOutcome.StoreUnavailable => ContinuationStoreUnavailable(),
+                        ContinuationIssuanceOutcome.TokenRejected => NextTooLarge(),
+                        _ => throw new InvalidOperationException("Unhandled continuation issuance outcome."),
+                    };
+                }
+
+                token = issue.Token;
+                nextDeadlineTicks = issue.DeadlineTicks;
+            }
+
+            next = ContinuationLink(type, token);
+            if (!FitsIngress(next))
+            {
+                return NextTooLarge();
+            }
+        }
+
+        IResult response = page.Complete(next);
         if (nextDeadlineTicks is long deadline && _time.GetUtcNow().UtcTicks >= deadline)
         {
             return SearchOutcome.Gone();
@@ -801,34 +1137,93 @@ internal sealed class PrimarySearch
     private static IResult NextTooLarge() =>
         SearchOutcome.Unavailable("The next page cannot be linked: its continuation does not fit in a link this server accepts.");
 
+    private IResult SnapshotTooLarge() => _continuations is null ? NextTooLarge() :
+        SearchOutcome.Error(StatusCodes.Status500InternalServerError, "exception", "The next page exceeds the continuation storage limit.");
+
+    private static IResult ContinuationStoreUnavailable() => SearchOutcome.Unavailable("The continuation store is unavailable.");
+
     /// <summary>
-    /// Resolves the reverse includes of exactly the emitted page, on the request's own client and within what its budget has left.
+    /// Stages the includes of exactly the emitted page, on the request's own client and within what its budget has left:
+    /// the forward includes first, then the reverse includes, under the one per-page cap.
     /// </summary>
     /// <remarks>
-    /// The resolver is never asked when no requested source type is readable or the page has no match; a denied type is
-    /// reported by one fixed outcome whatever the data holds. A <see langword="null"/> result is insufficient evidence, not
-    /// an empty include set: a 400 not-supported outcome for a new search, or a 410 restart for a continuation.
+    /// <para>
+    /// The forward stage runs first, with the whole cap and nothing yet retained, and is asked even for a page without
+    /// matches, so a denied target type is still reported. Its resolver measures and fetches a later group only while the
+    /// page-wide retained count allows, so the forward part of a mixed search fetches, fails and truncates exactly as the
+    /// same forward search alone would.
+    /// </para>
+    /// <para>
+    /// The reverse resolver then runs under the same cap, given the forward includes as retained and whether the forward
+    /// stage proved overflow, with the fetch allowance the forward calls left. A reverse include already retained is a
+    /// duplicate, neither counted nor overflow, and filling the cap exactly proves nothing; only a further distinct
+    /// resource proves overflow. Its first lookup pages, sent in successive batches, are mandatory, but once either stage
+    /// has proved the shared cap exceeded it follows no cursor, so an optional follow cannot exhaust the allowance. When the
+    /// forward stage kept at least one include and no room remains, the default resolver checks every remaining first lookup
+    /// page before any follow, and a further distinct resource on any of them proves it; otherwise, with nothing kept by the
+    /// forward stage or room remaining, it follows cursors in order as a reverse-only search does.
+    /// While overflow is unproved a follow is still needed to settle the cap, and one the allowance cannot afford fails the
+    /// request as too costly. A resolver that implements only the overload without the shared state settles its own whole
+    /// cap instead, as before. It is never asked when no requested source type is readable or the page has no match; a
+    /// denied type is reported by one fixed outcome whatever the data holds. A <see langword="null"/> result is insufficient
+    /// evidence, not an empty include set: a 400 not-supported outcome for a new search, or a 410 restart for a continuation.
+    /// </para>
+    /// <para>
+    /// Forward includes are kept first, then reverse ones not already kept by <c>(key, versionId)</c>, up to the shared cap;
+    /// the merge still dedupes and caps, as a resolver without the shared state can return a kept include or more than the
+    /// room. The page is incomplete when either stage proved overflow or the merge met a further distinct include. Every
+    /// outcome is reported at most once, in <see cref="IncludeOutcomes.Of"/> order.
+    /// </para>
     /// </remarks>
-    private async Task<StagedIncludes> StageIncludesAsync(RevIncludeStage stage, UnsortedPage page, IShardClient client, RequestBudget budget, bool redeemed)
+    private async Task<StagedIncludes> StageIncludesAsync(
+        RevIncludeStage? reverse,
+        ForwardIncludeStage? forward,
+        UnsortedPage page,
+        IShardClient client,
+        RequestBudget budget,
+        bool redeemed)
     {
-        List<ReadOnlyMemory<byte>> outcomes = [];
-        IReadOnlyList<ShardEntry> entries = [];
-        if (stage.Sources.Count != 0 && page.Matches.Count != 0)
+        IReadOnlyList<ShardEntry> retained = [];
+        bool suppressed = reverse is { Denied: true };
+        bool versioned = false;
+        bool truncated = false;
+        if (forward is not null)
         {
-            int remaining = (int)Math.Max(0, FetchAllowance - Math.Max(budget.BackendCalls, page.Fetches));
-            RevIncludePageResult? result = await _revIncludes!.ResolveAsync(
-                stage.Plan,
+            ForwardIncludePage included = await forward.ResolveAsync(
                 page.Matches,
-                stage.Readable,
+                client,
+                _registry,
+                _capabilities.Specification,
+                _clients.FitsSearchRequest,
+                RemainingFetches(),
+                _limits.MaxIncludesPerPage,
+                budget.Token);
+
+            // Work a resolver did past the budget is too costly, not a page.
+            budget.Checkpoint();
+            retained = included.Includes;
+            suppressed |= included.Suppressed;
+            versioned = included.Versioned;
+            truncated = included.Truncated;
+        }
+
+        List<ShardEntry> merged = [.. retained];
+        if (reverse is not null && reverse.Sources.Count != 0 && page.Matches.Count != 0)
+        {
+            RevIncludePageResult? result = await _revIncludes!.ResolveAsync(
+                reverse.Plan,
+                page.Matches,
+                reverse.Readable,
                 client,
                 _registry,
                 _limits.MaxParallelBackendCalls,
                 _clients.FitsSearchRequest,
                 _limits.MaxIncludesPerPage,
-                remaining,
+                retained,
+                truncated,
+                RemainingFetches(),
                 budget.Token);
 
-            // Work the resolver did past the budget is too costly, not a page.
             budget.Checkpoint();
             if (result is null)
             {
@@ -837,25 +1232,34 @@ internal sealed class PrimarySearch
                     : SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "The required reverse-include reference forms are not certified."));
             }
 
-            if (!stage.Accepts(result, _limits.MaxIncludesPerPage, page.Matches))
+            if (!reverse.Accepts(result, _limits.MaxIncludesPerPage, page.Matches))
             {
                 return StagedIncludes.Refused(SearchOutcome.Error(
                     StatusCodes.Status502BadGateway, "exception", "The included resources cannot be served."));
             }
 
-            entries = result.Includes;
-            if (result.Truncated)
+            truncated |= result.Truncated;
+            HashSet<(ResourceKey, string?)> kept = [.. merged.Select(e => (e.Key, e.VersionId))];
+            foreach (ShardEntry entry in result.Includes)
             {
-                outcomes.Add(IncludeOutcomes.Incomplete);
+                if (!kept.Add((entry.Key, entry.VersionId)))
+                {
+                    continue;
+                }
+
+                if (merged.Count == _limits.MaxIncludesPerPage)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                merged.Add(entry);
             }
         }
 
-        if (stage.Denied)
-        {
-            outcomes.Add(IncludeOutcomes.Suppressed);
-        }
+        return new StagedIncludes(merged, IncludeOutcomes.Of(suppressed, versioned, truncated), null);
 
-        return new StagedIncludes(entries, outcomes, null);
+        int RemainingFetches() => (int)Math.Max(0, FetchAllowance - Math.Max(budget.BackendCalls, page.Fetches));
     }
 
     /// <summary>The includes and outcomes of one page, or the refusal that replaces it.</summary>
@@ -998,32 +1402,52 @@ internal sealed class PrimarySearch
     private bool TryPrepare(bool post, string raw, QueryPlan plan, bool reverse, [NotNullWhen(true)] out PreparedSearch? prepared)
     {
         prepared = null;
-        if (plan.PageSize is not { } pageSize || plan.IncludeTotal || plan.Sort is not null)
+        if (plan.PageSize is not { } pageSize)
         {
             return false;
         }
 
         var revisions = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        bool revIncluded = false;
+        bool staged = false;
         bool chained = false;
         bool distributed = false;
+        bool nativeReverse = false;
         int chains = 0;
+        string? firstLocalReverseKey = null;
         foreach (PlannedOccurrence occurrence in plan.Occurrences)
         {
             switch (occurrence.Kind, occurrence.Action)
             {
                 case (OccurrenceKind.Control, OccurrenceAction.Remove):
                     break;
+                case (OccurrenceKind.Sort, OccurrenceAction.Keep):
+                    // The planner keeps, and sets plan.Sort for, only a _lastUpdated sort certified for every owner.
+                    break;
                 case (OccurrenceKind.RevInclude, OccurrenceAction.Remove):
                     // The caller's grants decide later which sources run; every requested source reference is pinned
                     // regardless, because the planner consulted it for all of them.
-                    revIncluded = true;
+                    staged = true;
                     ReferenceHop included = occurrence.Hop!;
                     if (!Pin(included.Path.Source, included.Path.Code))
                     {
                         return false;
                     }
 
+                    break;
+                case (OccurrenceKind.Include, OccurrenceAction.Remove):
+                    // As for a reverse include, the grants decide later which targets are fetched, and every include is
+                    // pinned regardless. The planner admits a forward include on the packaged source definition, which need
+                    // not be advertised, and on the target's common _id, so those are what is pinned.
+                    staged = true;
+                    ReferenceHop extracted = occurrence.Hop!;
+                    string source = ForwardIncludeStage.SourceKey(extracted.Path);
+                    if (ForwardIncludeStage.SourceRevision(_capabilities.Specification, source) is not { } sourceRevision
+                        || !Pin(extracted.Path.Target, "_id"))
+                    {
+                        return false;
+                    }
+
+                    revisions[source] = sourceRevision;
                     break;
                 case (OccurrenceKind.Predicate, OccurrenceAction.Keep):
                     if (!Pin(plan.Type, occurrence.Occurrence.Key))
@@ -1038,6 +1462,36 @@ internal sealed class PrimarySearch
                     if (!Pin(hop.Path.Source, hop.Path.Code)
                         || !Pin(hop.Path.Source, WebUtility.UrlDecode(hop.Terminal!.Key))
                         || !Pin(plan.Type, "_id"))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case (OccurrenceKind.ReverseChain, OccurrenceAction.Keep):
+                    // The first occurrence counts one chain and records its decoded key. A later occurrence with an equal key is
+                    // a repeat of that chain and counts nothing: each is an independent existential the owner joins locally,
+                    // and the planner has already required every owner's repetition proof. A key that differs ordinally from
+                    // the first counts another chain, which is refused below.
+                    if (firstLocalReverseKey is null)
+                    {
+                        firstLocalReverseKey = occurrence.Occurrence.Key;
+                        chains++;
+                    }
+                    else if (!string.Equals(firstLocalReverseKey, occurrence.Occurrence.Key, StringComparison.Ordinal))
+                    {
+                        chains++;
+                    }
+
+                    chained = true;
+                    nativeReverse = true;
+                    // Each owner joins the raw _has locally, so the primary _id is never consulted. A passthrough hop has no
+                    // Terminal: the source's terminal definition is the fourth segment of the planned decoded key
+                    // _has:Source:code:terminal[:modifier] (the planner admitted no deeper path).
+                    ReferenceHop local = occurrence.Hop!;
+                    if (local.Mode != ChainResolutionMode.Passthrough
+                        || occurrence.Occurrence.Key.Split(':') is not [_, _, _, string terminal, ..]
+                        || !Pin(local.Path.Source, local.Path.Code)
+                        || !Pin(local.Path.Source, terminal))
                     {
                         return false;
                     }
@@ -1080,9 +1534,15 @@ internal sealed class PrimarySearch
             }
         }
 
-        // A reverse include next to any chain would need the chain's own evidence and joins; it is not combined.
-        // One distributed forward chain stands alone: it is the only chain in the search.
-        if ((revIncluded && chained) || (distributed && (chains != 1 || reverse)))
+        // An include of either direction next to any chain would need the chain's own evidence and joins; it is not combined.
+        // One distributed forward chain stands alone: it is the only chain in the search. So does one passthrough reverse
+        // chain, including repeats of that same _has parameter: its owners' local joins are not combined with any other chain's.
+        // A sort merges only ordinary owner streams: no chain of any kind and no staged include.
+        // A requested total is counted only on an ordinary unsorted search, the shape the ordinary count targets describe.
+        if ((staged && chained)
+            || ((distributed || nativeReverse) && (chains != 1 || reverse))
+            || ((plan.Sort is not null || plan.IncludeTotal) && (staged || chained || reverse))
+            || (plan.Sort is not null && plan.IncludeTotal))
         {
             return false;
         }
@@ -1095,7 +1555,7 @@ internal sealed class PrimarySearch
             streams = [.. _registry.Shards.Select(s => new ShardSearchRequest(s.Id, plan.Type, parameters, pageSize, SearchMethod(post, s)))];
         }
 
-        prepared = new PreparedSearch(post, raw, streams, pageSize, revisions);
+        prepared = new PreparedSearch(post, raw, streams, pageSize, revisions, plan.Sort);
         return true;
 
         bool Pin(ResourceType type, string key)
@@ -1113,6 +1573,10 @@ internal sealed class PrimarySearch
 
     private static ResourceType[] ReverseSources(QueryPlan plan) =>
         [.. plan.Occurrences.Where(o => o.Kind == OccurrenceKind.ReverseChain).Select(o => o.Hop!.Path.Source).Distinct()];
+
+    /// <summary>Whether the plan discovers reverse-chain witnesses itself, as opposed to passing a native <c>_has</c> through.</summary>
+    private static bool IsDistributedReverse(QueryPlan plan) =>
+        plan.Occurrences.Any(o => (o.Kind, o.Action) is (OccurrenceKind.ReverseChain, OccurrenceAction.Replace));
 
     private static bool IsDistributedForward(QueryPlan plan) =>
         plan.Occurrences.Any(o => (o.Kind, o.Action) is (OccurrenceKind.ForwardChain, OccurrenceAction.Replace));
@@ -1140,6 +1604,9 @@ internal sealed class PrimarySearch
 
     private Uri SelfLink(ResourceType type, string raw) =>
         new($"{_settings.PublicBase}/{type.Value}" + (raw.Length == 0 ? string.Empty : "?" + raw));
+
+    private Uri ContinuationLink(ResourceType type, string token) =>
+        new($"{_settings.PublicBase}/{type.Value}?{ContinuationKey}={token}");
 
     private ContinuationDependencySet Dependencies(PreparedSearch search) =>
         // Even shards without a primary stream contributed to reverse-chain discovery.
@@ -1194,6 +1661,8 @@ internal sealed class PrimarySearch
         {
             case ContinuationDependencyGroup.Shard:
                 return _shardRevisions.GetValueOrDefault(key);
+            case ContinuationDependencyGroup.Definition when ForwardIncludeStage.IsSourceKey(key):
+                return ForwardIncludeStage.SourceRevision(_capabilities.Specification, key);
             case ContinuationDependencyGroup.Definition:
                 int dot = key.IndexOf('.', StringComparison.Ordinal);
                 return dot > 0 && ResourceType.TryParse(key[..dot], out ResourceType? type)
@@ -1205,15 +1674,17 @@ internal sealed class PrimarySearch
     }
 
     /// <summary>
-    /// An accepted search: its origin, stored raw query, shard requests, and the revision of each definition its
-    /// predicates resolved to, keyed <c>{type}.{code}</c>.
+    /// An accepted search: its origin, stored raw query, shard requests, the revision of each definition it depends on,
+    /// keyed <c>{type}.{code}</c> for a common definition or <see cref="ForwardIncludeStage.SourceKey"/> for a forward
+    /// include's packaged source, and its certified <c>_lastUpdated</c> direction, if sorted.
     /// </summary>
     private sealed record PreparedSearch(
         bool Post,
         string RawQuery,
         ShardSearchRequest[] Streams,
         int PageSize,
-        IReadOnlyDictionary<string, string> DefinitionRevisions);
+        IReadOnlyDictionary<string, string> DefinitionRevisions,
+        LastUpdatedSort? Sort);
 
     /// <summary>Exact equality of shard requests, which do not define equality themselves.</summary>
     private sealed class SameRequest : IEqualityComparer<ShardSearchRequest>

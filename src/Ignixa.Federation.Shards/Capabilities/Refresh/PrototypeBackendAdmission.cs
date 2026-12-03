@@ -34,7 +34,7 @@ public sealed class PrototypeBackendAdmission
     }
 
     /// <summary>
-    /// Gets the planner input: <c>Patient</c> alone, with only <c>_id</c> and <c>given</c>, and no includes or optional
+    /// Gets the planner input: <c>Patient</c> alone, with only <c>_id</c>, <c>given</c> and <c>name</c>, and no includes or optional
     /// search proofs. Its registry is the refresher's.
     /// </summary>
     public SearchCapabilities SearchCapabilities { get; }

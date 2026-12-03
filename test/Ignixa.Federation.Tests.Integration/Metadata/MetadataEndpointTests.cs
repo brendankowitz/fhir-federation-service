@@ -8,6 +8,7 @@ using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Tests.Integration.Search;
 using Ignixa.Specification.ValueSets.Normative;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Metadata;
@@ -17,15 +18,14 @@ public sealed class MetadataEndpointTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task PublishesAdmittedReverseIncludesOnlyWhenResolverIsRegistered(bool registerResolver)
+    public async Task PublishesAdmittedForwardIncludesAlwaysAndReverseIncludesOnlyWhenAResolverIsBound(bool bound)
     {
         using var host = SearchHost.Start(setup =>
         {
             setup.Capabilities = SearchWorld.Capabilities(revInclude: true, organizationInclude: true, conditionRevInclude: true);
-            if (registerResolver)
+            if (!bound)
             {
-                setup.ConfigureServices = services =>
-                    services.AddSingleton<IRevIncludePageResolver>(new ScriptedRevIncludeResolver());
+                setup.ConfigureServices = services => services.RemoveAll<IRevIncludePageResolver>();
             }
         });
 
@@ -35,18 +35,24 @@ public sealed class MetadataEndpointTests
         JsonElement[] resources = [.. document.RootElement.GetProperty("rest").EnumerateArray().ShouldHaveSingleItem()
             .GetProperty("resource").EnumerateArray()];
         JsonElement patient = resources.Single(r => r.GetProperty("type").GetString() == "Patient");
-        bool advertisesReverseIncludes = patient.TryGetProperty("searchRevInclude", out JsonElement reverseIncludes);
-        advertisesReverseIncludes.ShouldBe(registerResolver);
-        if (registerResolver)
+        if (bound)
         {
-            reverseIncludes.EnumerateArray().Select(i => i.GetString()).ShouldBe(["Condition:subject", "Observation:subject"]);
-            patient.EnumerateObject().Select(p => p.Name).Where(name => name is "searchRevInclude" or "searchParam")
-                .ShouldBe(["searchRevInclude", "searchParam"]);
+            patient.GetProperty("searchRevInclude").EnumerateArray().Select(i => i.GetString()).ShouldBe(["Condition:subject", "Observation:subject"]);
         }
 
-        patient.TryGetProperty("searchInclude", out _).ShouldBeFalse();
-        resources.Single(r => r.GetProperty("type").GetString() == "Observation")
-            .TryGetProperty("searchRevInclude", out _).ShouldBeFalse();
+        // A forward include needs no resolver binding; FHIR R4 orders searchInclude before searchRevInclude before searchParam.
+        patient.GetProperty("searchInclude").EnumerateArray().Select(i => i.GetString()).ShouldBe(["Patient:organization"]);
+        patient.EnumerateObject().Select(p => p.Name).Where(name => name is "searchInclude" or "searchRevInclude" or "searchParam")
+            .ShouldBe(bound ? ["searchInclude", "searchRevInclude", "searchParam"] : ["searchInclude", "searchParam"]);
+
+        // Resources with no admitted include omit the elements rather than writing an empty array.
+        foreach (string type in new[] { "Observation", "Organization", "Condition" })
+        {
+            JsonElement other = resources.Single(r => r.GetProperty("type").GetString() == type);
+            other.TryGetProperty("searchInclude", out _).ShouldBeFalse(type);
+            other.TryGetProperty("searchRevInclude", out _).ShouldBeFalse(type);
+        }
+
         host.Shards.Views.ShouldBeEmpty();
     }
 
@@ -54,7 +60,7 @@ public sealed class MetadataEndpointTests
     public async Task ConfiguredHostPublishesOnlyCommonSearchCapabilitiesWithoutCallingShards()
     {
         SearchCapabilities capabilities = UnlikeShards();
-        // Even a planner-admitted include must stay out until the host actually executes it.
+        // The host executes this planner-admitted include, so the statement advertises it on Patient only.
         capabilities.Resources.Single(r => r.Type.Value == "Patient").SearchIncludes.ShouldBe(["Patient:organization"]);
         using var host = SearchHost.Start(setup => setup.Capabilities = capabilities);
 
@@ -82,11 +88,17 @@ public sealed class MetadataEndpointTests
         {
             resource.GetProperty("interaction").EnumerateArray()
                 .Select(i => i.GetProperty("code").GetString()).ShouldBe(["search-type"]);
-            resource.TryGetProperty("searchInclude", out _).ShouldBeFalse();
             resource.TryGetProperty("searchRevInclude", out _).ShouldBeFalse();
         }
 
-        JsonElement patientParameter = resources.Single(r => r.GetProperty("type").GetString() == "Patient")
+        JsonElement patientResource = resources.Single(r => r.GetProperty("type").GetString() == "Patient");
+        patientResource.GetProperty("searchInclude").EnumerateArray().Select(i => i.GetString()).ShouldBe(["Patient:organization"]);
+        patientResource.EnumerateObject().Select(p => p.Name).Where(name => name.StartsWith("search", StringComparison.Ordinal))
+            .ShouldBe(["searchInclude", "searchParam"]);
+        resources.Single(r => r.GetProperty("type").GetString() == "Organization")
+            .TryGetProperty("searchInclude", out _).ShouldBeFalse();
+
+        JsonElement patientParameter = patientResource
             .GetProperty("searchParam").EnumerateArray().ShouldHaveSingleItem();
         patientParameter.GetProperty("name").GetString().ShouldBe("name");
         patientParameter.GetProperty("type").GetString().ShouldBe("string");
@@ -97,7 +109,6 @@ public sealed class MetadataEndpointTests
         organizationParameter.GetProperty("type").GetString().ShouldBe("token");
         host.Shards.Views.ShouldBeEmpty();
 
-        (await host.GetAsync("/Patient?_include=Patient:organization")).IssueCode.ShouldBe("not-supported");
         (await host.GetAsync("/Patient?_sort=_lastUpdated")).IssueCode.ShouldBe("not-supported");
         host.Shards.Calls.ShouldBeEmpty();
     }

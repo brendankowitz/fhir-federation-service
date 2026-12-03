@@ -177,7 +177,6 @@ public sealed class ProxiedReadRequestTests
     [Theory]
     [InlineData("/shards/k7q2/Patient/dup/extra")]
     [InlineData("/shards/k7q2/patient/dup")]
-    [InlineData("/shards/k7q2/Patient")]
     [InlineData("/shards/k7q2")]
     public async Task OtherShapes_AreNotReadRoutes(string path)
     {

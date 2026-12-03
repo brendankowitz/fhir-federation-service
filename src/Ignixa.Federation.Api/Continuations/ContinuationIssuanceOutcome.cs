@@ -22,4 +22,7 @@ internal enum ContinuationIssuanceOutcome
     /// entry already written expires with its own deadline.
     /// </summary>
     StoreUnavailable,
+
+    /// <summary>The selected token cannot be published by the caller (503); no store operation was performed.</summary>
+    TokenRejected,
 }

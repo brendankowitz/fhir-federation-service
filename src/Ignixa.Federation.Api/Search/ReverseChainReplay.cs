@@ -66,8 +66,10 @@ internal static class ReverseChainReplay
                 return false;
             }
 
+            // A saved send of another method is drift; the transport only measures a request its owner's profile allows.
             if (saved.Shard == snapshot.Continuation.Shard
-                && ((snapshot.Continuation.Search is { } sent && (sent.PageSize > owner.Profile.MaxCount || !fits(sent)))
+                && ((snapshot.Continuation.Search is { } sent
+                        && (sent.Method != method || sent.PageSize > owner.Profile.MaxCount || !fits(sent)))
                     || (snapshot.Continuation.Cursor is { } cursor && cursor.Redemption != owner.Profile.RedemptionFor(method))))
             {
                 return false;

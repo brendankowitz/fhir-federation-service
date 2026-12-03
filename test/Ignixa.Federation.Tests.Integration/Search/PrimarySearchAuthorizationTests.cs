@@ -108,7 +108,6 @@ public sealed class PrimarySearchAuthorizationTests
     [Theory]
     [InlineData("/patient")]
     [InlineData("/PATIENT1")]
-    [InlineData("/Patient/_history")]
     public async Task NonResourceTypePaths_AreNotSearchRoutes(string path)
     {
         using var host = SearchHost.Start();
