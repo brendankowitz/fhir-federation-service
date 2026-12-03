@@ -33,6 +33,27 @@ public sealed class PrototypeCapabilityAdmissionSourceTests
         (await source.TryAdmitAsync(TestContext.Current.CancellationToken)).ShouldNotBeNull().IsCurrent().ShouldBeTrue();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OneOwnerWithoutPatientName_IsNotAnAdmission_AndNoProbeIsSent(bool onWest)
+    {
+        await using var rig = new AdapterRig();
+        LoopbackFhirServer lacking = onWest ? rig.West : rig.East;
+        string metadata = PrototypeOwners.Metadata(onWest ? "west" : "east");
+        string without = metadata.Replace("\"name\": \"name\"", "\"name\": \"name-x\"", StringComparison.Ordinal);
+        without.ShouldNotBe(metadata, "the fixture advertises Patient name");
+        rig.Override = (server, request) => ReferenceEquals(server, lacking) && request.Target == "/fhir/metadata"
+            ? ScriptedResponse.Json(without) : null;
+        await rig.StartAsync();
+        var source = new PrototypeCapabilityAdmissionSource(rig.Router, rig.Refresher);
+
+        (await source.TryAdmitAsync(TestContext.Current.CancellationToken)).ShouldBeNull();
+
+        rig.East.Requests.Select(r => r.Target).ShouldBe(["/fhir/metadata"]);
+        rig.West.Requests.Select(r => r.Target).ShouldBe(["/fhir/metadata"]);
+    }
+
     [Fact]
     public async Task RefusedProbe_IsNotAnAdmission()
     {
