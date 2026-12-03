@@ -90,7 +90,7 @@ public sealed class NativeWalkthroughWitnessTests
     {
         Fails(
             Page(Match($"{East}/Patient/dup", "Eli")),
-            Page($$$"""{"fullUrl":"{{{West}}}/Patient/dup","resource":{"resourceType":"Patient","id":"dup","name":[{"given":["Gus"]}]}}"""));
+            Page($$$"""{"fullUrl":"{{{West}}}/Patient/dup","resource":{"resourceType":"Patient","id":"dup","name":[{"family":"Orchid","given":["Gus"]}]}}"""));
     }
 
     [Fact]
