@@ -94,6 +94,18 @@ public sealed class NativeWalkthroughWitnessTests
     }
 
     [Fact]
+    public void AnEastMatchWhoseFamilyIsCedar_Fails()
+    {
+        Fails(Page(Match($"{East}/Patient/dup", "Eli", family: "Cedar")), Page(Match($"{West}/Patient/dup", "Gus")));
+    }
+
+    [Fact]
+    public void AWestMatchWhoseFamilyIsCedar_Fails()
+    {
+        Fails(Page(Match($"{East}/Patient/dup", "Eli")), Page(Match($"{West}/Patient/dup", "Gus", family: "Cedar")));
+    }
+
+    [Fact]
     public void AWrongResourceId_Fails()
     {
         Fails(Page(Match($"{East}/Patient/dup", "Eli", id: "other")), Page(Match($"{West}/Patient/dup", "Gus")));
@@ -105,6 +117,6 @@ public sealed class NativeWalkthroughWitnessTests
     private static string Page(params string[] entries) =>
         $$"""{"resourceType":"Bundle","type":"searchset","entry":[{{string.Join(",", entries)}}]}""";
 
-    private static string Match(string fullUrl, string given, string mode = "match", string id = "dup") =>
-        $$$"""{"fullUrl":"{{{fullUrl}}}","search":{"mode":"{{{mode}}}"},"resource":{"resourceType":"Patient","id":"{{{id}}}","name":[{"family":"Orchid","given":["{{{given}}}"]}]}}""";
+    private static string Match(string fullUrl, string given, string mode = "match", string id = "dup", string family = "Orchid") =>
+        $$$"""{"fullUrl":"{{{fullUrl}}}","search":{"mode":"{{{mode}}}"},"resource":{"resourceType":"Patient","id":"{{{id}}}","name":[{"family":"{{{family}}}","given":["{{{given}}}"]}]}}""";
 }

@@ -124,6 +124,7 @@ public sealed partial class NativePrototypeNameWalkthroughTests
         using JsonDocument document = JsonDocument.Parse(body);
         document.RootElement.GetProperty("resourceType").GetString().ShouldBe("Patient");
         document.RootElement.GetProperty("id").GetString().ShouldBe("dup");
+        NameWalkthroughWitness.FamilyName(document.RootElement).ShouldBe("Orchid");
         NameWalkthroughWitness.GivenName(document.RootElement).ShouldBe(given);
     }
 
@@ -285,11 +286,12 @@ internal static class NameWalkthroughWitness
                         fullUrl,
                         resource.TryGetProperty("resourceType", out JsonElement type) ? type.GetString() ?? string.Empty : string.Empty,
                         resource.TryGetProperty("id", out JsonElement id) ? id.GetString() ?? string.Empty : string.Empty,
-                        GivenName(resource)));
+                        GivenName(resource),
+                        FamilyName(resource)));
                 }
                 else
                 {
-                    entries.Add(new Entry(mode, fullUrl, string.Empty, string.Empty, string.Empty));
+                    entries.Add(new Entry(mode, fullUrl, string.Empty, string.Empty, string.Empty, string.Empty));
                 }
             }
         }
@@ -298,9 +300,11 @@ internal static class NameWalkthroughWitness
     }
 
     /// <summary>
-    /// Requires exactly two entries across all pages, both raw <c>match</c> entries of <c>Patient/dup</c>, whose full URLs and
-    /// given names are exactly the east canonical URL with Eli and the west canonical URL with Gus. Full URLs compare as
-    /// strings, so a version, query string, trailing slash, other id or other host fails, as does any extra entry of any mode.
+    /// Requires exactly two entries across all pages, both raw <c>match</c> entries of <c>Patient/dup</c>, whose full URLs,
+    /// family and given names are exactly the east canonical URL with Orchid Eli and the west canonical URL with Orchid Gus.
+    /// Full URLs compare as strings, so a version, query string, trailing slash, other id or other host fails, as does any
+    /// extra entry of any mode. The family must be exactly Orchid: a same-id patient named otherwise does not match
+    /// <c>name=Orchid</c>.
     /// </summary>
     public static void AssertExactlyTheTwoDups(IEnumerable<string> rawPageBodies, string eastBase, string westBase)
     {
@@ -308,11 +312,22 @@ internal static class NameWalkthroughWitness
         entries.Count.ShouldBe(2, "Exactly two entries must appear across all pages.");
         entries.Select(e => e.Mode).ShouldAllBe(mode => mode == "match", "Every entry must be a raw match.");
         entries.ShouldAllBe(e => e.ResourceType == "Patient" && e.Id == "dup", "Both matches must be Patient/dup.");
-        (string FullUrl, string Given)[] expected = [(DupUrl(eastBase), "Eli"), (DupUrl(westBase), "Gus")];
-        entries.Select(e => (e.FullUrl, e.Given)).OrderBy(t => t.FullUrl, StringComparer.Ordinal).ShouldBe(
+        (string FullUrl, string Family, string Given)[] expected =
+            [(DupUrl(eastBase), "Orchid", "Eli"), (DupUrl(westBase), "Orchid", "Gus")];
+        entries.Select(e => (e.FullUrl, e.Family, e.Given)).OrderBy(t => t.FullUrl, StringComparer.Ordinal).ShouldBe(
             expected.OrderBy(t => t.FullUrl, StringComparer.Ordinal),
-            "The matches must be exactly the canonical east and west URLs with their own given names.");
+            "The matches must be exactly the canonical east and west URLs, each with family Orchid and its own given name.");
     }
+
+    /// <summary>Gets the Patient's family names, comma-joined: one name for the fixture's single-name patients.</summary>
+    public static string FamilyName(JsonElement patient) =>
+        patient.TryGetProperty("name", out JsonElement names) && names.ValueKind == JsonValueKind.Array
+            ? string.Join(
+                ",",
+                names.EnumerateArray()
+                    .Where(n => n.TryGetProperty("family", out _))
+                    .Select(n => n.GetProperty("family").GetString() ?? string.Empty))
+            : string.Empty;
 
     /// <summary>Gets the Patient's given names, comma-joined: one name for the fixture's single-given patients.</summary>
     public static string GivenName(JsonElement patient) =>
@@ -325,5 +340,5 @@ internal static class NameWalkthroughWitness
             : string.Empty;
 
     /// <summary>One Bundle entry as the witness sees it.</summary>
-    internal readonly record struct Entry(string Mode, string FullUrl, string ResourceType, string Id, string Given);
+    internal readonly record struct Entry(string Mode, string FullUrl, string ResourceType, string Id, string Given, string Family);
 }
