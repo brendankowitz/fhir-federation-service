@@ -156,8 +156,6 @@ A manual run, outside these tests and not repeatable from this repository alone,
 
 - `_id=dup` with `_count=1` reported two physical matches from two owners, with distinct `fullUrl`s.
 - `given=Gus` returned one match, owned by west.
-- The `name=Orchid` collision walkthrough in the [sample client guide](../../docs/site/sample-client.md) still gets
-  HTTP 400 from the warm stock gateway.
 
 This is not a current run against two real FHIR servers, and it is not evidence about 410 handling, includes or
 outcomes. A passing unit test run says the client follows the contract as written; it does not show that a particular
