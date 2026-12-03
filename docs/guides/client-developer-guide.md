@@ -291,11 +291,14 @@ For each of the three runs:
 - The matches are exactly the expected owner URLs from the run table, with no repeat across pages. These are the URLs
   as the sample prints them: reduced to scheme, authority and path, and normalised by .NET's `Uri`. They are not the
   raw Bundle `fullUrl` or the request sent on the wire.
-- Every match has a shard alias, and in `walk` the two aliases differ.
+- Every match has a shard alias, and in `walk` the two aliases differ. Each `given=` run's match carries the alias that
+  `walk` printed for the same owner URL.
 - Exactly one read line, in the requested mode. For `alternate`, the printed URL is the federation base plus
   `shards/<alias>/Patient/dup` for the read match's alias. For `direct`, it is that match's printed URL. In `walk` the
-  read match is the first one; in each `given=` run it is the run's own owner URL, so between them the two filtered
-  runs read both owners' `Patient/dup`.
+  read match is the first one; in each `given=` run it is the run's own owner URL. With `direct`, the two filtered
+  runs read both owners' `Patient/dup` from the owners themselves. With `alternate`, they read through the two
+  distinct aliases the gateway attached to the owners' matches; the sample's output cannot show which server served
+  each body.
 
 ### What it does not check
 

@@ -409,10 +409,18 @@ def judge_owner(stdout: str, exit_code: int, expectation: Expectation, owner: in
     return _judge_run(stdout, exit_code, expectation, expected, owner_run=True)
 
 
+def _printed_aliases(stdout: str) -> dict[str, str]:
+    """The alias each match line printed for its fullUrl; grammar failures are reported by the run's own judgment."""
+    out = _parse(stdout, [])
+    return {url: alias for page in out.pages for url, alias in page.matches if alias is not None}
+
+
 def judge_walkthrough(runs: Sequence[tuple[str, int] | None], expectation: Expectation) -> Verdict:
     """Judge (stdout, exit_code) transcripts in RUN_LABELS order; None is a run that never produced one.
 
-    PASS needs all three runs to pass: the walk, then the two owner-bound reads.
+    PASS needs all three runs to pass: the walk, then the two owner-bound reads. Each owner run's match
+    must carry the alias the walk printed for that owner's URL, so the two alternate reads use the two
+    owners' routes rather than one route twice.
     """
     if len(runs) != len(RUN_LABELS):
         return Verdict((
@@ -420,6 +428,7 @@ def judge_walkthrough(runs: Sequence[tuple[str, int] | None], expectation: Expec
             "the walkthrough is not fully verified",
         ))
     failures: list[str] = []
+    walk_aliases: dict[str, str] = {}
     for label, run, owner in zip(RUN_LABELS, runs, (None, 0, 1)):
         if run is None:
             failures.append(f"{label}: the run produced no transcript")
@@ -429,6 +438,15 @@ def judge_walkthrough(runs: Sequence[tuple[str, int] | None], expectation: Expec
             stdout, exit_code, expectation, owner
         )
         failures += [f"{label}: {failure}" for failure in verdict.failures]
+        if owner is None:
+            walk_aliases = _printed_aliases(stdout)
+            continue
+        for url, alias in _printed_aliases(stdout).items():
+            walk_alias = walk_aliases.get(url)
+            if walk_alias is not None and alias != walk_alias:
+                failures.append(
+                    f"{label}: match {url} carries shard={alias}, but the walk printed shard={walk_alias} for it"
+                )
     return Verdict(tuple(failures))
 
 

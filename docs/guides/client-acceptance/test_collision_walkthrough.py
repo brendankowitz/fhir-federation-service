@@ -416,6 +416,15 @@ class WalkthroughTests(VerdictAsserts, unittest.TestCase):
         self.assertFailsWith(verdict, "walk: a match line has no (shard=<alias>)")
         self.assertTrue(all(failure.startswith("walk: ") for failure in verdict.failures))
 
+    def test_owner_run_alias_must_match_the_walks_alias_for_that_owner(self):
+        # West's URL labelled and read via east's alias: both "reads" would go through east1.
+        runs = [(GOOD, 0), (EAST_RUN, 0), (WEST_RUN.replace("west1", "east1"), 0)]
+        self.assertFailsWith(
+            walkthrough(runs),
+            "given=Gus: match https://shard-west.example/fhir/Patient/dup carries shard=east1, "
+            "but the walk printed shard=west1 for it",
+        )
+
     def test_a_run_that_could_not_start_fails_with_its_label(self):
         self.assertFailsWith(walkthrough([(GOOD, 0), None, (WEST_RUN, 0)]), "given=Eli: the run produced no transcript")
 
