@@ -12,7 +12,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </summary>
 /// <remarks>
 /// <para><b>Profiles.</b> Both are GET only, follow <c>next</c> links, honor <c>_count</c> up to one, certify no
-/// <c>_lastUpdated</c> order and no optional search behavior, and are limited to Patient <c>_id</c> and <c>given</c> search
+/// <c>_lastUpdated</c> order and no optional search behavior, and are limited to Patient <c>_id</c>, <c>given</c> and <c>name</c> search
 /// plus qualified Patient read. There is no default: a shard uses one only when an operator names it.</para>
 /// <para><b>Trust.</b> Naming a profile for a backend is the operator's attestation of what is deployed there. The
 /// advertised software identity and any local build digest cannot attest a remote binary, so admission checks the
@@ -22,7 +22,7 @@ public static class PrototypeBackendCatalog
 {
     private static readonly ResourceType PatientType = ResourceType.Parse("Patient");
 
-    private static readonly ImmutableArray<string> RequiredCodes = ["_id", "given"];
+    private static readonly ImmutableArray<string> RequiredCodes = ["_id", "given", "name"];
 
     private static readonly Pinned Ignixa = new(
         new BackendProfile("Ignixa-src-2f07ac88", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
@@ -48,8 +48,7 @@ public static class PrototypeBackendCatalog
     /// <param name="cancellationToken">Cancels the admission. Cancellation is thrown, never reported as a refusal.</param>
     /// <returns>
     /// The admission, or <see langword="null"/> when any shard has no pinned profile or evidence transported for the
-    /// router's exact descriptor, advertises another software identity, lacks searchable Patient with <c>read</c> or either selected
-    /// code, fails the strict or <c>_lastUpdated</c>-replay probe, or had its evidence replaced meanwhile.
+    /// router's exact descriptor, advertises another software identity,     lacks searchable Patient with <c>read</c> or any of the three selected codes (<c>_id</c>, <c>given</c>, <c>name</c>), fails the strict or <c>_lastUpdated</c>-replay probe, or had its evidence replaced meanwhile.
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>

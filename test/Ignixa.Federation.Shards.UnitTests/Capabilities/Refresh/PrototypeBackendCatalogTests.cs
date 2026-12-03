@@ -36,7 +36,7 @@ public sealed class PrototypeBackendCatalogTests
                 foreach (string scenario in new[]
                 {
                     "another version", "malformed version", "another product", "no read", "vread only", "modified read", "no search-type",
-                    "no given", "conflicting _id", "no server mode",
+                    "no given", "no name", "conflicting _id", "no server mode",
                 })
                 {
                     data.Add(scenario, onWest);
@@ -84,7 +84,7 @@ public sealed class PrototypeBackendCatalogTests
     }
 
     [Fact]
-    public async Task Admission_PublishesPatientIdAndGivenOnly_NotTheBroadAdvertisement()
+    public async Task Admission_PublishesPatientIdGivenAndNameOnly_NotTheBroadAdvertisement()
     {
         await using PrototypeRig rig = await PrototypeRig.StartAsync();
         rig.SucceedEverywhere();
@@ -93,7 +93,7 @@ public sealed class PrototypeBackendCatalogTests
 
         ResourceSearchSupport patient = admission.SearchCapabilities.Resources.Single();
         patient.Type.Value.ShouldBe(Patient);
-        patient.Parameters.Select(p => p.Code).ShouldBe(["_id", "given"], "name and family are advertised but not admitted");
+        patient.Parameters.Select(p => p.Code).ShouldBe(["_id", "given", "name"], "family is advertised but not admitted");
         patient.SearchIncludes.ShouldBeEmpty();
         patient.SearchRevIncludes.ShouldBeEmpty();
         admission.ReadableResourceTypes.ShouldBe([ResourceType.Parse(Patient)], "Observation read is advertised but not admitted");
@@ -110,7 +110,9 @@ public sealed class PrototypeBackendCatalogTests
 
         Plan(planner, Patient, "_id=1&given=Jones").Plan.ShouldNotBeNull();
         Plan(planner, Patient, "family=Jones").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedParameter);
-        Plan(planner, Patient, "name=Jones").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedParameter);
+        Plan(planner, Patient, "name=Jones").Plan.ShouldNotBeNull();
+        Plan(planner, Patient, "name:exact=Jones").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedModifier);
+        Plan(planner, Patient, "name=a&name=b").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedRepetition);
         Plan(planner, Patient, "given:exact=Jones").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedModifier);
         Plan(planner, Patient, "given=a&given=b").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedRepetition);
         Plan(planner, Patient, "_id=1,2").Failure.ShouldNotBeNull().Code.ShouldBe(SearchFailureCode.UnsupportedAlternatives);
@@ -571,6 +573,7 @@ public sealed class PrototypeBackendCatalogTests
         "modified read" => Replace(statement, Read, """{ "code": "read", "modifierExtension": [{ "url": "http://example.test/modifier", "valueBoolean": true }] }"""),
         "no search-type" => Replace(statement, """{ "code": "search-type" }""", """{ "code": "history-type" }"""),
         "no given" => Replace(statement, "\"name\": \"given\"", "\"name\": \"given-name\""),
+        "no name" => Replace(statement, "\"name\": \"name\"", "\"name\": \"name-x\""),
         "conflicting _id" => Replace(statement, "\"name\": \"_id\", \"type\": \"token\"", "\"name\": \"_id\", \"type\": \"string\""),
         "no server mode" => Replace(statement, "\"mode\": \"server\"", "\"mode\": \"client\""),
         _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null),
