@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
@@ -28,7 +29,7 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// public constructor (OS trust store, no test leaf), with <see cref="SyntheticCredentials"/> because the stock credential
 /// provider is pinned to the Azure public cloud and this run must not use Azure. The native shards do not enforce auth.
 /// </remarks>
-public sealed class NativePrototypeNameWalkthroughTests
+public sealed partial class NativePrototypeNameWalkthroughTests
 {
     private const string EastEnvironment = "FED_NATIVE_EAST_BASE";
     private const string WestEnvironment = "FED_NATIVE_WEST_BASE";
@@ -106,7 +107,8 @@ public sealed class NativePrototypeNameWalkthroughTests
         Givens(fromWest.Resource).ShouldContain("Gus");
 
         // 5. Each fullUrl reads the same resource straight from its owner.
-        using var handler = new SocketsHttpHandler { UseProxy = false };
+        // No redirects: a 302 must fail the 200 assertion rather than be followed and recorded as the owner's answer.
+        using var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false };
         using var direct = new HttpClient(handler, disposeHandler: false);
         await ReadDirectAsync(direct, fromEast, "Eli", receipts, "direct-east.json", cancellationToken);
         await ReadDirectAsync(direct, fromWest, "Gus", receipts, "direct-west.json", cancellationToken);
@@ -137,8 +139,15 @@ public sealed class NativePrototypeNameWalkthroughTests
         Givens(body).ShouldContain(given);
     }
 
+    // A next URL carries a live continuation token (docs/site/server-paging.md), so only the copy written to disk is redacted;
+    // the test follows the original link in memory. The JSON writer may escape '&' as \u0026, so both forms precede the name.
     private static string Receipt(string requestLine, SearchResult result) =>
-        $"GET {requestLine}\n{(int)result.StatusCode}\n{result.Body}";
+        Redact($"GET {requestLine}\n{(int)result.StatusCode}\n{result.Body}");
+
+    private static string Redact(string text) => ContinuationToken().Replace(text, "ct=REDACTED");
+
+    [GeneratedRegex(@"(?<=[?&]|\\u0026)ct=[^&""\\\s]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ContinuationToken();
 
     private static Task WriteAsync(string? receipts, string file, string content, CancellationToken cancellationToken) =>
         receipts is { Length: > 0 }
@@ -198,6 +207,12 @@ public sealed class NativePrototypeNameWalkthroughTests
     // public cloud and this run must not use Azure. The native shards do not enforce auth. Nothing else is changed.
     private static void UseProductionTlsRouter(IServiceCollection services)
     {
+        // Fail loudly if the stock host stopped registering a router: a router added here would hide a broken host.
+        if (!services.Any(d => d.ServiceType == typeof(MultiShardHttpClient)))
+        {
+            throw new InvalidOperationException("The stock host registered no MultiShardHttpClient to replace.");
+        }
+
         services.RemoveAll<MultiShardHttpClient>();
         services.AddSingleton(provider =>
         {
