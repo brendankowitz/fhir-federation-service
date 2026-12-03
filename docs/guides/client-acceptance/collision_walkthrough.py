@@ -6,12 +6,18 @@ calls itself and never touches credentials: the environment is passed through un
 FEDERATION_ACCESS_TOKEN / SHARD_ACCESS_TOKEN set in the operator's shell reach the sample, which
 confines them. Nothing is written to the federation or the shards.
 
-Scenario (oracle case collision.tagged-union): Patient?name=Orchid&_count=1 against a federation
-whose two shards both hold Patient/dup must return two match entries, one per shard, with distinct
-fullUrls <east base>Patient/dup and <west base>Patient/dup.
+Scenario (oracle case collision.tagged-union): two owners each hold Patient/dup with family Orchid; the
+first --shard-base owns the Orchid whose given name is Eli, the second owns the one given Gus. The sample
+cannot print a given name, so the driver binds given to owner server-side with three runs of the sample:
 
-An unconfigured host answers search with 503, and no passing run against a configured, seeded
-federation has been captured, so a live run today ends in FAIL. That is the honest result.
+  walk       Patient?name=Orchid&_count=1            two match entries, one per owner, with exact
+                                                     unversioned fullUrls <base 1>Patient/dup and
+                                                     <base 2>Patient/dup
+  given=Eli  Patient?name=Orchid&given=Eli&_count=1  exactly one match: <base 1>Patient/dup, then its read
+  given=Gus  Patient?name=Orchid&given=Gus&_count=1  exactly one match: <base 2>Patient/dup, then its read
+
+Every printed URL is compared as an exact string (no case folding, port, version or slash tolerance). The
+result depends on the configured federation (an unconfigured host answers search with 503).
 
 Run: python -B docs/guides/client-acceptance/collision_walkthrough.py --help
 Exit codes: 0 PASS, 1 FAIL, 2 usage error.
@@ -22,6 +28,7 @@ import ipaddress
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -30,6 +37,9 @@ SAMPLE_PROJECT = Path(__file__).resolve().parent.parents[2] / "samples" / "Ignix
 BUILD_TIMEOUT_SECONDS = 600
 RUN_TIMEOUT_SECONDS = 300
 RESOURCE = "Patient/dup"
+# Given name of the Orchid Patient/dup held by the owner of the first / second --shard-base.
+OWNER_GIVEN = ("Eli", "Gus")
+RUN_LABELS = ("walk", *(f"given={given}" for given in OWNER_GIVEN))
 
 SAMPLE_EXIT_CODES = {
     2: "usage error",
@@ -85,18 +95,25 @@ def canonical(url: str) -> str:
 
 # Command line
 
-def sample_arguments(expectation: Expectation) -> list[str]:
-    """Arguments for the sample client (everything after `dotnet run ... --`)."""
-    args = [
-        "--base", expectation.federation_base,
-        "--type", "Patient",
-        "--param", "name=Orchid",
-        "--param", f"_count={expectation.count}",
-        "--max-pages", str(expectation.max_pages),
-        "--read", expectation.read,
-    ]
+def search_params(expectation: Expectation, owner: int | None = None) -> list[str]:
+    """Search parameters of the walk (owner None) or of the run filtered to OWNER_GIVEN[owner]."""
+    given = [] if owner is None else [f"given={OWNER_GIVEN[owner]}"]
+    return ["name=Orchid", *given, f"_count={expectation.count}"]
+
+
+def sample_arguments(expectation: Expectation, owner: int | None = None) -> list[str]:
+    """Arguments for the sample client (everything after `dotnet run ... --`).
+
+    owner None is the walk; 0 or 1 is the run filtered to that --shard-base's given name. A direct read
+    lists every shard base for the walk and only the owner's for an owner run.
+    """
+    args = ["--base", expectation.federation_base, "--type", "Patient"]
+    for param in search_params(expectation, owner):
+        args += ["--param", param]
+    args += ["--max-pages", str(expectation.max_pages), "--read", expectation.read]
     if expectation.read == "direct":
-        for shard in expectation.shard_bases:
+        shards = expectation.shard_bases if owner is None else (expectation.shard_bases[owner],)
+        for shard in shards:
             args += ["--direct-shard", shard]
     return args
 
@@ -175,7 +192,8 @@ def parse_arguments(argv: list[str] | None = None) -> Arguments:
     parser.add_argument("--base", required=True, type=_https_base, help="federation base URL (https)")
     parser.add_argument(
         "--shard-base", action="append", default=[], type=_https_base,
-        help="shard base URL (https); give exactly two",
+        help="shard base URL (https); give exactly two, in order: the owner of Orchid "
+        f"{OWNER_GIVEN[0]} first, the owner of Orchid {OWNER_GIVEN[1]} second",
     )
     parser.add_argument("--read", choices=("alternate", "direct"), default="alternate")
     parser.add_argument("--max-pages", type=_max_pages, default=10, help="default 10, at least 3")
@@ -273,11 +291,13 @@ def _check_pages(out: _Output, exp: Expectation, failures: list[str]) -> None:
         if len(page.matches) > exp.count:
             failures.append(f"page {page.number}: {len(page.matches)} matches, at most {exp.count} allowed (_count)")
         _, declared_includes, declared_outcomes = page.declared
-        if declared_includes > 0:
-            failures.append(f"page {page.number}: includes={declared_includes}, expected 0 (no _include was requested)")
-        if declared_outcomes > 0:
+        includes = max(declared_includes, page.includes)
+        outcomes = max(declared_outcomes, page.outcomes)
+        if includes > 0:
+            failures.append(f"page {page.number}: includes={includes}, expected 0 (no _include was requested)")
+        if outcomes > 0:
             failures.append(
-                f"page {page.number}: outcomes={declared_outcomes}, expected 0 (any outcome means the run is not clean)"
+                f"page {page.number}: outcomes={outcomes}, expected 0 (any outcome means the run is not clean)"
             )
     if out.stopped:
         failures.append(
@@ -286,33 +306,40 @@ def _check_pages(out: _Output, exp: Expectation, failures: list[str]) -> None:
         )
 
 
-def _check_summary(out: _Output, exp: Expectation, failures: list[str]) -> None:
+def _check_summary(out: _Output, expected_matches: int, failures: list[str]) -> None:
     if len(out.summaries) != 1:
         failures.append(f"expected exactly one summary line, found {len(out.summaries)}")
         return
     pages, matches, includes, outcomes = out.summaries[0]
     if pages != len(out.pages):
         failures.append(f"summary pages={pages} but the sample printed {len(out.pages)} page lines")
-    if matches != len(exp.shard_bases):
-        failures.append(f"summary matches={matches}, expected {len(exp.shard_bases)}")
+    if matches != expected_matches:
+        failures.append(f"summary matches={matches}, expected {expected_matches}")
     if includes != 0:
         failures.append(f"summary includes={includes}, expected 0 (no _include was requested)")
     if outcomes != 0:
         failures.append(f"summary outcomes={outcomes}, expected 0 (any outcome means the run is not clean)")
 
 
-def _check_matches(out: _Output, exp: Expectation, failures: list[str]) -> list[tuple[str, str | None]]:
+def _owner_url(base: str) -> str:
+    """The Patient/dup URL the sample prints for a shard base (exactly as .NET prints it)."""
+    return canonical(_with_slash(base) + RESOURCE)
+
+
+def _check_matches(
+    out: _Output, expected: Sequence[str], failures: list[str]
+) -> list[tuple[str, str | None]]:
+    """The printed match URLs must be exactly the expected ones: compared as strings, never folded."""
     matches = [match for page in out.pages for match in page.matches]
-    urls = [canonical(url) for url, _ in matches]
-    expected = {canonical(_with_slash(base) + RESOURCE) for base in exp.shard_bases}
+    urls = [url for url, _ in matches]
 
     if len(matches) != len(expected):
         failures.append(f"expected exactly {len(expected)} match lines, found {len(matches)}")
     for url in sorted({u for u in urls if urls.count(u) > 1}):
         failures.append(f"fullUrl repeated across match lines: {url}")
-    for url in sorted(expected - set(urls)):
+    for url in sorted(set(expected) - set(urls)):
         failures.append(f"missing match fullUrl: {url}")
-    for url in sorted(set(urls) - expected):
+    for url in sorted(set(urls) - set(expected)):
         failures.append(f"unexpected match fullUrl: {url}")
 
     aliases = [alias for _, alias in matches]
@@ -324,8 +351,10 @@ def _check_matches(out: _Output, exp: Expectation, failures: list[str]) -> list[
 
 
 def _check_read(
-    out: _Output, exp: Expectation, matches: list[tuple[str, str | None]], failures: list[str]
+    out: _Output, exp: Expectation, direct_url: str | None, alias: str | None, failures: list[str]
 ) -> None:
+    """The read must be for Patient/dup via exp.read from exactly direct_url, or via the federation's
+    shards/<alias>/ route. A None expectation is skipped: its absence is reported by the match checks."""
     if out.no_read:
         failures.append("the sample reported there is no match to read")
     if len(out.reads) != 1:
@@ -337,21 +366,21 @@ def _check_read(
         failures.append(f"read line is for {resource}, expected {RESOURCE}")
     if mode != exp.read:
         failures.append(f"read via {mode}, expected read via {exp.read}")
-    if not matches:
-        return
-    first_url, first_alias = matches[0]
     if exp.read == "direct":
-        expected = canonical(first_url)
-    elif first_alias is not None:
-        expected = canonical(f"{_with_slash(exp.federation_base)}shards/{first_alias}/{RESOURCE}")
+        expected = direct_url
     else:
-        return
-    if canonical(url) != expected:
-        failures.append(f"read from {canonical(url)}, expected {expected}")
+        expected = None if alias is None else canonical(f"{_with_slash(exp.federation_base)}shards/{alias}/{RESOURCE}")
+    if expected is not None and url != expected:
+        failures.append(f"read from {url}, expected {expected}")
 
 
-def judge(stdout: str, exit_code: int, expectation: Expectation) -> Verdict:
-    """Judge the sample's stdout and exit code. Pure: no I/O."""
+def _judge_run(
+    stdout: str, exit_code: int, exp: Expectation, expected_urls: Sequence[str], owner_run: bool
+) -> Verdict:
+    """Shared judgment of one sample run: grammar, pages, summary, exact match URLs and the read.
+
+    A walk reads its first match, wherever it came from; an owner run must read the owner's URL.
+    """
     failures: list[str] = []
     if exit_code != 0:
         reason = SAMPLE_EXIT_CODES.get(exit_code, "unexpected exit code")
@@ -360,10 +389,46 @@ def judge(stdout: str, exit_code: int, expectation: Expectation) -> Verdict:
             return Verdict(tuple(failures))
 
     out = _parse(stdout, failures)
-    _check_pages(out, expectation, failures)
-    _check_summary(out, expectation, failures)
-    matches = _check_matches(out, expectation, failures)
-    _check_read(out, expectation, matches, failures)
+    _check_pages(out, exp, failures)
+    _check_summary(out, len(expected_urls), failures)
+    matches = _check_matches(out, expected_urls, failures)
+    first_url, first_alias = matches[0] if matches else (None, None)
+    _check_read(out, exp, expected_urls[0] if owner_run else first_url, first_alias, failures)
+    return Verdict(tuple(failures))
+
+
+def judge(stdout: str, exit_code: int, expectation: Expectation) -> Verdict:
+    """Judge the walk run: both owners' Patient/dup, one per match, then a read of the first. Pure: no I/O."""
+    expected = [_owner_url(base) for base in expectation.shard_bases]
+    return _judge_run(stdout, exit_code, expectation, expected, owner_run=False)
+
+
+def judge_owner(stdout: str, exit_code: int, expectation: Expectation, owner: int) -> Verdict:
+    """Judge the run filtered to OWNER_GIVEN[owner]: exactly that owner's Patient/dup, then its read."""
+    expected = [_owner_url(expectation.shard_bases[owner])]
+    return _judge_run(stdout, exit_code, expectation, expected, owner_run=True)
+
+
+def judge_walkthrough(runs: Sequence[tuple[str, int] | None], expectation: Expectation) -> Verdict:
+    """Judge (stdout, exit_code) transcripts in RUN_LABELS order; None is a run that never produced one.
+
+    PASS needs all three runs to pass: the walk, then the two owner-bound reads.
+    """
+    if len(runs) != len(RUN_LABELS):
+        return Verdict((
+            f"expected {len(RUN_LABELS)} sample transcripts ({', '.join(RUN_LABELS)}), got {len(runs)}; "
+            "the walkthrough is not fully verified",
+        ))
+    failures: list[str] = []
+    for label, run, owner in zip(RUN_LABELS, runs, (None, 0, 1)):
+        if run is None:
+            failures.append(f"{label}: the run produced no transcript")
+            continue
+        stdout, exit_code = run
+        verdict = judge(stdout, exit_code, expectation) if owner is None else judge_owner(
+            stdout, exit_code, expectation, owner
+        )
+        failures += [f"{label}: {failure}" for failure in verdict.failures]
     return Verdict(tuple(failures))
 
 
@@ -387,8 +452,8 @@ def target_path(build_stdout: str) -> str | None:
     return lines[-1] if lines else None
 
 
-def run_command(dotnet: str, assembly: str, expectation: Expectation) -> list[str]:
-    return [dotnet, assembly, *sample_arguments(expectation)]
+def run_command(dotnet: str, assembly: str, expectation: Expectation, owner: int | None = None) -> list[str]:
+    return [dotnet, assembly, *sample_arguments(expectation, owner)]
 
 
 def _run(command: list[str], timeout: int) -> subprocess.CompletedProcess:
@@ -413,20 +478,31 @@ def _build(dotnet: str) -> tuple[str | None, Verdict | None]:
     return assembly, None
 
 
-def _execute(args: Arguments) -> Verdict:
-    assembly, failed = _build(args.dotnet)
-    if failed:
-        return failed
+def _run_sample(args: Arguments, assembly: str, label: str, owner: int | None) -> tuple[str, int] | None:
+    """Run one sample invocation, echo its output, and return (stdout, exit code); None if it cannot run."""
+    expectation = args.expectation
+    print(f"== {label}: Patient?{'&'.join(search_params(expectation, owner))} ==")
     try:
-        result = _run(run_command(args.dotnet, assembly, args.expectation), RUN_TIMEOUT_SECONDS)
+        result = _run(run_command(args.dotnet, assembly, expectation, owner), RUN_TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return Verdict((f"could not run the sample: {type(error).__name__}",))
-
+        print(f"could not run {label}: {type(error).__name__}")
+        return None
     for line in result.stdout.splitlines():
         print(line)
     for line in result.stderr.splitlines():
         print(f"sample stderr: {line}")
-    return judge(result.stdout, result.returncode, args.expectation)
+    return result.stdout, result.returncode
+
+
+def _execute(args: Arguments) -> Verdict:
+    assembly, failed = _build(args.dotnet)
+    if failed:
+        return failed
+    runs = [
+        _run_sample(args, assembly, label, owner)
+        for label, owner in zip(RUN_LABELS, (None, 0, 1))
+    ]
+    return judge_walkthrough(runs, args.expectation)
 
 
 def main(argv: list[str] | None = None) -> int:

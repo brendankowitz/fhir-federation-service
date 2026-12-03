@@ -10,6 +10,7 @@ All sample output below is synthetic. Nothing here touches the network or starts
 import contextlib
 import io
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -43,7 +44,26 @@ def judge(stdout, exit_code=0, **kwargs):
     return cw.judge(stdout, exit_code, expectation(**kwargs))
 
 
-class JudgeTests(unittest.TestCase):
+# One owner-filtered run (given=Eli -> east, given=Gus -> west): a single page with a single match.
+EAST_RUN = "\n".join([
+    "page 1: matches=1 includes=0 outcomes=0",
+    "match  https://shard-east.example/fhir/Patient/dup  (shard=east1)",
+    "summary: pages=1 matches=1 includes=0 outcomes=0",
+    ALTERNATE_READ,
+]) + "\n"
+WEST_RUN = EAST_RUN.replace("shard-east", "shard-west").replace("east1", "west1")
+WEST_DIRECT_READ = DIRECT_READ.replace("shard-east", "shard-west")
+
+
+def judge_owner(stdout, owner, exit_code=0, **kwargs):
+    return cw.judge_owner(stdout, exit_code, expectation(**kwargs), owner)
+
+
+def walkthrough(runs, **kwargs):
+    return cw.judge_walkthrough(runs, expectation(**kwargs))
+
+
+class VerdictAsserts:
     def assertFailsWith(self, verdict, *fragments):
         self.assertFalse(verdict.passed, "expected FAIL, got PASS")
         for fragment in fragments:
@@ -56,6 +76,8 @@ class JudgeTests(unittest.TestCase):
         self.assertTrue(verdict.passed, verdict.failures)
         self.assertEqual(verdict.failures, ())
 
+
+class JudgeTests(VerdictAsserts, unittest.TestCase):
     # PASS cases
 
     def test_alternate_read_passes(self):
@@ -201,6 +223,314 @@ class JudgeTests(unittest.TestCase):
         verdict = judge(text)
         self.assertFailsWith(verdict, "carry the same shard alias", "read via direct, expected read via alternate")
         self.assertGreaterEqual(len(verdict.failures), 2)
+
+
+class WalkExactnessTests(VerdictAsserts, unittest.TestCase):
+    """The walk run must show exactly two match entries whose URLs are printed exactly as .NET prints them."""
+
+    WEST_LINE = "match  https://shard-west.example/fhir/Patient/dup  (shard=west1)"
+
+    def test_include_mode_word_instead_of_match_fails(self):
+        text = GOOD.replace(self.WEST_LINE, self.WEST_LINE.replace("match  ", "include  "))
+        self.assertFailsWith(judge(text), "page 2: includes=1, expected 0")
+        for name, line in {
+            "shard suffix only": "  https://shard-west.example/fhir/Patient/dup  (shard=west1)",
+            "bare url": "https://shard-west.example/fhir/Patient/dup",
+        }.items():
+            with self.subTest(name):
+                self.assertFailsWith(judge(GOOD.replace(self.WEST_LINE, line)), "not in the sample's output grammar")
+
+    def test_noncanonical_match_urls_fail(self):
+        west = "https://shard-west.example/fhir/Patient/dup"
+        spellings = {
+            "versioned": west + "/_history/1",
+            "trailing slash": west + "/",
+            "uppercase host": "https://Shard-West.example/fhir/Patient/dup",
+            "explicit 443": "https://shard-west.example:443/fhir/Patient/dup",
+            "uppercase scheme": "HTTPS://shard-west.example/fhir/Patient/dup",
+        }
+        for name, url in spellings.items():
+            with self.subTest(name):
+                self.assertFailsWith(judge(GOOD.replace(west, url)), "missing match fullUrl: " + west)
+
+    def test_noncanonical_read_url_fails(self):
+        self.assertFailsWith(
+            judge(GOOD.replace("https://fed.example/", "https://FED.example:443/")),
+            "read from https://FED.example:443/fhir/shards/east1/Patient/dup",
+        )
+        direct = GOOD.replace(ALTERNATE_READ, DIRECT_READ.replace("shard-east.example", "shard-east.example:443"))
+        self.assertFailsWith(judge(direct, read="direct"), "read from https://shard-east.example:443/")
+
+
+class OwnerJudgeTests(VerdictAsserts, unittest.TestCase):
+    """A given=<name> run must return exactly the owner's Patient/dup and read exactly that."""
+
+    def test_eli_run_returns_the_east_owner(self):
+        self.assertPasses(judge_owner(EAST_RUN, 0))
+
+    def test_gus_run_returns_the_west_owner(self):
+        self.assertPasses(judge_owner(WEST_RUN, 1))
+
+    def test_empty_trailing_page_is_accepted(self):
+        # Natively observed for given=Eli: page 1 holds the match, page 2 is empty, the summary counts both pages.
+        text = "\n".join([
+            "page 1: matches=1 includes=0 outcomes=0",
+            "match  https://shard-east.example/fhir/Patient/dup  (shard=east1)",
+            "page 2: matches=0 includes=0 outcomes=0",
+            "summary: pages=2 matches=1 includes=0 outcomes=0",
+            ALTERNATE_READ,
+        ]) + "\n"
+        self.assertPasses(judge_owner(text, 0))
+        self.assertPasses(judge_owner(text.replace(ALTERNATE_READ, DIRECT_READ), 0, read="direct"))
+        self.assertPasses(walkthrough([(GOOD, 0), (text, 0), (WEST_RUN, 0)]))
+
+    def test_empty_trailing_page_still_needs_a_consistent_summary_and_one_match(self):
+        text = EAST_RUN.replace(
+            "summary: pages=1", "page 2: matches=0 includes=0 outcomes=0\nsummary: pages=1"
+        )
+        self.assertFailsWith(judge_owner(text, 0), "summary pages=1 but the sample printed 2 page lines")
+        second_match = text.replace(
+            "page 2: matches=0", "page 2: matches=1"
+        ).replace(
+            "summary: pages=1 matches=1", "match  https://shard-east.example/fhir/Patient/dup  (shard=east1)\nsummary: pages=2 matches=2"
+        )
+        self.assertFailsWith(judge_owner(second_match, 0), "expected exactly 1 match lines, found 2")
+
+    def test_direct_read_from_the_owner_passes(self):
+        self.assertPasses(judge_owner(EAST_RUN.replace(ALTERNATE_READ, DIRECT_READ), 0, read="direct"))
+        self.assertPasses(
+            judge_owner(WEST_RUN.replace(WEST_RUN.splitlines()[-1], WEST_DIRECT_READ), 1, read="direct")
+        )
+
+    def test_west_url_for_the_eli_run_fails(self):
+        self.assertFailsWith(
+            judge_owner(WEST_RUN, 0),
+            "missing match fullUrl: https://shard-east.example/fhir/Patient/dup",
+            "unexpected match fullUrl: https://shard-west.example/fhir/Patient/dup",
+        )
+
+    def test_both_urls_for_an_owner_run_fail(self):
+        self.assertFailsWith(judge_owner(GOOD, 0), "expected exactly 1 match lines, found 2", "summary matches=2, expected 1")
+
+    def test_noncanonical_owner_url_fails(self):
+        text = EAST_RUN.replace("/Patient/dup  (", "/Patient/dup/_history/1  (")
+        self.assertFailsWith(judge_owner(text, 0), "missing match fullUrl: https://shard-east.example/fhir/Patient/dup")
+
+    def test_owner_run_without_an_alias_fails(self):
+        self.assertFailsWith(judge_owner(EAST_RUN.replace("  (shard=east1)", ""), 0), "no (shard=<alias>)")
+
+    def test_owner_run_with_include_or_outcome_fails(self):
+        text = EAST_RUN.replace("matches=1 includes=0 outcomes=0\nmatch", "matches=1 includes=1 outcomes=1\nmatch")
+        self.assertFailsWith(judge_owner(text, 0), "page 1: includes=1, expected 0", "page 1: outcomes=1, expected 0")
+
+    def test_owner_run_that_was_stopped_fails(self):
+        text = EAST_RUN.replace(
+            "summary:", "stopped after 1 page(s): more pages are available (not fetched).\nsummary:"
+        )
+        self.assertFailsWith(judge_owner(text, 0), "the sample stopped")
+
+    def test_owner_run_nonzero_exit_fails(self):
+        self.assertFailsWith(judge_owner(EAST_RUN, 0, exit_code=4), "exit code 4: federation or HTTP error")
+
+    def test_owner_run_with_no_output_and_a_bad_exit_fails(self):
+        self.assertFailsWith(judge_owner("", 0, exit_code=5), "exit code 5")
+
+    def test_owner_run_summary_must_say_one_match(self):
+        self.assertFailsWith(
+            judge_owner(EAST_RUN.replace("pages=1 matches=1", "pages=1 matches=2"), 0), "summary matches=2, expected 1"
+        )
+
+    def test_no_read_line_fails(self):
+        self.assertFailsWith(
+            judge_owner(EAST_RUN.replace(ALTERNATE_READ + "\n", ""), 0), "expected exactly one read line, found 0"
+        )
+
+    def test_no_match_to_read_fails(self):
+        self.assertFailsWith(
+            judge_owner(EAST_RUN.replace(ALTERNATE_READ, "read: there is no match to read."), 0), "no match to read"
+        )
+
+    def test_read_from_the_wrong_url_fails(self):
+        alternate = EAST_RUN.replace("shards/east1/", "shards/west1/")
+        self.assertFailsWith(judge_owner(alternate, 0), "https://fed.example/fhir/shards/east1/Patient/dup")
+        direct = EAST_RUN.replace(ALTERNATE_READ, WEST_DIRECT_READ)
+        self.assertFailsWith(judge_owner(direct, 0, read="direct"), "https://shard-east.example/fhir/Patient/dup")
+
+    def test_direct_read_must_come_from_the_owner_even_if_the_printed_match_is_wrong(self):
+        west_direct = WEST_RUN.replace(WEST_RUN.splitlines()[-1], WEST_DIRECT_READ)
+        self.assertFailsWith(
+            judge_owner(west_direct, 0, read="direct"),
+            "read from https://shard-west.example/fhir/Patient/dup, expected https://shard-east.example/fhir/Patient/dup",
+        )
+
+    def test_read_mode_and_resource_must_match(self):
+        self.assertFailsWith(
+            judge_owner(EAST_RUN.replace("via alternate", "via direct"), 0), "read via direct, expected read via alternate"
+        )
+        self.assertFailsWith(judge_owner(EAST_RUN.replace("Patient/dup read", "Patient/other read"), 0), "read line is for")
+
+    def test_owner_read_url_is_compared_exactly(self):
+        text = EAST_RUN.replace("https://fed.example/", "https://fed.example:443/")
+        self.assertFailsWith(judge_owner(text, 0), "read from https://fed.example:443/")
+
+
+class WalkthroughTests(VerdictAsserts, unittest.TestCase):
+    ALTERNATE = [(GOOD, 0), (EAST_RUN, 0), (WEST_RUN, 0)]
+
+    def test_three_valid_runs_pass(self):
+        self.assertPasses(walkthrough(self.ALTERNATE))
+
+    def test_three_valid_direct_runs_pass(self):
+        runs = [
+            (GOOD.replace(ALTERNATE_READ, DIRECT_READ), 0),
+            (EAST_RUN.replace(ALTERNATE_READ, DIRECT_READ), 0),
+            (WEST_RUN.replace(WEST_RUN.splitlines()[-1], WEST_DIRECT_READ), 0),
+        ]
+        self.assertPasses(walkthrough(runs, read="direct"))
+
+    def test_only_the_walk_and_the_eli_run_fail(self):
+        self.assertFailsWith(walkthrough(self.ALTERNATE[:2]), "expected 3 sample transcripts", "got 2")
+
+    def test_extra_or_missing_transcripts_fail(self):
+        self.assertFailsWith(walkthrough([]), "expected 3 sample transcripts")
+        self.assertFailsWith(walkthrough(self.ALTERNATE + [(GOOD, 0)]), "expected 3 sample transcripts", "got 4")
+
+    def test_gus_run_without_a_read_line_fails(self):
+        runs = [*self.ALTERNATE[:2], (WEST_RUN.replace(WEST_RUN.splitlines()[-1] + "\n", ""), 0)]
+        self.assertFailsWith(walkthrough(runs), "given=Gus: expected exactly one read line, found 0")
+
+    def test_gus_run_with_a_nonzero_exit_fails(self):
+        runs = [*self.ALTERNATE[:2], (WEST_RUN, 4)]
+        self.assertFailsWith(walkthrough(runs), "given=Gus: sample exited with exit code 4")
+
+    def test_failures_carry_their_run_label(self):
+        # Swapped owners: the walk is fine, each owner run returns the other owner.
+        verdict = walkthrough([(GOOD, 0), (WEST_RUN, 0), (EAST_RUN, 0)])
+        self.assertFalse(verdict.passed)
+        self.assertEqual(
+            sorted({failure.split(": ", 1)[0] for failure in verdict.failures}), ["given=Eli", "given=Gus"]
+        )
+
+    def test_a_walk_failure_is_labelled_walk(self):
+        verdict = walkthrough([(GOOD.replace("  (shard=west1)", ""), 0), *self.ALTERNATE[1:]])
+        self.assertFailsWith(verdict, "walk: a match line has no (shard=<alias>)")
+        self.assertTrue(all(failure.startswith("walk: ") for failure in verdict.failures))
+
+    def test_a_run_that_could_not_start_fails_with_its_label(self):
+        self.assertFailsWith(walkthrough([(GOOD, 0), None, (WEST_RUN, 0)]), "given=Eli: the run produced no transcript")
+
+
+class OwnerArgumentsTests(VerdictAsserts, unittest.TestCase):
+    @staticmethod
+    def values(args, option):
+        return [args[i + 1] for i, a in enumerate(args) if a == option]
+
+    def test_shard_base_order_binds_the_first_base_to_eli_and_the_second_to_gus(self):
+        argv = ["--base", FED, "--shard-base", WEST, "--shard-base", EAST]
+        direct = cw.parse_arguments([*argv, "--read", "direct"]).expectation
+        self.assertEqual(direct.shard_bases, (WEST, EAST))
+        self.assertEqual(self.values(cw.sample_arguments(direct, owner=0), "--direct-shard"), [WEST])
+        self.assertEqual(self.values(cw.sample_arguments(direct, owner=1), "--direct-shard"), [EAST])
+        # With the bases given west-first, the given=Eli run must return the WEST Patient/dup.
+        alternate = cw.parse_arguments(argv).expectation
+        self.assertPasses(cw.judge_owner(WEST_RUN, 0, alternate, 0))
+        self.assertFailsWith(cw.judge_owner(EAST_RUN, 0, alternate, 0), "missing match fullUrl")
+
+    def test_owner_names_are_ordered_east_then_west(self):
+        self.assertEqual(cw.OWNER_GIVEN, ("Eli", "Gus"))
+
+    def test_owner_runs_filter_by_given_and_keep_the_rest(self):
+        for owner, given in enumerate(("Eli", "Gus")):
+            for mode in ("alternate", "direct"):
+                with self.subTest(owner=owner, mode=mode):
+                    args = cw.sample_arguments(expectation(mode), owner=owner)
+                    self.assertEqual(self.values(args, "--param"), ["name=Orchid", f"given={given}", "_count=1"])
+                    self.assertEqual(self.values(args, "--type"), ["Patient"])
+                    self.assertEqual(self.values(args, "--base"), [FED])
+                    self.assertEqual(self.values(args, "--max-pages"), ["10"])
+                    self.assertEqual(self.values(args, "--read"), [mode])
+
+    def test_direct_owner_runs_list_only_their_own_shard_base(self):
+        self.assertEqual(self.values(cw.sample_arguments(expectation("direct"), owner=0), "--direct-shard"), [EAST])
+        self.assertEqual(self.values(cw.sample_arguments(expectation("direct"), owner=1), "--direct-shard"), [WEST])
+
+    def test_alternate_owner_runs_have_no_direct_shard(self):
+        self.assertNotIn("--direct-shard", cw.sample_arguments(expectation("alternate"), owner=0))
+
+    def test_walk_arguments_are_the_unfiltered_run(self):
+        args = cw.sample_arguments(expectation("direct"))
+        self.assertEqual(self.values(args, "--param"), ["name=Orchid", "_count=1"])
+        self.assertEqual(self.values(args, "--direct-shard"), [EAST, WEST])
+        self.assertEqual(args, cw.sample_arguments(expectation("direct"), owner=None))
+
+    def test_run_command_passes_the_owner_through(self):
+        command = cw.run_command("dotnet", "C:/out/Sample.dll", expectation("direct"), owner=1)
+        self.assertEqual(command[:2], ["dotnet", "C:/out/Sample.dll"])
+        self.assertEqual(command[2:], cw.sample_arguments(expectation("direct"), owner=1))
+
+
+class ExecuteTests(VerdictAsserts, unittest.TestCase):
+    """_execute builds once, runs the sample three times and judges the three transcripts (no subprocess)."""
+
+    def execute(self, run):
+        built = mock.patch.object(cw, "_build", return_value=("C:/out/Sample.dll", None))
+        with built as build, mock.patch.object(cw, "_run", side_effect=run) as runner:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                verdict = cw._execute(cw.Arguments(expectation(), "dotnet"))
+        return verdict, build, runner, output.getvalue()
+
+    @staticmethod
+    def transcripts(command, timeout):
+        stdout = EAST_RUN if "given=Eli" in command else WEST_RUN if "given=Gus" in command else GOOD
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    def test_builds_once_and_runs_walk_then_eli_then_gus(self):
+        verdict, build, runner, output = self.execute(self.transcripts)
+        self.assertPasses(verdict)
+        build.assert_called_once()
+        commands = [call.args[0] for call in runner.call_args_list]
+        self.assertEqual(
+            commands,
+            [cw.run_command("dotnet", "C:/out/Sample.dll", expectation(), owner) for owner in (None, 0, 1)],
+        )
+        self.assertEqual(
+            [line for line in output.splitlines() if line.startswith("== ")],
+            [
+                "== walk: Patient?name=Orchid&_count=1 ==",
+                "== given=Eli: Patient?name=Orchid&given=Eli&_count=1 ==",
+                "== given=Gus: Patient?name=Orchid&given=Gus&_count=1 ==",
+            ],
+        )
+
+    def test_a_run_that_cannot_start_fails_and_the_rest_are_still_judged(self):
+        def run(command, timeout):
+            if "given=Eli" in command:
+                raise OSError("boom")
+            return self.transcripts(command, timeout)
+
+        verdict, _, runner, output = self.execute(run)
+        self.assertEqual(runner.call_count, 3)
+        self.assertFailsWith(verdict, "given=Eli: the run produced no transcript")
+        self.assertEqual(len(verdict.failures), 1)
+        self.assertIn("could not run given=Eli: OSError", output)
+
+    def test_a_timeout_in_the_walk_fails_without_misaligning_the_owner_runs(self):
+        def run(command, timeout):
+            if "given=Eli" not in command and "given=Gus" not in command:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return self.transcripts(command, timeout)
+
+        verdict, *_ = self.execute(run)
+        self.assertFailsWith(verdict, "walk: the run produced no transcript")
+        self.assertEqual(len(verdict.failures), 1)
+
+    def test_sample_stderr_is_echoed(self):
+        verdict, _, _, output = self.execute(
+            lambda command, timeout: subprocess.CompletedProcess(command, 0, GOOD, "warn\n")
+        )
+        self.assertIn("sample stderr: warn", output)
+        self.assertFalse(verdict.passed)
 
 
 class SampleArgumentsTests(unittest.TestCase):
