@@ -11,7 +11,7 @@ first --shard-base owns the Orchid whose given name is Eli, the second owns the 
 cannot print a given name, so the driver binds given to owner server-side with three runs of the sample:
 
   walk       Patient?name=Orchid&_count=1            two match entries, one per owner, with exact
-                                                     unversioned fullUrls <base 1>Patient/dup and
+                                                     unversioned printed fullUrls <base 1>Patient/dup and
                                                      <base 2>Patient/dup
   given=Eli  Patient?name=Orchid&given=Eli&_count=1  exactly one match: <base 1>Patient/dup, then its read
   given=Gus  Patient?name=Orchid&given=Gus&_count=1  exactly one match: <base 2>Patient/dup, then its read
