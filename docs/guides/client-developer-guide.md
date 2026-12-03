@@ -166,10 +166,12 @@ with both owners registered and proxy reads on. Every hop used real TLS. Two par
 
 The opt-in integration test
 [NativePrototypeNameWalkthroughTests](../../test/Ignixa.Federation.Tests.Integration/Search/NativePrototypeNameWalkthroughTests.cs)
-uses the same arrangement. Earlier runs of the same gateway against synthetic HTTPS owners also saw an anonymous search
-get 401, a caller without a granted role get 403, and the Patient-only profile refuse forward include, reverse include
-and chaining with 400. None of this is a production deployment: a real one needs real caller authentication and
-working shard credentials; see [Operate a gateway](../site/operator.md).
+uses the same native owners, the gateway's real TLS route to them and synthetic shard credentials, but it hosts the
+gateway in memory, with no TLS between caller and gateway, and does not run the sample. Earlier runs of the same
+gateway against synthetic HTTPS owners also saw an anonymous search get 401, a caller without a granted role get 403,
+and the Patient-only profile refuse forward include, reverse include and chaining with 400. None of this is a
+production deployment: a real one needs real caller authentication and working shard credentials; see
+[Operate a gateway](../site/operator.md).
 
 ## Check the collision with the acceptance driver
 
