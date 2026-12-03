@@ -48,7 +48,9 @@ public static class PrototypeBackendCatalog
     /// <param name="cancellationToken">Cancels the admission. Cancellation is thrown, never reported as a refusal.</param>
     /// <returns>
     /// The admission, or <see langword="null"/> when any shard has no pinned profile or evidence transported for the
-    /// router's exact descriptor, advertises another software identity,     lacks searchable Patient with <c>read</c> or any of the three selected codes (<c>_id</c>, <c>given</c>, <c>name</c>), fails the strict or <c>_lastUpdated</c>-replay probe, or had its evidence replaced meanwhile.
+    /// router's exact descriptor, advertises another software identity, lacks searchable Patient with <c>read</c> or any of
+    /// the three selected codes (<c>_id</c>, <c>given</c>, <c>name</c>), fails the strict or <c>_lastUpdated</c>-replay
+    /// probe, or had its evidence replaced meanwhile.
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
