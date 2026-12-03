@@ -299,6 +299,51 @@ public sealed class PrimarySearchRevIncludeTests
         Urls(call.Matches).ShouldBe(Parse(second).Where(e => e.Mode == "match").Select(e => e.FullUrl));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APostOriginCursorWhoseOwnerNowRedeemsItAnotherWayIsGoneBeforeAnyClientOrResolverWork(bool policyChanged)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(new ScriptedRevIncludeResolver(), s => s.Protection = ring.CreateProvider());
+
+        // East holds two matches, so its one-entry page leaves a saved cursor of its POST stream, followed with GET.
+        SearchResult first = await SendAsync(issuer, true, Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        Parse(first).Select(e => (e.Mode, e.FullUrl)).ShouldBe([("match", SearchWorld.EastDupUrl), ("include", EastObservation)]);
+        string next = first.Link("next").ShouldNotBeNull();
+
+        // Same profile name, so the same registry revision, certified path and replanned streams; only how east redeems its
+        // POST cursors moves.
+        var east = new BackendProfile(SearchWorld.PostCapable.Name, SupportsPostSearch: true, SearchWorld.PostCapable.MaxCount,
+            policyChanged ? NextLinkRedemption.RepostToSearch : NextLinkRedemption.FollowGet, null);
+        var resolver = new ScriptedRevIncludeResolver();
+        using SearchHost redeemer = Start(resolver, s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Capabilities = SearchWorld.Capabilities(revInclude: true, registry: SearchWorld.ReverseRegistry(extraWitnessShard: false, east));
+        });
+
+        SearchResult followed = await redeemer.FollowAsync(next);
+
+        if (policyChanged)
+        {
+            followed.StatusCode.ShouldBe(HttpStatusCode.Gone, followed.Body);
+            followed.IssueCode.ShouldBe("not-found");
+            redeemer.Shards.Views.ShouldBeEmpty();
+            redeemer.Shards.Calls.ShouldBeEmpty();
+            resolver.Calls.ShouldBeEmpty();
+            return;
+        }
+
+        followed.StatusCode.ShouldBe(HttpStatusCode.OK, followed.Body);
+        Parse(followed).Select(e => (e.Mode, e.FullUrl))
+            .ShouldBe([("match", "https://fhir-east.example.org/Patient/east-only"), ("include", EastObservation)]);
+        ShardCall follow = redeemer.Shards.Calls.ShouldHaveSingleItem();
+        (follow.Shard, follow.Target is null).ShouldBe(("east", false));
+        Urls(resolver.Calls.ShouldHaveSingleItem().Matches).ShouldBe(["https://fhir-east.example.org/Patient/east-only"]);
+    }
+
     [Fact]
     public async Task ADeniedIncludeTypeOmitsTheIncludesWithAGenericOutcomeAndNeverAsksTheResolver()
     {

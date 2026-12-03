@@ -358,8 +358,12 @@ internal static class SearchWorld
             specification ?? TestSpecifications.R4);
     }
 
-    public static ShardRegistry ReverseRegistry(bool extraWitnessShard, BackendProfile? east = null) =>
-        ShardRegistry.Create(ShardOptions(extraWitnessShard), [east ?? PostCapable, GetOnly]);
+    /// <summary>
+    /// The shards, optionally with a third witness, and with the <c>post-capable</c> (east) or <c>get-only</c> (west and the
+    /// witness) profile replaced; a replacement that keeps the profile's name is a change in place the registry version does not see.
+    /// </summary>
+    public static ShardRegistry ReverseRegistry(bool extraWitnessShard, BackendProfile? east = null, BackendProfile? west = null) =>
+        ShardRegistry.Create(ShardOptions(extraWitnessShard), [east ?? PostCapable, west ?? GetOnly]);
 
     private static List<ShardOptions> ShardOptions(bool extraWitnessShard = false)
     {

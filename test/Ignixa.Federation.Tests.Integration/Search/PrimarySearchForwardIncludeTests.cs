@@ -173,6 +173,47 @@ public sealed class PrimarySearchForwardIncludeTests
         IncludeCalls(downgraded).ShouldBeEmpty();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APostOriginCursorWhoseOwnerNowRedeemsItAnotherWayIsGoneBeforeAnyClientOrInclude(bool policyChanged)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(Owners(), s => s.Protection = ring.CreateProvider());
+
+        // East holds two matches, so its one-entry page leaves a saved cursor of its POST stream, followed with GET.
+        SearchResult first = await issuer.PostFormAsync("/Patient/_search", Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        Parse(first).Select(e => (e.Mode, e.FullUrl)).ShouldBe([("match", East + "Patient/dup"), ("include", East + "Organization/shared")]);
+        string next = first.Link("next").ShouldNotBeNull();
+
+        // Same profile name, so the same registry revision and replanned streams; only how east redeems its POST cursors moves.
+        var east = new BackendProfile(SearchWorld.PostCapable.Name, SupportsPostSearch: true, SearchWorld.PostCapable.MaxCount,
+            policyChanged ? NextLinkRedemption.RepostToSearch : NextLinkRedemption.FollowGet, null);
+        using SearchHost redeemer = Start(Owners(), s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Capabilities = SearchWorld.Capabilities(organizationInclude: true, registry: SearchWorld.ReverseRegistry(extraWitnessShard: false, east));
+        });
+
+        SearchResult followed = await redeemer.FollowAsync(next);
+
+        if (policyChanged)
+        {
+            followed.StatusCode.ShouldBe(HttpStatusCode.Gone, followed.Body);
+            followed.IssueCode.ShouldBe("not-found");
+            redeemer.Shards.Views.ShouldBeEmpty();
+            redeemer.Shards.Calls.ShouldBeEmpty();
+            return;
+        }
+
+        followed.StatusCode.ShouldBe(HttpStatusCode.OK, followed.Body);
+        Parse(followed).Select(e => (e.Mode, e.FullUrl)).ShouldBe([("match", East + "Patient/cross"), ("include", West + "Organization/shared")]);
+        Follows(redeemer).ShouldHaveSingleItem().Shard.ShouldBe("east");
+        ShardCall fetch = IncludeCalls(redeemer).ShouldHaveSingleItem();
+        (fetch.Shard, fetch.Parameters).ShouldBe(("west", "_id=shared"));
+    }
+
     [Fact]
     public async Task AVersionedReferenceIncludesTheCurrentVersionWithThePolicyWarning()
     {
