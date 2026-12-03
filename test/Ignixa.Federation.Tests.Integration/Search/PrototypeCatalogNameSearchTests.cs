@@ -68,12 +68,14 @@ public sealed class PrototypeCatalogNameSearchTests
         await using var rig = new CatalogBackendRig();
         using SearchHost host = rig.Start();
         await host.WaitForReadinessAsync();
+        int eastBefore = rig.Owners.East.Requests.Count;
+        int westBefore = rig.Owners.West.Requests.Count;
 
         SearchResult refused = await host.GetAsync("/Patient?family=Orchid&_count=1", host.Token());
 
         refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
         refused.IssueCode.ShouldBe("not-supported");
-        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests)
-            .ShouldNotContain(r => r.Target.Contains("family", StringComparison.Ordinal));
+        rig.Owners.East.Requests.Count.ShouldBe(eastBefore);
+        rig.Owners.West.Requests.Count.ShouldBe(westBefore);
     }
 }
