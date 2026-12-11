@@ -9,6 +9,7 @@ using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
+using Ignixa.Federation.Shards.Probes;
 using Microsoft.Extensions.Logging;
 using static Ignixa.Federation.Shards.Capabilities.Refresh.ReferencePathTerms;
 
@@ -31,11 +32,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </remarks>
 internal sealed class ReferenceOperationVerification
 {
-    private const int BadRequest = 400;
-    private const string ChallengeStem = "ignixa-strict-probe";
-
     private static readonly ParameterOccurrence SummaryCount = new("_summary", "count");
-    private static readonly ParameterOccurrence[] SortParameter = [new("_sort", "_lastUpdated")];
 
     private static readonly Action<ILogger, string, string, string, string, string, Exception?> LogForms =
         LoggerMessage.Define<string, string, string, string, string>(
@@ -127,66 +124,25 @@ internal sealed class ReferenceOperationVerification
         returned.Count == expected.Count
         && returned.All(entry => expected.SingleOrDefault(row => row.Entry.Key == entry.Key) is { } row && row.SameAs(entry));
 
-    // The strict probe's challenge: a code neither the common parameters nor the type's own advertise.
-    private static string UnadvertisedCode(ShardCapabilityEvidence evidence, ResourceSearchEvidence resource)
-    {
-        HashSet<string> advertised = new(StringComparer.OrdinalIgnoreCase);
-        advertised.UnionWith(evidence.CommonSearchParameters.Select(p => p.Code));
-        advertised.UnionWith(resource.SearchParameters.Select(p => p.Code));
-        string code = ChallengeStem;
-        for (int suffix = 1; advertised.Contains(code); suffix++)
-        {
-            code = $"{ChallengeStem}-{suffix}";
-        }
-
-        return code;
-    }
-
-    // The Observation strict and replay probes, over the run's metered client. A challenge proves strict handling only when
-    // its one send was answered 400; a retried or otherwise answered challenge does not.
+    // The Observation strict and replay probes, through the startup probes' own metered entry points: every exchange is charged
+    // to the run's budget and every page they read is charged and held to its count by the run's client. A credential outage
+    // is a negative outcome there, as at startup.
     private async Task<ReferenceCertificationOutcome.Refused?> ObservationProbesAsync(ShardDescriptor shard, ShardDescriptor partner)
     {
-        ShardCapabilityEvidence evidence = _start.Shards[shard.Id].Evidence!;
+        HttpShardClient owner = _router.GetClient(shard);
+        Action<ShardPage, int> observe = _client.ObserverFor(shard.Id);
         _step.Enter(ReferenceProbe.StrictHandling, shard, partner);
-        await _client.SearchAsync(new ShardSearchRequest(shard.Id, ObservationType, [], 1, ShardSearchMethod.Get), _token).ConfigureAwait(false);
-        var challenge = new ShardSearchRequest(
-            shard.Id, ObservationType, [new ParameterOccurrence(UnadvertisedCode(evidence, evidence.SearchableResources[ObservationType]), "1")], 1, ShardSearchMethod.Get);
-        int before = _budget.Sends;
-        try
-        {
-            await _client.SearchAsync(challenge, _token).ConfigureAwait(false);
-            return _step.Refuse(ReferenceProbe.StrictHandling);
-        }
-        catch (ShardCallException exception) when (exception.StatusCode == BadRequest && _budget.Sends - before == 1)
-        {
-            // Proven: the unknown parameter was refused, not ignored.
-        }
-        catch (ShardCallException)
+        StrictHandlingProbeResult strict = await StrictHandlingProbe.ProbeMeteredAsync(
+            owner, shard, ObservationType, ShardSearchMethod.Get, _start.Shards[shard.Id].Evidence!, _budget, observe, _token).ConfigureAwait(false);
+        if (!strict.IsProven)
         {
             return _step.Refuse(ReferenceProbe.StrictHandling);
         }
 
         _step.Enter(ReferenceProbe.LastUpdatedReplay, shard, partner);
-        ShardPage start = await _client.SearchAsync(new ShardSearchRequest(shard.Id, ObservationType, SortParameter, 1, ShardSearchMethod.Get), _token).ConfigureAwait(false);
-        if (start.Entries is not [{ LastUpdated: { } firstInstant } first] || start.Next is not { } cursor)
-        {
-            return _step.Refuse(ReferenceProbe.LastUpdatedReplay);
-        }
-
-        ShardPage redeemed = await _client.ContinueAsync(cursor, _token).ConfigureAwait(false);
-        if (redeemed.Entries is not [{ LastUpdated: { } nextInstant } next] || next.Key == first.Key || nextInstant < firstInstant)
-        {
-            return _step.Refuse(ReferenceProbe.LastUpdatedReplay);
-        }
-
-        ShardPage replayed = await _client.ContinueAsync(cursor, _token).ConfigureAwait(false);
-        return replayed.Entries is [{ } again]
-            && again.Key == next.Key
-            && again.VersionId == next.VersionId
-            && again.LastUpdated == next.LastUpdated
-            && again.Resource.Span.SequenceEqual(next.Resource.Span)
-                ? null
-                : _step.Refuse(ReferenceProbe.LastUpdatedReplay);
+        LastUpdatedReplayProbeResult replay = await LastUpdatedReplayProbe.ProbeMeteredAsync(
+            owner, shard, ObservationType, ShardSearchMethod.Get, _budget, observe, _token).ConfigureAwait(false);
+        return replay.IsObserved ? null : _step.Refuse(ReferenceProbe.LastUpdatedReplay);
     }
 
     private async Task<bool> TokenAlternativesAsync(ReferenceWitness w)

@@ -33,9 +33,6 @@ internal sealed class ReferenceProbeBudget(int maxSends, long maxBytes, int maxR
     /// <summary>Gets the elapsed ceiling of one run, which the run's own token enforces.</summary>
     public static TimeSpan MaxElapsed { get; } = TimeSpan.FromMinutes(2);
 
-    /// <summary>Gets the sends recorded so far; a run's calls are sequential, so a difference brackets one call's attempts.</summary>
-    public int Sends => Volatile.Read(ref _sends);
-
     /// <summary>Creates the budget of one run with the fixed aggregate ceilings.</summary>
     public static ReferenceProbeBudget ForOneRun() => new(MaxSends, MaxBytes, MaxRows);
 

@@ -81,6 +81,12 @@ internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferencePr
             ? owner
             : throw new ArgumentException("The request is for a shard outside the registry.", nameof(shard));
 
+    /// <summary>
+    /// The page observer for probes that read <paramref name="shard"/> through their own metered exchange rather than this
+    /// client: each page is charged and held to its count exactly as this client's own pages are.
+    /// </summary>
+    public Action<ShardPage, int> ObserverFor(ShardId shard) => (page, most) => Charge(shard, most, page);
+
     private ShardPage Charge(ShardId shard, int ceiling, ShardPage page)
     {
         budget.ChargeRows(page.Entries.Count);

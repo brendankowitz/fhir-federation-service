@@ -36,8 +36,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <para><b>Meaning.</b> Which Patient any stored reference names is decided by the gateway's own
 /// <see cref="ReferenceClassifier"/> (<see cref="ReferenceInventory"/>); a spelling it cannot read, or a present literal
 /// that is not a string, refuses rather than counting as a negative.</para>
-/// <para><b>Bounds.</b> Every exchange, the Observation strict and replay probes included, goes through one metered client
-/// (<see cref="ReferenceProbeClient"/>) that charges calls, bytes and rows to the run's <see cref="ReferenceProbeBudget"/>;
+/// <para><b>Bounds.</b> Every exchange is charged to the run's <see cref="ReferenceProbeBudget"/>: searches go through one
+/// metered client (<see cref="ReferenceProbeClient"/>) that charges calls, bytes and rows, and the Observation strict and
+/// replay probes run through the startup probes' metered entry points with that client's page observer;
 /// the run has an elapsed ceiling, every continuation is charged, and a repeated cursor is a contract violation.
 /// Cancellation by the caller propagates.</para>
 /// <para><b>Privacy.</b> The only log written by a run is the measured lookup-form table, which names shards and fixed
@@ -172,7 +173,7 @@ internal static class PrototypeReferenceCertification
     }
 
     // Failures that say the witnesses were not proven, as opposed to defects, which propagate. A classified credential outage
-    // is one: the copied Observation probes use the ordinary search exchange, which does not translate it as the startup
+    // is one: the inventories and lookups use the ordinary search exchange, which does not translate it as the startup
     // probes' exchange does. Any other provider exception is a defect.
     private static bool IsProbeFailure(Exception exception) => exception is ShardCallException or ShardFailureException
         or ShardCredentialException or RevIncludeCompilationException or ReverseChainRefusedException
