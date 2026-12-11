@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Execution;
+using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
 
@@ -18,13 +19,67 @@ internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferencePr
     public async Task<ShardPage> SearchAsync(ShardSearchRequest request, CancellationToken cancellationToken) =>
         Charge(request.Shard, request.PageSize, await inner.SearchAsync(request, cancellationToken).ConfigureAwait(false));
 
-    public async Task<ShardPage> ContinueAsync(ShardCursor cursor, CancellationToken cancellationToken)
+    public async Task<ShardPage> ContinueAsync(ShardCursor cursor, CancellationToken cancellationToken) =>
+        Charge(cursor.Shard, Owner(cursor.Shard).Profile.MaxCount, await inner.ContinueAsync(cursor, cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// Reads every page of one search, one backend page at a time from the registry-built request, up to
+    /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows. A row of another shard or type, a repeated row or a repeated
+    /// cursor breaks the contract, and is checked before completion or truncation is decided.
+    /// </summary>
+    /// <returns>The rows, and whether the search ended within the ceiling; <c>false</c> when more pages remain past it.</returns>
+    /// <exception cref="ShardFailureException">The shard broke the search contract.</exception>
+    public async Task<(List<ShardEntry> Rows, bool Complete)> ReadAllAsync(ShardSearchRequest request, CancellationToken cancellationToken)
     {
-        int ceiling = registry.TryGetById(cursor.Shard, out ShardDescriptor? shard)
-            ? shard.Profile.MaxCount
-            : throw new ArgumentException("The cursor is for a shard outside the registry.", nameof(cursor));
-        return Charge(cursor.Shard, ceiling, await inner.ContinueAsync(cursor, cancellationToken).ConfigureAwait(false));
+        ShardDescriptor shard = Owner(request.Shard);
+        var first = new ShardSearchRequest(request.Shard, request.Type, request.Parameters, Math.Min(request.PageSize, shard.Profile.MaxCount), request.Method);
+        var rows = new List<ShardEntry>();
+        var keys = new HashSet<ResourceKey>();
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        ShardPage page = await SearchAsync(first, cancellationToken).ConfigureAwait(false);
+        while (true)
+        {
+            foreach (ShardEntry entry in page.Entries)
+            {
+                if (entry.Key.Shard != first.Shard || entry.Key.Type != first.Type || !keys.Add(entry.Key))
+                {
+                    throw new ShardFailureException(shard.Id, ShardFailureReason.ContractViolation, null);
+                }
+
+                rows.Add(entry);
+            }
+
+            if (page.Next is not { } next)
+            {
+                return (rows, true);
+            }
+
+            if (!cursors.Add(next.Target))
+            {
+                throw new ShardFailureException(shard.Id, ShardFailureReason.ContractViolation, null);
+            }
+
+            if (rows.Count >= ReferenceProbeBudget.MaxRowsPerSearch)
+            {
+                return (rows, false);
+            }
+
+            page = await ContinueAsync(next, cancellationToken).ConfigureAwait(false);
+        }
     }
+
+    /// <summary>Every row of one search, which must end within the per-search ceiling.</summary>
+    /// <exception cref="FetchBudgetExhaustedException">The search has more rows than the ceiling.</exception>
+    public async Task<List<ShardEntry>> ExhaustAsync(ShardSearchRequest request, CancellationToken cancellationToken)
+    {
+        (List<ShardEntry> rows, bool complete) = await ReadAllAsync(request, cancellationToken).ConfigureAwait(false);
+        return complete ? rows : throw new FetchBudgetExhaustedException();
+    }
+
+    private ShardDescriptor Owner(ShardId shard) =>
+        registry.TryGetById(shard, out ShardDescriptor? owner)
+            ? owner
+            : throw new ArgumentException("The request is for a shard outside the registry.", nameof(shard));
 
     private ShardPage Charge(ShardId shard, int ceiling, ShardPage page)
     {

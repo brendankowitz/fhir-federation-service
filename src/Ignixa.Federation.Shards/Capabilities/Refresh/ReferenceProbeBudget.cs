@@ -14,12 +14,52 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </remarks>
 internal sealed class ReferenceProbeBudget(int maxSends, long maxBytes, int maxRows) : IShardTransferMeter
 {
+    /// <summary>The most rows one search is read for; a search with more is truncated, never followed further.</summary>
+    public const int MaxRowsPerSearch = 64;
+
+    /// <summary>The most codings one owner's code-pair search indexes before it is over budget.</summary>
+    public const int MaxCodings = 256;
+
+    /// <summary>The most response bytes one run reads; also the ceiling a single forward-chain resolution may read.</summary>
+    public const long MaxBytes = 32L << 20;
+
+    private const int MaxSends = 1024;
+    private const int MaxRows = 4096;
+
     private int _sends;
     private long _bytes;
     private int _rows;
 
+    /// <summary>Gets the elapsed ceiling of one run, which the run's own token enforces.</summary>
+    public static TimeSpan MaxElapsed { get; } = TimeSpan.FromMinutes(2);
+
     /// <summary>Gets the sends recorded so far; a run's calls are sequential, so a difference brackets one call's attempts.</summary>
     public int Sends => Volatile.Read(ref _sends);
+
+    /// <summary>Creates the budget of one run with the fixed aggregate ceilings.</summary>
+    public static ReferenceProbeBudget ForOneRun() => new(MaxSends, MaxBytes, MaxRows);
+
+    /// <summary>
+    /// Whether <paramref name="exception"/> is this run running out: a ceiling exhausted anywhere in its chain, or the run's
+    /// elapsed token <paramref name="elapsed"/> cancelled. The caller decides first whether its own cancellation applies.
+    /// </summary>
+    public static bool IsExhaustion(Exception exception, CancellationToken elapsed)
+    {
+        if (elapsed.IsCancellationRequested)
+        {
+            return true;
+        }
+
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is FetchBudgetExhaustedException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     public void RecordSend(ShardId shard)
     {
