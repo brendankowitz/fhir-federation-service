@@ -49,9 +49,12 @@ request to an owner at one match. The `Observation.subject:Patient` reference pa
 distributed forward chain and `_has`) and Observation `_id`/`code` search are admitted only when live witnesses on every owner
 prove that the owner's own-base absolute lookup form is local-only. Startup measures one relative-reference lookup per owner
 pair for its log, but relative references are never certified or emitted in served rewrites, and no count or total is
-admitted. When the bounded inventory proves the witnesses absent, those searches get 400 as before (the Patient view only);
-when absence is not proven and verification cannot finish (a witness fails a probe, the owners' declarations cannot plan
-the paths, or the probe budget runs out first) the host stays cold (not ready). `_count=1` in the examples below is a different limit: the federation page size the
+admitted. A tenant gets the reference paths only when its witness rows are within the first 64 Patients and 64
+Observations of every owner. Without a complete witness set those searches get 400 as before (the Patient view only), with
+an information log when complete inventories prove the witnesses absent, or a warning saying the inventory was truncated
+(row bound or probe budget) before any witness set was found. Once a complete witness set is found, a failed probe, an
+unplannable view, a truncated inventory or a budget run out during verification leaves the host cold (not ready), as does
+a malformed inventory page, a contract violation or a credential failure. `_count=1` in the examples below is a different limit: the federation page size the
 client asks the gateway for, one match per federation page. The examples use only `_id`, `given` and `_count=1`. The
 hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
 See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).

@@ -24,15 +24,18 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <remarks>
 /// <para><b>Candidates.</b> A candidate exists only when the bounded inventory finds a complete witness set for every pair of
 /// owners, in both directions (<see cref="ReferenceWitnessDiscovery"/>). Without an advertised reference search on every
-/// shard or a Patient id two owners hold, the outcome is <see cref="ReferenceCertificationOutcome.NoCandidates"/>; with a
-/// shared id but an incomplete set it is <see cref="ReferenceCertificationOutcome.IncompleteWitnesses"/>. Both mean absence
-/// and keep the Patient view. Whether the owners' common declarations project into a view that plans all four operations is
-/// decided only after discovery: with incomplete witnesses it is still absence, with complete ones a view that does not plan
-/// refuses. Once every set is complete, every later step must pass (<see cref="ReferenceOperationVerification"/>), or the
-/// outcome is <see cref="ReferenceCertificationOutcome.Refused"/>: an over-matching, missed, changed, truncated or
-/// budget-exhausted verification is never a narrower success. An inventory read that exhausts the budget refuses only when
-/// nothing already read proves a witness set absent. A malformed or undecodable inventory page, an oversized page or a
-/// repeated row or cursor is a contract failure and refuses too; it is not absence.</para>
+/// shard the outcome is <see cref="ReferenceCertificationOutcome.NoCandidates"/>. When inventories read to their end prove
+/// a pair has no complete set it is <see cref="ReferenceCertificationOutcome.NoWitnesses"/>; when no set is found within
+/// what the row bound or the run's budget let it read, and nothing read proves one absent, it is
+/// <see cref="ReferenceCertificationOutcome.NotWithinBound"/>, never reported as absence. All three keep the Patient view.
+/// Whether the owners' common declarations project into a view that plans all four operations is decided only after
+/// discovery: without complete witnesses it changes nothing, with complete ones a view that does not plan refuses. Once
+/// every set is complete, every later step must pass (<see cref="ReferenceOperationVerification"/>), or the outcome is
+/// <see cref="ReferenceCertificationOutcome.Refused"/>: an over-matching, missed, changed, truncated or budget-exhausted
+/// verification is never a narrower success, and a complete set in a truncated inventory refuses because its expected
+/// results cannot be derived. A malformed or undecodable inventory page, an oversized page, a repeated row or cursor, a
+/// credential failure or any other failure that is not the run running out refuses too; it is neither absence nor a
+/// bound.</para>
 /// <para><b>Meaning.</b> Which Patient any stored reference names is decided by the gateway's own
 /// <see cref="ReferenceClassifier"/> (<see cref="ReferenceInventory"/>); a spelling it cannot read, or a present literal
 /// that is not a string, refuses rather than counting as a negative.</para>

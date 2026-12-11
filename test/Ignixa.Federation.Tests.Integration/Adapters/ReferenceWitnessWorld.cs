@@ -60,8 +60,6 @@ internal sealed class ReferenceWitnessWorld
         ("lookup returns a newer version with the same subject", "ReferenceLookup", "west", "east"),
         ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
         ("a non-string stored subject reference", "Inventory", "east", "west"),
-        ("an inventory with more codings than the witness search reads", "Budget", "east", "west"),
-        ("an inventory with more codings than the witness search reads on the second owner", "Budget", "west", "east"),
         ("lookup returns a decimal at another precision", "ReferenceLookup", "west", "east"),
         ("an oversized Observation strict control page", "StrictHandling", "west", "east"),
         ("code OR drops the second arm of a multi-coded inventory", "TokenAlternatives", "west", "east"),
@@ -76,6 +74,7 @@ internal sealed class ReferenceWitnessWorld
         ("Observation inventory cursor repeats at the row limit", "Inventory", "west", "none"),
         ("Observation inventory repeats a row", "Inventory", "west", "none"),
         ("Observation inventory page exceeds _count", "Inventory", "west", "none"),
+        ("Observation inventory continuation is not a searchset", "Inventory", "west", "none"),
         ("undecodable stored subject", "Inventory", "east", "none"),
     ];
 
@@ -177,7 +176,7 @@ internal sealed class ReferenceWitnessWorld
                 West.InventoryCursorRepeatsAt = 1;
                 break;
             case "Observation inventory cursor repeats at the row limit":
-                // An incomplete witness set, so stopping at the row limit would read as absence, not a contract failure.
+                // An incomplete witness set, so stopping at the row limit would read as a truncation bound, not a contract failure.
                 East.Observations.RemoveAll(o => o.Id == "e-rel");
                 AddFillerObservations(West);
                 West.InventoryCursorRepeatsAt = 64;
@@ -187,6 +186,9 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "Observation inventory page exceeds _count":
                 West.InventoryPagesOversize = true;
+                break;
+            case "Observation inventory continuation is not a searchset":
+                West.MalformsInventoryContinuations = true;
                 break;
             case "undecodable stored subject":
                 East.Observations.Add(new StoredObservation("e-bad", null, ["c-e-bad"], "2026-01-01T00:00:59Z") { RawSubject = "\"\\uD800\"" });
@@ -330,6 +332,9 @@ internal sealed class WitnessOwner
 
     /// <summary>Gets or sets whether the unfiltered Observation inventory's first page holds two rows despite <c>_count=1</c>.</summary>
     public bool InventoryPagesOversize { get; set; }
+
+    /// <summary>Gets or sets whether every redemption of the unfiltered Observation inventory answers a body that is not a searchset.</summary>
+    public bool MalformsInventoryContinuations { get; set; }
 
     /// <summary>Gets or sets whether metadata is the reduced Patient-only capture instead of the reference advertisement.</summary>
     public bool ReducedMetadata { get; set; }
@@ -572,6 +577,11 @@ internal sealed class WitnessOwner
             }
         }
 
+        if (continuation.Inventory && MalformsInventoryContinuations)
+        {
+            return ScriptedResponse.Json("{\"resourceType\":\"OperationOutcome\",\"issue\":[]}", beforeHead);
+        }
+
         return Page(null, continuation, beforeHead, changed: ReplayDiffers && continuation.Sorted && redemptions > 1);
     }
 
@@ -643,6 +653,9 @@ internal sealed record StoredPatient(string Id, string Family, string Given, str
     /// <summary>Gets an identifier value written into the body, or <see langword="null"/> for none.</summary>
     public string? Identifier { get; init; }
 
+    /// <summary>Gets free text written into the body, to make the resource as large as a test needs; <see langword="null"/> for none.</summary>
+    public string? Padding { get; init; }
+
     public bool Matches(string key, List<string> alternatives) => key switch
     {
         "_id" => alternatives.Contains(Id),
@@ -663,6 +676,7 @@ internal sealed record StoredPatient(string Id, string Family, string Given, str
 
         return $"{{\"resourceType\":\"Patient\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
             + (Identifier is null ? string.Empty : $"\"identifier\":[{{\"value\":{JsonSerializer.Serialize(Identifier)}}}],")
+            + (Padding is null ? string.Empty : $"\"text\":{{\"status\":\"generated\",\"div\":\"{Padding}\"}},")
             + $"\"name\":[{{\"family\":{JsonSerializer.Serialize(Family)},\"given\":[{JsonSerializer.Serialize(Given)}]}}]}}";
     }
 

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
+using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
@@ -118,11 +119,11 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// East's completed inventory holds a complete witness set, and west's inventory exhausts the byte budget: nothing read
-    /// settles absence, so the host stays cold and the warning names the exhausted owner and its peer.
+    /// West's witnesses come before its padding, so the prefix its byte budget let it read already holds a complete witness
+    /// set; the expected results cannot be derived from a prefix, so the host stays cold naming the cut owner and its peer.
     /// </summary>
     [Fact]
-    public async Task ABudgetExhaustedWithNoAbsenceProven_LeavesTheHostCold()
+    public async Task ABudgetExhaustedAfterACompleteWitnessSetWasRead_LeavesTheHostCold()
     {
         await using var rig = await LoggedRig.StartAsync();
         ExhaustTheBudgetOnWest(rig.World);
@@ -136,7 +137,8 @@ public sealed class PrototypeReferenceCommitTests
 
     /// <summary>
     /// East's inventory is row-capped and its read rows carry one code; west then exhausts the byte budget. East's unread tail
-    /// could still hold a qualifying code pair, so nothing proves absence: cold, naming the exhausted owner, not Patient-only.
+    /// could still hold a qualifying code pair, so nothing proves absence and no complete set was found: the Patient view with
+    /// a truncation warning, never the absence information.
     /// </summary>
     [Fact]
     public async Task ABudgetExhaustedByOnePeer_DoesNotLetAnotherOwnersTruncatedInventoryProveCodeAbsence()
@@ -155,17 +157,14 @@ public sealed class PrototypeReferenceCommitTests
 
         ExhaustTheBudgetOnWest(rig.World);
 
-        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
-
-        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
-        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
-        refused.Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+        ShouldKeepThePatientViewWithABudgetWarning(
+            rig, await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct), "shard east (k7q2) against shard west (p5w8); partial witnesses seen: yes");
     }
 
     /// <summary>
     /// East holds the shared Patient and another, y, with witnesses only for y; west's Patient inventory is row-capped before
     /// y, and west then exhausts the byte budget. East's missing witness for the shared Patient does not rule the pair out:
-    /// west's unread Patient tail could hold y. Cold, naming the exhausted owner, not Patient-only.
+    /// west's unread Patient tail could hold y. The Patient view with a truncation warning, never the absence information.
     /// </summary>
     [Fact]
     public async Task ABudgetExhaustedByAPeerWithATruncatedPatientInventory_DoesNotRuleThePairOut()
@@ -186,11 +185,90 @@ public sealed class PrototypeReferenceCommitTests
         west.AddPatient("y", "Yew", "Ida");
         ExhaustTheBudgetOnWest(rig.World);
 
+        ShouldKeepThePatientViewWithABudgetWarning(
+            rig, await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct), "shard west (p5w8) against shard east (k7q2); partial witnesses seen: yes");
+    }
+
+    /// <summary>
+    /// West's Patient inventory runs into the byte budget while east's, read in full, holds only the shared Patient and one
+    /// other: east alone proves no witness set can exist, so the Patient view is kept as proven absence, not as a bound.
+    /// </summary>
+    [Fact]
+    public async Task APatientBudgetRunOut_AfterACompletedSmallPatientInventory_IsProvenAbsence()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        rig.World.East.Patients.RemoveAll(p => p.Id == "ep3");
+        ExhaustThePatientBudgetOnWest(rig.World);
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing patient-alternatives", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
+    /// The same run out with east holding three Patients: nothing read proves the witnesses absent, so the Patient view is kept
+    /// with a warning that no witness set was found before the probe budget ran out.
+    /// </summary>
+    [Fact]
+    public async Task APatientBudgetRunOut_WithoutASmallPatientInventory_IsABoundNotAbsence()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        ExhaustThePatientBudgetOnWest(rig.World);
+
+        ShouldKeepThePatientViewWithABudgetWarning(
+            rig, await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct), "shard east (k7q2) against shard west (p5w8); partial witnesses seen: yes");
+    }
+
+    /// <summary>A credential outage while reading an inventory is not a bound: the host stays cold, naming the owner read.</summary>
+    [Fact]
+    public async Task ACredentialOutageDuringTheInventory_LeavesTheHostCold()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        int armed = 0;
+        rig.World.BeforeHead = (_, request) =>
+        {
+            if (request.Target == "/fhir/Observation?_count=1")
+            {
+                Interlocked.Exchange(ref armed, 1);
+            }
+
+            return null;
+        };
+        rig.Credentials.Acquire = _ => Volatile.Read(ref armed) == 1
+            ? throw new ShardCredentialException(ShardCredentialFailure.TokenUnavailable)
+            : ValueTask.FromResult(SyntheticCredentials.Token);
+
         (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
 
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
-        refused.Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+        refused.Message.ShouldContain("probe Inventory failed on shard east (k7q2)");
+        rig.Logs.Entries.ShouldNotContain(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Evidence replaced while the inventory is read leaves the host cold even when the run would keep the Patient view, and
+    /// the warning names the replaced owner and its pair.
+    /// </summary>
+    [Fact]
+    public async Task EvidenceReplacedDuringTheInventory_LeavesTheHostCold_AndIsLogged()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        rig.World.East.Observations.RemoveAll(o => o.Id == "e-rel");
+        int triggered = 0;
+        rig.World.BeforeHead = (_, request) => request.Target == "/fhir/Observation?_count=1" && Interlocked.Exchange(ref triggered, 1) == 0
+            ? _ => rig.RefreshAsync()
+            : null;
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        triggered.ShouldBe(1);
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe EvidenceReplaced failed on shard east (k7q2) against shard west (p5w8)");
     }
 
     /// <summary>
@@ -287,6 +365,27 @@ public sealed class PrototypeReferenceCommitTests
         }
     }
 
+    // West's Patient inventory outgrows the run's byte budget after its seeded Patients, the shared one first.
+    private static void ExhaustThePatientBudgetOnWest(ReferenceWitnessWorld world)
+    {
+        string padding = new('x', 600_000);
+        for (int i = 0; i < 60; i++)
+        {
+            world.West.Patients.Add(new StoredPatient($"pad-{i:00}", "Pad", "Pat", "2026-01-01T10:00:00Z") { Padding = padding });
+        }
+    }
+
+    // The Patient view alone, with the one warning a budget-cut inventory gives, and nothing reported as proven absence.
+    private static void ShouldKeepThePatientViewWithABudgetWarning(LoggedRig rig, PrototypeBackendAdmission? admission, string pair)
+    {
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain($"no witness set found before the probe budget ran out (truncated); {pair}");
+        logs.ShouldNotContain("no witnesses (complete inventory)", customMessage: logs);
+        logs.ShouldNotContain("admission refused", customMessage: logs);
+    }
+
     private sealed class LoggedRig : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = new();
@@ -301,7 +400,7 @@ public sealed class PrototypeReferenceCommitTests
             Owners.Override = World.Answer;
             ShardRegistry registry = ShardRegistry.Create(Owners.ShardOptions(), PrototypeBackendCatalog.Profiles);
             Router = PrototypeOwners.CreateRouter(
-                registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter, limits);
+                registry, Credentials, TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter, limits);
             _services = new ServiceCollection()
                 .AddSingleton(registry)
                 .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
@@ -314,6 +413,8 @@ public sealed class PrototypeReferenceCommitTests
         }
 
         public PrototypeOwners Owners { get; } = new();
+
+        public SyntheticCredentials Credentials { get; } = new();
 
         public ReferenceWitnessWorld World { get; }
 

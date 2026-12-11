@@ -321,9 +321,12 @@ public sealed class PrototypeCatalogReferencePathTests
         ShouldSendNoRelativeLookup(rig.Owners.West.Requests.Skip(westBefore));
     }
 
-    /// <summary>A Patient inventory truncated before any shared id holds no witness set: the Patient view, not a cold host.</summary>
+    /// <summary>
+    /// A Patient inventory row-capped before the shared id proves nothing absent: the Patient view, with a warning naming the
+    /// bound and the pair, never the "no witnesses" information an inventory read to its end would give.
+    /// </summary>
     [Fact]
-    public async Task APatientInventoryTruncatedBeforeTheSharedId_FallsBackToThePatientView()
+    public async Task APatientInventoryTruncatedBeforeTheSharedId_KeepsThePatientView_WithATruncationWarning()
     {
         await using var rig = new CatalogBackendRig();
         var world = new ReferenceWitnessWorld(rig.Owners.East, rig.Owners.West);
@@ -333,11 +336,86 @@ public sealed class PrototypeCatalogReferencePathTests
         using var logs = new CapturedLogs();
         using SearchHost host = await StartAdmittedAsync(rig, logs);
 
-        (await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal))).Level.ShouldBe(LogLevel.Information);
+        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+
+        fallback.Level.ShouldBe(LogLevel.Warning);
+        fallback.Message.ShouldContain("no witness set within the inventory bound (64 rows; truncated); shard west (p5w8) against shard east (k7q2); partial witnesses seen: no");
+        fallback.Message.ShouldNotContain("no witnesses (complete inventory)");
+        rig.Owners.West.Requests.ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), "no Observation is read for a pair whose prefixes share no Patient");
         foreach (string search in ReferencePathSearchTargets)
         {
             await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
         }
+    }
+
+    /// <summary>
+    /// West's witness Observations sit after the inventory's row bound: the prefix holds the shared Patient but no complete
+    /// witness set, so the Patient view is kept with a truncation warning that says partial witnesses were seen.
+    /// </summary>
+    [Fact]
+    public async Task AnObservationWitnessAfterTheRowBound_KeepsThePatientView_WithATruncationWarning()
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        List<StoredObservation> seeded = [.. world.West.Observations];
+        world.West.Observations.Clear();
+        ReferenceWitnessWorld.AddFillerObservations(world.West);
+        world.West.Observations.AddRange(seeded);
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+
+        fallback.Level.ShouldBe(LogLevel.Warning);
+        fallback.Message.ShouldContain("no witness set within the inventory bound (64 rows; truncated); shard west (p5w8) against shard east (k7q2); partial witnesses seen: yes");
+        (await host.GetAsync("/Patient?name=Orchid", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
+        foreach (string search in ReferencePathSearchTargets)
+        {
+            await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+        }
+    }
+
+    /// <summary>
+    /// A complete witness set sits inside west's prefix and the inventory continues past the row bound: the witnesses exist,
+    /// but what a lookup must return cannot be derived from a prefix, so the host stays cold rather than falling back.
+    /// </summary>
+    [Fact]
+    public async Task ACompleteWitnessSetInsideATruncatedPrefix_LeavesTheHostCold()
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        ReferenceWitnessWorld.AddFillerObservations(world.West);
+        using var logs = new CapturedLogs();
+        using SearchHost host = rig.Start(setup => setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs));
+
+        (string Category, LogLevel Level, string Message) refusal = await logs.WaitForAsync(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
+
+        refusal.Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+        logs.Entries.ShouldNotContain(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+        await ShouldStayColdAsync(host);
+    }
+
+    /// <summary>
+    /// An owner's codings outgrow the bounded code-pair search and nothing read proves the witnesses absent: no witness set was
+    /// found before the probe budget ran out, so the Patient view is kept with a truncation warning, not a cold host.
+    /// </summary>
+    [Theory]
+    [InlineData("an inventory with more codings than the witness search reads", "east", "west")]
+    [InlineData("an inventory with more codings than the witness search reads on the second owner", "west", "east")]
+    public async Task CodingsBeyondTheSearchBound_KeepThePatientView_WithABudgetWarning(string mutation, string owner, string other)
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.Break(mutation);
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+
+        fallback.Level.ShouldBe(LogLevel.Warning);
+        fallback.Message.ShouldContain($"no witness set found before the probe budget ran out (truncated); shard {owner} ({Alias(owner)}) against shard {other} ({Alias(other)}); partial witnesses seen: yes");
+        logs.Entries.ShouldNotContain(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, ReferencePathSearchTargets[0]);
     }
 
     [Fact]

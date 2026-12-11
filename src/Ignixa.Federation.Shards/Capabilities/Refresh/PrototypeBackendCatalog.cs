@@ -37,10 +37,20 @@ public static class PrototypeBackendCatalog
         new EventId(2, "ReferencePathsNotCandidates"),
         "Prototype catalog admitted the Patient view without Observation reference paths: {Reason}.");
 
-    private static readonly Action<ILogger, string, string, string, string, string, Exception?> LogIncomplete = LoggerMessage.Define<string, string, string, string, string>(
+    private static readonly Action<ILogger, string, string, string, string, string, Exception?> LogNoWitnesses = LoggerMessage.Define<string, string, string, string, string>(
         LogLevel.Information,
-        new EventId(3, "ReferenceWitnessesIncomplete"),
-        "Prototype catalog admitted the Patient view without Observation reference paths: shard {Shard} ({Alias}) has no complete witness set against shard {Other} ({OtherAlias}); missing {Missing}.");
+        new EventId(3, "ReferenceWitnessesAbsent"),
+        "Prototype catalog admitted the Patient view without Observation reference paths: no witnesses (complete inventory); shard {Shard} ({Alias}) has no complete witness set against shard {Other} ({OtherAlias}); missing {Missing}.");
+
+    private static readonly Action<ILogger, int, string, string, string, string, string, Exception?> LogNotWithinRowBound = LoggerMessage.Define<int, string, string, string, string, string>(
+        LogLevel.Warning,
+        new EventId(5, "ReferenceWitnessesNotWithinRowBound"),
+        "Prototype catalog admitted the Patient view without Observation reference paths: no witness set within the inventory bound ({Rows} rows; truncated); shard {Shard} ({Alias}) against shard {Other} ({OtherAlias}); partial witnesses seen: {Partial}.");
+
+    private static readonly Action<ILogger, string, string, string, string, string, Exception?> LogNotWithinBudget = LoggerMessage.Define<string, string, string, string, string>(
+        LogLevel.Warning,
+        new EventId(6, "ReferenceWitnessesNotWithinBudget"),
+        "Prototype catalog admitted the Patient view without Observation reference paths: no witness set found before the probe budget ran out (truncated); shard {Shard} ({Alias}) against shard {Other} ({OtherAlias}); partial witnesses seen: {Partial}.");
 
     private static readonly Pinned Ignixa = new(
         new BackendProfile("Ignixa-src-2f07ac88", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
@@ -77,9 +87,11 @@ public static class PrototypeBackendCatalog
     /// <para>Past that Patient view, the <c>Observation.subject:Patient</c> reference paths are certified only from live
     /// witnesses. When every shard advertises the Observation reference search and the bounded inventory finds a complete
     /// witness set for every pair of owners, the witness probes must all pass or the result is <see langword="null"/>; the
-    /// refusal is logged with the step and the owners, never a value. Without such a set (no advertised search, no shared
-    /// Patient id, or an incomplete witness set) the admission is the Patient view alone, logged with the pair and the
-    /// missing witness kind where there is one.</para>
+    /// refusal is logged with the step and the owners, never a value. Without such a set the admission is the Patient view
+    /// alone: logged as information with the pair and the missing witness kind when inventories read to their end prove the
+    /// witnesses absent (or no shard advertises the search), and as a warning naming the pair and the bound when the
+    /// inventory reached its row bound or the probe budget first, since a truncated prefix proves nothing absent. A contract
+    /// failure while reading the inventory, or evidence replaced meanwhile, is <see langword="null"/>.</para>
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
@@ -145,15 +157,18 @@ public static class PrototypeBackendCatalog
             case ReferenceCertificationOutcome.NoCandidates none:
                 LogPatientOnly(refresher.AdmissionLog, none.Reason, null);
                 break;
-            case ReferenceCertificationOutcome.IncompleteWitnesses incomplete:
-                LogIncomplete(
+            case ReferenceCertificationOutcome.NoWitnesses absent:
+                LogNoWitnesses(
                     refresher.AdmissionLog,
-                    incomplete.Owner.Id.Value,
-                    incomplete.Owner.Alias.Value,
-                    incomplete.Other.Id.Value,
-                    incomplete.Other.Alias.Value,
-                    incomplete.Missing,
+                    absent.Owner.Id.Value,
+                    absent.Owner.Alias.Value,
+                    absent.Other.Id.Value,
+                    absent.Other.Alias.Value,
+                    absent.Missing,
                     null);
+                break;
+            case ReferenceCertificationOutcome.NotWithinBound bound:
+                LogBound(refresher.AdmissionLog, bound);
                 break;
             case ReferenceCertificationOutcome.Refused refused:
                 LogRefusal(refresher.AdmissionLog, refused);
@@ -172,15 +187,39 @@ public static class PrototypeBackendCatalog
             return admission;
         }
 
-        if (reference is ReferenceCertificationOutcome.Certified { Partners: var partners }
-            && shards.FirstOrDefault(s => !ReferenceEquals(refresher.EvidenceFor(s.Descriptor), s.Evidence)) is { } replaced)
+        // Evidence replaced while the run read or probed leaves the host cold whatever the run concluded, and says so.
+        if (shards.FirstOrDefault(s => !ReferenceEquals(refresher.EvidenceFor(s.Descriptor), s.Evidence)) is { } replaced)
         {
             LogRefusal(
                 refresher.AdmissionLog,
-                new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, replaced.Descriptor, partners.GetValueOrDefault(replaced.Descriptor.Id)));
+                new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, replaced.Descriptor, PartnerOf(reference, replaced.Descriptor)));
         }
 
         return null;
+    }
+
+    // The owner a refusal about shard names beside it: its witness partner, or the other owner of the pair the run reported.
+    private static ShardDescriptor? PartnerOf(ReferenceCertificationOutcome reference, ShardDescriptor shard) => reference switch
+    {
+        ReferenceCertificationOutcome.Certified certified => certified.Partners.GetValueOrDefault(shard.Id),
+        ReferenceCertificationOutcome.NoWitnesses absent => absent.Owner == shard ? absent.Other : absent.Owner,
+        ReferenceCertificationOutcome.NotWithinBound bound => bound.Owner == shard ? bound.Other : bound.Owner,
+        _ => null,
+    };
+
+    // A truncated inventory is never reported as absence: the warning names the bound that cut the read and the pair.
+    private static void LogBound(ILogger logger, ReferenceCertificationOutcome.NotWithinBound bound)
+    {
+        string partial = bound.PartialWitnesses ? "yes" : "no";
+        if (bound.Bound == InventoryEnd.RowCap)
+        {
+            LogNotWithinRowBound(
+                logger, ReferenceProbeBudget.MaxRowsPerSearch, bound.Owner.Id.Value, bound.Owner.Alias.Value, bound.Other.Id.Value, bound.Other.Alias.Value, partial, null);
+        }
+        else
+        {
+            LogNotWithinBudget(logger, bound.Owner.Id.Value, bound.Owner.Alias.Value, bound.Other.Id.Value, bound.Other.Alias.Value, partial, null);
+        }
     }
 
     /// <summary>The count dialect each shard's pinned profile answers, for every shard of <paramref name="shards"/>.</summary>
