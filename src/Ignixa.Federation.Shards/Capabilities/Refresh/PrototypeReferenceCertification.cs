@@ -23,13 +23,16 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// own side and foreign alike, and never a relative reference.
 /// </summary>
 /// <remarks>
-/// <para><b>Candidates.</b> Without an advertised reference search on every shard, or without a Patient id two owners
-/// both hold within a bounded inventory, there is nothing to prove and the outcome is
-/// <see cref="ReferenceCertificationOutcome.NoCandidates"/>. Once such an id exists, every later step must pass, or the outcome
-/// is <see cref="ReferenceCertificationOutcome.Refused"/>: a missing, ambiguous, over-matching or unfinished witness is never
-/// a narrower success.</para>
+/// <para><b>Candidates.</b> A candidate exists only when the bounded inventory finds a complete witness set for every pair of
+/// owners, in both directions. Without an advertised reference search on every shard or a Patient id two owners hold, the
+/// outcome is <see cref="ReferenceCertificationOutcome.NoCandidates"/>; with a shared id but an incomplete set it is
+/// <see cref="ReferenceCertificationOutcome.IncompleteWitnesses"/>. Both mean absence and keep the Patient view. Once every
+/// set is complete, every later step must pass, or the outcome is <see cref="ReferenceCertificationOutcome.Refused"/>: an
+/// over-matching, missed, unfinished or budget-exhausted verification is never a narrower success. A malformed inventory
+/// page or a repeated cursor is a contract failure and refuses too; it is not absence.</para>
 /// <para><b>Witnesses.</b> For each pair of owners, the first shared Patient id (ordinal) for which each owner stores one
-/// Observation per spelling (relative, its own absolute URL, the other owner's absolute URL) and one unrelated control.
+/// Observation per spelling (relative, its own absolute URL, the other owner's absolute URL), an unrelated control, two
+/// distinct codes, two further Patients and a named shared Patient, and whose cross-owner Observation id is unique.
 /// What a lookup must return is derived from the stored <c>subject.reference</c> of the complete Observation inventory, not
 /// from any subject search; every lookup is then exhausted page by page and must return exactly that set.</para>
 /// <para><b>Exercised exactly as served.</b> The view this run certifies is built first, and the lookups, include fetches
@@ -257,6 +260,53 @@ internal sealed class PrototypeReferenceCertification
             return new ReferenceCertificationOutcome.NoCandidates("no Patient id is held by two shards within the bounded inventory");
         }
 
+        // The Observation inventory comes before any Observation probe: only a complete witness set makes a candidate. A
+        // truncated inventory is absence when it holds no complete set; a malformed one is a contract failure.
+        var complete = new Dictionary<ShardId, bool>();
+        foreach (ShardDescriptor shard in Shards)
+        {
+            Enter(ReferenceProbe.Inventory, shard);
+            (List<ShardEntry> rows, bool finished) = await EnumerateAsync(new ShardSearchRequest(shard.Id, ObservationType, [], 1, ShardSearchMethod.Get)).ConfigureAwait(false);
+            _observations[shard.Id] = [.. rows.Select(Row.Read)];
+            complete[shard.Id] = finished;
+        }
+
+        var witnesses = new List<(Witness A, Witness B)>();
+        foreach ((ShardDescriptor a, ShardDescriptor b, string[] ids) in collisions)
+        {
+            (ShardDescriptor Owner, ShardDescriptor Other, string Missing) incomplete = (a, b, "shared-patient");
+            (Witness A, Witness B)? found = null;
+            foreach (string id in ids)
+            {
+                (Witness? wa, string? missingA) = FindWitness(a, b, id);
+                (Witness? wb, string? missingB) = FindWitness(b, a, id);
+                if (wa is not null && wb is not null)
+                {
+                    found = (wa, wb);
+                    break;
+                }
+
+                if (incomplete.Missing == "shared-patient")
+                {
+                    incomplete = missingA is not null ? (a, b, missingA) : (b, a, missingB!);
+                }
+            }
+
+            if (found is not { } pair)
+            {
+                return new ReferenceCertificationOutcome.IncompleteWitnesses(incomplete.Owner, incomplete.Other, incomplete.Missing);
+            }
+
+            witnesses.Add(pair);
+        }
+
+        // From here a complete witness set exists, so every failure refuses the whole admission.
+        if (Shards.FirstOrDefault(shard => !complete[shard.Id]) is { } truncated)
+        {
+            Enter(ReferenceProbe.Budget, truncated);
+            return Refuse(ReferenceProbe.Budget);
+        }
+
         if (Shards.FirstOrDefault(shard => shard.CanonicalLinkBaseAliases.Count > 0) is { } aliased)
         {
             Enter(ReferenceProbe.Aliases, aliased);
@@ -269,27 +319,6 @@ internal sealed class PrototypeReferenceCertification
             {
                 return refused;
             }
-
-            Enter(ReferenceProbe.Inventory, shard);
-            (List<ShardEntry> rows, bool complete) = await EnumerateAsync(new ShardSearchRequest(shard.Id, ObservationType, [], 1, ShardSearchMethod.Get)).ConfigureAwait(false);
-            if (!complete)
-            {
-                return Refuse(ReferenceProbe.Budget);
-            }
-
-            _observations[shard.Id] = [.. rows.Select(Row.Read)];
-        }
-
-        var witnesses = new List<(Witness A, Witness B)>();
-        foreach ((ShardDescriptor a, ShardDescriptor b, string[] ids) in collisions)
-        {
-            Enter(ReferenceProbe.MissingWitness, a, b);
-            if (ids.Select(id => (A: FindWitness(a, b, id), B: FindWitness(b, a, id))).FirstOrDefault(pair => pair.A is not null && pair.B is not null) is not ({ } wa, { } wb))
-            {
-                return Refuse(ReferenceProbe.MissingWitness);
-            }
-
-            witnesses.Add((wa, wb));
         }
 
         // The lookups come first: every operation probe after them relies on what they prove.
@@ -340,12 +369,12 @@ internal sealed class PrototypeReferenceCertification
         return null;
     }
 
-    // The witness set on owner around a Patient id the other owner also holds, or null when any piece is missing.
-    private Witness? FindWitness(ShardDescriptor owner, ShardDescriptor other, string id)
+    // The witness set on owner around a Patient id the other owner also holds, or the first kind of witness that is missing.
+    private (Witness? Witness, string? Missing) FindWitness(ShardDescriptor owner, ShardDescriptor other, string id)
     {
         if (!ResourceId.TryParse(id, out ResourceId? parsed))
         {
-            return null;
+            return (null, "shared-patient");
         }
 
         List<Row> observations = _observations[owner.Id];
@@ -356,24 +385,25 @@ internal sealed class PrototypeReferenceCertification
         Row? foreignAbsolute = observations.FirstOrDefault(r => r.Subject == Registry.FullUrl(foreign));
         Row? control = observations.FirstOrDefault(r => Meaning(owner, r) is not { } meant || (meant != own && meant != foreign));
 
-        // The token OR arms: two Observation codes that differ, and a second and third Patient on this owner.
+        // The token OR arms are two Observation codes that differ and a second and third Patient on this owner; the reverse-chain
+        // terminal must select the cross-owner witness alone, so its id must be unique on every owner.
         Row[] patients = [.. _patients[owner.Id].Where(r => r.Id != id)];
-        if (relative is null || ownAbsolute is null || foreignAbsolute is null || control is null || patients.Length < 2
-            || relative.Codes.FirstOrDefault() is not { } relativeCode || foreignAbsolute.Codes.FirstOrDefault() is not { } foreignCode
-            || relativeCode == foreignCode
-            || observations.All(r => r.Codes.Contains(relativeCode) || r.Codes.Contains(foreignCode))
-            || _patients[owner.Id].First(r => r.Id == id).Name is not { } name)
-        {
-            return null;
-        }
-
-        // The reverse-chain terminal must select the cross-owner witness alone, on every owner.
-        if (_observations.Values.Sum(rows => rows.Count(r => r.Id == foreignAbsolute.Id)) != 1)
-        {
-            return null;
-        }
-
-        return new Witness(owner, other, parsed, relative, ownAbsolute, foreignAbsolute, relativeCode, foreignCode, patients[0].Id, name);
+        string? relativeCode = relative?.Codes.FirstOrDefault();
+        string? foreignCode = foreignAbsolute?.Codes.FirstOrDefault();
+        string? missing = relative is null ? "relative"
+            : ownAbsolute is null ? "own-absolute"
+            : foreignAbsolute is null ? "foreign-absolute"
+            : control is null ? "negative-control"
+            : patients.Length < 2 ? "patient-alternatives"
+            : relativeCode is null || foreignCode is null || relativeCode == foreignCode
+                || observations.All(r => r.Codes.Contains(relativeCode!) || r.Codes.Contains(foreignCode!)) ? "distinct-codes"
+            : _patients[owner.Id].First(r => r.Id == id).Name is null ? "patient-name"
+            : _observations.Values.Sum(rows => rows.Count(r => r.Id == foreignAbsolute!.Id)) != 1 ? "unique-cross-owner-observation"
+            : null;
+        return missing is not null
+            ? (null, missing)
+            : (new Witness(owner, other, parsed, relative!, ownAbsolute!, foreignAbsolute!, relativeCode!, foreignCode!, patients[0].Id,
+                _patients[owner.Id].First(r => r.Id == id).Name!), null);
     }
 
     // Which Patient a stored reference names when it is stored on owner: relative names owner's, an absolute URL under a
@@ -495,7 +525,6 @@ internal sealed class PrototypeReferenceCertification
         if (!named.Contains(Key(w.Owner, PatientType, w.Id))
             || Shards.All(shard => _patients[shard.Id].All(r => named.Contains(r.Entry.Key))))
         {
-            Enter(ReferenceProbe.MissingWitness, w.Owner, w.Other);
             return false;
         }
 

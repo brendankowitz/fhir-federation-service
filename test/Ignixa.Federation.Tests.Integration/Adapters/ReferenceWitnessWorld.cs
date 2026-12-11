@@ -92,21 +92,24 @@ internal sealed class ReferenceWitnessWorld
             case "Observation replay changes":
                 West.ReplayDiffers = true;
                 break;
-            case "missing witness":
-                East.Observations.RemoveAll(o => o.Id == "e-rel");
-                break;
-            case "budget exhausted":
-                West.EndlessObservations = true;
+            case "budget exhausted during verification":
+                West.EndlessReferenceLookups = true;
                 break;
             case "count dialect not verified":
                 East.MiscountsTotals = true;
+                break;
+            case "Observation inventory cursor cycles":
+                West.CyclesObservationInventory = true;
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(mutation), mutation, "Unknown mutation.");
         }
     }
 
-    /// <summary>Each mutation <see cref="Break"/> applies, the probe that must refuse it, and the owners it names.</summary>
+    /// <summary>
+    /// Each mutation <see cref="Break"/> applies to a complete witness set, the probe that must refuse it, and the owners it
+    /// names. Every one leaves the host cold; an incomplete witness set is not a mutation but the Patient-only fallback.
+    /// </summary>
     public static IEnumerable<(string Mutation, string Probe, string Owner, string Other)> Mutations =>
     [
         ("own absolute leaks a foreign spelling", "ReferenceLookup", "west", "east"),
@@ -114,9 +117,9 @@ internal sealed class ReferenceWitnessWorld
         ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
         ("Observation strict probe answered 200", "StrictHandling", "east", "none"),
         ("Observation replay changes", "LastUpdatedReplay", "west", "none"),
-        ("missing witness", "MissingWitness", "east", "west"),
-        ("budget exhausted", "Budget", "west", "none"),
+        ("budget exhausted during verification", "Budget", "west", "east"),
         ("count dialect not verified", "CountDialect", "east", "west"),
+        ("Observation inventory cursor cycles", "Inventory", "west", "none"),
     ];
 
     private static void SeedObservations(WitnessOwner owner, WitnessOwner other, string prefix)
@@ -172,8 +175,11 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether an exact count is answered one too high.</summary>
     public bool MiscountsTotals { get; set; }
 
-    /// <summary>Gets or sets whether an unfiltered Observation search never ends.</summary>
-    public bool EndlessObservations { get; set; }
+    /// <summary>Gets or sets whether an Observation search by <c>subject</c> never ends (the inventory still does).</summary>
+    public bool EndlessReferenceLookups { get; set; }
+
+    /// <summary>Gets or sets whether the unfiltered Observation inventory's <c>next</c> cursor repeats itself.</summary>
+    public bool CyclesObservationInventory { get; set; }
 
     /// <summary>Gets or sets whether metadata is the reduced Patient-only capture instead of the reference advertisement.</summary>
     public bool ReducedMetadata { get; set; }
@@ -299,7 +305,7 @@ internal sealed class WitnessOwner
 
         string self = BaseUrl + target["/fhir".Length..];
         List<string> rows;
-        bool endless = type == "Observation" && EndlessObservations && filters.Count == 0 && pageSize > 0;
+        bool endless = type == "Observation" && EndlessReferenceLookups && filters.Any(f => f.Key == "subject") && pageSize > 0;
         if (type == "Patient")
         {
             IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
@@ -319,7 +325,8 @@ internal sealed class WitnessOwner
             return ScriptedResponse.Json(Searchsets.Page(self, null, total), beforeHead);
         }
 
-        return Page(self, new Continuation(type, rows, 0, pageSize, sorted && type == "Observation", endless), beforeHead);
+        bool cycles = type == "Observation" && CyclesObservationInventory && filters.Count == 0 && !sorted;
+        return Page(self, new Continuation(type, rows, 0, pageSize, sorted && type == "Observation", endless, cycles), beforeHead);
     }
 
     private bool Matches(StoredObservation observation, string key, string value)
@@ -396,8 +403,11 @@ internal sealed class WitnessOwner
         {
             lock (_gate)
             {
-                string token = $"{Name}{++_nextToken}";
-                _continuations[token] = continuation with { Offset = continuation.Offset + continuation.PageSize, Redemptions = 0 };
+                // A cycling inventory hands out the same cursor again from the page it names.
+                string token = continuation.Cycles ? $"{Name}-cycle" : $"{Name}{++_nextToken}";
+                _continuations[token] = continuation.Cycles
+                    ? continuation with { Redemptions = 0 }
+                    : continuation with { Offset = continuation.Offset + continuation.PageSize, Redemptions = 0 };
                 next = $"{BaseUrl}/{continuation.Type}?ct={token}";
             }
         }
@@ -405,7 +415,7 @@ internal sealed class WitnessOwner
         return ScriptedResponse.Json(Searchsets.Page(self, next, null, [.. page]), beforeHead);
     }
 
-    private sealed record Continuation(string Type, List<string> Rows, int Offset, int PageSize, bool Sorted, bool Endless)
+    private sealed record Continuation(string Type, List<string> Rows, int Offset, int PageSize, bool Sorted, bool Endless, bool Cycles)
     {
         public int Redemptions { get; set; }
     }

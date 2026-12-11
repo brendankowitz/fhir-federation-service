@@ -18,13 +18,15 @@ public sealed class PrototypeCatalogReferencePathTests
     private static readonly string[] EastObservations = ["e-rel", "e-own", "e-for", "e-ctl"];
     private static readonly string[] WestObservations = ["w-rel", "w-own", "w-for", "w-ctl"];
 
-    public static TheoryData<string> ReferencePathSearches => new()
-    {
+    private static readonly string[] ReferencePathSearchTargets =
+    [
         "/Observation?_include=Observation:subject:Patient",
         "/Patient?_revinclude=Observation:subject",
         "/Observation?subject:Patient.name=Orchid",
         "/Patient?_has:Observation:subject:code=oracle-code",
-    };
+    ];
+
+    public static TheoryData<string> ReferencePathSearches => [.. ReferencePathSearchTargets];
 
     /// <summary>Counts and totals stay uncertified on the admitted host: no exact-count shape is proven.</summary>
     public static TheoryData<string> CountSearches => new()
@@ -95,6 +97,66 @@ public sealed class PrototypeCatalogReferencePathTests
         SearchResult name = await host.GetAsync("/Patient?name=Orchid", host.Token());
         name.StatusCode.ShouldBe(HttpStatusCode.OK);
         (await ReadAllAsync(host, "/Patient?name=Orchid")).Select(e => e.FullUrl).ShouldBe([rig.Owners.East.BaseUrl + "/Patient/shared"]);
+    }
+
+    /// <summary>
+    /// The native collision seeds' shape: both owners hold <c>Patient/dup</c>, east stores only a relative reference to it and
+    /// west a relative and an absolute one to east's. The witness set is incomplete, so there is no candidate: the host admits
+    /// exactly the Patient view, logs which witness is missing, and the walkthrough pages while reference searches stay refused.
+    /// </summary>
+    [Fact]
+    public async Task ACollisionSeedShapedTenant_AdmitsThePatientView_AndLogsTheMissingWitness()
+    {
+        await using var rig = new CatalogBackendRig();
+        var world = new ReferenceWitnessWorld(rig.Owners.East, rig.Owners.West);
+        world.East.AddPatient("dup", ReferenceWitnessWorld.SharedFamily, "Ana");
+        world.West.AddPatient("dup", ReferenceWitnessWorld.SharedFamily, "Bo");
+        world.East.AddPatient("e2", "Birch", "Cy");
+        world.West.AddPatient("w2", "Dune", "Ed");
+        world.East.AddObservation("obs-dup", "Patient/dup", "c-dup");
+        world.West.AddObservation("obs-dup", "Patient/dup", "c-dup");
+        world.West.AddObservation("obs-xref", rig.Owners.East.BaseUrl + "/Patient/dup", "c-xref");
+        rig.Owners.Override = world.Answer;
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+
+        fallback.Level.ShouldBe(LogLevel.Information);
+        fallback.Message.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing own-absolute");
+        fallback.Message.ShouldNotContain("dup");
+        logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning && e.Category.Contains("PrototypeBackendCatalog", StringComparison.Ordinal));
+        SearchResult first = await host.GetAsync("/Patient?name=Orchid&_count=1", host.Token());
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        first.Entries.ShouldHaveSingleItem();
+        first.Link("next").ShouldNotBeNull();
+        (await ReadAllAsync(host, "/Patient?name=Orchid&_count=1")).Select(e => e.FullUrl).ShouldBe(
+            [rig.Owners.East.BaseUrl + "/Patient/dup", rig.Owners.West.BaseUrl + "/Patient/dup"], ignoreOrder: true);
+        foreach (string search in ReferencePathSearchTargets)
+        {
+            await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+        }
+    }
+
+    /// <summary>A witness set missing one spelling is not a failed probe: the Patient view is admitted, not a cold host.</summary>
+    [Fact]
+    public async Task AMissingWitness_FallsBackToThePatientView_NotAColdHost()
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.East.Observations.RemoveAll(o => o.Id == "e-rel");
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+
+        fallback.Level.ShouldBe(LogLevel.Information);
+        fallback.Message.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing relative");
+        (await host.GetAsync("/Patient?name=Orchid", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
+        foreach (string search in ReferencePathSearchTargets)
+        {
+            await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+        }
     }
 
     [Fact]
@@ -252,10 +314,16 @@ public sealed class PrototypeCatalogReferencePathTests
     }
 
     // The witnessed admission makes about a hundred owner exchanges, so under a loaded parallel suite it can outlast the
-    // host's default readiness wait; this waits longer, for readiness only.
-    private static async Task<SearchHost> StartAdmittedAsync(CatalogBackendRig rig)
+    // host's default readiness wait; this waits longer, for readiness only. Logs, when given, capture the host's entries.
+    private static async Task<SearchHost> StartAdmittedAsync(CatalogBackendRig rig, CapturedLogs? logs = null)
     {
-        SearchHost? host = rig.Start();
+        SearchHost? host = rig.Start(setup =>
+        {
+            if (logs is not null)
+            {
+                setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs);
+            }
+        });
         try
         {
             using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);

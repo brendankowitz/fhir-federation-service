@@ -37,6 +37,11 @@ public static class PrototypeBackendCatalog
         new EventId(2, "ReferencePathsNotCandidates"),
         "Prototype catalog admitted the Patient view without Observation reference paths: {Reason}.");
 
+    private static readonly Action<ILogger, string, string, string, string, string, Exception?> LogIncomplete = LoggerMessage.Define<string, string, string, string, string>(
+        LogLevel.Information,
+        new EventId(3, "ReferenceWitnessesIncomplete"),
+        "Prototype catalog admitted the Patient view without Observation reference paths: shard {Shard} ({Alias}) has no complete witness set against shard {Other} ({OtherAlias}); missing {Missing}.");
+
     private static readonly Pinned Ignixa = new(
         new BackendProfile("Ignixa-src-2f07ac88", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
         SoftwareIdentityPolicy.Exact(
@@ -70,9 +75,11 @@ public static class PrototypeBackendCatalog
     /// the three selected codes (<c>_id</c>, <c>given</c>, <c>name</c>), fails the strict or <c>_lastUpdated</c>-replay
     /// probe, or had its evidence replaced meanwhile.</para>
     /// <para>Past that Patient view, the <c>Observation.subject:Patient</c> reference paths are certified only from live
-    /// witnesses. When every shard advertises the Observation reference search and two owners hold the same Patient id, the
-    /// witness probes must all pass or the result is <see langword="null"/>; the refusal is logged with the step and the
-    /// owners, never a value. Without such candidates the admission is the Patient view alone.</para>
+    /// witnesses. When every shard advertises the Observation reference search and the bounded inventory finds a complete
+    /// witness set for every pair of owners, the witness probes must all pass or the result is <see langword="null"/>; the
+    /// refusal is logged with the step and the owners, never a value. Without such a set (no advertised search, no shared
+    /// Patient id, or an incomplete witness set) the admission is the Patient view alone, logged with the pair and the
+    /// missing witness kind where there is one.</para>
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled.</exception>
@@ -137,6 +144,16 @@ public static class PrototypeBackendCatalog
                 break;
             case ReferenceCertificationOutcome.NoCandidates none:
                 LogPatientOnly(refresher.AdmissionLog, none.Reason, null);
+                break;
+            case ReferenceCertificationOutcome.IncompleteWitnesses incomplete:
+                LogIncomplete(
+                    refresher.AdmissionLog,
+                    incomplete.Owner.Id.Value,
+                    incomplete.Owner.Alias.Value,
+                    incomplete.Other.Id.Value,
+                    incomplete.Other.Alias.Value,
+                    incomplete.Missing,
+                    null);
                 break;
             case ReferenceCertificationOutcome.Refused refused:
                 Log(refresher.AdmissionLog, refused);
