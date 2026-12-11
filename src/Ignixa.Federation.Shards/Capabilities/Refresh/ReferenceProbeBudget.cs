@@ -37,19 +37,16 @@ internal sealed class ReferenceProbeBudget(int maxSends, long maxBytes, int maxR
     public static ReferenceProbeBudget ForOneRun() => new(MaxSends, MaxBytes, MaxRows);
 
     /// <summary>
-    /// Whether <paramref name="exception"/> is this run running out: a ceiling exhausted anywhere in its chain, or the run's
-    /// elapsed token <paramref name="elapsed"/> cancelled. The caller decides first whether its own cancellation applies.
+    /// Whether <paramref name="exception"/> is this run running out: a ceiling exhausted anywhere in its chain, or an
+    /// exchange cancelled once the run's elapsed token <paramref name="elapsed"/> has passed its deadline. Any other failure,
+    /// such as a contract violation, stays itself even after the deadline. The caller decides first whether its own
+    /// cancellation applies.
     /// </summary>
     public static bool IsExhaustion(Exception exception, CancellationToken elapsed)
     {
-        if (elapsed.IsCancellationRequested)
-        {
-            return true;
-        }
-
         for (Exception? current = exception; current is not null; current = current.InnerException)
         {
-            if (current is FetchBudgetExhaustedException)
+            if (current is FetchBudgetExhaustedException || (current is OperationCanceledException && elapsed.IsCancellationRequested))
             {
                 return true;
             }

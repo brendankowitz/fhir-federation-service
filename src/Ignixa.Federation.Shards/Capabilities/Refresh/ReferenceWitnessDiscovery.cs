@@ -210,9 +210,11 @@ internal sealed class ReferenceWitnessDiscovery(
             step.Enter(ReferenceProbe.Inventory, shard);
             try
             {
-                (List<ShardEntry> rows, bool complete) = await client.ReadAllAsync(
-                    new ShardSearchRequest(shard.Id, type, [], 1, ShardSearchMethod.Get), token).ConfigureAwait(false);
-                inventories[shard.Id] = new ShardInventory([.. rows.Select(ReferenceRow.Read)], complete);
+                // Each row is decoded as it arrives: an undecodable row breaks the contract even if the read later runs out.
+                var rows = new List<ReferenceRow>();
+                (_, bool complete) = await client.ReadAllAsync(
+                    new ShardSearchRequest(shard.Id, type, [], 1, ShardSearchMethod.Get), entry => rows.Add(ReferenceRow.Read(entry)), token).ConfigureAwait(false);
+                inventories[shard.Id] = new ShardInventory(rows, complete);
             }
             catch (Exception exception) when (!caller.IsCancellationRequested && ReferenceProbeBudget.IsExhaustion(exception, token))
             {

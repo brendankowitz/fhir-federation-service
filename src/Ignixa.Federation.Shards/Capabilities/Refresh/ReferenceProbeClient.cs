@@ -27,9 +27,14 @@ internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferencePr
     /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows. A row of another shard or type, a repeated row or a repeated
     /// cursor breaks the contract, and is checked before completion or truncation is decided.
     /// </summary>
+    /// <param name="request">The first request.</param>
+    /// <param name="accept">Sees each row as its page arrives, after the contract checks, so a row it rejects fails the read
+    /// before any later page is requested; <see langword="null"/> accepts every row.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The rows, and whether the search ended within the ceiling; <c>false</c> when more pages remain past it.</returns>
     /// <exception cref="ShardFailureException">The shard broke the search contract.</exception>
-    public async Task<(List<ShardEntry> Rows, bool Complete)> ReadAllAsync(ShardSearchRequest request, CancellationToken cancellationToken)
+    public async Task<(List<ShardEntry> Rows, bool Complete)> ReadAllAsync(
+        ShardSearchRequest request, Action<ShardEntry>? accept, CancellationToken cancellationToken)
     {
         ShardDescriptor shard = Owner(request.Shard);
         var first = new ShardSearchRequest(request.Shard, request.Type, request.Parameters, Math.Min(request.PageSize, shard.Profile.MaxCount), request.Method);
@@ -46,6 +51,7 @@ internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferencePr
                     throw new ShardFailureException(shard.Id, ShardFailureReason.ContractViolation, null);
                 }
 
+                accept?.Invoke(entry);
                 rows.Add(entry);
             }
 
@@ -72,7 +78,7 @@ internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferencePr
     /// <exception cref="FetchBudgetExhaustedException">The search has more rows than the ceiling.</exception>
     public async Task<List<ShardEntry>> ExhaustAsync(ShardSearchRequest request, CancellationToken cancellationToken)
     {
-        (List<ShardEntry> rows, bool complete) = await ReadAllAsync(request, cancellationToken).ConfigureAwait(false);
+        (List<ShardEntry> rows, bool complete) = await ReadAllAsync(request, accept: null, cancellationToken).ConfigureAwait(false);
         return complete ? rows : throw new FetchBudgetExhaustedException();
     }
 

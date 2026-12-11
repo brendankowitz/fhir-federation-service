@@ -194,6 +194,24 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// West's first Observation cannot be decoded and its inventory then exhausts the byte budget: the row is checked as it
+    /// arrives, so the contract failure refuses the run rather than being discarded with the unfinished read.
+    /// </summary>
+    [Fact]
+    public async Task AnUndecodableRowReadBeforeTheBudgetRunsOut_IsAContractFailure()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        rig.World.West.Observations.Insert(0, new StoredObservation("w-bad", null, ["c-w-bad"], "2026-01-01T00:00:01Z") { RawSubject = "\"\\uD800\"" });
+        ExhaustTheBudgetOnWest(rig.World);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
+        refused.Message.ShouldContain("probe Inventory failed on shard west (p5w8)");
+    }
+
+    /// <summary>
     /// East declares only the untyped include and west only the typed one: each passes alone, but the common view plans no
     /// include. With complete live witnesses that is a refusal naming the pair and step, never a silent Patient-only view.
     /// </summary>
