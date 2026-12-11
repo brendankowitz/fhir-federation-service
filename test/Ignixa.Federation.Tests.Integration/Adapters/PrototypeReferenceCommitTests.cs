@@ -73,6 +73,30 @@ public sealed class PrototypeReferenceCommitTests
         rig.Owners.East.Requests.Count.ShouldBeGreaterThan(6);
     }
 
+    /// <summary>
+    /// The run's byte budget runs out while reading west's Observation inventory, but east's, read first, already proved the
+    /// witness set absent: the Patient view with the absence logged, not a budget refusal.
+    /// </summary>
+    [Fact]
+    public async Task ABudgetExhaustedAfterAnotherOwnerProvedAbsence_StillFallsBackToThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        rig.World.East.Observations.RemoveAll(o => o.Id == "e-rel");
+        string padding = new('x', 600_000);
+        for (int i = 0; i < 60; i++)
+        {
+            rig.World.West.Observations.Add(new StoredObservation($"pad-{i:00}", null, ["c-pad"], "2026-01-01T10:00:00Z") { Padding = padding });
+        }
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("shard east (k7q2)", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+        rig.World.West.Server.Requests.Count(r => r.Target.Contains("Observation", StringComparison.Ordinal)).ShouldBeGreaterThan(40, "west's inventory ran into the budget");
+    }
+
     private sealed class LoggedRig : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = new();

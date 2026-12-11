@@ -229,7 +229,6 @@ internal sealed class WitnessOwner
     private readonly bool _countWithSummary;
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Continuation> _continuations = [];
-    private string? _firstInventoryToken;
     private int _unfilteredObservationSearches;
     private int _sortedRedemptions;
     private int _nextToken;
@@ -243,6 +242,11 @@ internal sealed class WitnessOwner
     }
 
     public string Name { get; }
+
+    /// <summary>Gets or sets which owner's metadata fixture this store serves; its own name by default.</summary>
+    public string? MetadataFixture { get; set; }
+
+    private string MetadataName => MetadataFixture ?? Name;
 
     public LoopbackFhirServer Server { get; }
 
@@ -348,7 +352,7 @@ internal sealed class WitnessOwner
         string query = question < 0 ? string.Empty : path[(question + 1)..];
         if (resourcePath == "metadata")
         {
-            return ScriptedResponse.Json(PrototypeOwners.Metadata(ReducedMetadata ? Name : $"{Name}-reference"), beforeHead);
+            return ScriptedResponse.Json(PrototypeOwners.Metadata(ReducedMetadata ? MetadataName : $"{MetadataName}-reference"), beforeHead);
         }
 
         string[] segments = resourcePath.Split('/');
@@ -596,14 +600,16 @@ internal sealed class WitnessOwner
             {
                 int offset = continuation.Offset + advance;
                 string token = $"{Name}{++_nextToken}";
+                string? chainFirst = continuation.FirstToken;
                 if (continuation.Inventory && InventoryCursorRepeatsAt > 0)
                 {
-                    // The cursor target repeats once the inventory reaches the configured offset; the rows behind it stay distinct.
-                    _firstInventoryToken ??= token;
-                    token = offset >= InventoryCursorRepeatsAt ? _firstInventoryToken : token;
+                    // The cursor target repeats once this inventory chain reaches the configured offset; the rows behind it
+                    // stay distinct. The first token is this chain's own, so every attempt's inventory repeats its own cursor.
+                    chainFirst ??= token;
+                    token = offset >= InventoryCursorRepeatsAt ? chainFirst : token;
                 }
 
-                _continuations[token] = continuation with { Offset = offset, Redemptions = 0 };
+                _continuations[token] = continuation with { Offset = offset, Redemptions = 0, FirstToken = chainFirst };
                 next = $"{BaseUrl}/{continuation.Type}?ct={token}";
             }
         }
@@ -614,6 +620,9 @@ internal sealed class WitnessOwner
     private sealed record Continuation(string Type, List<string> Rows, int Offset, int PageSize, bool Sorted, bool Endless, bool Inventory)
     {
         public int Redemptions { get; set; }
+
+        /// <summary>Gets the first cursor token this continuation chain handed out, or <see langword="null"/> before it handed one out.</summary>
+        public string? FirstToken { get; init; }
     }
 }
 
@@ -663,6 +672,9 @@ internal sealed record StoredObservation(string Id, string? Subject, string[] Co
     /// <summary>Gets the raw JSON number of the stored quantity, whose precision is significant.</summary>
     public string Quantity { get; init; } = "1.50";
 
+    /// <summary>Gets free text written into a note, to make the resource as large as a test needs; <see langword="null"/> for none.</summary>
+    public string? Padding { get; init; }
+
     public string Json(bool reformatted = false)
     {
         string? reference = RawSubject ?? (Subject is null ? null : JsonSerializer.Serialize(Subject));
@@ -679,6 +691,7 @@ internal sealed record StoredObservation(string Id, string? Subject, string[] Co
         string coding = string.Join(',', Codes.Select(code => $"{{\"system\":\"urn:example:witness\",\"code\":{JsonSerializer.Serialize(code)}}}"));
         return $"{{\"resourceType\":\"Observation\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"{Version}\",\"lastUpdated\":\"{LastUpdated}\"}},"
             + $"\"status\":\"final\",\"code\":{{\"coding\":[{coding}]}},\"valueQuantity\":{{\"value\":{Quantity}}}"
+            + (Padding is null ? string.Empty : $",\"note\":[{{\"text\":\"{Padding}\"}}]")
             + (reference is null ? string.Empty : $",\"subject\":{{\"reference\":{reference}}}")
             + "}";
     }

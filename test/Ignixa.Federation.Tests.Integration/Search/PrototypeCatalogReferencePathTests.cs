@@ -185,6 +185,55 @@ public sealed class PrototypeCatalogReferencePathTests
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, ReferencePathSearchTargets[0]);
     }
 
+    /// <summary>
+    /// An owner whose inventory has no qualifying code pair proves the witness set absent, whatever the other owner's coding
+    /// index would cost: the Patient view in either evaluation order, never a budget refusal.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnOwnerWithOneRepeatedCode_KeepsThePatientView_ThoughTheOtherOverflowsTheCodingBudget(bool eastHasOneCode)
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        (WitnessOwner single, WitnessOwner overflowing) = eastHasOneCode ? (world.East, world.West) : (world.West, world.East);
+        for (int i = 0; i < single.Observations.Count; i++)
+        {
+            single.Observations[i] = single.Observations[i] with { Codes = ["c-same"] };
+        }
+
+        overflowing.AddObservation($"{overflowing.Name}-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+
+        fallback.Level.ShouldBe(LogLevel.Information);
+        fallback.Message.ShouldContain($"shard {single.Name} ({Alias(single.Name)}) has no complete witness set against shard {overflowing.Name} ({Alias(overflowing.Name)}); missing distinct-codes");
+        logs.Entries.ShouldNotContain(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A contract failure recurs on every attempt: the cursor repeating at the row limit refuses each attempt's own inventory,
+    /// and never reads as a truncation that would fall back to the Patient view.
+    /// </summary>
+    [Fact]
+    public async Task ACursorRepeatingAtTheRowLimit_RefusesEveryAttempt()
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.Break("Observation inventory cursor repeats at the row limit");
+        using var logs = new CapturedLogs();
+        using SearchHost host = rig.Start(setup => setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs));
+
+        await logs.WaitForAsync(_ => logs.Entries.Count(e => e.Message.Contains("admission refused", StringComparison.Ordinal)) >= 2);
+
+        logs.Entries.Where(e => e.Message.Contains("admission refused", StringComparison.Ordinal)).Take(2)
+            .ShouldAllBe(e => e.Message.Contains("probe Inventory failed on shard west (p5w8)", StringComparison.Ordinal));
+        logs.Entries.ShouldNotContain(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+        await ShouldStayColdAsync(host);
+    }
+
     [Fact]
     public async Task Include_FetchesEachSubjectFromTheOwnerItsStoredSpellingNames()
     {

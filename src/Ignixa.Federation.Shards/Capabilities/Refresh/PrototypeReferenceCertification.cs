@@ -87,10 +87,10 @@ internal sealed class PrototypeReferenceCertification
     private readonly ReferenceClassifier _classifier;
     private readonly IReadOnlyDictionary<ShardId, CountDialect> _dialects;
     private readonly ILogger _log;
+    private readonly CancellationToken _caller;
     private readonly CancellationToken _token;
     private readonly Dictionary<ShardId, Inventory> _patients = [];
     private readonly Dictionary<ShardId, Inventory> _observations = [];
-    private readonly Dictionary<ShardId, (string A, string B)?> _codes = [];
 
     // The step in progress, so a failure thrown from inside it is reported against the right step and owners.
     private (ReferenceProbe Probe, ShardDescriptor Owner, ShardDescriptor? Other) _step;
@@ -102,6 +102,7 @@ internal sealed class PrototypeReferenceCertification
         SearchCapabilities view,
         IReadOnlyDictionary<ShardId, CountDialect> dialects,
         ILogger log,
+        CancellationToken caller,
         CancellationToken token)
     {
         _router = router;
@@ -113,6 +114,7 @@ internal sealed class PrototypeReferenceCertification
         _classifier = new ReferenceClassifier(view.Registry);
         _dialects = dialects;
         _log = log;
+        _caller = caller;
         _token = token;
         _step = (ReferenceProbe.Inventory, start.Descriptors[0], null);
     }
@@ -155,7 +157,7 @@ internal sealed class PrototypeReferenceCertification
         using var elapsed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         elapsed.CancelAfter(MaxElapsed);
         var run = new PrototypeReferenceCertification(
-            router, new ReferenceProbeBudget(MaxSends, MaxBytes, MaxRows), start, view, dialects, log, elapsed.Token);
+            router, new ReferenceProbeBudget(MaxSends, MaxBytes, MaxRows), start, view, dialects, log, cancellationToken, elapsed.Token);
         try
         {
             return await run.RunCoreAsync().ConfigureAwait(false);
@@ -278,77 +280,104 @@ internal sealed class PrototypeReferenceCertification
 
     private async Task<ReferenceCertificationOutcome> RunCoreAsync()
     {
-        foreach (ShardDescriptor shard in Shards)
-        {
-            Enter(ReferenceProbe.Inventory, shard);
-            _patients[shard.Id] = await InventoryAsync(shard, PatientType).ConfigureAwait(false);
-        }
+        // An inventory that exhausts the run's budget is not read, but what the inventories already read prove still
+        // settles the fallback: only with no absence proven does the exhaustion refuse.
+        ShardDescriptor? exhausted = await ReadInventoriesAsync(PatientType, _patients).ConfigureAwait(false);
 
         // No Patient id held by two owners within the inventory: nothing to witness, so nothing is refused.
         var collisions = new List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)>();
-        foreach (ShardDescriptor a in Shards)
+        foreach (ShardDescriptor a in Shards.Where(s => _patients.ContainsKey(s.Id)))
         {
-            foreach (ShardDescriptor b in Shards.Where(b => b.Ordinal > a.Ordinal))
+            foreach (ShardDescriptor b in Shards.Where(b => b.Ordinal > a.Ordinal && _patients.ContainsKey(b.Id)))
             {
                 string[] ids = [.. _patients[a.Id].Rows.Select(r => r.Id).Intersect(_patients[b.Id].Rows.Select(r => r.Id), StringComparer.Ordinal).Order(StringComparer.Ordinal)];
                 collisions.Add((a, b, ids));
             }
         }
 
-        if (collisions.All(pair => pair.Ids.Length == 0))
+        if (exhausted is null && collisions.All(pair => pair.Ids.Length == 0))
         {
             return new ReferenceCertificationOutcome.NoCandidates("no Patient id is held by two shards within the bounded inventory");
         }
 
-        // The Observation inventory comes before any Observation probe: only a complete witness set makes a candidate. A
-        // truncated inventory is absence when it holds no complete set; a malformed one is a contract failure.
-        foreach (ShardDescriptor shard in Shards)
+        // Every pair of owners must be witnessed, so one pair without a shared Patient id already proves the set absent,
+        // whichever pair the registry lists first.
+        if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0) is { A: { } lonelyA, B: { } lonelyB })
         {
-            Enter(ReferenceProbe.Inventory, shard);
-            _observations[shard.Id] = await InventoryAsync(shard, ObservationType).ConfigureAwait(false);
+            return new ReferenceCertificationOutcome.IncompleteWitnesses(lonelyA, lonelyB, "shared-patient");
         }
 
-        var witnesses = new List<(Witness A, Witness B)>();
+        if (exhausted is not null)
+        {
+            Enter(ReferenceProbe.Budget, exhausted, Shards.First(shard => shard != exhausted));
+            return Refuse(ReferenceProbe.Budget);
+        }
+
+        // The Observation inventory comes before any Observation probe: only a complete witness set makes a candidate. A
+        // truncated inventory is absence when it holds no complete set; a malformed one is a contract failure.
+        exhausted = await ReadInventoriesAsync(ObservationType, _observations).ConfigureAwait(false);
+
+        // Absence first, for every pair, from the inexpensive prerequisites in both directions: one owner ruling an id out
+        // settles it, and no coding index is built until every pair has a candidate. An owner whose inventory was read
+        // proves an id absent on its own: an unread inventory could only add a clash, never a missing witness.
+        var candidates = new List<(Candidate A, Candidate B)>();
         foreach ((ShardDescriptor a, ShardDescriptor b, string[] ids) in collisions)
         {
             (ShardDescriptor Owner, ShardDescriptor Other, string Missing)? incomplete = null;
-            (Witness A, Witness B)? found = null;
+            (Candidate A, Candidate B)? found = null;
+            bool undecided = false;
             foreach (string id in ids)
             {
-                // The inexpensive prerequisites first, in both directions: one owner ruling the id out settles it, and the
-                // costly coding index is never built for either owner.
-                Enter(ReferenceProbe.Inventory, a, b);
-                (Candidate? ca, string? missingA) = FindCandidate(a, b, id);
-                (Candidate? cb, string? missingB) = FindCandidate(b, a, id);
-                if (ca is null || cb is null)
+                (Candidate? ca, string? missingA) = _observations.ContainsKey(a.Id) ? FindCandidate(a, b, id) : (null, null);
+                (Candidate? cb, string? missingB) = _observations.ContainsKey(b.Id) ? FindCandidate(b, a, id) : (null, null);
+                if (ca is not null && cb is not null)
                 {
-                    incomplete ??= missingA is not null ? (a, b, missingA) : (b, a, missingB!);
+                    found = (ca, cb);
+                    break;
+                }
+
+                if (missingA is null && missingB is null)
+                {
+                    undecided = true;
                     continue;
                 }
 
-                // Each index's budget is charged to the owner actually indexed.
-                Enter(ReferenceProbe.Inventory, a, b);
-                (string A, string B)? codesA = CodesOf(a);
-                Enter(ReferenceProbe.Inventory, b, a);
-                (string A, string B)? codesB = CodesOf(b);
-                if (codesA is not { } pairA || codesB is not { } pairB)
-                {
-                    incomplete ??= codesA is null ? (a, b, "distinct-codes") : (b, a, "distinct-codes");
-                    continue;
-                }
-
-                found = (ca.Complete(pairA), cb.Complete(pairB));
-                break;
+                incomplete ??= missingA is not null ? (a, b, missingA) : (b, a, missingB!);
             }
 
-            if (found is not { } pair)
+            if (found is { } pair)
+            {
+                candidates.Add(pair);
+            }
+            else if (!undecided)
             {
                 (ShardDescriptor owner, ShardDescriptor other, string missing) = incomplete ?? (a, b, "shared-patient");
                 return new ReferenceCertificationOutcome.IncompleteWitnesses(owner, other, missing);
             }
-
-            witnesses.Add(pair);
         }
+
+        if (exhausted is not null)
+        {
+            Enter(ReferenceProbe.Budget, exhausted, Shards.First(shard => shard != exhausted));
+            return Refuse(ReferenceProbe.Budget);
+        }
+
+        // Then each owner's code pair, which does not depend on the Patient id. Every owner is indexed before anything is
+        // decided: an owner proven to have no qualifying pair settles the fallback even if another owner's index would
+        // exceed the budget; only with no absence proven does an exhausted index refuse, naming the owner indexed.
+        Dictionary<ShardId, CodeSearch> codes = Shards.ToDictionary(shard => shard.Id, shard => SearchCodes(_observations[shard.Id].Rows));
+        if (candidates.SelectMany(pair => new[] { pair.A, pair.B }).FirstOrDefault(c => codes[c.Owner.Id] is { Outcome: CodeOutcome.Absent }) is { } absent)
+        {
+            return new ReferenceCertificationOutcome.IncompleteWitnesses(absent.Owner, absent.Other, "distinct-codes");
+        }
+
+        if (candidates.SelectMany(pair => new[] { pair.A, pair.B }).FirstOrDefault(c => codes[c.Owner.Id] is { Outcome: CodeOutcome.OverBudget }) is { } overflowing)
+        {
+            Enter(ReferenceProbe.Budget, overflowing.Owner, overflowing.Other);
+            return Refuse(ReferenceProbe.Budget);
+        }
+
+        List<(Witness A, Witness B)> witnesses = [.. candidates.Select(pair => (pair.A.Complete(codes[pair.A.Owner.Id].Pair), pair.B.Complete(codes[pair.B.Owner.Id].Pair)))];
 
         // From here a complete witness set exists, so every failure refuses the whole admission.
         Dictionary<ShardId, ShardDescriptor> partners = [];
@@ -411,6 +440,26 @@ internal sealed class PrototypeReferenceCertification
 
         _token.ThrowIfCancellationRequested();
         return new ReferenceCertificationOutcome.Certified(_view, partners);
+    }
+
+    // Reads every owner's inventory of one type in registry order, stopping at the first owner whose read exhausts the run's
+    // budget, which it returns; the inventories read before it stay. A contract failure still propagates.
+    private async Task<ShardDescriptor?> ReadInventoriesAsync(ResourceType type, Dictionary<ShardId, Inventory> inventories)
+    {
+        foreach (ShardDescriptor shard in Shards)
+        {
+            Enter(ReferenceProbe.Inventory, shard);
+            try
+            {
+                inventories[shard.Id] = await InventoryAsync(shard, type).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (!_caller.IsCancellationRequested && IsBudget(exception))
+            {
+                return shard;
+            }
+        }
+
+        return null;
     }
 
     private async Task<Inventory> InventoryAsync(ShardDescriptor shard, ResourceType type)
@@ -499,22 +548,11 @@ internal sealed class PrototypeReferenceCertification
             : (new Candidate(owner, other, parsed, relative!, uniqueForeign!, ResourceId.Parse(patients[0].Id), name!), null);
     }
 
-    private (string A, string B)? CodesOf(ShardDescriptor owner)
-    {
-        if (!_codes.TryGetValue(owner.Id, out (string A, string B)? codes))
-        {
-            codes = DistinctCodes(_observations[owner.Id].Rows);
-            _codes[owner.Id] = codes;
-        }
-
-        return codes;
-    }
-
     // Two codes whose OR proves both arms: a row carries the first without the second, a row the second without the first,
     // and a row neither, so an owner that drops either arm, or the filter, returns another set. Each code is indexed once by
-    // the rows that carry it; the codings read are bounded, and a larger inventory exhausts the run's budget rather than
-    // reading as absence. The pair search observes the run's deadline.
-    private (string A, string B)? DistinctCodes(List<Row> observations)
+    // the rows that carry it. The codings read are bounded and the run's deadline is observed; either limit makes the
+    // outcome over budget, which the caller weighs against other owners' proven absence. Caller cancellation propagates.
+    private CodeSearch SearchCodes(List<Row> observations)
     {
         var rowsByCode = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
         var order = new List<string>();
@@ -525,7 +563,7 @@ internal sealed class PrototypeReferenceCertification
             {
                 if (++codings > MaxCodings)
                 {
-                    throw new FetchBudgetExhaustedException();
+                    return new CodeSearch(CodeOutcome.OverBudget, default);
                 }
 
                 if (!rowsByCode.TryGetValue(code, out HashSet<int>? rows))
@@ -541,7 +579,12 @@ internal sealed class PrototypeReferenceCertification
 
         foreach (string a in order)
         {
-            _token.ThrowIfCancellationRequested();
+            if (_token.IsCancellationRequested)
+            {
+                _caller.ThrowIfCancellationRequested();
+                return new CodeSearch(CodeOutcome.OverBudget, default);
+            }
+
             HashSet<int> withA = rowsByCode[a];
             foreach (string b in order)
             {
@@ -551,12 +594,12 @@ internal sealed class PrototypeReferenceCertification
                     && !withB.IsSubsetOf(withA)
                     && withA.Count + withB.Count - withA.Count(withB.Contains) < observations.Count)
                 {
-                    return (a, b);
+                    return new CodeSearch(CodeOutcome.Found, (a, b));
                 }
             }
         }
 
-        return null;
+        return new CodeSearch(CodeOutcome.Absent, default);
     }
 
     // Which Patient a stored reference names when it is stored on owner, read exactly as the gateway's classifier reads it.
@@ -1031,7 +1074,7 @@ internal sealed class PrototypeReferenceCertification
         ResourceId OtherPatient,
         string Name);
 
-    /// <summary>Every witness on <see cref="Owner"/> but the code pair, which is indexed only once both directions are this far.</summary>
+    /// <summary>Every witness on <see cref="Owner"/> but the code pair, which is indexed only once every pair is this far.</summary>
     private sealed record Candidate(
         ShardDescriptor Owner,
         ShardDescriptor Other,
@@ -1043,4 +1086,20 @@ internal sealed class PrototypeReferenceCertification
     {
         public Witness Complete((string A, string B) codes) => new(Owner, Other, Id, Relative, Foreign, codes.A, codes.B, OtherPatient, Name);
     }
+
+    /// <summary>What one owner's code-pair search established.</summary>
+    private enum CodeOutcome
+    {
+        /// <summary>A qualifying pair was found.</summary>
+        Found,
+
+        /// <summary>The bounded inventory holds no qualifying pair: the witness set is proven absent.</summary>
+        Absent,
+
+        /// <summary>The coding or deadline budget ran out before the search could decide.</summary>
+        OverBudget,
+    }
+
+    /// <summary>One owner's code-pair search: its outcome and, when found, the pair.</summary>
+    private readonly record struct CodeSearch(CodeOutcome Outcome, (string A, string B) Pair);
 }
