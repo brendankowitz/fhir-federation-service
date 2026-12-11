@@ -73,8 +73,9 @@ internal static class PrototypeReferenceCertification
         }
 
         // A view that does not plan is not absence: whether it refuses depends on whether the witnesses are complete, which
-        // only the inventories can tell.
+        // only the inventories can tell. The owners it would name are those whose declarations conflict, when two do.
         SearchCapabilities? view = TryCreateView(start, out SearchCapabilities? planned) ? planned : null;
+        (ShardDescriptor A, ShardDescriptor B)? conflict = view is null ? ConflictingIncludes(start) : null;
 
         using var elapsed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         elapsed.CancelAfter(ReferenceProbeBudget.MaxElapsed);
@@ -97,10 +98,12 @@ internal static class PrototypeReferenceCertification
                     throw new InvalidOperationException("Discovery returned neither a settled outcome nor witnesses.");
             }
 
-            // Complete witnesses on owners whose common declarations cannot carry the four operations: a refusal, not absence.
+            // Complete witnesses on owners whose common declarations cannot carry the four operations: a refusal, not absence,
+            // naming the two owners that declare no include form in common, or the first witness pair when no two conflict.
             if (view is null)
             {
-                step.Enter(ReferenceProbe.ViewPlanning, witnesses.Pairs[0].A.Owner, witnesses.Pairs[0].B.Owner);
+                (ShardDescriptor owner, ShardDescriptor other) = conflict ?? (witnesses.Pairs[0].A.Owner, witnesses.Pairs[0].B.Owner);
+                step.Enter(ReferenceProbe.ViewPlanning, owner, other);
                 return step.Refuse(ReferenceProbe.ViewPlanning);
             }
 
@@ -139,6 +142,31 @@ internal static class PrototypeReferenceCertification
 
     private static bool Declares(ShardCapabilityEvidence evidence, ResourceSearchEvidence resource, string code, SearchParameterType type) =>
         evidence.CommonSearchParameters.Concat(resource.SearchParameters).Any(parameter => parameter.Code == code && parameter.Type == type);
+
+    // The first two owners, in registry order, whose Observation include declarations share no certified form: the projection
+    // keeps only forms every owner declares, so such a pair alone leaves the view without an include. Null when no two conflict.
+    private static (ShardDescriptor A, ShardDescriptor B)? ConflictingIncludes(ShardCapabilitySnapshot start)
+    {
+        HashSet<string> FormsOf(ShardDescriptor shard) =>
+        [
+            .. start.Shards[shard.Id].Evidence!.SearchableResources[ObservationType].Includes
+                .Select(include => include.Value)
+                .Where(value => value is IncludeTyped or IncludeUntyped),
+        ];
+
+        foreach (ShardDescriptor a in start.Descriptors)
+        {
+            foreach (ShardDescriptor b in start.Descriptors.Where(b => b.Ordinal > a.Ordinal))
+            {
+                if (!FormsOf(a).Overlaps(FormsOf(b)))
+                {
+                    return (a, b);
+                }
+            }
+        }
+
+        return null;
+    }
 
     // The certification every shard is asked to earn, and the view it would publish: only if the reference paths plan on it.
     private static bool TryCreateView(ShardCapabilitySnapshot start, [NotNullWhen(true)] out SearchCapabilities? view)

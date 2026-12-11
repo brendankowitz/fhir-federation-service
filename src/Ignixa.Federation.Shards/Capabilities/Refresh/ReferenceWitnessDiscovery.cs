@@ -56,8 +56,9 @@ internal sealed class ReferenceWitnessDiscovery(
         }
 
         // Every pair of owners must be witnessed, so one pair without a shared Patient id already proves the set absent,
-        // whichever pair the registry lists first.
-        if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0) is { A: { } lonelyA, B: { } lonelyB })
+        // whichever pair the registry lists first; after an exhausted read, only if both of its inventories were completed.
+        if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0
+                && (exhausted is null || (inventory.Patients[pair.A.Id].Complete && inventory.Patients[pair.B.Id].Complete))) is { A: { } lonelyA, B: { } lonelyB })
         {
             return new Settled(new ReferenceCertificationOutcome.IncompleteWitnesses(lonelyA, lonelyB, "shared-patient"));
         }
@@ -71,6 +72,7 @@ internal sealed class ReferenceWitnessDiscovery(
         // The Observation inventory comes before any Observation probe: only a complete witness set makes a candidate. A
         // truncated inventory is absence when it holds no complete set; a malformed one is a contract failure.
         exhausted = await ReadInventoriesAsync(ObservationType, inventory.Observations).ConfigureAwait(false);
+        bool recovering = exhausted is not null;
 
         // Absence first, for every pair, from the inexpensive prerequisites in both directions: one owner ruling an id out
         // settles it, and no coding index is built until every pair has a candidate. An owner whose inventory was read
@@ -90,6 +92,9 @@ internal sealed class ReferenceWitnessDiscovery(
                     found = (ca, cb);
                     break;
                 }
+
+                missingA = missingA is not null && Conclusive(a, recovering) ? missingA : null;
+                missingB = missingB is not null && Conclusive(b, recovering) ? missingB : null;
 
                 if (missingA is null && missingB is null)
                 {
@@ -117,7 +122,8 @@ internal sealed class ReferenceWitnessDiscovery(
         // reads or indexes ran into; only with no absence proven does an exhausted read or index refuse, naming that owner.
         Dictionary<ShardId, CodeSearch> codes = Shards.Where(shard => inventory.Observations.ContainsKey(shard.Id))
             .ToDictionary(shard => shard.Id, shard => SearchCodes(inventory.Observations[shard.Id].Rows));
-        if (Shards.FirstOrDefault(shard => codes.TryGetValue(shard.Id, out CodeSearch search) && search.Outcome == CodeOutcome.Absent) is { } absent)
+        if (Shards.FirstOrDefault(shard => codes.TryGetValue(shard.Id, out CodeSearch search) && search.Outcome == CodeOutcome.Absent
+                && Conclusive(shard, recovering, codesOnly: true)) is { } absent)
         {
             return new Settled(new ReferenceCertificationOutcome.IncompleteWitnesses(absent, PeerOf(absent, collisions), "distinct-codes"));
         }
@@ -177,6 +183,13 @@ internal sealed class ReferenceWitnessDiscovery(
 
         return null;
     }
+
+    // Reading an owner's whole bounded Patient and Observation inventories proves absence on its own. On the recovery path,
+    // after another owner's read exhausted the budget, only completed inventories do: a row-capped one's unread tail could
+    // still hold what is missing, and nothing else will be read to settle it.
+    private bool Conclusive(ShardDescriptor shard, bool recovering, bool codesOnly = false) =>
+        !recovering
+        || (inventory.Observations[shard.Id].Complete && (codesOnly || inventory.Patients[shard.Id].Complete));
 
     // The owner a refusal or absence about shard is reported against: the other side of its first required pair.
     private static ShardDescriptor PeerOf(ShardDescriptor shard, List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions)

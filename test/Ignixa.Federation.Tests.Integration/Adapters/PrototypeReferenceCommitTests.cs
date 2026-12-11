@@ -135,6 +135,34 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// East's inventory is row-capped and its read rows carry one code; west then exhausts the byte budget. East's unread tail
+    /// could still hold a qualifying code pair, so nothing proves absence: cold, naming the exhausted owner, not Patient-only.
+    /// </summary>
+    [Fact]
+    public async Task ABudgetExhaustedByOnePeer_DoesNotLetAnotherOwnersTruncatedInventoryProveCodeAbsence()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        List<StoredObservation> east = rig.World.East.Observations;
+        for (int i = 0; i < east.Count; i++)
+        {
+            east[i] = east[i] with { Codes = ["c-one"] };
+        }
+
+        for (int i = 0; i < 70; i++)
+        {
+            rig.World.East.AddObservation($"e-fill-{i:00}", null, "c-one");
+        }
+
+        ExhaustTheBudgetOnWest(rig.World);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
+        refused.Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+    }
+
+    /// <summary>
     /// East declares only the untyped include and west only the typed one: each passes alone, but the common view plans no
     /// include. With complete live witnesses that is a refusal naming the pair and step, never a silent Patient-only view.
     /// </summary>
