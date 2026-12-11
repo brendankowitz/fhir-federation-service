@@ -29,3 +29,16 @@ and owner-qualified reads that returned 200 and 404 for synthetic IDs. The
 catalog is limited to GET-started searches: D85 also observed form POST,
 but that method is not admitted. No stable ordering, exact totals, modifiers,
 repetition, alternatives, includes, or cross-resource paths are certified.
+
+## Synthetic reference advertisements
+
+`east-reference-metadata.json` and `west-reference-metadata.json` are **not**
+captures. They keep each pinned extract's software, version and statement kind
+and add the declarations the reference-path certification looks for:
+Observation `read`, `search-type`, `_id`, `code` and `subject`, the
+`Observation:subject` include and the Patient `Observation:subject`
+revinclude. `status`, `family` and `Patient:organization` are advertised as
+negative controls. They let offline tests drive the witness probes against
+scripted owners; whether the native builds advertise the same declarations is
+for the native walkthrough to show. An advertisement alone certifies nothing:
+the catalog admits Observation reference paths only from live witnesses.

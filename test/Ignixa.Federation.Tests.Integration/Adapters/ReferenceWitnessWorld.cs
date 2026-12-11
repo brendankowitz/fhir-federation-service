@@ -1,0 +1,432 @@
+using System.Text;
+using System.Text.Json;
+using Ignixa.Federation.Shards.UnitTests.Http;
+
+namespace Ignixa.Federation.Tests.Integration.Adapters;
+
+/// <summary>
+/// Two scripted FHIR stores behind the prototype owners that answer the reference-path admission and the stock host's
+/// reference searches from data, not from a fixed wire script: east behaves like the pinned Ignixa build and west like the
+/// pinned Microsoft FHIR Server, each serving the synthetic reference advertisement.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Both stores follow the measured behavior table: a relative <c>subject=Patient/x</c> over-matches every stored spelling
+/// that ends in <c>Patient/x</c>, the store's own absolute form matches only the two local spellings (relative and own
+/// absolute), and another owner's absolute form matches exactly that stored spelling. They differ in the count dialect they
+/// answer: east (Ignixa-like) counts only with <c>_summary=count&amp;_count=0</c>, west (Microsoft-like) with a bare
+/// <c>_count=0</c>. Every search pages one row at a time through <c>next</c>, as the pinned profiles' <c>_count</c> ceiling of
+/// one requires, and an unknown parameter is refused with 400 as strict handling does.
+/// </para>
+/// <para>
+/// <see cref="Seed"/> stores the witness set: a Patient id both owners hold, and on each owner one Observation for each stored
+/// spelling (relative, own absolute, the other owner's absolute) plus an unrelated control. Each <see cref="WitnessOwner"/>
+/// carries the switches that break one behavior at a time.
+/// </para>
+/// </remarks>
+internal sealed class ReferenceWitnessWorld
+{
+    /// <summary>The Patient id both owners hold.</summary>
+    public const string SharedId = "shared";
+
+    /// <summary>The family name both shared Patients carry and no other Patient starts with.</summary>
+    public const string SharedFamily = "Orchid";
+
+    public ReferenceWitnessWorld(LoopbackFhirServer east, LoopbackFhirServer west)
+    {
+        East = new WitnessOwner("east", east, countWithSummary: true);
+        West = new WitnessOwner("west", west, countWithSummary: false);
+    }
+
+    public WitnessOwner East { get; }
+
+    public WitnessOwner West { get; }
+
+    /// <summary>Gets or sets a hook that runs before every answer's head is sent; <see langword="null"/> runs none.</summary>
+    public Func<WitnessOwner, RecordedRequest, Func<CancellationToken, Task>?>? BeforeHead { get; set; }
+
+    /// <summary>The standard witness set on both owners.</summary>
+    public ReferenceWitnessWorld Seed()
+    {
+        East.AddPatient(SharedId, SharedFamily, "Ana");
+        East.AddPatient("ep2", "Birch", "Cy");
+        East.AddPatient("ep3", "Cedar", "Di");
+        West.AddPatient(SharedId, SharedFamily, "Bo");
+        West.AddPatient("wp2", "Dune", "Ed");
+        West.AddPatient("wp3", "Elm", "Fay");
+        SeedObservations(East, West, "e");
+        SeedObservations(West, East, "w");
+        return this;
+    }
+
+    /// <summary>The answer for one request, or <see langword="null"/> for a target neither store knows.</summary>
+    public ScriptedResponse? Answer(LoopbackFhirServer server, RecordedRequest request)
+    {
+        WitnessOwner owner = ReferenceEquals(server, East.Server) ? East : West;
+        return owner.Answer(request, BeforeHead?.Invoke(owner, request));
+    }
+
+    /// <summary>Breaks one witnessed behavior, by the name <see cref="Mutations"/> lists.</summary>
+    public void Break(string mutation)
+    {
+        switch (mutation)
+        {
+            case "own absolute leaks a foreign spelling":
+                West.OwnAbsoluteLeaksForeign = true;
+                break;
+            case "own absolute misses the relative spelling":
+                East.OwnAbsoluteMissesRelative = true;
+                break;
+            case "reference OR drops an arm":
+                West.DropsLaterReferenceArms = true;
+                break;
+            case "Observation strict probe answered 200":
+                East.ObservationIgnoresUnknownParameters = true;
+                break;
+            case "Observation replay changes":
+                West.ReplayDiffers = true;
+                break;
+            case "missing witness":
+                East.Observations.RemoveAll(o => o.Id == "e-rel");
+                break;
+            case "budget exhausted":
+                West.EndlessObservations = true;
+                break;
+            case "count dialect not verified":
+                East.MiscountsTotals = true;
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(mutation), mutation, "Unknown mutation.");
+        }
+    }
+
+    /// <summary>Each mutation <see cref="Break"/> applies, the probe that must refuse it, and the owners it names.</summary>
+    public static IEnumerable<(string Mutation, string Probe, string Owner, string Other)> Mutations =>
+    [
+        ("own absolute leaks a foreign spelling", "ReferenceLookup", "west", "east"),
+        ("own absolute misses the relative spelling", "ReferenceLookup", "east", "west"),
+        ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
+        ("Observation strict probe answered 200", "StrictHandling", "east", "none"),
+        ("Observation replay changes", "LastUpdatedReplay", "west", "none"),
+        ("missing witness", "MissingWitness", "east", "west"),
+        ("budget exhausted", "Budget", "west", "none"),
+        ("count dialect not verified", "CountDialect", "east", "west"),
+    ];
+
+    private static void SeedObservations(WitnessOwner owner, WitnessOwner other, string prefix)
+    {
+        owner.AddObservation($"{prefix}-rel", $"Patient/{SharedId}", $"c-{prefix}-rel");
+        owner.AddObservation($"{prefix}-own", $"{owner.BaseUrl}/Patient/{SharedId}", $"c-{prefix}-own");
+        owner.AddObservation($"{prefix}-for", $"{other.BaseUrl}/Patient/{SharedId}", $"c-{prefix}-for");
+        owner.AddObservation($"{prefix}-ctl", $"Patient/{owner.Patients[1].Id}", $"c-{prefix}-ctl");
+    }
+}
+
+/// <summary>One scripted store: its Patients and Observations, and the switches that break one behavior.</summary>
+internal sealed class WitnessOwner
+{
+    private readonly bool _countWithSummary;
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, Continuation> _continuations = [];
+    private int _nextToken;
+    private int _clock;
+
+    public WitnessOwner(string name, LoopbackFhirServer server, bool countWithSummary)
+    {
+        Name = name;
+        Server = server;
+        _countWithSummary = countWithSummary;
+    }
+
+    public string Name { get; }
+
+    public LoopbackFhirServer Server { get; }
+
+    public string BaseUrl => Server.BaseUrl;
+
+    public List<StoredPatient> Patients { get; } = [];
+
+    public List<StoredObservation> Observations { get; } = [];
+
+    /// <summary>Gets or sets whether the own absolute form also matches another owner's absolute spelling of the same id.</summary>
+    public bool OwnAbsoluteLeaksForeign { get; set; }
+
+    /// <summary>Gets or sets whether the own absolute form fails to match a relative stored spelling.</summary>
+    public bool OwnAbsoluteMissesRelative { get; set; }
+
+    /// <summary>Gets or sets whether a <c>subject</c> OR list is answered for its first alternative only.</summary>
+    public bool DropsLaterReferenceArms { get; set; }
+
+    /// <summary>Gets or sets whether an unknown Observation parameter is ignored instead of refused (no strict handling there).</summary>
+    public bool ObservationIgnoresUnknownParameters { get; set; }
+
+    /// <summary>Gets or sets whether redeeming a sorted Observation cursor again returns a changed resource.</summary>
+    public bool ReplayDiffers { get; set; }
+
+    /// <summary>Gets or sets whether an exact count is answered one too high.</summary>
+    public bool MiscountsTotals { get; set; }
+
+    /// <summary>Gets or sets whether an unfiltered Observation search never ends.</summary>
+    public bool EndlessObservations { get; set; }
+
+    /// <summary>Gets or sets whether metadata is the reduced Patient-only capture instead of the reference advertisement.</summary>
+    public bool ReducedMetadata { get; set; }
+
+    public void AddPatient(string id, string family, string given) => Patients.Add(new StoredPatient(id, family, given, Tick()));
+
+    public void AddObservation(string id, string? subject, string code) => Observations.Add(new StoredObservation(id, subject, code, Tick()));
+
+    public ScriptedResponse? Answer(RecordedRequest request, Func<CancellationToken, Task>? beforeHead)
+    {
+        string target = request.Target;
+        if (!target.StartsWith("/fhir/", StringComparison.Ordinal) || request.Method != "GET")
+        {
+            return null;
+        }
+
+        string path = target["/fhir/".Length..];
+        int question = path.IndexOf('?', StringComparison.Ordinal);
+        string resourcePath = question < 0 ? path : path[..question];
+        string query = question < 0 ? string.Empty : path[(question + 1)..];
+        if (resourcePath == "metadata")
+        {
+            return ScriptedResponse.Json(PrototypeOwners.Metadata(ReducedMetadata ? Name : $"{Name}-reference"), beforeHead);
+        }
+
+        string[] segments = resourcePath.Split('/');
+        return segments switch
+        {
+            ["Patient", string id] => Read(Patients.FirstOrDefault(p => p.Id == id)?.Json(), beforeHead),
+            ["Observation", string id] => Read(Observations.FirstOrDefault(o => o.Id == id)?.Json(), beforeHead),
+            ["Patient" or "Observation"] => Search(segments[0], query, target, beforeHead),
+            _ => null,
+        };
+    }
+
+    private static ScriptedResponse Read(string? json, Func<CancellationToken, Task>? beforeHead) =>
+        json is null ? ScriptedResponse.Status(404) : ScriptedResponse.Json(json, beforeHead);
+
+    private static List<(string Key, string Value)> Pairs(string query) =>
+        [.. query.Split('&', StringSplitOptions.RemoveEmptyEntries).Select(pair =>
+        {
+            int equals = pair.IndexOf('=', StringComparison.Ordinal);
+            return equals < 0
+                ? (Uri.UnescapeDataString(pair), string.Empty)
+                : (Uri.UnescapeDataString(pair[..equals]), Uri.UnescapeDataString(pair[(equals + 1)..]));
+        })];
+
+    // FHIR OR alternatives: split on unescaped commas and undo the escapes.
+    private static List<string> Alternatives(string value)
+    {
+        var alternatives = new List<string>();
+        var current = new StringBuilder();
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (value[i] == '\\' && i + 1 < value.Length)
+            {
+                current.Append(value[++i]);
+            }
+            else if (value[i] == ',')
+            {
+                alternatives.Add(current.ToString());
+                current.Clear();
+            }
+            else
+            {
+                current.Append(value[i]);
+            }
+        }
+
+        alternatives.Add(current.ToString());
+        return alternatives;
+    }
+
+    private static bool StartsWith(string? text, string prefix) =>
+        text is not null && text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+
+    private string Tick()
+    {
+        int tick = Interlocked.Increment(ref _clock);
+        return $"2026-01-01T00:00:{tick:00}Z";
+    }
+
+    private ScriptedResponse Search(string type, string query, string target, Func<CancellationToken, Task>? beforeHead)
+    {
+        List<(string Key, string Value)> pairs = Pairs(query);
+        if (pairs is [("ct", string token)])
+        {
+            return Continue(token, beforeHead);
+        }
+
+        int pageSize = 1;
+        bool sorted = false;
+        bool summaryCount = false;
+        var filters = new List<(string Key, string Value)>();
+        foreach ((string key, string value) in pairs)
+        {
+            switch (key)
+            {
+                case "_count":
+                    pageSize = int.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
+                    break;
+                case "_sort" when value == "_lastUpdated":
+                    sorted = true;
+                    break;
+                case "_summary" when value == "count":
+                    summaryCount = true;
+                    break;
+                case "_elements":
+                    break;
+                case "_id" or "name" or "given" or "family" when type == "Patient":
+                case "_id" or "code" or "subject" when type == "Observation":
+                    filters.Add((key, value));
+                    break;
+                default:
+                    if (!(ObservationIgnoresUnknownParameters && type == "Observation"))
+                    {
+                        return ScriptedResponse.Status(400, beforeHead: beforeHead);
+                    }
+
+                    break;
+            }
+        }
+
+        string self = BaseUrl + target["/fhir".Length..];
+        List<string> rows;
+        bool endless = type == "Observation" && EndlessObservations && filters.Count == 0 && pageSize > 0;
+        if (type == "Patient")
+        {
+            IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
+            rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients).Select(p => p.Json())];
+        }
+        else
+        {
+            IEnumerable<StoredObservation> observations = Observations.Where(o => filters.All(f => Matches(o, f.Key, f.Value)));
+            rows = [.. (sorted ? observations.OrderBy(o => o.LastUpdated, StringComparer.Ordinal) : observations).Select(o => o.Json())];
+        }
+
+        if (pageSize == 0)
+        {
+            // Each store counts only in its own dialect; another dialect gets a page without a total.
+            bool answers = _countWithSummary ? summaryCount : !summaryCount;
+            long? total = answers ? rows.Count + (MiscountsTotals ? 1 : 0) : null;
+            return ScriptedResponse.Json(Searchsets.Page(self, null, total), beforeHead);
+        }
+
+        return Page(self, new Continuation(type, rows, 0, pageSize, sorted && type == "Observation", endless), beforeHead);
+    }
+
+    private bool Matches(StoredObservation observation, string key, string value)
+    {
+        List<string> alternatives = Alternatives(value);
+        return key switch
+        {
+            "_id" => alternatives.Contains(observation.Id),
+            "code" => alternatives.Contains(observation.Code),
+            _ => (DropsLaterReferenceArms ? alternatives.Take(1) : alternatives).Any(searched => SubjectMatches(observation.Subject, searched)),
+        };
+    }
+
+    // The measured table: relative over-matches, own absolute is local-only, another owner's absolute is exact.
+    private bool SubjectMatches(string? stored, string searched)
+    {
+        if (stored is null)
+        {
+            return false;
+        }
+
+        if (!searched.Contains("://", StringComparison.Ordinal))
+        {
+            return stored == searched || stored.EndsWith("/" + searched, StringComparison.Ordinal);
+        }
+
+        string ownPrefix = BaseUrl + "/";
+        if (!searched.StartsWith(ownPrefix, StringComparison.Ordinal))
+        {
+            return stored == searched;
+        }
+
+        string relative = searched[ownPrefix.Length..];
+        return stored == searched
+            || (stored == relative && !OwnAbsoluteMissesRelative)
+            || (OwnAbsoluteLeaksForeign && stored.EndsWith("/" + relative, StringComparison.Ordinal));
+    }
+
+    private ScriptedResponse Continue(string token, Func<CancellationToken, Task>? beforeHead)
+    {
+        Continuation? continuation;
+        int redemptions;
+        lock (_gate)
+        {
+            if (!_continuations.TryGetValue(token, out continuation))
+            {
+                return ScriptedResponse.Status(410, beforeHead: beforeHead);
+            }
+
+            redemptions = ++continuation.Redemptions;
+        }
+
+        return Page(null, continuation, beforeHead, changed: ReplayDiffers && continuation.Sorted && redemptions > 1);
+    }
+
+    private ScriptedResponse Page(string? self, Continuation continuation, Func<CancellationToken, Task>? beforeHead, bool changed = false)
+    {
+        List<string> page;
+        bool more;
+        if (continuation.Endless)
+        {
+            page = [Searchsets.Entry(new StoredObservation($"endless-{continuation.Offset}", null, "c-endless", "2026-01-01T00:00:00Z").Json())];
+            more = true;
+        }
+        else
+        {
+            page = [.. continuation.Rows.Skip(continuation.Offset).Take(continuation.PageSize)
+                .Select(row => Searchsets.Entry(changed ? row.Replace("\"versionId\":\"1\"", "\"versionId\":\"2\"", StringComparison.Ordinal) : row))];
+            more = continuation.Offset + continuation.PageSize < continuation.Rows.Count;
+        }
+
+        string? next = null;
+        if (more)
+        {
+            lock (_gate)
+            {
+                string token = $"{Name}{++_nextToken}";
+                _continuations[token] = continuation with { Offset = continuation.Offset + continuation.PageSize, Redemptions = 0 };
+                next = $"{BaseUrl}/{continuation.Type}?ct={token}";
+            }
+        }
+
+        return ScriptedResponse.Json(Searchsets.Page(self, next, null, [.. page]), beforeHead);
+    }
+
+    private sealed record Continuation(string Type, List<string> Rows, int Offset, int PageSize, bool Sorted, bool Endless)
+    {
+        public int Redemptions { get; set; }
+    }
+}
+
+/// <summary>One stored Patient.</summary>
+internal sealed record StoredPatient(string Id, string Family, string Given, string LastUpdated)
+{
+    public bool Matches(string key, List<string> alternatives) => key switch
+    {
+        "_id" => alternatives.Contains(Id),
+        "given" => alternatives.Any(a => Given.StartsWith(a, StringComparison.OrdinalIgnoreCase)),
+        "family" => alternatives.Any(a => Family.StartsWith(a, StringComparison.OrdinalIgnoreCase)),
+        _ => alternatives.Any(a => Family.StartsWith(a, StringComparison.OrdinalIgnoreCase) || Given.StartsWith(a, StringComparison.OrdinalIgnoreCase)),
+    };
+
+    public string Json() =>
+        $"{{\"resourceType\":\"Patient\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
+        + $"\"name\":[{{\"family\":\"{Family}\",\"given\":[\"{Given}\"]}}]}}";
+}
+
+/// <summary>One stored Observation, with the subject reference exactly as stored.</summary>
+internal sealed record StoredObservation(string Id, string? Subject, string Code, string LastUpdated)
+{
+    public string Json() =>
+        $"{{\"resourceType\":\"Observation\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
+        + $"\"status\":\"final\",\"code\":{{\"coding\":[{{\"system\":\"urn:example:witness\",\"code\":\"{Code}\"}}]}}"
+        + (Subject is null ? string.Empty : $",\"subject\":{{\"reference\":{JsonSerializer.Serialize(Subject)}}}")
+        + "}";
+}

@@ -136,38 +136,75 @@ public sealed class ShardCapabilitySnapshot
     // validate that exact evidence and run its probes before releasing the resulting view.
     internal bool TryProjectPatientSearchCapabilities(
         ImmutableArray<string> requiredParameterCodes,
+        [NotNullWhen(true)] out SearchCapabilities? capabilities) =>
+        TryProject([new ProjectedResource(PatientType, requiredParameterCodes, [], [], [])], _ => NoProof, out capabilities);
+
+    // The prototype catalog's reference view: only the selected resources, codes and include declarations, each shard under
+    // its own bound proof. The caller is accountable for the proofs, which bind exactly as for TryCreateSearchCapabilities.
+    internal bool TryProjectSearchCapabilities(
+        ImmutableArray<ShardCapabilityProof> proofs,
+        IReadOnlyList<ProjectedResource> selection,
         [NotNullWhen(true)] out SearchCapabilities? capabilities)
     {
         capabilities = null;
-        var required = requiredParameterCodes.ToHashSet(StringComparer.Ordinal);
+        if (!TryBindProofs(proofs, out List<ShardCapabilityProof>? bound))
+        {
+            return false;
+        }
+
+        Dictionary<ShardId, SearchCertification> certifications = bound.ToDictionary(proof => proof.Shard.Id, proof => proof.Certification);
+        return TryProject(selection, shard => certifications[shard], out capabilities);
+    }
+
+    /// <summary>Gets the version of this snapshot's registry, which coverage attestations made from it must cite.</summary>
+    internal string RegistryVersion => _registry.Version;
+
+    // Every shard must advertise every selected resource. Only the selected codes and include declarations it advertises are
+    // kept, in advertised order. Every published code must then be in Core's view; Core publishes no direct reference
+    // filter, so a reference code is kept for planning without being required there.
+    private bool TryProject(
+        IReadOnlyList<ProjectedResource> selection,
+        Func<ShardId, SearchCertification> certificationFor,
+        [NotNullWhen(true)] out SearchCapabilities? capabilities)
+    {
+        capabilities = null;
         var shards = new List<ShardSearchCapability>(_registry.Shards.Count);
         foreach (ShardDescriptor shard in _registry.Shards)
         {
-            if (_shards[shard.Id].Evidence is not { } evidence
-                || !Accepts(evidence)
-                || !evidence.SearchableResources.TryGetValue(PatientType, out ResourceSearchEvidence? patient))
+            if (_shards[shard.Id].Evidence is not { } evidence || !Accepts(evidence))
             {
                 return false;
             }
 
-            shards.Add(new ShardSearchCapability(
-                shard.Id,
-                [new ResourceSearchSupport(
-                    PatientType,
-                    evidence.CommonSearchParameters.Concat(patient.SearchParameters)
-                        .Where(parameter => required.Contains(parameter.Code))
+            var resources = new List<ResourceSearchSupport>(selection.Count);
+            foreach (ProjectedResource selected in selection)
+            {
+                if (!evidence.SearchableResources.TryGetValue(selected.Type, out ResourceSearchEvidence? resource))
+                {
+                    return false;
+                }
+
+                var codes = selected.PublishedCodes.Concat(selected.ReferenceCodes).ToHashSet(StringComparer.Ordinal);
+                resources.Add(new ResourceSearchSupport(
+                    selected.Type,
+                    evidence.CommonSearchParameters.Concat(resource.SearchParameters)
+                        .Where(parameter => codes.Contains(parameter.Code))
                         .Select(ShardCapabilityBridge.MapParameter),
-                    [],
-                    [])],
-                NoProof,
-                evidence.Version));
+                    resource.Includes.Select(include => include.Value).Where(selected.Includes.Contains),
+                    resource.RevIncludes.Select(include => include.Value).Where(selected.RevIncludes.Contains)));
+            }
+
+            shards.Add(new ShardSearchCapability(shard.Id, resources, certificationFor(shard.Id), evidence.Version));
         }
 
         var view = new SearchCapabilities(_registry, shards, _specification);
-        if (view.Resources.SingleOrDefault(resource => resource.Type == PatientType) is not { } published
-            || !required.All(code => published.Parameters.Any(parameter => parameter.Code == code)))
+        foreach (ProjectedResource selected in selection)
         {
-            return false;
+            if (view.Resources.SingleOrDefault(resource => resource.Type == selected.Type) is not { } published
+                || !selected.PublishedCodes.All(code => published.Parameters.Any(parameter => parameter.Code == code)))
+            {
+                return false;
+            }
         }
 
         capabilities = view;

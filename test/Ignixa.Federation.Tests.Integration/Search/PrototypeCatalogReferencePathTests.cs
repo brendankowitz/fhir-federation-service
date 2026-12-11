@@ -1,15 +1,23 @@
 using System.Net;
+using System.Text.Json;
+using Ignixa.Federation.Tests.Integration.Adapters;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// The stock prototype catalog admits no reference-path search: <c>_include</c>, <c>_revinclude</c>, a chained parameter and
-/// <c>_has</c> over a reference are all refused. This is the pre-certification baseline; the reference-path admission work
-/// will change these refusals, and these cases should then be updated with it.
+/// The stock prototype catalog admits the Observation.subject:Patient reference paths (<c>_include</c>, <c>_revinclude</c>,
+/// the distributed forward chain and the distributed <c>_has</c>) only when live witnesses on every owner prove the own-base
+/// absolute lookup form is local-only. Without witness candidates it admits exactly the Patient view and refuses the
+/// reference searches with <c>400 not-supported</c> before any owner I/O; with witnesses that fail a probe the host stays cold.
 /// </summary>
 public sealed class PrototypeCatalogReferencePathTests
 {
+    private static readonly string[] EastObservations = ["e-rel", "e-own", "e-for", "e-ctl"];
+    private static readonly string[] WestObservations = ["w-rel", "w-own", "w-for", "w-ctl"];
+
     public static TheoryData<string> ReferencePathSearches => new()
     {
         "/Observation?_include=Observation:subject:Patient",
@@ -18,17 +26,257 @@ public sealed class PrototypeCatalogReferencePathTests
         "/Patient?_has:Observation:subject:code=oracle-code",
     };
 
-    /// <summary>
-    /// Today the stock catalog refuses each reference-path search with <c>400 not-supported</c> before any owner is called.
-    /// This is the pre-certification baseline that the reference-path admission work will change.
-    /// </summary>
+    /// <summary>Counts and totals stay uncertified on the admitted host: no exact-count shape is proven.</summary>
+    public static TheoryData<string> CountSearches => new()
+    {
+        "/Patient?_count=0",
+        "/Patient?_summary=count",
+        "/Observation?_count=0",
+        "/Observation?code=c-e-rel&_summary=count",
+        "/Patient?name=Orchid&_total=accurate",
+        "/Observation?code=c-e-rel&_total=estimate",
+        "/Observation?subject:Patient.name=Bo&_total=accurate",
+        "/Patient?_has:Observation:subject:code=c-e-for&_count=0",
+    };
+
+    /// <summary>What the reference certification does not widen.</summary>
+    public static TheoryData<string> UnrelatedRefusals => new()
+    {
+        "/Patient?_include=Patient:organization",
+        "/Patient?family=Orchid",
+        "/Patient?_sort=_lastUpdated",
+        "/Observation?status=final",
+        "/Observation?subject=Patient/shared",
+        "/Observation?subject:Patient.name=Orchid,Bo",
+    };
+
+    /// <summary>Each broken witness behavior, the probe that refuses it, and the owners the refusal names.</summary>
+    public static TheoryData<string, string, string, string> Mutations
+    {
+        get
+        {
+            var data = new TheoryData<string, string, string, string>();
+            foreach ((string mutation, string probe, string owner, string other) in ReferenceWitnessWorld.Mutations)
+            {
+                data.Add(mutation, probe, owner, other);
+            }
+
+            return data;
+        }
+    }
+
+    /// <summary>The reduced pinned captures advertise no Observation reference search: no candidates, today's Patient view.</summary>
     [Theory]
     [MemberData(nameof(ReferencePathSearches))]
-    public async Task ReferencePathSearch_IsRefusedBeforeOwnerIo_UntilReferencePathsAreCertified(string search)
+    public async Task ReferencePathSearch_WithoutAReferenceAdvertisement_IsRefusedBeforeOwnerIo(string search)
     {
         await using var rig = new CatalogBackendRig();
         using SearchHost host = rig.Start();
         await host.WaitForReadinessAsync();
+
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+    }
+
+    /// <summary>
+    /// Owners advertise the reference search and hold Observations, but no Patient id is held by both: there is no witness
+    /// candidate, so the host admits exactly the Patient view, the name walkthrough still works and the reference searches stay refused.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ReferencePathSearches))]
+    public async Task ReferencePathSearch_WithoutACollidingPatient_IsRefused_AndThePatientViewIsAdmitted(string search)
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.West.Patients.RemoveAll(p => p.Id == ReferenceWitnessWorld.SharedId);
+        using SearchHost host = rig.Start();
+        await host.WaitForReadinessAsync();
+
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?_id=e-rel");
+        SearchResult name = await host.GetAsync("/Patient?name=Orchid", host.Token());
+        name.StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await ReadAllAsync(host, "/Patient?name=Orchid")).Select(e => e.FullUrl).ShouldBe([rig.Owners.East.BaseUrl + "/Patient/shared"]);
+    }
+
+    [Fact]
+    public async Task Include_FetchesEachSubjectFromTheOwnerItsStoredSpellingNames()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await StartAdmittedAsync(rig);
+        string east = rig.Owners.East.BaseUrl;
+        string west = rig.Owners.West.BaseUrl;
+
+        IReadOnlyList<(string FullUrl, string Mode)> entries = await ReadAllAsync(host, "/Observation?_include=Observation:subject:Patient");
+
+        entries.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe(
+            [.. EastObservations.Select(id => $"{east}/Observation/{id}"),
+                .. WestObservations.Select(id => $"{west}/Observation/{id}")],
+            ignoreOrder: true);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).Distinct().ShouldBe(
+            [$"{east}/Patient/shared", $"{west}/Patient/shared", $"{east}/Patient/ep2", $"{west}/Patient/wp2"],
+            ignoreOrder: true);
+        entries.ShouldAllBe(e => e.Mode == "match" || e.Mode == "include");
+    }
+
+    [Fact]
+    public async Task RevInclude_ForOneOwnersPatient_FindsItsLocalSpellingsAndTheOtherOwnersAbsoluteOne()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await StartAdmittedAsync(rig);
+        string east = rig.Owners.East.BaseUrl;
+        string west = rig.Owners.West.BaseUrl;
+
+        // Ana is east's shared Patient only; west's Patient with the same id must not pull east's references to it.
+        IReadOnlyList<(string FullUrl, string Mode)> entries = await ReadAllAsync(host, "/Patient?given=Ana&_revinclude=Observation:subject");
+
+        entries.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe([$"{east}/Patient/shared"]);
+        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe(
+            [$"{east}/Observation/e-rel", $"{east}/Observation/e-own", $"{west}/Observation/w-for"], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task ForwardChain_MatchesObservationsThatReferenceTheChainedPatientOnItsOwnerOnly()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await StartAdmittedAsync(rig);
+        string east = rig.Owners.East.BaseUrl;
+        string west = rig.Owners.West.BaseUrl;
+
+        // Bo is west's shared Patient only.
+        IReadOnlyList<(string FullUrl, string Mode)> entries = await ReadAllAsync(host, "/Observation?subject:Patient.name=Bo");
+
+        entries.ShouldAllBe(e => e.Mode == "match");
+        entries.Select(e => e.FullUrl).ShouldBe(
+            [$"{east}/Observation/e-for", $"{west}/Observation/w-rel", $"{west}/Observation/w-own"], ignoreOrder: true);
+        rig.Owners.East.Requests.ShouldAllBe(r => !r.Target.Contains("subject=Patient", StringComparison.Ordinal), "relative references are never sent");
+        rig.Owners.West.Requests.ShouldAllBe(r => !r.Target.Contains("subject=Patient", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ReverseChain_WithACrossOwnerOnlyWitness_YieldsTheOtherOwnersPatientOnly()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await StartAdmittedAsync(rig);
+
+        // c-e-for is stored only on east's Observation that references west's shared Patient by west's absolute URL.
+        IReadOnlyList<(string FullUrl, string Mode)> entries = await ReadAllAsync(host, "/Patient?_has:Observation:subject:code=c-e-for");
+
+        entries.ShouldHaveSingleItem().ShouldBe((rig.Owners.West.BaseUrl + "/Patient/shared", "match"));
+    }
+
+    [Theory]
+    [MemberData(nameof(CountSearches))]
+    public async Task CountsAndTotals_StayRefusedOnTheAdmittedHost(string search)
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await StartAdmittedAsync(rig);
+
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+    }
+
+    [Theory]
+    [MemberData(nameof(UnrelatedRefusals))]
+    public async Task UnrelatedSearches_StayRefusedOnTheAdmittedHost(string search)
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await StartAdmittedAsync(rig);
+
+        SearchResult refused = await host.GetAsync(search, host.Token());
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+    }
+
+    /// <summary>
+    /// Every broken witness behavior leaves the host cold (no partial federation), and the refusal is diagnosable from the
+    /// log alone: it names the step and the owners, and carries no id, query value, URL or credential.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Mutations))]
+    public async Task AWitnessThatFailsAProbe_LeavesTheHostCold_AndLogsTheOwnerPairAndProbe(string mutation, string probe, string owner, string other)
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.Break(mutation);
+        using var logs = new CapturedLogs();
+        using SearchHost host = rig.Start(setup => setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs));
+
+        (string Category, LogLevel Level, string Message) refusal = await logs.WaitForAsync(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
+
+        refusal.Level.ShouldBe(LogLevel.Warning);
+        refusal.Message.ShouldContain($"probe {probe} failed on shard {owner} ({Alias(owner)}) against shard {other} ({Alias(other)})");
+        foreach (string secret in new[] { "shared", "Orchid", "c-e-", "c-w-", "e-for", "w-for", rig.Owners.East.BaseUrl, rig.Owners.West.BaseUrl, "127.0.0.1", "Bearer" })
+        {
+            refusal.Message.ShouldNotContain(secret);
+        }
+
+        await ShouldStayColdAsync(host);
+    }
+
+    [Fact]
+    public async Task ARegistryWithLinkBaseAliases_LeavesTheHostCold()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using var logs = new CapturedLogs();
+        using SearchHost host = rig.Start(setup =>
+        {
+            setup.Settings["Federation:Shards:1:LinkBaseAliases:0"] = "https://alias.west.example/fhir";
+            setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs);
+        });
+
+        (string Category, LogLevel Level, string Message) refusal = await logs.WaitForAsync(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
+
+        refusal.Level.ShouldBe(LogLevel.Warning);
+        refusal.Message.ShouldContain("probe Aliases failed on shard west (p5w8) against shard none (none)");
+        refusal.Message.ShouldNotContain("alias.west.example");
+        await ShouldStayColdAsync(host);
+    }
+
+    private static string Alias(string shard) => shard switch
+    {
+        "east" => "k7q2",
+        "west" => "p5w8",
+        _ => shard,
+    };
+
+    private static ReferenceWitnessWorld Witnesses(CatalogBackendRig rig)
+    {
+        ReferenceWitnessWorld world = new ReferenceWitnessWorld(rig.Owners.East, rig.Owners.West).Seed();
+        rig.Owners.Override = world.Answer;
+        return world;
+    }
+
+    private static async Task<SearchHost> StartAdmittedAsync(CatalogBackendRig rig)
+    {
+        SearchHost host = rig.Start();
+        try
+        {
+            await host.WaitForReadinessAsync();
+            return host;
+        }
+        catch
+        {
+            host.Dispose();
+            throw;
+        }
+    }
+
+    private static async Task ShouldStayColdAsync(SearchHost host)
+    {
+        using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), TestContext.Current.CancellationToken);
+        ready.StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
+        SearchResult search = await host.GetAsync("/Patient?name=Orchid", host.Token());
+        search.StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
+    }
+
+    private static async Task ShouldBeRefusedBeforeOwnerIoAsync(CatalogBackendRig rig, SearchHost host, string search)
+    {
         int eastBefore = rig.Owners.East.Requests.Count;
         int westBefore = rig.Owners.West.Requests.Count;
 
@@ -38,5 +286,26 @@ public sealed class PrototypeCatalogReferencePathTests
         refused.IssueCode.ShouldBe("not-supported");
         rig.Owners.East.Requests.Count.ShouldBe(eastBefore);
         rig.Owners.West.Requests.Count.ShouldBe(westBefore);
+    }
+
+    // Every page's entries, following next to the end, with each entry's search mode.
+    private static async Task<IReadOnlyList<(string FullUrl, string Mode)>> ReadAllAsync(SearchHost host, string search)
+    {
+        var entries = new List<(string FullUrl, string Mode)>();
+        string? next = search;
+        while (next is not null)
+        {
+            SearchResult page = await host.GetAsync(next, host.Token());
+            page.StatusCode.ShouldBe(HttpStatusCode.OK, page.Body);
+            if (page.Json.TryGetProperty("entry", out JsonElement found))
+            {
+                entries.AddRange(found.EnumerateArray().Select(e =>
+                    (e.GetProperty("fullUrl").GetString()!, e.GetProperty("search").GetProperty("mode").GetString()!)));
+            }
+
+            next = page.Link("next") is { } link ? SearchHost.ToLocal(link) : null;
+        }
+
+        return entries;
     }
 }

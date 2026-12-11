@@ -6,8 +6,8 @@ using Ignixa.Federation.Core.Shards;
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
-/// What <see cref="PrototypeBackendCatalog.TryAdmitAsync"/> admitted: the narrow Patient search view and the one resource
-/// type a host may read, bound to the exact evidence the probes passed against.
+/// What <see cref="PrototypeBackendCatalog.TryAdmitAsync"/> admitted: the narrow search view and the resource types a host
+/// may read, bound to the exact evidence the probes passed against.
 /// </summary>
 /// <remarks>
 /// <para>Immutable. Admission is a local, opt-in prototype: the operator's choice of pinned profile attests the deployed
@@ -34,12 +34,17 @@ public sealed class PrototypeBackendAdmission
     }
 
     /// <summary>
-    /// Gets the planner input: <c>Patient</c> alone, with only <c>_id</c>, <c>given</c> and <c>name</c>, and no includes or optional
-    /// search proofs. Its registry is the refresher's.
+    /// Gets the planner input. Always <c>Patient</c> with only <c>_id</c>, <c>given</c> and <c>name</c>. Only when live witnesses
+    /// certified it, also <c>Observation</c> with <c>_id</c>, <c>code</c> and the <c>subject</c> reference paths to
+    /// <c>Patient</c> (include, revinclude, distributed forward and reverse chains) and OR alternatives on token and
+    /// reference parameters; never an exact count, modifier or repetition. Its registry is the refresher's.
     /// </summary>
     public SearchCapabilities SearchCapabilities { get; }
 
-    /// <summary>Gets the resource types every shard advertised an unmodified <c>read</c> for: only <c>Patient</c>.</summary>
+    /// <summary>
+    /// Gets the resource types every shard advertised an unmodified <c>read</c> for and the admission covers: <c>Patient</c>,
+    /// and <c>Observation</c> only with the witnessed reference view.
+    /// </summary>
     public ImmutableArray<ResourceType> ReadableResourceTypes { get; }
 
     /// <summary>

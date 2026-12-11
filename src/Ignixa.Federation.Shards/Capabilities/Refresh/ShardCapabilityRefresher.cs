@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
@@ -54,6 +56,12 @@ public sealed class ShardCapabilityRefresher
 
     /// <summary>Gets the latest published snapshot; it never changes, so keep or compare it freely.</summary>
     public ShardCapabilitySnapshot Current => Volatile.Read(ref _current);
+
+    /// <summary>
+    /// Gets where a catalog admission over this refresher reports why it refused or narrowed. The host composition sets it;
+    /// entries carry shard ids, aliases and probe names only, never resource content, ids, query values, URLs or credentials.
+    /// </summary>
+    internal ILogger AdmissionLog { get; init; } = NullLogger.Instance;
 
     /// <summary>
     /// Reads the evidence currently published for <paramref name="shard"/>: the instance itself, not a copy. Null when the

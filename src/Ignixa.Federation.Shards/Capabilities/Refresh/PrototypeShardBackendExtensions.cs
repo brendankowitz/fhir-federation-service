@@ -40,6 +40,11 @@ public static class PrototypeShardBackendExtensions
     /// longer than <c>Timeouts.Request</c>; <c>Limits.MaxResponseBytes</c> must be positive and at most
     /// <see cref="Array.MaxLength"/>. Tenant and client identifiers are checked syntactically, without creating an SDK
     /// credential or verifying identity existence, permissions or token issuance.</para>
+    /// <para>It also registers one <see cref="IReadOnlyDictionary{TKey, TValue}"/> from <see cref="ShardId"/> to
+    /// <see cref="Core.Execution.Counts.CountDialect"/> covering every shard, chosen by its pinned profile. The map certifies
+    /// no count: a host still refuses every count-only search and requested total, because the catalog proves no exact-count
+    /// shape. It exists for the distributed reverse chain, which measures count requests, and admission verifies each
+    /// shard's dialect against a known cardinality before it certifies that chain.</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="services"/>, <paramref name="options"/> or <paramref name="wireLimits"/> is <see langword="null"/>.</exception>
     /// <exception cref="OptionsValidationException">
@@ -88,7 +93,8 @@ public static class PrototypeShardBackendExtensions
         }
 
         IShardSecretResolver secrets = mounted is null ? NoSecrets.Instance : mounted;
-        return services.AddShardBackend(registry, new AzureShardCredentialProvider(secrets), backendCall, maxResponseBytes, limits);
+        services.AddShardBackend(registry, new AzureShardCredentialProvider(secrets), backendCall, maxResponseBytes, limits);
+        return services.AddSingleton(PrototypeBackendCatalog.CountDialects(registry.Shards));
     }
 
     /// <summary>
