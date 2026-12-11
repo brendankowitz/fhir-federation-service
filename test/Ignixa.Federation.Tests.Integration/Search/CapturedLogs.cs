@@ -20,7 +20,7 @@ internal sealed class CapturedLogs : ILoggerProvider
     public async Task<(string Category, LogLevel Level, string Message)> WaitForAsync(Func<(string Category, LogLevel Level, string Message), bool> match)
     {
         using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(20));
+        guard.CancelAfter(TimeSpan.FromSeconds(90));
         while (true)
         {
             if (Entries.FirstOrDefault(match) is { Message: not null } found)

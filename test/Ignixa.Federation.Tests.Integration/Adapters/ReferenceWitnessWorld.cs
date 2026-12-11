@@ -60,10 +60,16 @@ internal sealed class ReferenceWitnessWorld
     }
 
     /// <summary>The answer for one request, or <see langword="null"/> for a target neither store knows.</summary>
+    /// <remarks>
+    /// An answer without a hook keeps its connection alive, so the many small admission exchanges reuse connections rather
+    /// than paying a TLS handshake each; that keeps the probes fast when the whole suite runs in parallel.
+    /// </remarks>
     public ScriptedResponse? Answer(LoopbackFhirServer server, RecordedRequest request)
     {
         WitnessOwner owner = ReferenceEquals(server, East.Server) ? East : West;
-        return owner.Answer(request, BeforeHead?.Invoke(owner, request));
+        Func<CancellationToken, Task>? hook = BeforeHead?.Invoke(owner, request);
+        ScriptedResponse? answer = owner.Answer(request, hook);
+        return answer is not null && hook is null ? answer.KeepingAlive() : answer;
     }
 
     /// <summary>Breaks one witnessed behavior, by the name <see cref="Mutations"/> lists.</summary>

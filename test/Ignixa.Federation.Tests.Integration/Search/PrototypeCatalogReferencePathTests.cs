@@ -88,8 +88,7 @@ public sealed class PrototypeCatalogReferencePathTests
         await using var rig = new CatalogBackendRig();
         ReferenceWitnessWorld world = Witnesses(rig);
         world.West.Patients.RemoveAll(p => p.Id == ReferenceWitnessWorld.SharedId);
-        using SearchHost host = rig.Start();
-        await host.WaitForReadinessAsync();
+        using SearchHost host = await StartAdmittedAsync(rig);
 
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?_id=e-rel");
@@ -252,18 +251,31 @@ public sealed class PrototypeCatalogReferencePathTests
         return world;
     }
 
+    // The witnessed admission makes about a hundred owner exchanges, so under a loaded parallel suite it can outlast the
+    // host's default readiness wait; this waits longer, for readiness only.
     private static async Task<SearchHost> StartAdmittedAsync(CatalogBackendRig rig)
     {
-        SearchHost host = rig.Start();
+        SearchHost? host = rig.Start();
         try
         {
-            await host.WaitForReadinessAsync();
-            return host;
+            using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            guard.CancelAfter(TimeSpan.FromSeconds(90));
+            while (true)
+            {
+                using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), guard.Token);
+                if (ready.IsSuccessStatusCode)
+                {
+                    SearchHost admitted = host;
+                    host = null;
+                    return admitted;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(20), guard.Token);
+            }
         }
-        catch
+        finally
         {
-            host.Dispose();
-            throw;
+            host?.Dispose();
         }
     }
 
