@@ -81,63 +81,156 @@ public sealed class PrototypeReferenceThreeOwnerTests
     [Fact]
     public async Task AViewThatCannotPlan_NamesTheTwoOwnersWhoseIncludeDeclarationsConflict()
     {
-        await using var owners = new PrototypeOwners();
-        await using var north = new LoopbackFhirServer();
-        using var logs = new CapturedLogs();
-        var world = new ReferenceWitnessWorld(owners.East, owners.West);
-        owners.Override = world.Answer;
-        var third = new WitnessOwner("north", north, countWithSummary: true) { MetadataFixture = "east", AdvertisesOnlyUntypedInclude = true };
-        north.Router = request => third.Answer(request, beforeHead: null)?.KeepingAlive();
-        WitnessOwner[] all = [world.East, world.West, third];
-        foreach (WitnessOwner owner in all)
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(r => r.North.AdvertisesOnlyUntypedInclude = true);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken)).ShouldBeNull();
+
+        rig.SingleWarning().ShouldContain("probe ViewPlanning failed on shard west (p5w8) against shard north (n3x9)");
+    }
+
+    /// <summary>
+    /// Three owners each holding the shared Patient and an absolute reference to every other owner's: every physical source,
+    /// a third owner included, is verified for every pair's lookups, and the reference view is admitted.
+    /// </summary>
+    [Fact]
+    public async Task ThreeOwnersWithCompleteWitnesses_AdmitTheReferenceView()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync();
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(2, rig.AllLogs());
+    }
+
+    /// <summary>
+    /// Negative control: north answers every lookup with an own-side alternative in full, but drops the later arm when every
+    /// alternative names another owner's Patient. Only the lookup the served revinclude sends north for east's and west's
+    /// colliding Patients exposes it, so that lookup is verified on north too, and the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task AThirdOwnerThatDropsAnAllForeignArm_LeavesTheHostCold()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(r => r.North.DropsLaterArmsWhenAllForeign = true);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken)).ShouldBeNull(rig.AllLogs());
+
+        rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard north (n3x9) against shard east (k7q2)");
+    }
+
+    /// <summary>
+    /// North stores no reference to west's shared Patient, so the lookup the served revinclude sends north for east's and
+    /// west's colliding Patients has no distinguishable expected row for one arm: the witness set is incomplete, and the
+    /// Patient view is kept with the missing third-party witness named.
+    /// </summary>
+    [Fact]
+    public async Task AThirdOwnerWithoutAReferenceToOneArm_KeepsThePatientView()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(r => r.North.Observations.RemoveAll(o => o.Id == "north-for-west"));
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(1, rig.AllLogs());
+        rig.AllLogs().ShouldContain("shard north (n3x9) has no complete witness set against shard west (p5w8); missing third-party-foreign-absolute");
+    }
+
+    /// <summary>East, west and north (an Ignixa-profile store) in registry order, each seeded with a complete witness set against both others.</summary>
+    private sealed class ThreeOwnerRig : IAsyncDisposable
+    {
+        private readonly LoopbackFhirServer _north = new();
+        private readonly CancellationTokenSource _stop = new();
+        private ServiceProvider? _services;
+        private MultiShardHttpClient? _router;
+        private Task? _run;
+
+        private ThreeOwnerRig()
         {
-            owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
-            owner.AddPatient($"{owner.Name}-p2", "Birch", "Cy");
-            owner.AddPatient($"{owner.Name}-p3", "Cedar", "Di");
-            owner.AddObservation($"{owner.Name}-rel", $"Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-rel");
-            owner.AddObservation($"{owner.Name}-own", $"{owner.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-own");
-            foreach (WitnessOwner other in all.Where(other => other != owner))
+            World = new ReferenceWitnessWorld(Owners.East, Owners.West);
+            Owners.Override = World.Answer;
+            North = new WitnessOwner("north", _north, countWithSummary: true) { MetadataFixture = "east" };
+            _north.Router = request => North.Answer(request, beforeHead: null)?.KeepingAlive();
+            WitnessOwner[] all = [World.East, World.West, North];
+            foreach (WitnessOwner owner in all)
             {
-                owner.AddObservation($"{owner.Name}-for-{other.Name}", $"{other.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-for-{other.Name}");
+                owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
+                owner.AddPatient($"{owner.Name}-p2", "Birch", "Cy");
+                owner.AddPatient($"{owner.Name}-p3", "Cedar", "Di");
+                owner.AddObservation($"{owner.Name}-rel", $"Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-rel");
+                owner.AddObservation($"{owner.Name}-own", $"{owner.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-own");
+                foreach (WitnessOwner other in all.Where(other => other != owner))
+                {
+                    owner.AddObservation($"{owner.Name}-for-{other.Name}", $"{other.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-for-{other.Name}");
+                }
+
+                owner.AddObservation($"{owner.Name}-ctl", $"Patient/{owner.Name}-p2", $"c-{owner.Name}-ctl");
             }
-
-            owner.AddObservation($"{owner.Name}-ctl", $"Patient/{owner.Name}-p2", $"c-{owner.Name}-ctl");
         }
 
-        ShardOptions northOptions = new()
-        {
-            Id = "north",
-            Alias = "n3x9",
-            BaseUrl = north.BaseUrl,
-            Profile = PrototypeBackendCatalog.Profiles[0].Name,
-            Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
-        };
-        ShardRegistry registry = ShardRegistry.Create([.. owners.ShardOptions(), northOptions], PrototypeBackendCatalog.Profiles);
-        using MultiShardHttpClient router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
-        await using ServiceProvider services = new ServiceCollection()
-            .AddSingleton(registry)
-            .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
-            .AddSingleton<TimeProvider>(new ManualTimeProvider())
-            .AddLogging(logging => logging.AddProvider(logs))
-            .AddShardCapabilityRefresh((_, shard) => router.GetClient(shard))
-            .BuildServiceProvider();
-        ShardCapabilityRefresher refresher = services.GetRequiredService<ShardCapabilityRefresher>();
-        using var stop = new CancellationTokenSource();
-        Task run = refresher.RunAsync(stop.Token);
-        try
-        {
-            await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(e => e.Evidence is not null));
+        public PrototypeOwners Owners { get; } = new();
 
-            (await PrototypeBackendCatalog.TryAdmitAsync(router, refresher, TestContext.Current.CancellationToken)).ShouldBeNull();
+        public ReferenceWitnessWorld World { get; }
 
-            string logged = string.Join(Environment.NewLine, logs.Entries.Select(e => e.Message));
-            (string Category, LogLevel Level, string Message) refused = logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logged);
-            refused.Message.ShouldContain("probe ViewPlanning failed on shard west (p5w8) against shard north (n3x9)");
+        public WitnessOwner North { get; }
+
+        public CapturedLogs Logs { get; } = new();
+
+        public MultiShardHttpClient Router => _router!;
+
+        public ShardCapabilityRefresher Refresher { get; private set; } = null!;
+
+        public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange = null)
+        {
+            var rig = new ThreeOwnerRig();
+            arrange?.Invoke(rig);
+            ShardOptions northOptions = new()
+            {
+                Id = "north",
+                Alias = "n3x9",
+                BaseUrl = rig._north.BaseUrl,
+                Profile = PrototypeBackendCatalog.Profiles[0].Name,
+                Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
+            };
+            ShardRegistry registry = ShardRegistry.Create([.. rig.Owners.ShardOptions(), northOptions], PrototypeBackendCatalog.Profiles);
+            rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
+            rig._services = new ServiceCollection()
+                .AddSingleton(registry)
+                .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
+                .AddSingleton<TimeProvider>(new ManualTimeProvider())
+                .AddLogging(logging => logging.AddProvider(rig.Logs))
+                .AddShardCapabilityRefresh((_, shard) => rig.Router.GetClient(shard))
+                .BuildServiceProvider();
+            rig.Refresher = rig._services.GetRequiredService<ShardCapabilityRefresher>();
+            rig._run = rig.Refresher.RunAsync(rig._stop.Token);
+            await AdapterRig.UntilAsync(() => rig.Refresher.Current.Shards.Values.All(e => e.Evidence is not null));
+            return rig;
         }
-        finally
+
+        public string AllLogs() => string.Join(Environment.NewLine, Logs.Entries.Select(e => e.Message));
+
+        public string SingleWarning() => Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(AllLogs()).Message;
+
+        public async ValueTask DisposeAsync()
         {
-            await stop.CancelAsync();
-            await run.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            try
+            {
+                await _stop.CancelAsync();
+                if (_run is not null)
+                {
+                    await _run.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+            finally
+            {
+                _stop.Dispose();
+                if (_services is not null)
+                {
+                    await _services.DisposeAsync();
+                }
+
+                _router?.Dispose();
+                Logs.Dispose();
+                await _north.DisposeAsync();
+                await Owners.DisposeAsync();
+            }
         }
     }
 }

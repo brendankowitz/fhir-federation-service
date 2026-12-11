@@ -117,7 +117,10 @@ internal sealed class ReferenceOperationVerification
         return new ReferenceCertificationOutcome.Certified(_view, witnesses.Partners);
     }
 
+    // The owner a step on queried is reported against: the other pair owner, or the pair's first owner for an owner outside it.
     private static ShardDescriptor Partner(ReferenceWitness w, ShardDescriptor queried) => queried == w.Owner ? w.Other : w.Owner;
+
+    private ShardDescriptor OwnerOf(ShardId shard) => Shards.Single(s => s.Id == shard);
 
     // Exactly the expected rows, each at its inventoried version and with the same relevant body.
     private static bool Matches(List<ShardEntry> returned, List<ReferenceRow> expected) =>
@@ -165,8 +168,9 @@ internal sealed class ReferenceOperationVerification
         Matches(await _client.ExhaustAsync(request, _token).ConfigureAwait(false), expected);
 
     // Per pair: the relative form measured once per queried owner, then the revinclude source lookup the gateway compiles for a
-    // page holding one owner's Patient, the other's, and both, sent to every owner. The observed forms are logged before
-    // any is judged; then every lookup must return exactly its expected rows.
+    // page holding one owner's Patient, the other's, and both, sent to every registered owner exactly as the served
+    // revinclude sends it, so an owner outside the pair is verified where both alternatives are foreign. The observed forms
+    // are logged for the pair before any is judged; then every lookup on every owner must return exactly its expected rows.
     private async Task<bool> ReferenceLookupsAsync(ReferenceWitness a)
     {
         QueryPlan plan = TryPlan(_planner, PatientType, $"_revinclude={RevInclude}")
@@ -187,7 +191,7 @@ internal sealed class ReferenceOperationVerification
         {
             foreach (ShardSearchRequest request in Compile(a, plan, occurrence, page))
             {
-                ShardDescriptor queried = request.Shard == a.Owner.Id ? a.Owner : a.Other;
+                ShardDescriptor queried = OwnerOf(request.Shard);
                 _step.Enter(ReferenceProbe.ReferenceLookup, queried, Partner(a, queried));
                 lookups.Add((queried, page, await _client.ExhaustAsync(request, _token).ConfigureAwait(false)));
             }
@@ -227,11 +231,11 @@ internal sealed class ReferenceOperationVerification
     {
         try
         {
-            return RevIncludeQueryCompiler.Compile(plan, occurrence, page, [a.Owner.Id, a.Other.Id], 1, _router.FitsSearchRequest);
+            return RevIncludeQueryCompiler.Compile(plan, occurrence, page, [.. Shards.Select(shard => shard.Id)], 1, _router.FitsSearchRequest);
         }
         catch (RevIncludeCompilationException exception)
         {
-            ShardDescriptor refused = exception.Shard == a.Owner.Id ? a.Owner : a.Other;
+            ShardDescriptor refused = OwnerOf(exception.Shard);
             _step.Enter(ReferenceProbe.ReferenceLookup, refused, Partner(a, refused));
             throw;
         }

@@ -270,6 +270,12 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether a <c>subject</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterReferenceArms { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list whose alternatives all name other owners' Patients is answered for its first
+    /// alternative only, while any list with an own-side alternative is answered in full.
+    /// </summary>
+    public bool DropsLaterArmsWhenAllForeign { get; set; }
+
     /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterCodeArms { get; set; }
 
@@ -521,11 +527,13 @@ internal sealed class WitnessOwner
     private bool Matches(StoredObservation observation, string key, string value)
     {
         List<string> alternatives = Alternatives(value);
+        bool allForeign = alternatives.All(a => a.Contains("://", StringComparison.Ordinal) && !a.StartsWith(BaseUrl + "/", StringComparison.Ordinal));
+        bool dropsReferenceArms = DropsLaterReferenceArms || (DropsLaterArmsWhenAllForeign && allForeign);
         return key switch
         {
             "_id" => alternatives.Contains(observation.Id),
             "code" => (DropsLaterCodeArms ? alternatives.Take(1) : alternatives).Any(observation.Codes.Contains),
-            _ => (DropsLaterReferenceArms ? alternatives.Take(1) : alternatives).Any(searched => SubjectMatches(observation.Subject, searched)),
+            _ => (dropsReferenceArms ? alternatives.Take(1) : alternatives).Any(searched => SubjectMatches(observation.Subject, searched)),
         };
     }
 

@@ -12,7 +12,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <para>For each pair of owners it looks for a shared Patient id (ordinal) for which the inventory holds, on each owner, an
 /// Observation per exact spelling (relative, its own absolute URL, the other owner's absolute URL), an unrelated control, two
 /// codes each carried by a row without the other plus a row with neither, two further Patients, a named shared Patient, and a
-/// cross-owner Observation whose id no other inventoried Observation shares. Every combination is searched.</para>
+/// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
+/// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
+/// combination is searched.</para>
 /// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
@@ -85,8 +87,24 @@ internal sealed class ReferenceWitnessDiscovery(
                 (Candidate? cb, string? missingB) = FindCandidate(b, a, id);
                 if (ca is not null && cb is not null)
                 {
-                    found = (ca, cb);
-                    break;
+                    // The served revinclude also sends this pair's two keys to every other owner, where both alternatives
+                    // are foreign: each such owner needs a row naming each key, so a dropped arm returns another set.
+                    if (ThirdPartyMissing(a, b, id) is not { } thirdParty)
+                    {
+                        found = (ca, cb);
+                        break;
+                    }
+
+                    if (Conclusive(thirdParty.Owner))
+                    {
+                        incomplete ??= (thirdParty.Owner, thirdParty.Unnamed, "third-party-foreign-absolute");
+                    }
+                    else
+                    {
+                        undecided = true;
+                    }
+
+                    continue;
                 }
 
                 missingA = missingA is not null && Conclusive(a) ? missingA : null;
@@ -247,6 +265,26 @@ internal sealed class ReferenceWitnessDiscovery(
                 inventories[shard.Id] = new ShardInventory(rows, InventoryEnd.Budget);
             }
         }
+    }
+
+    // The first owner outside the pair holding no row whose stored subject is exactly one of the pair's absolute URLs for id,
+    // and the pair owner that URL names; null when every other owner can tell both arms apart.
+    private (ShardDescriptor Owner, ShardDescriptor Unnamed)? ThirdPartyMissing(ShardDescriptor a, ShardDescriptor b, string id)
+    {
+        ResourceId parsed = ResourceId.Parse(id);
+        foreach (ShardDescriptor third in Shards.Where(shard => shard != a && shard != b))
+        {
+            foreach (ShardDescriptor named in new[] { a, b })
+            {
+                string url = Registry.FullUrl(Key(named, PatientType, parsed));
+                if (!inventory.Observations[third.Id].Rows.Any(row => row.Subject == url))
+                {
+                    return (third, named);
+                }
+            }
+        }
+
+        return null;
     }
 
     // The witness set on owner around a Patient id the other owner also holds, short of its code pair, searching every
