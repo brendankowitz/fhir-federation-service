@@ -68,7 +68,7 @@ public static class StrictHandlingProbe
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        return await ProbeCoreAsync(client, shard, type, method, advertisement: null, specification: null, cancellationToken).ConfigureAwait(false);
+        return await ProbeCoreAsync(client, shard, type, method, advertisement: null, specification: null, context: default, observePage: null, cancellationToken).ConfigureAwait(false);
     }
 
     // The startup worker must check the version of the exact advertisement fetched for this probe.
@@ -79,7 +79,7 @@ public static class StrictHandlingProbe
         ShardSearchMethod method,
         IFederationSearchSpecification specification,
         CancellationToken cancellationToken) =>
-        ProbeCoreAsync(client, shard, type, method, advertisement: null, specification, cancellationToken);
+        ProbeCoreAsync(client, shard, type, method, advertisement: null, specification, context: default, observePage: null, cancellationToken);
 
     // Same probe against an advertisement the caller already holds, so the evidence it vouches for is the evidence used
     // and no second metadata fetch can supply a different one.
@@ -90,7 +90,22 @@ public static class StrictHandlingProbe
         ShardSearchMethod method,
         ShardCapabilityEvidence advertisement,
         CancellationToken cancellationToken) =>
-        ProbeCoreAsync(client, shard, type, method, advertisement, specification: null, cancellationToken);
+        ProbeCoreAsync(client, shard, type, method, advertisement, specification: null, context: default, observePage: null, cancellationToken);
+
+    // The same probe against a held advertisement, with every exchange charged to meter instead of the client's own meter, so a
+    // caller can bound it within its own budget. observePage, when given, sees each page the probe reads, with the most
+    // entries that exchange may return; an exception it throws propagates from the probe. A credential outage is still a
+    // negative outcome at its stage, and only a lone 400 is still proof.
+    internal static Task<StrictHandlingProbeResult> ProbeMeteredAsync(
+        HttpShardClient client,
+        ShardDescriptor shard,
+        ResourceType type,
+        ShardSearchMethod method,
+        ShardCapabilityEvidence advertisement,
+        IShardTransferMeter meter,
+        Action<ShardPage, int>? observePage,
+        CancellationToken cancellationToken) =>
+        ProbeCoreAsync(client, shard, type, method, advertisement, specification: null, new ShardRequestContext(meter, callerId: null), observePage, cancellationToken);
 
     private static async Task<StrictHandlingProbeResult> ProbeCoreAsync(
         HttpShardClient client,
@@ -99,6 +114,8 @@ public static class StrictHandlingProbe
         ShardSearchMethod method,
         ShardCapabilityEvidence? advertisement,
         IFederationSearchSpecification? specification,
+        ShardRequestContext context,
+        Action<ShardPage, int>? observePage,
         CancellationToken cancellationToken)
     {
         StrictHandlingProbeResult Result(StrictHandlingProbeOutcome outcome)
@@ -135,21 +152,23 @@ public static class StrictHandlingProbe
             return Result(StrictHandlingProbeOutcome.NotAdvertised);
         }
 
+        ShardPage control;
         try
         {
-            await client.SearchForProbeAsync(Request(shard, type, method, []), witness: null, cancellationToken).ConfigureAwait(false);
+            control = await client.SearchForProbeAsync(Request(shard, type, method, []), context, witness: null, cancellationToken).ConfigureAwait(false);
         }
         catch (ShardCallException)
         {
             return Result(StrictHandlingProbeOutcome.ControlFailed);
         }
 
+        observePage?.Invoke(control, 1);
         var witness = new WireWitness();
         ParameterOccurrence[] challenge = [new(UnadvertisedCode(advertisement, resource), ChallengeValue)];
+        ShardPage accepted;
         try
         {
-            await client.SearchForProbeAsync(Request(shard, type, method, challenge), witness, cancellationToken).ConfigureAwait(false);
-            return Result(StrictHandlingProbeOutcome.ChallengeAccepted);
+            accepted = await client.SearchForProbeAsync(Request(shard, type, method, challenge), context, witness, cancellationToken).ConfigureAwait(false);
         }
         catch (ShardCallException) when (witness.WasOnlyAnsweredWith(BadRequest))
         {
@@ -159,6 +178,9 @@ public static class StrictHandlingProbe
         {
             return Result(StrictHandlingProbeOutcome.ChallengeNotProven);
         }
+
+        observePage?.Invoke(accepted, 1);
+        return Result(StrictHandlingProbeOutcome.ChallengeAccepted);
     }
 
     private static ShardSearchRequest Request(ShardDescriptor shard, ResourceType type, ShardSearchMethod method, ParameterOccurrence[] parameters) =>

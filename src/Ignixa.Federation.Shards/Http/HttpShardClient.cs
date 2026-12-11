@@ -248,7 +248,11 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     // is reported as CredentialUnavailable, as for a metadata fetch, so a probe can record it. The witness, when given,
     // sees the wire of this exchange.
     internal Task<ShardPage> SearchForProbeAsync(ShardSearchRequest request, WireWitness? witness, CancellationToken cancellationToken) =>
-        SearchCoreAsync(request, context: default, witness, Operation.ProbeSearch, cancellationToken);
+        SearchForProbeAsync(request, context: default, witness, cancellationToken);
+
+    // The startup probes' search charged to the context's meter instead of the client's own.
+    internal Task<ShardPage> SearchForProbeAsync(ShardSearchRequest request, ShardRequestContext context, WireWitness? witness, CancellationToken cancellationToken) =>
+        SearchCoreAsync(request, context, witness, Operation.ProbeSearch, cancellationToken);
 
     private Task<ShardPage> SearchCoreAsync(
         ShardSearchRequest request, ShardRequestContext context, WireWitness? witness, Operation operation, CancellationToken cancellationToken)
@@ -304,7 +308,11 @@ public sealed class HttpShardClient : IShardClient, IDisposable
 
     // The startup probes' redemption; see SearchForProbeAsync.
     internal Task<ShardPage> ContinueForProbeAsync(ShardCursor cursor, CancellationToken cancellationToken) =>
-        ContinueCoreAsync(cursor, context: default, Operation.ProbeSearch, cancellationToken);
+        ContinueForProbeAsync(cursor, context: default, cancellationToken);
+
+    // The startup probes' redemption charged to the context's meter instead of the client's own.
+    internal Task<ShardPage> ContinueForProbeAsync(ShardCursor cursor, ShardRequestContext context, CancellationToken cancellationToken) =>
+        ContinueCoreAsync(cursor, context, Operation.ProbeSearch, cancellationToken);
 
     private Task<ShardPage> ContinueCoreAsync(ShardCursor cursor, ShardRequestContext context, Operation operation, CancellationToken cancellationToken)
     {
