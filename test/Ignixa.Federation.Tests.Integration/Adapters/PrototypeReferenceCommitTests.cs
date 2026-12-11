@@ -82,11 +82,7 @@ public sealed class PrototypeReferenceCommitTests
     {
         await using var rig = await LoggedRig.StartAsync();
         rig.World.East.Observations.RemoveAll(o => o.Id == "e-rel");
-        string padding = new('x', 600_000);
-        for (int i = 0; i < 60; i++)
-        {
-            rig.World.West.Observations.Add(new StoredObservation($"pad-{i:00}", null, ["c-pad"], "2026-01-01T10:00:00Z") { Padding = padding });
-        }
+        ExhaustTheBudgetOnWest(rig.World);
 
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
 
@@ -97,6 +93,123 @@ public sealed class PrototypeReferenceCommitTests
         rig.World.West.Server.Requests.Count(r => r.Target.Contains("Observation", StringComparison.Ordinal)).ShouldBeGreaterThan(40, "west's inventory ran into the budget");
     }
 
+    /// <summary>
+    /// East holds every inexpensive witness but only one distinct code, and west's inventory exhausts the byte budget: east's
+    /// completed inventory already rules out the code pair, so the Patient view is kept without another request.
+    /// </summary>
+    [Fact]
+    public async Task ABudgetExhaustedAfterAnotherOwnerProvedCodeAbsence_StillFallsBackToThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        List<StoredObservation> east = rig.World.East.Observations;
+        for (int i = 0; i < east.Count; i++)
+        {
+            east[i] = east[i] with { Codes = ["c-one"] };
+        }
+
+        ExhaustTheBudgetOnWest(rig.World);
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing distinct-codes", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
+    /// East's completed inventory holds a complete witness set, and west's inventory exhausts the byte budget: nothing read
+    /// settles absence, so the host stays cold and the warning names the exhausted owner and its peer.
+    /// </summary>
+    [Fact]
+    public async Task ABudgetExhaustedWithNoAbsenceProven_LeavesTheHostCold()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        ExhaustTheBudgetOnWest(rig.World);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
+        refused.Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+    }
+
+    /// <summary>
+    /// East declares only the untyped include and west only the typed one: each passes alone, but the common view plans no
+    /// include. With complete live witnesses that is a refusal naming the pair and step, never a silent Patient-only view.
+    /// </summary>
+    [Fact]
+    public async Task MixedIncludeDeclarations_WithCompleteWitnesses_RefuseNamingThePairAndStep()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.East.AdvertisesOnlyUntypedInclude = true);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
+        refused.Message.ShouldContain("probe ViewPlanning failed on shard east (k7q2) against shard west (p5w8)");
+        refused.Message.ShouldNotContain("127.0.0.1");
+    }
+
+    /// <summary>Mixed include declarations without a complete witness set are still absence: the Patient view, logged.</summary>
+    [Fact]
+    public async Task MixedIncludeDeclarations_WithoutCompleteWitnesses_KeepThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.AdvertisesOnlyUntypedInclude = true;
+            world.West.Observations.RemoveAll(o => o.Id == "w-for");
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("shard west (p5w8) has no complete witness set against shard east (k7q2); missing foreign-absolute", customMessage: logs);
+    }
+
+    /// <summary>
+    /// East's wire limit admits every single-key request it receives but not the lookup naming both owners' Patients, so the
+    /// revinclude compiler refuses east's request before anything is sent: the warning blames east, not the last owner queried.
+    /// </summary>
+    [Fact]
+    public async Task ARevIncludeLookupThatDoesNotFitOneOwner_BlamesThatOwner()
+    {
+        int limit;
+        await using (LoggedRig measured = await LoggedRig.StartAsync())
+        {
+            (await PrototypeBackendCatalog.TryAdmitAsync(measured.Router, measured.Refresher, Ct)).ShouldNotBeNull();
+            RecordedRequest[] east = [.. measured.Owners.East.Requests];
+            int bothKeys = Array.FindIndex(east, r => r.Target.Contains("subject=", StringComparison.Ordinal)
+                && (r.Target.Contains(',', StringComparison.Ordinal) || r.Target.Contains("%2C", StringComparison.OrdinalIgnoreCase)));
+            bothKeys.ShouldBeGreaterThan(0);
+            int before = east[..bothKeys].Max(r => r.Target.Length);
+            int needed = east[bothKeys].Target.Length;
+            (needed - before).ShouldBeGreaterThan(16, "the two-key lookup is clearly longer than anything east received before it");
+            limit = before + ((needed - before) / 2);
+        }
+
+        await using var rig = await LoggedRig.StartAsync(limits: new Dictionary<string, ShardRequestLimits> { ["east"] = new(limit, 8192) });
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
+        refused.Message.ShouldContain("probe ReferenceLookup failed on shard east (k7q2) against shard west (p5w8)");
+        refused.Message.ShouldNotContain("subject=");
+        refused.Message.ShouldNotContain("127.0.0.1");
+    }
+
+    // West's Observation inventory outgrows the run's byte budget: about 36 MB in 600 KB pages against 32 MiB.
+    private static void ExhaustTheBudgetOnWest(ReferenceWitnessWorld world)
+    {
+        string padding = new('x', 600_000);
+        for (int i = 0; i < 60; i++)
+        {
+            world.West.Observations.Add(new StoredObservation($"pad-{i:00}", null, ["c-pad"], "2026-01-01T10:00:00Z") { Padding = padding });
+        }
+    }
+
     private sealed class LoggedRig : IAsyncDisposable
     {
         private readonly CancellationTokenSource _stop = new();
@@ -104,12 +217,14 @@ public sealed class PrototypeReferenceCommitTests
         private readonly SendCounter _meter = new();
         private readonly Task _run;
 
-        private LoggedRig()
+        private LoggedRig(Action<ReferenceWitnessWorld>? arrange, IReadOnlyDictionary<string, ShardRequestLimits>? limits)
         {
             World = new ReferenceWitnessWorld(Owners.East, Owners.West).Seed();
+            arrange?.Invoke(World);
             Owners.Override = World.Answer;
             ShardRegistry registry = ShardRegistry.Create(Owners.ShardOptions(), PrototypeBackendCatalog.Profiles);
-            Router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter);
+            Router = PrototypeOwners.CreateRouter(
+                registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter, limits);
             _services = new ServiceCollection()
                 .AddSingleton(registry)
                 .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
@@ -135,9 +250,10 @@ public sealed class PrototypeReferenceCommitTests
 
         public IReadOnlyDictionary<string, int> RouterSends => _meter.Sends.ToDictionary(p => p.Key.Value, p => p.Value);
 
-        public static async Task<LoggedRig> StartAsync()
+        public static async Task<LoggedRig> StartAsync(
+            Action<ReferenceWitnessWorld>? arrange = null, IReadOnlyDictionary<string, ShardRequestLimits>? limits = null)
         {
-            var rig = new LoggedRig();
+            var rig = new LoggedRig(arrange, limits);
             await AdapterRig.UntilAsync(() => rig.Refresher.Current.Shards.Values.All(e => e.Evidence is not null));
             return rig;
         }

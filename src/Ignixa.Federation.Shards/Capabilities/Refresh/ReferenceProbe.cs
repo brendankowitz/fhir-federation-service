@@ -9,6 +9,12 @@ internal enum ReferenceProbe
     /// <summary>A shard has registered link base aliases, whose stored spellings v1 neither emits nor proves.</summary>
     Aliases,
 
+    /// <summary>
+    /// Every witness set is complete, but the owners' common declarations do not project into a view that plans all four
+    /// reference operations, such as one owner declaring only the untyped include and another only the typed one.
+    /// </summary>
+    ViewPlanning,
+
     /// <summary>A Patient or Observation inventory search failed or broke the search contract, such as a repeated row or cursor.</summary>
     Inventory,
 

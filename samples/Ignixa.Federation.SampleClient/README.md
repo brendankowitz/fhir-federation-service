@@ -47,9 +47,11 @@ Search a federation. The stock host serves search only when you opt in with `Fed
 Its pinned prototype profiles allow Patient `_id`, `given` and `name` search and qualified Patient read, and cap each outbound
 request to an owner at one match. The `Observation.subject:Patient` reference paths (`_include`, `_revinclude`, the
 distributed forward chain and `_has`) and Observation `_id`/`code` search are admitted only when live witnesses on every owner
-prove that the owner's own-base absolute lookup form is local-only; relative references are never used for lookup and no
-count or total is admitted. Without witness candidates those searches get 400 as before, and witnesses that fail a probe leave
-the host cold (not ready). `_count=1` in the examples below is a different limit: the federation page size the
+prove that the owner's own-base absolute lookup form is local-only. Startup measures one relative-reference lookup per owner
+pair for its log, but relative references are never certified or emitted in served rewrites, and no count or total is
+admitted. When the bounded inventory proves the witnesses absent, those searches get 400 as before (the Patient view only);
+when absence is not proven and verification cannot finish (a witness fails a probe, the owners' declarations cannot plan
+the paths, or the probe budget runs out first) the host stays cold (not ready). `_count=1` in the examples below is a different limit: the federation page size the
 client asks the gateway for, one match per federation page. The examples use only `_id`, `given` and `_count=1`. The
 hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
 See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).

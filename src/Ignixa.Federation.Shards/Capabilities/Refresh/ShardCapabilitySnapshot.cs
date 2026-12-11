@@ -159,6 +159,9 @@ public sealed class ShardCapabilitySnapshot
     /// <summary>Gets the version of this snapshot's registry, which coverage attestations made from it must cite.</summary>
     internal string RegistryVersion => _registry.Version;
 
+    /// <summary>Gets the registry this snapshot belongs to.</summary>
+    internal ShardRegistry Registry => _registry;
+
     // Every shard must advertise every selected resource. Only the selected codes and include declarations it advertises are
     // kept, in advertised order. Every published code must then be in Core's view; Core publishes no direct reference
     // filter, so a reference code is kept for planning without being required there.

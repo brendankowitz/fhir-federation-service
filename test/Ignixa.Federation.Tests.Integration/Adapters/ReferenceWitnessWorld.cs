@@ -334,6 +334,9 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether metadata is the reduced Patient-only capture instead of the reference advertisement.</summary>
     public bool ReducedMetadata { get; set; }
 
+    /// <summary>Gets or sets whether the Observation include advertisement declares only the untyped <c>Observation:subject</c>.</summary>
+    public bool AdvertisesOnlyUntypedInclude { get; set; }
+
     public void AddPatient(string id, string family, string given) => Patients.Add(new StoredPatient(id, family, given, Tick()));
 
     public void AddObservation(string id, string? subject, params string[] codes) => Observations.Add(new StoredObservation(id, subject, codes, Tick()));
@@ -352,7 +355,15 @@ internal sealed class WitnessOwner
         string query = question < 0 ? string.Empty : path[(question + 1)..];
         if (resourcePath == "metadata")
         {
-            return ScriptedResponse.Json(PrototypeOwners.Metadata(ReducedMetadata ? MetadataName : $"{MetadataName}-reference"), beforeHead);
+            string metadata = PrototypeOwners.Metadata(ReducedMetadata ? MetadataName : $"{MetadataName}-reference");
+            if (AdvertisesOnlyUntypedInclude)
+            {
+                metadata = metadata
+                    .Replace("\"searchInclude\": [\"Observation:subject\", \"Observation:subject:Patient\"]", "\"searchInclude\": [\"Observation:subject\"]", StringComparison.Ordinal)
+                    .Replace("\"searchInclude\": [\"Observation:subject:Patient\"]", "\"searchInclude\": [\"Observation:subject\"]", StringComparison.Ordinal);
+            }
+
+            return ScriptedResponse.Json(metadata, beforeHead);
         }
 
         string[] segments = resourcePath.Split('/');

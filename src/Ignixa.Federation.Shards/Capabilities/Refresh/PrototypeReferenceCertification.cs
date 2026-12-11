@@ -28,9 +28,12 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <para><b>Candidates.</b> A candidate exists only when the bounded inventory finds a complete witness set for every pair of
 /// owners, in both directions. Without an advertised reference search on every shard or a Patient id two owners hold, the
 /// outcome is <see cref="ReferenceCertificationOutcome.NoCandidates"/>; with a shared id but an incomplete set it is
-/// <see cref="ReferenceCertificationOutcome.IncompleteWitnesses"/>. Both mean absence and keep the Patient view. Once every
+/// <see cref="ReferenceCertificationOutcome.IncompleteWitnesses"/>. Both mean absence and keep the Patient view. Whether the
+/// owners' common declarations project into a view that plans all four operations is decided only after discovery: with
+/// incomplete witnesses it is still absence, with complete ones a view that does not plan refuses. Once every
 /// set is complete, every later step must pass, or the outcome is <see cref="ReferenceCertificationOutcome.Refused"/>: an
-/// over-matching, missed, changed, truncated or budget-exhausted verification is never a narrower success. A malformed or
+/// over-matching, missed, changed, truncated or budget-exhausted verification is never a narrower success. An inventory read
+/// that exhausts the budget refuses only when nothing already read proves a witness set absent. A malformed or
 /// undecodable inventory page, an oversized page or a repeated row or cursor is a contract failure and refuses too; it is
 /// not absence.</para>
 /// <para><b>Witnesses.</b> For each pair of owners, a shared Patient id (ordinal) for which the inventory holds, on each
@@ -82,8 +85,8 @@ internal sealed class PrototypeReferenceCertification
     private readonly ReferenceProbeClient _client;
     private readonly ReferenceProbeBudget _budget;
     private readonly ShardCapabilitySnapshot _start;
-    private readonly SearchCapabilities _view;
-    private readonly SearchPlanner _planner;
+    private readonly SearchCapabilities? _view;
+    private readonly SearchPlanner? _planner;
     private readonly ReferenceClassifier _classifier;
     private readonly IReadOnlyDictionary<ShardId, CountDialect> _dialects;
     private readonly ILogger _log;
@@ -99,7 +102,7 @@ internal sealed class PrototypeReferenceCertification
         MultiShardHttpClient router,
         ReferenceProbeBudget budget,
         ShardCapabilitySnapshot start,
-        SearchCapabilities view,
+        SearchCapabilities? view,
         IReadOnlyDictionary<ShardId, CountDialect> dialects,
         ILogger log,
         CancellationToken caller,
@@ -107,11 +110,11 @@ internal sealed class PrototypeReferenceCertification
     {
         _router = router;
         _budget = budget;
-        _client = new ReferenceProbeClient(router.ForRequest(budget), budget, view.Registry);
+        _client = new ReferenceProbeClient(router.ForRequest(budget), budget, start.Registry);
         _start = start;
         _view = view;
-        _planner = new SearchPlanner(view, new ChainResolutionOptions(), new LimitOptions());
-        _classifier = new ReferenceClassifier(view.Registry);
+        _planner = view is null ? null : new SearchPlanner(view, new ChainResolutionOptions(), new LimitOptions());
+        _classifier = new ReferenceClassifier(start.Registry);
         _dialects = dialects;
         _log = log;
         _caller = caller;
@@ -128,7 +131,12 @@ internal sealed class PrototypeReferenceCertification
 
     private IReadOnlyList<ShardDescriptor> Shards => _start.Descriptors;
 
-    private ShardRegistry Registry => _view.Registry;
+    private ShardRegistry Registry => _start.Registry;
+
+    // The certified view and its planner exist past the ViewPlanning step, which refuses a run without them.
+    private SearchCapabilities View => _view ?? throw new InvalidOperationException("The reference view is used before the ViewPlanning step.");
+
+    private SearchPlanner Planner => _planner ?? throw new InvalidOperationException("The reference view is used before the ViewPlanning step.");
 
     /// <summary>Runs the certification against the evidence <paramref name="start"/> holds.</summary>
     /// <param name="router">The real transport over the start snapshot's registry.</param>
@@ -149,10 +157,9 @@ internal sealed class PrototypeReferenceCertification
             return new ReferenceCertificationOutcome.NoCandidates("not every shard advertises the Observation reference search");
         }
 
-        if (!TryCreateView(start, out SearchCapabilities? view))
-        {
-            return new ReferenceCertificationOutcome.NoCandidates("the advertised reference search does not plan the reference paths");
-        }
+        // A view that does not plan is not absence: whether it refuses depends on whether the witnesses are complete, which
+        // only the inventories can tell.
+        SearchCapabilities? view = TryCreateView(start, out SearchCapabilities? planned) ? planned : null;
 
         using var elapsed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         elapsed.CancelAfter(MaxElapsed);
@@ -356,24 +363,26 @@ internal sealed class PrototypeReferenceCertification
             }
         }
 
+        // Then each read owner's code pair, which depends on neither the Patient id nor any other owner, so a completed
+        // inventory settles it even when another owner's read exhausted the budget. Every read owner is indexed before
+        // anything is decided: an owner proven to have no qualifying pair settles the fallback whatever the other owners'
+        // reads or indexes ran into; only with no absence proven does an exhausted read or index refuse, naming that owner.
+        Dictionary<ShardId, CodeSearch> codes = Shards.Where(shard => _observations.ContainsKey(shard.Id))
+            .ToDictionary(shard => shard.Id, shard => SearchCodes(_observations[shard.Id].Rows));
+        if (Shards.FirstOrDefault(shard => codes.TryGetValue(shard.Id, out CodeSearch search) && search.Outcome == CodeOutcome.Absent) is { } absent)
+        {
+            return new ReferenceCertificationOutcome.IncompleteWitnesses(absent, PeerOf(absent, collisions), "distinct-codes");
+        }
+
         if (exhausted is not null)
         {
-            Enter(ReferenceProbe.Budget, exhausted, Shards.First(shard => shard != exhausted));
+            Enter(ReferenceProbe.Budget, exhausted, PeerOf(exhausted, collisions));
             return Refuse(ReferenceProbe.Budget);
         }
 
-        // Then each owner's code pair, which does not depend on the Patient id. Every owner is indexed before anything is
-        // decided: an owner proven to have no qualifying pair settles the fallback even if another owner's index would
-        // exceed the budget; only with no absence proven does an exhausted index refuse, naming the owner indexed.
-        Dictionary<ShardId, CodeSearch> codes = Shards.ToDictionary(shard => shard.Id, shard => SearchCodes(_observations[shard.Id].Rows));
-        if (candidates.SelectMany(pair => new[] { pair.A, pair.B }).FirstOrDefault(c => codes[c.Owner.Id] is { Outcome: CodeOutcome.Absent }) is { } absent)
+        if (Shards.FirstOrDefault(shard => codes[shard.Id].Outcome == CodeOutcome.OverBudget) is { } overflowing)
         {
-            return new ReferenceCertificationOutcome.IncompleteWitnesses(absent.Owner, absent.Other, "distinct-codes");
-        }
-
-        if (candidates.SelectMany(pair => new[] { pair.A, pair.B }).FirstOrDefault(c => codes[c.Owner.Id] is { Outcome: CodeOutcome.OverBudget }) is { } overflowing)
-        {
-            Enter(ReferenceProbe.Budget, overflowing.Owner, overflowing.Other);
+            Enter(ReferenceProbe.Budget, overflowing, PeerOf(overflowing, collisions));
             return Refuse(ReferenceProbe.Budget);
         }
 
@@ -385,6 +394,13 @@ internal sealed class PrototypeReferenceCertification
         {
             partners.TryAdd(a.Owner.Id, b.Owner);
             partners.TryAdd(b.Owner.Id, a.Owner);
+        }
+
+        // Complete witnesses on owners whose common declarations cannot carry the four operations: a refusal, not absence.
+        if (_view is null)
+        {
+            Enter(ReferenceProbe.ViewPlanning, witnesses[0].A.Owner, witnesses[0].B.Owner);
+            return Refuse(ReferenceProbe.ViewPlanning);
         }
 
         foreach (ShardDescriptor shard in Shards)
@@ -439,7 +455,14 @@ internal sealed class PrototypeReferenceCertification
         }
 
         _token.ThrowIfCancellationRequested();
-        return new ReferenceCertificationOutcome.Certified(_view, partners);
+        return new ReferenceCertificationOutcome.Certified(View, partners);
+    }
+
+    // The owner a refusal or absence about shard is reported against: the other side of its first required pair.
+    private static ShardDescriptor PeerOf(ShardDescriptor shard, List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions)
+    {
+        (ShardDescriptor a, ShardDescriptor b, _) = collisions.First(pair => pair.A == shard || pair.B == shard);
+        return a == shard ? b : a;
     }
 
     // Reads every owner's inventory of one type in registry order, stopping at the first owner whose read exhausts the run's
@@ -660,7 +683,7 @@ internal sealed class PrototypeReferenceCertification
     // any is judged; then every lookup must return exactly its expected rows.
     private async Task<bool> ReferenceLookupsAsync(Witness a)
     {
-        QueryPlan plan = TryPlan(_planner, PatientType, $"_revinclude={RevInclude}")
+        QueryPlan plan = TryPlan(Planner, PatientType, $"_revinclude={RevInclude}")
             ?? throw new InvalidOperationException("The certified revinclude no longer plans on its own view.");
         PlannedOccurrence occurrence = plan.Occurrences.Single(o => o.Kind == OccurrenceKind.RevInclude);
         ShardDescriptor[] owners = [a.Owner, a.Other];
@@ -676,7 +699,7 @@ internal sealed class PrototypeReferenceCertification
         var lookups = new List<(ShardDescriptor Queried, ResourceKey[] Targets, List<ShardEntry> Returned)>();
         foreach (ResourceKey[] page in new ResourceKey[][] { [keys[0]], [keys[1]], keys })
         {
-            foreach (ShardSearchRequest request in RevIncludeQueryCompiler.Compile(plan, occurrence, page, [a.Owner.Id, a.Other.Id], 1, _router.FitsSearchRequest))
+            foreach (ShardSearchRequest request in Compile(a, plan, occurrence, page))
             {
                 ShardDescriptor queried = request.Shard == a.Owner.Id ? a.Owner : a.Other;
                 Enter(ReferenceProbe.ReferenceLookup, queried, Partner(a, queried));
@@ -712,6 +735,23 @@ internal sealed class PrototypeReferenceCertification
     }
 
     private static ShardDescriptor Partner(Witness w, ShardDescriptor queried) => queried == w.Owner ? w.Other : w.Owner;
+
+    // The gateway's revinclude lookups for one page. A request the compiler refuses names its own shard, which may not be the
+    // owner last queried, so the step is re-entered for that owner and its peer before the refusal propagates; neither the
+    // exception nor the query is logged.
+    private IReadOnlyList<ShardSearchRequest> Compile(Witness a, QueryPlan plan, PlannedOccurrence occurrence, ResourceKey[] page)
+    {
+        try
+        {
+            return RevIncludeQueryCompiler.Compile(plan, occurrence, page, [a.Owner.Id, a.Other.Id], 1, _router.FitsSearchRequest);
+        }
+        catch (RevIncludeCompilationException exception)
+        {
+            ShardDescriptor refused = exception.Shard == a.Owner.Id ? a.Owner : a.Other;
+            Enter(ReferenceProbe.ReferenceLookup, refused, Partner(a, refused));
+            throw;
+        }
+    }
 
     // A fixed label for which stored spellings a lookup returned, read from the returned bodies: never a value.
     private string Form(ShardDescriptor queried, List<ShardEntry> returned, ResourceKey own, ResourceKey foreign)
@@ -749,12 +789,12 @@ internal sealed class PrototypeReferenceCertification
     private async Task<bool> IncludeAsync(Witness w)
     {
         Enter(ReferenceProbe.Include, w.Owner, w.Other);
-        if (TryPlan(_planner, ObservationType, $"_include={IncludeTyped}") is not { } plan)
+        if (TryPlan(Planner, ObservationType, $"_include={IncludeTyped}") is not { } plan)
         {
             return false;
         }
 
-        var resolver = new ForwardIncludeResolver(_client, Registry, 16, _view.Specification, _router.FitsSearchRequest);
+        var resolver = new ForwardIncludeResolver(_client, Registry, 16, View.Specification, _router.FitsSearchRequest);
         IncludeResult result = await resolver.ResolveAsync(
             [w.Relative.Entry, w.Foreign.Entry], [.. plan.Occurrences.Where(o => o.Kind == OccurrenceKind.Include)], Readable, 16, _token).ConfigureAwait(false);
         return result.Outcomes.Count == 0
@@ -790,12 +830,12 @@ internal sealed class PrototypeReferenceCertification
             return false;
         }
 
-        if (TryPlan(_planner, ObservationType, $"subject:Patient.name={Uri.EscapeDataString(Escape(w.Name))}") is not { } plan)
+        if (TryPlan(Planner, ObservationType, $"subject:Patient.name={Uri.EscapeDataString(Escape(w.Name))}") is not { } plan)
         {
             return false;
         }
 
-        var resolver = new ForwardChainResolver(_client, Registry, _view.Specification, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
+        var resolver = new ForwardChainResolver(_client, Registry, View.Specification, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
         if (await resolver.ResolveAsync(plan, Readable, MaxRowsPerSearch, MaxBytes, _token).ConfigureAwait(false) is not ForwardChainReady ready
             || !ready.Witnesses.Values.Single().ToHashSet().SetEquals(keys))
         {
@@ -819,9 +859,9 @@ internal sealed class PrototypeReferenceCertification
     {
         Enter(ReferenceProbe.ReverseChain, w.Owner, w.Other);
         var resolver = new ReverseChainResolver(
-            _client, _view, new FederatedCountExecutor(_client, _view, _dialects, 1), _router.FitsSearchRequest,
+            _client, View, new FederatedCountExecutor(_client, View, _dialects, 1), _router.FitsSearchRequest,
             MaxRowsPerSearch, MaxRowsPerSearch, 1, TimeSpan.FromSeconds(30));
-        if (TryPlan(_planner, PatientType, $"_has:Observation:subject:_id={Uri.EscapeDataString(Escape(w.Foreign.Id))}") is not { } crossPlan)
+        if (TryPlan(Planner, PatientType, $"_has:Observation:subject:_id={Uri.EscapeDataString(Escape(w.Foreign.Id))}") is not { } crossPlan)
         {
             return false;
         }
@@ -839,7 +879,7 @@ internal sealed class PrototypeReferenceCertification
             absent += "-x";
         }
 
-        return TryPlan(_planner, PatientType, $"_has:Observation:subject:_id={absent}") is { } nonePlan
+        return TryPlan(Planner, PatientType, $"_has:Observation:subject:_id={absent}") is { } nonePlan
             && (await resolver.ResolveAsync(nonePlan, Readable, MaxRowsPerSearch, _token).ConfigureAwait(false)).Targets.Count == 0;
     }
 
