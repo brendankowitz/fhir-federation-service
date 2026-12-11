@@ -36,6 +36,8 @@ internal sealed class ReferenceWitnessWorld
     {
         East = new WitnessOwner("east", east, countWithSummary: true);
         West = new WitnessOwner("west", west, countWithSummary: false);
+        East.Partner = West;
+        West.Partner = East;
     }
 
     public WitnessOwner East { get; }
@@ -45,13 +47,40 @@ internal sealed class ReferenceWitnessWorld
     /// <summary>Gets or sets a hook that runs before every answer's head is sent; <see langword="null"/> runs none.</summary>
     public Func<WitnessOwner, RecordedRequest, Func<CancellationToken, Task>?>? BeforeHead { get; set; }
 
+    /// <summary>
+    /// Each mutation <see cref="Break"/> applies to a complete witness set, the probe that must refuse it, and the owners it
+    /// names. Every one leaves the host cold; an incomplete witness set is not a mutation but the Patient-only fallback.
+    /// </summary>
+    public static IEnumerable<(string Mutation, string Probe, string Owner, string Other)> Mutations =>
+    [
+        ("own absolute leaks a foreign spelling", "ReferenceLookup", "west", "east"),
+        ("own absolute misses the relative spelling", "ReferenceLookup", "east", "west"),
+        ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
+        ("lookup returns a changed body under the same key", "ReferenceLookup", "west", "east"),
+        ("include returns another Patient body under the same key", "Include", "east", "west"),
+        ("code OR drops the second arm of a multi-coded inventory", "TokenAlternatives", "west", "east"),
+        ("a versioned relative spelling the lookup misses", "ReferenceLookup", "east", "west"),
+        ("an ambiguous stored spelling", "Inventory", "east", "west"),
+        ("Observation strict probe answered 200", "StrictHandling", "east", "west"),
+        ("Observation replay changes", "LastUpdatedReplay", "west", "east"),
+        ("budget exhausted during verification", "Budget", "west", "east"),
+        ("Patient inventory truncated around a complete witness set", "Budget", "west", "east"),
+        ("count dialect not verified", "CountDialect", "east", "west"),
+        ("Observation inventory cursor cycles", "Inventory", "west", "none"),
+        ("Observation inventory cursor repeats at the row limit", "Inventory", "west", "none"),
+        ("Observation inventory repeats a row", "Inventory", "west", "none"),
+        ("Observation inventory page exceeds _count", "Inventory", "west", "none"),
+        ("undecodable stored subject", "Inventory", "east", "none"),
+    ];
+
     /// <summary>The standard witness set on both owners.</summary>
-    public ReferenceWitnessWorld Seed()
+    /// <param name="sharedFamily">The family name of both shared Patients.</param>
+    public ReferenceWitnessWorld Seed(string sharedFamily = SharedFamily)
     {
-        East.AddPatient(SharedId, SharedFamily, "Ana");
+        East.AddPatient(SharedId, sharedFamily, "Ana");
         East.AddPatient("ep2", "Birch", "Cy");
         East.AddPatient("ep3", "Cedar", "Di");
-        West.AddPatient(SharedId, SharedFamily, "Bo");
+        West.AddPatient(SharedId, sharedFamily, "Bo");
         West.AddPatient("wp2", "Dune", "Ed");
         West.AddPatient("wp3", "Elm", "Fay");
         SeedObservations(East, West, "e");
@@ -86,6 +115,25 @@ internal sealed class ReferenceWitnessWorld
             case "reference OR drops an arm":
                 West.DropsLaterReferenceArms = true;
                 break;
+            case "lookup returns a changed body under the same key":
+                West.ChangesLookupBodies = true;
+                break;
+            case "include returns another Patient body under the same key":
+                East.SwapsSinglePatientBodies = true;
+                break;
+            case "code OR drops the second arm of a multi-coded inventory":
+                // The cross-owner witness also carries the relative witness's code, so the first-coding pair would not
+                // tell a dropped second arm apart; only arms each with an exclusive row do.
+                West.Observations[West.Observations.FindIndex(o => o.Id == "w-for")] =
+                    West.Observations.Single(o => o.Id == "w-for") with { Codes = ["c-w-for", "c-w-rel"] };
+                West.DropsLaterCodeArms = true;
+                break;
+            case "a versioned relative spelling the lookup misses":
+                East.AddObservation("e-ver", $"Patient/{SharedId}/_history/1", "c-e-ver");
+                break;
+            case "an ambiguous stored spelling":
+                East.AddObservation("e-amb", $"Patient/{SharedId}?_x=1", "c-e-amb");
+                break;
             case "Observation strict probe answered 200":
                 East.ObservationIgnoresUnknownParameters = true;
                 break;
@@ -95,32 +143,52 @@ internal sealed class ReferenceWitnessWorld
             case "budget exhausted during verification":
                 West.EndlessReferenceLookups = true;
                 break;
+            case "Patient inventory truncated around a complete witness set":
+                AddFillerPatients(West);
+                break;
             case "count dialect not verified":
                 East.MiscountsTotals = true;
                 break;
             case "Observation inventory cursor cycles":
-                West.CyclesObservationInventory = true;
+                West.InventoryCursorRepeatsAt = 1;
+                break;
+            case "Observation inventory cursor repeats at the row limit":
+                // An incomplete witness set, so stopping at the row limit would read as absence, not a contract failure.
+                East.Observations.RemoveAll(o => o.Id == "e-rel");
+                AddFillerObservations(West);
+                West.InventoryCursorRepeatsAt = 64;
+                break;
+            case "Observation inventory repeats a row":
+                West.InventoryRepeatsARow = true;
+                break;
+            case "Observation inventory page exceeds _count":
+                West.InventoryPagesOversize = true;
+                break;
+            case "undecodable stored subject":
+                East.Observations.Add(new StoredObservation("e-bad", null, ["c-e-bad"], "2026-01-01T00:00:59Z") { RawSubject = "\"\\uD800\"" });
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(mutation), mutation, "Unknown mutation.");
         }
     }
 
-    /// <summary>
-    /// Each mutation <see cref="Break"/> applies to a complete witness set, the probe that must refuse it, and the owners it
-    /// names. Every one leaves the host cold; an incomplete witness set is not a mutation but the Patient-only fallback.
-    /// </summary>
-    public static IEnumerable<(string Mutation, string Probe, string Owner, string Other)> Mutations =>
-    [
-        ("own absolute leaks a foreign spelling", "ReferenceLookup", "west", "east"),
-        ("own absolute misses the relative spelling", "ReferenceLookup", "east", "west"),
-        ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
-        ("Observation strict probe answered 200", "StrictHandling", "east", "none"),
-        ("Observation replay changes", "LastUpdatedReplay", "west", "none"),
-        ("budget exhausted during verification", "Budget", "west", "east"),
-        ("count dialect not verified", "CountDialect", "east", "west"),
-        ("Observation inventory cursor cycles", "Inventory", "west", "none"),
-    ];
+    /// <summary>Adds more Patients than one bounded inventory reads, after the ones already stored.</summary>
+    public static void AddFillerPatients(WitnessOwner owner)
+    {
+        for (int i = 0; i < 70; i++)
+        {
+            owner.AddPatient($"filler-{i:00}", "Zed", "Zoe");
+        }
+    }
+
+    /// <summary>Adds more Observations than one bounded inventory reads, after the ones already stored.</summary>
+    public static void AddFillerObservations(WitnessOwner owner)
+    {
+        for (int i = 0; i < 70; i++)
+        {
+            owner.AddObservation($"filler-{i:00}", null, "c-filler");
+        }
+    }
 
     private static void SeedObservations(WitnessOwner owner, WitnessOwner other, string prefix)
     {
@@ -137,6 +205,7 @@ internal sealed class WitnessOwner
     private readonly bool _countWithSummary;
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Continuation> _continuations = [];
+    private string? _firstInventoryToken;
     private int _nextToken;
     private int _clock;
 
@@ -153,6 +222,9 @@ internal sealed class WitnessOwner
 
     public string BaseUrl => Server.BaseUrl;
 
+    /// <summary>Gets or sets the other owner.</summary>
+    public WitnessOwner? Partner { get; set; }
+
     public List<StoredPatient> Patients { get; } = [];
 
     public List<StoredObservation> Observations { get; } = [];
@@ -166,6 +238,18 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether a <c>subject</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterReferenceArms { get; set; }
 
+    /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
+    public bool DropsLaterCodeArms { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a <c>subject</c> lookup returns the right rows as a newer version whose subject names the other
+    /// owner's shared Patient: every key is right, the body is not.
+    /// </summary>
+    public bool ChangesLookupBodies { get; set; }
+
+    /// <summary>Gets or sets whether a Patient search by one <c>_id</c> returns a body that is not the stored one.</summary>
+    public bool SwapsSinglePatientBodies { get; set; }
+
     /// <summary>Gets or sets whether an unknown Observation parameter is ignored instead of refused (no strict handling there).</summary>
     public bool ObservationIgnoresUnknownParameters { get; set; }
 
@@ -178,15 +262,24 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether an Observation search by <c>subject</c> never ends (the inventory still does).</summary>
     public bool EndlessReferenceLookups { get; set; }
 
-    /// <summary>Gets or sets whether the unfiltered Observation inventory's <c>next</c> cursor repeats itself.</summary>
-    public bool CyclesObservationInventory { get; set; }
+    /// <summary>
+    /// Gets or sets the row offset at which the unfiltered Observation inventory hands out its first cursor target again, while
+    /// still serving distinct rows; zero never repeats.
+    /// </summary>
+    public int InventoryCursorRepeatsAt { get; set; }
+
+    /// <summary>Gets or sets whether the unfiltered Observation inventory serves its first row again on the second page.</summary>
+    public bool InventoryRepeatsARow { get; set; }
+
+    /// <summary>Gets or sets whether the unfiltered Observation inventory's first page holds two rows despite <c>_count=1</c>.</summary>
+    public bool InventoryPagesOversize { get; set; }
 
     /// <summary>Gets or sets whether metadata is the reduced Patient-only capture instead of the reference advertisement.</summary>
     public bool ReducedMetadata { get; set; }
 
     public void AddPatient(string id, string family, string given) => Patients.Add(new StoredPatient(id, family, given, Tick()));
 
-    public void AddObservation(string id, string? subject, string code) => Observations.Add(new StoredObservation(id, subject, code, Tick()));
+    public void AddObservation(string id, string? subject, params string[] codes) => Observations.Add(new StoredObservation(id, subject, codes, Tick()));
 
     public ScriptedResponse? Answer(RecordedRequest request, Func<CancellationToken, Task>? beforeHead)
     {
@@ -253,13 +346,10 @@ internal sealed class WitnessOwner
         return alternatives;
     }
 
-    private static bool StartsWith(string? text, string prefix) =>
-        text is not null && text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
-
     private string Tick()
     {
         int tick = Interlocked.Increment(ref _clock);
-        return $"2026-01-01T00:00:{tick:00}Z";
+        return $"2026-01-01T{tick / 3600:00}:{tick / 60 % 60:00}:{tick % 60:00}Z";
     }
 
     private ScriptedResponse Search(string type, string query, string target, Func<CancellationToken, Task>? beforeHead)
@@ -305,15 +395,23 @@ internal sealed class WitnessOwner
 
         string self = BaseUrl + target["/fhir".Length..];
         List<string> rows;
-        bool endless = type == "Observation" && EndlessReferenceLookups && filters.Any(f => f.Key == "subject") && pageSize > 0;
+        bool subjectLookup = filters.Any(f => f.Key == "subject");
+        bool endless = type == "Observation" && EndlessReferenceLookups && subjectLookup && pageSize > 0;
         if (type == "Patient")
         {
             IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
-            rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients).Select(p => p.Json())];
+            bool swap = SwapsSinglePatientBodies && filters is [("_id", string single)] && Alternatives(single).Count == 1;
+            rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients)
+                .Select(p => (swap ? p with { Given = "Swapped" } : p).Json())];
         }
         else
         {
             IEnumerable<StoredObservation> observations = Observations.Where(o => filters.All(f => Matches(o, f.Key, f.Value)));
+            if (ChangesLookupBodies && subjectLookup)
+            {
+                observations = observations.Select(o => o with { Subject = $"{Partner!.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", Version = "2" });
+            }
+
             rows = [.. (sorted ? observations.OrderBy(o => o.LastUpdated, StringComparer.Ordinal) : observations).Select(o => o.Json())];
         }
 
@@ -325,8 +423,8 @@ internal sealed class WitnessOwner
             return ScriptedResponse.Json(Searchsets.Page(self, null, total), beforeHead);
         }
 
-        bool cycles = type == "Observation" && CyclesObservationInventory && filters.Count == 0 && !sorted;
-        return Page(self, new Continuation(type, rows, 0, pageSize, sorted && type == "Observation", endless, cycles), beforeHead);
+        bool inventory = type == "Observation" && filters.Count == 0 && !sorted;
+        return Page(self, new Continuation(type, rows, 0, pageSize, sorted && type == "Observation", endless, inventory), beforeHead);
     }
 
     private bool Matches(StoredObservation observation, string key, string value)
@@ -335,7 +433,7 @@ internal sealed class WitnessOwner
         return key switch
         {
             "_id" => alternatives.Contains(observation.Id),
-            "code" => alternatives.Contains(observation.Code),
+            "code" => (DropsLaterCodeArms ? alternatives.Take(1) : alternatives).Any(observation.Codes.Contains),
             _ => (DropsLaterReferenceArms ? alternatives.Take(1) : alternatives).Any(searched => SubjectMatches(observation.Subject, searched)),
         };
     }
@@ -386,16 +484,29 @@ internal sealed class WitnessOwner
     {
         List<string> page;
         bool more;
+        int advance = continuation.PageSize;
         if (continuation.Endless)
         {
-            page = [Searchsets.Entry(new StoredObservation($"endless-{continuation.Offset}", null, "c-endless", "2026-01-01T00:00:00Z").Json())];
+            page = [Searchsets.Entry(new StoredObservation($"endless-{continuation.Offset}", null, ["c-endless"], "2026-01-01T00:00:00Z").Json())];
             more = true;
         }
         else
         {
-            page = [.. continuation.Rows.Skip(continuation.Offset).Take(continuation.PageSize)
+            int take = continuation.PageSize;
+            if (continuation.Inventory && InventoryPagesOversize && continuation.Offset == 0)
+            {
+                take = continuation.PageSize + 1;
+                advance = take;
+            }
+
+            if (continuation.Inventory && InventoryRepeatsARow && continuation.Offset == 0)
+            {
+                advance = 0;
+            }
+
+            page = [.. continuation.Rows.Skip(continuation.Offset).Take(take)
                 .Select(row => Searchsets.Entry(changed ? row.Replace("\"versionId\":\"1\"", "\"versionId\":\"2\"", StringComparison.Ordinal) : row))];
-            more = continuation.Offset + continuation.PageSize < continuation.Rows.Count;
+            more = continuation.Offset + take < continuation.Rows.Count;
         }
 
         string? next = null;
@@ -403,11 +514,16 @@ internal sealed class WitnessOwner
         {
             lock (_gate)
             {
-                // A cycling inventory hands out the same cursor again from the page it names.
-                string token = continuation.Cycles ? $"{Name}-cycle" : $"{Name}{++_nextToken}";
-                _continuations[token] = continuation.Cycles
-                    ? continuation with { Redemptions = 0 }
-                    : continuation with { Offset = continuation.Offset + continuation.PageSize, Redemptions = 0 };
+                int offset = continuation.Offset + advance;
+                string token = $"{Name}{++_nextToken}";
+                if (continuation.Inventory && InventoryCursorRepeatsAt > 0)
+                {
+                    // The cursor target repeats once the inventory reaches the configured offset; the rows behind it stay distinct.
+                    _firstInventoryToken ??= token;
+                    token = offset >= InventoryCursorRepeatsAt ? _firstInventoryToken : token;
+                }
+
+                _continuations[token] = continuation with { Offset = offset, Redemptions = 0 };
                 next = $"{BaseUrl}/{continuation.Type}?ct={token}";
             }
         }
@@ -415,7 +531,7 @@ internal sealed class WitnessOwner
         return ScriptedResponse.Json(Searchsets.Page(self, next, null, [.. page]), beforeHead);
     }
 
-    private sealed record Continuation(string Type, List<string> Rows, int Offset, int PageSize, bool Sorted, bool Endless, bool Cycles)
+    private sealed record Continuation(string Type, List<string> Rows, int Offset, int PageSize, bool Sorted, bool Endless, bool Inventory)
     {
         public int Redemptions { get; set; }
     }
@@ -434,15 +550,25 @@ internal sealed record StoredPatient(string Id, string Family, string Given, str
 
     public string Json() =>
         $"{{\"resourceType\":\"Patient\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
-        + $"\"name\":[{{\"family\":\"{Family}\",\"given\":[\"{Given}\"]}}]}}";
+        + $"\"name\":[{{\"family\":{JsonSerializer.Serialize(Family)},\"given\":[{JsonSerializer.Serialize(Given)}]}}]}}";
 }
 
 /// <summary>One stored Observation, with the subject reference exactly as stored.</summary>
-internal sealed record StoredObservation(string Id, string? Subject, string Code, string LastUpdated)
+internal sealed record StoredObservation(string Id, string? Subject, string[] Codes, string LastUpdated)
 {
-    public string Json() =>
-        $"{{\"resourceType\":\"Observation\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
-        + $"\"status\":\"final\",\"code\":{{\"coding\":[{{\"system\":\"urn:example:witness\",\"code\":\"{Code}\"}}]}}"
-        + (Subject is null ? string.Empty : $",\"subject\":{{\"reference\":{JsonSerializer.Serialize(Subject)}}}")
-        + "}";
+    /// <summary>Gets the stored version id.</summary>
+    public string Version { get; init; } = "1";
+
+    /// <summary>Gets a raw JSON value written as the subject's <c>reference</c> in place of <see cref="Subject"/>, such as an undecodable string.</summary>
+    public string? RawSubject { get; init; }
+
+    public string Json()
+    {
+        string coding = string.Join(',', Codes.Select(code => $"{{\"system\":\"urn:example:witness\",\"code\":{JsonSerializer.Serialize(code)}}}"));
+        string? reference = RawSubject ?? (Subject is null ? null : JsonSerializer.Serialize(Subject));
+        return $"{{\"resourceType\":\"Observation\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"{Version}\",\"lastUpdated\":\"{LastUpdated}\"}},"
+            + $"\"status\":\"final\",\"code\":{{\"coding\":[{coding}]}}"
+            + (reference is null ? string.Empty : $",\"subject\":{{\"reference\":{reference}}}")
+            + "}";
+    }
 }

@@ -134,7 +134,7 @@ public static class PrototypeBackendCatalog
 
         ImmutableArray<ResourceType> readable = [PatientType];
         ReferenceCertificationOutcome reference = await PrototypeReferenceCertification
-            .RunAsync(router, start, CountDialects(start.Descriptors), cancellationToken)
+            .RunAsync(router, start, CountDialects(start.Descriptors), refresher.AdmissionLog, cancellationToken)
             .ConfigureAwait(false);
         switch (reference)
         {
@@ -156,7 +156,7 @@ public static class PrototypeBackendCatalog
                     null);
                 break;
             case ReferenceCertificationOutcome.Refused refused:
-                Log(refresher.AdmissionLog, refused);
+                LogRefusal(refresher.AdmissionLog, refused);
                 return null;
         }
 
@@ -164,7 +164,8 @@ public static class PrototypeBackendCatalog
             refresher,
             [.. shards.Select(s => (s.Descriptor.Id, s.Evidence))],
             capabilities,
-            readable);
+            readable,
+            witnessed: reference is ReferenceCertificationOutcome.Certified);
         cancellationToken.ThrowIfCancellationRequested();
         if (admission.IsCurrent())
         {
@@ -174,7 +175,7 @@ public static class PrototypeBackendCatalog
         if (reference is ReferenceCertificationOutcome.Certified
             && shards.FirstOrDefault(s => !ReferenceEquals(refresher.EvidenceFor(s.Descriptor), s.Evidence)) is { } replaced)
         {
-            Log(refresher.AdmissionLog, new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, replaced.Descriptor, null));
+            LogRefusal(refresher.AdmissionLog, new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, replaced.Descriptor, null));
         }
 
         return null;
@@ -192,7 +193,8 @@ public static class PrototypeBackendCatalog
         : ReferenceEquals(profile, MicrosoftFhirServer.Profile) ? MicrosoftFhirServer
         : null;
 
-    private static void Log(ILogger logger, ReferenceCertificationOutcome.Refused refused) =>
+    /// <summary>Logs a refused reference certification: the step and the owners, by id and alias, and nothing else.</summary>
+    internal static void LogRefusal(ILogger logger, ReferenceCertificationOutcome.Refused refused) =>
         LogRefused(
             logger,
             refused.Probe.ToString(),

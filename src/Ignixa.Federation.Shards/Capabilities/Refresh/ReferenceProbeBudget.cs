@@ -18,6 +18,9 @@ internal sealed class ReferenceProbeBudget(int maxSends, long maxBytes, int maxR
     private long _bytes;
     private int _rows;
 
+    /// <summary>Gets the sends recorded so far; a run's calls are sequential, so a difference brackets one call's attempts.</summary>
+    public int Sends => Volatile.Read(ref _sends);
+
     public void RecordSend(ShardId shard)
     {
         if (Interlocked.Increment(ref _sends) > maxSends)

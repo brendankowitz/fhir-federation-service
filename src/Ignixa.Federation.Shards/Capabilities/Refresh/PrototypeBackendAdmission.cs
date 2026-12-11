@@ -20,15 +20,18 @@ public sealed class PrototypeBackendAdmission
 {
     private readonly ShardCapabilityRefresher _refresher;
     private readonly ImmutableArray<(ShardId Shard, ShardCapabilityEvidence Evidence)> _admitted;
+    private readonly bool _witnessed;
 
     internal PrototypeBackendAdmission(
         ShardCapabilityRefresher refresher,
         ImmutableArray<(ShardId Shard, ShardCapabilityEvidence Evidence)> admitted,
         SearchCapabilities searchCapabilities,
-        ImmutableArray<ResourceType> readableResourceTypes)
+        ImmutableArray<ResourceType> readableResourceTypes,
+        bool witnessed)
     {
         _refresher = refresher;
         _admitted = admitted;
+        _witnessed = witnessed;
         SearchCapabilities = searchCapabilities;
         ReadableResourceTypes = readableResourceTypes;
     }
@@ -76,12 +79,27 @@ public sealed class PrototypeBackendAdmission
     /// <remarks>
     /// Currency can change as soon as this returns: what holds is that no publication landed between the check and the
     /// action, not that the installed state stays current. <see cref="IsCurrent"/> remains a lock-free observation that
-    /// guarantees nothing about what follows it.
+    /// guarantees nothing about what follows it. When a witnessed reference view is declined, the shard whose evidence was
+    /// replaced is logged as a warning, by id and alias only, after the publication lock is released.
     /// </remarks>
     public bool TryCommitIfCurrent(Action install)
     {
         ArgumentNullException.ThrowIfNull(install);
-        return _refresher.TryCommitIfCurrent(IsCurrentIn, install);
+        if (_refresher.TryCommitIfCurrent(IsCurrentIn, install))
+        {
+            return true;
+        }
+
+        ShardCapabilitySnapshot now = _refresher.Current;
+        if (_witnessed
+            && _admitted.FirstOrDefault(admitted => !ReferenceEquals(now.Shards[admitted.Shard].Evidence, admitted.Evidence)) is { Shard: { } stale })
+        {
+            PrototypeBackendCatalog.LogRefusal(
+                _refresher.AdmissionLog,
+                new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, now.Descriptors.Single(d => d.Id == stale), null));
+        }
+
+        return false;
     }
 
     private bool IsCurrentIn(ShardCapabilitySnapshot snapshot) =>

@@ -35,11 +35,42 @@ public sealed class PrototypeReferenceAdmissionTests
         resources[1].SearchIncludes.ShouldBeEmpty("Patient:organization is advertised but not certified");
         resources[1].SearchRevIncludes.ShouldBe(["Observation:subject"]);
         admission.IsCurrent().ShouldBeTrue();
-        // The lookup forms the gateway emits are absolute only; a relative reference value is never sent.
-        rig.East.Requests.Concat(rig.West.Requests)
-            .ShouldAllBe(r => !r.Target.Contains("subject=Patient%2F", StringComparison.Ordinal) && !r.Target.Contains("subject=Patient/", StringComparison.Ordinal));
+        // The relative form is measured once per queried owner, never certified; every other lookup is absolute.
+        rig.East.Requests.Count(r => r.Target.Contains("subject=Patient", StringComparison.Ordinal)).ShouldBe(1);
+        rig.West.Requests.Count(r => r.Target.Contains("subject=Patient", StringComparison.Ordinal)).ShouldBe(1);
         rig.East.Requests.Concat(rig.West.Requests).ShouldAllBe(r => !r.Target.Contains("_revinclude", StringComparison.Ordinal)
             && !r.Target.Contains("_include", StringComparison.Ordinal) && !r.Target.Contains("_has", StringComparison.Ordinal));
+    }
+
+    /// <summary>Witness selection searches the inventory: a later cross-owner Observation qualifies when the first does not.</summary>
+    [Fact]
+    public async Task OnlyALaterWitnessCombinationQualifies_AndIsStillFound()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        // East's first cross-owner witness shares its id with a west Observation, so it cannot be a unique _has terminal.
+        world.West.AddObservation("e-for", null, "c-w-clash");
+        world.East.AddObservation("e-for2", $"{rig.West.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", "c-e-for2");
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
+
+        admission.ReadableResourceTypes.ShouldContain(Observation);
+    }
+
+    /// <summary>A name read from a witness is FHIR-escaped before it is sent or planned: a comma is not an OR list.</summary>
+    [Fact]
+    public async Task ACommaBearingSharedFamilyName_IsProbedAsOneValue()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = new ReferenceWitnessWorld(rig.East, rig.West).Seed("Smith,Jr");
+        rig.Override = world.Answer;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
+
+        admission.ReadableResourceTypes.ShouldContain(Observation);
+        rig.East.Requests.ShouldContain(r => r.Target.Contains("name=Smith%5C%2CJr", StringComparison.Ordinal));
     }
 
     [Fact]

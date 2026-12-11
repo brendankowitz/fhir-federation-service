@@ -207,13 +207,62 @@ public sealed class PrototypeCatalogReferencePathTests
         string west = rig.Owners.West.BaseUrl;
 
         // Bo is west's shared Patient only.
+        int eastBefore = rig.Owners.East.Requests.Count;
+        int westBefore = rig.Owners.West.Requests.Count;
         IReadOnlyList<(string FullUrl, string Mode)> entries = await ReadAllAsync(host, "/Observation?subject:Patient.name=Bo");
 
         entries.ShouldAllBe(e => e.Mode == "match");
         entries.Select(e => e.FullUrl).ShouldBe(
             [$"{east}/Observation/e-for", $"{west}/Observation/w-rel", $"{west}/Observation/w-own"], ignoreOrder: true);
-        rig.Owners.East.Requests.ShouldAllBe(r => !r.Target.Contains("subject=Patient", StringComparison.Ordinal), "relative references are never sent");
-        rig.Owners.West.Requests.ShouldAllBe(r => !r.Target.Contains("subject=Patient", StringComparison.Ordinal));
+        ShouldSendNoRelativeLookup(rig.Owners.East.Requests.Skip(eastBefore));
+        ShouldSendNoRelativeLookup(rig.Owners.West.Requests.Skip(westBefore));
+    }
+
+    /// <summary>
+    /// Admission measures each owner's relative, own-absolute and other-owner absolute lookup once per pair and logs the
+    /// observed table, sanitized; the relative form is measured, never certified, and never sent at request time.
+    /// </summary>
+    [Fact]
+    public async Task AWitnessedAdmission_LogsEachOwnersMeasuredLookupForms()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        string[] forms = [.. logs.Entries.Select(e => e.Message).Where(m => m.Contains("lookup forms", StringComparison.Ordinal))];
+
+        forms.ShouldContain(m => m.Contains("shard east (k7q2) vs shard west (p5w8): relative=own+foreign own-absolute=own-only foreign-absolute=foreign-only", StringComparison.Ordinal));
+        forms.ShouldContain(m => m.Contains("shard west (p5w8) vs shard east (k7q2): relative=own+foreign own-absolute=own-only foreign-absolute=foreign-only", StringComparison.Ordinal));
+        forms.ShouldAllBe(m => !m.Contains("shared", StringComparison.Ordinal) && !m.Contains("127.0.0.1", StringComparison.Ordinal));
+        int eastBefore = rig.Owners.East.Requests.Count;
+        int westBefore = rig.Owners.West.Requests.Count;
+        foreach (string search in new[] { "/Patient?given=Ana&_revinclude=Observation:subject", "/Observation?subject:Patient.name=Bo", "/Patient?_has:Observation:subject:code=c-e-for" })
+        {
+            await ReadAllAsync(host, search);
+        }
+
+        ShouldSendNoRelativeLookup(rig.Owners.East.Requests.Skip(eastBefore));
+        ShouldSendNoRelativeLookup(rig.Owners.West.Requests.Skip(westBefore));
+    }
+
+    /// <summary>A Patient inventory truncated before any shared id holds no witness set: the Patient view, not a cold host.</summary>
+    [Fact]
+    public async Task APatientInventoryTruncatedBeforeTheSharedId_FallsBackToThePatientView()
+    {
+        await using var rig = new CatalogBackendRig();
+        var world = new ReferenceWitnessWorld(rig.Owners.East, rig.Owners.West);
+        ReferenceWitnessWorld.AddFillerPatients(world.West);
+        world.Seed();
+        rig.Owners.Override = world.Answer;
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal))).Level.ShouldBe(LogLevel.Information);
+        foreach (string search in ReferencePathSearchTargets)
+        {
+            await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+        }
     }
 
     [Fact]
@@ -294,10 +343,14 @@ public sealed class PrototypeCatalogReferencePathTests
         (string Category, LogLevel Level, string Message) refusal = await logs.WaitForAsync(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
 
         refusal.Level.ShouldBe(LogLevel.Warning);
-        refusal.Message.ShouldContain("probe Aliases failed on shard west (p5w8) against shard none (none)");
+        refusal.Message.ShouldContain("probe Aliases failed on shard west (p5w8) against shard east (k7q2)");
         refusal.Message.ShouldNotContain("alias.west.example");
         await ShouldStayColdAsync(host);
     }
+
+    // Request-time lookups emit only absolute references: a relative subject value is never sent.
+    private static void ShouldSendNoRelativeLookup(IEnumerable<Shards.UnitTests.Http.RecordedRequest> requests) =>
+        requests.ShouldAllBe(r => !r.Target.Contains("subject=Patient", StringComparison.Ordinal), "relative references are never sent at request time");
 
     private static string Alias(string shard) => shard switch
     {
