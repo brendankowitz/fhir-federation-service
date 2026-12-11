@@ -56,8 +56,12 @@ internal sealed class ReferenceWitnessWorld
         ("own absolute leaks a foreign spelling", "ReferenceLookup", "west", "east"),
         ("own absolute misses the relative spelling", "ReferenceLookup", "east", "west"),
         ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
-        ("lookup returns a changed body under the same key", "ReferenceLookup", "west", "east"),
-        ("include returns another Patient body under the same key", "Include", "east", "west"),
+        ("lookup returns a changed subject at the same version", "ReferenceLookup", "west", "east"),
+        ("lookup returns a newer version with the same subject", "ReferenceLookup", "west", "east"),
+        ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
+        ("a non-string stored subject reference", "Inventory", "east", "west"),
+        ("an inventory with more codings than the witness search reads", "Budget", "east", "west"),
+        ("an oversized Observation strict control page", "StrictHandling", "west", "east"),
         ("code OR drops the second arm of a multi-coded inventory", "TokenAlternatives", "west", "east"),
         ("a versioned relative spelling the lookup misses", "ReferenceLookup", "east", "west"),
         ("an ambiguous stored spelling", "Inventory", "east", "west"),
@@ -115,11 +119,23 @@ internal sealed class ReferenceWitnessWorld
             case "reference OR drops an arm":
                 West.DropsLaterReferenceArms = true;
                 break;
-            case "lookup returns a changed body under the same key":
-                West.ChangesLookupBodies = true;
+            case "lookup returns a changed subject at the same version":
+                West.ChangesLookupSubjects = true;
                 break;
-            case "include returns another Patient body under the same key":
-                East.SwapsSinglePatientBodies = true;
+            case "lookup returns a newer version with the same subject":
+                West.BumpsLookupVersions = true;
+                break;
+            case "include returns a Patient with another identifier under the same key, version and names":
+                East.AddsIdentifierToSinglePatientFetches = true;
+                break;
+            case "a non-string stored subject reference":
+                East.Observations.Add(new StoredObservation("e-num", null, ["c-e-num"], "2026-01-01T09:00:00Z") { RawSubject = "42" });
+                break;
+            case "an inventory with more codings than the witness search reads":
+                East.AddObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+                break;
+            case "an oversized Observation strict control page":
+                West.OversizesStrictControl = true;
                 break;
             case "code OR drops the second arm of a multi-coded inventory":
                 // The cross-owner witness also carries the relative witness's code, so the first-coding pair would not
@@ -206,6 +222,8 @@ internal sealed class WitnessOwner
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Continuation> _continuations = [];
     private string? _firstInventoryToken;
+    private int _unfilteredObservationSearches;
+    private int _sortedRedemptions;
     private int _nextToken;
     private int _clock;
 
@@ -242,13 +260,31 @@ internal sealed class WitnessOwner
     public bool DropsLaterCodeArms { get; set; }
 
     /// <summary>
-    /// Gets or sets whether a <c>subject</c> lookup returns the right rows as a newer version whose subject names the other
-    /// owner's shared Patient: every key is right, the body is not.
+    /// Gets or sets whether a <c>subject</c> lookup returns the right rows, at the same version, with a subject that names the
+    /// other owner's shared Patient: every key and version is right, the body is not.
     /// </summary>
-    public bool ChangesLookupBodies { get; set; }
+    public bool ChangesLookupSubjects { get; set; }
 
-    /// <summary>Gets or sets whether a Patient search by one <c>_id</c> returns a body that is not the stored one.</summary>
-    public bool SwapsSinglePatientBodies { get; set; }
+    /// <summary>Gets or sets whether a <c>subject</c> lookup returns the right rows, with the same subject, as a newer version.</summary>
+    public bool BumpsLookupVersions { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a Patient search by one <c>_id</c> returns the stored Patient with an added identifier: same key,
+    /// version and names, another body.
+    /// </summary>
+    public bool AddsIdentifierToSinglePatientFetches { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the second unfiltered Observation search (the strict probe's positive control, after the inventory)
+    /// returns two rows on its first page despite <c>_count=1</c>.
+    /// </summary>
+    public bool OversizesStrictControl { get; set; }
+
+    /// <summary>Gets or sets whether redeeming a sorted Observation cursor returns an empty page.</summary>
+    public bool EmptiesSortedRedemptions { get; set; }
+
+    /// <summary>Gets how many times a sorted Observation cursor was redeemed.</summary>
+    public int SortedRedemptions => Volatile.Read(ref _sortedRedemptions);
 
     /// <summary>Gets or sets whether an unknown Observation parameter is ignored instead of refused (no strict handling there).</summary>
     public bool ObservationIgnoresUnknownParameters { get; set; }
@@ -400,16 +436,21 @@ internal sealed class WitnessOwner
         if (type == "Patient")
         {
             IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
-            bool swap = SwapsSinglePatientBodies && filters is [("_id", string single)] && Alternatives(single).Count == 1;
+            bool swap = AddsIdentifierToSinglePatientFetches && filters is [("_id", string single)] && Alternatives(single).Count == 1;
             rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients)
-                .Select(p => (swap ? p with { Given = "Swapped" } : p).Json())];
+                .Select(p => (swap ? p with { Identifier = "added" } : p).Json())];
         }
         else
         {
             IEnumerable<StoredObservation> observations = Observations.Where(o => filters.All(f => Matches(o, f.Key, f.Value)));
-            if (ChangesLookupBodies && subjectLookup)
+            if (ChangesLookupSubjects && subjectLookup)
             {
-                observations = observations.Select(o => o with { Subject = $"{Partner!.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", Version = "2" });
+                observations = observations.Select(o => o with { Subject = $"{Partner!.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}" });
+            }
+
+            if (BumpsLookupVersions && subjectLookup)
+            {
+                observations = observations.Select(o => o with { Version = "2" });
             }
 
             rows = [.. (sorted ? observations.OrderBy(o => o.LastUpdated, StringComparer.Ordinal) : observations).Select(o => o.Json())];
@@ -424,6 +465,11 @@ internal sealed class WitnessOwner
         }
 
         bool inventory = type == "Observation" && filters.Count == 0 && !sorted;
+        if (inventory && pageSize > 0 && OversizesStrictControl && Interlocked.Increment(ref _unfilteredObservationSearches) == 2)
+        {
+            return ScriptedResponse.Json(Searchsets.Page(self, null, null, [.. rows.Take(2).Select(row => Searchsets.Entry(row))]), beforeHead);
+        }
+
         return Page(self, new Continuation(type, rows, 0, pageSize, sorted && type == "Observation", endless, inventory), beforeHead);
     }
 
@@ -475,6 +521,15 @@ internal sealed class WitnessOwner
             }
 
             redemptions = ++continuation.Redemptions;
+        }
+
+        if (continuation.Sorted)
+        {
+            Interlocked.Increment(ref _sortedRedemptions);
+            if (EmptiesSortedRedemptions)
+            {
+                return ScriptedResponse.Json(Searchsets.Page(null), beforeHead);
+            }
         }
 
         return Page(null, continuation, beforeHead, changed: ReplayDiffers && continuation.Sorted && redemptions > 1);
@@ -540,6 +595,9 @@ internal sealed class WitnessOwner
 /// <summary>One stored Patient.</summary>
 internal sealed record StoredPatient(string Id, string Family, string Given, string LastUpdated)
 {
+    /// <summary>Gets an identifier value written into the body, or <see langword="null"/> for none.</summary>
+    public string? Identifier { get; init; }
+
     public bool Matches(string key, List<string> alternatives) => key switch
     {
         "_id" => alternatives.Contains(Id),
@@ -550,6 +608,7 @@ internal sealed record StoredPatient(string Id, string Family, string Given, str
 
     public string Json() =>
         $"{{\"resourceType\":\"Patient\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
+        + (Identifier is null ? string.Empty : $"\"identifier\":[{{\"value\":{JsonSerializer.Serialize(Identifier)}}}],")
         + $"\"name\":[{{\"family\":{JsonSerializer.Serialize(Family)},\"given\":[{JsonSerializer.Serialize(Given)}]}}]}}";
 }
 

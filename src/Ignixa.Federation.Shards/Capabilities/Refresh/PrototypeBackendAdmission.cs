@@ -20,18 +20,18 @@ public sealed class PrototypeBackendAdmission
 {
     private readonly ShardCapabilityRefresher _refresher;
     private readonly ImmutableArray<(ShardId Shard, ShardCapabilityEvidence Evidence)> _admitted;
-    private readonly bool _witnessed;
+    private readonly IReadOnlyDictionary<ShardId, ShardDescriptor>? _witnessPartners;
 
     internal PrototypeBackendAdmission(
         ShardCapabilityRefresher refresher,
         ImmutableArray<(ShardId Shard, ShardCapabilityEvidence Evidence)> admitted,
         SearchCapabilities searchCapabilities,
         ImmutableArray<ResourceType> readableResourceTypes,
-        bool witnessed)
+        IReadOnlyDictionary<ShardId, ShardDescriptor>? witnessPartners)
     {
         _refresher = refresher;
         _admitted = admitted;
-        _witnessed = witnessed;
+        _witnessPartners = witnessPartners;
         SearchCapabilities = searchCapabilities;
         ReadableResourceTypes = readableResourceTypes;
     }
@@ -91,12 +91,13 @@ public sealed class PrototypeBackendAdmission
         }
 
         ShardCapabilitySnapshot now = _refresher.Current;
-        if (_witnessed
+        if (_witnessPartners is { } partners
             && _admitted.FirstOrDefault(admitted => !ReferenceEquals(now.Shards[admitted.Shard].Evidence, admitted.Evidence)) is { Shard: { } stale })
         {
             PrototypeBackendCatalog.LogRefusal(
                 _refresher.AdmissionLog,
-                new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, now.Descriptors.Single(d => d.Id == stale), null));
+                new ReferenceCertificationOutcome.Refused(
+                    ReferenceProbe.EvidenceReplaced, now.Descriptors.Single(d => d.Id == stale), partners.GetValueOrDefault(stale)));
         }
 
         return false;

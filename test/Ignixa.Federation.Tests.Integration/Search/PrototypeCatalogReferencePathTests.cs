@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Tests.Integration.Adapters;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -326,6 +327,41 @@ public sealed class PrototypeCatalogReferencePathTests
         }
 
         await ShouldStayColdAsync(host);
+    }
+
+    /// <summary>
+    /// A credential outage on the exchange after a witnessed Observation probe's request is a sanitized refusal of that probe,
+    /// not a worker fault: the warning names the probe and pair, and the next attempt admits the host.
+    /// </summary>
+    [Theory]
+    [InlineData("/fhir/Observation?_count=1", 2, "StrictHandling")]
+    [InlineData("/fhir/Observation?_sort=_lastUpdated&_count=1", 1, "LastUpdatedReplay")]
+    public async Task ACredentialOutageDuringAnObservationProbe_IsARefusal_NotAWorkerFault(string answered, int occurrence, string probe)
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        int seen = 0;
+        int armed = 0;
+        // East's strict control is its second unfiltered Observation search (the inventory is the first), so the next
+        // acquisition is the challenge's; after the sorted replay start it is the cursor redemption's.
+        world.BeforeHead = (owner, request) =>
+        {
+            if (ReferenceEquals(owner, world.East) && request.Target == answered && Interlocked.Increment(ref seen) == occurrence)
+            {
+                Volatile.Write(ref armed, 1);
+            }
+
+            return null;
+        };
+        rig.Credentials.Acquire = _ => Interlocked.Exchange(ref armed, 0) == 1
+            ? throw new ShardCredentialException(ShardCredentialFailure.TokenUnavailable)
+            : ValueTask.FromResult(Shards.UnitTests.Http.SyntheticCredentials.Token);
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (string Category, LogLevel Level, string Message) refusal = logs.Entries.Single(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
+        refusal.Level.ShouldBe(LogLevel.Warning);
+        refusal.Message.ShouldContain($"probe {probe} failed on shard east (k7q2) against shard west (p5w8)");
     }
 
     [Fact]

@@ -165,17 +165,19 @@ public static class PrototypeBackendCatalog
             [.. shards.Select(s => (s.Descriptor.Id, s.Evidence))],
             capabilities,
             readable,
-            witnessed: reference is ReferenceCertificationOutcome.Certified);
+            witnessPartners: (reference as ReferenceCertificationOutcome.Certified)?.Partners);
         cancellationToken.ThrowIfCancellationRequested();
         if (admission.IsCurrent())
         {
             return admission;
         }
 
-        if (reference is ReferenceCertificationOutcome.Certified
+        if (reference is ReferenceCertificationOutcome.Certified { Partners: var partners }
             && shards.FirstOrDefault(s => !ReferenceEquals(refresher.EvidenceFor(s.Descriptor), s.Evidence)) is { } replaced)
         {
-            LogRefusal(refresher.AdmissionLog, new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, replaced.Descriptor, null));
+            LogRefusal(
+                refresher.AdmissionLog,
+                new ReferenceCertificationOutcome.Refused(ReferenceProbe.EvidenceReplaced, replaced.Descriptor, partners.GetValueOrDefault(replaced.Descriptor.Id)));
         }
 
         return null;

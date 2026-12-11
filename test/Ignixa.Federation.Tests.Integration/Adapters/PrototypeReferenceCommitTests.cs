@@ -39,8 +39,25 @@ public sealed class PrototypeReferenceCommitTests
         installed.ShouldBe(0);
         (string Category, LogLevel Level, string Message) declined = rig.Logs.Entries.Where(e => e.Message.Contains("EvidenceReplaced", StringComparison.Ordinal)).ShouldHaveSingleItem();
         declined.Level.ShouldBe(LogLevel.Warning);
-        declined.Message.ShouldContain("probe EvidenceReplaced failed on shard east (k7q2)");
+        declined.Message.ShouldContain("probe EvidenceReplaced failed on shard east (k7q2) against shard west (p5w8)");
         declined.Message.ShouldNotContain("127.0.0.1");
+    }
+
+    /// <summary>Evidence replaced while the witness probes run refuses the admission, and the warning names the witness pair.</summary>
+    [Fact]
+    public async Task EvidenceReplacedDuringTheProbes_IsLoggedWithTheWitnessPair()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        int triggered = 0;
+        rig.World.BeforeHead = (_, request) => request.Target.Contains("subject=", StringComparison.Ordinal) && Interlocked.Exchange(ref triggered, 1) == 0
+            ? _ => rig.RefreshAsync()
+            : null;
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        (string Category, LogLevel Level, string Message) replaced = rig.Logs.Entries.Where(e => e.Message.Contains("EvidenceReplaced", StringComparison.Ordinal)).ShouldHaveSingleItem();
+        replaced.Level.ShouldBe(LogLevel.Warning);
+        replaced.Message.ShouldContain("probe EvidenceReplaced failed on shard east (k7q2) against shard west (p5w8)");
     }
 
     /// <summary>Every reference-certification exchange goes through the run's own meter, never the router's.</summary>
@@ -65,8 +82,8 @@ public sealed class PrototypeReferenceCommitTests
 
         private LoggedRig()
         {
-            var world = new ReferenceWitnessWorld(Owners.East, Owners.West).Seed();
-            Owners.Override = world.Answer;
+            World = new ReferenceWitnessWorld(Owners.East, Owners.West).Seed();
+            Owners.Override = World.Answer;
             ShardRegistry registry = ShardRegistry.Create(Owners.ShardOptions(), PrototypeBackendCatalog.Profiles);
             Router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter);
             _services = new ServiceCollection()
@@ -81,6 +98,8 @@ public sealed class PrototypeReferenceCommitTests
         }
 
         public PrototypeOwners Owners { get; } = new();
+
+        public ReferenceWitnessWorld World { get; }
 
         public ManualTimeProvider Clock { get; } = new();
 

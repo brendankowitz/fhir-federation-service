@@ -17,7 +17,8 @@ internal abstract record ReferenceCertificationOutcome
 
     /// <summary>Every probe passed; <paramref name="Capabilities"/> is the very view the probes exercised.</summary>
     /// <param name="Capabilities">The reference view, bound to the start snapshot's registry and evidence.</param>
-    internal sealed record Certified(SearchCapabilities Capabilities) : ReferenceCertificationOutcome;
+    /// <param name="Partners">Each shard's witness partner, so a later refusal of this view can name the pair.</param>
+    internal sealed record Certified(SearchCapabilities Capabilities, IReadOnlyDictionary<ShardId, ShardDescriptor> Partners) : ReferenceCertificationOutcome;
 
     /// <summary>There is nothing to prove: the advertisement offers no reference search, or no Patient id is held by two owners.</summary>
     /// <param name="Reason">A fixed sentence for the log; it never carries a value read from a shard.</param>

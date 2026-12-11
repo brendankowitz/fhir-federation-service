@@ -88,6 +88,20 @@ public sealed class PrototypeReferenceAdmissionTests
         rig.East.Requests.Concat(rig.West.Requests).ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal));
     }
 
+    /// <summary>An unusable first redemption ends the replay probe at once: the cursor is not redeemed a second time.</summary>
+    [Fact]
+    public async Task AnUnusableFirstReplayRedemption_EndsTheProbeWithoutASecondRedemption()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.East.EmptiesSortedRedemptions = true;
+        await rig.StartAsync();
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        world.East.SortedRedemptions.ShouldBe(1);
+    }
+
     [Fact]
     public async Task EvidenceReplacedDuringTheReferenceProbes_RefusesTheAdmission()
     {
