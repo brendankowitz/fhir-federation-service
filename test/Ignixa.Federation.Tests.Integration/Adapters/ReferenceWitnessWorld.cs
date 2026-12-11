@@ -61,6 +61,8 @@ internal sealed class ReferenceWitnessWorld
         ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
         ("a non-string stored subject reference", "Inventory", "east", "west"),
         ("an inventory with more codings than the witness search reads", "Budget", "east", "west"),
+        ("an inventory with more codings than the witness search reads on the second owner", "Budget", "west", "east"),
+        ("lookup returns a decimal at another precision", "ReferenceLookup", "west", "east"),
         ("an oversized Observation strict control page", "StrictHandling", "west", "east"),
         ("code OR drops the second arm of a multi-coded inventory", "TokenAlternatives", "west", "east"),
         ("a versioned relative spelling the lookup misses", "ReferenceLookup", "east", "west"),
@@ -133,6 +135,12 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "an inventory with more codings than the witness search reads":
                 East.AddObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+                break;
+            case "an inventory with more codings than the witness search reads on the second owner":
+                West.AddObservation("w-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+                break;
+            case "lookup returns a decimal at another precision":
+                West.RescalesLookupDecimals = true;
                 break;
             case "an oversized Observation strict control page":
                 West.OversizesStrictControl = true;
@@ -282,6 +290,15 @@ internal sealed class WitnessOwner
 
     /// <summary>Gets or sets whether redeeming a sorted Observation cursor returns an empty page.</summary>
     public bool EmptiesSortedRedemptions { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether every filtered search writes its rows as another serializer might: members reordered, whitespace
+    /// and escaped characters, the same resource.
+    /// </summary>
+    public bool ReformatsFilteredBodies { get; set; }
+
+    /// <summary>Gets or sets whether a <c>subject</c> lookup returns the stored quantity at another decimal precision.</summary>
+    public bool RescalesLookupDecimals { get; set; }
 
     /// <summary>Gets how many times a sorted Observation cursor was redeemed.</summary>
     public int SortedRedemptions => Volatile.Read(ref _sortedRedemptions);
@@ -433,12 +450,13 @@ internal sealed class WitnessOwner
         List<string> rows;
         bool subjectLookup = filters.Any(f => f.Key == "subject");
         bool endless = type == "Observation" && EndlessReferenceLookups && subjectLookup && pageSize > 0;
+        bool reformat = ReformatsFilteredBodies && filters.Count > 0;
         if (type == "Patient")
         {
             IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
             bool swap = AddsIdentifierToSinglePatientFetches && filters is [("_id", string single)] && Alternatives(single).Count == 1;
             rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients)
-                .Select(p => (swap ? p with { Identifier = "added" } : p).Json())];
+                .Select(p => (swap ? p with { Identifier = "added" } : p).Json(reformat))];
         }
         else
         {
@@ -453,7 +471,12 @@ internal sealed class WitnessOwner
                 observations = observations.Select(o => o with { Version = "2" });
             }
 
-            rows = [.. (sorted ? observations.OrderBy(o => o.LastUpdated, StringComparer.Ordinal) : observations).Select(o => o.Json())];
+            if (RescalesLookupDecimals && subjectLookup)
+            {
+                observations = observations.Select(o => o with { Quantity = "1.5" });
+            }
+
+            rows = [.. (sorted ? observations.OrderBy(o => o.LastUpdated, StringComparer.Ordinal) : observations).Select(o => o.Json(reformat))];
         }
 
         if (pageSize == 0)
@@ -464,8 +487,10 @@ internal sealed class WitnessOwner
             return ScriptedResponse.Json(Searchsets.Page(self, null, total), beforeHead);
         }
 
+        // Every admission attempt reads the inventory first and then the strict control, both this search: the control is
+        // every second one, so the mutation recurs on every retry rather than racing it.
         bool inventory = type == "Observation" && filters.Count == 0 && !sorted;
-        if (inventory && pageSize > 0 && OversizesStrictControl && Interlocked.Increment(ref _unfilteredObservationSearches) == 2)
+        if (inventory && pageSize > 0 && OversizesStrictControl && Interlocked.Increment(ref _unfilteredObservationSearches) % 2 == 0)
         {
             return ScriptedResponse.Json(Searchsets.Page(self, null, null, [.. rows.Take(2).Select(row => Searchsets.Entry(row))]), beforeHead);
         }
@@ -606,10 +631,24 @@ internal sealed record StoredPatient(string Id, string Family, string Given, str
         _ => alternatives.Any(a => Family.StartsWith(a, StringComparison.OrdinalIgnoreCase) || Given.StartsWith(a, StringComparison.OrdinalIgnoreCase)),
     };
 
-    public string Json() =>
-        $"{{\"resourceType\":\"Patient\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
-        + (Identifier is null ? string.Empty : $"\"identifier\":[{{\"value\":{JsonSerializer.Serialize(Identifier)}}}],")
-        + $"\"name\":[{{\"family\":{JsonSerializer.Serialize(Family)},\"given\":[{JsonSerializer.Serialize(Given)}]}}]}}";
+    public string Json(bool reformatted = false)
+    {
+        if (reformatted)
+        {
+            // The same resource as another serializer might write it: members reordered, whitespace, escaped characters.
+            return "{ \"name\" : [ { \"given\" : [ " + Escaped(Given) + " ] , \"family\" : " + Escaped(Family) + " } ] ,\n"
+                + (Identifier is null ? string.Empty : $" \"identifier\" : [ {{ \"value\" : {Escaped(Identifier)} }} ] ,")
+                + $" \"meta\" : {{ \"lastUpdated\" : \"{LastUpdated}\" , \"versionId\" : \"1\" }} , \"id\" : \"{Id}\" , \"resourceType\" : \"Patient\" }}";
+        }
+
+        return $"{{\"resourceType\":\"Patient\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
+            + (Identifier is null ? string.Empty : $"\"identifier\":[{{\"value\":{JsonSerializer.Serialize(Identifier)}}}],")
+            + $"\"name\":[{{\"family\":{JsonSerializer.Serialize(Family)},\"given\":[{JsonSerializer.Serialize(Given)}]}}]}}";
+    }
+
+    /// <summary>A JSON string literal whose letters are written as <c>\u</c> escapes and whose slashes as <c>\/</c>.</summary>
+    internal static string Escaped(string value) =>
+        "\"" + string.Concat(value.Select(c => char.IsAsciiLetter(c) ? $"\\u{(int)c:x4}" : c == '/' ? "\\/" : JsonSerializer.Serialize(c.ToString())[1..^1])) + "\"";
 }
 
 /// <summary>One stored Observation, with the subject reference exactly as stored.</summary>
@@ -621,12 +660,25 @@ internal sealed record StoredObservation(string Id, string? Subject, string[] Co
     /// <summary>Gets a raw JSON value written as the subject's <c>reference</c> in place of <see cref="Subject"/>, such as an undecodable string.</summary>
     public string? RawSubject { get; init; }
 
-    public string Json()
+    /// <summary>Gets the raw JSON number of the stored quantity, whose precision is significant.</summary>
+    public string Quantity { get; init; } = "1.50";
+
+    public string Json(bool reformatted = false)
     {
-        string coding = string.Join(',', Codes.Select(code => $"{{\"system\":\"urn:example:witness\",\"code\":{JsonSerializer.Serialize(code)}}}"));
         string? reference = RawSubject ?? (Subject is null ? null : JsonSerializer.Serialize(Subject));
+        if (reformatted)
+        {
+            string escapedCoding = string.Join(" , ", Codes.Select(code => $"{{ \"code\" : {StoredPatient.Escaped(code)} , \"system\" : {StoredPatient.Escaped("urn:example:witness")} }}"));
+            string? escapedReference = RawSubject ?? (Subject is null ? null : StoredPatient.Escaped(Subject));
+            return "{ "
+                + (escapedReference is null ? string.Empty : $"\"subject\" : {{ \"reference\" : {escapedReference} }} ,\n ")
+                + $"\"valueQuantity\" : {{ \"value\" : {Quantity} }} , \"code\" : {{ \"coding\" : [ {escapedCoding} ] }} , \"status\" : \"final\" ,"
+                + $" \"meta\" : {{ \"lastUpdated\" : \"{LastUpdated}\" , \"versionId\" : \"{Version}\" }} , \"id\" : \"{Id}\" , \"resourceType\" : \"Observation\" }}";
+        }
+
+        string coding = string.Join(',', Codes.Select(code => $"{{\"system\":\"urn:example:witness\",\"code\":{JsonSerializer.Serialize(code)}}}"));
         return $"{{\"resourceType\":\"Observation\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"{Version}\",\"lastUpdated\":\"{LastUpdated}\"}},"
-            + $"\"status\":\"final\",\"code\":{{\"coding\":[{coding}]}}"
+            + $"\"status\":\"final\",\"code\":{{\"coding\":[{coding}]}},\"valueQuantity\":{{\"value\":{Quantity}}}"
             + (reference is null ? string.Empty : $",\"subject\":{{\"reference\":{reference}}}")
             + "}";
     }

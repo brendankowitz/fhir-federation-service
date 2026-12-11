@@ -160,6 +160,31 @@ public sealed class PrototypeCatalogReferencePathTests
         }
     }
 
+    /// <summary>
+    /// One owner already rules the shared id out with a missing spelling, so the other owner's oversized coding index is never
+    /// built: the Patient view, in either evaluation order, and no budget refusal.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnOwnerWithoutTheRelativeWitness_KeepsThePatientView_ThoughTheOtherOverflowsTheCodingBudget(bool eastLacksTheRelativeWitness)
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        (WitnessOwner lacking, WitnessOwner overflowing) = eastLacksTheRelativeWitness ? (world.East, world.West) : (world.West, world.East);
+        lacking.Observations.RemoveAll(o => o.Id.EndsWith("-rel", StringComparison.Ordinal));
+        overflowing.AddObservation($"{overflowing.Name}-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+        using var logs = new CapturedLogs();
+        using SearchHost host = await StartAdmittedAsync(rig, logs);
+
+        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
+
+        fallback.Level.ShouldBe(LogLevel.Information);
+        fallback.Message.ShouldContain($"shard {lacking.Name} ({Alias(lacking.Name)}) has no complete witness set against shard {overflowing.Name} ({Alias(overflowing.Name)}); missing relative");
+        logs.Entries.ShouldNotContain(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, ReferencePathSearchTargets[0]);
+    }
+
     [Fact]
     public async Task Include_FetchesEachSubjectFromTheOwnerItsStoredSpellingNames()
     {

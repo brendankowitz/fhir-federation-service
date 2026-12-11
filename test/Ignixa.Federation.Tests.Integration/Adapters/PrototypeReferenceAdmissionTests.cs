@@ -73,6 +73,24 @@ public sealed class PrototypeReferenceAdmissionTests
         rig.East.Requests.ShouldContain(r => r.Target.Contains("name=Smith%5C%2CJr", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// Filtered searches that write the same resources with reordered members, whitespace and escaped characters still match
+    /// the inventory: results are compared structurally, not byte for byte.
+    /// </summary>
+    [Fact]
+    public async Task ReserializedFilteredResults_StillMatchTheInventory()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.East.ReformatsFilteredBodies = true;
+        world.West.ReformatsFilteredBodies = true;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
+
+        admission.ReadableResourceTypes.ShouldContain(Observation);
+    }
+
     [Fact]
     public async Task NoCollidingPatient_AdmitsExactlyThePatientView_WithoutAnyObservationIo()
     {
