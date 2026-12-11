@@ -163,6 +163,37 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// East holds the shared Patient and another, y, with witnesses only for y; west's Patient inventory is row-capped before
+    /// y, and west then exhausts the byte budget. East's missing witness for the shared Patient does not rule the pair out:
+    /// west's unread Patient tail could hold y. Cold, naming the exhausted owner, not Patient-only.
+    /// </summary>
+    [Fact]
+    public async Task ABudgetExhaustedByAPeerWithATruncatedPatientInventory_DoesNotRuleThePairOut()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        WitnessOwner east = rig.World.East;
+        WitnessOwner west = rig.World.West;
+        east.Observations.RemoveAll(o => o.Id == "e-rel");
+        east.AddPatient("y", "Yew", "Zed");
+        east.AddObservation("e-y-rel", "Patient/y", "c-e-y-rel");
+        east.AddObservation("e-y-own", $"{east.BaseUrl}/Patient/y", "c-e-y-own");
+        east.AddObservation("e-y-for", $"{west.BaseUrl}/Patient/y", "c-e-y-for");
+        for (int i = 0; i < 70; i++)
+        {
+            west.AddPatient($"wf-{i:00}", "Filler", "Fay");
+        }
+
+        west.AddPatient("y", "Yew", "Ida");
+        ExhaustTheBudgetOnWest(rig.World);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
+        refused.Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+    }
+
+    /// <summary>
     /// East declares only the untyped include and west only the typed one: each passes alone, but the common view plans no
     /// include. With complete live witnesses that is a refusal naming the pair and step, never a silent Patient-only view.
     /// </summary>

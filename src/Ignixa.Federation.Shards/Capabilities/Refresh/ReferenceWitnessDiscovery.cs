@@ -105,11 +105,14 @@ internal sealed class ReferenceWitnessDiscovery(
                 incomplete ??= missingA is not null ? (a, b, missingA) : (b, a, missingB!);
             }
 
+            // After an exhausted read, the enumerated collisions rule the pair out only when both Patient inventories were
+            // completed: a row-capped one's unread tail could hold another shared id with complete witnesses.
+            bool enumerated = !recovering || (inventory.Patients[a.Id].Complete && inventory.Patients[b.Id].Complete);
             if (found is { } pair)
             {
                 candidates.Add(pair);
             }
-            else if (!undecided)
+            else if (!undecided && enumerated)
             {
                 (ShardDescriptor owner, ShardDescriptor other, string missing) = incomplete ?? (a, b, "shared-patient");
                 return new Settled(new ReferenceCertificationOutcome.IncompleteWitnesses(owner, other, missing));
