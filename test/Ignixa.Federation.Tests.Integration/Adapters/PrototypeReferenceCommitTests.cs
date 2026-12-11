@@ -272,6 +272,45 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// Both owners hold the shared Patient, but east's Patient inventory, read to its end, holds only one other Patient: no
+    /// witness set can exist, which is settled from the Patient inventories alone, before any Observation is read.
+    /// </summary>
+    [Fact]
+    public async Task ACompletedTwoPatientInventory_SettlesThePatientView_BeforeAnyObservationIo()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        rig.World.East.Patients.RemoveAll(p => p.Id == "ep3");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing patient-alternatives", customMessage: logs);
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests).ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// East stores a subject reference that is not a string, and west's inventory exhausts the budget before any of its
+    /// witnesses: the malformed row is rejected when it arrives, so the run is a contract failure, never a truncation bound.
+    /// </summary>
+    [Fact]
+    public async Task AMalformedSubjectReadBeforeTheBudgetRunsOut_IsAContractFailure()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        rig.World.East.Observations.Add(new StoredObservation("e-num", null, ["c-e-num"], "2026-01-01T09:00:00Z") { RawSubject = "42" });
+        string padding = new('x', 600_000);
+        rig.World.West.Observations.InsertRange(0, Enumerable.Range(0, 60).Select(i =>
+            new StoredObservation($"pad-{i:00}", null, ["c-pad"], "2026-01-01T10:00:00Z") { Padding = padding }));
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe Inventory failed on shard east (k7q2)");
+        logs.ShouldNotContain("without Observation reference paths", customMessage: logs);
+    }
+
+    /// <summary>
     /// West's first Observation cannot be decoded and its inventory then exhausts the byte budget: the row is checked as it
     /// arrives, so the contract failure refuses the run rather than being discarded with the unfinished read.
     /// </summary>

@@ -62,10 +62,17 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(new ReferenceCertificationOutcome.NoWitnesses(lonelyA, lonelyB, "shared-patient"));
         }
 
+        // An owner whose completed Patient inventory cannot hold the shared Patient and two others proves absence from the
+        // Patient inventories alone: settled before any Observation is read, so no Observation failure can turn it cold.
+        if (SmallPatientInventory(collisions) is { } small)
+        {
+            return new Settled(small);
+        }
+
         // A pair whose Patient prefixes share no id cannot be witnessed within the bound; no Observation is read for it.
         if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0) is { A: { } boundA, B: { } boundB })
         {
-            return new Settled((ReferenceCertificationOutcome?)SmallPatientInventory(collisions) ?? NotWithinBound(boundA, boundB, partial: false, codesRanOut: false));
+            return new Settled(NotWithinBound(boundA, boundB, partial: false, codesRanOut: false));
         }
 
         await ReadInventoriesAsync(ObservationType, inventory.Observations).ConfigureAwait(false);
@@ -142,11 +149,6 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(new ReferenceCertificationOutcome.NoWitnesses(absent, PeerOf(absent, collisions), "distinct-codes"));
         }
 
-        if (SmallPatientInventory(collisions) is { } small)
-        {
-            return new Settled(small);
-        }
-
         // Nothing proven absent, but no complete witness set within the bound either: the Patient view, reported as truncated.
         bool codesRanOut = codes.Values.Any(search => search.Outcome == CodeOutcome.OverBudget);
         if (unresolved.FirstOrDefault() is { A: { } openA, B: { } openB })
@@ -221,7 +223,7 @@ internal sealed class ReferenceWitnessDiscovery(
         !PatientsComplete(shard) || (inventory.Observations.TryGetValue(shard.Id, out ShardInventory? observations) && !observations.Complete);
 
     // An owner whose completed Patient inventory holds fewer than the shared Patient and two others can never hold a witness
-    // set: proven absence for every pair it belongs to, decided before anything is reported as truncated.
+    // set: proven absence for every pair it belongs to, decided from the Patient inventories before any Observation is read.
     private ReferenceCertificationOutcome.NoWitnesses? SmallPatientInventory(List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions) =>
         Shards.FirstOrDefault(shard => PatientsComplete(shard) && inventory.Patients[shard.Id].Rows.Count < MinimumPatients) is { } small
             ? new ReferenceCertificationOutcome.NoWitnesses(small, PeerOf(small, collisions), "patient-alternatives")
@@ -236,6 +238,11 @@ internal sealed class ReferenceWitnessDiscovery(
         bool ranOut = codesRanOut || inventory.Patients.Values.Concat(inventory.Observations.Values).Any(listing => listing.End == InventoryEnd.Budget);
         return new ReferenceCertificationOutcome.NotWithinBound(owner, other, ranOut ? InventoryEnd.Budget : InventoryEnd.RowCap, partial);
     }
+
+    // A present subject that is not a Reference with a string literal is malformed FHIR: a contract failure as the row arrives,
+    // whatever a later read runs into, never a row a prefix may quietly carry.
+    private static ReferenceRow Admit(ReferenceRow row) =>
+        row.SubjectMalformed ? throw new ShardFailureException(row.Entry.Key.Shard, ShardFailureReason.ContractViolation, null) : row;
 
     // Reads every owner's inventory of one type in registry order. Rows are decoded as they arrive, so an undecodable row
     // breaks the contract even if the read later runs out. A read the run's budget or deadline cuts short keeps the rows it
@@ -256,7 +263,7 @@ internal sealed class ReferenceWitnessDiscovery(
             try
             {
                 (_, bool complete) = await client.ReadAllAsync(
-                    new ShardSearchRequest(shard.Id, type, [], 1, ShardSearchMethod.Get), entry => rows.Add(ReferenceRow.Read(entry)), token).ConfigureAwait(false);
+                    new ShardSearchRequest(shard.Id, type, [], 1, ShardSearchMethod.Get), entry => rows.Add(Admit(ReferenceRow.Read(entry))), token).ConfigureAwait(false);
                 inventories[shard.Id] = new ShardInventory(rows, complete ? InventoryEnd.Complete : InventoryEnd.RowCap);
             }
             catch (Exception exception) when (!caller.IsCancellationRequested && ReferenceProbeBudget.IsExhaustion(exception, token))
@@ -322,22 +329,22 @@ internal sealed class ReferenceWitnessDiscovery(
 
     // Two codes whose OR proves both arms: a row carries the first without the second, a row the second without the first,
     // and a row neither, so an owner that drops either arm, or the filter, returns another set. Each code is indexed once by
-    // the rows that carry it. The codings read are bounded and the run's deadline is observed; either limit makes the
-    // outcome over budget, which the caller weighs against other owners' proven absence. Caller cancellation propagates.
+    // the rows that carry it. Rows are indexed whole, in order, until the next row would pass the codings bound; what the
+    // fully indexed rows prove stands, since an exclusive row or a row with neither stays so in the whole inventory. Only when
+    // they prove nothing is a bound inconclusive: over budget, which the caller weighs against other owners' proven absence,
+    // and absent only when every row was indexed. The run's deadline makes the search over budget; caller cancellation
+    // propagates.
     private CodeSearch SearchCodes(List<ReferenceRow> observations)
     {
         var rowsByCode = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
         var order = new List<string>();
         int codings = 0;
-        for (int row = 0; row < observations.Count; row++)
+        int indexed = 0;
+        while (indexed < observations.Count && codings + observations[indexed].Codes.Length <= ReferenceProbeBudget.MaxCodings)
         {
-            foreach (string code in observations[row].Codes)
+            codings += observations[indexed].Codes.Length;
+            foreach (string code in observations[indexed].Codes)
             {
-                if (++codings > ReferenceProbeBudget.MaxCodings)
-                {
-                    return new CodeSearch(CodeOutcome.OverBudget, default);
-                }
-
                 if (!rowsByCode.TryGetValue(code, out HashSet<int>? rows))
                 {
                     rows = [];
@@ -345,8 +352,10 @@ internal sealed class ReferenceWitnessDiscovery(
                     order.Add(code);
                 }
 
-                rows.Add(row);
+                rows.Add(indexed);
             }
+
+            indexed++;
         }
 
         foreach (string a in order)
@@ -364,14 +373,14 @@ internal sealed class ReferenceWitnessDiscovery(
                 if (!ReferenceEquals(withA, withB)
                     && !withA.IsSubsetOf(withB)
                     && !withB.IsSubsetOf(withA)
-                    && withA.Count + withB.Count - withA.Count(withB.Contains) < observations.Count)
+                    && withA.Count + withB.Count - withA.Count(withB.Contains) < indexed)
                 {
                     return new CodeSearch(CodeOutcome.Found, (a, b));
                 }
             }
         }
 
-        return new CodeSearch(CodeOutcome.Absent, default);
+        return new CodeSearch(indexed < observations.Count ? CodeOutcome.OverBudget : CodeOutcome.Absent, default);
     }
 
     /// <summary>What <see cref="DiscoverAsync"/> concluded.</summary>

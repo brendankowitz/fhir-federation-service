@@ -124,7 +124,7 @@ public sealed class PrototypeCatalogReferencePathTests
         (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
 
         fallback.Level.ShouldBe(LogLevel.Information);
-        fallback.Message.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing own-absolute");
+        fallback.Message.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing patient-alternatives");
         fallback.Message.ShouldNotContain("dup");
         logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning && e.Category.Contains("PrototypeBackendCatalog", StringComparison.Ordinal));
         SearchResult first = await host.GetAsync("/Patient?name=Orchid&_count=1", host.Token());

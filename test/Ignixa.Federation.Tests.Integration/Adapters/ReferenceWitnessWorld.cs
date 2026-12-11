@@ -59,7 +59,7 @@ internal sealed class ReferenceWitnessWorld
         ("lookup returns a changed subject at the same version", "ReferenceLookup", "west", "east"),
         ("lookup returns a newer version with the same subject", "ReferenceLookup", "west", "east"),
         ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
-        ("a non-string stored subject reference", "Inventory", "east", "west"),
+        ("a non-string stored subject reference", "Inventory", "east", "none"),
         ("lookup returns a decimal at another precision", "ReferenceLookup", "west", "east"),
         ("an oversized Observation strict control page", "StrictHandling", "west", "east"),
         ("code OR drops the second arm of a multi-coded inventory", "TokenAlternatives", "west", "east"),
@@ -133,10 +133,11 @@ internal sealed class ReferenceWitnessWorld
                 East.Observations.Add(new StoredObservation("e-num", null, ["c-e-num"], "2026-01-01T09:00:00Z") { RawSubject = "42" });
                 break;
             case "an inventory with more codings than the witness search reads":
-                East.AddObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+                // First, so the search runs out before any fully indexed row could prove a pair.
+                East.Observations.Insert(0, new StoredObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")], "2026-01-01T00:00:00Z"));
                 break;
             case "an inventory with more codings than the witness search reads on the second owner":
-                West.AddObservation("w-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+                West.Observations.Insert(0, new StoredObservation("w-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")], "2026-01-01T00:00:00Z"));
                 break;
             case "lookup returns a decimal at another precision":
                 West.RescalesLookupDecimals = true;

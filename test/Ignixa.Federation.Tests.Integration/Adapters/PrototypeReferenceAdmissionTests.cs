@@ -91,6 +91,23 @@ public sealed class PrototypeReferenceAdmissionTests
         admission.ReadableResourceTypes.ShouldContain(Observation);
     }
 
+    /// <summary>
+    /// A qualifying code pair and an excluded control are already among east's fully indexed rows when a later row carries
+    /// more codings than the search reads: the proof stands, so the reference view is admitted, not downgraded.
+    /// </summary>
+    [Fact]
+    public async Task ACodingHeavyRowAfterTheProof_StillAdmitsTheReferenceView()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.East.AddObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
+
+        admission.ReadableResourceTypes.ShouldContain(Observation);
+    }
+
     [Fact]
     public async Task NoCollidingPatient_AdmitsExactlyThePatientView_WithoutAnyObservationIo()
     {
