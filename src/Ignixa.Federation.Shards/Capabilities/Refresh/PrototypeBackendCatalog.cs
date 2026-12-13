@@ -174,7 +174,7 @@ public static class PrototypeBackendCatalog
         }
 
         // Evidence replaced while the run read or probed leaves the host cold whatever the run concluded, and says so.
-        if (shards.FirstOrDefault(s => !ReferenceEquals(refresher.EvidenceFor(s.Descriptor), s.Evidence)) is { } replaced)
+        if (shards.OrderBy(s => s.Descriptor.Id.Value, StringComparer.Ordinal).FirstOrDefault(s => !ReferenceEquals(refresher.EvidenceFor(s.Descriptor), s.Evidence)) is { } replaced)
         {
             LogRefusal(
                 refresher.AdmissionLog,

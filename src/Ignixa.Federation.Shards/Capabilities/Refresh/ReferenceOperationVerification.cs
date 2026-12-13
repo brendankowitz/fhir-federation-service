@@ -70,6 +70,7 @@ internal sealed class ReferenceOperationVerification
         _client = client;
         _budget = budget;
         _start = start;
+        Shards = InShardIdOrder(start.Descriptors);
         _view = view;
         _planner = new SearchPlanner(view, new ChainResolutionOptions(), new LimitOptions());
         _inventory = inventory;
@@ -79,7 +80,8 @@ internal sealed class ReferenceOperationVerification
         _token = token;
     }
 
-    private IReadOnlyList<ShardDescriptor> Shards => _start.Descriptors;
+    // Every owner, in the run's one canonical order: the order owners are probed in, lookups are sent in and failures are named.
+    private IReadOnlyList<ShardDescriptor> Shards { get; }
 
     private ShardRegistry Registry => _start.Registry;
 
@@ -169,9 +171,14 @@ internal sealed class ReferenceOperationVerification
     // replay path, which shares its builder with initial resolution, from frozen streams carrying the keys' canonical spelling.
     private ShardSearchRequest? ForwardPrimary(QueryPlan plan, PlannedOccurrence chain, ResourceKey[] keys, ShardDescriptor source)
     {
-        string list = string.Join(',', keys.Select(key => Escape(Registry.FullUrl(key))));
+        // The served wire order, not the run's: keys in the forward resolver's canonical order (registry ordinal, then id),
+        // and one frozen stream per registry shard in registry order, as replay authenticates them.
+        string list = string.Join(',', keys
+            .OrderBy(key => _start.Descriptors.Single(shard => shard.Id == key.Shard).Ordinal)
+            .ThenBy(key => key.Id.Value, StringComparer.Ordinal)
+            .Select(key => Escape(Registry.FullUrl(key))));
         IReadOnlyList<ParameterOccurrence> parameters = plan.BuildBackendParameters(new Dictionary<int, string> { [chain.Occurrence.Ordinal] = list });
-        ShardSearchRequest[] frozen = [.. Shards.Select(shard => new ShardSearchRequest(shard.Id, plan.Type, parameters, plan.PageSize!.Value, ShardSearchMethod.Get))];
+        ShardSearchRequest[] frozen = [.. _start.Descriptors.Select(shard => new ShardSearchRequest(shard.Id, plan.Type, parameters, plan.PageSize!.Value, ShardSearchMethod.Get))];
         return ForwardChainReplay.TryRebuild(plan, frozen, new LimitOptions().MaxChainKeys, _router.FitsSearchRequest, out IReadOnlyList<ShardSearchRequest>? streams)
             ? streams.Single(stream => stream.Shard == source.Id)
             : null;
@@ -284,21 +291,29 @@ internal sealed class ReferenceOperationVerification
         return true;
     }
 
-    // The gateway's revinclude lookups for one page. A request the compiler refuses names its own shard, which may not be the
+    // The gateway's revinclude lookups for one page, one source at a time in the canonical order: each request is the one the
+    // served compiler builds for that source, wire spelling and key order included, while which source is sent to, or
+    // refused, first does not depend on the registry's order. A refused request names its own shard, which may not be the
     // owner last queried, so the step is re-entered for that owner and its peer before the refusal propagates; neither the
     // exception nor the query is logged.
-    private IReadOnlyList<ShardSearchRequest> Compile(ReferenceWitness a, QueryPlan plan, PlannedOccurrence occurrence, ResourceKey[] page)
+    private List<ShardSearchRequest> Compile(ReferenceWitness a, QueryPlan plan, PlannedOccurrence occurrence, ResourceKey[] page)
     {
-        try
+        var requests = new List<ShardSearchRequest>(Shards.Count);
+        foreach (ShardDescriptor source in Shards)
         {
-            return RevIncludeQueryCompiler.Compile(plan, occurrence, page, [.. Shards.Select(shard => shard.Id)], 1, _router.FitsSearchRequest);
+            try
+            {
+                requests.AddRange(RevIncludeQueryCompiler.Compile(plan, occurrence, page, [source.Id], 1, _router.FitsSearchRequest));
+            }
+            catch (RevIncludeCompilationException exception)
+            {
+                ShardDescriptor refused = OwnerOf(exception.Shard);
+                _step.Enter(ReferenceProbe.ReferenceLookup, refused, Partner(a, refused));
+                throw;
+            }
         }
-        catch (RevIncludeCompilationException exception)
-        {
-            ShardDescriptor refused = OwnerOf(exception.Shard);
-            _step.Enter(ReferenceProbe.ReferenceLookup, refused, Partner(a, refused));
-            throw;
-        }
+
+        return requests;
     }
 
     // A fixed label for which stored spellings a lookup returned, read from the returned bodies: never a value.

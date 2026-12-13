@@ -37,7 +37,8 @@ internal sealed class ReferenceWitnessDiscovery(
 
     private bool _ranOut;
 
-    private IReadOnlyList<ShardDescriptor> Shards => start.Descriptors;
+    // Every owner, in the run's one canonical order.
+    private IReadOnlyList<ShardDescriptor> Shards { get; } = InShardIdOrder(start.Descriptors);
 
     private ShardRegistry Registry => start.Registry;
 
@@ -47,9 +48,10 @@ internal sealed class ReferenceWitnessDiscovery(
     {
         await ReadInventoriesAsync(PatientType, inventory.Patients).ConfigureAwait(false);
         var collisions = new List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)>();
-        foreach (ShardDescriptor a in Shards)
+        for (int i = 0; i < Shards.Count; i++)
         {
-            foreach (ShardDescriptor b in Shards.Where(b => b.Ordinal > a.Ordinal))
+            ShardDescriptor a = Shards[i];
+            foreach (ShardDescriptor b in Shards.Skip(i + 1))
             {
                 string[] ids = [.. inventory.Patients[a.Id].Rows.Select(r => r.Id).Intersect(inventory.Patients[b.Id].Rows.Select(r => r.Id), StringComparer.Ordinal).Order(StringComparer.Ordinal)];
                 collisions.Add((a, b, ids));
@@ -241,7 +243,7 @@ internal sealed class ReferenceWitnessDiscovery(
                 .Where(meant => meant is { Ambiguous: false, Key: not null })
                 .Select(meant => meant.Key!)
                 .Distinct()
-                .OrderBy(key => Shards.Single(s => s.Id == key.Shard).Ordinal)
+                .OrderBy(key => key.Shard.Value, StringComparer.Ordinal)
                 .ThenBy(key => key.Id.Value, StringComparer.Ordinal),
         ];
         return ([.. named.Where(key => key.Shard == shard.Id)], [.. named.Where(key => key.Shard != shard.Id)]);
@@ -315,14 +317,14 @@ internal sealed class ReferenceWitnessDiscovery(
             ? throw new ShardFailureException(row.Entry.Key.Shard, ShardFailureReason.ContractViolation, null)
             : row;
 
-    // Reads every owner's inventory of one type in shard-id order, never registry order, so which owner a shared budget cuts
-    // short does not depend on how the registry lists them. Rows are decoded as they arrive, so an undecodable row breaks the
+    // Reads every owner's inventory of one type in the canonical shard-id order, so which owner a shared budget cuts short does
+    // not depend on how the registry lists them. Rows are decoded as they arrive, so an undecodable row breaks the
     // contract even if the read later runs out. A read the run's budget or deadline cuts short keeps the rows it read as a
     // prefix, and every later read is a budget-cut empty prefix: nothing more can be sent. Any other failure, including a
     // contract violation, propagates.
     private async Task ReadInventoriesAsync(ResourceType type, Dictionary<ShardId, ShardInventory> inventories)
     {
-        foreach (ShardDescriptor shard in Shards.OrderBy(shard => shard.Id.Value, StringComparer.Ordinal))
+        foreach (ShardDescriptor shard in Shards)
         {
             step.Enter(ReferenceProbe.Inventory, shard);
             var rows = new List<ReferenceRow>();

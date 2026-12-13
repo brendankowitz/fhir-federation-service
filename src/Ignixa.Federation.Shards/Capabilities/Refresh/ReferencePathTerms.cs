@@ -35,6 +35,13 @@ internal static class ReferencePathTerms
 
     public static ResourceKey Key(ShardDescriptor shard, ResourceType type, ResourceId id) => new(shard.Id, type, id);
 
+    /// <summary>
+    /// The owners in ordinal shard-id order: the one order a certification run reads, pairs, probes and names owners in, so
+    /// neither its outcome nor its log depends on how the registry lists them.
+    /// </summary>
+    public static IReadOnlyList<ShardDescriptor> InShardIdOrder(IEnumerable<ShardDescriptor> shards) =>
+        [.. shards.OrderBy(shard => shard.Id.Value, StringComparer.Ordinal)];
+
     // The plan the gateway would make for query, or null when it does not parse or plan.
     public static QueryPlan? TryPlan(SearchPlanner planner, ResourceType type, string query) =>
         SearchQuery.Parse(query).Query is { } parsed ? planner.Plan(type, parsed).Plan : null;

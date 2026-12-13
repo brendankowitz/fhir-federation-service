@@ -89,7 +89,7 @@ internal static class PrototypeReferenceCertification
         ReferenceProbeBudget budget = ReferenceProbeBudget.ForOneRun();
         var client = new ReferenceProbeClient(router.ForRequest(budget), budget, start.Registry);
         var inventory = new ReferenceInventory(start.Registry);
-        var step = new ReferenceStep(start.Descriptors[0]);
+        var step = new ReferenceStep(InShardIdOrder(start.Descriptors)[0]);
         try
         {
             var discovery = new ReferenceWitnessDiscovery(start, client, inventory, step, cancellationToken, elapsed.Token);
@@ -150,7 +150,7 @@ internal static class PrototypeReferenceCertification
     private static bool Declares(ShardCapabilityEvidence evidence, ResourceSearchEvidence resource, string code, SearchParameterType type) =>
         evidence.CommonSearchParameters.Concat(resource.SearchParameters).Any(parameter => parameter.Code == code && parameter.Type == type);
 
-    // The first two owners, in registry order, whose Observation include declarations share no certified form: the projection
+    // The first two owners, in shard-id order, whose Observation include declarations share no certified form: the projection
     // keeps only forms every owner declares, so such a pair alone leaves the view without an include. Null when no two conflict.
     private static (ShardDescriptor A, ShardDescriptor B)? ConflictingIncludes(ShardCapabilitySnapshot start)
     {
@@ -161,9 +161,11 @@ internal static class PrototypeReferenceCertification
                 .Where(value => value is IncludeTyped or IncludeUntyped),
         ];
 
-        foreach (ShardDescriptor a in start.Descriptors)
+        IReadOnlyList<ShardDescriptor> shards = InShardIdOrder(start.Descriptors);
+        for (int i = 0; i < shards.Count; i++)
         {
-            foreach (ShardDescriptor b in start.Descriptors.Where(b => b.Ordinal > a.Ordinal))
+            ShardDescriptor a = shards[i];
+            foreach (ShardDescriptor b in shards.Skip(i + 1))
             {
                 if (!FormsOf(a).Overlaps(FormsOf(b)))
                 {

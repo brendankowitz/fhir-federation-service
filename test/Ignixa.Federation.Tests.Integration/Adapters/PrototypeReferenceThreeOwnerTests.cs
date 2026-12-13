@@ -75,8 +75,8 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
     /// <summary>
     /// Every pair holds a complete witness set, but east declares both include forms, west only the typed one and north only
-    /// the untyped one, so the common view plans no include. The refusal names the conflicting pair, west and north, not the
-    /// compatible first witness pair.
+    /// the untyped one, so the common view plans no include. The refusal names the conflicting pair, north and west in shard-id
+    /// order, not the compatible first witness pair.
     /// </summary>
     [Fact]
     public async Task AViewThatCannotPlan_NamesTheTwoOwnersWhoseIncludeDeclarationsConflict()
@@ -85,7 +85,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken)).ShouldBeNull();
 
-        rig.SingleWarning().ShouldContain("probe ViewPlanning failed on shard west (p5w8) against shard north (n3x9)");
+        rig.SingleWarning().ShouldContain("probe ViewPlanning failed on shard north (n3x9) against shard west (p5w8)");
     }
 
     /// <summary>
@@ -232,6 +232,75 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         (admission?.ReadableResourceTypes.Length ?? 0).ShouldBeLessThan(2, rig.AllLogs());
         rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard east (k7q2)", customMessage: rig.AllLogs());
+    }
+
+    public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff" };
+
+    /// <summary>
+    /// The same three owners under every registry order give the same admission outcome and the same admission log, line for
+    /// line: which owner pair is named for a proven absence or a truncation warning, and which owner and probe for a failure or
+    /// budget cutoff, never
+    /// depends on how the registry lists them. Each scenario has two candidates for the entry, so an order-dependent choice
+    /// shows.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(OrderScenarios))]
+    public async Task EveryRegistryOrderOfTheSameOwners_GivesTheSameOutcomeAndLog(string scenario)
+    {
+        string[][] orders =
+        [
+            ["east", "west", "north"], ["east", "north", "west"], ["west", "east", "north"],
+            ["west", "north", "east"], ["north", "east", "west"], ["north", "west", "east"],
+        ];
+        string[]? first = null;
+        foreach (string[] order in orders)
+        {
+            await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+                r =>
+                {
+                    r.RegistryOrder = order;
+                    switch (scenario)
+                    {
+                        case "proven absence":
+                            r.World.East.Observations.RemoveAll(o => o.Id == "east-for-north");
+                            r.World.West.Observations.RemoveAll(o => o.Id == "west-for-north");
+                            break;
+                        case "truncated inventories":
+                            foreach (WitnessOwner owner in new[] { r.World.West, r.North })
+                            {
+                                owner.Observations.InsertRange(0, Enumerable.Range(0, 70).Select(i =>
+                                    new StoredObservation($"{owner.Name}-filler-{i:00}", null, [$"c-{owner.Name}-filler"], "2026-01-01T00:00:00Z")));
+                            }
+
+                            break;
+                        case "verification failure":
+                            r.World.West.DropsLaterReferenceArms = true;
+                            r.North.DropsLaterReferenceArms = true;
+                            break;
+                        case "budget cutoff":
+                            r.World.West.EndlessReferenceLookups = true;
+                            r.North.EndlessReferenceLookups = true;
+                            break;
+                    }
+                },
+                "north");
+
+            PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+            string[] observed =
+            [
+                admission is null ? "cold" : string.Join(",", admission.ReadableResourceTypes.Select(t => t.Value)),
+                .. rig.Logs.Entries.Where(e => e.Message.StartsWith("Prototype catalog", StringComparison.Ordinal)).Select(e => $"{e.Level} {e.Message}"),
+            ];
+            if (first is null)
+            {
+                first = observed;
+            }
+            else
+            {
+                observed.ShouldBe(first, $"registry order {string.Join(",", order)} against east,west,north");
+            }
+        }
     }
 
     /// <summary>
@@ -383,6 +452,9 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         public WitnessOwner North => Extras["north"];
 
+        /// <summary>Gets or sets the shard ids in the order the registry lists them; <see langword="null"/> lists east, west, then the extras.</summary>
+        public string[]? RegistryOrder { get; set; }
+
         public CapturedLogs Logs { get; } = new();
 
         public MultiShardHttpClient Router => _router!;
@@ -407,7 +479,13 @@ public sealed class PrototypeReferenceThreeOwnerTests
                     Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
                 }),
             ];
-            ShardRegistry registry = ShardRegistry.Create([.. rig.Owners.ShardOptions(), .. extraOptions], PrototypeBackendCatalog.Profiles);
+            ShardOptions[] options = [.. rig.Owners.ShardOptions(), .. extraOptions];
+            if (rig.RegistryOrder is { } order)
+            {
+                options = [.. order.Select(id => options.Single(o => o.Id == id))];
+            }
+
+            ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
             rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
             rig._services = new ServiceCollection()
                 .AddSingleton(registry)
