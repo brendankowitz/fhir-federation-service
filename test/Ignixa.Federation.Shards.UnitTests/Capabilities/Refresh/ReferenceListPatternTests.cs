@@ -57,7 +57,7 @@ public sealed class ReferenceListPatternTests
         ReferenceListPattern.Servable(5).Select(p => p.ToString()).ShouldBe(ReferenceListPattern.Servable(4).Select(p => p.ToString()));
     }
 
-    // Three ids referenced under every owner's base: every key has a same-id twin under another base.
+    // Three ids, keyed under one owner; a source referencing them under every registered base holds every excluded control.
     private static ResourceKey[] Under(string shard) => [Key(shard, "i1"), Key(shard, "i2"), Key(shard, "i3")];
 
     [Fact]
@@ -66,20 +66,30 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = Under("a");
         ResourceKey[] foreign = [.. Under("b"), .. Under("c"), .. Under("d")];
 
-        Render(Pattern("F1,F1,F2").Draw(own, foreign, As("b", "c")).Keys).ShouldBe(["b/i1", "b/i2", "c/i3"]);
-        Render(Pattern("F1,F2,F3").Draw(own, foreign, As("b", "c", "d")).Keys).ShouldBe(["b/i1", "c/i2", "d/i3"]);
-        Render(Pattern("own,F1,F2").Draw(own, foreign, As("b", "c")).Keys).ShouldBe(["a/i1", "b/i2", "c/i3"]);
+        Render(Pattern("F1,F1,F2").Draw(own, foreign, As("b", "c"), Registry(4)).Keys).ShouldBe(["b/i1", "b/i2", "c/i3"]);
+        Render(Pattern("F1,F2,F3").Draw(own, foreign, As("b", "c", "d"), Registry(4)).Keys).ShouldBe(["b/i1", "c/i2", "d/i3"]);
+        Render(Pattern("own,F1,F2").Draw(own, foreign, As("b", "c"), Registry(4)).Keys).ShouldBe(["a/i1", "b/i2", "c/i3"]);
+    }
+
+    /// <summary>The invariant itself: every id a list names, under every registered base the list leaves out.</summary>
+    [Fact]
+    public void ExcludedControls_AreEachIdUnderEveryBaseTheListLeavesOut_TheSourcesOwnIncluded()
+    {
+        ReferenceListPattern.ExcludedControls([Key("b", "x"), Key("b", "y")], Registry(3)).Select(k => $"{k.Shard.Value}/{k.Id.Value}")
+            .ShouldBe(["a/x", "c/x", "a/y", "c/y"], ignoreOrder: true);
+        ReferenceListPattern.ExcludedControls([Key("a", "x"), Key("b", "x"), Key("c", "x")], Registry(3)).ShouldBeEmpty();
     }
 
     [Fact]
-    public void Draw_NeverTakesAKeyWithoutASameIdTwinUnderAnotherBase()
+    public void Draw_TakesOnlyIdsStoredUnderEveryRegisteredBase()
     {
-        ResourceKey[] own = [Key("a", "solo1"), Key("a", "solo2"), Key("a", "i1")];
-        ResourceKey[] foreign = [Key("b", "i1"), Key("b", "only-b")];
+        ResourceKey[] own = [Key("a", "solo1"), Key("a", "solo2"), Key("a", "i1"), Key("a", "i2")];
+        ResourceKey[] foreign = [Key("b", "i1"), Key("b", "only-b"), Key("c", "i1"), Key("b", "i2")];
 
-        Pattern("own,own").Draw(own, foreign, As()).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
-        Render(Pattern("own").Draw(own, foreign, As()).Keys).ShouldBe(["a/i1"]);
-        Render(Pattern("F1").Draw(own, foreign, As("b")).Keys).ShouldBe(["b/i1"]);
+        Pattern("own,own", owners: 3).Draw(own, foreign, As(), Registry(3)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Render(Pattern("own", owners: 3).Draw(own, foreign, As(), Registry(3)).Keys).ShouldBe(["a/i1"]);
+        Render(Pattern("F1", owners: 3).Draw(own, foreign, As("c"), Registry(3)).Keys).ShouldBe(["c/i1"]);
+        Pattern("own", owners: 3).Draw(own, [Key("b", "i1")], As(), Registry(3)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
     }
 
     [Fact]
@@ -88,8 +98,8 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = [Key("a", "i1")];
         ResourceKey[] foreign = [Key("b", "i1"), Key("c", "i1")];
 
-        Pattern("own,F1").Draw(own, foreign, As("b")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
-        Pattern("F1,F2").Draw(own, foreign, As("b", "c")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Pattern("own,F1", owners: 3).Draw(own, foreign, As("b"), Registry(3)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Pattern("F1,F2", owners: 3).Draw(own, foreign, As("b", "c"), Registry(3)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
     }
 
     [Fact]
@@ -98,37 +108,79 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = Under("a");
         ResourceKey[] foreign = [.. Under("b"), .. Under("c"), .. Under("d")];
 
-        Render(Pattern("own=F1,own").Draw(own, foreign, As("b")).Keys).ShouldBe(["a/i1", "b/i1", "a/i2"]);
-        Render(Pattern("own=F1,F1").Draw(own, foreign, As("b")).Keys).ShouldBe(["a/i1", "b/i1", "b/i2"]);
-        Render(Pattern("F1=F2,F3").Draw(own, foreign, As("b", "c", "d")).Keys).ShouldBe(["b/i1", "c/i1", "d/i2"]);
-        Render(Pattern("F1=F2=F3").Draw(own, foreign, As("b", "c", "d")).Keys).ShouldBe(["b/i1", "c/i1", "d/i1"]);
-    }
-
-    [Fact]
-    public void Draw_NeedsTheSharedIdUnderEveryOwnerOfTheGroup()
-    {
-        ResourceKey[] own = [Key("a", "i1"), Key("a", "i2")];
-        ResourceKey[] foreign = [Key("b", "i2"), Key("c", "i1"), Key("d", "i1")];
-
-        Render(Pattern("own=F1=F2", owners: 3).Draw(own, foreign, As("c", "d")).Keys).ShouldBe(["a/i1", "c/i1", "d/i1"]);
-        Pattern("own=F1=F2", owners: 3).Draw(own, [Key("b", "i2"), Key("c", "i1")], As("b", "c")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Render(Pattern("own=F1,own").Draw(own, foreign, As("b"), Registry(4)).Keys).ShouldBe(["a/i1", "b/i1", "a/i2"]);
+        Render(Pattern("own=F1,F1").Draw(own, foreign, As("b"), Registry(4)).Keys).ShouldBe(["a/i1", "b/i1", "b/i2"]);
+        Render(Pattern("F1=F2,F3").Draw(own, foreign, As("b", "c", "d"), Registry(4)).Keys).ShouldBe(["b/i1", "c/i1", "d/i2"]);
+        Render(Pattern("F1=F2=F3").Draw(own, foreign, As("b", "c", "d"), Registry(4)).Keys).ShouldBe(["b/i1", "c/i1", "d/i1"]);
     }
 
     /// <summary>
-    /// A group that leaves out a registered owner needs its id referenced under a base it leaves out, the row the list must
-    /// exclude; a group naming every registered owner needs none.
+    /// Two of one other owner's Patients whose ids the source stores only under other owners' bases, never its own, have no
+    /// excluded row under the source's base: a backend adding its own rows to such a list would pass. They are never drawn;
+    /// once the source stores the ids under its own base too, they are.
     /// </summary>
     [Fact]
-    public void Draw_NeedsAnExcludedSameIdRowUnderABaseAGroupLeavesOut()
+    public void Draw_NeedsEveryArmsIdUnderEveryRegisteredBase_TheSourcesOwnIncluded()
     {
-        ResourceKey[] own = [Key("a", "i2"), Key("a", "i3")];
-        ResourceKey[] onlyTwo = [Key("b", "aa"), Key("c", "aa"), Key("b", "i2"), Key("c", "i3")];
+        ResourceKey[] foreign = [Key("b", "aa"), Key("b", "bb"), Key("c", "aa"), Key("c", "bb")];
 
-        Pattern("F1=F2", owners: 3).Draw(own, onlyTwo, As("b", "c")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
-        Render(Pattern("F1=F2", owners: 3).Draw([.. own, Key("a", "aa")], onlyTwo, As("b", "c")).Keys).ShouldBe(["b/aa", "c/aa"]);
-        Render(Pattern("own=F1", owners: 2).Draw([Key("a", "aa")], [Key("b", "aa")], As("b")).Keys).ShouldBe(["a/aa", "b/aa"]);
-        Pattern("own=F1", owners: 3).Draw([Key("a", "aa")], [Key("b", "aa")], As("b")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Pattern("F1,F1", owners: 3).Draw([], foreign, As("b"), Registry(3)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Render(Pattern("F1,F1", owners: 3).Draw([Key("a", "aa"), Key("a", "bb")], foreign, As("b"), Registry(3)).Keys).ShouldBe(["b/aa", "b/bb"]);
+        Render(Pattern("own=F1", owners: 2).Draw([Key("a", "aa")], [Key("b", "aa")], As("b"), Registry(2)).Keys).ShouldBe(["a/aa", "b/aa"]);
+        Pattern("own=F1", owners: 3).Draw([Key("a", "aa")], [Key("b", "aa")], As("b"), Registry(3)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
     }
+
+    /// <summary>
+    /// For every shape a registry of two, three or four owners can serve, under every assignment of other owners, every
+    /// list drawn holds the invariant, checked here independently: each id it names is stored on the source under every
+    /// registered base, in the list or as an excluded row. Ids stored under only some bases sort first, so a draw that took
+    /// them would show; ids stored under every base let every assignment be drawn.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void EveryDrawnList_ForEveryShapeAndAssignment_HoldsTheExcludedControlInvariant(int owners)
+    {
+        ShardId[] registry = Registry(owners);
+        ShardId source = registry[0];
+        var referenced = new List<ResourceKey>();
+        for (int mask = 1; mask < (1 << owners) - 1; mask++)
+        {
+            referenced.AddRange(registry.Where((_, i) => (mask & (1 << i)) != 0).Select(owner => Key(owner.Value, $"a{mask}")));
+        }
+
+        foreach (string id in (string[])["full1", "full2", "full3"])
+        {
+            referenced.AddRange(registry.Select(owner => Key(owner.Value, id)));
+        }
+
+        ResourceKey[] own = [.. referenced.Where(k => k.Shard == source).OrderBy(k => k.Id.Value, StringComparer.Ordinal)];
+        ResourceKey[] foreign = [.. referenced.Where(k => k.Shard != source).OrderBy(k => k.Shard.Value, StringComparer.Ordinal).ThenBy(k => k.Id.Value, StringComparer.Ordinal)];
+        ShardId[] others = [.. registry.Skip(1)];
+        int drawn = 0;
+        foreach (ReferenceListPattern pattern in ReferenceListPattern.Servable(owners))
+        {
+            foreach (IReadOnlyList<ShardId> assignment in pattern.Assignments(others))
+            {
+                (ReferenceListPattern.DrawOutcome outcome, ResourceKey[]? keys) = pattern.Draw(own, foreign, assignment, registry);
+                outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Found, pattern.Describe(assignment));
+                foreach (ResourceId id in keys!.Select(k => k.Id).Distinct())
+                {
+                    foreach (ShardId owner in registry)
+                    {
+                        var required = new ResourceKey(owner, Patient, id);
+                        (keys.Contains(required) || referenced.Contains(required)).ShouldBeTrue($"{pattern.Describe(assignment)} lacks {owner.Value}/{id.Value}");
+                    }
+                }
+
+                drawn++;
+            }
+        }
+
+        drawn.ShouldBeGreaterThan(ReferenceListPattern.Servable(owners).Count - 1);
+    }
+
     [Fact]
     public void Draw_ThatStopsAtItsChoiceBudget_IsOverBudget_NeitherAbsentNorFound()
     {
@@ -136,10 +188,10 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] foreign = [Key("b", "i1"), Key("b", "only-b")];
         ResourceKey[] wide = [.. Under("b"), .. Under("c"), .. Under("d")];
 
-        Pattern("own,own").Draw(own, foreign, As()).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
-        Pattern("own,own").Draw(own, foreign, As(), choices: 1).ShouldBe((ReferenceListPattern.DrawOutcome.OverBudget, null));
-        Pattern("F1,F2,F3").Draw(Under("a"), wide, As("b", "c", "d")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Found);
-        Pattern("F1,F2,F3").Draw(Under("a"), wide, As("b", "c", "d"), choices: 3).ShouldBe((ReferenceListPattern.DrawOutcome.OverBudget, null));
+        Pattern("own,own", owners: 2).Draw(own, foreign, As(), Registry(2)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Pattern("own,own", owners: 2).Draw(own, foreign, As(), Registry(2), choices: 1).ShouldBe((ReferenceListPattern.DrawOutcome.OverBudget, null));
+        Pattern("F1,F2,F3").Draw(Under("a"), wide, As("b", "c", "d"), Registry(4)).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Found);
+        Pattern("F1,F2,F3").Draw(Under("a"), wide, As("b", "c", "d"), Registry(4), choices: 3).ShouldBe((ReferenceListPattern.DrawOutcome.OverBudget, null));
     }
     /// <summary>
     /// Every concrete assignment of other owners is listed once: shapes naming one other owner get one per other owner, and
@@ -179,10 +231,10 @@ public sealed class ReferenceListPatternTests
     public void Draw_TakesTheAssignedOwnersKeysOnly()
     {
         ResourceKey[] own = Under("a");
-        ResourceKey[] foreign = [.. Under("b"), Key("c", "i1")];
+        ResourceKey[] foreign = [.. Under("b"), .. Under("c")];
 
-        Render(Pattern("F1,F1").Draw(own, foreign, As("b")).Keys).ShouldBe(["b/i1", "b/i2"]);
-        Pattern("F1,F1").Draw(own, foreign, As("c")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Render(Pattern("F1,F1", owners: 3).Draw(own, foreign, As("b"), Registry(3)).Keys).ShouldBe(["b/i1", "b/i2"]);
+        Render(Pattern("F1,F1", owners: 3).Draw(own, foreign, As("c"), Registry(3)).Keys).ShouldBe(["c/i1", "c/i2"]);
     }
 
     /// <summary>
@@ -211,11 +263,11 @@ public sealed class ReferenceListPatternTests
         using var caller = new CancellationTokenSource();
         deadline.Cancel();
 
-        ReferenceListPattern.Draws drawn = ReferenceListPattern.DrawEvery(patterns, Under("a"), [.. Under("b"), .. Under("c"), .. Under("d")], As("b", "c", "d"), conclusive: true, caller.Token, deadline.Token);
+        ReferenceListPattern.Draws drawn = ReferenceListPattern.DrawEvery(patterns, ShardId.Parse("a"), Under("a"), [.. Under("b"), .. Under("c"), .. Under("d")], Registry(4), conclusive: true, caller.Token, deadline.Token);
 
         drawn.ShouldBe(new ReferenceListPattern.Draws(null, null, RanOut: true));
         caller.Cancel();
-        Should.Throw<OperationCanceledException>(() => ReferenceListPattern.DrawEvery(patterns, Under("a"), Under("b"), As("b", "c", "d"), conclusive: true, caller.Token, deadline.Token));
+        Should.Throw<OperationCanceledException>(() => ReferenceListPattern.DrawEvery(patterns, ShardId.Parse("a"), Under("a"), Under("b"), Registry(4), conclusive: true, caller.Token, deadline.Token));
     }
 
     /// <summary>
@@ -229,11 +281,12 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = Under("a");
         ResourceKey[] onlyB = Under("b");
 
-        ReferenceListPattern.DrawEvery(patterns, own, onlyB, As("b", "c"), conclusive: true, CancellationToken.None, CancellationToken.None)
-            .ShouldBe(new ReferenceListPattern.Draws(null, "F1 (c)", RanOut: false));
-        ReferenceListPattern.DrawEvery(patterns, own, onlyB, As("b", "c"), conclusive: false, CancellationToken.None, CancellationToken.None)
+        ShardId a = ShardId.Parse("a");
+        ReferenceListPattern.DrawEvery(patterns, a, own, onlyB, Registry(3), conclusive: true, CancellationToken.None, CancellationToken.None)
+            .ShouldBe(new ReferenceListPattern.Draws(null, "own", RanOut: false));
+        ReferenceListPattern.DrawEvery(patterns, a, own, onlyB, Registry(3), conclusive: false, CancellationToken.None, CancellationToken.None)
             .ShouldBe(new ReferenceListPattern.Draws(null, null, RanOut: false));
-        ReferenceListPattern.DrawEvery(patterns, own, [.. onlyB, .. Under("c")], As("b", "c"), conclusive: true, CancellationToken.None, CancellationToken.None)
+        ReferenceListPattern.DrawEvery(patterns, a, own, [.. onlyB, .. Under("c")], Registry(3), conclusive: true, CancellationToken.None, CancellationToken.None)
             .Lists.ShouldNotBeNull().Count.ShouldBeGreaterThan(patterns.Count);
     }
 
@@ -258,6 +311,9 @@ public sealed class ReferenceListPatternTests
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
     private static ShardId[] As(params string[] shards) => [.. shards.Select(ShardId.Parse)];
+
+    // The registry a, b, c, d, cut to its first owners entries; the source is always a.
+    private static ShardId[] Registry(int owners) => [.. "abcd".Take(owners).Select(owner => ShardId.Parse(owner.ToString()))];
     private static string[]? Render(ResourceKey[]? keys) => keys?.Select(k => $"{k.Shard.Value}/{k.Id.Value}").ToArray();
     private static ReferenceListPattern Pattern(string label, int owners = 4) => ReferenceListPattern.Servable(owners).Single(p => p.ToString() == label);
 

@@ -134,6 +134,11 @@ internal sealed class ReferenceOperationVerification
         PlannedOccurrence chain = forward.Occurrences.Single(o => o.ReplacementKey is not null);
         foreach ((_, ResourceKey[] keys) in lists)
         {
+            if (!Controlled(source, keys))
+            {
+                return false;
+            }
+
             ShardSearchRequest lookup = RevIncludeQueryCompiler.Compile(revInclude, occurrence, keys, [source.Id], 1, _router.FitsSearchRequest).Single();
             if (ForwardPrimary(forward, chain, keys, source) is not { } primary)
             {
@@ -177,6 +182,11 @@ internal sealed class ReferenceOperationVerification
     private static ShardDescriptor Partner(ReferenceWitness w, ShardDescriptor queried) => queried == w.Owner ? w.Other : w.Owner;
 
     private ShardDescriptor OwnerOf(ShardId shard) => Shards.Single(s => s.Id == shard);
+
+    // Whether source stores every excluded control the list sent to it must leave out. Discovery draws only such lists, so a
+    // failure here is a defect in what was drawn; verification still never sends a list the invariant does not cover.
+    private bool Controlled(ShardDescriptor source, ResourceKey[] keys) =>
+        ReferenceListPattern.IsControlled(keys, [.. Shards.Select(shard => shard.Id)], _inventory.Referenced(source));
 
     // Exactly the expected rows, each at its inventoried version and with the same relevant body.
     private static bool Matches(List<ShardEntry> returned, List<ReferenceRow> expected) =>
@@ -233,6 +243,11 @@ internal sealed class ReferenceOperationVerification
             {
                 ShardDescriptor queried = OwnerOf(request.Shard);
                 _step.Enter(ReferenceProbe.ReferenceLookup, queried, Partner(a, queried));
+                if (!Controlled(queried, page))
+                {
+                    return false;
+                }
+
                 lookups.Add((queried, page, await _client.ExhaustAsync(request, _token).ConfigureAwait(false)));
             }
         }

@@ -11,11 +11,13 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <remarks>
 /// <para>For each pair of owners it looks for a shared Patient id (ordinal) for which the inventory holds, on each owner, an
 /// Observation per exact spelling (relative, its own absolute URL, the other owner's absolute URL), an unrelated control, a
-/// further Patient the forward chain's name probe can leave out, and a named shared Patient; and on every owner outside the pair, a row
-/// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
-/// combination is searched. Every source must also store references to Patients enough to draw a list of every base
-/// shape it can be served (<see cref="ReferenceListPattern.Servable"/>) under every assignment of other owners to it (<see cref="ReferenceListPattern.Assignments"/>), arms sharing an id included, each arm with a row of its own and each arm whose id no other arm shares with a row naming that id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId})"/>).</para>
-/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
+/// further Patient the forward chain's name probe can leave out, and a named shared Patient; and on every owner, the id
+/// stored under every registered base, since the pair's lookups are sent to every owner and each is held to the
+/// excluded-control invariant (<see cref="ReferenceListPattern.ExcludedControls"/>). Every combination is searched. Every
+/// source must also store references to Patients enough to draw a list of every shape it can be served
+/// (<see cref="ReferenceListPattern.Servable"/>) under every assignment of other owners to it
+/// (<see cref="ReferenceListPattern.Assignments"/>), each list holding that same invariant
+/// (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId}, IReadOnlyList{ShardId})"/>).</para>/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
 /// never does. Without proven absence and without a complete witness set within the prefixes, the outcome is
@@ -39,6 +41,9 @@ internal sealed class ReferenceWitnessDiscovery(
 
     // Every owner, in the run's one canonical order.
     private IReadOnlyList<ShardDescriptor> Shards { get; } = InShardIdOrder(start.Descriptors);
+
+    // Every owner's id, in the same order.
+    private IReadOnlyList<ShardId> Registered => [.. Shards.Select(shard => shard.Id)];
 
     private ShardRegistry Registry => start.Registry;
 
@@ -98,20 +103,29 @@ internal sealed class ReferenceWitnessDiscovery(
                 (ReferenceWitness? cb, string? missingB) = FindCandidate(b, a, id);
                 if (ca is not null && cb is not null)
                 {
-                    // The served revinclude also sends this pair's two keys to every other owner, where both alternatives
-                    // are foreign: each such owner needs a row naming each key, so a dropped arm returns another set. Every
-                    // owner missing one is weighed: one read to its end proves the set absent whatever the registry lists
-                    // before it.
-                    var thirdParties = ThirdPartiesMissing(a, b, id);
-                    if (thirdParties.Count == 0)
+                    // The pair's lookups (one key, the other, both) are sent to every owner, and each is held to the same
+                    // invariant as every list: every owner must store the id under every base a lookup leaves out, so in
+                    // practice under every registered base. Every owner missing one is weighed: one read to its end proves the
+                    // set absent whatever the registry lists before it.
+                    ResourceId parsed = ResourceId.Parse(id);
+                    ResourceKey[] pairKeys = [Key(a, PatientType, parsed), Key(b, PatientType, parsed)];
+                    ShardDescriptor[] uncontrolled =
+                    [
+                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsControlled([key], Registered, inventory.Referenced(source)))),
+                    ];
+                    if (uncontrolled.Length == 0)
                     {
                         found = (ca, cb);
                         break;
                     }
 
-                    if (thirdParties.FirstOrDefault(missing => Conclusive(missing.Owner)) is { Owner: not null } proven)
+                    if (uncontrolled.FirstOrDefault(Conclusive) is { } proven)
                     {
-                        incomplete ??= (proven.Owner, proven.Unnamed, "third-party-foreign-absolute");
+                        // Named against the first owner whose base the id is missing under on it, or the pair's other owner
+                        // when that is its own base.
+                        IReadOnlySet<ResourceKey> stored = inventory.Referenced(proven);
+                        ShardDescriptor unnamed = Shards.First(owner => !stored.Contains(Key(owner, PatientType, parsed)));
+                        incomplete ??= (proven, unnamed != proven ? unnamed : proven == a ? b : a, "same-id-control");
                     }
                     else
                     {
@@ -158,10 +172,9 @@ internal sealed class ReferenceWitnessDiscovery(
         foreach (ShardDescriptor shard in Shards)
         {
             (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
-            ShardId[] others = [.. Shards.Where(other => other != shard).Select(other => other.Id)];
             // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
             // differently from the same shape under another's.
-            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, own, foreign, others, Conclusive(shard), caller, token);
+            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, shard.Id, own, foreign, Registered, Conclusive(shard), caller, token);
             if (draws.Absent is { } absentShape)
             {
                 return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"));
@@ -206,11 +219,7 @@ internal sealed class ReferenceWitnessDiscovery(
     {
         ResourceKey[] named =
         [
-            .. inventory.Observations[shard.Id].Rows
-                .Select(row => inventory.Meaning(shard, row))
-                .Where(meant => meant is { Ambiguous: false, Key: not null })
-                .Select(meant => meant.Key!)
-                .Distinct()
+            .. inventory.Referenced(shard)
                 .OrderBy(key => key.Shard.Value, StringComparer.Ordinal)
                 .ThenBy(key => key.Id.Value, StringComparer.Ordinal),
         ];
@@ -307,22 +316,6 @@ internal sealed class ReferenceWitnessDiscovery(
                 inventories[shard.Id] = new ShardInventory(rows, InventoryEnd.Budget);
             }
         }
-    }
-    // Every owner outside the pair holding no row whose stored subject is exactly one of the pair's absolute URLs for id, each
-    // with the first pair owner whose URL it lacks, in registry order; empty when every other owner can tell both arms apart.
-    private List<(ShardDescriptor Owner, ShardDescriptor Unnamed)> ThirdPartiesMissing(ShardDescriptor a, ShardDescriptor b, string id)
-    {
-        ResourceId parsed = ResourceId.Parse(id);
-        var missing = new List<(ShardDescriptor Owner, ShardDescriptor Unnamed)>();
-        foreach (ShardDescriptor third in Shards.Where(shard => shard != a && shard != b))
-        {
-            if (new[] { a, b }.FirstOrDefault(named => !inventory.Observations[third.Id].Rows.Any(row => row.Subject == Registry.FullUrl(Key(named, PatientType, parsed)))) is { } unnamed)
-            {
-                missing.Add((third, unnamed));
-            }
-        }
-
-        return missing;
     }
 
     // The witness set on owner around a Patient id the other owner also holds, or the first kind of witness the bounded

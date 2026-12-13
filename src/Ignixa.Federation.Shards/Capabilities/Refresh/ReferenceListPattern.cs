@@ -44,14 +44,7 @@ internal sealed record ReferenceListPattern
     // larger groups first, then by their ranks; within a group, ranks ascending.
     private readonly ImmutableArray<ImmutableArray<int>> _groups;
 
-    // The number of owners the registry the shape was made for has.
-    private readonly int _registered;
-
-    private ReferenceListPattern(ImmutableArray<ImmutableArray<int>> groups, int registered)
-    {
-        _groups = groups;
-        _registered = registered;
-    }
+    private ReferenceListPattern(ImmutableArray<ImmutableArray<int>> groups) => _groups = groups;
 
     /// <summary>Gets the number of arms.</summary>
     public int Length => _groups.Sum(group => group.Length);
@@ -77,7 +70,7 @@ internal sealed record ReferenceListPattern
             {
                 foreach (int[] ranks in Ranks(length))
                 {
-                    if (Shape(ids, ranks, owners) is { } shape && shape.Others <= owners - 1)
+                    if (Shape(ids, ranks) is { } shape && shape.Others <= owners - 1)
                     {
                         shapes.Add(shape);
                     }
@@ -91,37 +84,54 @@ internal sealed record ReferenceListPattern
     }
 
     /// <summary>
+    /// The excluded controls a reference list sent to a source must have stored on that source: for every id the list
+    /// names, that id under every registered owner's base the list does not name it under, the source's own included. A
+    /// backend that ignores the base, adds the source's own rows, merges arms by id or drops an arm then returns another
+    /// set. This is the one statement of the invariant; drawing and verification both hold every list to it.
+    /// </summary>
+    /// <param name="list">The list's keys.</param>
+    /// <param name="registered">Every registered owner.</param>
+    /// <returns>The keys the source must store a reference to and the list must leave out.</returns>
+    public static IEnumerable<ResourceKey> ExcludedControls(IReadOnlyCollection<ResourceKey> list, IReadOnlyList<ShardId> registered) =>
+        list.Select(key => (key.Type, key.Id)).Distinct()
+            .SelectMany(named => registered.Select(owner => new ResourceKey(owner, named.Type, named.Id)))
+            .Where(control => !list.Contains(control));
+
+    /// <summary>Whether <paramref name="referenced"/>, what a source stores references to, holds every one of <paramref name="list"/>'s <see cref="ExcludedControls"/>.</summary>
+    public static bool IsControlled(IReadOnlyCollection<ResourceKey> list, IReadOnlyList<ShardId> registered, IReadOnlySet<ResourceKey> referenced) =>
+        ExcludedControls(list, registered).All(referenced.Contains);
+
+    /// <summary>
     /// Draws one list of this shape from the Patients a source stores references to, or says they cannot supply it, or that
-    /// the search stopped at its choice budget first. Every arm is a referenced Patient whose id the source also references under another owner's
-    /// base; arms of one group share an id and name distinct owners, and arms of different groups have distinct ids. So every
-    /// arm has a row of its own, and every arm whose id no other arm shares has an excluded row naming that id under another
-    /// base. A group whose owners leave out a registered owner also needs a row naming its id under a base the group leaves
-    /// out, which the list excludes. So a backend that ignores the base, drops an arm or merges arms by id returns another set.
+    /// the search stopped at its choice budget first. Arms of one group share an id and name distinct owners, arms of
+    /// different groups have distinct ids, and every arm is a referenced Patient, so every arm has a row of its own; the
+    /// list must also have every one of its <see cref="ExcludedControls"/> stored on the source.
     /// </summary>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
     /// <param name="assignment">The other owner each rank names: <c>F1</c> the first, and so on; one of <see cref="Assignments"/>.</param>
+    /// <param name="registered">Every registered owner, the source included.</param>
     /// <returns>The outcome, and the keys in the shape's arm order when one was drawn.</returns>
-    public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment) =>
-        Draw(own, foreign, assignment, SearchBudget);
+    public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(
+        IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered) =>
+        Draw(own, foreign, assignment, registered, SearchBudget);
 
-    /// <summary>Draws one list as <see cref="Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
-    internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, int choices)    {
-        // Ids referenced under at least two owners' bases: only their keys have a same-id row under another base.
-        HashSet<string> twinned =
-        [
-            .. own.Concat(foreign).GroupBy(key => key.Id.Value, StringComparer.Ordinal)
-                .Where(id => id.Select(key => key.Shard).Distinct().Skip(1).Any())
-                .Select(id => id.Key),
-        ];
-        ResourceKey[] ownCandidates = [.. own.Where(key => twinned.Contains(key.Id.Value))];
-        ResourceKey[] referenced = [.. own, .. foreign];
+    /// <summary>Draws one list as <see cref="Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId}, IReadOnlyList{ShardId})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
+    internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(
+        IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered, int choices)
+    {
         if (assignment.Count != Others)
         {
             throw new ArgumentException("The assignment names one other owner per rank of the shape.", nameof(assignment));
         }
 
-        ResourceKey[][] owners = [.. assignment.Select(shard => foreign.Where(key => key.Shard == shard && twinned.Contains(key.Id.Value)).ToArray())];
+        HashSet<ResourceKey> referenced = [.. own, .. foreign];
+
+        // Only an arm whose id the source stores under every registered base can meet the invariant, whatever list it is in:
+        // the others are never tried. The drawn list is still held to the invariant itself.
+        bool Complete(ResourceKey key) => IsControlled([key], registered, referenced);
+        ResourceKey[] ownCandidates = [.. own.Where(Complete)];
+        ResourceKey[][] owners = [.. assignment.Select(shard => foreign.Where(key => key.Shard == shard && Complete(key)).ToArray())];
 
         (int Rank, int Group)[] arms = [.. _groups.SelectMany((group, index) => group.Select(rank => (rank, index)))];
         var chosen = new ResourceKey[arms.Length];
@@ -140,33 +150,11 @@ internal sealed record ReferenceListPattern
         {
             if (arm == arms.Length)
             {
-                return Controlled();
+                return IsControlled(chosen, registered, referenced);
             }
 
             int rank = arms[arm].Rank;
             return ChooseFrom(arm, rank == 0 ? ownCandidates : owners[rank - 1]);
-        }
-
-        // Every group of two or more arms that leaves out a registered owner has its id referenced under a base it leaves out:
-        // the row the list must exclude, so a backend that ignores the base for that group returns it.
-        bool Controlled()
-        {
-            for (int group = 0; group < _groups.Length; group++)
-            {
-                if (_groups[group].Length < 2 || _groups[group].Length >= _registered)
-                {
-                    continue;
-                }
-
-                string id = boundId[group];
-                HashSet<ShardId> named = [.. Enumerable.Range(0, arms.Length).Where(arm => arms[arm].Group == group).Select(arm => chosen[arm].Shard)];
-                if (!referenced.Any(key => key.Id.Value == id && !named.Contains(key.Shard)))
-                {
-                    return false;
-                }
-            }
-
-            return true;
         }
 
         // A singleton arm after another singleton of the same owner takes a later key, so each set is tried once.
@@ -203,7 +191,6 @@ internal sealed record ReferenceListPattern
             return false;
         }
     }
-
     /// <summary>
     /// Every concrete assignment of <paramref name="others"/> to this shape's other-owner ranks, each naming distinct owners,
     /// one per distinct list composition: two assignments are kept apart unless they give every group of arms the same
@@ -231,15 +218,16 @@ internal sealed record ReferenceListPattern
     }
 
     /// <summary>
-    /// Draws a list of every one of <paramref name="patterns"/> under every assignment of <paramref name="others"/>, for one
+    /// Draws a list of every one of <paramref name="patterns"/> under every assignment of the other registered owners, for one
     /// source, and stops at the first assignment no list can be drawn for: on a source whose inventories were read to their
     /// end that proves the witness set absent, otherwise it proves nothing. Every assignment is a unit of work bounded by its
     /// own choice limit, and the run's deadline is observed before each: once it has passed the drawing stops as running out.
     /// </summary>
     /// <param name="patterns">The shapes the source can be served.</param>
+    /// <param name="source">The owner the lists are sent to.</param>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
-    /// <param name="others">The owners other than the source, in canonical order.</param>
+    /// <param name="registered">Every registered owner, the source included, in canonical order.</param>
     /// <param name="conclusive">Whether the source's inventories were read to their end.</param>
     /// <param name="caller">The caller's token; its cancellation propagates.</param>
     /// <param name="deadline">The run's elapsed token; its cancellation stops the drawing as running out.</param>
@@ -247,13 +235,15 @@ internal sealed record ReferenceListPattern
     /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
     public static Draws DrawEvery(
         IReadOnlyList<ReferenceListPattern> patterns,
+        ShardId source,
         IReadOnlyList<ResourceKey> own,
         IReadOnlyList<ResourceKey> foreign,
-        IReadOnlyList<ShardId> others,
+        IReadOnlyList<ShardId> registered,
         bool conclusive,
         CancellationToken caller,
         CancellationToken deadline)
     {
+        ShardId[] others = [.. registered.Where(owner => owner != source)];
         var drawn = new List<(ReferenceListPattern Pattern, ResourceKey[] Keys)>(patterns.Count);
         bool ranOut = false;
         foreach (ReferenceListPattern pattern in patterns)
@@ -266,7 +256,7 @@ internal sealed record ReferenceListPattern
                     return new Draws(null, null, RanOut: true);
                 }
 
-                switch (pattern.Draw(own, foreign, assignment))
+                switch (pattern.Draw(own, foreign, assignment, registered))
                 {
                     case (DrawOutcome.Found, { } keys):
                         drawn.Add((pattern, keys));
@@ -327,7 +317,7 @@ internal sealed record ReferenceListPattern
 
     // The canonical shape of arms with these id classes and owner ranks, or null when two arms of one id name one owner.
     // Other owners are anonymous, so of every renumbering of them the least ordered is kept.
-    private static ReferenceListPattern? Shape(int[] ids, int[] ranks, int registered)
+    private static ReferenceListPattern? Shape(int[] ids, int[] ranks)
     {
         int[] others = [.. ranks.Where(rank => rank > 0).Distinct().Order()];
         ReferenceListPattern? least = null;
@@ -345,7 +335,7 @@ internal sealed record ReferenceListPattern
                 return null;
             }
 
-            var shape = new ReferenceListPattern(groups, registered);
+            var shape = new ReferenceListPattern(groups);
             if (least is null || GroupOrder.Instance.Compare(shape._groups, least._groups) < 0)
             {
                 least = shape;

@@ -38,6 +38,10 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
         };
     }
 
+    /// <summary>Every Patient a stored reference inventoried on <paramref name="source"/> names, as the classifier reads it.</summary>
+    public IReadOnlySet<ResourceKey> Referenced(ShardDescriptor source) =>
+        Observations[source.Id].Rows.Select(row => Meaning(source, row)).Where(meant => meant is { Ambiguous: false, Key: not null }).Select(meant => meant.Key!).ToHashSet();
+
     /// <summary>Exactly the Observations inventoried on <paramref name="queried"/> whose stored reference names one of <paramref name="targets"/>.</summary>
     public List<ReferenceRow> Expected(ShardDescriptor queried, IReadOnlyCollection<ResourceKey> targets) =>
         [.. Observations[queried.Id].Rows.Where(r => Meaning(queried, r).Key is { } meant && targets.Contains(meant))];

@@ -319,6 +319,12 @@ internal sealed class WitnessOwner
     public string? IgnoresTheBaseForTwoUnderThisBase { get; set; }
 
     /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list of exactly two alternatives under one other owner's base also matches this
+    /// store's own rows naming the same ids (relative or own absolute); every other list is exact.
+    /// </summary>
+    public bool AddsOwnMatchesForTwoOfOneForeignBase { get; set; }
+
+    /// <summary>
     /// Gets or sets whether, in a <c>subject</c> OR list of three alternatives, an id named under two or more other owners'
     /// bases is matched by id alone, under any base; every other alternative, and every other list, is exact.
     /// </summary>
@@ -654,9 +660,11 @@ internal sealed class WitnessOwner
             ? [.. alternatives.Where(a => a.Contains("://", StringComparison.Ordinal) && !a.StartsWith(BaseUrl + "/", StringComparison.Ordinal))
                 .GroupBy(IdOf, StringComparer.Ordinal).Where(id => id.Count() >= 2).Select(id => id.Key)]
             : [];
+        bool addsOwn = AddsOwnMatchesForTwoOfOneForeignBase && alternatives.Count == 2 && bases is [{ Length: > 0 } foreignBase] && foreignBase != BaseUrl;
         return key switch
         {
             "_id" => TokenArms(key, alternatives).Contains(observation.Id),
+            _ when addsOwn && alternatives.Any(searched => observation.Subject == $"Patient/{IdOf(searched)}" || observation.Subject == $"{BaseUrl}/Patient/{IdOf(searched)}") => true,
             "code" => TokenArms(key, alternatives).Any(observation.Codes.Contains),
             _ when idOnly => answered.Any(searched => IdOf(observation.Subject) is { } stored && stored == IdOf(searched)),
             _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)

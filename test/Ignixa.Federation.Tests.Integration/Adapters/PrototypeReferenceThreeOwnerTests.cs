@@ -130,9 +130,9 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
-    /// North stores no reference to west's shared Patient, so the lookup the served revinclude sends north for east's and
-    /// west's colliding Patients has no distinguishable expected row for one arm: the witness set is incomplete, and the
-    /// Patient view is kept with the missing third-party witness named.
+    /// North stores no reference to west's shared Patient, so the lookups the served revinclude sends north for east's and
+    /// west's colliding Patients lack a positive row for one arm and an excluded row for the other: the witness set is
+    /// incomplete, and the Patient view is kept with the missing same-id control named.
     /// </summary>
     [Fact]
     public async Task AThirdOwnerWithoutAReferenceToOneArm_KeepsThePatientView()
@@ -142,7 +142,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
 
         admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(1, rig.AllLogs());
-        rig.AllLogs().ShouldContain("shard north (n3x9) has no complete witness set against shard west (p5w8); missing third-party-foreign-absolute");
+        rig.AllLogs().ShouldContain("shard north (n3x9) has no complete witness set against shard west (p5w8); missing same-id-control");
     }
 
     /// <summary>
@@ -237,6 +237,37 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         admission.ShouldBeNull(rig.AllLogs());
         rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard east (k7q2)", customMessage: rig.AllLogs());
+    }
+
+    /// <summary>
+    /// East references ids <c>aa</c> and <c>bb</c> under west's and north's bases but never under its own, and answers a list
+    /// of two of one other owner's Patients with its own rows naming the same ids as well. A list of west's aa and bb would
+    /// pass, since east stores nothing for them to over-match; the served page holding west's shared and x2 Patients would
+    /// then also return east's own rows. Every arm needs its id stored under every base the list leaves out, east's own
+    /// included, so the host is never certified.
+    /// </summary>
+    [Fact]
+    public async Task ASourceThatAddsItsOwnRowsToTwoOfOneOtherOwner_IsNeverCertified()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r =>
+            {
+                WitnessOwner east = r.World.East;
+                foreach (WitnessOwner other in new[] { r.World.West, r.North })
+                {
+                    foreach (string id in (string[])["aa", "bb"])
+                    {
+                        east.AddObservation($"east-{other.Name}-{id}", $"{other.BaseUrl}/Patient/{id}", $"c-east-{other.Name}-{id}");
+                    }
+                }
+
+                east.AddsOwnMatchesForTwoOfOneForeignBase = true;
+            },
+            "north");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        (admission?.ReadableResourceTypes.Length ?? 0).ShouldBeLessThan(2, rig.AllLogs());
     }
 
     public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff", "forward primaries" };
@@ -364,10 +395,9 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
-    /// North keeps three own ids it also references under other bases, but of the other owners' Patients it references with
-    /// such a twin, east's are only the shared one and x2, and west's only the shared one and x3: no single other owner
-    /// supplies three distinguishable arms. A list of three of one other owner's Patients cannot be drawn, so the witness set
-    /// is incomplete and the Patient view is kept with that shape named.
+    /// North no longer stores x3 under east's base or x2 under west's: of its ids only the shared one is stored under every
+    /// registered base, so no list of two can have every excluded row on north, whichever owners it names. The witness set is
+    /// incomplete and the Patient view is kept with the first such shape named.
     /// </summary>
     [Fact]
     public async Task ASourceWhoseForeignTwinsAreSplitAcrossOwners_KeepsThePatientView()
@@ -380,7 +410,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(1, rig.AllLogs());
         rig.AllLogs().ShouldContain("shard north (n3x9) has no complete witness set", customMessage: rig.AllLogs());
-        rig.AllLogs().ShouldContain("missing reference-list F1,F1,F1", customMessage: rig.AllLogs());
+        rig.AllLogs().ShouldContain("missing reference-list own,own", customMessage: rig.AllLogs());
     }
 
     /// <summary>
