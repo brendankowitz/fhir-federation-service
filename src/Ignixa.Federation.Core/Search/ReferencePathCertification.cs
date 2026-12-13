@@ -196,10 +196,12 @@ public sealed record ReferencePathCertification
     public int? MaxReferenceAlternatives { get; }
 
     /// <summary>
-    /// Whether a rendered reference OR list is within <see cref="MaxReferenceAlternatives"/>: its alternatives, counted as
-    /// the backend reads them (each key in each form), are no more than the bound.
+    /// Whether a reference OR list is within <see cref="MaxReferenceAlternatives"/>: it reads to its end as nonempty
+    /// alternatives, counted as the backend reads them (each key in each form), and they are no more than the bound. Under a
+    /// bound a list that does not read completely is not admitted, however few alternatives precede the fault, since its
+    /// length is unknown; without a bound the list is not read.
     /// </summary>
-    /// <param name="orList">A list as <see cref="Execution.References.ReferenceOrList.TryRender"/> spells it, FHIR-escaped and not percent-encoded.</param>
+    /// <param name="orList">A list as <see cref="Execution.References.ReferenceOrList.TryRender"/> spells it, FHIR-escaped and not percent-encoded; a count caller may supply any text.</param>
     internal bool AdmitsAlternatives(string orList)
     {
         if (MaxReferenceAlternatives is not { } max)
@@ -207,10 +209,12 @@ public sealed record ReferencePathCertification
             return true;
         }
 
+        // Each read consumes one alternative and its separating comma; past the end means the last one had no comma after it.
         int count = 0;
-        for (int position = 0; position < orList.Length && Execution.References.ReferenceOrList.TryReadAlternative(orList, ref position, out _);)
+        int position = 0;
+        while (position <= orList.Length)
         {
-            if (++count > max)
+            if (!Execution.References.ReferenceOrList.TryReadAlternative(orList, ref position, out _) || ++count > max)
             {
                 return false;
             }

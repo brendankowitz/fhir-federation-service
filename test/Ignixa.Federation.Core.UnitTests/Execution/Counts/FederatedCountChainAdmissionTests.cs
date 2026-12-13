@@ -208,6 +208,36 @@ public sealed class FederatedCountChainAdmissionTests
         }
     }
 
+    /// <summary>
+    /// A supplied replacement that does not parse completely as a list of nonempty alternatives cannot be counted against a
+    /// bounded certificate, however few arms it parses before stopping: it is refused as too costly before any shard call.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(",Patient/a,Patient/b,Patient/c")]
+    [InlineData("Patient/a,,Patient/b,Patient/c")]
+    [InlineData("Patient/a|x,Patient/b,Patient/c")]
+    [InlineData("Patient/a\\")]
+    [InlineData("Patient/a,")]
+    public async Task AMalformedReplacementUnderABoundedCertificate_IsTooCostly_WithNoShardCall(string list)
+    {
+        (QueryPlan plan, string shape, _) = PlanBeforeTheChange(DistributedForward);
+        SearchCapabilities capabilities = CertifiedWith(shape, SubjectHop(maxAlternatives: 2));
+
+        await Should.ThrowAsync<FetchBudgetExhaustedException>(() => Count(plan, capabilities, new Dictionary<int, string> { [0] = list }));
+        _client.Calls.ShouldBeEmpty();
+    }
+
+    /// <summary>An unbounded certificate does not read the supplied replacement at all, as before the bound existed.</summary>
+    [Fact]
+    public async Task AMalformedReplacementUnderAnUnboundedCertificate_IsNotChecked()
+    {
+        (QueryPlan plan, string shape, _) = PlanBeforeTheChange(DistributedForward);
+        SearchCapabilities capabilities = CertifiedWith(shape, SubjectHop());
+
+        (await Count(plan, capabilities, new Dictionary<int, string> { [0] = ",Patient/a,Patient/b,Patient/c" })).ShouldBe(5);
+    }
+
     private async Task ShouldRefuse(QueryPlan plan, SearchCapabilities capabilities, IReadOnlyDictionary<int, string> replacements)
     {
         await Should.ThrowAsync<ExactCountNotCertifiedException>(() => Count(plan, capabilities, replacements));
