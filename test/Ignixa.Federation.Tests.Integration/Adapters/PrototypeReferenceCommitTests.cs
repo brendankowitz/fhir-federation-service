@@ -49,6 +49,8 @@ public sealed class PrototypeReferenceCommitTests
     public async Task EvidenceReplacedDuringTheProbes_IsLoggedWithTheWitnessPair()
     {
         await using var rig = await LoggedRig.StartAsync();
+        // The run starts a minute before the next sweep, so the refresh it waits for lands well within its own deadline.
+        rig.Clock.Advance(TimeSpan.FromMinutes(9));
         int triggered = 0;
         rig.World.BeforeHead = (_, request) => request.Target.Contains("subject=", StringComparison.Ordinal) && Interlocked.Exchange(ref triggered, 1) == 0
             ? _ => rig.RefreshAsync()
@@ -154,6 +156,57 @@ public sealed class PrototypeReferenceCommitTests
         rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
             .Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
         sent.ShouldBeInRange(2048, 2048 + 64, logs);
+    }
+
+    /// <summary>
+    /// After a complete witness set is found, the run's clock passes its elapsed ceiling while west answers the first reference
+    /// lookup: the run's deadline, kept on the refresher's clock, cancels the exchange, so the host stays cold with a Budget
+    /// warning naming the pair.
+    /// </summary>
+    [Fact]
+    public async Task VerificationThatOutlivesTheRunDeadline_LeavesTheHostCold()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        int advanced = 0;
+        rig.World.BeforeHead = (owner, request) =>
+            owner == rig.World.West && request.Target.Contains("subject=", StringComparison.Ordinal) && Interlocked.Exchange(ref advanced, 1) == 0
+                ? _ =>
+                {
+                    // Past the run's four-minute elapsed ceiling, short of the refresher's ten-minute interval.
+                    rig.Clock.Advance(TimeSpan.FromMinutes(5));
+                    return Task.CompletedTask;
+                }
+                : null;
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        advanced.ShouldBe(1);
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldBeNull(logs);
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+    }
+
+    /// <summary>
+    /// The caller cancels while west answers the first reference lookup: that is the caller's cancellation, which propagates,
+    /// never the run's deadline, so nothing is refused or logged as a Budget failure.
+    /// </summary>
+    [Fact]
+    public async Task ACallerCancellationDuringVerification_Propagates_AndIsNotABudgetFailure()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        int cancelled = 0;
+        rig.World.BeforeHead = (owner, request) =>
+            owner == rig.World.West && request.Target.Contains("subject=", StringComparison.Ordinal) && Interlocked.Exchange(ref cancelled, 1) == 0
+                ? _ => caller.CancelAsync()
+                : null;
+
+        await Should.ThrowAsync<OperationCanceledException>(() => PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, caller.Token));
+
+        cancelled.ShouldBe(1);
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.ShouldNotContain(e => e.Message.Contains("probe Budget", StringComparison.Ordinal), logs);
     }
 
     /// <summary>
@@ -278,6 +331,8 @@ public sealed class PrototypeReferenceCommitTests
     public async Task EvidenceReplacedDuringTheInventory_LeavesTheHostCold_AndIsLogged()
     {
         await using var rig = await LoggedRig.StartAsync();
+        // The run starts a minute before the next sweep, so the refresh it waits for lands well within its own deadline.
+        rig.Clock.Advance(TimeSpan.FromMinutes(9));
         rig.World.East.Observations.RemoveAll(o => o.Id == "e-rel");
         int triggered = 0;
         rig.World.BeforeHead = (_, request) => request.Target == "/fhir/Observation?_count=1" && Interlocked.Exchange(ref triggered, 1) == 0
@@ -591,6 +646,7 @@ public sealed class PrototypeReferenceCommitTests
         private readonly ServiceProvider _services;
         private readonly SendCounter _meter = new();
         private readonly Task _run;
+        private readonly DateTimeOffset _started;
 
         private LoggedRig(Action<ReferenceWitnessWorld>? arrange, IReadOnlyDictionary<string, ShardRequestLimits>? limits)
         {
@@ -608,6 +664,7 @@ public sealed class PrototypeReferenceCommitTests
                 .AddShardCapabilityRefresh((_, shard) => Router.GetClient(shard))
                 .BuildServiceProvider();
             Refresher = _services.GetRequiredService<ShardCapabilityRefresher>();
+            _started = Clock.GetUtcNow();
             _run = Refresher.RunAsync(_stop.Token);
         }
 
@@ -638,7 +695,7 @@ public sealed class PrototypeReferenceCommitTests
         public async Task RefreshAsync()
         {
             ShardCapabilitySnapshot before = Refresher.Current;
-            Clock.Advance(TimeSpan.FromMinutes(10));
+            Clock.Advance(AdapterRig.UntilTheNextSweep(Clock, _started));
             await AdapterRig.UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])));
         }
 

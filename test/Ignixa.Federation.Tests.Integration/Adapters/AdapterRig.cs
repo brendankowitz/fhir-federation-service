@@ -16,6 +16,7 @@ internal sealed class AdapterRig : IAsyncDisposable
     private readonly PrototypeOwners _owners = new();
     private readonly CancellationTokenSource _stop = new();
     private Task? _refresh;
+    private DateTimeOffset _started;
 
     public AdapterRig(ShardRequestLimits? limits = null, TimeSpan? callTimeout = null, ShardRegistry? registry = null)
     {
@@ -58,6 +59,7 @@ internal sealed class AdapterRig : IAsyncDisposable
 
     public async Task StartAsync()
     {
+        _started = Clock.GetUtcNow();
         _refresh = Refresher.RunAsync(_stop.Token);
         await UntilAsync(() => Refresher.Current.Shards.Values.All(e => e.Evidence is not null || e.Failure is not null));
     }
@@ -65,8 +67,18 @@ internal sealed class AdapterRig : IAsyncDisposable
     public async Task RefreshAsync()
     {
         var before = Refresher.Current;
-        Clock.Advance(TimeSpan.FromMinutes(10));
+        Clock.Advance(UntilTheNextSweep(Clock, _started));
         await UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])));
+    }
+
+    /// <summary>
+    /// How far the clock is from the refresher's next ten-minute sweep, counted from when its loop started: a refresh moves
+    /// the clock only that far, so a run in flight sees no more time pass than the refresh needs.
+    /// </summary>
+    public static TimeSpan UntilTheNextSweep(TimeProvider clock, DateTimeOffset started)
+    {
+        TimeSpan interval = TimeSpan.FromMinutes(10);
+        return interval - TimeSpan.FromTicks((clock.GetUtcNow() - started).Ticks % interval.Ticks);
     }
 
     public static RequestBudget Budget(int calls = 40, long bytes = 1 << 20, CancellationToken token = default) =>

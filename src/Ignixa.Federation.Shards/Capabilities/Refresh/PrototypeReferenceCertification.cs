@@ -61,6 +61,7 @@ internal static class PrototypeReferenceCertification
     /// <param name="start">The snapshot whose evidence the catalog already accepted for every shard.</param>
     /// <param name="dialects">Every shard's pinned count dialect, exactly as the host registers it.</param>
     /// <param name="log">Receives the measured lookup-form table, sanitized.</param>
+    /// <param name="time">The clock the run's elapsed ceiling is measured on: the refresher's.</param>
     /// <param name="cancellationToken">The caller's token; its cancellation propagates.</param>
     /// <returns>The outcome; see <see cref="ReferenceCertificationOutcome"/>.</returns>
     internal static async Task<ReferenceCertificationOutcome> RunAsync(
@@ -68,6 +69,7 @@ internal static class PrototypeReferenceCertification
         ShardCapabilitySnapshot start,
         IReadOnlyDictionary<ShardId, CountDialect> dialects,
         ILogger log,
+        TimeProvider time,
         CancellationToken cancellationToken)
     {
         if (start.Descriptors.Count < 2 || !start.Descriptors.All(shard => AdvertisesReferenceSearch(start.Shards[shard.Id].Evidence!)))
@@ -80,8 +82,10 @@ internal static class PrototypeReferenceCertification
         SearchCapabilities? view = TryCreateView(start, out SearchCapabilities? planned) ? planned : null;
         (ShardDescriptor A, ShardDescriptor B)? conflict = view is null ? ConflictingIncludes(start) : null;
 
-        using var elapsed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        elapsed.CancelAfter(ReferenceProbeBudget.MaxElapsed);
+        // The deadline runs on the refresher's clock; the linked token also carries the caller's cancellation, which the
+        // handlers below tell apart from the deadline by the caller's own token.
+        using var deadline = new CancellationTokenSource(ReferenceProbeBudget.MaxElapsed, time);
+        using var elapsed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         ReferenceProbeBudget budget = ReferenceProbeBudget.ForOneRun();
         var client = new ReferenceProbeClient(router.ForRequest(budget), budget, start.Registry);
         var inventory = new ReferenceInventory(start.Registry);

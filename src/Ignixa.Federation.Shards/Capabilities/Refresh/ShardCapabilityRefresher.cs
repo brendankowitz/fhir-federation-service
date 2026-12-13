@@ -32,6 +32,9 @@ public sealed class ShardCapabilityRefresher
     private ShardCapabilitySnapshot _current;
     private int _running;
 
+    /// <summary>Gets the clock this refresher runs on, which a catalog admission over it also measures its run on.</summary>
+    internal TimeProvider TimeProvider => _timeProvider;
+
     /// <summary>Creates a refresher whose snapshot starts with one pending entry per registered shard.</summary>
     /// <param name="registry">The shards to refresh.</param>
     /// <param name="fetch">Fetches one shard's advertisement; it must honor the contract in <see cref="ShardCapabilityFetch"/>.</param>

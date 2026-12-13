@@ -199,6 +199,8 @@ public sealed class PrototypeReferenceAdmissionTests
             ? _ => rig.RefreshAsync()
             : null;
         await rig.StartAsync();
+        // The run starts a minute before the next sweep, so the refresh it waits for lands well within its own deadline.
+        rig.Clock.Advance(TimeSpan.FromMinutes(9));
 
         (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
 

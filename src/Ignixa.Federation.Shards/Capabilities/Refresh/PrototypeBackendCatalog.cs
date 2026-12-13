@@ -146,7 +146,7 @@ public static class PrototypeBackendCatalog
 
         ImmutableArray<ResourceType> readable = [PatientType];
         ReferenceCertificationOutcome reference = await PrototypeReferenceCertification
-            .RunAsync(router, start, CountDialects(start.Descriptors), refresher.AdmissionLog, cancellationToken)
+            .RunAsync(router, start, CountDialects(start.Descriptors), refresher.AdmissionLog, refresher.TimeProvider, cancellationToken)
             .ConfigureAwait(false);
         switch (reference)
         {
