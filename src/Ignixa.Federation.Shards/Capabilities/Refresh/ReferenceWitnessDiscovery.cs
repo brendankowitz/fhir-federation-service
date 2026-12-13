@@ -10,9 +10,8 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </summary>
 /// <remarks>
 /// <para>For each pair of owners it looks for a shared Patient id (ordinal) for which the inventory holds, on each owner, an
-/// Observation per exact spelling (relative, its own absolute URL, the other owner's absolute URL), an unrelated control, two
-/// codes each carried by a row without the other plus a row with neither, two further Patients, a named shared Patient, and a
-/// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
+/// Observation per exact spelling (relative, its own absolute URL, the other owner's absolute URL), an unrelated control, a
+/// further Patient the forward chain's name probe can leave out, and a named shared Patient; and on every owner outside the pair, a row
 /// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
 /// combination is searched. Every source must also store references to Patients enough to draw a list of every base
 /// shape it can be served (<see cref="ReferenceListPattern.Servable"/>) under every assignment of other owners to it (<see cref="ReferenceListPattern.Assignments"/>), arms sharing an id included, each arm with a row of its own and each arm whose id no other arm shares with a row naming that id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId})"/>).</para>
@@ -32,9 +31,6 @@ internal sealed class ReferenceWitnessDiscovery(
     CancellationToken caller,
     CancellationToken token)
 {
-    // Every witness set needs the shared Patient and two further Patients on each owner.
-    private const int MinimumPatients = 3;
-
     private bool _ranOut;
 
     // Every owner, in the run's one canonical order.
@@ -65,36 +61,29 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(new ReferenceCertificationOutcome.NoWitnesses(lonelyA, lonelyB, "shared-patient"));
         }
 
-        // An owner whose completed Patient inventory cannot hold the shared Patient and two others proves absence from the
-        // Patient inventories alone: settled before any Observation is read, so no Observation failure can turn it cold.
-        if (SmallPatientInventory(collisions) is { } small)
-        {
-            return new Settled(small);
-        }
-
         // A pair whose Patient prefixes share no id cannot be witnessed within the bound; no Observation is read for it.
         if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0) is { A: { } boundA, B: { } boundB })
         {
-            return new Settled(NotWithinBound(boundA, boundB, partial: false, codesRanOut: false));
+            return new Settled(NotWithinBound(boundA, boundB, partial: false, listsRanOut: false));
         }
 
         await ReadInventoriesAsync(ObservationType, inventory.Observations).ConfigureAwait(false);
 
         // Absence first, for every pair, from the inexpensive prerequisites in both directions: one owner ruling an id out
-        // settles it, and no coding index is built until every pair has a candidate. Only an owner whose inventories were read
+        // settles it. Only an owner whose inventories were read
         // to their end rules anything out, and a pair's enumerated ids are all of them only when both Patient inventories
         // were: a prefix's unread tail could hold what is missing.
-        var candidates = new List<(Candidate A, Candidate B)>();
+        var candidates = new List<(ReferenceWitness A, ReferenceWitness B)>();
         var unresolved = new List<(ShardDescriptor A, ShardDescriptor B)>();
         foreach ((ShardDescriptor a, ShardDescriptor b, string[] ids) in collisions)
         {
             (ShardDescriptor Owner, ShardDescriptor Other, string Missing)? incomplete = null;
-            (Candidate A, Candidate B)? found = null;
+            (ReferenceWitness A, ReferenceWitness B)? found = null;
             bool undecided = false;
             foreach (string id in ids)
             {
-                (Candidate? ca, string? missingA) = FindCandidate(a, b, id);
-                (Candidate? cb, string? missingB) = FindCandidate(b, a, id);
+                (ReferenceWitness? ca, string? missingA) = FindCandidate(a, b, id);
+                (ReferenceWitness? cb, string? missingB) = FindCandidate(b, a, id);
                 if (ca is not null && cb is not null)
                 {
                     // The served revinclude also sends this pair's two keys to every other owner, where both alternatives
@@ -144,15 +133,6 @@ internal sealed class ReferenceWitnessDiscovery(
             {
                 unresolved.Add((a, b));
             }
-        }
-
-        // Then each owner's code pair, which depends on neither the Patient id nor any other owner. Every owner is indexed
-        // before anything is decided: an owner whose completed inventory has no qualifying pair proves the set absent whatever
-        // the other owners' reads or indexes ran into.
-        Dictionary<ShardId, CodeSearch> codes = Shards.ToDictionary(shard => shard.Id, shard => SearchCodes(inventory.Observations[shard.Id].Rows));
-        if (Shards.FirstOrDefault(shard => codes[shard.Id].Outcome == CodeOutcome.Absent && inventory.Observations[shard.Id].Complete) is { } absent)
-        {
-            return new Settled(new ReferenceCertificationOutcome.NoWitnesses(absent, PeerOf(absent, collisions), "distinct-codes"));
         }
 
         // Every source is sent lists of up to the certified bound in every shape the registry can serve it, so each
@@ -209,25 +189,18 @@ internal sealed class ReferenceWitnessDiscovery(
         }
 
         // Nothing proven absent, but no complete witness set within the bound either: the Patient view, reported as truncated,
-        // and as the budget running out when a code or list search stopped at its own.
-        bool codesRanOut = drawsRanOut || codes.Values.Any(search => search.Outcome == CodeOutcome.OverBudget);
+        // and as the budget running out when a list search stopped at its own.
         if (unresolved.FirstOrDefault() is { A: { } openA, B: { } openB })
         {
-            return new Settled(NotWithinBound(openA, openB, partial: true, codesRanOut));
-        }
-
-        if (Shards.FirstOrDefault(shard => codes[shard.Id].Outcome != CodeOutcome.Found) is { } uncoded)
-        {
-            return new Settled(NotWithinBound(uncoded, PeerOf(uncoded, collisions), partial: true, codesRanOut));
+            return new Settled(NotWithinBound(openA, openB, partial: true, drawsRanOut));
         }
 
         if (unlisted is not null)
         {
-            return new Settled(NotWithinBound(unlisted, PeerOf(unlisted, collisions), partial: true, codesRanOut));
+            return new Settled(NotWithinBound(unlisted, PeerOf(unlisted, collisions), partial: true, drawsRanOut));
         }
 
-        List<(ReferenceWitness A, ReferenceWitness B)> witnesses =
-            [.. candidates.Select(pair => (pair.A.Complete(codes[pair.A.Owner.Id].Pair), pair.B.Complete(codes[pair.B.Owner.Id].Pair)))];
+        List<(ReferenceWitness A, ReferenceWitness B)> witnesses = candidates;
         Dictionary<ShardId, ShardDescriptor> partners = [];
         foreach ((ReferenceWitness a, ReferenceWitness b) in witnesses)
         {
@@ -298,20 +271,13 @@ internal sealed class ReferenceWitnessDiscovery(
     private bool Truncated(ShardDescriptor shard) =>
         !PatientsComplete(shard) || (inventory.Observations.TryGetValue(shard.Id, out ShardInventory? observations) && !observations.Complete);
 
-    // An owner whose completed Patient inventory holds fewer than the shared Patient and two others can never hold a witness
-    // set: proven absence for every pair it belongs to, decided from the Patient inventories before any Observation is read.
-    private ReferenceCertificationOutcome.NoWitnesses? SmallPatientInventory(List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions) =>
-        Shards.FirstOrDefault(shard => PatientsComplete(shard) && inventory.Patients[shard.Id].Rows.Count < MinimumPatients) is { } small
-            ? new ReferenceCertificationOutcome.NoWitnesses(small, PeerOf(small, collisions), "patient-alternatives")
-            : null;
-
     // No complete witness set within what was read, for a pair one of whose inventories is a prefix. The pair is reported
     // with its truncated owner first, and the bound that cut it: the run's budget when any read or coding index ran out,
     // otherwise the per-search row bound.
-    private ReferenceCertificationOutcome.NotWithinBound NotWithinBound(ShardDescriptor a, ShardDescriptor b, bool partial, bool codesRanOut)
+    private ReferenceCertificationOutcome.NotWithinBound NotWithinBound(ShardDescriptor a, ShardDescriptor b, bool partial, bool listsRanOut)
     {
         (ShardDescriptor owner, ShardDescriptor other) = !Truncated(a) && Truncated(b) ? (b, a) : (a, b);
-        bool ranOut = codesRanOut || inventory.Patients.Values.Concat(inventory.Observations.Values).Any(listing => listing.End == InventoryEnd.Budget);
+        bool ranOut = listsRanOut || inventory.Patients.Values.Concat(inventory.Observations.Values).Any(listing => listing.End == InventoryEnd.Budget);
         return new ReferenceCertificationOutcome.NotWithinBound(owner, other, ranOut ? InventoryEnd.Budget : InventoryEnd.RowCap, partial);
     }
 
@@ -370,9 +336,9 @@ internal sealed class ReferenceWitnessDiscovery(
         return missing;
     }
 
-    // The witness set on owner around a Patient id the other owner also holds, short of its code pair, searching every
-    // combination of the bounded inventory, or the first kind of witness no combination supplies.
-    private (Candidate? Candidate, string? Missing) FindCandidate(ShardDescriptor owner, ShardDescriptor other, string id)
+    // The witness set on owner around a Patient id the other owner also holds, or the first kind of witness the bounded
+    // inventory does not supply.
+    private (ReferenceWitness? Witness, string? Missing) FindCandidate(ShardDescriptor owner, ShardDescriptor other, string id)
     {
         if (!ResourceId.TryParse(id, out ResourceId? parsed))
         {
@@ -384,79 +350,18 @@ internal sealed class ReferenceWitnessDiscovery(
         ResourceKey foreign = Key(other, PatientType, parsed);
         ReferenceRow? relative = observations.FirstOrDefault(r => r.Subject == $"Patient/{id}");
         ReferenceRow? ownAbsolute = observations.FirstOrDefault(r => r.Subject == Registry.FullUrl(own));
-        ReferenceRow[] foreignAbsolute = [.. observations.Where(r => r.Subject == Registry.FullUrl(foreign))];
-
-        // The reverse-chain terminal must select the cross-owner witness alone, so its id must be unique on every owner.
-        ReferenceRow? uniqueForeign = foreignAbsolute.FirstOrDefault(r => inventory.Observations.Values.Sum(listing => listing.Rows.Count(o => o.Id == r.Id)) == 1);
-        ReferenceRow[] patients = [.. inventory.Patients[owner.Id].Rows.Where(r => r.Id != id)];
+        bool foreignAbsolute = observations.Any(r => r.Subject == Registry.FullUrl(foreign));
         string? name = inventory.Patients[owner.Id].Rows.First(r => r.Id == id).Name;
         string? missing = relative is null ? "relative"
             : ownAbsolute is null ? "own-absolute"
-            : foreignAbsolute.Length == 0 ? "foreign-absolute"
+            : !foreignAbsolute ? "foreign-absolute"
             : !observations.Any(r => inventory.Meaning(owner, r) is { Ambiguous: false } meant && meant.Key != own && meant.Key != foreign) ? "negative-control"
-            : patients.Length < 2 ? "patient-alternatives"
+            : inventory.Patients[owner.Id].Rows.All(r => r.Id == id) ? "other-patient"
             : name is null ? "patient-name"
-            : uniqueForeign is null ? "unique-cross-owner-observation"
             : null;
         return missing is not null
             ? (null, missing)
-            : (new Candidate(owner, other, parsed, relative!, uniqueForeign!, ResourceId.Parse(patients[0].Id), name!), null);
-    }
-
-    // Two codes whose OR proves both arms: a row carries the first without the second, a row the second without the first,
-    // and a row neither, so an owner that drops either arm, or the filter, returns another set. Each code is indexed once by
-    // the rows that carry it. Rows are indexed whole, in order, until the next row would pass the codings bound; what the
-    // fully indexed rows prove stands, since an exclusive row or a row with neither stays so in the whole inventory. Only when
-    // they prove nothing is a bound inconclusive: over budget, which the caller weighs against other owners' proven absence,
-    // and absent only when every row was indexed. The run's deadline makes the search over budget; caller cancellation
-    // propagates.
-    private CodeSearch SearchCodes(List<ReferenceRow> observations)
-    {
-        var rowsByCode = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
-        var order = new List<string>();
-        int codings = 0;
-        int indexed = 0;
-        while (indexed < observations.Count && codings + observations[indexed].Codes.Length <= ReferenceProbeBudget.MaxCodings)
-        {
-            codings += observations[indexed].Codes.Length;
-            foreach (string code in observations[indexed].Codes)
-            {
-                if (!rowsByCode.TryGetValue(code, out HashSet<int>? rows))
-                {
-                    rows = [];
-                    rowsByCode.Add(code, rows);
-                    order.Add(code);
-                }
-
-                rows.Add(indexed);
-            }
-
-            indexed++;
-        }
-
-        foreach (string a in order)
-        {
-            if (token.IsCancellationRequested)
-            {
-                caller.ThrowIfCancellationRequested();
-                return new CodeSearch(CodeOutcome.OverBudget, default);
-            }
-
-            HashSet<int> withA = rowsByCode[a];
-            foreach (string b in order)
-            {
-                HashSet<int> withB = rowsByCode[b];
-                if (!ReferenceEquals(withA, withB)
-                    && !withA.IsSubsetOf(withB)
-                    && !withB.IsSubsetOf(withA)
-                    && withA.Count + withB.Count - withA.Count(withB.Contains) < indexed)
-                {
-                    return new CodeSearch(CodeOutcome.Found, (a, b));
-                }
-            }
-        }
-
-        return new CodeSearch(indexed < observations.Count ? CodeOutcome.OverBudget : CodeOutcome.Absent, default);
+            : (new ReferenceWitness(owner, other, parsed, name!), null);
     }
 
     /// <summary>What <see cref="DiscoverAsync"/> concluded.</summary>
@@ -469,33 +374,4 @@ internal sealed class ReferenceWitnessDiscovery(
     /// <summary>Every pair of owners has a complete witness set; from here every failure refuses the whole admission.</summary>
     /// <param name="Witnesses">The witnesses.</param>
     internal sealed record Found(ReferenceWitnessSet Witnesses) : Result;
-
-    /// <summary>Every witness on <see cref="Owner"/> but the code pair, which is indexed only once every pair is this far.</summary>
-    private sealed record Candidate(
-        ShardDescriptor Owner,
-        ShardDescriptor Other,
-        ResourceId Id,
-        ReferenceRow Relative,
-        ReferenceRow Foreign,
-        ResourceId OtherPatient,
-        string Name)
-    {
-        public ReferenceWitness Complete((string A, string B) codes) => new(Owner, Other, Id, Relative, Foreign, codes.A, codes.B, OtherPatient, Name);
-    }
-
-    /// <summary>What one owner's code-pair search established.</summary>
-    private enum CodeOutcome
-    {
-        /// <summary>A qualifying pair was found.</summary>
-        Found,
-
-        /// <summary>The bounded inventory holds no qualifying pair: the witness set is proven absent.</summary>
-        Absent,
-
-        /// <summary>The coding or deadline budget ran out before the search could decide.</summary>
-        OverBudget,
-    }
-
-    /// <summary>One owner's code-pair search: its outcome and, when found, the pair.</summary>
-    private readonly record struct CodeSearch(CodeOutcome Outcome, (string A, string B) Pair);
 }

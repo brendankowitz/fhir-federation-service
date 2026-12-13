@@ -74,21 +74,6 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
-    /// Every pair holds a complete witness set, but east declares both include forms, west only the typed one and north only
-    /// the untyped one, so the common view plans no include. The refusal names the conflicting pair, north and west in shard-id
-    /// order, not the compatible first witness pair.
-    /// </summary>
-    [Fact]
-    public async Task AViewThatCannotPlan_NamesTheTwoOwnersWhoseIncludeDeclarationsConflict()
-    {
-        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(r => r.North.AdvertisesOnlyUntypedInclude = true);
-
-        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken)).ShouldBeNull();
-
-        rig.SingleWarning().ShouldContain("probe ViewPlanning failed on shard north (n3x9) against shard west (p5w8)");
-    }
-
-    /// <summary>
     /// Three owners each holding the shared Patient and an absolute reference to every other owner's: every physical source,
     /// a third owner included, is verified for every pair's lookups, and the reference view is admitted.
     /// </summary>

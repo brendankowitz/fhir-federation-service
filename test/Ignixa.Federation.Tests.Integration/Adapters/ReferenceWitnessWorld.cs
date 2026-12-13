@@ -61,18 +61,15 @@ internal sealed class ReferenceWitnessWorld
         ("reference OR merges arms sharing an id in a triple", "ReferenceLookup", "west", "east"),
         ("lookup returns a changed subject at the same version", "ReferenceLookup", "west", "east"),
         ("lookup returns a newer version with the same subject", "ReferenceLookup", "west", "east"),
-        ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
         ("a non-string stored subject reference", "Inventory", "east", "none"),
         ("lookup returns a decimal at another precision", "ReferenceLookup", "west", "east"),
         ("an oversized Observation strict control page", "StrictHandling", "west", "east"),
-        ("code OR drops the second arm of a multi-coded inventory", "TokenAlternatives", "west", "east"),
         ("a versioned relative spelling the lookup misses", "ReferenceLookup", "east", "west"),
         ("an ambiguous stored spelling", "Inventory", "east", "none"),
         ("Observation strict probe answered 200", "StrictHandling", "east", "west"),
         ("Observation replay changes", "LastUpdatedReplay", "west", "east"),
         ("budget exhausted during verification", "Budget", "west", "east"),
         ("Patient inventory truncated around a complete witness set", "Budget", "west", "east"),
-        ("count dialect not verified", "CountDialect", "east", "west"),
         ("Observation inventory cursor cycles", "Inventory", "west", "none"),
         ("Observation inventory cursor repeats at the row limit", "Inventory", "west", "none"),
         ("Observation inventory repeats a row", "Inventory", "west", "none"),
@@ -138,31 +135,14 @@ internal sealed class ReferenceWitnessWorld
             case "lookup returns a newer version with the same subject":
                 West.BumpsLookupVersions = true;
                 break;
-            case "include returns a Patient with another identifier under the same key, version and names":
-                East.AddsIdentifierToSinglePatientFetches = true;
-                break;
             case "a non-string stored subject reference":
                 East.Observations.Add(new StoredObservation("e-num", null, ["c-e-num"], "2026-01-01T09:00:00Z") { RawSubject = "42" });
-                break;
-            case "an inventory with more codings than the witness search reads":
-                // First, so the search runs out before any fully indexed row could prove a pair.
-                East.Observations.Insert(0, new StoredObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")], "2026-01-01T00:00:00Z"));
-                break;
-            case "an inventory with more codings than the witness search reads on the second owner":
-                West.Observations.Insert(0, new StoredObservation("w-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")], "2026-01-01T00:00:00Z"));
                 break;
             case "lookup returns a decimal at another precision":
                 West.RescalesLookupDecimals = true;
                 break;
             case "an oversized Observation strict control page":
                 West.OversizesStrictControl = true;
-                break;
-            case "code OR drops the second arm of a multi-coded inventory":
-                // The cross-owner witness also carries the relative witness's code, so the first-coding pair would not
-                // tell a dropped second arm apart; only arms each with an exclusive row do.
-                West.Observations[West.Observations.FindIndex(o => o.Id == "w-for")] =
-                    West.Observations.Single(o => o.Id == "w-for") with { Codes = ["c-w-for", "c-w-rel"] };
-                West.DropsLaterCodeArms = true;
                 break;
             case "a versioned relative spelling the lookup misses":
                 East.AddObservation("e-ver", $"Patient/{SharedId}/_history/1", "c-e-ver");
@@ -181,9 +161,6 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "Patient inventory truncated around a complete witness set":
                 AddFillerPatients(West);
-                break;
-            case "count dialect not verified":
-                East.MiscountsTotals = true;
                 break;
             case "Observation inventory cursor cycles":
                 West.InventoryCursorRepeatsAt = 1;
@@ -377,8 +354,11 @@ internal sealed class WitnessOwner
     /// </summary>
     public bool FirstProjectedPatientSearchAddsAPatient { get; set; }
 
-    /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
-    public bool DropsLaterCodeArms { get; set; }
+    /// <summary>
+    /// Gets or sets whether a token OR list (<c>_id</c> or <c>code</c>) of three or more alternatives is answered for its first
+    /// two only; shorter lists are exact.
+    /// </summary>
+    public bool DropsThirdTokenArm { get; set; }
 
     /// <summary>
     /// Gets or sets whether a <c>subject</c> lookup returns the right rows, at the same version, with a subject that names the
@@ -388,12 +368,6 @@ internal sealed class WitnessOwner
 
     /// <summary>Gets or sets whether a <c>subject</c> lookup returns the right rows, with the same subject, as a newer version.</summary>
     public bool BumpsLookupVersions { get; set; }
-
-    /// <summary>
-    /// Gets or sets whether a Patient search by one <c>_id</c> returns the stored Patient with an added identifier: same key,
-    /// version and names, another body.
-    /// </summary>
-    public bool AddsIdentifierToSinglePatientFetches { get; set; }
 
     /// <summary>
     /// Gets or sets whether the second unfiltered Observation search (the strict probe's positive control, after the inventory)
@@ -421,9 +395,6 @@ internal sealed class WitnessOwner
 
     /// <summary>Gets or sets whether redeeming a sorted Observation cursor again returns a changed resource.</summary>
     public bool ReplayDiffers { get; set; }
-
-    /// <summary>Gets or sets whether an exact count is answered one too high.</summary>
-    public bool MiscountsTotals { get; set; }
 
     /// <summary>Gets or sets whether an Observation search by <c>subject</c> never ends (the inventory still does).</summary>
     public bool EndlessReferenceLookups { get; set; }
@@ -589,16 +560,15 @@ internal sealed class WitnessOwner
         bool reformat = ReformatsFilteredBodies && filters.Count > 0;
         if (type == "Patient")
         {
-            IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
+            IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, TokenArms(f.Key, Alternatives(f.Value)))));
             bool projected = pairs.Any(p => p.Key == "_elements") && filters.Count > 0;
             if (projected && (ProjectedPatientSearchAddsAPatient || (FirstProjectedPatientSearchAddsAPatient && Interlocked.Increment(ref _projectedPatientSearches) == 1)))
             {
                 patients = patients.Concat(Patients.Where(p => !patients.Contains(p)).Take(1)).ToList();
             }
 
-            bool swap = AddsIdentifierToSinglePatientFetches && filters is [("_id", string single)] && Alternatives(single).Count == 1;
             rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients)
-                .Select(p => (swap ? p with { Identifier = "added" } : p).Json(reformat))];
+                .Select(p => p.Json(reformat))];
         }
         else
         {
@@ -625,7 +595,7 @@ internal sealed class WitnessOwner
         {
             // Each store counts only in its own dialect; another dialect gets a page without a total.
             bool answers = _countWithSummary ? summaryCount : !summaryCount;
-            long? total = answers ? rows.Count + (MiscountsTotals ? 1 : 0) : null;
+            long? total = answers ? rows.Count : null;
             return ScriptedResponse.Json(Searchsets.Page(self, null, total), beforeHead);
         }
 
@@ -675,13 +645,17 @@ internal sealed class WitnessOwner
             : [];
         return key switch
         {
-            "_id" => alternatives.Contains(observation.Id),
-            "code" => (DropsLaterCodeArms ? alternatives.Take(1) : alternatives).Any(observation.Codes.Contains),
+            "_id" => TokenArms(key, alternatives).Contains(observation.Id),
+            "code" => TokenArms(key, alternatives).Any(observation.Codes.Contains),
             _ when idOnly => answered.Any(searched => IdOf(observation.Subject) is { } stored && stored == IdOf(searched)),
             _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)
                 || (sharedForeign.Contains(IdOf(searched)) && IdOf(observation.Subject) == IdOf(searched))),
         };
     }
+
+    // The token alternatives this store answers: the first two of three or more when it drops the third arm.
+    private List<string> TokenArms(string key, List<string> alternatives) =>
+        DropsThirdTokenArm && key is "_id" or "code" && alternatives.Count >= 3 ? alternatives[..2] : alternatives;
 
     // The Patient id a stored or searched reference names, whatever its base.
     private static string? IdOf(string? reference) =>

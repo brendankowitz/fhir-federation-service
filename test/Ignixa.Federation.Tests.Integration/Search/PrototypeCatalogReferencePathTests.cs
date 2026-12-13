@@ -9,16 +9,13 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// The stock prototype catalog admits the Observation.subject:Patient reference paths (<c>_include</c>, <c>_revinclude</c>,
-/// the distributed forward chain and the distributed <c>_has</c>) only when live witnesses on every owner prove the own-base
-/// absolute lookup form is local-only. Without witness candidates it admits exactly the Patient view and refuses the
+/// The stock prototype catalog admits the Observation.subject:Patient reference paths it certifies (<c>_revinclude</c> and the
+/// distributed forward chain) only when live witnesses on every owner prove the own-base absolute lookup form is local-only.
+/// No token OR list is certified, so <c>_include</c>, the distributed <c>_has</c> and token lists stay refused. Without witness candidates it admits exactly the Patient view and refuses the
 /// reference searches with <c>400 not-supported</c> before any owner I/O; with witnesses that fail a probe the host stays cold.
 /// </summary>
 public sealed class PrototypeCatalogReferencePathTests
 {
-    private static readonly string[] EastObservations = ["e-rel", "e-own", "e-for", "e-ctl", "e-own3", "e-for2", "e-for3", "e-x2", "e-fx2", "e-x3", "e-fx3"];
-    private static readonly string[] WestObservations = ["w-rel", "w-own", "w-for", "w-ctl", "w-own3", "w-for2", "w-for3", "w-x2", "w-fx2", "w-x3", "w-fx3"];
-
     private static readonly string[] ReferencePathSearchTargets =
     [
         "/Observation?_include=Observation:subject:Patient",
@@ -124,7 +121,7 @@ public sealed class PrototypeCatalogReferencePathTests
         (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
 
         fallback.Level.ShouldBe(LogLevel.Information);
-        fallback.Message.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing patient-alternatives");
+        fallback.Message.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing own-absolute");
         fallback.Message.ShouldNotContain("dup");
         logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning && e.Category.Contains("PrototypeBackendCatalog", StringComparison.Ordinal));
         SearchResult first = await host.GetAsync("/Patient?name=Orchid&_count=1", host.Token());
@@ -186,34 +183,6 @@ public sealed class PrototypeCatalogReferencePathTests
     }
 
     /// <summary>
-    /// An owner whose inventory has no qualifying code pair proves the witness set absent, whatever the other owner's coding
-    /// index would cost: the Patient view in either evaluation order, never a budget refusal.
-    /// </summary>
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AnOwnerWithOneRepeatedCode_KeepsThePatientView_ThoughTheOtherOverflowsTheCodingBudget(bool eastHasOneCode)
-    {
-        await using var rig = new CatalogBackendRig();
-        ReferenceWitnessWorld world = Witnesses(rig);
-        (WitnessOwner single, WitnessOwner overflowing) = eastHasOneCode ? (world.East, world.West) : (world.West, world.East);
-        for (int i = 0; i < single.Observations.Count; i++)
-        {
-            single.Observations[i] = single.Observations[i] with { Codes = ["c-same"] };
-        }
-
-        overflowing.AddObservation($"{overflowing.Name}-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
-        using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
-
-        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
-
-        fallback.Level.ShouldBe(LogLevel.Information);
-        fallback.Message.ShouldContain($"shard {single.Name} ({Alias(single.Name)}) has no complete witness set against shard {overflowing.Name} ({Alias(overflowing.Name)}); missing distinct-codes");
-        logs.Entries.ShouldNotContain(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
-    }
-
-    /// <summary>
     /// A contract failure recurs on every attempt: the cursor repeating at the row limit refuses each attempt's own inventory,
     /// and never reads as a truncation that would fall back to the Patient view.
     /// </summary>
@@ -234,25 +203,50 @@ public sealed class PrototypeCatalogReferencePathTests
         await ShouldStayColdAsync(host);
     }
 
-    [Fact]
-    public async Task Include_FetchesEachSubjectFromTheOwnerItsStoredSpellingNames()
+    /// <summary>
+    /// What the admitted reference view does not certify: no token OR list (its arity is not proven), and so neither include
+    /// extraction nor the distributed reverse chain, which send generated <c>_id</c> lists. Each is refused with 400
+    /// not-supported before any owner I/O on a host whose reference view is admitted.
+    /// </summary>
+    public static TheoryData<string> UncertifiedTokenSearches => new()
+    {
+        "/Observation?code=c-e-rel,c-e-own,c-e-for",
+        "/Observation?_id=e-rel,e-own",
+        "/Patient?_id=shared,ep2",
+        "/Observation?_include=Observation:subject:Patient",
+        "/Observation?_include=Observation:subject",
+        "/Patient?_has:Observation:subject:code=c-e-for",
+        "/Observation?subject:Patient._id=shared,ep2",
+    };
+
+    [Theory]
+    [MemberData(nameof(UncertifiedTokenSearches))]
+    public async Task TokenListsIncludeAndReverseChains_AreRefusedOnTheAdmittedReferenceHost(string search)
     {
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
         using SearchHost host = await StartAdmittedAsync(rig);
-        string east = rig.Owners.East.BaseUrl;
-        string west = rig.Owners.West.BaseUrl;
 
-        IReadOnlyList<(string FullUrl, string Mode)> entries = await ReadAllAsync(host, "/Observation?_include=Observation:subject:Patient");
+        (await host.GetAsync("/Patient?given=Ana&_revinclude=Observation:subject", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, "the reference view is admitted");
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
+    }
 
-        entries.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe(
-            [.. EastObservations.Select(id => $"{east}/Observation/{id}"),
-                .. WestObservations.Select(id => $"{west}/Observation/{id}")],
-            ignoreOrder: true);
-        entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).Distinct().ShouldBe(
-            [$"{east}/Patient/shared", $"{west}/Patient/shared", $"{east}/Patient/ep2", $"{west}/Patient/wp2", $"{east}/Patient/ep3", $"{west}/Patient/wp3"],
-            ignoreOrder: true);
-        entries.ShouldAllBe(e => e.Mode == "match" || e.Mode == "include");
+    /// <summary>
+    /// West answers token OR lists of three or more for their first two alternatives only. Nothing token-OR is certified, so
+    /// that does not stop the reference view, and token lists stay refused: the gateway never sends west such a list.
+    /// </summary>
+    [Fact]
+    public async Task AnOwnerThatDropsTheThirdTokenArm_StillAdmitsTheReferenceView_AndTokenListsStayRefused()
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.West.DropsThirdTokenArm = true;
+        using SearchHost host = await StartAdmittedAsync(rig);
+
+        (await host.GetAsync("/Patient?given=Ana&_revinclude=Observation:subject", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await host.GetAsync("/Observation?subject:Patient.name=Bo", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?code=c-w-rel,c-w-own,c-w-for");
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Patient?_id=shared,wp2,wp3");
     }
 
     [Fact]
@@ -312,7 +306,7 @@ public sealed class PrototypeCatalogReferencePathTests
         forms.ShouldAllBe(m => !m.Contains("shared", StringComparison.Ordinal) && !m.Contains("127.0.0.1", StringComparison.Ordinal));
         int eastBefore = rig.Owners.East.Requests.Count;
         int westBefore = rig.Owners.West.Requests.Count;
-        foreach (string search in new[] { "/Patient?given=Ana&_revinclude=Observation:subject", "/Observation?subject:Patient.name=Bo", "/Patient?_has:Observation:subject:code=c-e-for" })
+        foreach (string search in new[] { "/Patient?given=Ana&_revinclude=Observation:subject", "/Observation?subject:Patient.name=Bo" })
         {
             await ReadAllAsync(host, search);
         }
@@ -396,29 +390,6 @@ public sealed class PrototypeCatalogReferencePathTests
     }
 
     /// <summary>
-    /// An owner's codings outgrow the bounded code-pair search and nothing read proves the witnesses absent: no witness set was
-    /// found before the probe budget ran out, so the Patient view is kept with a truncation warning, not a cold host.
-    /// </summary>
-    [Theory]
-    [InlineData("an inventory with more codings than the witness search reads", "east", "west")]
-    [InlineData("an inventory with more codings than the witness search reads on the second owner", "west", "east")]
-    public async Task CodingsBeyondTheSearchBound_KeepThePatientView_WithABudgetWarning(string mutation, string owner, string other)
-    {
-        await using var rig = new CatalogBackendRig();
-        ReferenceWitnessWorld world = Witnesses(rig);
-        world.Break(mutation);
-        using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
-
-        (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
-
-        fallback.Level.ShouldBe(LogLevel.Warning);
-        fallback.Message.ShouldContain($"no witness set found before the probe budget ran out (truncated); shard {owner} ({Alias(owner)}) against shard {other} ({Alias(other)}); partial witnesses seen: yes");
-        logs.Entries.ShouldNotContain(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
-        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, ReferencePathSearchTargets[0]);
-    }
-
-    /// <summary>
     /// The stock catalog certifies reference lists of at most three alternatives: a revinclude page of three Patients is served,
     /// one of four is refused with 400 too-costly before any source lookup is sent, never split or truncated.
     /// </summary>
@@ -470,19 +441,6 @@ public sealed class PrototypeCatalogReferencePathTests
         four.IssueCode.ShouldBe("too-costly");
         rig.Owners.East.Requests.Skip(eastBefore).Concat(rig.Owners.West.Requests.Skip(westBefore))
             .ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), "no primary was sent for the refused chain");
-    }
-
-    [Fact]
-    public async Task ReverseChain_WithACrossOwnerOnlyWitness_YieldsTheOtherOwnersPatientOnly()
-    {
-        await using var rig = new CatalogBackendRig();
-        Witnesses(rig);
-        using SearchHost host = await StartAdmittedAsync(rig);
-
-        // c-e-for is stored only on east's Observation that references west's shared Patient by west's absolute URL.
-        IReadOnlyList<(string FullUrl, string Mode)> entries = await ReadAllAsync(host, "/Patient?_has:Observation:subject:code=c-e-for");
-
-        entries.ShouldHaveSingleItem().ShouldBe((rig.Owners.West.BaseUrl + "/Patient/shared", "match"));
     }
 
     [Theory]

@@ -30,7 +30,7 @@ public sealed class PrototypeReferenceAdmissionTests
         ResourceSearchSupport[] resources = [.. admission.SearchCapabilities.Resources];
         resources.Select(r => r.Type).ShouldBe([Observation, Patient]);
         resources[0].Parameters.Select(p => p.Code).ShouldBe(["_id", "code"], "subject is a reference; status has no evidence");
-        resources[0].SearchIncludes.ShouldBe(["Observation:subject:Patient"]);
+        resources[0].SearchIncludes.ShouldBeEmpty("include extraction sends token _id lists, whose arity is not certified");
         resources[1].Parameters.Select(p => p.Code).ShouldBe(["_id", "given", "name"]);
         resources[1].SearchIncludes.ShouldBeEmpty("Patient:organization is advertised but not certified");
         resources[1].SearchRevIncludes.ShouldBe(["Observation:subject"]);

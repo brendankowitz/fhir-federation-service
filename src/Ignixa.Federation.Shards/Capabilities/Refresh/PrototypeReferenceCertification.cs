@@ -2,10 +2,7 @@ using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution;
-using Ignixa.Federation.Core.Execution.Counts;
-using Ignixa.Federation.Core.Execution.Includes;
 using Ignixa.Federation.Core.Execution.References;
-using Ignixa.Federation.Core.Execution.ReverseChains;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Credentials;
@@ -17,9 +14,11 @@ using static Ignixa.Federation.Shards.Capabilities.Refresh.ReferencePathTerms;
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
-/// Certifies <c>Observation.subject:Patient</c> for the prototype catalog from live witnesses: the include, revinclude,
-/// distributed forward-chain and distributed reverse-chain operations, emitting only the owner's canonical absolute form,
-/// own side and foreign alike, and never a relative reference.
+/// Certifies <c>Observation.subject:Patient</c> for the prototype catalog from live witnesses: the revinclude and distributed
+/// forward-chain operations, emitting only the owner's canonical absolute form, own side and foreign alike, and never a
+/// relative reference. Only reference OR lists are certified, up to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/>
+/// arms; no token OR list is, since its arity is not proven, and so neither include extraction nor the distributed reverse
+/// chain, which send generated <c>_id</c> lists, is admitted.
 /// </summary>
 /// <remarks>
 /// <para><b>Candidates.</b> A candidate exists only when the bounded inventory finds a complete witness set for every pair of
@@ -28,7 +27,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// a pair has no complete set it is <see cref="ReferenceCertificationOutcome.NoWitnesses"/>; when no set is found within
 /// what the row bound or the run's budget let it read, and nothing read proves one absent, it is
 /// <see cref="ReferenceCertificationOutcome.NotWithinBound"/>, never reported as absence. All three keep the Patient view.
-/// Whether the owners' common declarations project into a view that plans all four operations is decided only after
+/// Whether the owners' common declarations project into a view that plans both operations is decided only after
 /// discovery: without complete witnesses it changes nothing, with complete ones a view that does not plan refuses. Once
 /// every set is complete, every later step must pass (<see cref="ReferenceOperationVerification"/>), or the outcome is
 /// <see cref="ReferenceCertificationOutcome.Refused"/>: an over-matching, missed, changed, truncated or budget-exhausted
@@ -53,13 +52,12 @@ internal static class PrototypeReferenceCertification
     internal static ImmutableArray<ProjectedResource> Selection { get; } =
     [
         new(PatientType, PrototypeBackendCatalog.RequiredCodes, [], [], [RevInclude]),
-        new(ObservationType, ["_id", "code"], ["subject"], [IncludeTyped, IncludeUntyped], []),
+        new(ObservationType, ["_id", "code"], ["subject"], [], []),
     ];
 
     /// <summary>Runs the certification against the evidence <paramref name="start"/> holds.</summary>
     /// <param name="router">The real transport over the start snapshot's registry.</param>
     /// <param name="start">The snapshot whose evidence the catalog already accepted for every shard.</param>
-    /// <param name="dialects">Every shard's pinned count dialect, exactly as the host registers it.</param>
     /// <param name="log">Receives the measured lookup-form table, sanitized.</param>
     /// <param name="time">The clock the run's elapsed ceiling is measured on: the refresher's.</param>
     /// <param name="cancellationToken">The caller's token; its cancellation propagates.</param>
@@ -67,7 +65,6 @@ internal static class PrototypeReferenceCertification
     internal static async Task<ReferenceCertificationOutcome> RunAsync(
         MultiShardHttpClient router,
         ShardCapabilitySnapshot start,
-        IReadOnlyDictionary<ShardId, CountDialect> dialects,
         ILogger log,
         TimeProvider time,
         CancellationToken cancellationToken)
@@ -78,9 +75,8 @@ internal static class PrototypeReferenceCertification
         }
 
         // A view that does not plan is not absence: whether it refuses depends on whether the witnesses are complete, which
-        // only the inventories can tell. The owners it would name are those whose declarations conflict, when two do.
+        // only the inventories can tell.
         SearchCapabilities? view = TryCreateView(start, out SearchCapabilities? planned) ? planned : null;
-        (ShardDescriptor A, ShardDescriptor B)? conflict = view is null ? ConflictingIncludes(start) : null;
 
         // The deadline runs on the refresher's clock; the linked token also carries the caller's cancellation, which the
         // handlers below tell apart from the deadline by the caller's own token.
@@ -105,11 +101,11 @@ internal static class PrototypeReferenceCertification
                     throw new InvalidOperationException("Discovery returned neither a settled outcome nor witnesses.");
             }
 
-            // Complete witnesses on owners whose common declarations cannot carry the four operations: a refusal, not absence,
-            // naming the two owners that declare no include form in common, or the first witness pair when no two conflict.
+            // Complete witnesses on owners whose common declarations cannot carry both operations: a refusal, not absence,
+            // naming the first witness pair.
             if (view is null)
             {
-                (ShardDescriptor owner, ShardDescriptor other) = conflict ?? (witnesses.Pairs[0].A.Owner, witnesses.Pairs[0].B.Owner);
+                (ShardDescriptor owner, ShardDescriptor other) = (witnesses.Pairs[0].A.Owner, witnesses.Pairs[0].B.Owner);
                 step.Enter(ReferenceProbe.ViewPlanning, owner, other);
                 return step.Refuse(ReferenceProbe.ViewPlanning);
             }
@@ -119,7 +115,7 @@ internal static class PrototypeReferenceCertification
                 return unusable;
             }
 
-            return await new ReferenceOperationVerification(router, client, budget, start, view, inventory, dialects, log, step, elapsed.Token)
+            return await new ReferenceOperationVerification(router, client, budget, start, view, inventory, log, step, elapsed.Token)
                 .VerifyAsync(witnesses).ConfigureAwait(false);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested && ReferenceProbeBudget.IsExhaustion(exception, elapsed.Token))
@@ -143,47 +139,18 @@ internal static class PrototypeReferenceCertification
         && Declares(evidence, observation, "subject", SearchParameterType.Reference)
         && Declares(evidence, observation, "code", SearchParameterType.Token)
         && Declares(evidence, observation, "_id", SearchParameterType.Token)
-        && observation.Includes.Any(include => include.Value is IncludeTyped or IncludeUntyped)
         && evidence.SearchableResources.TryGetValue(PatientType, out ResourceSearchEvidence? patient)
         && patient.RevIncludes.Any(include => include.Value == RevInclude);
 
     private static bool Declares(ShardCapabilityEvidence evidence, ResourceSearchEvidence resource, string code, SearchParameterType type) =>
         evidence.CommonSearchParameters.Concat(resource.SearchParameters).Any(parameter => parameter.Code == code && parameter.Type == type);
 
-    // The first two owners, in shard-id order, whose Observation include declarations share no certified form: the projection
-    // keeps only forms every owner declares, so such a pair alone leaves the view without an include. Null when no two conflict.
-    private static (ShardDescriptor A, ShardDescriptor B)? ConflictingIncludes(ShardCapabilitySnapshot start)
-    {
-        HashSet<string> FormsOf(ShardDescriptor shard) =>
-        [
-            .. start.Shards[shard.Id].Evidence!.SearchableResources[ObservationType].Includes
-                .Select(include => include.Value)
-                .Where(value => value is IncludeTyped or IncludeUntyped),
-        ];
-
-        IReadOnlyList<ShardDescriptor> shards = InShardIdOrder(start.Descriptors);
-        for (int i = 0; i < shards.Count; i++)
-        {
-            ShardDescriptor a = shards[i];
-            foreach (ShardDescriptor b in shards.Skip(i + 1))
-            {
-                if (!FormsOf(a).Overlaps(FormsOf(b)))
-                {
-                    return (a, b);
-                }
-            }
-        }
-
-        return null;
-    }
-
     // The certification every shard is asked to earn, and the view it would publish: only if the reference paths plan on it.
     private static bool TryCreateView(ShardCapabilitySnapshot start, [NotNullWhen(true)] out SearchCapabilities? view)
     {
         var path = new ReferencePathCertification(
             new ReferencePath(ObservationType, "subject", PatientType),
-            ReferencePathOperations.IncludeExtraction | ReferencePathOperations.RevIncludeSearch
-                | ReferencePathOperations.DistributedForward | ReferencePathOperations.DistributedReverse,
+            ReferencePathOperations.RevIncludeSearch | ReferencePathOperations.DistributedForward,
             ReferenceSearchForms.CanonicalAbsolute,
             ReferenceSearchForms.CanonicalAbsolute,
             start.RegistryVersion,
@@ -193,7 +160,7 @@ internal static class PrototypeReferenceCertification
         var certification = new SearchCertification(
             new Dictionary<SearchParamType, IReadOnlyCollection<string>>(),
             [],
-            [SearchParamType.Token, SearchParamType.Reference],
+            [SearchParamType.Reference],
             [],
             [path]);
         ImmutableArray<ShardCapabilityProof> proofs =
@@ -204,16 +171,13 @@ internal static class PrototypeReferenceCertification
         }
 
         var planner = new SearchPlanner(view, new ChainResolutionOptions(), new LimitOptions());
-        return TryPlan(planner, ObservationType, $"_include={IncludeTyped}") is not null
-            && TryPlan(planner, PatientType, $"_revinclude={RevInclude}") is not null
-            && TryPlan(planner, ObservationType, "subject:Patient.name=probe") is not null
-            && TryPlan(planner, PatientType, "_has:Observation:subject:code=probe") is not null;
+        return TryPlan(planner, PatientType, $"_revinclude={RevInclude}") is not null
+            && TryPlan(planner, ObservationType, "subject:Patient.name=probe") is not null;
     }
 
     // Failures that say the witnesses were not proven, as opposed to defects, which propagate. A classified credential outage
     // is one: the inventories and lookups use the ordinary search exchange, which does not translate it as the startup
     // probes' exchange does. Any other provider exception is a defect.
     private static bool IsProbeFailure(Exception exception) => exception is ShardCallException or ShardFailureException
-        or ShardCredentialException or RevIncludeCompilationException or ReverseChainRefusedException
-        or ForwardIncludeRequestTooLargeException or TimeoutException or OperationCanceledException;
+        or ShardCredentialException or RevIncludeCompilationException or TimeoutException or OperationCanceledException;
 }

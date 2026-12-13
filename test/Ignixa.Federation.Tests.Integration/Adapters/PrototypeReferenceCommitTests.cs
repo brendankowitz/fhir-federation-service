@@ -101,29 +101,19 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// East holds every inexpensive witness but only one distinct code, and west's inventory exhausts the byte budget: east's
-    /// completed inventory already rules out the code pair, so the Patient view is kept without another request.
+    /// East declares only the untyped include and west only the typed one. No include is certified, so the owners' include
+    /// declarations no longer decide anything: the reference view is admitted.
     /// </summary>
     [Fact]
-    public async Task ABudgetExhaustedAfterAnotherOwnerProvedCodeAbsence_StillFallsBackToThePatientView()
+    public async Task MixedIncludeDeclarations_NoLongerKeepTheReferenceViewOut()
     {
-        await using var rig = await LoggedRig.StartAsync();
-        List<StoredObservation> east = rig.World.East.Observations;
-        for (int i = 0; i < east.Count; i++)
-        {
-            east[i] = east[i] with { Codes = ["c-one"] };
-        }
-
-        ExhaustTheBudgetOnWest(rig.World);
+        await using var rig = await LoggedRig.StartAsync(world => world.East.AdvertisesOnlyUntypedInclude = true);
 
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
 
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
-        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
-        logs.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing distinct-codes", customMessage: logs);
-        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(2, logs);
     }
-
     /// <summary>
     /// West's witnesses come before its padding, so the prefix its byte budget let it read already holds a complete witness
     /// set; the expected results cannot be derived from a prefix, so the host stays cold naming the cut owner and its peer.
@@ -217,32 +207,6 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// East's inventory is row-capped and its read rows carry one code; west then exhausts the byte budget. East's unread tail
-    /// could still hold a qualifying code pair, so nothing proves absence and no complete set was found: the Patient view with
-    /// a truncation warning, never the absence information.
-    /// </summary>
-    [Fact]
-    public async Task ABudgetExhaustedByOnePeer_DoesNotLetAnotherOwnersTruncatedInventoryProveCodeAbsence()
-    {
-        await using var rig = await LoggedRig.StartAsync();
-        List<StoredObservation> east = rig.World.East.Observations;
-        for (int i = 0; i < east.Count; i++)
-        {
-            east[i] = east[i] with { Codes = ["c-one"] };
-        }
-
-        for (int i = 0; i < 70; i++)
-        {
-            rig.World.East.AddObservation($"e-fill-{i:00}", null, "c-one");
-        }
-
-        ExhaustTheBudgetOnWest(rig.World);
-
-        ShouldKeepThePatientViewWithABudgetWarning(
-            rig, await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct), "shard east (k7q2) against shard west (p5w8); partial witnesses seen: yes");
-    }
-
-    /// <summary>
     /// East holds the shared Patient and another, y, with witnesses only for y; west's Patient inventory is row-capped before
     /// y, and west then exhausts the byte budget. East's missing witness for the shared Patient does not rule the pair out:
     /// west's unread Patient tail could hold y. The Patient view with a truncation warning, never the absence information.
@@ -271,26 +235,7 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// West's Patient inventory runs into the byte budget while east's, read in full, holds only the shared Patient and one
-    /// other: east alone proves no witness set can exist, so the Patient view is kept as proven absence, not as a bound.
-    /// </summary>
-    [Fact]
-    public async Task APatientBudgetRunOut_AfterACompletedSmallPatientInventory_IsProvenAbsence()
-    {
-        await using var rig = await LoggedRig.StartAsync();
-        rig.World.East.Patients.RemoveAll(p => p.Id == "ep3");
-        ExhaustThePatientBudgetOnWest(rig.World);
-
-        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
-
-        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
-        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
-        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing patient-alternatives", customMessage: logs);
-        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
-    }
-
-    /// <summary>
-    /// The same run out with east holding three Patients: nothing read proves the witnesses absent, so the Patient view is kept
+    /// West's Patient inventory runs into the byte budget: nothing read proves the witnesses absent, so the Patient view is kept
     /// with a warning that no witness set was found before the probe budget ran out.
     /// </summary>
     [Fact]
@@ -353,24 +298,6 @@ public sealed class PrototypeReferenceCommitTests
         rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
             .Message.ShouldContain("probe EvidenceReplaced failed on shard east (k7q2) against shard west (p5w8)");
         rig.Logs.Entries.ShouldNotContain(e => e.Message.Contains("admitted", StringComparison.Ordinal), logs);
-    }
-
-    /// <summary>
-    /// Both owners hold the shared Patient, but east's Patient inventory, read to its end, holds only one other Patient: no
-    /// witness set can exist, which is settled from the Patient inventories alone, before any Observation is read.
-    /// </summary>
-    [Fact]
-    public async Task ACompletedTwoPatientInventory_SettlesThePatientView_BeforeAnyObservationIo()
-    {
-        await using var rig = await LoggedRig.StartAsync();
-        rig.World.East.Patients.RemoveAll(p => p.Id == "ep3");
-
-        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
-
-        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
-        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
-        logs.ShouldContain("shard east (k7q2) has no complete witness set against shard west (p5w8); missing patient-alternatives", customMessage: logs);
-        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests).ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -547,40 +474,6 @@ public sealed class PrototypeReferenceCommitTests
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
         refused.Message.ShouldContain("probe Inventory failed on shard west (p5w8)");
-    }
-
-    /// <summary>
-    /// East declares only the untyped include and west only the typed one: each passes alone, but the common view plans no
-    /// include. With complete live witnesses that is a refusal naming the pair and step, never a silent Patient-only view.
-    /// </summary>
-    [Fact]
-    public async Task MixedIncludeDeclarations_WithCompleteWitnesses_RefuseNamingThePairAndStep()
-    {
-        await using var rig = await LoggedRig.StartAsync(world => world.East.AdvertisesOnlyUntypedInclude = true);
-
-        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
-
-        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
-        (string Category, LogLevel Level, string Message) refused = rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs);
-        refused.Message.ShouldContain("probe ViewPlanning failed on shard east (k7q2) against shard west (p5w8)");
-        refused.Message.ShouldNotContain("127.0.0.1");
-    }
-
-    /// <summary>Mixed include declarations without a complete witness set are still absence: the Patient view, logged.</summary>
-    [Fact]
-    public async Task MixedIncludeDeclarations_WithoutCompleteWitnesses_KeepThePatientView()
-    {
-        await using var rig = await LoggedRig.StartAsync(world =>
-        {
-            world.East.AdvertisesOnlyUntypedInclude = true;
-            world.West.Observations.RemoveAll(o => o.Id == "w-for");
-        });
-
-        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
-
-        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
-        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
-        logs.ShouldContain("shard west (p5w8) has no complete witness set against shard east (k7q2); missing foreign-absolute", customMessage: logs);
     }
 
     /// <summary>

@@ -7,21 +7,11 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <param name="Owner">The owner whose inventory holds the witnesses.</param>
 /// <param name="Other">The other owner of the pair.</param>
 /// <param name="Id">The shared Patient id.</param>
-/// <param name="Relative">The Observation storing the relative spelling.</param>
-/// <param name="Foreign">The Observation storing the other owner's absolute spelling, whose id no other inventoried Observation shares.</param>
-/// <param name="CodeA">The first code of a pair whose OR proves both arms.</param>
-/// <param name="CodeB">The second code of that pair.</param>
-/// <param name="OtherPatient">A further Patient on the owner.</param>
 /// <param name="Name">The shared Patient's family name on the owner.</param>
 internal sealed record ReferenceWitness(
     ShardDescriptor Owner,
     ShardDescriptor Other,
     ResourceId Id,
-    ReferenceRow Relative,
-    ReferenceRow Foreign,
-    string CodeA,
-    string CodeB,
-    ResourceId OtherPatient,
     string Name);
 
 /// <summary>Every required pair's witnesses in both directions, each source's reference lists, and each owner's partner for diagnostics.</summary>

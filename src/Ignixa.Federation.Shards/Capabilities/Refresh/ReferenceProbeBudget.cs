@@ -17,9 +17,6 @@ internal sealed class ReferenceProbeBudget(int maxSends, long maxBytes, int maxR
     /// <summary>The most rows one search is read for; a search with more is truncated, never followed further.</summary>
     public const int MaxRowsPerSearch = 64;
 
-    /// <summary>The most codings one owner's code-pair search indexes before it is over budget.</summary>
-    public const int MaxCodings = 256;
-
     /// <summary>The most response bytes one run reads; also the ceiling a single forward-chain resolution may read.</summary>
     public const long MaxBytes = 32L << 20;
 

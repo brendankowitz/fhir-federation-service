@@ -6,14 +6,12 @@ using Ignixa.Federation.Core.Shards;
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
-/// The fixed vocabulary of the <c>Observation.subject:Patient</c> reference certification: the types, include declarations
+/// The fixed vocabulary of the <c>Observation.subject:Patient</c> reference certification: the types, revinclude declaration
 /// and shape it certifies, and how its probes spell a value and plan a query.
 /// </summary>
 internal static class ReferencePathTerms
 {
     public const string Shape = "Observation?@Observation.subject:Patient";
-    public const string IncludeTyped = "Observation:subject:Patient";
-    public const string IncludeUntyped = "Observation:subject";
     public const string RevInclude = "Observation:subject";
 
     /// <summary>
