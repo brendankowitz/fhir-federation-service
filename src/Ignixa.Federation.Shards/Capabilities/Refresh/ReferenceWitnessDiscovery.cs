@@ -96,16 +96,19 @@ internal sealed class ReferenceWitnessDiscovery(
                 if (ca is not null && cb is not null)
                 {
                     // The served revinclude also sends this pair's two keys to every other owner, where both alternatives
-                    // are foreign: each such owner needs a row naming each key, so a dropped arm returns another set.
-                    if (ThirdPartyMissing(a, b, id) is not { } thirdParty)
+                    // are foreign: each such owner needs a row naming each key, so a dropped arm returns another set. Every
+                    // owner missing one is weighed: one read to its end proves the set absent whatever the registry lists
+                    // before it.
+                    var thirdParties = ThirdPartiesMissing(a, b, id);
+                    if (thirdParties.Count == 0)
                     {
                         found = (ca, cb);
                         break;
                     }
 
-                    if (Conclusive(thirdParty.Owner))
+                    if (thirdParties.FirstOrDefault(missing => Conclusive(missing.Owner)) is { Owner: not null } proven)
                     {
-                        incomplete ??= (thirdParty.Owner, thirdParty.Unnamed, "third-party-foreign-absolute");
+                        incomplete ??= (proven.Owner, proven.Unnamed, "third-party-foreign-absolute");
                     }
                     else
                     {
@@ -331,25 +334,21 @@ internal sealed class ReferenceWitnessDiscovery(
             }
         }
     }
-
-    // The first owner outside the pair holding no row whose stored subject is exactly one of the pair's absolute URLs for id,
-    // and the pair owner that URL names; null when every other owner can tell both arms apart.
-    private (ShardDescriptor Owner, ShardDescriptor Unnamed)? ThirdPartyMissing(ShardDescriptor a, ShardDescriptor b, string id)
+    // Every owner outside the pair holding no row whose stored subject is exactly one of the pair's absolute URLs for id, each
+    // with the first pair owner whose URL it lacks, in registry order; empty when every other owner can tell both arms apart.
+    private List<(ShardDescriptor Owner, ShardDescriptor Unnamed)> ThirdPartiesMissing(ShardDescriptor a, ShardDescriptor b, string id)
     {
         ResourceId parsed = ResourceId.Parse(id);
+        var missing = new List<(ShardDescriptor Owner, ShardDescriptor Unnamed)>();
         foreach (ShardDescriptor third in Shards.Where(shard => shard != a && shard != b))
         {
-            foreach (ShardDescriptor named in new[] { a, b })
+            if (new[] { a, b }.FirstOrDefault(named => !inventory.Observations[third.Id].Rows.Any(row => row.Subject == Registry.FullUrl(Key(named, PatientType, parsed)))) is { } unnamed)
             {
-                string url = Registry.FullUrl(Key(named, PatientType, parsed));
-                if (!inventory.Observations[third.Id].Rows.Any(row => row.Subject == url))
-                {
-                    return (third, named);
-                }
+                missing.Add((third, unnamed));
             }
         }
 
-        return null;
+        return missing;
     }
 
     // The witness set on owner around a Patient id the other owner also holds, short of its code pair, searching every

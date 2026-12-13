@@ -208,6 +208,55 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
+    /// East and west's shared Patient needs a reference to each on every other owner. North, whose Observation inventory is
+    /// cut by the row bound, and south, read to its end, both lack the reference to west's; south and west are witnessed on
+    /// another id of their own. South's complete inventory proves the witness set absent, whichever of the two the registry
+    /// lists first: the Patient view as proven absence, never a truncation warning.
+    /// </summary>
+    [Theory]
+    [InlineData("north", "south")]
+    [InlineData("south", "north")]
+    public async Task ACompleteOwnersProvenAbsence_WinsOverATruncatedOwner_InEitherOrder(string third, string fourth)
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r =>
+            {
+                WitnessOwner west = r.World.West;
+                WitnessOwner north = r.Extras["north"];
+                WitnessOwner south = r.Extras["south"];
+                foreach (WitnessOwner owner in new[] { south, west })
+                {
+                    WitnessOwner other = owner == south ? west : south;
+                    owner.AddPatient("sw", "Sumac", "Su");
+                    owner.AddObservation($"{owner.Name}-sw-rel", "Patient/sw", $"c-{owner.Name}-sw-rel");
+                    owner.AddObservation($"{owner.Name}-sw-own", $"{owner.BaseUrl}/Patient/sw", $"c-{owner.Name}-sw-own");
+                    owner.AddObservation($"{owner.Name}-sw-for", $"{other.BaseUrl}/Patient/sw", $"c-{owner.Name}-sw-for");
+                }
+
+                foreach (WitnessOwner witness in new[] { r.World.East, north })
+                {
+                    witness.AddObservation($"{witness.Name}-sw-south", $"{south.BaseUrl}/Patient/sw", $"c-{witness.Name}-sw-south");
+                    witness.AddObservation($"{witness.Name}-sw-west", $"{west.BaseUrl}/Patient/sw", $"c-{witness.Name}-sw-west");
+                }
+
+                north.Observations.RemoveAll(o => o.Id == "north-for-west");
+                south.Observations.RemoveAll(o => o.Id == "south-for-west");
+                for (int i = 0; i < 70; i++)
+                {
+                    north.AddObservation($"north-filler-{i:00}", null, "c-north-filler");
+                }
+            },
+            third,
+            fourth);
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(1, rig.AllLogs());
+        rig.AllLogs().ShouldContain("no witnesses (complete inventory); shard south (s6v1)", customMessage: rig.AllLogs());
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, rig.AllLogs());
+    }
+
+    /// <summary>
     /// East, west, north and optionally south (the extra owners Ignixa-profile stores) in registry order, each seeded with a
     /// complete witness set against every other.
     /// </summary>
