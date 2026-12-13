@@ -317,10 +317,10 @@ internal sealed class WitnessOwner
     public bool DropsAnArmAcrossThreeBases { get; set; }
 
     /// <summary>
-    /// Gets or sets whether a <c>subject</c> OR list naming Patients under three or more different bases, none of them this
-    /// store's own, is answered for its first two alternatives only; any other list is answered in full.
+    /// Gets or sets whether a <c>subject</c> OR list of three alternatives naming one bare id under three different bases, none
+    /// of them this store's own, is answered for its first two alternatives only; any other list is answered in full.
     /// </summary>
-    public bool DropsAnArmAcrossThreeForeignBases { get; set; }
+    public bool DropsAnArmWhenThreeForeignBasesShareAnId { get; set; }
 
     /// <summary>
     /// Gets or sets whether a <c>subject</c> OR list of exactly two alternatives under one other owner's base is matched by
@@ -623,7 +623,7 @@ internal sealed class WitnessOwner
         bool threeBases = bases.Length >= 3;
         bool threeForeignBases = threeBases && !bases.Contains(BaseUrl, StringComparer.Ordinal);
         IEnumerable<string> answered = dropsReferenceArms ? alternatives.Take(1)
-            : DropsThirdReferenceArm || (DropsAnArmAcrossThreeBases && threeBases) || (DropsAnArmAcrossThreeForeignBases && threeForeignBases)
+            : DropsThirdReferenceArm || (DropsAnArmAcrossThreeBases && threeBases) || (DropsAnArmWhenThreeForeignBasesShareAnId && threeForeignBases && alternatives.Count == 3 && alternatives.Select(IdOf).Distinct(StringComparer.Ordinal).Count() == 1)
                 ? alternatives.Take(2)
             : alternatives;
         if (MergesArmsSharingAnIdInATriple && alternatives.Count == 3)

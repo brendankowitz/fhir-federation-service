@@ -179,14 +179,15 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
-    /// Negative control: north answers every list in full unless it names Patients of three other owners, none its own. A
-    /// served revinclude page with one Patient each of east, west and south sends north exactly such a list, so every source
-    /// of a four-owner registry is verified with one, and the host stays cold.
+    /// Negative control: north answers every list in full unless it names one id under three other owners' bases, none its
+    /// own. A served revinclude page holding the same Patient id from east, west and south sends north exactly such a list,
+    /// so every source of a four-owner registry is verified with one, and the host stays cold.
     /// </summary>
     [Fact]
-    public async Task AnOwnerThatDropsAnArmOnlyAcrossThreeForeignBases_LeavesTheHostCold()
+    public async Task AnOwnerThatDropsAnArmOnlyWhenThreeForeignBasesShareAnId_LeavesTheHostCold()
     {
-        // Each owner's shared Patient has its own family name, so no other probe happens to send a list across three bases.
+        // Each owner's shared Patient has its own family name, so no other probe happens to send a list naming one id under
+        // three foreign bases.
         string[] families = ["Alder", "Beech", "Cherry", "Damson"];
         await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
             r =>
@@ -196,7 +197,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
                     r.All[i].Patients[0] = r.All[i].Patients[0] with { Family = families[i] };
                 }
 
-                r.North.DropsAnArmAcrossThreeForeignBases = true;
+                r.North.DropsAnArmWhenThreeForeignBasesShareAnId = true;
             },
             "north",
             "south");
