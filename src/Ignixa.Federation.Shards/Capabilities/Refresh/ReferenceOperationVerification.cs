@@ -98,11 +98,26 @@ internal sealed class ReferenceOperationVerification
 
         foreach ((ReferenceWitness a, ReferenceWitness b) in witnesses.Pairs)
         {
-            if (!await ReferenceLookupsAsync(a).ConfigureAwait(false)
-                || !await ForwardChainAsync(a).ConfigureAwait(false)
-                || !await ForwardChainAsync(b).ConfigureAwait(false))
+            if (!await ReferenceLookupsAsync(a).ConfigureAwait(false))
             {
                 return _step.Refuse();
+            }
+
+            foreach (ReferenceWitness witness in new[] { a, b })
+            {
+                (bool passed, ShardDescriptor? uncontrolled) = await ForwardChainAsync(witness).ConfigureAwait(false);
+                if (uncontrolled is not null)
+                {
+                    // The live name search found a list the excluded-control invariant does not cover: an incomplete
+                    // witness set, as discovery would have found it, so the Patient view with nothing certified.
+                    return new ReferenceCertificationOutcome.NoWitnesses(
+                        uncontrolled, uncontrolled == witness.Owner ? witness.Other : witness.Owner, "forward-chain-same-id-control");
+                }
+
+                if (!passed)
+                {
+                    return _step.Refuse();
+                }
             }
         }
 
@@ -337,7 +352,9 @@ internal sealed class ReferenceOperationVerification
 
     // The gateway's distributed forward chain on the shared Patient's name: its id-only witness search must find exactly what
     // the ordinary name search finds, and its rewrite on every owner must return exactly the Observations naming those keys.
-    private async Task<bool> ForwardChainAsync(ReferenceWitness w)
+    // Passed is false for a failed probe. Uncontrolled names the first owner, in shard-id order, on which the agreed key set,
+    // within the bound, lacks an excluded control: no primary is sent, and the witness set is incomplete.
+    private async Task<(bool Passed, ShardDescriptor? Uncontrolled)> ForwardChainAsync(ReferenceWitness w)
     {
         _step.Enter(ReferenceProbe.ForwardChain, w.Owner, w.Other);
         var named = new List<ReferenceRow>();
@@ -349,7 +366,7 @@ internal sealed class ReferenceOperationVerification
             {
                 if (_inventory.Patients[shard.Id].Rows.SingleOrDefault(r => r.Entry.Key == entry.Key) is not { } row || !row.SameAs(entry))
                 {
-                    return false;
+                    return (false, null);
                 }
 
                 named.Add(row);
@@ -361,12 +378,12 @@ internal sealed class ReferenceOperationVerification
         if (!keys.Contains(Key(w.Owner, PatientType, w.Id))
             || Shards.All(shard => _inventory.Patients[shard.Id].Rows.All(r => keys.Contains(r.Entry.Key))))
         {
-            return false;
+            return (false, null);
         }
 
         if (TryPlan(_planner, ObservationType, $"subject:Patient.name={Uri.EscapeDataString(Escape(w.Name))}") is not { } plan)
         {
-            return false;
+            return (false, null);
         }
 
         var resolver = new ForwardChainResolver(_client, Registry, _view.Specification, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
@@ -380,22 +397,21 @@ internal sealed class ReferenceOperationVerification
         // sent. The rewrite itself is verified list by list on every source.
         if (keys.Count > MaxReferenceAlternatives)
         {
-            return resolution is ForwardChainRefusal { Reason: ForwardChainRefusalReason.RequestTooLarge, Ordinal: -1 }
+            return (resolution is ForwardChainRefusal { Reason: ForwardChainRefusalReason.RequestTooLarge, Ordinal: -1 }
                 && read.All(entry => entry.Key.Type == PatientType)
-                && read.Select(entry => entry.Key).ToHashSet().SetEquals(keys);
+                && read.Select(entry => entry.Key).ToHashSet().SetEquals(keys), null);
         }
 
         if (resolution is not ForwardChainReady ready || !ready.Witnesses.Values.Single().ToHashSet().SetEquals(keys))
         {
-            return false;
+            return (false, null);
         }
 
-        // The resolver's actual witness keys, which discovery predicted from the inventories, must hold the excluded-control
-        // invariant on every owner before any primary is sent: a name search finding a Patient the prediction did not is a
-        // failed probe of a complete witness set, so the admission refuses.
-        if (Shards.Any(shard => !Controlled(shard, [.. keys])))
+        // The key set both searches agree on is the list every owner would be sent: it must hold the excluded-control
+        // invariant on each before any primary is sent, or the witness set is incomplete.
+        if (Shards.FirstOrDefault(shard => !Controlled(shard, [.. keys])) is { } uncontrolled)
         {
-            return false;
+            return (false, uncontrolled);
         }
 
         // The resolver's own primaries, each sent exactly as built, in the run's shard-id order rather than the registry's.
@@ -403,10 +419,10 @@ internal sealed class ReferenceOperationVerification
         {
             if (!await MatchesExactlyAsync(primary, _inventory.Expected(Shards.Single(s => s.Id == primary.Shard), keys)).ConfigureAwait(false))
             {
-                return false;
+                return (false, null);
             }
         }
 
-        return true;
+        return (true, null);
     }
 }

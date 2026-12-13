@@ -307,8 +307,9 @@ public sealed class PrototypeReferenceCommitTests
     }
     /// <summary>
     /// Every drawn list and pair lookup is fully controlled, but east also holds a third Orchid, whose id no owner stores under
-    /// every base. The forward chain's name probe would send each owner a list naming it with no excluded same-id row, so
-    /// the witness set is incomplete, which the inventories already show: the Patient view, before any probe is sent.
+    /// every base. The ordinary and id-only name searches agree on the three Orchids, a list that would have no excluded
+    /// same-id row for the third, so the witness set is incomplete: the Patient view, logged as information, and no
+    /// rewritten request naming it is sent.
     /// </summary>
     [Fact]
     public async Task AChainNameMatchingAnUncontrolledPatient_KeepsThePatientView()
@@ -320,17 +321,39 @@ public sealed class PrototypeReferenceCommitTests
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
         logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing forward-chain-same-id-control", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests)
+            .ShouldAllBe(r => !r.Target.StartsWith("/fhir/Observation", StringComparison.Ordinal) || !r.Target.Contains("orchid-3", StringComparison.Ordinal), logs);
     }
 
     /// <summary>
-    /// The inventories predict a fully controlled name probe, but east's name search also returns ep2, whose id is stored
-    /// only under east's base. Discovery found a complete witness set, so the resolver's actual witness keys are checked on
-    /// every owner before any primary is sent, and the uncontrolled list refuses: the host stays cold naming the probe.
+    /// East's name search, ordinary and id-only alike, also returns ep2, whose id is stored only under east's base, though its
+    /// names do not start with the shared one. The two searches agree, so the live key set decides: it would send a list
+    /// without every excluded same-id row, so the witness set is incomplete and the Patient view is kept, with no rewritten
+    /// request naming ep2.
     /// </summary>
     [Fact]
-    public async Task AChainNameSearchReturningAnUncontrolledPatient_RefusesBeforeAnyPrimary()
+    public async Task AChainNameSearchReturningAnUncontrolledPatient_KeepsThePatientView_WithoutAnyPrimary()
     {
         await using var rig = await LoggedRig.StartAsync(world => world.East.NameSearchAlsoReturns = "ep2");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing forward-chain-same-id-control", customMessage: logs);
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests)
+            .ShouldAllBe(r => !r.Target.StartsWith("/fhir/Observation", StringComparison.Ordinal) || !r.Target.Contains("ep2", StringComparison.Ordinal), logs);
+    }
+
+    /// <summary>
+    /// East's id-only name search returns one Patient more than its ordinary name search, within the bound. The two searches
+    /// disagree, which is a failed probe of a complete witness set, not an incomplete one: the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task AnIdOnlyNameSearchDisagreeingWithTheOrdinaryOne_LeavesTheHostCold()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.East.ProjectedPatientSearchAddsAPatient = true);
 
         (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
 

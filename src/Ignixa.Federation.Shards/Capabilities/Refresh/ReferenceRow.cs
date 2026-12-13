@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using System.Text.Json;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Shards;
@@ -7,14 +6,13 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
 /// One inventoried resource: its entry, which unprojected results must reproduce structurally, and what the reference
-/// certification reads from it: the stored subject literal (or that a present one is malformed) and the names.
+/// certification reads from it: the stored subject literal (or that a present one is malformed) and the family name.
 /// </summary>
 /// <param name="Entry">The entry as the inventory read it.</param>
 /// <param name="Subject">The stored <c>subject.reference</c> literal, or <see langword="null"/> when absent or malformed.</param>
 /// <param name="SubjectMalformed">Whether a present subject or reference is not the expected JSON shape.</param>
 /// <param name="Name">The first family name, the value the forward-chain probe searches; <see langword="null"/> when absent or empty.</param>
-/// <param name="NameParts">Every family and given name, in order: what a <c>name</c> search can match.</param>
-internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool SubjectMalformed, string? Name, ImmutableArray<string> NameParts)
+internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool SubjectMalformed, string? Name)
 {
     public string Id => Entry.Key.Id.Value;
 
@@ -50,8 +48,7 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
             // decoded is not a row the gateway could serve, wherever it sits.
             DecodeEvery(root, "code", "coding", "code");
             (string Part, bool Family)[] names = [.. NamesOf(root)];
-            return new ReferenceRow(
-                entry, subject, malformed, names.FirstOrDefault(name => name.Family).Part is { Length: > 0 } family ? family : null, [.. names.Select(name => name.Part)]);
+            return new ReferenceRow(entry, subject, malformed, names.FirstOrDefault(name => name.Family).Part is { Length: > 0 } family ? family : null);
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
@@ -87,7 +84,7 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
         }
     }
 
-    // Every family and given name, in order; an undecodable string throws InvalidOperationException.
+    // Every family and given name, in order, each decoded; an undecodable string throws InvalidOperationException.
     private static IEnumerable<(string Part, bool Family)> NamesOf(JsonElement root)
     {
         if (!root.TryGetProperty("name", out JsonElement names) || names.ValueKind != JsonValueKind.Array)
