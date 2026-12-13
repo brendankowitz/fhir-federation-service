@@ -51,7 +51,8 @@ prove that the owner's own-base absolute lookup form is local-only. Startup meas
 pair for its log, but relative references are never certified or emitted in served rewrites, and no count or total is
 admitted. A tenant gets the reference paths only when its witness rows are within the first 64 Patients and 64
 Observations of every owner. Even then, a `_revinclude` page with more than 3 matches, or a forward chain with more than 3
-witnesses per owner, gets 400 `too-costly`: use `_count` of 3 or less with `_revinclude`. Without a complete witness set those searches get 400 as before (the Patient view only), with
+witnesses, gets 400 `too-costly`: each owner is sent one list holding the matches or witnesses from all owners, so
+four in total overflow even when no owner holds more than three. Use `_count` of 3 or less with `_revinclude`. Without a complete witness set those searches get 400 as before (the Patient view only), with
 an information log when complete inventories prove the witnesses absent, or a warning saying the inventory was truncated
 (row bound or probe budget) before any witness set was found. Once a complete witness set is found, a failed probe, an
 unplannable view, a truncated inventory or a budget run out during verification leaves the host cold (not ready), as does
