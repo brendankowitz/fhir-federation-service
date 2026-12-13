@@ -151,19 +151,24 @@ internal sealed class ReferenceWitnessDiscovery(
         }
 
         // Every source is sent lists of up to the certified bound, own-only, mixed and all-foreign, so each needs that many own
-        // and that many foreign Patients it stores references to, each a distinguishable arm. Too few in an inventory read to
-        // its end proves the set absent; in a prefix, the rest might be unread.
+        // and that many foreign Patients it stores references to, each a distinguishable arm; with three or more owners a
+        // served page can hold one Patient of each, so a source also needs references to two other owners. Too few in an
+        // inventory read to its end proves the set absent; in a prefix, the rest might be unread.
         var lists = new Dictionary<ShardId, ReferenceListWitness>();
         ShardDescriptor? unlisted = null;
         foreach (ShardDescriptor shard in Shards)
         {
             (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
+            ResourceKey[] otherOwners = [.. foreign.GroupBy(key => key.Shard).Select(owner => owner.First()).Take(MaxReferenceAlternatives - 1)];
+            bool acrossOwners = Shards.Count >= MaxReferenceAlternatives;
             string? missing = own.Length < MaxReferenceAlternatives ? "own-reference-list"
                 : foreign.Length < MaxReferenceAlternatives ? "foreign-reference-list"
+                : acrossOwners && otherOwners.Length < MaxReferenceAlternatives - 1 ? "three-owner-reference-list"
                 : null;
             if (missing is null)
             {
-                lists[shard.Id] = new ReferenceListWitness(own[..MaxReferenceAlternatives], foreign[..MaxReferenceAlternatives]);
+                lists[shard.Id] = new ReferenceListWitness(
+                    own[..MaxReferenceAlternatives], foreign[..MaxReferenceAlternatives], acrossOwners ? [own[0], .. otherOwners] : null);
             }
             else if (Conclusive(shard))
             {

@@ -118,6 +118,33 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
+    /// Negative control: north answers every list in full unless it names Patients under three different bases, its own and
+    /// both other owners'. A served revinclude page with one Patient from each owner sends north exactly such a list, so every
+    /// source is verified with one, and the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task AThirdOwnerThatDropsAnArmOnlyAcrossThreeBases_LeavesTheHostCold()
+    {
+        // Each owner's shared Patient has its own family name, so no other probe happens to send a list across three bases.
+        string[] families = ["Alder", "Beech", "Cherry"];
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(r =>
+        {
+            WitnessOwner[] owners = [r.World.East, r.World.West, r.North];
+            for (int i = 0; i < owners.Length; i++)
+            {
+                owners[i].Patients[0] = owners[i].Patients[0] with { Family = families[i] };
+            }
+
+            r.North.DropsAnArmAcrossThreeBases = true;
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldBeNull($"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
+        rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard north (n3x9) against shard east (k7q2)", customMessage: rig.AllLogs());
+    }
+
+    /// <summary>
     /// North stores no reference to west's shared Patient, so the lookup the served revinclude sends north for east's and
     /// west's colliding Patients has no distinguishable expected row for one arm: the witness set is incomplete, and the
     /// Patient view is kept with the missing third-party witness named.

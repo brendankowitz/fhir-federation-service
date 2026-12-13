@@ -35,16 +35,18 @@ internal sealed record ReferenceWitnessSet(
 
 /// <summary>
 /// The Patients one source stores references to: <see cref="Own"/> of its own and <see cref="Foreign"/> of other owners,
-/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> of each in canonical order, every one named by at least one
-/// inventoried row on the source, so each arm of a list drawn from them has a row of its own.
+/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> of each in canonical order, and, when the registry has three or
+/// more owners, <see cref="AcrossOwners"/>: one of its own and one each of two other owners'. Every one is named by at least
+/// one inventoried row on the source, so each arm of a list drawn from them has a row of its own.
 /// </summary>
 /// <param name="Own">Keys the source owns.</param>
 /// <param name="Foreign">Keys other owners own.</param>
-internal sealed record ReferenceListWitness(IReadOnlyList<ResourceKey> Own, IReadOnlyList<ResourceKey> Foreign)
+/// <param name="AcrossOwners">A list naming three different owners, or <see langword="null"/> when the registry cannot serve one.</param>
+internal sealed record ReferenceListWitness(IReadOnlyList<ResourceKey> Own, IReadOnlyList<ResourceKey> Foreign, IReadOnlyList<ResourceKey>? AcrossOwners)
 {
     /// <summary>
-    /// Gets every list the source is verified with: own-only and all-foreign lists of one to three keys, and two mixed lists
-    /// of three.
+    /// Gets every list the source is verified with: own-only and all-foreign lists of one to three keys, two mixed lists of
+    /// three, and the list across three owners when there is one.
     /// </summary>
     public IEnumerable<ResourceKey[]> Lists()
     {
@@ -56,5 +58,9 @@ internal sealed record ReferenceListWitness(IReadOnlyList<ResourceKey> Own, IRea
 
         yield return [Own[0], Own[1], Foreign[0]];
         yield return [Own[0], Foreign[0], Foreign[1]];
+        if (AcrossOwners is not null)
+        {
+            yield return [.. AcrossOwners];
+        }
     }
 }

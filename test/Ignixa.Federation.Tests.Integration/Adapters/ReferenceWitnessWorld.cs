@@ -293,6 +293,12 @@ internal sealed class WitnessOwner
     /// </summary>
     public bool DropsThirdReferenceArm { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list naming Patients under three or more different bases is answered for its
+    /// first two alternatives only; any list under fewer bases is answered in full.
+    /// </summary>
+    public bool DropsAnArmAcrossThreeBases { get; set; }
+
     /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterCodeArms { get; set; }
 
@@ -546,8 +552,10 @@ internal sealed class WitnessOwner
         List<string> alternatives = Alternatives(value);
         bool allForeign = alternatives.All(a => a.Contains("://", StringComparison.Ordinal) && !a.StartsWith(BaseUrl + "/", StringComparison.Ordinal));
         bool dropsReferenceArms = DropsLaterReferenceArms || (DropsLaterArmsWhenAllForeign && allForeign);
+        bool threeBases = alternatives.Select(a => a.Contains("/Patient/", StringComparison.Ordinal) ? a[..a.IndexOf("/Patient/", StringComparison.Ordinal)] : string.Empty)
+            .Distinct(StringComparer.Ordinal).Count() >= 3;
         IEnumerable<string> answered = dropsReferenceArms ? alternatives.Take(1)
-            : DropsThirdReferenceArm ? alternatives.Take(2)
+            : DropsThirdReferenceArm || (DropsAnArmAcrossThreeBases && threeBases) ? alternatives.Take(2)
             : alternatives;
         return key switch
         {
