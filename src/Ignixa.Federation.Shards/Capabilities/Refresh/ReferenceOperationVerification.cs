@@ -30,6 +30,11 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// components the gateway runs against the view. No native <c>_include</c>, <c>_revinclude</c>, chain or <c>_has</c> is
 /// sent. The relative form is measured once per owner and pair, never certified. Request URLs come from the registry, never
 /// from returned links' authorities.</para>
+/// <para><b>Order.</b> Which owners are probed, in which order, which lookup is sent first and which owner and probe a refusal
+/// names are independent of the registry's order: the run uses ordinal shard-id order throughout. The arms inside one served
+/// request are not: a revinclude lookup and a forward-chain primary list their OR alternatives in the served path's order,
+/// registry ordinal then id, exactly as the gateway sends them. So a backend whose matching depends on arm order may certify
+/// differently under a reordered registry, as it would answer the gateway differently too.</para>
 /// <para><b>Privacy.</b> The only log written here is the measured lookup-form table, which names shards and fixed labels.</para>
 /// </remarks>
 internal sealed class ReferenceOperationVerification
@@ -419,7 +424,8 @@ internal sealed class ReferenceOperationVerification
             return false;
         }
 
-        foreach (ShardSearchRequest primary in ready.Streams)
+        // The resolver's own primaries, each sent exactly as built, in the run's shard-id order rather than the registry's.
+        foreach (ShardSearchRequest primary in ready.Streams.OrderBy(stream => stream.Shard.Value, StringComparer.Ordinal))
         {
             if (!await MatchesExactlyAsync(primary, _inventory.Expected(Shards.Single(s => s.Id == primary.Shard), keys)).ConfigureAwait(false))
             {

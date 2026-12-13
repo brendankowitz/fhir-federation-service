@@ -341,6 +341,18 @@ internal sealed class WitnessOwner
     public bool IgnoresTheBaseForAnIdForeignBasesShareInATriple { get; set; }
 
     /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list of exactly three alternatives, each naming the shared id, is answered for
+    /// its first alternative only; any other list is exact.
+    /// </summary>
+    public bool DropsArmsOfASharedTriple { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list of exactly three alternatives, each naming the shared id, pages forever;
+    /// any other list is answered normally.
+    /// </summary>
+    public bool PagesForeverOnASharedTriple { get; set; }
+
+    /// <summary>
     /// Gets or sets whether a reference OR list of exactly three alternatives keeps only the first alternative of each bare id:
     /// a triple naming one id under two bases answers for one of them. Lists of other lengths are answered in full.
     /// </summary>
@@ -563,7 +575,10 @@ internal sealed class WitnessOwner
         string self = BaseUrl + target["/fhir".Length..];
         List<string> rows;
         bool subjectLookup = filters.Any(f => f.Key == "subject");
-        bool endless = type == "Observation" && (EndlessReferenceLookups || EmptyEndlessReferenceLookups) && subjectLookup && pageSize > 0;
+        bool sharedTriple = filters.FirstOrDefault(f => f.Key == "subject").Value is { } searched
+            && Alternatives(searched) is { Count: 3 } triple && triple.All(a => IdOf(a) == ReferenceWitnessWorld.SharedId);
+        bool endless = type == "Observation" && subjectLookup && pageSize > 0
+            && (EndlessReferenceLookups || EmptyEndlessReferenceLookups || (PagesForeverOnASharedTriple && sharedTriple));
         bool reformat = ReformatsFilteredBodies && filters.Count > 0;
         if (type == "Patient")
         {
@@ -629,7 +644,8 @@ internal sealed class WitnessOwner
     {
         List<string> alternatives = Alternatives(value);
         bool allForeign = alternatives.All(a => a.Contains("://", StringComparison.Ordinal) && !a.StartsWith(BaseUrl + "/", StringComparison.Ordinal));
-        bool dropsReferenceArms = DropsLaterReferenceArms || (DropsLaterArmsWhenAllForeign && allForeign);
+        bool dropsReferenceArms = DropsLaterReferenceArms || (DropsLaterArmsWhenAllForeign && allForeign)
+            || (DropsArmsOfASharedTriple && alternatives.Count == 3 && alternatives.All(a => IdOf(a) == ReferenceWitnessWorld.SharedId));
         string[] bases = [.. alternatives.Select(a => a.Contains("/Patient/", StringComparison.Ordinal) ? a[..a.IndexOf("/Patient/", StringComparison.Ordinal)] : string.Empty)
             .Distinct(StringComparer.Ordinal)];
         bool threeBases = bases.Length >= 3;

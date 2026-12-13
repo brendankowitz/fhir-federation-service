@@ -80,7 +80,8 @@ public sealed class PrototypeBackendAdmission
     /// Currency can change as soon as this returns: what holds is that no publication landed between the check and the
     /// action, not that the installed state stays current. <see cref="IsCurrent"/> remains a lock-free observation that
     /// guarantees nothing about what follows it. When a witnessed reference view is declined, the shard whose evidence was
-    /// replaced is logged as a warning, by id and alias only, after the publication lock is released.
+    /// replaced is logged as a warning, by id and alias only, after the publication lock is released; when several were
+    /// replaced, the first by shard id, whatever the registry's order.
     /// </remarks>
     public bool TryCommitIfCurrent(Action install)
     {
@@ -92,7 +93,9 @@ public sealed class PrototypeBackendAdmission
 
         ShardCapabilitySnapshot now = _refresher.Current;
         if (_witnessPartners is { } partners
-            && _admitted.FirstOrDefault(admitted => !ReferenceEquals(now.Shards[admitted.Shard].Evidence, admitted.Evidence)) is { Shard: { } stale })
+            && _admitted
+                .OrderBy(admitted => admitted.Shard.Value, StringComparer.Ordinal)
+                .FirstOrDefault(admitted => !ReferenceEquals(now.Shards[admitted.Shard].Evidence, admitted.Evidence)) is { Shard: { } stale })
         {
             PrototypeBackendCatalog.LogRefusal(
                 _refresher.AdmissionLog,

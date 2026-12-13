@@ -234,7 +234,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard east (k7q2)", customMessage: rig.AllLogs());
     }
 
-    public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff" };
+    public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff", "forward primaries" };
 
     /// <summary>
     /// The same three owners under every registry order give the same admission outcome and the same admission log, line for
@@ -276,6 +276,12 @@ public sealed class PrototypeReferenceThreeOwnerTests
                         case "verification failure":
                             r.World.West.DropsLaterReferenceArms = true;
                             r.North.DropsLaterReferenceArms = true;
+                            break;
+                        case "forward primaries":
+                            // The forward chain's primary on the shared name names all three shared Patients, the first
+                            // list of that shape sent: west answers it wrongly and north pages it forever.
+                            r.World.West.DropsArmsOfASharedTriple = true;
+                            r.North.PagesForeverOnASharedTriple = true;
                             break;
                         case "budget cutoff":
                             r.World.West.EndlessReferenceLookups = true;

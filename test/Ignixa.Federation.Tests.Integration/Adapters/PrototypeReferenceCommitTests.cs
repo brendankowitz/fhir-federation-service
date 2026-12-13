@@ -24,12 +24,15 @@ public sealed class PrototypeReferenceCommitTests
 
     /// <summary>
     /// Evidence replaced after admission returned but before installation is refused under the publication lock; a witnessed
-    /// admission then logs the stale owner, sanitized, and the install never runs.
+    /// admission then logs the stale owner, sanitized, and the install never runs. The refresh replaces both owners, and the
+    /// one named is the first by shard id whichever order the registry lists them in.
     /// </summary>
-    [Fact]
-    public async Task EvidenceReplacedBetweenReturnAndCommit_IsDeclined_AndLogged()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EvidenceReplacedBetweenReturnAndCommit_IsDeclined_AndLogged(bool westFirst)
     {
-        await using var rig = await LoggedRig.StartAsync();
+        await using var rig = await LoggedRig.StartAsync(westFirst: westFirst);
         PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
         admission.ReadableResourceTypes.Length.ShouldBe(2, "the witnessed view");
 
