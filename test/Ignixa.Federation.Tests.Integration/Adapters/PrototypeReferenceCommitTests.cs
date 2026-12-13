@@ -136,6 +136,27 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// After a complete witness set is found, west answers every reference lookup with empty pages and a fresh next link
+    /// forever. Empty pages charge no rows and no cursor repeats, so only the run's send ceiling stops the read: the host stays
+    /// cold with a Budget warning naming the pair, and the owners saw the run's 2,048 sends and no more than the few the
+    /// catalog's own Patient probes send outside the run.
+    /// </summary>
+    [Fact]
+    public async Task VerificationThatReachesTheSendCeiling_LeavesTheHostCold()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.West.EmptyEndlessReferenceLookups = true);
+        int before = rig.World.East.Server.Requests.Count + rig.World.West.Server.Requests.Count;
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        int sent = rig.World.East.Server.Requests.Count + rig.World.West.Server.Requests.Count - before;
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe Budget failed on shard west (p5w8) against shard east (k7q2)");
+        sent.ShouldBeInRange(2048, 2048 + 64, logs);
+    }
+
+    /// <summary>
     /// East's inventory is row-capped and its read rows carry one code; west then exhausts the byte budget. East's unread tail
     /// could still hold a qualifying code pair, so nothing proves absence and no complete set was found: the Patient view with
     /// a truncation warning, never the absence information.

@@ -323,6 +323,12 @@ internal sealed class WitnessOwner
     public bool DropsAnArmWhenThreeForeignBasesShareAnId { get; set; }
 
     /// <summary>
+    /// Gets or sets whether a reference OR list whose subject lookups page forever, each page empty with a fresh next link, so
+    /// a reader that follows them stops only at a run ceiling: the send ceiling, as an empty page charges no rows.
+    /// </summary>
+    public bool EmptyEndlessReferenceLookups { get; set; }
+
+    /// <summary>
     /// Gets or sets whether a <c>subject</c> OR list of exactly two alternatives under one other owner's base is matched by
     /// id alone, ignoring the base, so it also returns rows naming those ids under any other base; any other list is exact.
     /// </summary>
@@ -551,7 +557,7 @@ internal sealed class WitnessOwner
         string self = BaseUrl + target["/fhir".Length..];
         List<string> rows;
         bool subjectLookup = filters.Any(f => f.Key == "subject");
-        bool endless = type == "Observation" && EndlessReferenceLookups && subjectLookup && pageSize > 0;
+        bool endless = type == "Observation" && (EndlessReferenceLookups || EmptyEndlessReferenceLookups) && subjectLookup && pageSize > 0;
         bool reformat = ReformatsFilteredBodies && filters.Count > 0;
         if (type == "Patient")
         {
@@ -707,7 +713,12 @@ internal sealed class WitnessOwner
         List<string> page;
         bool more;
         int advance = continuation.PageSize;
-        if (continuation.Endless)
+        if (continuation.Endless && EmptyEndlessReferenceLookups)
+        {
+            page = [];
+            more = true;
+        }
+        else if (continuation.Endless)
         {
             page = [Searchsets.Entry(new StoredObservation($"endless-{continuation.Offset}", null, ["c-endless"], "2026-01-01T00:00:00Z").Json())];
             more = true;
