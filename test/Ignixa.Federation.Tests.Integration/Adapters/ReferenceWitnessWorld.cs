@@ -373,6 +373,12 @@ internal sealed class WitnessOwner
     public bool UnsortedPatientSearchShowsOnlyTheSharedPatient { get; set; }
 
     /// <summary>
+    /// Gets or sets the id of a stored Patient every <c>name</c> search also returns, whatever its names, as a backend whose
+    /// name matching is wider than its stored names suggest; <see langword="null"/> for none.
+    /// </summary>
+    public string? NameSearchAlsoReturns { get; set; }
+
+    /// <summary>
     /// Gets or sets whether a <c>subject</c> lookup returns the right rows, at the same version, with a subject that names the
     /// other owner's shared Patient: every key and version is right, the body is not.
     /// </summary>
@@ -573,6 +579,11 @@ internal sealed class WitnessOwner
         if (type == "Patient")
         {
             IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, TokenArms(f.Key, Alternatives(f.Value)))));
+            if (NameSearchAlsoReturns is { } extra && filters.Any(f => f.Key == "name"))
+            {
+                patients = patients.Concat(Patients.Where(p => p.Id == extra && !patients.Contains(p))).ToList();
+            }
+
             if (UnsortedPatientSearchShowsOnlyTheSharedPatient && filters.Count == 0 && !sorted)
             {
                 patients = patients.Where(p => p.Id == ReferenceWitnessWorld.SharedId);

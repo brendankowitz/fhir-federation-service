@@ -390,6 +390,14 @@ internal sealed class ReferenceOperationVerification
             return false;
         }
 
+        // The resolver's actual witness keys, which discovery predicted from the inventories, must hold the excluded-control
+        // invariant on every owner before any primary is sent: a name search finding a Patient the prediction did not is a
+        // failed probe of a complete witness set, so the admission refuses.
+        if (Shards.Any(shard => !Controlled(shard, [.. keys])))
+        {
+            return false;
+        }
+
         // The resolver's own primaries, each sent exactly as built, in the run's shard-id order rather than the registry's.
         foreach (ShardSearchRequest primary in ready.Streams.OrderBy(stream => stream.Shard.Value, StringComparer.Ordinal))
         {

@@ -113,7 +113,16 @@ internal sealed class ReferenceWitnessDiscovery(
                     [
                         .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsControlled([key], Registered, inventory.Referenced(source)))),
                     ];
-                    if (uncontrolled.Length == 0)
+                    // The forward chain's name probe on each pair owner's shared name sends every owner the list of the
+                    // Patients that name finds, when they fit the bound, so that list is held to the same invariant. The
+                    // inventories predict what it finds; the probe checks the actual keys again before it sends a primary.
+                    ShardDescriptor[] chainUncontrolled =
+                    [
+                        .. new[] { ca, cb }.Select(witness => NameMatches(witness.Name)).Where(keys => keys.Length <= MaxReferenceAlternatives)
+                            .SelectMany(keys => Shards.Where(source => !ReferenceListPattern.IsControlled(keys, Registered, inventory.Referenced(source))))
+                            .Distinct(),
+                    ];
+                    if (uncontrolled.Length == 0 && chainUncontrolled.Length == 0)
                     {
                         found = (ca, cb);
                         break;
@@ -126,6 +135,10 @@ internal sealed class ReferenceWitnessDiscovery(
                         IReadOnlySet<ResourceKey> stored = inventory.Referenced(proven);
                         ShardDescriptor unnamed = Shards.First(owner => !stored.Contains(Key(owner, PatientType, parsed)));
                         incomplete ??= (proven, unnamed != proven ? unnamed : proven == a ? b : a, "same-id-control");
+                    }
+                    else if (uncontrolled.Length == 0 && chainUncontrolled.FirstOrDefault(Conclusive) is { } unchained)
+                    {
+                        incomplete ??= (unchained, unchained == a ? b : a, "forward-chain-same-id-control");
                     }
                     else
                     {
@@ -318,6 +331,14 @@ internal sealed class ReferenceWitnessDiscovery(
         }
     }
 
+    // The Patients the forward chain's name probe for name finds, as the Patient inventories predict a name search: every
+    // inventoried Patient with a family or given name that starts with it, ignoring case.
+    private ResourceKey[] NameMatches(string name) =>
+    [
+        .. Shards.SelectMany(shard => inventory.Patients[shard.Id].Rows)
+            .Where(row => row.NameParts.Any(part => part.StartsWith(name, StringComparison.OrdinalIgnoreCase)))
+            .Select(row => row.Entry.Key),
+    ];
     // The witness set on owner around a Patient id the other owner also holds, or the first kind of witness the bounded
     // inventory does not supply.
     private (ReferenceWitness? Witness, string? Missing) FindCandidate(ShardDescriptor owner, ShardDescriptor other, string id)

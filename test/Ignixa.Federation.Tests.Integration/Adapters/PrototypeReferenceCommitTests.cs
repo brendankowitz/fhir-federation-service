@@ -306,6 +306,39 @@ public sealed class PrototypeReferenceCommitTests
         logs.ShouldNotContain("without Observation reference paths", customMessage: logs);
     }
     /// <summary>
+    /// Every drawn list and pair lookup is fully controlled, but east also holds a third Orchid, whose id no owner stores under
+    /// every base. The forward chain's name probe would send each owner a list naming it with no excluded same-id row, so
+    /// the witness set is incomplete, which the inventories already show: the Patient view, before any probe is sent.
+    /// </summary>
+    [Fact]
+    public async Task AChainNameMatchingAnUncontrolledPatient_KeepsThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.East.AddPatient("orchid-3", ReferenceWitnessWorld.SharedFamily, "Ola"));
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing forward-chain-same-id-control", customMessage: logs);
+    }
+
+    /// <summary>
+    /// The inventories predict a fully controlled name probe, but east's name search also returns ep2, whose id is stored
+    /// only under east's base. Discovery found a complete witness set, so the resolver's actual witness keys are checked on
+    /// every owner before any primary is sent, and the uncontrolled list refuses: the host stays cold naming the probe.
+    /// </summary>
+    [Fact]
+    public async Task AChainNameSearchReturningAnUncontrolledPatient_RefusesBeforeAnyPrimary()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.East.NameSearchAlsoReturns = "ep2");
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe ForwardChain failed on shard east (k7q2) against shard west (p5w8)");
+    }
+    /// <summary>
     /// West's Patient inventory runs into the byte budget: nothing read proves the witnesses absent, so the Patient view is kept
     /// with a warning that no witness set was found before the probe budget ran out.
     /// </summary>
