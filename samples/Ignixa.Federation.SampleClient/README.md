@@ -45,9 +45,10 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- --help
 
 Search a federation. The stock host serves search only when you opt in with `Federation:Backend:Mode=PrototypeCatalog`.
 Its pinned prototype profiles allow Patient `_id`, `given` and `name` search and qualified Patient read, and cap each outbound
-request to an owner at one match. The `Observation.subject:Patient` reference paths (`_include`, `_revinclude`, the
-distributed forward chain and `_has`) and Observation `_id`/`code` search are admitted only when live witnesses on every owner
-prove that the owner's own-base absolute lookup form is local-only. Startup measures one relative-reference lookup per owner
+request to an owner at one match. The `Observation.subject:Patient` reference paths `_revinclude` and the distributed
+forward chain, and single-value Observation `_id`/`code` search, are admitted only when live witnesses on every owner
+prove that the owner's own-base absolute lookup form is local-only. `_include`, `_has` and token OR lists (`code=a,b`,
+`_id=a,b`) are refused on the stock prototype with 400 (pending token-arity certification). Startup measures one relative-reference lookup per owner
 pair for its log, but relative references are never certified or emitted in served rewrites, and no count or total is
 admitted. A tenant gets the reference paths only when its witness rows are within the first 64 Patients and 64
 Observations of every owner. Even then, a `_revinclude` page with more than 3 matches, or a forward chain with more than 3
