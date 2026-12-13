@@ -386,11 +386,12 @@ internal sealed class ReferenceOperationVerification
         var resolver = new ForwardChainResolver(_client, Registry, _view.Specification, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
         ForwardChainResolution resolution = await resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, ReferenceProbeBudget.MaxBytes, _token).ConfigureAwait(false);
 
-        // More witnesses than the certified bound: served as 400 too-costly, refused before any primary is sent. The rewrite
-        // itself is verified list by list on every source.
+        // More witnesses than the certified bound: served as 400 too-costly, refused by the bound when the primary is built
+        // (ordinal -1), after every witness request was sent and fit. A refusal at the witness stage proves nothing. The
+        // rewrite itself is verified list by list on every source.
         if (keys.Count > MaxReferenceAlternatives)
         {
-            return resolution is ForwardChainRefusal { Reason: ForwardChainRefusalReason.RequestTooLarge };
+            return resolution is ForwardChainRefusal { Reason: ForwardChainRefusalReason.RequestTooLarge, Ordinal: -1 };
         }
 
         if (resolution is not ForwardChainReady ready || !ready.Witnesses.Values.Single().ToHashSet().SetEquals(keys))

@@ -333,6 +333,33 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// The forward-chain probe's name has more witnesses than the certified bound, and every owner's wire limit admits the
+    /// ordinary name lookup but not the chain's witness request (<c>_elements=id</c>). The chain is refused at the witness
+    /// stage, not by the bound at the primary stage, so nothing is proven: the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task AWitnessRequestThatDoesNotFit_IsNotTakenForTheBoundsRefusal()
+    {
+        string family = new('L', 400);
+        int limit = $"/fhir/Patient?name={family}&_count=1".Length + 4;
+        await using var rig = await LoggedRig.StartAsync(
+            world =>
+            {
+                world.East.Patients[0] = world.East.Patients[0] with { Family = family };
+                world.West.Patients[0] = world.West.Patients[0] with { Family = family };
+                world.East.AddPatient("long-1", family, "Lu");
+                world.East.AddPatient("long-2", family, "Lo");
+            },
+            new Dictionary<string, ShardRequestLimits> { ["east"] = new(limit, 8192), ["west"] = new(limit, 8192) });
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe ForwardChain failed on shard east (k7q2) against shard west (p5w8)");
+    }
+
+    /// <summary>
     /// West's first Observation cannot be decoded and its inventory then exhausts the byte budget: the row is checked as it
     /// arrives, so the contract failure refuses the run rather than being discarded with the unfinished read.
     /// </summary>
