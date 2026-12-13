@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using System.Text.Json;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Shards;
@@ -7,16 +6,15 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
 /// One inventoried resource: its entry, which unprojected results must reproduce structurally, and what the reference
-/// certification reads from it: the stored subject literal (or that a present one is malformed), codes and names.
+/// certification reads from it: the stored subject literal (or that a present one is malformed) and the family name.
 /// </summary>
-internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool SubjectMalformed, ImmutableArray<string> Codes, ImmutableArray<string> Names)
+/// <param name="Entry">The entry as the inventory read it.</param>
+/// <param name="Subject">The stored <c>subject.reference</c> literal, or <see langword="null"/> when absent or malformed.</param>
+/// <param name="SubjectMalformed">Whether a present subject or reference is not the expected JSON shape.</param>
+/// <param name="Name">The first family name, the value the forward-chain probe searches; <see langword="null"/> when absent or empty.</param>
+internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool SubjectMalformed, string? Name)
 {
     public string Id => Entry.Key.Id.Value;
-
-    /// <summary>Gets the first non-empty family name, the value the forward-chain probe searches.</summary>
-    public string? Name => Names.FirstOrDefault(name => name.StartsWith("family:", StringComparison.Ordinal))?["family:".Length..] is { Length: > 0 } family
-        ? family
-        : null;
 
     /// <summary>Reads an inventoried resource; an undecodable body breaks the shard's contract, and its value is never kept.</summary>
     /// <exception cref="ShardFailureException">The body cannot be read.</exception>
@@ -46,7 +44,7 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
                 }
             }
 
-            return new ReferenceRow(entry, subject, malformed, [.. Strings(root, "code", "coding", "code")], [.. NamesOf(root)]);
+            return new ReferenceRow(entry, subject, malformed, FamiliesOf(root).FirstOrDefault() is { Length: > 0 } family ? family : null);
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
@@ -64,24 +62,7 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
         && returned.LastUpdated == Entry.LastUpdated
         && StructuralJson.Equal(Entry.Resource, returned.Resource);
 
-    private static IEnumerable<string> Strings(JsonElement root, string property, string array, string leaf)
-    {
-        if (!root.TryGetProperty(property, out JsonElement element) || element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(array, out JsonElement items) || items.ValueKind != JsonValueKind.Array)
-        {
-            yield break;
-        }
-
-        foreach (JsonElement item in items.EnumerateArray())
-        {
-            if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty(leaf, out JsonElement value) && value.ValueKind == JsonValueKind.String)
-            {
-                yield return value.GetString()!;
-            }
-        }
-    }
-
-    private static IEnumerable<string> NamesOf(JsonElement root)
+    private static IEnumerable<string> FamiliesOf(JsonElement root)
     {
         if (!root.TryGetProperty("name", out JsonElement names) || names.ValueKind != JsonValueKind.Array)
         {
@@ -92,15 +73,7 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
         {
             if (name.TryGetProperty("family", out JsonElement family) && family.ValueKind == JsonValueKind.String)
             {
-                yield return "family:" + family.GetString();
-            }
-
-            if (name.TryGetProperty("given", out JsonElement given) && given.ValueKind == JsonValueKind.Array)
-            {
-                foreach (JsonElement part in given.EnumerateArray().Where(g => g.ValueKind == JsonValueKind.String))
-                {
-                    yield return "given:" + part.GetString();
-                }
+                yield return family.GetString()!;
             }
         }
     }
