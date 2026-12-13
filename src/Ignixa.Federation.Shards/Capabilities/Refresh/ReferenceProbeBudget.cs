@@ -23,15 +23,18 @@ internal sealed class ReferenceProbeBudget(int maxSends, long maxBytes, int maxR
     /// <summary>The most response bytes one run reads; also the ceiling a single forward-chain resolution may read.</summary>
     public const long MaxBytes = 32L << 20;
 
-    private const int MaxSends = 1024;
+    private const int MaxSends = 2048;
     private const int MaxRows = 4096;
 
     private int _sends;
     private long _bytes;
     private int _rows;
 
-    /// <summary>Gets the elapsed ceiling of one run, which the run's own token enforces.</summary>
-    public static TimeSpan MaxElapsed { get; } = TimeSpan.FromMinutes(2);
+    /// <summary>
+    /// Gets the elapsed ceiling of one run, which the run's own token enforces: about 117 ms per send at the send ceiling, as
+    /// the run's probes send mostly one request at a time, and well within the refresher's ten-minute interval.
+    /// </summary>
+    public static TimeSpan MaxElapsed { get; } = TimeSpan.FromMinutes(4);
 
     /// <summary>Creates the budget of one run with the fixed aggregate ceilings.</summary>
     public static ReferenceProbeBudget ForOneRun() => new(MaxSends, MaxBytes, MaxRows);

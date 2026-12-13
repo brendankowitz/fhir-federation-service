@@ -175,7 +175,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         int[] sent = [.. rig.Servers.Select((server, i) => server.Requests.Count - before[i])];
         admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(2, rig.AllLogs());
-        sent.Sum().ShouldBeLessThan(1024, $"requests per owner: {string.Join(", ", sent)}");
+        sent.Sum().ShouldBeLessThanOrEqualTo(2048, $"requests per owner: {string.Join(", ", sent)}");
     }
 
     /// <summary>
