@@ -100,7 +100,10 @@ public sealed class FederatedCountExecutor
     /// rewrite, a shard's coverage is not attested for the current registry version, its emitted forms or coverage
     /// differ from the plan's, or it no longer includes every planned count shape.
     /// </exception>
-    /// <exception cref="FetchBudgetExhaustedException">The count needs more calls than <paramref name="callBudget"/>.</exception>
+    /// <exception cref="FetchBudgetExhaustedException">
+    /// The count needs more calls than <paramref name="callBudget"/>, or a distributed forward replacement for a shard has
+    /// more alternatives than that shard's current certificate allows for the path.
+    /// </exception>
     /// <exception cref="ShardFailureException">
     /// A shard failed, timed out, or answered with something other than a bare total of at most 2147483647: no total,
     /// any entry, or a <c>next</c> link.
@@ -174,10 +177,37 @@ public sealed class FederatedCountExecutor
                 continue;
             }
 
+            if (!WithinAlternativesBound(plan, shard.Id, replacements))
+            {
+                throw new FetchBudgetExhaustedException();
+            }
+
             requests.Add(CountRequest(plan, shard.Id, replacements, target.Method));
         }
 
         return [.. requests];
+    }
+
+    /// <summary>
+    /// Whether every distributed forward replacement supplied for <paramref name="shard"/> is within the alternatives bound
+    /// that shard's current certificate sets for the path (design spec §7.5). The caller supplies the replacements, so their
+    /// arity is checked here rather than trusted; a list over the bound is too costly, before any shard is called.
+    /// </summary>
+    private bool WithinAlternativesBound(QueryPlan plan, ShardId shard, FrozenDictionary<int, string> replacements)
+    {
+        foreach (PlannedOccurrence occurrence in plan.Occurrences)
+        {
+            if (occurrence is { Kind: OccurrenceKind.ForwardChain, Action: OccurrenceAction.Replace, Hop: { } hop }
+                && replacements.TryGetValue(occurrence.Occurrence.Ordinal, out string? list)
+                && _capabilities.CertifiedPath(hop.Path, ReferencePathOperations.DistributedForward) is { } current
+                && current.TryGetValue(shard, out ReferencePathCertification? certified)
+                && !certified.AdmitsAlternatives(list))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Builds the exact count request this executor sends one registered shard, in that shard's dialect.</summary>
