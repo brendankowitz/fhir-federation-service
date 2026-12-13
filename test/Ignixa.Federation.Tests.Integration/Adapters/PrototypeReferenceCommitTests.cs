@@ -290,6 +290,46 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// West's first inventory page holds far more rows than its <c>_count</c> and than the run may read in total. The page
+    /// breaks the page-size contract before any of its rows are charged, so the read is a contract failure, never a budget
+    /// bound that would keep the Patient view.
+    /// </summary>
+    [Fact]
+    public async Task AnInventoryPageOverBothItsCountAndTheRowBudget_IsAContractFailure()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.West.FloodsInventoryFirstPage = true);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe Inventory failed on shard west (p5w8)");
+        logs.ShouldNotContain("without Observation reference paths", customMessage: logs);
+    }
+
+    /// <summary>
+    /// East stores a subject the gateway's classifier reads as invalid (<c>Patient/</c>), and west's inventory exhausts the
+    /// budget before any of its witnesses: the invalid reference is rejected when its row arrives, so the run is a contract
+    /// failure, never a truncation bound.
+    /// </summary>
+    [Fact]
+    public async Task AnInvalidReferenceReadBeforeTheBudgetRunsOut_IsAContractFailure()
+    {
+        await using var rig = await LoggedRig.StartAsync();
+        rig.World.East.AddObservation("e-invalid", "Patient/", "c-e-invalid");
+        string padding = new('x', 600_000);
+        rig.World.West.Observations.InsertRange(0, Enumerable.Range(0, 60).Select(i =>
+            new StoredObservation($"pad-{i:00}", null, ["c-pad"], "2026-01-01T10:00:00Z") { Padding = padding }));
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe Inventory failed on shard east (k7q2)");
+        logs.ShouldNotContain("without Observation reference paths", customMessage: logs);
+    }
+
+    /// <summary>
     /// East stores a subject reference that is not a string, and west's inventory exhausts the budget before any of its
     /// witnesses: the malformed row is rejected when it arrives, so the run is a contract failure, never a truncation bound.
     /// </summary>

@@ -93,11 +93,16 @@ internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferencePr
     /// </summary>
     public Action<ShardPage, int> ObserverFor(ShardId shard) => (page, most) => Charge(shard, most, page);
 
+    // The page-size contract is checked before the rows are charged: a page that breaks both is a contract failure, never
+    // the run running out of rows.
     private ShardPage Charge(ShardId shard, int ceiling, ShardPage page)
     {
+        if (page.Entries.Count > ceiling)
+        {
+            throw new ShardFailureException(shard, ShardFailureReason.ContractViolation, null);
+        }
+
         budget.ChargeRows(page.Entries.Count);
-        return page.Entries.Count <= ceiling
-            ? page
-            : throw new ShardFailureException(shard, ShardFailureReason.ContractViolation, null);
+        return page;
     }
 }

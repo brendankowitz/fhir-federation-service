@@ -66,7 +66,7 @@ internal sealed class ReferenceWitnessWorld
         ("an oversized Observation strict control page", "StrictHandling", "west", "east"),
         ("code OR drops the second arm of a multi-coded inventory", "TokenAlternatives", "west", "east"),
         ("a versioned relative spelling the lookup misses", "ReferenceLookup", "east", "west"),
-        ("an ambiguous stored spelling", "Inventory", "east", "west"),
+        ("an ambiguous stored spelling", "Inventory", "east", "none"),
         ("Observation strict probe answered 200", "StrictHandling", "east", "west"),
         ("Observation replay changes", "LastUpdatedReplay", "west", "east"),
         ("budget exhausted during verification", "Budget", "west", "east"),
@@ -392,6 +392,12 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether the unfiltered Observation inventory's first page holds two rows despite <c>_count=1</c>.</summary>
     public bool InventoryPagesOversize { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether the unfiltered Observation inventory's first page holds 4,100 rows despite <c>_count=1</c>: more
+    /// than a page may hold and more than a reference certification run may read in total.
+    /// </summary>
+    public bool FloodsInventoryFirstPage { get; set; }
+
     /// <summary>Gets or sets whether every redemption of the unfiltered Observation inventory answers a body that is not a searchset.</summary>
     public bool MalformsInventoryContinuations { get; set; }
 
@@ -574,6 +580,13 @@ internal sealed class WitnessOwner
         // Every admission attempt reads the inventory first and then the strict control, both this search: the control is
         // every second one, so the mutation recurs on every retry rather than racing it.
         bool inventory = type == "Observation" && filters.Count == 0 && !sorted;
+        if (inventory && pageSize > 0 && FloodsInventoryFirstPage)
+        {
+            return ScriptedResponse.Json(
+                Searchsets.Page(self, null, null, [.. Enumerable.Range(0, 4100).Select(i => Searchsets.Entry($"{{\"resourceType\":\"Observation\",\"id\":\"flood-{i}\"}}"))]),
+                beforeHead);
+        }
+
         if (inventory && pageSize > 0 && OversizesStrictControl && Interlocked.Increment(ref _unfilteredObservationSearches) % 2 == 0)
         {
             return ScriptedResponse.Json(Searchsets.Page(self, null, null, [.. rows.Take(2).Select(row => Searchsets.Entry(row))]), beforeHead);

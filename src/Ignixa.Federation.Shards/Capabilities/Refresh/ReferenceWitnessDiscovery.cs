@@ -236,8 +236,8 @@ internal sealed class ReferenceWitnessDiscovery(
 
     /// <summary>
     /// Refuses a complete witness set whose inventories cannot carry verification: a truncated inventory, from which the
-    /// expected results cannot be derived, a stored spelling the classifier cannot read, or registered link base aliases,
-    /// whose stored spellings v1 neither emits nor proves.
+    /// expected results cannot be derived, or registered link base aliases, whose stored spellings v1 neither emits nor
+    /// proves. A stored spelling the classifier cannot read was already refused when its row arrived.
     /// </summary>
     /// <returns>The refusal, or <see langword="null"/> when the inventories are usable.</returns>
     public ReferenceCertificationOutcome.Refused? RefuseUnusable(ReferenceWitnessSet witnesses)
@@ -249,12 +249,6 @@ internal sealed class ReferenceWitnessDiscovery(
             {
                 step.Enter(ReferenceProbe.Budget, shard, partner);
                 return step.Refuse(ReferenceProbe.Budget);
-            }
-
-            if (inventory.Observations[shard.Id].Rows.Any(row => inventory.Meaning(shard, row).Ambiguous))
-            {
-                step.Enter(ReferenceProbe.Inventory, shard, partner);
-                return step.Refuse(ReferenceProbe.Inventory);
             }
         }
 
@@ -300,10 +294,13 @@ internal sealed class ReferenceWitnessDiscovery(
         return new ReferenceCertificationOutcome.NotWithinBound(owner, other, ranOut ? InventoryEnd.Budget : InventoryEnd.RowCap, partial);
     }
 
-    // A present subject that is not a Reference with a string literal is malformed FHIR: a contract failure as the row arrives,
-    // whatever a later read runs into, never a row a prefix may quietly carry.
-    private static ReferenceRow Admit(ReferenceRow row) =>
-        row.SubjectMalformed ? throw new ShardFailureException(row.Entry.Key.Shard, ShardFailureReason.ContractViolation, null) : row;
+    // A present subject that is not a Reference with a string literal, or an Observation subject the gateway's classifier
+    // cannot read (such as Patient/ with no id), is a contract failure as the row arrives, whatever a later read runs into,
+    // never a row a prefix may quietly carry.
+    private ReferenceRow Admit(ShardDescriptor shard, ResourceType type, ReferenceRow row) =>
+        row.SubjectMalformed || (type == ObservationType && inventory.Meaning(shard, row).Ambiguous)
+            ? throw new ShardFailureException(row.Entry.Key.Shard, ShardFailureReason.ContractViolation, null)
+            : row;
 
     // Reads every owner's inventory of one type in registry order. Rows are decoded as they arrive, so an undecodable row
     // breaks the contract even if the read later runs out. A read the run's budget or deadline cuts short keeps the rows it
@@ -324,7 +321,7 @@ internal sealed class ReferenceWitnessDiscovery(
             try
             {
                 (_, bool complete) = await client.ReadAllAsync(
-                    new ShardSearchRequest(shard.Id, type, [], 1, ShardSearchMethod.Get), entry => rows.Add(Admit(ReferenceRow.Read(entry))), token).ConfigureAwait(false);
+                    new ShardSearchRequest(shard.Id, type, [], 1, ShardSearchMethod.Get), entry => rows.Add(Admit(shard, type, ReferenceRow.Read(entry))), token).ConfigureAwait(false);
                 inventories[shard.Id] = new ShardInventory(rows, complete ? InventoryEnd.Complete : InventoryEnd.RowCap);
             }
             catch (Exception exception) when (!caller.IsCancellationRequested && ReferenceProbeBudget.IsExhaustion(exception, token))
