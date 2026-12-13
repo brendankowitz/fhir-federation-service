@@ -30,11 +30,14 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// components the gateway runs against the view. No native <c>_include</c>, <c>_revinclude</c>, chain or <c>_has</c> is
 /// sent. The relative form is measured once per owner and pair, never certified. Request URLs come from the registry, never
 /// from returned links' authorities.</para>
-/// <para><b>Order.</b> Which owners are probed, in which order, which lookup is sent first and which owner and probe a refusal
-/// names are independent of the registry's order: the run uses ordinal shard-id order throughout. The arms inside one served
-/// request are not: a revinclude lookup and a forward-chain primary list their OR alternatives in the served path's order,
-/// registry ordinal then id, exactly as the gateway sends them. So a backend whose matching depends on arm order may certify
-/// differently under a reordered registry, as it would answer the gateway differently too.</para>
+/// <para><b>Order.</b> What this verifier schedules itself (which owner, pair and source it probes next, the order it sends
+/// its own requests and the resolver's built primaries in) and the tie-breaks that pick which owner and probe a refusal names
+/// use ordinal shard-id order, not the registry's. Nothing else is reordered, so identical outcomes and logs under a
+/// reordered registry are not promised: a revinclude lookup and a forward-chain primary list their OR alternatives in the
+/// served path's order (registry ordinal, then id), exactly as the gateway sends them, and the Core forward-chain and
+/// reverse-chain resolvers schedule and drain their own witness reads in registry order. A backend whose answers depend on
+/// arm or request order may therefore certify or fail differently under a reordered registry, as it would answer the
+/// gateway differently too.</para>
 /// <para><b>Privacy.</b> The only log written here is the measured lookup-form table, which names shards and fixed labels.</para>
 /// </remarks>
 internal sealed class ReferenceOperationVerification
