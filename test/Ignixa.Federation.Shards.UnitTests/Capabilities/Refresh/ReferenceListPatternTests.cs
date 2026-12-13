@@ -158,6 +158,22 @@ public sealed class ReferenceListPatternTests
         Pattern("own,own").Assignments(others).ShouldHaveSingleItem().ShouldBeEmpty();
     }
 
+    /// <summary>
+    /// Shard ids may contain the label's own separators. Owners <c>a</c>, <c>a,a</c> and <c>a,a,a</c> are three distinct
+    /// owners, so every ordered choice of F1 and F2 is its own composition of <c>F1,F1,F2</c>, though some print alike.
+    /// </summary>
+    [Fact]
+    public void Assignments_AreDistinguishedStructurally_NotByTheirLabels()
+    {
+        ShardId[] others = As("a", "a,a", "a,a,a");
+
+        IReadOnlyList<ShardId>[] assignments = [.. Pattern("F1,F1,F2").Assignments(others)];
+
+        assignments.Select(a => string.Join('|', a.Select(s => s.Value))).ShouldBe(
+            ["a|a,a", "a|a,a,a", "a,a|a", "a,a|a,a,a", "a,a,a|a", "a,a,a|a,a"], ignoreOrder: true);
+        Pattern("F1=F2").Assignments(others).Count().ShouldBe(3);
+    }
+
     /// <summary>A shape drawn for one other owner never takes another's keys: each assignment is its own composition.</summary>
     [Fact]
     public void Draw_TakesTheAssignedOwnersKeysOnly()

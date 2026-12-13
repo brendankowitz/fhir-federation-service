@@ -72,19 +72,19 @@ internal sealed record ReferenceListPattern
         var patterns = new List<ReferenceListPattern>();
         for (int length = 1; length <= ReferencePathTerms.MaxReferenceAlternatives; length++)
         {
-            var shapes = new Dictionary<string, ReferenceListPattern>(StringComparer.Ordinal);
+            var shapes = new HashSet<ReferenceListPattern>();
             foreach (int[] ids in IdPartitions(length))
             {
                 foreach (int[] ranks in Ranks(length))
                 {
                     if (Shape(ids, ranks, owners) is { } shape && shape.Others <= owners - 1)
                     {
-                        shapes.TryAdd(shape.ToString(), shape);
+                        shapes.Add(shape);
                     }
                 }
             }
 
-            patterns.AddRange(shapes.Values.OrderByDescending(shape => shape._groups.Length).ThenBy(shape => shape.SortKey(), StringComparer.Ordinal));
+            patterns.AddRange(shapes.OrderByDescending(shape => shape._groups.Length).ThenBy(shape => shape._groups, GroupOrder.Instance));
         }
 
         return patterns;
@@ -213,11 +213,17 @@ internal sealed record ReferenceListPattern
     /// <returns>The assignments in canonical order, produced one at a time; none when there are too few other owners.</returns>
     public IEnumerable<IReadOnlyList<ShardId>> Assignments(IReadOnlyList<ShardId> others)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        // Two assignments are the same composition when every group names the same owners: compared structurally, by the
+        // owners' positions with the source as -1, never by a printed label, since shard ids may contain its separators.
+        var seen = new HashSet<ImmutableArray<ImmutableArray<int>>>(GroupOrder.Instance);
         foreach (int[] picks in Injections(Others, others.Count))
         {
             ShardId[] assignment = [.. picks.Select(index => others[index])];
-            if (seen.Add(Describe(assignment)))
+            ImmutableArray<ImmutableArray<int>> composition =
+            [
+                .. _groups.Select(group => group.Select(rank => rank == 0 ? -1 : picks[rank - 1]).Order().ToImmutableArray()).Order(GroupOrder.Instance),
+            ];
+            if (seen.Add(composition))
             {
                 yield return assignment;
             }
@@ -284,8 +290,8 @@ internal sealed record ReferenceListPattern
     }
 
     /// <summary>
-    /// Returns the fixed label of one concrete composition of this shape, such as <c>own,F1,F1 (own,west,west)</c>, naming owners by
-    /// shard id only; assignments giving every group the same owners have the same label.
+    /// Returns a label of one concrete composition of this shape for diagnostics, such as <c>own,F1,F1 (own,west,west)</c>,
+    /// naming owners by shard id only. It is not an identity: shard ids may contain its separators.
     /// </summary>
     public string Describe(IReadOnlyList<ShardId> assignment)
     {
@@ -313,16 +319,11 @@ internal sealed record ReferenceListPattern
     public override string ToString() =>
         string.Join(',', _groups.Select(group => string.Join('=', group.Select(rank => rank == 0 ? "own" : $"F{rank}"))));
 
-    /// <summary>Gets whether <paramref name="other"/> is the same shape.</summary>
-    public bool Equals(ReferenceListPattern? other) => other is not null && ToString() == other.ToString();
+    /// <summary>Gets whether <paramref name="other"/> is the same shape: the same groups of the same ranks.</summary>
+    public bool Equals(ReferenceListPattern? other) => other is not null && GroupOrder.Instance.Equals(_groups, other._groups);
 
     /// <inheritdoc/>
-    public override int GetHashCode() => ToString().GetHashCode(StringComparison.Ordinal);
-
-    // Orders groups and shapes: larger groups first, then by ranks, the source's own before other owners'.
-    private string SortKey() => string.Join('|', _groups.Select(GroupKey));
-
-    private static string GroupKey(ImmutableArray<int> group) => $"{9 - group.Length}:{string.Join('.', group)}";
+    public override int GetHashCode() => GroupOrder.Instance.GetHashCode(_groups);
 
     // The canonical shape of arms with these id classes and owner ranks, or null when two arms of one id name one owner.
     // Other owners are anonymous, so of every renumbering of them the least ordered is kept.
@@ -337,7 +338,7 @@ internal sealed record ReferenceListPattern
                 .. Enumerable.Range(0, ranks.Length)
                     .GroupBy(arm => ids[arm])
                     .Select(group => group.Select(arm => ranks[arm] == 0 ? 0 : renumbering[Array.IndexOf(others, ranks[arm])] + 1).Order().ToImmutableArray())
-                    .OrderBy(GroupKey, StringComparer.Ordinal),
+                    .Order(GroupOrder.Instance),
             ];
             if (groups.Any(group => group.Distinct().Count() != group.Length))
             {
@@ -345,7 +346,7 @@ internal sealed record ReferenceListPattern
             }
 
             var shape = new ReferenceListPattern(groups, registered);
-            if (least is null || string.CompareOrdinal(shape.SortKey(), least.SortKey()) < 0)
+            if (least is null || GroupOrder.Instance.Compare(shape._groups, least._groups) < 0)
             {
                 least = shape;
             }
@@ -380,4 +381,64 @@ internal sealed record ReferenceListPattern
         count == 0
             ? [[]]
             : Permutations(count - 1).SelectMany(rest => Enumerable.Range(0, count).Select(at => (int[])[.. rest[..at], count - 1, .. rest[at..]]));
+
+    // Structural order and equality of groups of integers: a group before another when larger, then by its integers in
+    // order; a list of groups by its groups in order, then by length. Compares values, never a printed form.
+    private sealed class GroupOrder :
+        IComparer<ImmutableArray<int>>, IComparer<ImmutableArray<ImmutableArray<int>>>, IEqualityComparer<ImmutableArray<ImmutableArray<int>>>
+    {
+        public static GroupOrder Instance { get; } = new();
+
+        public int Compare(ImmutableArray<int> x, ImmutableArray<int> y)
+        {
+            int byLength = y.Length.CompareTo(x.Length);
+            if (byLength != 0)
+            {
+                return byLength;
+            }
+
+            for (int i = 0; i < x.Length; i++)
+            {
+                int byValue = x[i].CompareTo(y[i]);
+                if (byValue != 0)
+                {
+                    return byValue;
+                }
+            }
+
+            return 0;
+        }
+
+        public int Compare(ImmutableArray<ImmutableArray<int>> x, ImmutableArray<ImmutableArray<int>> y)
+        {
+            for (int i = 0; i < Math.Min(x.Length, y.Length); i++)
+            {
+                int byGroup = Compare(x[i], y[i]);
+                if (byGroup != 0)
+                {
+                    return byGroup;
+                }
+            }
+
+            return x.Length.CompareTo(y.Length);
+        }
+
+        public bool Equals(ImmutableArray<ImmutableArray<int>> x, ImmutableArray<ImmutableArray<int>> y) => Compare(x, y) == 0;
+
+        public int GetHashCode(ImmutableArray<ImmutableArray<int>> groups)
+        {
+            var hash = new HashCode();
+            hash.Add(groups.Length);
+            foreach (ImmutableArray<int> group in groups)
+            {
+                hash.Add(group.Length);
+                foreach (int value in group)
+                {
+                    hash.Add(value);
+                }
+            }
+
+            return hash.ToHashCode();
+        }
+    }
 }
