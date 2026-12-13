@@ -13,7 +13,8 @@ namespace Ignixa.Federation.Core.Search;
 /// </para>
 /// <para>
 /// Each shape proves selection for the entire outbound search, including all permitted nonempty generated key lists:
-/// singleton through the supported bound, with own-only, foreign-only, and mixed keys. A proof for one operation or shape
+/// singleton through the supported bound, with own-only, foreign-only, and mixed keys. <see cref="MaxReferenceAlternatives"/>
+/// records that bound when the evidence has one; a longer list is never sent. A proof for one operation or shape
 /// does not authorize another. Profiles supply operator-authored evidence for configuration-safe literals (for example
 /// a fixed status), never learned from live requests. Unproven combinations are unsupported; broader value classes
 /// require their own shape-specific evidence. Nothing in a request supplies a form, a base or a proof.
@@ -60,7 +61,14 @@ public sealed record ReferencePathCertification
     /// The standalone source search proven for <see cref="ReferencePathOperations.RevIncludeSearch"/>:
     /// <c>Source?@Source.code:Target</c>, without any primary filters or controls. Null means no proof.
     /// </param>
-    /// <exception cref="ArgumentException">The operations, forms, coverage or shapes are undefined or inconsistent.</exception>
+    /// <param name="maxReferenceAlternatives">
+    /// The most OR alternatives one generated reference list sent to this shard may carry, counted as rendered (each key in
+    /// each certified form), for every operation that searches by reference; <see langword="null"/> means the evidence covers
+    /// lists of any length. Set it to the largest list the shard was proven to honour arm by arm: a longer list is refused as
+    /// too costly before it is sent, never split or truncated. Only allowed when <paramref name="operations"/> searches by
+    /// reference, and then positive.
+    /// </param>
+    /// <exception cref="ArgumentException">The operations, forms, coverage, shapes or alternatives bound are undefined or inconsistent.</exception>
     public ReferencePathCertification(
         ReferencePath path,
         ReferencePathOperations operations,
@@ -68,7 +76,8 @@ public sealed record ReferencePathCertification
         ReferenceSearchForms foreignForms,
         string? coveredRegistryVersion = null,
         IEnumerable<string>? forwardSearchShapes = null,
-        string? revIncludeSearchShape = null)
+        string? revIncludeSearchShape = null,
+        int? maxReferenceAlternatives = null)
     {
         ArgumentNullException.ThrowIfNull(path);
         if (operations == ReferencePathOperations.None || (operations & ~DefinedOperations) != 0)
@@ -116,12 +125,18 @@ public sealed record ReferencePathCertification
             throw new ArgumentException("Revinclude evidence must describe the standalone source search for this path.", nameof(revIncludeSearchShape));
         }
 
+        if (maxReferenceAlternatives is { } max && (max <= 0 || (operations & SearchesByReference) == 0))
+        {
+            throw new ArgumentException("An alternatives bound is positive and certified only for operations that search by reference.", nameof(maxReferenceAlternatives));
+        }
+
         Path = path;
         Operations = operations;
         OwnSideForms = ownSideForms;
         ForeignForms = foreignForms;
         CoveredRegistryVersion = coveredRegistryVersion;
         RevIncludeSearchShape = revIncludeSearchShape;
+        MaxReferenceAlternatives = maxReferenceAlternatives;
     }
 
     /// <summary>Gets the path.</summary>
@@ -147,6 +162,36 @@ public sealed record ReferencePathCertification
 
     /// <summary>Gets the proven standalone revinclude search shape, or <see langword="null"/> without that proof.</summary>
     internal string? RevIncludeSearchShape { get; }
+
+    /// <summary>
+    /// Gets the most OR alternatives one generated reference list sent to this shard may carry, or <see langword="null"/>
+    /// when the evidence covers lists of any length.
+    /// </summary>
+    public int? MaxReferenceAlternatives { get; }
+
+    /// <summary>
+    /// Whether a rendered reference OR list is within <see cref="MaxReferenceAlternatives"/>: its alternatives, counted as
+    /// the backend reads them (each key in each form), are no more than the bound.
+    /// </summary>
+    /// <param name="orList">A list as <see cref="Execution.References.ReferenceOrList.TryRender"/> spells it, FHIR-escaped and not percent-encoded.</param>
+    internal bool AdmitsAlternatives(string orList)
+    {
+        if (MaxReferenceAlternatives is not { } max)
+        {
+            return true;
+        }
+
+        int count = 0;
+        for (int position = 0; position < orList.Length && Execution.References.ReferenceOrList.TryReadAlternative(orList, ref position, out _);)
+        {
+            if (++count > max)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     /// <summary>Returns the type name without proof material.</summary>
     /// <returns>The certification type name.</returns>
