@@ -66,9 +66,9 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = Under("a");
         ResourceKey[] foreign = [.. Under("b"), .. Under("c"), .. Under("d")];
 
-        Render(Pattern("F1,F1,F2").Draw(own, foreign)).ShouldBe(["b/i1", "b/i2", "c/i3"]);
-        Render(Pattern("F1,F2,F3").Draw(own, foreign)).ShouldBe(["b/i1", "c/i2", "d/i3"]);
-        Render(Pattern("own,F1,F2").Draw(own, foreign)).ShouldBe(["a/i1", "b/i2", "c/i3"]);
+        Render(Pattern("F1,F1,F2").Draw(own, foreign).Keys).ShouldBe(["b/i1", "b/i2", "c/i3"]);
+        Render(Pattern("F1,F2,F3").Draw(own, foreign).Keys).ShouldBe(["b/i1", "c/i2", "d/i3"]);
+        Render(Pattern("own,F1,F2").Draw(own, foreign).Keys).ShouldBe(["a/i1", "b/i2", "c/i3"]);
     }
 
     [Fact]
@@ -77,9 +77,9 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = [Key("a", "solo1"), Key("a", "solo2"), Key("a", "i1")];
         ResourceKey[] foreign = [Key("b", "i1"), Key("b", "only-b")];
 
-        Pattern("own,own").Draw(own, foreign).ShouldBeNull();
-        Render(Pattern("own").Draw(own, foreign)).ShouldBe(["a/i1"]);
-        Render(Pattern("F1").Draw(own, foreign)).ShouldBe(["b/i1"]);
+        Pattern("own,own").Draw(own, foreign).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Render(Pattern("own").Draw(own, foreign).Keys).ShouldBe(["a/i1"]);
+        Render(Pattern("F1").Draw(own, foreign).Keys).ShouldBe(["b/i1"]);
     }
 
     [Fact]
@@ -88,8 +88,8 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = [Key("a", "i1")];
         ResourceKey[] foreign = [Key("b", "i1"), Key("c", "i1")];
 
-        Pattern("own,F1").Draw(own, foreign).ShouldBeNull();
-        Pattern("F1,F2").Draw(own, foreign).ShouldBeNull();
+        Pattern("own,F1").Draw(own, foreign).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Pattern("F1,F2").Draw(own, foreign).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
     }
 
     [Fact]
@@ -98,10 +98,10 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = Under("a");
         ResourceKey[] foreign = [.. Under("b"), .. Under("c"), .. Under("d")];
 
-        Render(Pattern("own=F1,own").Draw(own, foreign)).ShouldBe(["a/i1", "b/i1", "a/i2"]);
-        Render(Pattern("own=F1,F1").Draw(own, foreign)).ShouldBe(["a/i1", "b/i1", "b/i2"]);
-        Render(Pattern("F1=F2,F3").Draw(own, foreign)).ShouldBe(["b/i1", "c/i1", "d/i2"]);
-        Render(Pattern("F1=F2=F3").Draw(own, foreign)).ShouldBe(["b/i1", "c/i1", "d/i1"]);
+        Render(Pattern("own=F1,own").Draw(own, foreign).Keys).ShouldBe(["a/i1", "b/i1", "a/i2"]);
+        Render(Pattern("own=F1,F1").Draw(own, foreign).Keys).ShouldBe(["a/i1", "b/i1", "b/i2"]);
+        Render(Pattern("F1=F2,F3").Draw(own, foreign).Keys).ShouldBe(["b/i1", "c/i1", "d/i2"]);
+        Render(Pattern("F1=F2=F3").Draw(own, foreign).Keys).ShouldBe(["b/i1", "c/i1", "d/i1"]);
     }
 
     [Fact]
@@ -110,8 +110,20 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = [Key("a", "i1"), Key("a", "i2")];
         ResourceKey[] foreign = [Key("b", "i2"), Key("c", "i1")];
 
-        Pattern("own=F1=F2").Draw(own, foreign).ShouldBeNull();
-        Render(Pattern("own=F1").Draw(own, foreign)).ShouldBe(["a/i1", "c/i1"]);
+        Pattern("own=F1=F2").Draw(own, foreign).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Render(Pattern("own=F1").Draw(own, foreign).Keys).ShouldBe(["a/i1", "c/i1"]);
+    }
+    [Fact]
+    public void Draw_ThatStopsAtItsChoiceBudget_IsOverBudget_NeitherAbsentNorFound()
+    {
+        ResourceKey[] own = [Key("a", "solo1"), Key("a", "solo2"), Key("a", "i1")];
+        ResourceKey[] foreign = [Key("b", "i1"), Key("b", "only-b")];
+        ResourceKey[] wide = [.. Under("b"), .. Under("c"), .. Under("d")];
+
+        Pattern("own,own").Draw(own, foreign).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Pattern("own,own").Draw(own, foreign, choices: 1).ShouldBe((ReferenceListPattern.DrawOutcome.OverBudget, null));
+        Pattern("F1,F2,F3").Draw(Under("a"), wide).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Found);
+        Pattern("F1,F2,F3").Draw(Under("a"), wide, choices: 3).ShouldBe((ReferenceListPattern.DrawOutcome.OverBudget, null));
     }
     private static string[]? Render(ResourceKey[]? keys) => keys?.Select(k => $"{k.Shard.Value}/{k.Id.Value}").ToArray();
     private static ReferenceListPattern Pattern(string label) => ReferenceListPattern.Servable(4).Single(p => p.ToString() == label);

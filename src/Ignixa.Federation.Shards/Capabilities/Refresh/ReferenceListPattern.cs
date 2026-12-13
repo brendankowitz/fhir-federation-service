@@ -21,6 +21,19 @@ internal sealed record ReferenceListPattern
     // The most choices one draw explores before giving up; an inventory has at most a few dozen referenced Patients.
     private const int SearchBudget = 100_000;
 
+    /// <summary>What a draw established about a shape on one source.</summary>
+    public enum DrawOutcome
+    {
+        /// <summary>A list was drawn.</summary>
+        Found,
+
+        /// <summary>Every candidate was tried and none fits: the referenced Patients cannot supply the shape.</summary>
+        Absent,
+
+        /// <summary>The search stopped at its choice budget before trying every candidate: nothing is proven absent.</summary>
+        OverBudget,
+    }
+
     // Arms sharing a bare id, each a group of owner ranks: 0 the source, k > 0 the kth distinct other owner. Canonical:
     // larger groups first, then by their ranks; within a group, ranks ascending.
     private readonly ImmutableArray<ImmutableArray<int>> _groups;
@@ -65,16 +78,20 @@ internal sealed record ReferenceListPattern
     }
 
     /// <summary>
-    /// Draws one list of this shape from the Patients a source stores references to, or returns <see langword="null"/> when
-    /// they cannot supply it. Every arm is a referenced Patient whose id the source also references under another owner's
+    /// Draws one list of this shape from the Patients a source stores references to, or says they cannot supply it, or that
+    /// the search stopped at its choice budget first. Every arm is a referenced Patient whose id the source also references under another owner's
     /// base; arms of one group share an id and name distinct owners, and arms of different groups have distinct ids. So every
     /// arm has a row of its own, and every arm whose id no other arm shares has an excluded row naming that id under another
     /// base: a backend that ignores the base, drops an arm or merges arms by id returns another set.
     /// </summary>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
-    /// <returns>The keys, in the shape's arm order.</returns>
-    public ResourceKey[]? Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign)
+    /// <returns>The outcome, and the keys in the shape's arm order when one was drawn.</returns>
+    public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign) =>
+        Draw(own, foreign, SearchBudget);
+
+    /// <summary>Draws one list as <see cref="Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
+    internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, int choices)
     {
         // Ids referenced under at least two owners' bases: only their keys have a same-id row under another base.
         HashSet<string> twinned =
@@ -95,8 +112,14 @@ internal sealed record ReferenceListPattern
         var picked = new int[arms.Length];
         var boundOwner = new Dictionary<int, ResourceKey[]>();
         var boundId = new Dictionary<int, string>();
-        int budget = SearchBudget;
-        return Choose(0) ? chosen : null;
+        int budget = choices;
+        if (Choose(0))
+        {
+            return (DrawOutcome.Found, chosen);
+        }
+
+        // A search that ran out may have left candidates untried; only one that ended within its budget tried them all.
+        return (budget > 0 ? DrawOutcome.Absent : DrawOutcome.OverBudget, null);
 
         bool Choose(int arm)
         {

@@ -15,7 +15,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
 /// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
 /// combination is searched. Every source must also store references to Patients enough to draw a list of every base
-/// shape it can be served (<see cref="ReferenceListPattern.Servable"/>), arms sharing an id included, each arm with a row of its own and each arm whose id no other arm shares with a row naming that id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw"/>).</para>
+/// shape it can be served (<see cref="ReferenceListPattern.Servable"/>), arms sharing an id included, each arm with a row of its own and each arm whose id no other arm shares with a row naming that id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey})"/>).</para>
 /// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
@@ -155,44 +155,54 @@ internal sealed class ReferenceWitnessDiscovery(
 
         // Every source is sent lists of up to the certified bound in every shape the registry can serve it, so each
         // shape needs a list whose every arm is a Patient the source stores a reference to, each a distinguishable arm.
-        // A shape no list can be drawn for in an inventory read to its end proves the set absent; in a prefix, the
-        // rest might be unread.
+        // A shape whose search tried every candidate in an inventory read to its end and drew none proves the set absent; in
+        // a prefix the rest might be unread, and a search that stopped at its choice budget proves nothing either way.
         IReadOnlyList<ReferenceListPattern> patterns = ReferenceListPattern.Servable(Shards.Count);
         var lists = new Dictionary<ShardId, IReadOnlyList<(ReferenceListPattern Pattern, ResourceKey[] Keys)>>();
         ShardDescriptor? unlisted = null;
+        bool drawsRanOut = false;
         foreach (ShardDescriptor shard in Shards)
         {
             (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
             var drawn = new List<(ReferenceListPattern Pattern, ResourceKey[] Keys)>(patterns.Count);
-            ReferenceListPattern? missing = null;
+            ReferenceListPattern? absentShape = null;
+            bool undrawn = false;
             foreach (ReferenceListPattern pattern in patterns)
             {
-                if (pattern.Draw(own, foreign) is { } keys)
+                switch (pattern.Draw(own, foreign))
                 {
-                    drawn.Add((pattern, keys));
-                }
-                else
-                {
-                    missing ??= pattern;
+                    case (ReferenceListPattern.DrawOutcome.Found, { } keys):
+                        drawn.Add((pattern, keys));
+                        break;
+                    case (ReferenceListPattern.DrawOutcome.Absent, _):
+                        absentShape ??= pattern;
+                        undrawn = true;
+                        break;
+                    default:
+                        drawsRanOut = true;
+                        undrawn = true;
+                        break;
                 }
             }
 
-            if (missing is null)
+            if (absentShape is not null && Conclusive(shard))
             {
-                lists[shard.Id] = drawn;
+                return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"));
             }
-            else if (Conclusive(shard))
-            {
-                return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {missing}"));
-            }
-            else
+
+            if (undrawn)
             {
                 unlisted ??= shard;
             }
+            else
+            {
+                lists[shard.Id] = drawn;
+            }
         }
 
-        // Nothing proven absent, but no complete witness set within the bound either: the Patient view, reported as truncated.
-        bool codesRanOut = codes.Values.Any(search => search.Outcome == CodeOutcome.OverBudget);
+        // Nothing proven absent, but no complete witness set within the bound either: the Patient view, reported as truncated,
+        // and as the budget running out when a code or list search stopped at its own.
+        bool codesRanOut = drawsRanOut || codes.Values.Any(search => search.Outcome == CodeOutcome.OverBudget);
         if (unresolved.FirstOrDefault() is { A: { } openA, B: { } openB })
         {
             return new Settled(NotWithinBound(openA, openB, partial: true, codesRanOut));
