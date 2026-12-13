@@ -31,6 +31,10 @@ internal sealed class ReferenceWitnessDiscovery(
     CancellationToken caller,
     CancellationToken token)
 {
+    // Every witness set needs the shared Patient and a further Patient on each owner, which the forward chain's name probe
+    // must leave out.
+    private const int MinimumPatients = 2;
+
     private bool _ranOut;
 
     // Every owner, in the run's one canonical order.
@@ -59,6 +63,14 @@ internal sealed class ReferenceWitnessDiscovery(
         if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0 && PatientsComplete(pair.A) && PatientsComplete(pair.B)) is { A: { } lonelyA, B: { } lonelyB })
         {
             return new Settled(new ReferenceCertificationOutcome.NoWitnesses(lonelyA, lonelyB, "shared-patient"));
+        }
+
+        // An owner whose completed Patient inventory holds no Patient beside the shared one proves absence from the Patient
+        // inventories alone: settled before any Observation is read, so no Observation failure can turn it cold. The
+        // catalog's replay probe needs two Patients too, but it is a separate, earlier read.
+        if (Shards.FirstOrDefault(shard => PatientsComplete(shard) && inventory.Patients[shard.Id].Rows.Count < MinimumPatients) is { } small)
+        {
+            return new Settled(new ReferenceCertificationOutcome.NoWitnesses(small, PeerOf(small, collisions), "other-patient"));
         }
 
         // A pair whose Patient prefixes share no id cannot be witnessed within the bound; no Observation is read for it.

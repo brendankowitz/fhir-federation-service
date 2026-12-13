@@ -253,6 +253,24 @@ public sealed class PrototypeReferenceCommitTests
         rig.Logs.Entries.ShouldNotContain(e => e.Message.Contains("reference", StringComparison.OrdinalIgnoreCase), logs);
     }
     /// <summary>
+    /// East's replay probe sees two Patients, so the Patient view is admissible, but its Patient inventory, read later and to
+    /// its end, holds only the shared one. The forward chain's witness needs a further Patient, so the witness set is proven
+    /// absent from the Patient inventories alone, before any Observation is read: the Patient view, logged as information.
+    /// </summary>
+    [Fact]
+    public async Task ACompletedInventoryWithOnlyTheSharedPatient_SettlesThePatientView_BeforeAnyObservationIo()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.East.UnsortedPatientSearchShowsOnlyTheSharedPatient = true);
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing other-patient", customMessage: logs);
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests)
+            .ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), logs);
+    }
+    /// <summary>
     /// West's Patient inventory runs into the byte budget: nothing read proves the witnesses absent, so the Patient view is kept
     /// with a warning that no witness set was found before the probe budget ran out.
     /// </summary>
