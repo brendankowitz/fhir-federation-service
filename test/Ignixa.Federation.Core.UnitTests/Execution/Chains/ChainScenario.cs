@@ -164,7 +164,8 @@ internal static class ChainScenario
                 ReferenceSearchForms.CanonicalAbsolute,
                 registry.Version,
                 Shapes,
-                maxReferenceAlternatives: maxAlternatives)
+                null,
+                maxAlternatives)
             : new(
                 path,
                 ReferencePathOperations.NativeForward | ReferencePathOperations.DistributedForward | ReferencePathOperations.IncludeExtraction,
@@ -172,5 +173,6 @@ internal static class ChainScenario
                 ReferenceSearchForms.CanonicalAbsolute | ReferenceSearchForms.LinkBaseAliases,
                 registry.Version,
                 Shapes,
-                maxReferenceAlternatives: maxAlternatives);
+                null,
+                maxAlternatives);
 }

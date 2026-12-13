@@ -30,6 +30,31 @@ public sealed record ReferencePathCertification
 
     private const ReferenceSearchForms DefinedForms = ReferenceSearchForms.Relative | ReferenceSearchForms.CanonicalAbsolute | ReferenceSearchForms.LinkBaseAliases;
 
+    /// <summary>Initializes a new instance of the <see cref="ReferencePathCertification"/> class without an alternatives bound.</summary>
+    /// <param name="path">The path proven.</param>
+    /// <param name="operations">The operations proven; at least one, and only defined flags.</param>
+    /// <param name="ownSideForms">The forms emitted for keys on the queried shard itself.</param>
+    /// <param name="foreignForms">The forms emitted for keys on other shards.</param>
+    /// <param name="coveredRegistryVersion">The registry version the emitted forms were proven against.</param>
+    /// <param name="forwardSearchShapes">Allowed primary search shapes for a distributed forward rewrite.</param>
+    /// <param name="revIncludeSearchShape">The standalone source search proven for a reverse include search.</param>
+    /// <remarks>
+    /// Kept so binaries built against this seven-argument form keep working; it is the eight-argument constructor with
+    /// <c>maxReferenceAlternatives</c> <see langword="null"/>, lists of any length.
+    /// </remarks>
+    /// <exception cref="ArgumentException">The operations, forms, coverage or shapes are undefined or inconsistent.</exception>
+    public ReferencePathCertification(
+        ReferencePath path,
+        ReferencePathOperations operations,
+        ReferenceSearchForms ownSideForms,
+        ReferenceSearchForms foreignForms,
+        string? coveredRegistryVersion = null,
+        IEnumerable<string>? forwardSearchShapes = null,
+        string? revIncludeSearchShape = null)
+        : this(path, operations, ownSideForms, foreignForms, coveredRegistryVersion, forwardSearchShapes, revIncludeSearchShape, maxReferenceAlternatives: null)
+    {
+    }
+
     /// <summary>Initializes a new instance of the <see cref="ReferencePathCertification"/> class.</summary>
     /// <param name="path">The path proven.</param>
     /// <param name="operations">The operations proven; at least one, and only defined flags.</param>
@@ -69,15 +94,16 @@ public sealed record ReferencePathCertification
     /// reference, and then positive.
     /// </param>
     /// <exception cref="ArgumentException">The operations, forms, coverage, shapes or alternatives bound are undefined or inconsistent.</exception>
+    /// <remarks>Every argument is positional, so a call with fewer binds the seven-argument constructor unambiguously.</remarks>
     public ReferencePathCertification(
         ReferencePath path,
         ReferencePathOperations operations,
         ReferenceSearchForms ownSideForms,
         ReferenceSearchForms foreignForms,
-        string? coveredRegistryVersion = null,
-        IEnumerable<string>? forwardSearchShapes = null,
-        string? revIncludeSearchShape = null,
-        int? maxReferenceAlternatives = null)
+        string? coveredRegistryVersion,
+        IEnumerable<string>? forwardSearchShapes,
+        string? revIncludeSearchShape,
+        int? maxReferenceAlternatives)
     {
         ArgumentNullException.ThrowIfNull(path);
         if (operations == ReferencePathOperations.None || (operations & ~DefinedOperations) != 0)

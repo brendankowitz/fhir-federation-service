@@ -220,6 +220,8 @@ public sealed class ReferencePathCertificationTests
             ReferenceSearchForms.CanonicalAbsolute,
             ReferenceSearchForms.CanonicalAbsolute,
             Covered,
+            null,
+            null,
             maxReferenceAlternatives: 3).MaxReferenceAlternatives.ShouldBe(3);
     }
 
@@ -234,6 +236,8 @@ public sealed class ReferencePathCertificationTests
             ReferenceSearchForms.CanonicalAbsolute,
             ReferenceSearchForms.CanonicalAbsolute,
             Covered,
+            null,
+            null,
             maxReferenceAlternatives: bound)).ParamName.ShouldBe("maxReferenceAlternatives");
     }
 
@@ -245,6 +249,26 @@ public sealed class ReferencePathCertificationTests
             ReferencePathOperations.IncludeExtraction,
             ReferenceSearchForms.None,
             ReferenceSearchForms.None,
+            null,
+            null,
+            null,
             maxReferenceAlternatives: 3)).ParamName.ShouldBe("maxReferenceAlternatives");
+    }
+
+    // Binaries built against the seven-argument constructor keep binding to it.
+    [Fact]
+    public void TheSevenArgumentConstructor_IsKept()
+    {
+        typeof(ReferencePathCertification).GetConstructor(
+        [
+            typeof(ReferencePath), typeof(ReferencePathOperations), typeof(ReferenceSearchForms), typeof(ReferenceSearchForms),
+            typeof(string), typeof(IEnumerable<string>), typeof(string),
+        ]).ShouldNotBeNull();
+        new ReferencePathCertification(
+            ObservationSubjectPatient,
+            ReferencePathOperations.RevIncludeSearch,
+            ReferenceSearchForms.CanonicalAbsolute,
+            ReferenceSearchForms.CanonicalAbsolute,
+            Covered).MaxReferenceAlternatives.ShouldBeNull();
     }
 }
