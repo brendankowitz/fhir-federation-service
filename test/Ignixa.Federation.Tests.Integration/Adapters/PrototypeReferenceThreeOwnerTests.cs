@@ -270,6 +270,96 @@ public sealed class PrototypeReferenceThreeOwnerTests
         (admission?.ReadableResourceTypes.Length ?? 0).ShouldBeLessThan(2, rig.AllLogs());
     }
 
+    /// <summary>
+    /// Each pair of owners collides on its own Patient id: east and west on aw, east and north on en, west and north on wn,
+    /// and every owner stores every one of them under every base. North stores east's aw only in a versioned absolute
+    /// spelling. The classifier reads it as east's Patient, so every base is covered semantically, but the lookup the served
+    /// revinclude sends north for east's and west's aw names the unversioned URL, which no row on north stores: that arm has
+    /// no exact positive there, and east and west share no other id. The witness set is incomplete: the Patient view is
+    /// kept, and the reference view is never certified.
+    /// </summary>
+    [Fact]
+    public async Task AThirdOwnerWithOnlyAVersionedSpellingOfAnArm_KeepsThePatientView()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(r =>
+        {
+            WitnessOwner east = r.World.East;
+            WitnessOwner west = r.World.West;
+            WitnessOwner north = r.North;
+            (string Id, string Family, WitnessOwner[] Holders)[] pairs =
+                [("aw", "Aw", [east, west]), ("en", "En", [east, north]), ("wn", "Wn", [west, north])];
+            foreach (WitnessOwner owner in r.All)
+            {
+                owner.Patients.Clear();
+                owner.Observations.Clear();
+            }
+
+            foreach ((string id, string family, WitnessOwner[] holders) in pairs)
+            {
+                foreach (WitnessOwner holder in holders)
+                {
+                    holder.AddPatient(id, family, "G");
+                }
+
+                foreach (WitnessOwner owner in r.All)
+                {
+                    owner.AddObservation($"{owner.Name}-{id}-rel", $"Patient/{id}", $"c-{owner.Name}-{id}-rel");
+                    foreach (WitnessOwner named in r.All)
+                    {
+                        owner.AddObservation($"{owner.Name}-{id}-{named.Name}", $"{named.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{id}-{named.Name}");
+                    }
+                }
+            }
+
+            int at = north.Observations.FindIndex(o => o.Id == "north-aw-east");
+            north.Observations[at] = north.Observations[at] with { Subject = $"{east.BaseUrl}/Patient/aw/_history/1" };
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(1, rig.AllLogs());
+        rig.AllLogs().ShouldContain("shard north (n3x9) has no complete witness set against shard east (k7q2); missing third-party-foreign-absolute", customMessage: rig.AllLogs());
+    }
+
+    /// <summary>The same three pair ids with every spelling exact: the reference view is certified, so the case above is decided by the versioned spelling alone.</summary>
+    [Fact]
+    public async Task ThreePairsWithTheirOwnIds_AndEverySpellingExact_AreCertified()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(r =>
+        {
+            WitnessOwner east = r.World.East;
+            WitnessOwner west = r.World.West;
+            WitnessOwner north = r.North;
+            (string Id, string Family, WitnessOwner[] Holders)[] pairs =
+                [("aw", "Aw", [east, west]), ("en", "En", [east, north]), ("wn", "Wn", [west, north])];
+            foreach (WitnessOwner owner in r.All)
+            {
+                owner.Patients.Clear();
+                owner.Observations.Clear();
+            }
+
+            foreach ((string id, string family, WitnessOwner[] holders) in pairs)
+            {
+                foreach (WitnessOwner holder in holders)
+                {
+                    holder.AddPatient(id, family, "G");
+                }
+
+                foreach (WitnessOwner owner in r.All)
+                {
+                    owner.AddObservation($"{owner.Name}-{id}-rel", $"Patient/{id}", $"c-{owner.Name}-{id}-rel");
+                    foreach (WitnessOwner named in r.All)
+                    {
+                        owner.AddObservation($"{owner.Name}-{id}-{named.Name}", $"{named.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{id}-{named.Name}");
+                    }
+                }
+            }
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(2, rig.AllLogs());
+    }
     public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff", "forward primaries" };
 
     /// <summary>

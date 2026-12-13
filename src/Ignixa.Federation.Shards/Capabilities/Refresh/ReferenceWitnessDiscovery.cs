@@ -105,29 +105,38 @@ internal sealed class ReferenceWitnessDiscovery(
                 {
                     // The pair's lookups (one key, the other, both) are sent to every owner, and each is held to the same
                     // invariant as every list: every owner must store the id under every base a lookup leaves out, so in
-                    // practice under every registered base. Every owner missing one is weighed: one read to its end proves the
-                    // set absent whatever the registry lists before it.
+                    // practice under every registered base. On an owner outside the pair each key is an arm whose positive
+                    // must also be stored in the exact unversioned absolute spelling the lookup sends, as on the pair owners
+                    // themselves: a semantically equal versioned spelling is not a row the lookup can match. Every owner
+                    // missing one is weighed: one read to its end proves the set absent whatever the registry lists before it.
                     ResourceId parsed = ResourceId.Parse(id);
                     ResourceKey[] pairKeys = [Key(a, PatientType, parsed), Key(b, PatientType, parsed)];
-                    ShardDescriptor[] uncontrolled =
+                    ShardDescriptor[] unwitnessed =
                     [
-                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsWitnessed([key], Registered, inventory.Referenced(source)))),
+                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsWitnessed([key], Registered, inventory.Referenced(source)))
+                            || (source != a && source != b && !pairKeys.All(key => StoresExactly(source, key)))),
                     ];
-                    if (uncontrolled.Length == 0)
+                    if (unwitnessed.Length == 0)
                     {
                         found = (ca, cb);
                         break;
                     }
 
-                    if (uncontrolled.FirstOrDefault(Conclusive) is { } proven)
+                    if (unwitnessed.FirstOrDefault(Conclusive) is { } proven)
                     {
-                        // Named against the first owner whose base the id is missing under on it, or the pair's other owner
-                        // when that is its own base.
+                        // Named against the pair owner whose exact spelling is missing, or the first owner whose base the id is
+                        // missing under on it, or the pair's other owner when that is its own base.
                         IReadOnlySet<ResourceKey> stored = inventory.Referenced(proven);
-                        ShardDescriptor unnamed = Shards.First(owner => !stored.Contains(Key(owner, PatientType, parsed)));
-                        incomplete ??= (proven, unnamed != proven ? unnamed : proven == a ? b : a, "same-id-control");
-                    }
-                    else
+                        if (proven != a && proven != b && pairKeys.FirstOrDefault(key => !StoresExactly(proven, key)) is { } inexact)
+                        {
+                            incomplete ??= (proven, inexact.Shard == a.Id ? a : b, "third-party-foreign-absolute");
+                        }
+                        else
+                        {
+                            ShardDescriptor unnamed = Shards.First(owner => !stored.Contains(Key(owner, PatientType, parsed)));
+                            incomplete ??= (proven, unnamed != proven ? unnamed : proven == a ? b : a, "same-id-control");
+                        }
+                    }                    else
                     {
                         undecided = true;
                     }
@@ -318,6 +327,9 @@ internal sealed class ReferenceWitnessDiscovery(
         }
     }
 
+    // Whether source stores a row whose subject is exactly key's unversioned absolute URL, the spelling a lookup sends.
+    private bool StoresExactly(ShardDescriptor source, ResourceKey key) =>
+        inventory.Observations[source.Id].Rows.Any(row => row.Subject == Registry.FullUrl(key));
     // The witness set on owner around a Patient id the other owner also holds, or the first kind of witness the bounded
     // inventory does not supply.
     private (ReferenceWitness? Witness, string? Missing) FindCandidate(ShardDescriptor owner, ShardDescriptor other, string id)
