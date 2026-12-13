@@ -16,8 +16,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// </summary>
 public sealed class PrototypeCatalogReferencePathTests
 {
-    private static readonly string[] EastObservations = ["e-rel", "e-own", "e-for", "e-ctl"];
-    private static readonly string[] WestObservations = ["w-rel", "w-own", "w-for", "w-ctl"];
+    private static readonly string[] EastObservations = ["e-rel", "e-own", "e-for", "e-ctl", "e-own3", "e-for2", "e-for3"];
+    private static readonly string[] WestObservations = ["w-rel", "w-own", "w-for", "w-ctl", "w-own3", "w-for2", "w-for3"];
 
     private static readonly string[] ReferencePathSearchTargets =
     [
@@ -250,7 +250,7 @@ public sealed class PrototypeCatalogReferencePathTests
                 .. WestObservations.Select(id => $"{west}/Observation/{id}")],
             ignoreOrder: true);
         entries.Where(e => e.Mode == "include").Select(e => e.FullUrl).Distinct().ShouldBe(
-            [$"{east}/Patient/shared", $"{west}/Patient/shared", $"{east}/Patient/ep2", $"{west}/Patient/wp2"],
+            [$"{east}/Patient/shared", $"{west}/Patient/shared", $"{east}/Patient/ep2", $"{west}/Patient/wp2", $"{east}/Patient/ep3", $"{west}/Patient/wp3"],
             ignoreOrder: true);
         entries.ShouldAllBe(e => e.Mode == "match" || e.Mode == "include");
     }
@@ -416,6 +416,60 @@ public sealed class PrototypeCatalogReferencePathTests
         fallback.Message.ShouldContain($"no witness set found before the probe budget ran out (truncated); shard {owner} ({Alias(owner)}) against shard {other} ({Alias(other)}); partial witnesses seen: yes");
         logs.Entries.ShouldNotContain(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, ReferencePathSearchTargets[0]);
+    }
+
+    /// <summary>
+    /// The stock catalog certifies reference lists of at most three alternatives: a revinclude page of three Patients is served,
+    /// one of four is refused with 400 too-costly before any source lookup is sent, never split or truncated.
+    /// </summary>
+    [Fact]
+    public async Task RevInclude_OnAPageOfMoreThanThreeMatches_IsTooCostly_WhileThreeAreServed()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await StartAdmittedAsync(rig);
+
+        SearchResult three = await host.GetAsync("/Patient?_revinclude=Observation:subject&_count=3", host.Token());
+        int eastBefore = rig.Owners.East.Requests.Count;
+        int westBefore = rig.Owners.West.Requests.Count;
+        SearchResult four = await host.GetAsync("/Patient?_revinclude=Observation:subject&_count=4", host.Token());
+
+        three.StatusCode.ShouldBe(HttpStatusCode.OK);
+        four.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        four.IssueCode.ShouldBe("too-costly");
+        rig.Owners.East.Requests.Skip(eastBefore).Concat(rig.Owners.West.Requests.Skip(westBefore))
+            .ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), "no source lookup was sent for the refused page");
+    }
+
+    /// <summary>
+    /// A distributed forward chain whose witnesses would put more than three alternatives in an owner's list is refused with
+    /// 400 too-costly before any primary is sent; three witnesses are served.
+    /// </summary>
+    [Fact]
+    public async Task ForwardChain_WithMoreThanThreeWitnesses_IsTooCostly_WhileThreeAreServed()
+    {
+        await using var rig = new CatalogBackendRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        for (int i = 0; i < 4; i++)
+        {
+            world.East.AddPatient($"quad-{i}", "Quad", "Q");
+        }
+
+        world.East.AddPatient("trio-0", "Trio", "T");
+        world.East.AddPatient("trio-1", "Trio", "T");
+        world.West.AddPatient("trio-2", "Trio", "T");
+        using SearchHost host = await StartAdmittedAsync(rig);
+
+        SearchResult three = await host.GetAsync("/Observation?subject:Patient.name=Trio", host.Token());
+        int eastBefore = rig.Owners.East.Requests.Count;
+        int westBefore = rig.Owners.West.Requests.Count;
+        SearchResult four = await host.GetAsync("/Observation?subject:Patient.name=Quad", host.Token());
+
+        three.StatusCode.ShouldBe(HttpStatusCode.OK);
+        four.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        four.IssueCode.ShouldBe("too-costly");
+        rig.Owners.East.Requests.Skip(eastBefore).Concat(rig.Owners.West.Requests.Skip(westBefore))
+            .ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), "no primary was sent for the refused chain");
     }
 
     [Fact]

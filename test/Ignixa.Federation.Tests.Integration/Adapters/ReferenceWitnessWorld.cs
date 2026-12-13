@@ -56,6 +56,7 @@ internal sealed class ReferenceWitnessWorld
         ("own absolute leaks a foreign spelling", "ReferenceLookup", "west", "east"),
         ("own absolute misses the relative spelling", "ReferenceLookup", "east", "west"),
         ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
+        ("reference OR drops the third arm of a triple", "ReferenceLookup", "west", "east"),
         ("lookup returns a changed subject at the same version", "ReferenceLookup", "west", "east"),
         ("lookup returns a newer version with the same subject", "ReferenceLookup", "west", "east"),
         ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
@@ -119,6 +120,9 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "reference OR drops an arm":
                 West.DropsLaterReferenceArms = true;
+                break;
+            case "reference OR drops the third arm of a triple":
+                West.DropsThirdReferenceArm = true;
                 break;
             case "lookup returns a changed subject at the same version":
                 West.ChangesLookupSubjects = true;
@@ -223,6 +227,12 @@ internal sealed class ReferenceWitnessWorld
         owner.AddObservation($"{prefix}-own", $"{owner.BaseUrl}/Patient/{SharedId}", $"c-{prefix}-own");
         owner.AddObservation($"{prefix}-for", $"{other.BaseUrl}/Patient/{SharedId}", $"c-{prefix}-for");
         owner.AddObservation($"{prefix}-ctl", $"Patient/{owner.Patients[1].Id}", $"c-{prefix}-ctl");
+
+        // A third own Patient and two more of the other owner's, each referenced here, so every source can be sent an
+        // own-only, a mixed and an all-foreign list of three whose every arm has a row of its own.
+        owner.AddObservation($"{prefix}-own3", $"Patient/{owner.Patients[2].Id}", $"c-{prefix}-own3");
+        owner.AddObservation($"{prefix}-for2", $"{other.BaseUrl}/Patient/{other.Patients[1].Id}", $"c-{prefix}-for2");
+        owner.AddObservation($"{prefix}-for3", $"{other.BaseUrl}/Patient/{other.Patients[2].Id}", $"c-{prefix}-for3");
     }
 }
 
@@ -276,6 +286,12 @@ internal sealed class WitnessOwner
     /// alternative only, while any list with an own-side alternative is answered in full.
     /// </summary>
     public bool DropsLaterArmsWhenAllForeign { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list of three or more alternatives is answered for its first two only, while
+    /// singleton and pair lists are answered in full.
+    /// </summary>
+    public bool DropsThirdReferenceArm { get; set; }
 
     /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterCodeArms { get; set; }
@@ -530,11 +546,14 @@ internal sealed class WitnessOwner
         List<string> alternatives = Alternatives(value);
         bool allForeign = alternatives.All(a => a.Contains("://", StringComparison.Ordinal) && !a.StartsWith(BaseUrl + "/", StringComparison.Ordinal));
         bool dropsReferenceArms = DropsLaterReferenceArms || (DropsLaterArmsWhenAllForeign && allForeign);
+        IEnumerable<string> answered = dropsReferenceArms ? alternatives.Take(1)
+            : DropsThirdReferenceArm ? alternatives.Take(2)
+            : alternatives;
         return key switch
         {
             "_id" => alternatives.Contains(observation.Id),
             "code" => (DropsLaterCodeArms ? alternatives.Take(1) : alternatives).Any(observation.Codes.Contains),
-            _ => (dropsReferenceArms ? alternatives.Take(1) : alternatives).Any(searched => SubjectMatches(observation.Subject, searched)),
+            _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)),
         };
     }
 

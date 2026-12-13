@@ -50,7 +50,7 @@ public sealed class PrototypeReferenceAdmissionTests
         ReferenceWitnessWorld world = Witnesses(rig);
         // East's first cross-owner witness shares its id with a west Observation, so it cannot be a unique _has terminal.
         world.West.AddObservation("e-for", null, "c-w-clash");
-        world.East.AddObservation("e-for2", $"{rig.West.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", "c-e-for2");
+        world.East.AddObservation("e-for-late", $"{rig.West.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", "c-e-for-late");
         await rig.StartAsync();
 
         PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
@@ -106,6 +106,23 @@ public sealed class PrototypeReferenceAdmissionTests
         PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
 
         admission.ReadableResourceTypes.ShouldContain(Observation);
+    }
+
+    /// <summary>
+    /// West honours singleton and pair lookups but ignores the third arm of any longer list. A served revinclude page of three
+    /// matches would silently miss includes on west, so the admission must not certify: every source is sent lists of three.
+    /// </summary>
+    [Fact]
+    public async Task ASourceThatIgnoresTheThirdArmOfATriple_IsNotCertified()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.West.DropsThirdReferenceArm = true;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        admission.ShouldBeNull($"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
     }
 
     [Fact]

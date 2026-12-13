@@ -16,6 +16,12 @@ internal static class ReferencePathTerms
     public const string IncludeUntyped = "Observation:subject";
     public const string RevInclude = "Observation:subject";
 
+    /// <summary>
+    /// The longest reference OR list the certification proves on every source, arm by arm, and so the bound it certifies:
+    /// a served revinclude page or forward chain that would send a longer list is refused as too costly.
+    /// </summary>
+    public const int MaxReferenceAlternatives = 3;
+
     public static readonly ResourceType PatientType = ResourceType.Parse("Patient");
     public static readonly ResourceType ObservationType = ResourceType.Parse("Observation");
     public static readonly FrozenSet<ResourceType> Readable = FrozenSet.Create(PatientType, ObservationType);

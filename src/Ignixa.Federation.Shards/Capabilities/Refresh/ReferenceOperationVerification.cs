@@ -18,7 +18,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <summary>
 /// Verifies a complete witness set against the view a reference certification run would publish: the Observation strict and
 /// replay probes on every owner, then per pair the token OR lists, the reference lookups, include, forward chain, reverse
-/// chain and count dialect. Any failure refuses the whole admission.
+/// chain and count dialect, and finally on every source every reference list of one to
+/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> keys, own-only, mixed and all-foreign, the certified bound. Any
+/// failure refuses the whole admission.
 /// </summary>
 /// <remarks>
 /// <para><b>Expected results.</b> What a lookup must return is derived from the complete inventory, never from a subject
@@ -113,8 +115,65 @@ internal sealed class ReferenceOperationVerification
             }
         }
 
+        foreach (ShardDescriptor shard in Shards)
+        {
+            if (!await ReferenceListsAsync(shard, witnesses.Lists[shard.Id], witnesses.Partners[shard.Id]).ConfigureAwait(false))
+            {
+                return _step.Refuse();
+            }
+        }
+
         _token.ThrowIfCancellationRequested();
         return new ReferenceCertificationOutcome.Certified(_view, witnesses.Partners);
+    }
+
+    // Every list of one to MaxReferenceAlternatives keys the source is verified with, own-only, mixed and all-foreign, as the
+    // two served builders spell it for that source: the revinclude source lookup and the distributed forward primary, rebuilt
+    // through replay from the list alone. Each distinct request is sent once and must return exactly the inventoried rows whose
+    // stored subject names one of the list's keys; every arm has a row of its own, so an ignored arm returns another set.
+    private async Task<bool> ReferenceListsAsync(ShardDescriptor source, ReferenceListWitness lists, ShardDescriptor partner)
+    {
+        _step.Enter(ReferenceProbe.ReferenceLookup, source, partner);
+        QueryPlan revInclude = TryPlan(_planner, PatientType, $"_revinclude={RevInclude}")
+            ?? throw new InvalidOperationException("The certified revinclude no longer plans on its own view.");
+        PlannedOccurrence occurrence = revInclude.Occurrences.Single(o => o.Kind == OccurrenceKind.RevInclude);
+        QueryPlan forward = TryPlan(_planner, ObservationType, "subject:Patient.name=probe")
+            ?? throw new InvalidOperationException("The certified forward chain no longer plans on its own view.");
+        PlannedOccurrence chain = forward.Occurrences.Single(o => o.ReplacementKey is not null);
+        foreach (ResourceKey[] keys in lists.Lists())
+        {
+            ShardSearchRequest lookup = RevIncludeQueryCompiler.Compile(revInclude, occurrence, keys, [source.Id], 1, _router.FitsSearchRequest).Single();
+            if (ForwardPrimary(forward, chain, keys, source) is not { } primary)
+            {
+                return false;
+            }
+
+            List<ReferenceRow> expected = _inventory.Expected(source, keys);
+            if (!Matches(await _client.ExhaustAsync(lookup, _token).ConfigureAwait(false), expected))
+            {
+                return false;
+            }
+
+            if (!primary.Parameters.SequenceEqual(lookup.Parameters)
+                && !Matches(await _client.ExhaustAsync(primary, _token).ConfigureAwait(false), expected))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The distributed forward primary the gateway would send source for a chain whose witnesses are keys: rebuilt through the
+    // replay path, which shares its builder with initial resolution, from frozen streams carrying the keys' canonical spelling.
+    private ShardSearchRequest? ForwardPrimary(QueryPlan plan, PlannedOccurrence chain, ResourceKey[] keys, ShardDescriptor source)
+    {
+        string list = string.Join(',', keys.Select(key => Escape(Registry.FullUrl(key))));
+        IReadOnlyList<ParameterOccurrence> parameters = plan.BuildBackendParameters(new Dictionary<int, string> { [chain.Occurrence.Ordinal] = list });
+        ShardSearchRequest[] frozen = [.. Shards.Select(shard => new ShardSearchRequest(shard.Id, plan.Type, parameters, plan.PageSize!.Value, ShardSearchMethod.Get))];
+        return ForwardChainReplay.TryRebuild(plan, frozen, new LimitOptions().MaxChainKeys, _router.FitsSearchRequest, out IReadOnlyList<ShardSearchRequest>? streams)
+            ? streams.Single(stream => stream.Shard == source.Id)
+            : null;
     }
 
     // The owner a step on queried is reported against: the other pair owner, or the pair's first owner for an owner outside it.

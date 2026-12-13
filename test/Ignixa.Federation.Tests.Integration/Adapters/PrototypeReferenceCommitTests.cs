@@ -311,6 +311,28 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// A source that stores references to fewer than three of another owner's Patients, or of its own, cannot be verified with
+    /// lists of three: the witness set is incomplete, so the Patient view is kept with the missing list named.
+    /// </summary>
+    [Theory]
+    [InlineData("e-for3", "shard east (k7q2) has no complete witness set against shard west (p5w8); missing foreign-reference-list")]
+    [InlineData("w-own3", "shard west (p5w8) has no complete witness set against shard east (k7q2); missing own-reference-list")]
+    public async Task ASourceWithoutThreeDistinguishableArms_KeepsThePatientView(string removed, string logged)
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Observations.RemoveAll(o => o.Id == removed);
+            world.West.Observations.RemoveAll(o => o.Id == removed);
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain(logged, customMessage: logs);
+    }
+
+    /// <summary>
     /// West's first Observation cannot be decoded and its inventory then exhausts the byte budget: the row is checked as it
     /// arrives, so the contract failure refuses the run rather than being discarded with the unfinished read.
     /// </summary>

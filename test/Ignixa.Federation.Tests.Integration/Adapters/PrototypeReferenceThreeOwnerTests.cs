@@ -162,6 +162,13 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 }
 
                 owner.AddObservation($"{owner.Name}-ctl", $"Patient/{owner.Name}-p2", $"c-{owner.Name}-ctl");
+
+                // A third own Patient and another Patient of each other owner, so every source has lists of three to verify.
+                owner.AddObservation($"{owner.Name}-own3", $"Patient/{owner.Name}-p3", $"c-{owner.Name}-own3");
+                foreach (WitnessOwner other in all.Where(other => other != owner))
+                {
+                    owner.AddObservation($"{owner.Name}-for-{other.Name}-p2", $"{other.BaseUrl}/Patient/{other.Name}-p2", $"c-{owner.Name}-for-{other.Name}-p2");
+                }
             }
         }
 

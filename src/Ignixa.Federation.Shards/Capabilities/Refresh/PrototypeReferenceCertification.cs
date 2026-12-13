@@ -182,7 +182,8 @@ internal static class PrototypeReferenceCertification
             ReferenceSearchForms.CanonicalAbsolute,
             start.RegistryVersion,
             [Shape],
-            Shape);
+            Shape,
+            MaxReferenceAlternatives);
         var certification = new SearchCertification(
             new Dictionary<SearchParamType, IReadOnlyCollection<string>>(),
             [],

@@ -14,7 +14,8 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// codes each carried by a row without the other plus a row with neither, two further Patients, a named shared Patient, and a
 /// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
 /// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
-/// combination is searched.</para>
+/// combination is searched. Every source must also store references to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/>
+/// of its own Patients and as many of other owners', so each list it is verified with has a row per arm.</para>
 /// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
@@ -149,6 +150,31 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(new ReferenceCertificationOutcome.NoWitnesses(absent, PeerOf(absent, collisions), "distinct-codes"));
         }
 
+        // Every source is sent lists of up to the certified bound, own-only, mixed and all-foreign, so each needs that many own
+        // and that many foreign Patients it stores references to, each a distinguishable arm. Too few in an inventory read to
+        // its end proves the set absent; in a prefix, the rest might be unread.
+        var lists = new Dictionary<ShardId, ReferenceListWitness>();
+        ShardDescriptor? unlisted = null;
+        foreach (ShardDescriptor shard in Shards)
+        {
+            (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
+            string? missing = own.Length < MaxReferenceAlternatives ? "own-reference-list"
+                : foreign.Length < MaxReferenceAlternatives ? "foreign-reference-list"
+                : null;
+            if (missing is null)
+            {
+                lists[shard.Id] = new ReferenceListWitness(own[..MaxReferenceAlternatives], foreign[..MaxReferenceAlternatives]);
+            }
+            else if (Conclusive(shard))
+            {
+                return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), missing));
+            }
+            else
+            {
+                unlisted ??= shard;
+            }
+        }
+
         // Nothing proven absent, but no complete witness set within the bound either: the Patient view, reported as truncated.
         bool codesRanOut = codes.Values.Any(search => search.Outcome == CodeOutcome.OverBudget);
         if (unresolved.FirstOrDefault() is { A: { } openA, B: { } openB })
@@ -161,6 +187,11 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(NotWithinBound(uncoded, PeerOf(uncoded, collisions), partial: true, codesRanOut));
         }
 
+        if (unlisted is not null)
+        {
+            return new Settled(NotWithinBound(unlisted, PeerOf(unlisted, collisions), partial: true, codesRanOut));
+        }
+
         List<(ReferenceWitness A, ReferenceWitness B)> witnesses =
             [.. candidates.Select(pair => (pair.A.Complete(codes[pair.A.Owner.Id].Pair), pair.B.Complete(codes[pair.B.Owner.Id].Pair)))];
         Dictionary<ShardId, ShardDescriptor> partners = [];
@@ -170,7 +201,24 @@ internal sealed class ReferenceWitnessDiscovery(
             partners.TryAdd(b.Owner.Id, a.Owner);
         }
 
-        return new Found(new ReferenceWitnessSet(witnesses, partners));
+        return new Found(new ReferenceWitnessSet(witnesses, partners, lists));
+    }
+
+    // The distinct Patients shard's inventoried rows name, as the gateway's classifier reads them, split into the shard's own
+    // and other owners', each in canonical order: owner registry ordinal, then id.
+    private (ResourceKey[] Own, ResourceKey[] Foreign) Referenced(ShardDescriptor shard)
+    {
+        ResourceKey[] named =
+        [
+            .. inventory.Observations[shard.Id].Rows
+                .Select(row => inventory.Meaning(shard, row))
+                .Where(meant => meant is { Ambiguous: false, Key: not null })
+                .Select(meant => meant.Key!)
+                .Distinct()
+                .OrderBy(key => Shards.Single(s => s.Id == key.Shard).Ordinal)
+                .ThenBy(key => key.Id.Value, StringComparer.Ordinal),
+        ];
+        return ([.. named.Where(key => key.Shard == shard.Id)], [.. named.Where(key => key.Shard != shard.Id)]);
     }
 
     /// <summary>
