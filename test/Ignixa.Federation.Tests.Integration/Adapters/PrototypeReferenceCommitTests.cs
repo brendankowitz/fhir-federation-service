@@ -347,6 +347,28 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// East's third Orchid leaves the forward chain's name list uncontrolled, which alone keeps the Patient view; but west also
+    /// drops the third arm of every list of three, which the reference-list matrix, verified after the forward chain, shows.
+    /// The uncontrolled list is recorded and only its primaries skipped; every other probe still runs, and any failure wins:
+    /// the host stays cold naming the later probe.
+    /// </summary>
+    [Fact]
+    public async Task AnUncontrolledChainList_DoesNotHideALaterProbeFailure()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.AddPatient("orchid-3", ReferenceWitnessWorld.SharedFamily, "Ola");
+            world.West.DropsThirdReferenceArm = true;
+        });
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe ReferenceLookup failed on shard west (p5w8)");
+        logs.ShouldNotContain("without Observation reference paths", customMessage: logs);
+    }
+    /// <summary>
     /// East's id-only name search returns one Patient more than its ordinary name search, within the bound. The two searches
     /// disagree, which is a failed probe of a complete witness set, not an incomplete one: the host stays cold.
     /// </summary>

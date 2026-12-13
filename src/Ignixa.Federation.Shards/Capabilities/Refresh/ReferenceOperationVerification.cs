@@ -85,7 +85,11 @@ internal sealed class ReferenceOperationVerification
     private ShardRegistry Registry => _start.Registry;
 
     /// <summary>Runs every verification step; the lookups come first, since every operation probe after them relies on them.</summary>
-    /// <returns><see cref="ReferenceCertificationOutcome.Certified"/> with the view, or the refusal of the first step that failed.</returns>
+    /// <returns>
+    /// The refusal of the first step that failed; otherwise <see cref="ReferenceCertificationOutcome.NoWitnesses"/> for the
+    /// first forward-chain list the excluded-control invariant does not cover, or <see cref="ReferenceCertificationOutcome.Certified"/>
+    /// with the view.
+    /// </returns>
     public async Task<ReferenceCertificationOutcome> VerifyAsync(ReferenceWitnessSet witnesses)
     {
         foreach (ShardDescriptor shard in Shards)
@@ -96,6 +100,10 @@ internal sealed class ReferenceOperationVerification
             }
         }
 
+        // An uncontrolled forward-chain list makes the witness set incomplete, but only its primaries are skipped: every other
+        // probe still runs, and any failure refuses. Only when all pass does the first incomplete list, in the run's order,
+        // keep the Patient view.
+        ReferenceCertificationOutcome.NoWitnesses? incomplete = null;
         foreach ((ReferenceWitness a, ReferenceWitness b) in witnesses.Pairs)
         {
             if (!await ReferenceLookupsAsync(a).ConfigureAwait(false))
@@ -109,9 +117,10 @@ internal sealed class ReferenceOperationVerification
                 if (uncontrolled is not null)
                 {
                     // The live name search found a list the excluded-control invariant does not cover: an incomplete
-                    // witness set, as discovery would have found it, so the Patient view with nothing certified.
-                    return new ReferenceCertificationOutcome.NoWitnesses(
+                    // witness set, as discovery would have found it.
+                    incomplete ??= new ReferenceCertificationOutcome.NoWitnesses(
                         uncontrolled, uncontrolled == witness.Owner ? witness.Other : witness.Owner, "forward-chain-same-id-control");
+                    continue;
                 }
 
                 if (!passed)
@@ -130,7 +139,7 @@ internal sealed class ReferenceOperationVerification
         }
 
         _token.ThrowIfCancellationRequested();
-        return new ReferenceCertificationOutcome.Certified(_view, witnesses.Partners);
+        return incomplete ?? (ReferenceCertificationOutcome)new ReferenceCertificationOutcome.Certified(_view, witnesses.Partners);
     }
 
     // One list of every shape of one to MaxReferenceAlternatives keys the source can be served, arms sharing an id included, as the
