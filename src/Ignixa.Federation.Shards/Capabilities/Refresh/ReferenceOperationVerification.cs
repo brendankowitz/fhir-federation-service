@@ -18,9 +18,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <summary>
 /// Verifies a complete witness set against the view a reference certification run would publish: the Observation strict and
 /// replay probes on every owner, then per pair the token OR lists, the reference lookups, include, forward chain, reverse
-/// chain and count dialect, and finally on every source every reference list of one to
-/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> keys, own-only, mixed and all-foreign, the certified bound. Any
-/// failure refuses the whole admission.
+/// chain and count dialect, and finally on every source a reference list of every base composition of one to
+/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> keys it can be served (<see cref="ReferenceListPattern"/>), the
+/// certified bound. Any failure refuses the whole admission.
 /// </summary>
 /// <remarks>
 /// <para><b>Expected results.</b> What a lookup must return is derived from the complete inventory, never from a subject
@@ -127,11 +127,12 @@ internal sealed class ReferenceOperationVerification
         return new ReferenceCertificationOutcome.Certified(_view, witnesses.Partners);
     }
 
-    // Every list of one to MaxReferenceAlternatives keys the source is verified with, own-only, mixed and all-foreign, as the
+    // One list of every base composition of one to MaxReferenceAlternatives keys the source can be served, as the
     // two served builders spell it for that source: the revinclude source lookup and the distributed forward primary, rebuilt
     // through replay from the list alone. Each distinct request is sent once and must return exactly the inventoried rows whose
     // stored subject names one of the list's keys; every arm has a row of its own, so an ignored arm returns another set.
-    private async Task<bool> ReferenceListsAsync(ShardDescriptor source, ReferenceListWitness lists, ShardDescriptor partner)
+    private async Task<bool> ReferenceListsAsync(
+        ShardDescriptor source, IReadOnlyList<(ReferenceListPattern Pattern, ResourceKey[] Keys)> lists, ShardDescriptor partner)
     {
         _step.Enter(ReferenceProbe.ReferenceLookup, source, partner);
         QueryPlan revInclude = TryPlan(_planner, PatientType, $"_revinclude={RevInclude}")
@@ -140,7 +141,7 @@ internal sealed class ReferenceOperationVerification
         QueryPlan forward = TryPlan(_planner, ObservationType, "subject:Patient.name=probe")
             ?? throw new InvalidOperationException("The certified forward chain no longer plans on its own view.");
         PlannedOccurrence chain = forward.Occurrences.Single(o => o.ReplacementKey is not null);
-        foreach (ResourceKey[] keys in lists.Lists())
+        foreach ((_, ResourceKey[] keys) in lists)
         {
             ShardSearchRequest lookup = RevIncludeQueryCompiler.Compile(revInclude, occurrence, keys, [source.Id], 1, _router.FitsSearchRequest).Single();
             if (ForwardPrimary(forward, chain, keys, source) is not { } primary)
@@ -383,8 +384,16 @@ internal sealed class ReferenceOperationVerification
         }
 
         var resolver = new ForwardChainResolver(_client, Registry, _view.Specification, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
-        if (await resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, ReferenceProbeBudget.MaxBytes, _token).ConfigureAwait(false) is not ForwardChainReady ready
-            || !ready.Witnesses.Values.Single().ToHashSet().SetEquals(keys))
+        ForwardChainResolution resolution = await resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, ReferenceProbeBudget.MaxBytes, _token).ConfigureAwait(false);
+
+        // More witnesses than the certified bound: served as 400 too-costly, refused before any primary is sent. The rewrite
+        // itself is verified list by list on every source.
+        if (keys.Count > MaxReferenceAlternatives)
+        {
+            return resolution is ForwardChainRefusal { Reason: ForwardChainRefusalReason.RequestTooLarge };
+        }
+
+        if (resolution is not ForwardChainReady ready || !ready.Witnesses.Values.Single().ToHashSet().SetEquals(keys))
         {
             return false;
         }

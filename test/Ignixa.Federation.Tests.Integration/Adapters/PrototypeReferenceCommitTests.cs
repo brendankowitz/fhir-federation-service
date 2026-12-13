@@ -315,8 +315,8 @@ public sealed class PrototypeReferenceCommitTests
     /// lists of three: the witness set is incomplete, so the Patient view is kept with the missing list named.
     /// </summary>
     [Theory]
-    [InlineData("e-for3", "shard east (k7q2) has no complete witness set against shard west (p5w8); missing foreign-reference-list")]
-    [InlineData("w-own3", "shard west (p5w8) has no complete witness set against shard east (k7q2); missing own-reference-list")]
+    [InlineData("e-for3", "shard east (k7q2) has no complete witness set against shard west (p5w8); missing reference-list F1,F1,F1")]
+    [InlineData("w-own3", "shard west (p5w8) has no complete witness set against shard east (k7q2); missing reference-list own,own,own")]
     public async Task ASourceWithoutThreeDistinguishableArms_KeepsThePatientView(string removed, string logged)
     {
         await using var rig = await LoggedRig.StartAsync(world =>

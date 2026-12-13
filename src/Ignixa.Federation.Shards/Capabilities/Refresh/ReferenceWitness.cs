@@ -27,40 +27,11 @@ internal sealed record ReferenceWitness(
 /// <summary>Every required pair's witnesses in both directions, each source's reference lists, and each owner's partner for diagnostics.</summary>
 /// <param name="Pairs">One entry per pair of owners, in registry order; never empty.</param>
 /// <param name="Partners">Each owner's first witness partner.</param>
-/// <param name="Lists">For every source, the Patients it stores references to, from which its lists of up to three are drawn.</param>
+/// <param name="Lists">
+/// For every source, one list of each composition it can be served (<see cref="ReferenceListPattern.Servable"/>), every
+/// arm a Patient named by at least one inventoried row on the source, so an ignored arm returns another set.
+/// </param>
 internal sealed record ReferenceWitnessSet(
     IReadOnlyList<(ReferenceWitness A, ReferenceWitness B)> Pairs,
     IReadOnlyDictionary<ShardId, ShardDescriptor> Partners,
-    IReadOnlyDictionary<ShardId, ReferenceListWitness> Lists);
-
-/// <summary>
-/// The Patients one source stores references to: <see cref="Own"/> of its own and <see cref="Foreign"/> of other owners,
-/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> of each in canonical order, and, when the registry has three or
-/// more owners, <see cref="AcrossOwners"/>: one of its own and one each of two other owners'. Every one is named by at least
-/// one inventoried row on the source, so each arm of a list drawn from them has a row of its own.
-/// </summary>
-/// <param name="Own">Keys the source owns.</param>
-/// <param name="Foreign">Keys other owners own.</param>
-/// <param name="AcrossOwners">A list naming three different owners, or <see langword="null"/> when the registry cannot serve one.</param>
-internal sealed record ReferenceListWitness(IReadOnlyList<ResourceKey> Own, IReadOnlyList<ResourceKey> Foreign, IReadOnlyList<ResourceKey>? AcrossOwners)
-{
-    /// <summary>
-    /// Gets every list the source is verified with: own-only and all-foreign lists of one to three keys, two mixed lists of
-    /// three, and the list across three owners when there is one.
-    /// </summary>
-    public IEnumerable<ResourceKey[]> Lists()
-    {
-        for (int length = 1; length <= ReferencePathTerms.MaxReferenceAlternatives; length++)
-        {
-            yield return [.. Own.Take(length)];
-            yield return [.. Foreign.Take(length)];
-        }
-
-        yield return [Own[0], Own[1], Foreign[0]];
-        yield return [Own[0], Foreign[0], Foreign[1]];
-        if (AcrossOwners is not null)
-        {
-            yield return [.. AcrossOwners];
-        }
-    }
-}
+    IReadOnlyDictionary<ShardId, IReadOnlyList<(ReferenceListPattern Pattern, ResourceKey[] Keys)>> Lists);

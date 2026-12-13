@@ -160,22 +160,82 @@ public sealed class PrototypeReferenceThreeOwnerTests
         rig.AllLogs().ShouldContain("shard north (n3x9) has no complete witness set against shard west (p5w8); missing third-party-foreign-absolute");
     }
 
-    /// <summary>East, west and north (an Ignixa-profile store) in registry order, each seeded with a complete witness set against both others.</summary>
-    private sealed class ThreeOwnerRig : IAsyncDisposable
+    /// <summary>
+    /// Four owners, each storing references to its own Patients and to every other owner's: one list of every composition
+    /// is verified on every source, a list naming three other owners included, within the run's budget, and the reference
+    /// view is admitted.
+    /// </summary>
+    [Fact]
+    public async Task FourOwnersWithCompleteWitnesses_AdmitTheReferenceView_WithinTheBudget()
     {
-        private readonly LoopbackFhirServer _north = new();
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(null, "north", "south");
+        int[] before = [.. rig.Servers.Select(server => server.Requests.Count)];
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        int[] sent = [.. rig.Servers.Select((server, i) => server.Requests.Count - before[i])];
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(2, rig.AllLogs());
+        sent.Sum().ShouldBeLessThan(1024, $"requests per owner: {string.Join(", ", sent)}");
+    }
+
+    /// <summary>
+    /// Negative control: north answers every list in full unless it names Patients of three other owners, none its own. A
+    /// served revinclude page with one Patient each of east, west and south sends north exactly such a list, so every source
+    /// of a four-owner registry is verified with one, and the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task AnOwnerThatDropsAnArmOnlyAcrossThreeForeignBases_LeavesTheHostCold()
+    {
+        // Each owner's shared Patient has its own family name, so no other probe happens to send a list across three bases.
+        string[] families = ["Alder", "Beech", "Cherry", "Damson"];
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r =>
+            {
+                for (int i = 0; i < r.All.Count; i++)
+                {
+                    r.All[i].Patients[0] = r.All[i].Patients[0] with { Family = families[i] };
+                }
+
+                r.North.DropsAnArmAcrossThreeForeignBases = true;
+            },
+            "north",
+            "south");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldBeNull($"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
+        rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard north (n3x9) against shard east (k7q2)", customMessage: rig.AllLogs());
+    }
+
+    /// <summary>
+    /// East, west, north and optionally south (the extra owners Ignixa-profile stores) in registry order, each seeded with a
+    /// complete witness set against every other.
+    /// </summary>
+    internal sealed class ThreeOwnerRig : IAsyncDisposable
+    {
+        private static readonly Dictionary<string, string> Aliases = new() { ["north"] = "n3x9", ["south"] = "s6v1" };
+
+        private readonly Dictionary<string, LoopbackFhirServer> _extraServers = [];
         private readonly CancellationTokenSource _stop = new();
         private ServiceProvider? _services;
         private MultiShardHttpClient? _router;
         private Task? _run;
 
-        private ThreeOwnerRig()
+        private ThreeOwnerRig(string[] extras)
         {
             World = new ReferenceWitnessWorld(Owners.East, Owners.West);
             Owners.Override = World.Answer;
-            North = new WitnessOwner("north", _north, countWithSummary: true) { MetadataFixture = "east" };
-            _north.Router = request => North.Answer(request, beforeHead: null)?.KeepingAlive();
-            WitnessOwner[] all = [World.East, World.West, North];
+            foreach (string name in extras)
+            {
+                var server = new LoopbackFhirServer();
+                var owner = new WitnessOwner(name, server, countWithSummary: true) { MetadataFixture = "east" };
+                server.Router = request => owner.Answer(request, beforeHead: null)?.KeepingAlive();
+                _extraServers[name] = server;
+                Extras[name] = owner;
+            }
+
+            WitnessOwner[] all = [World.East, World.West, .. extras.Select(name => Extras[name])];
+            All = all;
             foreach (WitnessOwner owner in all)
             {
                 owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
@@ -196,14 +256,25 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 {
                     owner.AddObservation($"{owner.Name}-for-{other.Name}-p2", $"{other.BaseUrl}/Patient/{other.Name}-p2", $"c-{owner.Name}-for-{other.Name}-p2");
                 }
+
+                // Three of one other owner's Patients, so a list of three from a single other owner can be verified too.
+                WitnessOwner first = all.First(other => other != owner);
+                owner.AddObservation($"{owner.Name}-for-{first.Name}-p3", $"{first.BaseUrl}/Patient/{first.Name}-p3", $"c-{owner.Name}-for-{first.Name}-p3");
             }
         }
+
+        public IReadOnlyList<WitnessOwner> All { get; }
+
+        /// <summary>Gets every owner's loopback server, in registry order.</summary>
+        public IEnumerable<LoopbackFhirServer> Servers => All.Select(owner => owner.Server);
+
+        public Dictionary<string, WitnessOwner> Extras { get; } = [];
 
         public PrototypeOwners Owners { get; } = new();
 
         public ReferenceWitnessWorld World { get; }
 
-        public WitnessOwner North { get; }
+        public WitnessOwner North => Extras["north"];
 
         public CapturedLogs Logs { get; } = new();
 
@@ -211,19 +282,25 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         public ShardCapabilityRefresher Refresher { get; private set; } = null!;
 
-        public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange = null)
+        public static Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange = null) => StartAsync(arrange, "north");
+
+        /// <summary>Starts the rig with <paramref name="extras"/> (any of <c>north</c> and <c>south</c>) after east and west.</summary>
+        public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, params string[] extras)
         {
-            var rig = new ThreeOwnerRig();
+            var rig = new ThreeOwnerRig(extras);
             arrange?.Invoke(rig);
-            ShardOptions northOptions = new()
-            {
-                Id = "north",
-                Alias = "n3x9",
-                BaseUrl = rig._north.BaseUrl,
-                Profile = PrototypeBackendCatalog.Profiles[0].Name,
-                Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
-            };
-            ShardRegistry registry = ShardRegistry.Create([.. rig.Owners.ShardOptions(), northOptions], PrototypeBackendCatalog.Profiles);
+            ShardOptions[] extraOptions =
+            [
+                .. extras.Select(name => new ShardOptions
+                {
+                    Id = name,
+                    Alias = Aliases[name],
+                    BaseUrl = rig._extraServers[name].BaseUrl,
+                    Profile = PrototypeBackendCatalog.Profiles[0].Name,
+                    Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
+                }),
+            ];
+            ShardRegistry registry = ShardRegistry.Create([.. rig.Owners.ShardOptions(), .. extraOptions], PrototypeBackendCatalog.Profiles);
             rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
             rig._services = new ServiceCollection()
                 .AddSingleton(registry)
@@ -262,7 +339,10 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
                 _router?.Dispose();
                 Logs.Dispose();
-                await _north.DisposeAsync();
+                foreach (LoopbackFhirServer server in _extraServers.Values)
+                {
+                    await server.DisposeAsync();
+                }
                 await Owners.DisposeAsync();
             }
         }

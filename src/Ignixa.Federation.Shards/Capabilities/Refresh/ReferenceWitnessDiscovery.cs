@@ -14,8 +14,8 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// codes each carried by a row without the other plus a row with neither, two further Patients, a named shared Patient, and a
 /// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
 /// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
-/// combination is searched. Every source must also store references to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/>
-/// of its own Patients and as many of other owners', so each list it is verified with has a row per arm.</para>
+/// combination is searched. Every source must also store references to Patients enough to draw a list of every base
+/// composition it can be served (<see cref="ReferenceListPattern.Servable"/>), each arm with a row of its own.</para>
 /// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
@@ -150,29 +150,37 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(new ReferenceCertificationOutcome.NoWitnesses(absent, PeerOf(absent, collisions), "distinct-codes"));
         }
 
-        // Every source is sent lists of up to the certified bound, own-only, mixed and all-foreign, so each needs that many own
-        // and that many foreign Patients it stores references to, each a distinguishable arm; with three or more owners a
-        // served page can hold one Patient of each, so a source also needs references to two other owners. Too few in an
-        // inventory read to its end proves the set absent; in a prefix, the rest might be unread.
-        var lists = new Dictionary<ShardId, ReferenceListWitness>();
+        // Every source is sent lists of up to the certified bound in every base composition the registry can serve it, so each
+        // composition needs a list whose every arm is a Patient the source stores a reference to, each a distinguishable arm.
+        // A composition no list can be drawn for in an inventory read to its end proves the set absent; in a prefix, the
+        // rest might be unread.
+        IReadOnlyList<ReferenceListPattern> patterns = ReferenceListPattern.Servable(Shards.Count);
+        var lists = new Dictionary<ShardId, IReadOnlyList<(ReferenceListPattern Pattern, ResourceKey[] Keys)>>();
         ShardDescriptor? unlisted = null;
         foreach (ShardDescriptor shard in Shards)
         {
             (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
-            ResourceKey[] otherOwners = [.. foreign.GroupBy(key => key.Shard).Select(owner => owner.First()).Take(MaxReferenceAlternatives - 1)];
-            bool acrossOwners = Shards.Count >= MaxReferenceAlternatives;
-            string? missing = own.Length < MaxReferenceAlternatives ? "own-reference-list"
-                : foreign.Length < MaxReferenceAlternatives ? "foreign-reference-list"
-                : acrossOwners && otherOwners.Length < MaxReferenceAlternatives - 1 ? "three-owner-reference-list"
-                : null;
+            var drawn = new List<(ReferenceListPattern Pattern, ResourceKey[] Keys)>(patterns.Count);
+            ReferenceListPattern? missing = null;
+            foreach (ReferenceListPattern pattern in patterns)
+            {
+                if (pattern.Draw(own, foreign) is { } keys)
+                {
+                    drawn.Add((pattern, keys));
+                }
+                else
+                {
+                    missing ??= pattern;
+                }
+            }
+
             if (missing is null)
             {
-                lists[shard.Id] = new ReferenceListWitness(
-                    own[..MaxReferenceAlternatives], foreign[..MaxReferenceAlternatives], acrossOwners ? [own[0], .. otherOwners] : null);
+                lists[shard.Id] = drawn;
             }
             else if (Conclusive(shard))
             {
-                return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), missing));
+                return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {missing}"));
             }
             else
             {
