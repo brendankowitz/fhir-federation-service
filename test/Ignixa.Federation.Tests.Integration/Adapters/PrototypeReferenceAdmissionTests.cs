@@ -42,22 +42,27 @@ public sealed class PrototypeReferenceAdmissionTests
             && !r.Target.Contains("_include", StringComparison.Ordinal) && !r.Target.Contains("_has", StringComparison.Ordinal));
     }
 
-    /// <summary>Witness selection searches the inventory: a later cross-owner Observation qualifies when the first does not.</summary>
+    /// <summary>
+    /// Witness selection searches every colliding Patient id: both owners also hold <c>aa-early</c>, which sorts before the
+    /// shared id but has none of the reference spellings a witness needs, so it is skipped and the later <c>shared</c> is
+    /// the witness. Every relative-form measurement, sent once per owner for the witness pair's id, names <c>shared</c>.
+    /// </summary>
     [Fact]
-    public async Task OnlyALaterWitnessCombinationQualifies_AndIsStillFound()
+    public async Task OnlyALaterCollidingId_HasTheWitnesses_AndIsStillFound()
     {
         await using var rig = new AdapterRig();
         ReferenceWitnessWorld world = Witnesses(rig);
-        // East's first cross-owner witness shares its id with a west Observation, so it cannot be a unique _has terminal.
-        world.West.AddObservation("e-for", null, "c-w-clash");
-        world.East.AddObservation("e-for-late", $"{rig.West.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", "c-e-for-late");
+        world.East.AddPatient("aa-early", "Early", "Ea");
+        world.West.AddPatient("aa-early", "Early", "We");
         await rig.StartAsync();
 
         PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
 
         admission.ReadableResourceTypes.ShouldContain(Observation);
+        Shards.UnitTests.Http.RecordedRequest[] relative = [.. rig.East.Requests.Concat(rig.West.Requests).Where(r => r.Target.Contains("subject=Patient", StringComparison.Ordinal))];
+        relative.Length.ShouldBe(2);
+        relative.ShouldAllBe(r => r.Target.Contains(ReferenceWitnessWorld.SharedId, StringComparison.Ordinal) && !r.Target.Contains("aa-early", StringComparison.Ordinal));
     }
-
     /// <summary>A name read from a witness is FHIR-escaped before it is sent or planned: a comma is not an OR list.</summary>
     [Fact]
     public async Task ACommaBearingSharedFamilyName_IsProbedAsOneValue()
@@ -84,23 +89,6 @@ public sealed class PrototypeReferenceAdmissionTests
         ReferenceWitnessWorld world = Witnesses(rig);
         world.East.ReformatsFilteredBodies = true;
         world.West.ReformatsFilteredBodies = true;
-        await rig.StartAsync();
-
-        PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
-
-        admission.ReadableResourceTypes.ShouldContain(Observation);
-    }
-
-    /// <summary>
-    /// A qualifying code pair and an excluded control are already among east's fully indexed rows when a later row carries
-    /// more codings than the search reads: the proof stands, so the reference view is admitted, not downgraded.
-    /// </summary>
-    [Fact]
-    public async Task ACodingHeavyRowAfterTheProof_StillAdmitsTheReferenceView()
-    {
-        await using var rig = new AdapterRig();
-        ReferenceWitnessWorld world = Witnesses(rig);
-        world.East.AddObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
         await rig.StartAsync();
 
         PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();

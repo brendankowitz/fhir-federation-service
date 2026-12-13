@@ -22,18 +22,18 @@ public sealed class PrototypeReferenceThreeOwnerTests
     private static readonly ResourceType Patient = ResourceType.Parse("Patient");
 
     /// <summary>
-    /// East and west form a viable pair whose coding index exceeds the budget; north shares no Patient id with either. The
-    /// collected inventories already prove north's pairs absent, so the Patient view is admitted in either registry order.
+    /// East and west form a viable pair; north shares no Patient id with either. North's completed Patient inventory proves
+    /// its pairs absent, so the Patient view is admitted from the Patient inventories alone, before any Observation is read,
+    /// logged as proven absence naming north's first pair, in either registry order.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task APairWithoutASharedPatient_SettlesThePatientView_BeforeAnyCodingIndexIsBuilt(bool northFirst)
+    public async Task APairWithoutASharedPatient_SettlesThePatientView_BeforeAnyObservationIo(bool northFirst)
     {
         await using var owners = new PrototypeOwners();
         await using var north = new LoopbackFhirServer();
         var world = new ReferenceWitnessWorld(owners.East, owners.West).Seed();
-        world.East.AddObservation("e-many", null, [.. Enumerable.Range(0, 300).Select(i => $"c-many-{i}")]);
         owners.Override = world.Answer;
         var third = new WitnessOwner("north", north, countWithSummary: true) { MetadataFixture = "east" };
         third.AddPatient("np1", "North", "Una");
@@ -54,8 +54,15 @@ public sealed class PrototypeReferenceThreeOwnerTests
         ShardOptions[] options = northFirst ? [northOptions, .. eastWest] : [.. eastWest, northOptions];
         ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
         using MultiShardHttpClient router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
-        var refresher = new ShardCapabilityRefresher(
-            registry, (shard, token) => router.GetClient(shard).GetCapabilitiesAsync(token), new ManualTimeProvider(), TestSpecifications.R4);
+        using var logs = new CapturedLogs();
+        await using ServiceProvider services = new ServiceCollection()
+            .AddSingleton(registry)
+            .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
+            .AddSingleton<TimeProvider>(new ManualTimeProvider())
+            .AddLogging(logging => logging.AddProvider(logs))
+            .AddShardCapabilityRefresh((_, shard) => router.GetClient(shard))
+            .BuildServiceProvider();
+        ShardCapabilityRefresher refresher = services.GetRequiredService<ShardCapabilityRefresher>();
         using var stop = new CancellationTokenSource();
         Task run = refresher.RunAsync(stop.Token);
         try
@@ -64,7 +71,12 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
             PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(router, refresher, TestContext.Current.CancellationToken)).ShouldNotBeNull();
 
+            string logged = string.Join(Environment.NewLine, logs.Entries.Select(e => e.Message));
             admission.ReadableResourceTypes.ShouldBe([Patient]);
+            logged.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard north (n3x9); missing shared-patient", customMessage: logged);
+            logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logged);
+            owners.East.Requests.Concat(owners.West.Requests).Concat(north.Requests)
+                .ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), logged);
         }
         finally
         {
