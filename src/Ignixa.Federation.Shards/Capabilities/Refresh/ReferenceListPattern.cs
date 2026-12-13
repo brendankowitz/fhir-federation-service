@@ -21,6 +21,12 @@ internal sealed record ReferenceListPattern
     // The most choices one draw explores before giving up; an inventory has at most a few dozen referenced Patients.
     private const int SearchBudget = 100_000;
 
+    /// <summary>What drawing every shape under every assignment established for one source.</summary>
+    /// <param name="Lists">Every list, when every assignment was drawn; otherwise <see langword="null"/>.</param>
+    /// <param name="Absent">The composition proven absent on a source read to its end; otherwise <see langword="null"/>.</param>
+    /// <param name="RanOut">Whether a choice limit or the run's deadline stopped the drawing before it could decide.</param>
+    public sealed record Draws(IReadOnlyList<(ReferenceListPattern Pattern, ResourceKey[] Keys)>? Lists, string? Absent, bool RanOut);
+
     /// <summary>What a draw established about a shape on one source.</summary>
     public enum DrawOutcome
     {
@@ -204,17 +210,77 @@ internal sealed record ReferenceListPattern
     /// owners, as <c>F1,F2</c> naming west then north and north then west do.
     /// </summary>
     /// <param name="others">The owners other than the source, in canonical order.</param>
-    /// <returns>The assignments, in canonical order; none when there are too few other owners.</returns>
-    public IReadOnlyList<IReadOnlyList<ShardId>> Assignments(IReadOnlyList<ShardId> others)
+    /// <returns>The assignments in canonical order, produced one at a time; none when there are too few other owners.</returns>
+    public IEnumerable<IReadOnlyList<ShardId>> Assignments(IReadOnlyList<ShardId> others)
     {
-        var distinct = new Dictionary<string, IReadOnlyList<ShardId>>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (int[] picks in Injections(Others, others.Count))
         {
             ShardId[] assignment = [.. picks.Select(index => others[index])];
-            distinct.TryAdd(Describe(assignment), assignment);
+            if (seen.Add(Describe(assignment)))
+            {
+                yield return assignment;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Draws a list of every one of <paramref name="patterns"/> under every assignment of <paramref name="others"/>, for one
+    /// source, and stops at the first assignment no list can be drawn for: on a source whose inventories were read to their
+    /// end that proves the witness set absent, otherwise it proves nothing. Every assignment is a unit of work bounded by its
+    /// own choice limit, and the run's deadline is observed before each: once it has passed the drawing stops as running out.
+    /// </summary>
+    /// <param name="patterns">The shapes the source can be served.</param>
+    /// <param name="own">The source's own referenced keys, in canonical order.</param>
+    /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
+    /// <param name="others">The owners other than the source, in canonical order.</param>
+    /// <param name="conclusive">Whether the source's inventories were read to their end.</param>
+    /// <param name="caller">The caller's token; its cancellation propagates.</param>
+    /// <param name="deadline">The run's elapsed token; its cancellation stops the drawing as running out.</param>
+    /// <returns>Every list, or the proven-absent composition, or neither, with whether a limit stopped the drawing.</returns>
+    /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
+    public static Draws DrawEvery(
+        IReadOnlyList<ReferenceListPattern> patterns,
+        IReadOnlyList<ResourceKey> own,
+        IReadOnlyList<ResourceKey> foreign,
+        IReadOnlyList<ShardId> others,
+        bool conclusive,
+        CancellationToken caller,
+        CancellationToken deadline)
+    {
+        var drawn = new List<(ReferenceListPattern Pattern, ResourceKey[] Keys)>(patterns.Count);
+        bool ranOut = false;
+        foreach (ReferenceListPattern pattern in patterns)
+        {
+            foreach (IReadOnlyList<ShardId> assignment in pattern.Assignments(others))
+            {
+                if (deadline.IsCancellationRequested)
+                {
+                    caller.ThrowIfCancellationRequested();
+                    return new Draws(null, null, RanOut: true);
+                }
+
+                switch (pattern.Draw(own, foreign, assignment))
+                {
+                    case (DrawOutcome.Found, { } keys):
+                        drawn.Add((pattern, keys));
+                        break;
+                    case (DrawOutcome.Absent, _):
+                        return new Draws(null, conclusive ? pattern.Describe(assignment) : null, ranOut);
+                    default:
+                        // A draw that ran out proves nothing; on a complete inventory a later assignment may still prove absence.
+                        ranOut = true;
+                        if (!conclusive)
+                        {
+                            return new Draws(null, null, RanOut: true);
+                        }
+
+                        break;
+                }
+            }
         }
 
-        return [.. distinct.Values];
+        return ranOut ? new Draws(null, null, RanOut: true) : new Draws(drawn, null, RanOut: false);
     }
 
     /// <summary>

@@ -151,10 +151,10 @@ public sealed class ReferenceListPatternTests
         ShardId[] others = As("b", "c", "d");
 
         Pattern("F1,F1").Assignments(others).Select(a => Pattern("F1,F1").Describe(a)).ShouldBe(["F1,F1 (b,b)", "F1,F1 (c,c)", "F1,F1 (d,d)"]);
-        Pattern("F1,F2").Assignments(others).Count.ShouldBe(3);
-        Pattern("F1,F1,F2").Assignments(others).Count.ShouldBe(6);
-        Pattern("F1,F2,F3").Assignments(others).Count.ShouldBe(1);
-        Pattern("own=F1,F2").Assignments(others).Count.ShouldBe(6);
+        Pattern("F1,F2").Assignments(others).Count().ShouldBe(3);
+        Pattern("F1,F1,F2").Assignments(others).Count().ShouldBe(6);
+        Pattern("F1,F2,F3").Assignments(others).Count().ShouldBe(1);
+        Pattern("own=F1,F2").Assignments(others).Count().ShouldBe(6);
         Pattern("own,own").Assignments(others).ShouldHaveSingleItem().ShouldBeEmpty();
     }
 
@@ -169,6 +169,78 @@ public sealed class ReferenceListPatternTests
         Pattern("F1,F1").Draw(own, foreign, As("c")).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
     }
 
+    /// <summary>
+    /// Assignments are produced one at a time: taking the first reads only the owners it names, however many owners the
+    /// registry has, so a caller that stops early does no further work.
+    /// </summary>
+    [Fact]
+    public void Assignments_AreProducedLazily()
+    {
+        var others = new CountingOwners(50);
+
+        Pattern("F1,F2,F3").Assignments(others).First().Count.ShouldBe(3);
+
+        others.Reads.ShouldBeLessThan(10);
+    }
+
+    /// <summary>
+    /// A cancelled run deadline stops the drawing before any draw, reported as running out rather than absence; a caller's
+    /// cancellation propagates instead.
+    /// </summary>
+    [Fact]
+    public void DrawEvery_StopsAtTheDeadline_AndPropagatesTheCallersCancellation()
+    {
+        IReadOnlyList<ReferenceListPattern> patterns = ReferenceListPattern.Servable(4);
+        using var deadline = new CancellationTokenSource();
+        using var caller = new CancellationTokenSource();
+        deadline.Cancel();
+
+        ReferenceListPattern.Draws drawn = ReferenceListPattern.DrawEvery(patterns, Under("a"), [.. Under("b"), .. Under("c"), .. Under("d")], As("b", "c", "d"), conclusive: true, caller.Token, deadline.Token);
+
+        drawn.ShouldBe(new ReferenceListPattern.Draws(null, null, RanOut: true));
+        caller.Cancel();
+        Should.Throw<OperationCanceledException>(() => ReferenceListPattern.DrawEvery(patterns, Under("a"), Under("b"), As("b", "c", "d"), conclusive: true, caller.Token, deadline.Token));
+    }
+
+    /// <summary>
+    /// On a source whose inventory was read to its end, the first assignment no list can be drawn for proves the set absent
+    /// and ends the drawing; on a prefix it ends the drawing too, proving nothing. Every assignment drawn gives the lists.
+    /// </summary>
+    [Fact]
+    public void DrawEvery_EndsAtTheFirstMissingAssignment()
+    {
+        IReadOnlyList<ReferenceListPattern> patterns = ReferenceListPattern.Servable(3);
+        ResourceKey[] own = Under("a");
+        ResourceKey[] onlyB = Under("b");
+
+        ReferenceListPattern.DrawEvery(patterns, own, onlyB, As("b", "c"), conclusive: true, CancellationToken.None, CancellationToken.None)
+            .ShouldBe(new ReferenceListPattern.Draws(null, "F1 (c)", RanOut: false));
+        ReferenceListPattern.DrawEvery(patterns, own, onlyB, As("b", "c"), conclusive: false, CancellationToken.None, CancellationToken.None)
+            .ShouldBe(new ReferenceListPattern.Draws(null, null, RanOut: false));
+        ReferenceListPattern.DrawEvery(patterns, own, [.. onlyB, .. Under("c")], As("b", "c"), conclusive: true, CancellationToken.None, CancellationToken.None)
+            .Lists.ShouldNotBeNull().Count.ShouldBeGreaterThan(patterns.Count);
+    }
+
+    // Other owners that count how often an owner is read.
+    private sealed class CountingOwners(int count) : IReadOnlyList<ShardId>
+    {
+        public int Reads { get; private set; }
+
+        public int Count => count;
+
+        public ShardId this[int index]
+        {
+            get
+            {
+                Reads++;
+                return ShardId.Parse($"o{index}");
+            }
+        }
+
+        public IEnumerator<ShardId> GetEnumerator() => Enumerable.Range(0, count).Select(i => this[i]).GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
     private static ShardId[] As(params string[] shards) => [.. shards.Select(ShardId.Parse)];
     private static string[]? Render(ResourceKey[]? keys) => keys?.Select(k => $"{k.Shard.Value}/{k.Id.Value}").ToArray();
     private static ReferenceListPattern Pattern(string label, int owners = 4) => ReferenceListPattern.Servable(owners).Single(p => p.ToString() == label);

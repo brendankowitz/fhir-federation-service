@@ -147,47 +147,24 @@ internal sealed class ReferenceWitnessDiscovery(
         {
             (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
             ShardId[] others = [.. Shards.Where(other => other != shard).Select(other => other.Id)];
-            var drawn = new List<(ReferenceListPattern Pattern, ResourceKey[] Keys)>(patterns.Count);
-            string? absentShape = null;
-            bool undrawn = false;
-            foreach (ReferenceListPattern pattern in patterns)
-            {
-                // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
-                // differently from the same shape under another's.
-                foreach (IReadOnlyList<ShardId> assignment in pattern.Assignments(others))
-                {
-                    switch (pattern.Draw(own, foreign, assignment))
-                    {
-                        case (ReferenceListPattern.DrawOutcome.Found, { } keys):
-                            drawn.Add((pattern, keys));
-                            break;
-                        case (ReferenceListPattern.DrawOutcome.Absent, _):
-                            absentShape ??= pattern.Describe(assignment);
-                            undrawn = true;
-                            break;
-                        default:
-                            drawsRanOut = true;
-                            undrawn = true;
-                            break;
-                    }
-                }
-            }
-
-            if (absentShape is not null && Conclusive(shard))
+            // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
+            // differently from the same shape under another's.
+            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, own, foreign, others, Conclusive(shard), caller, token);
+            if (draws.Absent is { } absentShape)
             {
                 return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"));
             }
 
-            if (undrawn)
-            {
-                unlisted ??= shard;
-            }
-            else
+            if (draws.Lists is { } drawn)
             {
                 lists[shard.Id] = drawn;
             }
+            else
+            {
+                unlisted ??= shard;
+                drawsRanOut |= draws.RanOut;
+            }
         }
-
         // Nothing proven absent, but no complete witness set within the bound either: the Patient view, reported as truncated,
         // and as the budget running out when a list search stopped at its own.
         if (unresolved.FirstOrDefault() is { A: { } openA, B: { } openB })
