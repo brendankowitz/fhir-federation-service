@@ -154,22 +154,6 @@ public static class PrototypeBackendCatalog
                 capabilities = certified.Capabilities;
                 readable = [PatientType, ObservationType];
                 break;
-            case ReferenceCertificationOutcome.NoCandidates none:
-                LogPatientOnly(refresher.AdmissionLog, none.Reason, null);
-                break;
-            case ReferenceCertificationOutcome.NoWitnesses absent:
-                LogNoWitnesses(
-                    refresher.AdmissionLog,
-                    absent.Owner.Id.Value,
-                    absent.Owner.Alias.Value,
-                    absent.Other.Id.Value,
-                    absent.Other.Alias.Value,
-                    absent.Missing,
-                    null);
-                break;
-            case ReferenceCertificationOutcome.NotWithinBound bound:
-                LogBound(refresher.AdmissionLog, bound);
-                break;
             case ReferenceCertificationOutcome.Refused refused:
                 LogRefusal(refresher.AdmissionLog, refused);
                 return null;
@@ -184,6 +168,8 @@ public static class PrototypeBackendCatalog
         cancellationToken.ThrowIfCancellationRequested();
         if (admission.IsCurrent())
         {
+            // Said only once the evidence is known current, so a host left cold never follows an "admitted" entry.
+            LogPatientOnlyOutcome(refresher.AdmissionLog, reference);
             return admission;
         }
 
@@ -198,6 +184,22 @@ public static class PrototypeBackendCatalog
         return null;
     }
 
+    // Why the run admitted the Patient view without reference paths; nothing for a certified run.
+    private static void LogPatientOnlyOutcome(ILogger logger, ReferenceCertificationOutcome reference)
+    {
+        switch (reference)
+        {
+            case ReferenceCertificationOutcome.NoCandidates none:
+                LogPatientOnly(logger, none.Reason, null);
+                break;
+            case ReferenceCertificationOutcome.NoWitnesses absent:
+                LogNoWitnesses(logger, absent.Owner.Id.Value, absent.Owner.Alias.Value, absent.Other.Id.Value, absent.Other.Alias.Value, absent.Missing, null);
+                break;
+            case ReferenceCertificationOutcome.NotWithinBound bound:
+                LogBound(logger, bound);
+                break;
+        }
+    }
     // The owner a refusal about shard names beside it: its witness partner, or the other owner of the pair the run reported.
     private static ShardDescriptor? PartnerOf(ReferenceCertificationOutcome reference, ShardDescriptor shard) => reference switch
     {

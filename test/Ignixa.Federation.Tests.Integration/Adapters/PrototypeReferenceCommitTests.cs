@@ -269,6 +269,7 @@ public sealed class PrototypeReferenceCommitTests
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
             .Message.ShouldContain("probe EvidenceReplaced failed on shard east (k7q2) against shard west (p5w8)");
+        rig.Logs.Entries.ShouldNotContain(e => e.Message.Contains("admitted", StringComparison.Ordinal), logs);
     }
 
     /// <summary>
