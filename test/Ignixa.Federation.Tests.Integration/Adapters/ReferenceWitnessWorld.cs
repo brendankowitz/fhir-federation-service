@@ -335,6 +335,13 @@ internal sealed class WitnessOwner
     public bool IgnoresTheBaseForTwoOfOneForeignBase { get; set; }
 
     /// <summary>
+    /// Gets or sets one other owner's base under which a <c>subject</c> OR list of exactly two alternatives, both under that
+    /// base, is matched by id alone; lists under any other base, or of another length, are exact. <see langword="null"/>
+    /// matches every list exactly.
+    /// </summary>
+    public string? IgnoresTheBaseForTwoUnderThisBase { get; set; }
+
+    /// <summary>
     /// Gets or sets whether, in a <c>subject</c> OR list of three alternatives, an id named under two or more other owners'
     /// bases is matched by id alone, under any base; every other alternative, and every other list, is exact.
     /// </summary>
@@ -659,8 +666,9 @@ internal sealed class WitnessOwner
             answered = answered.DistinctBy(IdOf, StringComparer.Ordinal);
         }
 
-        bool idOnly = IgnoresTheBaseForTwoOfOneForeignBase && alternatives.Count == 2 && bases is [{ } onlyBase]
-            && onlyBase.Length > 0 && onlyBase != BaseUrl;
+        bool idOnly = (IgnoresTheBaseForTwoOfOneForeignBase && alternatives.Count == 2 && bases is [{ } onlyBase]
+                && onlyBase.Length > 0 && onlyBase != BaseUrl)
+            || (IgnoresTheBaseForTwoUnderThisBase is { } scoped && alternatives.Count == 2 && bases is [{ } single] && single == scoped);
         HashSet<string?> sharedForeign = IgnoresTheBaseForAnIdForeignBasesShareInATriple && alternatives.Count == 3
             ? [.. alternatives.Where(a => a.Contains("://", StringComparison.Ordinal) && !a.StartsWith(BaseUrl + "/", StringComparison.Ordinal))
                 .GroupBy(IdOf, StringComparer.Ordinal).Where(id => id.Count() >= 2).Select(id => id.Key)]

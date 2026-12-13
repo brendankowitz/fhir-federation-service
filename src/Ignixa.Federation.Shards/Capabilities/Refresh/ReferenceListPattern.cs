@@ -50,8 +50,8 @@ internal sealed record ReferenceListPattern
     /// <summary>Gets the number of arms.</summary>
     public int Length => _groups.Sum(group => group.Length);
 
-    // The number of distinct other owners the shape names.
-    private int Others => _groups.SelectMany(group => group).Where(rank => rank > 0).Distinct().Count();
+    /// <summary>Gets the number of distinct other owners the shape names.</summary>
+    public int Others => _groups.SelectMany(group => group).Where(rank => rank > 0).Distinct().Count();
 
     /// <summary>
     /// Every shape of one to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms a source in a registry of
@@ -94,13 +94,13 @@ internal sealed record ReferenceListPattern
     /// </summary>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
+    /// <param name="assignment">The other owner each rank names: <c>F1</c> the first, and so on; one of <see cref="Assignments"/>.</param>
     /// <returns>The outcome, and the keys in the shape's arm order when one was drawn.</returns>
-    public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign) =>
-        Draw(own, foreign, SearchBudget);
+    public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment) =>
+        Draw(own, foreign, assignment, SearchBudget);
 
-    /// <summary>Draws one list as <see cref="Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
-    internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, int choices)
-    {
+    /// <summary>Draws one list as <see cref="Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
+    internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, int choices)    {
         // Ids referenced under at least two owners' bases: only their keys have a same-id row under another base.
         HashSet<string> twinned =
         [
@@ -110,16 +110,16 @@ internal sealed record ReferenceListPattern
         ];
         ResourceKey[] ownCandidates = [.. own.Where(key => twinned.Contains(key.Id.Value))];
         ResourceKey[] referenced = [.. own, .. foreign];
-        ResourceKey[][] owners =
-        [
-            .. foreign.Where(key => twinned.Contains(key.Id.Value)).GroupBy(key => key.Shard)
-                .OrderByDescending(owner => owner.Count()).Select(owner => owner.ToArray()),
-        ];
+        if (assignment.Count != Others)
+        {
+            throw new ArgumentException("The assignment names one other owner per rank of the shape.", nameof(assignment));
+        }
+
+        ResourceKey[][] owners = [.. assignment.Select(shard => foreign.Where(key => key.Shard == shard && twinned.Contains(key.Id.Value)).ToArray())];
 
         (int Rank, int Group)[] arms = [.. _groups.SelectMany((group, index) => group.Select(rank => (rank, index)))];
         var chosen = new ResourceKey[arms.Length];
         var picked = new int[arms.Length];
-        var boundOwner = new Dictionary<int, ResourceKey[]>();
         var boundId = new Dictionary<int, string>();
         int budget = choices;
         if (Choose(0))
@@ -137,29 +137,8 @@ internal sealed record ReferenceListPattern
                 return Controlled();
             }
 
-            (int rank, int group) = arms[arm];
-            if (rank == 0 || boundOwner.ContainsKey(rank))
-            {
-                return ChooseFrom(arm, rank == 0 ? ownCandidates : boundOwner[rank]);
-            }
-
-            foreach (ResourceKey[] owner in owners.Where(owner => !boundOwner.ContainsValue(owner)))
-            {
-                if (--budget <= 0)
-                {
-                    return false;
-                }
-
-                boundOwner[rank] = owner;
-                if (ChooseFrom(arm, owner))
-                {
-                    return true;
-                }
-
-                boundOwner.Remove(rank);
-            }
-
-            return false;
+            int rank = arms[arm].Rank;
+            return ChooseFrom(arm, rank == 0 ? ownCandidates : owners[rank - 1]);
         }
 
         // Every group of two or more arms that leaves out a registered owner has its id referenced under a base it leaves out:
@@ -218,6 +197,48 @@ internal sealed record ReferenceListPattern
             return false;
         }
     }
+
+    /// <summary>
+    /// Every concrete assignment of <paramref name="others"/> to this shape's other-owner ranks, each naming distinct owners,
+    /// one per distinct list composition: two assignments are kept apart unless they give every group of arms the same
+    /// owners, as <c>F1,F2</c> naming west then north and north then west do.
+    /// </summary>
+    /// <param name="others">The owners other than the source, in canonical order.</param>
+    /// <returns>The assignments, in canonical order; none when there are too few other owners.</returns>
+    public IReadOnlyList<IReadOnlyList<ShardId>> Assignments(IReadOnlyList<ShardId> others)
+    {
+        var distinct = new Dictionary<string, IReadOnlyList<ShardId>>(StringComparer.Ordinal);
+        foreach (int[] picks in Injections(Others, others.Count))
+        {
+            ShardId[] assignment = [.. picks.Select(index => others[index])];
+            distinct.TryAdd(Describe(assignment), assignment);
+        }
+
+        return [.. distinct.Values];
+    }
+
+    /// <summary>
+    /// Returns the fixed label of one concrete composition of this shape, such as <c>own,F1,F1 (own,west,west)</c>, naming owners by
+    /// shard id only; assignments giving every group the same owners have the same label.
+    /// </summary>
+    public string Describe(IReadOnlyList<ShardId> assignment)
+    {
+        if (assignment.Count == 0)
+        {
+            return ToString();
+        }
+
+        string composition = string.Join(',', _groups
+            .Select(group => string.Join('=', group.Select(rank => rank == 0 ? "own" : assignment[rank - 1].Value).Order(StringComparer.Ordinal)))
+            .Order(StringComparer.Ordinal));
+        return $"{this} ({composition})";
+    }
+
+    // Every sequence of count distinct indexes below size.
+    private static IEnumerable<int[]> Injections(int count, int size) =>
+        count == 0
+            ? [[]]
+            : Injections(count - 1, size).SelectMany(prefix => Enumerable.Range(0, size).Where(index => !prefix.Contains(index)).Select(index => (int[])[.. prefix, index]));
 
     /// <summary>
     /// Returns the fixed label of the shape, such as <c>own,F1,F1</c> or <c>own=F1,F2</c>, arms sharing an id joined by

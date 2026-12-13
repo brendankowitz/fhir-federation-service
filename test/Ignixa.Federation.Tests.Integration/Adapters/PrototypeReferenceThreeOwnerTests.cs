@@ -234,6 +234,26 @@ public sealed class PrototypeReferenceThreeOwnerTests
         rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard east (k7q2)", customMessage: rig.AllLogs());
     }
 
+    /// <summary>
+    /// East matches a list of two of west's Patients by id alone, and every other list exactly. A list of two Patients of one
+    /// other owner can name north's or west's; a served revinclude page holding two of west's sends east exactly the list it
+    /// over-matches. Every assignment of other owners to a shape is verified, not one, so the host stays cold.
+    /// </summary>
+    [Theory]
+    [InlineData("west")]
+    [InlineData("north")]
+    public async Task ASourceThatIgnoresTheBaseForTwoOfOneParticularOtherOwner_IsNeverCertified(string scoped)
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r => r.World.East.IgnoresTheBaseForTwoUnderThisBase = (scoped == "west" ? r.World.West : r.North).BaseUrl,
+            "north");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldBeNull(rig.AllLogs());
+        rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard east (k7q2)", customMessage: rig.AllLogs());
+    }
+
     public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff", "forward primaries" };
 
     /// <summary>

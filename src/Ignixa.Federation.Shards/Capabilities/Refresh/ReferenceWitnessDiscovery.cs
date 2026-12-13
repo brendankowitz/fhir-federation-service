@@ -15,7 +15,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
 /// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
 /// combination is searched. Every source must also store references to Patients enough to draw a list of every base
-/// shape it can be served (<see cref="ReferenceListPattern.Servable"/>), arms sharing an id included, each arm with a row of its own and each arm whose id no other arm shares with a row naming that id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey})"/>).</para>
+/// shape it can be served (<see cref="ReferenceListPattern.Servable"/>) under every assignment of other owners to it (<see cref="ReferenceListPattern.Assignments"/>), arms sharing an id included, each arm with a row of its own and each arm whose id no other arm shares with a row naming that id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId})"/>).</para>
 /// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
@@ -166,24 +166,30 @@ internal sealed class ReferenceWitnessDiscovery(
         foreach (ShardDescriptor shard in Shards)
         {
             (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
+            ShardId[] others = [.. Shards.Where(other => other != shard).Select(other => other.Id)];
             var drawn = new List<(ReferenceListPattern Pattern, ResourceKey[] Keys)>(patterns.Count);
-            ReferenceListPattern? absentShape = null;
+            string? absentShape = null;
             bool undrawn = false;
             foreach (ReferenceListPattern pattern in patterns)
             {
-                switch (pattern.Draw(own, foreign))
+                // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
+                // differently from the same shape under another's.
+                foreach (IReadOnlyList<ShardId> assignment in pattern.Assignments(others))
                 {
-                    case (ReferenceListPattern.DrawOutcome.Found, { } keys):
-                        drawn.Add((pattern, keys));
-                        break;
-                    case (ReferenceListPattern.DrawOutcome.Absent, _):
-                        absentShape ??= pattern;
-                        undrawn = true;
-                        break;
-                    default:
-                        drawsRanOut = true;
-                        undrawn = true;
-                        break;
+                    switch (pattern.Draw(own, foreign, assignment))
+                    {
+                        case (ReferenceListPattern.DrawOutcome.Found, { } keys):
+                            drawn.Add((pattern, keys));
+                            break;
+                        case (ReferenceListPattern.DrawOutcome.Absent, _):
+                            absentShape ??= pattern.Describe(assignment);
+                            undrawn = true;
+                            break;
+                        default:
+                            drawsRanOut = true;
+                            undrawn = true;
+                            break;
+                    }
                 }
             }
 
