@@ -235,6 +235,24 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// Both owners hold the shared Patient, but east holds no other. The forward chain's witness needs a further Patient, so
+    /// no witness set could exist; but the catalog's Patient replay probe, which runs for every owner before any reference
+    /// certification, needs two Patients to redeem a cursor and refuses first. No Observation is ever requested, so no
+    /// Observation failure can decide this host, and no reference outcome is logged.
+    /// </summary>
+    [Fact]
+    public async Task AnOwnerWithOnlyTheSharedPatient_IsRefusedByThePatientProbes_BeforeAnyObservationIo()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.East.Patients.RemoveAll(p => p.Id is "ep2" or "ep3"));
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests).ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), logs);
+        rig.Owners.East.Requests.ShouldContain(r => r.Target.Contains("_sort=_lastUpdated", StringComparison.Ordinal), "the Patient replay probe ran");
+        rig.Logs.Entries.ShouldNotContain(e => e.Message.Contains("reference", StringComparison.OrdinalIgnoreCase), logs);
+    }
+    /// <summary>
     /// West's Patient inventory runs into the byte budget: nothing read proves the witnesses absent, so the Patient view is kept
     /// with a warning that no witness set was found before the probe budget ran out.
     /// </summary>
