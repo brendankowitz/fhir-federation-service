@@ -15,7 +15,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
 /// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
 /// combination is searched. Every source must also store references to Patients enough to draw a list of every base
-/// composition it can be served (<see cref="ReferenceListPattern.Servable"/>), each arm with a row of its own and a row naming the same id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw"/>).</para>
+/// shape it can be served (<see cref="ReferenceListPattern.Servable"/>), arms sharing an id included, each arm with a row of its own and each arm whose id no other arm shares with a row naming that id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw"/>).</para>
 /// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
@@ -153,9 +153,9 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(new ReferenceCertificationOutcome.NoWitnesses(absent, PeerOf(absent, collisions), "distinct-codes"));
         }
 
-        // Every source is sent lists of up to the certified bound in every base composition the registry can serve it, so each
-        // composition needs a list whose every arm is a Patient the source stores a reference to, each a distinguishable arm.
-        // A composition no list can be drawn for in an inventory read to its end proves the set absent; in a prefix, the
+        // Every source is sent lists of up to the certified bound in every shape the registry can serve it, so each
+        // shape needs a list whose every arm is a Patient the source stores a reference to, each a distinguishable arm.
+        // A shape no list can be drawn for in an inventory read to its end proves the set absent; in a prefix, the
         // rest might be unread.
         IReadOnlyList<ReferenceListPattern> patterns = ReferenceListPattern.Servable(Shards.Count);
         var lists = new Dictionary<ShardId, IReadOnlyList<(ReferenceListPattern Pattern, ResourceKey[] Keys)>>();

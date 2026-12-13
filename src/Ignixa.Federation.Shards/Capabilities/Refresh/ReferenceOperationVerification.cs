@@ -18,7 +18,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <summary>
 /// Verifies a complete witness set against the view a reference certification run would publish: the Observation strict and
 /// replay probes on every owner, then per pair the token OR lists, the reference lookups, include, forward chain, reverse
-/// chain and count dialect, and finally on every source a reference list of every base composition of one to
+/// chain and count dialect, and finally on every source a reference list of every shape (owners, and arms sharing an id) of one to
 /// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> keys it can be served (<see cref="ReferenceListPattern"/>), the
 /// certified bound. Any failure refuses the whole admission.
 /// </summary>
@@ -127,7 +127,7 @@ internal sealed class ReferenceOperationVerification
         return new ReferenceCertificationOutcome.Certified(_view, witnesses.Partners);
     }
 
-    // One list of every base composition of one to MaxReferenceAlternatives keys the source can be served, as the
+    // One list of every shape of one to MaxReferenceAlternatives keys the source can be served, arms sharing an id included, as the
     // two served builders spell it for that source: the revinclude source lookup and the distributed forward primary, rebuilt
     // through replay from the list alone. Each distinct request is sent once and must return exactly the inventoried rows whose
     // stored subject names one of the list's keys; every arm has a row of its own, so an ignored arm returns another set.

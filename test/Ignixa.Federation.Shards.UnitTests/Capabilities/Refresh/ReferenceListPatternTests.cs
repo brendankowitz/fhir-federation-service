@@ -17,18 +17,31 @@ public sealed class ReferenceListPatternTests
     {
         {
             2,
-            ["own", "F1", "own,own", "own,F1", "F1,F1", "own,own,own", "own,own,F1", "own,F1,F1", "F1,F1,F1"]
+            [
+                "own", "F1",
+                "own,own", "own,F1", "F1,F1", "own=F1",
+                "own,own,own", "own,own,F1", "own,F1,F1", "F1,F1,F1", "own=F1,own", "own=F1,F1",
+            ]
         },
         {
             3,
-            ["own", "F1", "own,own", "own,F1", "F1,F1", "F1,F2", "own,own,own", "own,own,F1", "own,F1,F1", "own,F1,F2", "F1,F1,F1", "F1,F1,F2"]
+            [
+                "own", "F1",
+                "own,own", "own,F1", "F1,F1", "F1,F2", "own=F1", "F1=F2",
+                "own,own,own", "own,own,F1", "own,F1,F1", "own,F1,F2", "F1,F1,F1", "F1,F1,F2",
+                "own=F1,own", "own=F1,F1", "own=F1,F2", "F1=F2,own", "F1=F2,F1", "own=F1=F2",
+            ]
         },
         {
             4,
-            ["own", "F1", "own,own", "own,F1", "F1,F1", "F1,F2", "own,own,own", "own,own,F1", "own,F1,F1", "own,F1,F2", "F1,F1,F1", "F1,F1,F2", "F1,F2,F3"]
+            [
+                "own", "F1",
+                "own,own", "own,F1", "F1,F1", "F1,F2", "own=F1", "F1=F2",
+                "own,own,own", "own,own,F1", "own,F1,F1", "own,F1,F2", "F1,F1,F1", "F1,F1,F2", "F1,F2,F3",
+                "own=F1,own", "own=F1,F1", "own=F1,F2", "F1=F2,own", "F1=F2,F1", "F1=F2,F3", "own=F1=F2", "F1=F2=F3",
+            ]
         },
     };
-
     [Theory]
     [MemberData(nameof(Registries))]
     public void EveryServableComposition_IsListedOnce_AndNoOther(int owners, string[] expected)
@@ -79,6 +92,27 @@ public sealed class ReferenceListPatternTests
         Pattern("F1,F2").Draw(own, foreign).ShouldBeNull();
     }
 
+    [Fact]
+    public void Draw_PutsArmsOfOneGroupOnOneIdUnderDistinctOwners_AndOtherArmsOnOtherIds()
+    {
+        ResourceKey[] own = Under("a");
+        ResourceKey[] foreign = [.. Under("b"), .. Under("c"), .. Under("d")];
+
+        Render(Pattern("own=F1,own").Draw(own, foreign)).ShouldBe(["a/i1", "b/i1", "a/i2"]);
+        Render(Pattern("own=F1,F1").Draw(own, foreign)).ShouldBe(["a/i1", "b/i1", "b/i2"]);
+        Render(Pattern("F1=F2,F3").Draw(own, foreign)).ShouldBe(["b/i1", "c/i1", "d/i2"]);
+        Render(Pattern("F1=F2=F3").Draw(own, foreign)).ShouldBe(["b/i1", "c/i1", "d/i1"]);
+    }
+
+    [Fact]
+    public void Draw_NeedsTheSharedIdUnderEveryOwnerOfTheGroup()
+    {
+        ResourceKey[] own = [Key("a", "i1"), Key("a", "i2")];
+        ResourceKey[] foreign = [Key("b", "i2"), Key("c", "i1")];
+
+        Pattern("own=F1=F2").Draw(own, foreign).ShouldBeNull();
+        Render(Pattern("own=F1").Draw(own, foreign)).ShouldBe(["a/i1", "c/i1"]);
+    }
     private static string[]? Render(ResourceKey[]? keys) => keys?.Select(k => $"{k.Shard.Value}/{k.Id.Value}").ToArray();
     private static ReferenceListPattern Pattern(string label) => ReferenceListPattern.Servable(4).Single(p => p.ToString() == label);
 

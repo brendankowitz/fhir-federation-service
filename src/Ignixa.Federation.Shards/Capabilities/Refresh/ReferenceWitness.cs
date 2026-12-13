@@ -28,7 +28,7 @@ internal sealed record ReferenceWitness(
 /// <param name="Pairs">One entry per pair of owners, in registry order; never empty.</param>
 /// <param name="Partners">Each owner's first witness partner.</param>
 /// <param name="Lists">
-/// For every source, one list of each composition it can be served (<see cref="ReferenceListPattern.Servable"/>), every
+/// For every source, one list of each shape it can be served (<see cref="ReferenceListPattern.Servable"/>), every
 /// arm a Patient named by at least one inventoried row on the source, so an ignored arm returns another set.
 /// </param>
 internal sealed record ReferenceWitnessSet(

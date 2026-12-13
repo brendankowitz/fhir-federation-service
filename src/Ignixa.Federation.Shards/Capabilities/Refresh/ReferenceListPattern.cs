@@ -5,72 +5,78 @@ using Ignixa.Federation.Core.Shards;
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
-/// One base composition a generated reference list can have on the source it is sent to: how many arms name the source's
-/// own Patients, and how the rest are partitioned among distinct other owners. <c>own,F1,F1</c> is one own Patient and two of
-/// one other owner's; <c>F1,F2,F3</c> is one each of three other owners'.
+/// One shape a generated reference list can have on the source it is sent to: which owner each arm names, the source's own
+/// or one of the distinct other owners, and which arms share a bare id. <c>own,F1,F1</c> is one own Patient and two of one
+/// other owner's, all with distinct ids; <c>own=F1,F2</c> is the same id under the source's base and another owner's, plus
+/// another id under a third owner's base.
 /// </summary>
 /// <remarks>
-/// A backend may treat lists of different compositions differently, so certifying lists of up to
-/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms means verifying every composition a source can be served,
-/// not one list per length.
+/// A backend may treat lists of different shapes differently, so certifying lists of up to
+/// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms means verifying every shape a source can be served, not one
+/// list per length. A served revinclude page can hold the same id from several owners beside other Patients, so arms that
+/// share a bare id are shapes of their own: a backend that collapses alternatives by bare id drops an arm only there.
 /// </remarks>
 internal sealed record ReferenceListPattern
 {
     // The most choices one draw explores before giving up; an inventory has at most a few dozen referenced Patients.
     private const int SearchBudget = 100_000;
 
-    private ReferenceListPattern(int own, ImmutableArray<int> foreign)
-    {
-        Own = own;
-        Foreign = foreign;
-    }
+    // Arms sharing a bare id, each a group of owner ranks: 0 the source, k > 0 the kth distinct other owner. Canonical:
+    // larger groups first, then by their ranks; within a group, ranks ascending.
+    private readonly ImmutableArray<ImmutableArray<int>> _groups;
 
-    /// <summary>Gets how many arms name the source's own Patients.</summary>
-    public int Own { get; }
-
-    /// <summary>Gets, for each distinct other owner the list names, how many of its Patients; largest first.</summary>
-    public ImmutableArray<int> Foreign { get; }
+    private ReferenceListPattern(ImmutableArray<ImmutableArray<int>> groups) => _groups = groups;
 
     /// <summary>Gets the number of arms.</summary>
-    public int Length => Own + Foreign.Sum();
+    public int Length => _groups.Sum(group => group.Length);
+
+    // The number of distinct other owners the shape names.
+    private int Others => _groups.SelectMany(group => group).Where(rank => rank > 0).Distinct().Count();
 
     /// <summary>
-    /// Every composition of one to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms a source in a registry of
-    /// <paramref name="owners"/> owners can be served: each needs at most <paramref name="owners"/> - 1 other owners.
+    /// Every shape of one to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms a source in a registry of
+    /// <paramref name="owners"/> owners can be served: each names at most <paramref name="owners"/> - 1 other owners, and
+    /// arms sharing an id name distinct owners.
     /// </summary>
     /// <param name="owners">The number of registered owners; at least two.</param>
-    /// <returns>The compositions, shorter lists first, then those with more own arms first.</returns>
+    /// <returns>The shapes, shorter lists first; then those with distinct ids, then fewer distinct ids; then more own arms
+    /// first.</returns>
     public static IReadOnlyList<ReferenceListPattern> Servable(int owners)
     {
         var patterns = new List<ReferenceListPattern>();
         for (int length = 1; length <= ReferencePathTerms.MaxReferenceAlternatives; length++)
         {
-            for (int own = length; own >= 0; own--)
+            var shapes = new Dictionary<string, ReferenceListPattern>(StringComparer.Ordinal);
+            foreach (int[] ids in IdPartitions(length))
             {
-                foreach (ImmutableArray<int> foreign in Partitions(length - own, length - own))
+                foreach (int[] ranks in Ranks(length))
                 {
-                    if (foreign.Length <= owners - 1)
+                    if (Shape(ids, ranks) is { } shape && shape.Others <= owners - 1)
                     {
-                        patterns.Add(new ReferenceListPattern(own, foreign));
+                        shapes.TryAdd(shape.ToString(), shape);
                     }
                 }
             }
+
+            patterns.AddRange(shapes.Values.OrderByDescending(shape => shape._groups.Length).ThenBy(shape => shape.SortKey(), StringComparer.Ordinal));
         }
 
         return patterns;
     }
 
     /// <summary>
-    /// Draws one list of this composition from the Patients a source stores references to, or returns <see langword="null"/>
-    /// when they cannot supply it. Every arm is a referenced Patient whose id the source also references under another
-    /// owner's base, and no two arms share an id, so each arm has a row of its own and an excluded row naming the same id
-    /// under another base: a backend that ignores the base, or drops an arm, returns another set.
+    /// Draws one list of this shape from the Patients a source stores references to, or returns <see langword="null"/> when
+    /// they cannot supply it. Every arm is a referenced Patient whose id the source also references under another owner's
+    /// base; arms of one group share an id and name distinct owners, and arms of different groups have distinct ids. So every
+    /// arm has a row of its own, and every arm whose id no other arm shares has an excluded row naming that id under another
+    /// base: a backend that ignores the base, drops an arm or merges arms by id returns another set.
     /// </summary>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
+    /// <returns>The keys, in the shape's arm order.</returns>
     public ResourceKey[]? Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign)
     {
-        // Ids referenced under at least two owners' bases: only their keys have an excluded same-id row to tell apart.
+        // Ids referenced under at least two owners' bases: only their keys have a same-id row under another base.
         HashSet<string> twinned =
         [
             .. own.Concat(foreign).GroupBy(key => key.Id.Value, StringComparer.Ordinal)
@@ -78,127 +84,159 @@ internal sealed record ReferenceListPattern
                 .Select(id => id.Key),
         ];
         ResourceKey[] ownCandidates = [.. own.Where(key => twinned.Contains(key.Id.Value))];
-        IGrouping<ShardId, ResourceKey>[] owners =
+        ResourceKey[][] owners =
         [
-            .. foreign.Where(key => twinned.Contains(key.Id.Value)).GroupBy(key => key.Shard).OrderByDescending(owner => owner.Count()),
+            .. foreign.Where(key => twinned.Contains(key.Id.Value)).GroupBy(key => key.Shard)
+                .OrderByDescending(owner => owner.Count()).Select(owner => owner.ToArray()),
         ];
 
-        var chosen = new List<ResourceKey>(Length);
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        var usedOwners = new HashSet<ShardId>();
+        (int Rank, int Group)[] arms = [.. _groups.SelectMany((group, index) => group.Select(rank => (rank, index)))];
+        var chosen = new ResourceKey[arms.Length];
+        var picked = new int[arms.Length];
+        var boundOwner = new Dictionary<int, ResourceKey[]>();
+        var boundId = new Dictionary<int, string>();
         int budget = SearchBudget;
-        return ChooseOwn(0, 0) ? [.. chosen] : null;
+        return Choose(0) ? chosen : null;
 
-        // Own arms first, from start onwards, then the foreign parts; every arm takes an id no other arm has.
-        bool ChooseOwn(int start, int taken)
+        bool Choose(int arm)
         {
-            if (taken == Own)
-            {
-                return ChoosePart(0);
-            }
-
-            for (int i = start; i < ownCandidates.Length && --budget > 0; i++)
-            {
-                if (Take(ownCandidates[i]) && (ChooseOwn(i + 1, taken + 1) || Untake()))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        bool ChoosePart(int part)
-        {
-            if (part == Foreign.Length)
+            if (arm == arms.Length)
             {
                 return true;
             }
 
-            foreach (IGrouping<ShardId, ResourceKey> owner in owners)
+            (int rank, int group) = arms[arm];
+            if (rank == 0 || boundOwner.ContainsKey(rank))
+            {
+                return ChooseFrom(arm, rank == 0 ? ownCandidates : boundOwner[rank]);
+            }
+
+            foreach (ResourceKey[] owner in owners.Where(owner => !boundOwner.ContainsValue(owner)))
             {
                 if (--budget <= 0)
                 {
                     return false;
                 }
 
-                if (usedOwners.Add(owner.Key))
-                {
-                    if (ChooseFrom([.. owner], 0, 0, part))
-                    {
-                        return true;
-                    }
-
-                    usedOwners.Remove(owner.Key);
-                }
-            }
-
-            return false;
-        }
-
-        bool ChooseFrom(ResourceKey[] keys, int start, int taken, int part)
-        {
-            if (taken == Foreign[part])
-            {
-                return ChoosePart(part + 1);
-            }
-
-            for (int i = start; i < keys.Length && --budget > 0; i++)
-            {
-                if (Take(keys[i]) && (ChooseFrom(keys, i + 1, taken + 1, part) || Untake()))
+                boundOwner[rank] = owner;
+                if (ChooseFrom(arm, owner))
                 {
                     return true;
                 }
+
+                boundOwner.Remove(rank);
             }
 
             return false;
         }
 
-        bool Take(ResourceKey key)
+        // A singleton arm after another singleton of the same owner takes a later key, so each set is tried once.
+        bool ChooseFrom(int arm, ResourceKey[] keys)
         {
-            if (!ids.Add(key.Id.Value))
+            (int rank, int group) = arms[arm];
+            bool follows = arm > 0 && arms[arm - 1].Rank == rank && _groups[group].Length == 1 && _groups[arms[arm - 1].Group].Length == 1;
+            for (int i = follows ? picked[arm - 1] + 1 : 0; i < keys.Length && --budget > 0; i++)
             {
-                return false;
+                string id = keys[i].Id.Value;
+                bool fits = boundId.TryGetValue(group, out string? shared)
+                    ? shared == id
+                    : !boundId.ContainsValue(id);
+                if (!fits)
+                {
+                    continue;
+                }
+
+                bool binds = !boundId.ContainsKey(group);
+                boundId[group] = id;
+                chosen[arm] = keys[i];
+                picked[arm] = i;
+                if (Choose(arm + 1))
+                {
+                    return true;
+                }
+
+                if (binds)
+                {
+                    boundId.Remove(group);
+                }
             }
 
-            chosen.Add(key);
-            return true;
-        }
-
-        // Undoes the last Take; false, so a failed branch reads as one expression.
-        bool Untake()
-        {
-            ids.Remove(chosen[^1].Id.Value);
-            chosen.RemoveAt(chosen.Count - 1);
             return false;
         }
     }
 
-    /// <summary>Returns the fixed label of the composition, such as <c>own,F1,F1</c>; never a value.</summary>
+    /// <summary>
+    /// Returns the fixed label of the shape, such as <c>own,F1,F1</c> or <c>own=F1,F2</c>, arms sharing an id joined by
+    /// <c>=</c>; never a value.
+    /// </summary>
     public override string ToString() =>
-        string.Join(',', Enumerable.Repeat("own", Own).Concat(Foreign.SelectMany((count, index) => Enumerable.Repeat($"F{index + 1}", count))));
+        string.Join(',', _groups.Select(group => string.Join('=', group.Select(rank => rank == 0 ? "own" : $"F{rank}"))));
 
-    /// <summary>Gets whether <paramref name="other"/> is the same composition.</summary>
-    public bool Equals(ReferenceListPattern? other) => other is not null && Own == other.Own && Foreign.SequenceEqual(other.Foreign);
+    /// <summary>Gets whether <paramref name="other"/> is the same shape.</summary>
+    public bool Equals(ReferenceListPattern? other) => other is not null && ToString() == other.ToString();
 
     /// <inheritdoc/>
     public override int GetHashCode() => ToString().GetHashCode(StringComparison.Ordinal);
 
-    // The partitions of total into parts of at most largest, each listed largest first.
-    private static IEnumerable<ImmutableArray<int>> Partitions(int total, int largest)
-    {
-        if (total == 0)
-        {
-            yield return [];
-            yield break;
-        }
+    // Orders groups and shapes: larger groups first, then by ranks, the source's own before other owners'.
+    private string SortKey() => string.Join('|', _groups.Select(GroupKey));
 
-        for (int first = Math.Min(total, largest); first >= 1; first--)
+    private static string GroupKey(ImmutableArray<int> group) => $"{9 - group.Length}:{string.Join('.', group)}";
+
+    // The canonical shape of arms with these id classes and owner ranks, or null when two arms of one id name one owner.
+    // Other owners are anonymous, so of every renumbering of them the least ordered is kept.
+    private static ReferenceListPattern? Shape(int[] ids, int[] ranks)
+    {
+        int[] others = [.. ranks.Where(rank => rank > 0).Distinct().Order()];
+        ReferenceListPattern? least = null;
+        foreach (int[] renumbering in Permutations(others.Length))
         {
-            foreach (ImmutableArray<int> rest in Partitions(total - first, first))
+            ImmutableArray<ImmutableArray<int>> groups =
+            [
+                .. Enumerable.Range(0, ranks.Length)
+                    .GroupBy(arm => ids[arm])
+                    .Select(group => group.Select(arm => ranks[arm] == 0 ? 0 : renumbering[Array.IndexOf(others, ranks[arm])] + 1).Order().ToImmutableArray())
+                    .OrderBy(GroupKey, StringComparer.Ordinal),
+            ];
+            if (groups.Any(group => group.Distinct().Count() != group.Length))
             {
-                yield return [first, .. rest];
+                return null;
+            }
+
+            var shape = new ReferenceListPattern(groups);
+            if (least is null || string.CompareOrdinal(shape.SortKey(), least.SortKey()) < 0)
+            {
+                least = shape;
             }
         }
+
+        return least;
     }
+
+    // Every partition of length arms into id classes, numbered in order of first appearance.
+    private static IEnumerable<int[]> IdPartitions(int length) => Growth(length);
+
+    // Every owner rank per arm: 0 the source, or another owner numbered in order of first appearance.
+    private static IEnumerable<int[]> Ranks(int length) => Growth(length).SelectMany(foreign =>
+        Subsets(length).Select(isOwn => foreign.Select((rank, arm) => isOwn[arm] ? 0 : rank + 1).ToArray()));
+
+    // Restricted growth strings: each position takes a number already used or the next unused one.
+    private static IEnumerable<int[]> Growth(int length)
+    {
+        IEnumerable<int[]> strings = [[]];
+        for (int position = 0; position < length; position++)
+        {
+            strings = strings.SelectMany(prefix => Enumerable.Range(0, (prefix.Length == 0 ? 0 : prefix.Max() + 1) + 1).Select(next => (int[])[.. prefix, next]));
+        }
+
+        return strings;
+    }
+
+    private static IEnumerable<bool[]> Subsets(int length) =>
+        Enumerable.Range(0, 1 << length).Select(mask => Enumerable.Range(0, length).Select(arm => (mask & (1 << arm)) != 0).ToArray());
+
+    private static IEnumerable<int[]> Permutations(int count) =>
+        count == 0
+            ? [[]]
+            : Permutations(count - 1).SelectMany(rest => Enumerable.Range(0, count).Select(at => (int[])[.. rest[..at], count - 1, .. rest[at..]]));
 }

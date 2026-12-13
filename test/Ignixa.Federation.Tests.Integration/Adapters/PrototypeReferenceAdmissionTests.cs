@@ -127,6 +127,23 @@ public sealed class PrototypeReferenceAdmissionTests
     }
 
     /// <summary>
+    /// West answers every list in full unless it has three alternatives, where it keeps one alternative per bare id. A served
+    /// revinclude page with the shared Patient of both owners and one more Patient sends west exactly such a triple, so
+    /// every source is verified with triples naming one id under two bases: the admission must not certify.
+    /// </summary>
+    [Fact]
+    public async Task ASourceThatMergesArmsSharingAnIdInATriple_IsNotCertified()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.West.MergesArmsSharingAnIdInATriple = true;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        admission.ShouldBeNull($"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
+    }
+    /// <summary>
     /// West honours singleton and pair lookups but ignores the third arm of any longer list. A served revinclude page of three
     /// matches would silently miss includes on west, so the admission must not certify: every source is sent lists of three.
     /// </summary>

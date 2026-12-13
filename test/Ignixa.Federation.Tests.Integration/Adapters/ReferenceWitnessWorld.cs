@@ -58,6 +58,7 @@ internal sealed class ReferenceWitnessWorld
         ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
         ("reference OR drops the third arm of a triple", "ReferenceLookup", "west", "east"),
         ("reference OR ignores the base for two of one foreign base", "ReferenceLookup", "west", "east"),
+        ("reference OR merges arms sharing an id in a triple", "ReferenceLookup", "west", "east"),
         ("lookup returns a changed subject at the same version", "ReferenceLookup", "west", "east"),
         ("lookup returns a newer version with the same subject", "ReferenceLookup", "west", "east"),
         ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
@@ -127,6 +128,9 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "reference OR ignores the base for two of one foreign base":
                 West.IgnoresTheBaseForTwoOfOneForeignBase = true;
+                break;
+            case "reference OR merges arms sharing an id in a triple":
+                West.MergesArmsSharingAnIdInATriple = true;
                 break;
             case "lookup returns a changed subject at the same version":
                 West.ChangesLookupSubjects = true;
@@ -322,6 +326,12 @@ internal sealed class WitnessOwner
     /// id alone, ignoring the base, so it also returns rows naming those ids under any other base; any other list is exact.
     /// </summary>
     public bool IgnoresTheBaseForTwoOfOneForeignBase { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a reference OR list of exactly three alternatives keeps only the first alternative of each bare id:
+    /// a triple naming one id under two bases answers for one of them. Lists of other lengths are answered in full.
+    /// </summary>
+    public bool MergesArmsSharingAnIdInATriple { get; set; }
 
     /// <summary>
     /// Gets or sets whether a Patient search projected with <c>_elements</c> also returns one Patient the same search without
@@ -608,6 +618,11 @@ internal sealed class WitnessOwner
             : DropsThirdReferenceArm || (DropsAnArmAcrossThreeBases && threeBases) || (DropsAnArmAcrossThreeForeignBases && threeForeignBases)
                 ? alternatives.Take(2)
             : alternatives;
+        if (MergesArmsSharingAnIdInATriple && alternatives.Count == 3)
+        {
+            answered = answered.DistinctBy(IdOf, StringComparer.Ordinal);
+        }
+
         bool idOnly = IgnoresTheBaseForTwoOfOneForeignBase && alternatives.Count == 2 && bases is [{ } onlyBase]
             && onlyBase.Length > 0 && onlyBase != BaseUrl;
         return key switch
