@@ -97,15 +97,19 @@ internal sealed record ReferenceListPattern
             .SelectMany(named => registered.Select(owner => new ResourceKey(owner, named.Type, named.Id)))
             .Where(control => !list.Contains(control));
 
-    /// <summary>Whether <paramref name="referenced"/>, what a source stores references to, holds every one of <paramref name="list"/>'s <see cref="ExcludedControls"/>.</summary>
-    public static bool IsControlled(IReadOnlyCollection<ResourceKey> list, IReadOnlyList<ShardId> registered, IReadOnlySet<ResourceKey> referenced) =>
-        ExcludedControls(list, registered).All(referenced.Contains);
+    /// <summary>
+    /// Whether a list may be sent to a source: <paramref name="referenced"/>, what the source stores references to, holds a
+    /// positive for every arm of <paramref name="list"/> and every one of its <see cref="ExcludedControls"/>. This is the one
+    /// check every drawn list, pair lookup and forward-chain list is held to before it is sent.
+    /// </summary>
+    public static bool IsWitnessed(IReadOnlyCollection<ResourceKey> list, IReadOnlyList<ShardId> registered, IReadOnlySet<ResourceKey> referenced) =>
+        list.All(referenced.Contains) && ExcludedControls(list, registered).All(referenced.Contains);
 
     /// <summary>
     /// Draws one list of this shape from the Patients a source stores references to, or says they cannot supply it, or that
     /// the search stopped at its choice budget first. Arms of one group share an id and name distinct owners, arms of
     /// different groups have distinct ids, and every arm is a referenced Patient, so every arm has a row of its own; the
-    /// list must also have every one of its <see cref="ExcludedControls"/> stored on the source.
+    /// list must also have every one of its <see cref="ExcludedControls"/> stored on the source (<see cref="IsWitnessed"/>).
     /// </summary>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
@@ -129,7 +133,7 @@ internal sealed record ReferenceListPattern
 
         // Only an arm whose id the source stores under every registered base can meet the invariant, whatever list it is in:
         // the others are never tried. The drawn list is still held to the invariant itself.
-        bool Complete(ResourceKey key) => IsControlled([key], registered, referenced);
+        bool Complete(ResourceKey key) => IsWitnessed([key], registered, referenced);
         ResourceKey[] ownCandidates = [.. own.Where(Complete)];
         ResourceKey[][] owners = [.. assignment.Select(shard => foreign.Where(key => key.Shard == shard && Complete(key)).ToArray())];
 
@@ -150,7 +154,7 @@ internal sealed record ReferenceListPattern
         {
             if (arm == arms.Length)
             {
-                return IsControlled(chosen, registered, referenced);
+                return IsWitnessed(chosen, registered, referenced);
             }
 
             int rank = arms[arm].Rank;

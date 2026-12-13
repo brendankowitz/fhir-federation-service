@@ -347,6 +347,29 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// East's third Orchid has its excluded control on every owner, a reference to west's orchid-3, but no owner stores a
+    /// reference to east's orchid-3 itself: the forward chain's list would have an arm with no positive row, which a backend
+    /// dropping that arm would pass. The witness set is incomplete: the Patient view, with no rewritten request naming it.
+    /// </summary>
+    [Fact]
+    public async Task AChainListArmWithoutAPositiveRow_KeepsThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.AddPatient("orchid-3", ReferenceWitnessWorld.SharedFamily, "Ola");
+            world.East.AddObservation("e-w-o3", world.West.BaseUrl + "/Patient/orchid-3", "c-e-w-o3");
+            world.West.AddObservation("w-own-o3", world.West.BaseUrl + "/Patient/orchid-3", "c-w-own-o3");
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("missing forward-chain-same-id-control", customMessage: logs);
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests)
+            .ShouldAllBe(r => !r.Target.StartsWith("/fhir/Observation", StringComparison.Ordinal) || !r.Target.Contains("orchid-3", StringComparison.Ordinal), logs);
+    }
+    /// <summary>
     /// East's third Orchid leaves the forward chain's name list uncontrolled, which alone keeps the Patient view; but west also
     /// drops the third arm of every list of three, which the reference-list matrix, verified after the forward chain, shows.
     /// The uncontrolled list is recorded and only its primaries skipped; every other probe still runs, and any failure wins:

@@ -158,7 +158,7 @@ internal sealed class ReferenceOperationVerification
         PlannedOccurrence chain = forward.Occurrences.Single(o => o.ReplacementKey is not null);
         foreach ((_, ResourceKey[] keys) in lists)
         {
-            if (!Controlled(source, keys))
+            if (!Witnessed(source, keys))
             {
                 return false;
             }
@@ -207,10 +207,11 @@ internal sealed class ReferenceOperationVerification
 
     private ShardDescriptor OwnerOf(ShardId shard) => Shards.Single(s => s.Id == shard);
 
-    // Whether source stores every excluded control the list sent to it must leave out. Discovery draws only such lists, so a
-    // failure here is a defect in what was drawn; verification still never sends a list the invariant does not cover.
-    private bool Controlled(ShardDescriptor source, ResourceKey[] keys) =>
-        ReferenceListPattern.IsControlled(keys, [.. Shards.Select(shard => shard.Id)], _inventory.Referenced(source));
+    // Whether source stores a positive for every arm of the list and every excluded control it must leave out. Discovery draws
+    // only such lists, so a drawn list failing here is a defect in what was drawn; verification still never sends a list the
+    // invariant does not cover.
+    private bool Witnessed(ShardDescriptor source, ResourceKey[] keys) =>
+        ReferenceListPattern.IsWitnessed(keys, [.. Shards.Select(shard => shard.Id)], _inventory.Referenced(source));
 
     // Exactly the expected rows, each at its inventoried version and with the same relevant body.
     private static bool Matches(List<ShardEntry> returned, List<ReferenceRow> expected) =>
@@ -267,7 +268,7 @@ internal sealed class ReferenceOperationVerification
             {
                 ShardDescriptor queried = OwnerOf(request.Shard);
                 _step.Enter(ReferenceProbe.ReferenceLookup, queried, Partner(a, queried));
-                if (!Controlled(queried, page))
+                if (!Witnessed(queried, page))
                 {
                     return false;
                 }
@@ -416,9 +417,9 @@ internal sealed class ReferenceOperationVerification
             return (false, null);
         }
 
-        // The key set both searches agree on is the list every owner would be sent: it must hold the excluded-control
-        // invariant on each before any primary is sent, or the witness set is incomplete.
-        if (Shards.FirstOrDefault(shard => !Controlled(shard, [.. keys])) is { } uncontrolled)
+        // The key set both searches agree on is the list every owner would be sent: each owner must store a positive for every
+        // arm and every excluded control before any primary is sent, or the witness set is incomplete.
+        if (Shards.FirstOrDefault(shard => !Witnessed(shard, [.. keys])) is { } uncontrolled)
         {
             return (false, uncontrolled);
         }

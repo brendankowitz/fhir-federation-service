@@ -111,7 +111,7 @@ internal sealed class ReferenceWitnessDiscovery(
                     ResourceKey[] pairKeys = [Key(a, PatientType, parsed), Key(b, PatientType, parsed)];
                     ShardDescriptor[] uncontrolled =
                     [
-                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsControlled([key], Registered, inventory.Referenced(source)))),
+                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsWitnessed([key], Registered, inventory.Referenced(source)))),
                     ];
                     if (uncontrolled.Length == 0)
                     {
