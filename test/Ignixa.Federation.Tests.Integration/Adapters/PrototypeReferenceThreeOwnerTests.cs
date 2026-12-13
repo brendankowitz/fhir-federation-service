@@ -209,6 +209,32 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
+    /// East references id <c>aa</c> only under west's and north's bases, and matches an id two other owners' bases share in a
+    /// list of three by id alone. A list naming west/aa and north/aa beside another Patient would pass, as no row names
+    /// <c>aa</c> under any other base; the served page holding west/shared and north/shared would then also return east's own
+    /// <c>shared</c> rows. Every such group needs a row under a base it leaves out, which the list must exclude, so the host
+    /// stays cold (or, with no such row anywhere, keeps the Patient view): never certified.
+    /// </summary>
+    [Fact]
+    public async Task AnOwnerThatIgnoresTheBaseForAnIdOtherOwnersShareInATriple_IsNeverCertified()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r =>
+            {
+                WitnessOwner east = r.World.East;
+                east.AddObservation("east-aa-west", $"{r.World.West.BaseUrl}/Patient/aa", "c-east-aa-west");
+                east.AddObservation("east-aa-north", $"{r.North.BaseUrl}/Patient/aa", "c-east-aa-north");
+                east.IgnoresTheBaseForAnIdForeignBasesShareInATriple = true;
+            },
+            "north");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        (admission?.ReadableResourceTypes.Length ?? 0).ShouldBeLessThan(2, rig.AllLogs());
+        rig.SingleWarning().ShouldContain("probe ReferenceLookup failed on shard east (k7q2)", customMessage: rig.AllLogs());
+    }
+
+    /// <summary>
     /// East and west's shared Patient needs a reference to each on every other owner. North, whose Observation inventory is
     /// cut by the row bound, and south, read to its end, both lack the reference to west's; south and west are witnessed on
     /// another id of their own. South's complete inventory proves the witness set absent, whichever of the two the registry

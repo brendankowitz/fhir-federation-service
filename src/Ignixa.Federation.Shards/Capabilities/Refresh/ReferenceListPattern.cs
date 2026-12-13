@@ -38,7 +38,14 @@ internal sealed record ReferenceListPattern
     // larger groups first, then by their ranks; within a group, ranks ascending.
     private readonly ImmutableArray<ImmutableArray<int>> _groups;
 
-    private ReferenceListPattern(ImmutableArray<ImmutableArray<int>> groups) => _groups = groups;
+    // The number of owners the registry the shape was made for has.
+    private readonly int _registered;
+
+    private ReferenceListPattern(ImmutableArray<ImmutableArray<int>> groups, int registered)
+    {
+        _groups = groups;
+        _registered = registered;
+    }
 
     /// <summary>Gets the number of arms.</summary>
     public int Length => _groups.Sum(group => group.Length);
@@ -64,7 +71,7 @@ internal sealed record ReferenceListPattern
             {
                 foreach (int[] ranks in Ranks(length))
                 {
-                    if (Shape(ids, ranks) is { } shape && shape.Others <= owners - 1)
+                    if (Shape(ids, ranks, owners) is { } shape && shape.Others <= owners - 1)
                     {
                         shapes.TryAdd(shape.ToString(), shape);
                     }
@@ -82,7 +89,8 @@ internal sealed record ReferenceListPattern
     /// the search stopped at its choice budget first. Every arm is a referenced Patient whose id the source also references under another owner's
     /// base; arms of one group share an id and name distinct owners, and arms of different groups have distinct ids. So every
     /// arm has a row of its own, and every arm whose id no other arm shares has an excluded row naming that id under another
-    /// base: a backend that ignores the base, drops an arm or merges arms by id returns another set.
+    /// base. A group whose owners leave out a registered owner also needs a row naming its id under a base the group leaves
+    /// out, which the list excludes. So a backend that ignores the base, drops an arm or merges arms by id returns another set.
     /// </summary>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
@@ -101,6 +109,7 @@ internal sealed record ReferenceListPattern
                 .Select(id => id.Key),
         ];
         ResourceKey[] ownCandidates = [.. own.Where(key => twinned.Contains(key.Id.Value))];
+        ResourceKey[] referenced = [.. own, .. foreign];
         ResourceKey[][] owners =
         [
             .. foreign.Where(key => twinned.Contains(key.Id.Value)).GroupBy(key => key.Shard)
@@ -125,7 +134,7 @@ internal sealed record ReferenceListPattern
         {
             if (arm == arms.Length)
             {
-                return true;
+                return Controlled();
             }
 
             (int rank, int group) = arms[arm];
@@ -151,6 +160,28 @@ internal sealed record ReferenceListPattern
             }
 
             return false;
+        }
+
+        // Every group of two or more arms that leaves out a registered owner has its id referenced under a base it leaves out:
+        // the row the list must exclude, so a backend that ignores the base for that group returns it.
+        bool Controlled()
+        {
+            for (int group = 0; group < _groups.Length; group++)
+            {
+                if (_groups[group].Length < 2 || _groups[group].Length >= _registered)
+                {
+                    continue;
+                }
+
+                string id = boundId[group];
+                HashSet<ShardId> named = [.. Enumerable.Range(0, arms.Length).Where(arm => arms[arm].Group == group).Select(arm => chosen[arm].Shard)];
+                if (!referenced.Any(key => key.Id.Value == id && !named.Contains(key.Shard)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         // A singleton arm after another singleton of the same owner takes a later key, so each set is tried once.
@@ -208,7 +239,7 @@ internal sealed record ReferenceListPattern
 
     // The canonical shape of arms with these id classes and owner ranks, or null when two arms of one id name one owner.
     // Other owners are anonymous, so of every renumbering of them the least ordered is kept.
-    private static ReferenceListPattern? Shape(int[] ids, int[] ranks)
+    private static ReferenceListPattern? Shape(int[] ids, int[] ranks, int registered)
     {
         int[] others = [.. ranks.Where(rank => rank > 0).Distinct().Order()];
         ReferenceListPattern? least = null;
@@ -226,7 +257,7 @@ internal sealed record ReferenceListPattern
                 return null;
             }
 
-            var shape = new ReferenceListPattern(groups);
+            var shape = new ReferenceListPattern(groups, registered);
             if (least is null || string.CompareOrdinal(shape.SortKey(), least.SortKey()) < 0)
             {
                 least = shape;

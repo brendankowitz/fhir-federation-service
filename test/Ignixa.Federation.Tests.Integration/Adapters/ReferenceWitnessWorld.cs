@@ -335,6 +335,12 @@ internal sealed class WitnessOwner
     public bool IgnoresTheBaseForTwoOfOneForeignBase { get; set; }
 
     /// <summary>
+    /// Gets or sets whether, in a <c>subject</c> OR list of three alternatives, an id named under two or more other owners'
+    /// bases is matched by id alone, under any base; every other alternative, and every other list, is exact.
+    /// </summary>
+    public bool IgnoresTheBaseForAnIdForeignBasesShareInATriple { get; set; }
+
+    /// <summary>
     /// Gets or sets whether a reference OR list of exactly three alternatives keeps only the first alternative of each bare id:
     /// a triple naming one id under two bases answers for one of them. Lists of other lengths are answered in full.
     /// </summary>
@@ -639,12 +645,17 @@ internal sealed class WitnessOwner
 
         bool idOnly = IgnoresTheBaseForTwoOfOneForeignBase && alternatives.Count == 2 && bases is [{ } onlyBase]
             && onlyBase.Length > 0 && onlyBase != BaseUrl;
+        HashSet<string?> sharedForeign = IgnoresTheBaseForAnIdForeignBasesShareInATriple && alternatives.Count == 3
+            ? [.. alternatives.Where(a => a.Contains("://", StringComparison.Ordinal) && !a.StartsWith(BaseUrl + "/", StringComparison.Ordinal))
+                .GroupBy(IdOf, StringComparer.Ordinal).Where(id => id.Count() >= 2).Select(id => id.Key)]
+            : [];
         return key switch
         {
             "_id" => alternatives.Contains(observation.Id),
             "code" => (DropsLaterCodeArms ? alternatives.Take(1) : alternatives).Any(observation.Codes.Contains),
             _ when idOnly => answered.Any(searched => IdOf(observation.Subject) is { } stored && stored == IdOf(searched)),
-            _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)),
+            _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)
+                || (sharedForeign.Contains(IdOf(searched)) && IdOf(observation.Subject) == IdOf(searched))),
         };
     }
 

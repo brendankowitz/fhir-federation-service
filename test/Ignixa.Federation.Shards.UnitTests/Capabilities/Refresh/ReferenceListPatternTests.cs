@@ -108,10 +108,26 @@ public sealed class ReferenceListPatternTests
     public void Draw_NeedsTheSharedIdUnderEveryOwnerOfTheGroup()
     {
         ResourceKey[] own = [Key("a", "i1"), Key("a", "i2")];
-        ResourceKey[] foreign = [Key("b", "i2"), Key("c", "i1")];
+        ResourceKey[] foreign = [Key("b", "i2"), Key("c", "i1"), Key("d", "i1")];
 
-        Pattern("own=F1=F2").Draw(own, foreign).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
-        Render(Pattern("own=F1").Draw(own, foreign).Keys).ShouldBe(["a/i1", "c/i1"]);
+        Render(Pattern("own=F1=F2", owners: 3).Draw(own, foreign).Keys).ShouldBe(["a/i1", "c/i1", "d/i1"]);
+        Pattern("own=F1=F2", owners: 3).Draw(own, [Key("b", "i2"), Key("c", "i1")]).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+    }
+
+    /// <summary>
+    /// A group that leaves out a registered owner needs its id referenced under a base it leaves out, the row the list must
+    /// exclude; a group naming every registered owner needs none.
+    /// </summary>
+    [Fact]
+    public void Draw_NeedsAnExcludedSameIdRowUnderABaseAGroupLeavesOut()
+    {
+        ResourceKey[] own = [Key("a", "i2"), Key("a", "i3")];
+        ResourceKey[] onlyTwo = [Key("b", "aa"), Key("c", "aa"), Key("b", "i2"), Key("c", "i3")];
+
+        Pattern("F1=F2", owners: 3).Draw(own, onlyTwo).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
+        Render(Pattern("F1=F2", owners: 3).Draw([.. own, Key("a", "aa")], onlyTwo).Keys).ShouldBe(["b/aa", "c/aa"]);
+        Render(Pattern("own=F1", owners: 2).Draw([Key("a", "aa")], [Key("b", "aa")]).Keys).ShouldBe(["a/aa", "b/aa"]);
+        Pattern("own=F1", owners: 3).Draw([Key("a", "aa")], [Key("b", "aa")]).Outcome.ShouldBe(ReferenceListPattern.DrawOutcome.Absent);
     }
     [Fact]
     public void Draw_ThatStopsAtItsChoiceBudget_IsOverBudget_NeitherAbsentNorFound()
@@ -126,7 +142,7 @@ public sealed class ReferenceListPatternTests
         Pattern("F1,F2,F3").Draw(Under("a"), wide, choices: 3).ShouldBe((ReferenceListPattern.DrawOutcome.OverBudget, null));
     }
     private static string[]? Render(ResourceKey[]? keys) => keys?.Select(k => $"{k.Shard.Value}/{k.Id.Value}").ToArray();
-    private static ReferenceListPattern Pattern(string label) => ReferenceListPattern.Servable(4).Single(p => p.ToString() == label);
+    private static ReferenceListPattern Pattern(string label, int owners = 4) => ReferenceListPattern.Servable(owners).Single(p => p.ToString() == label);
 
     private static ResourceKey Key(string shard, string id) => new(ShardId.Parse(shard), Patient, ResourceId.Parse(id));
 }
