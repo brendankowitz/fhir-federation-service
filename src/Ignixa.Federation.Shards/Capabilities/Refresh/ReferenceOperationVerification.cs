@@ -207,11 +207,12 @@ internal sealed class ReferenceOperationVerification
 
     private ShardDescriptor OwnerOf(ShardId shard) => Shards.Single(s => s.Id == shard);
 
-    // Whether source stores an exact positive for every arm of the list and every excluded control it must leave out. Discovery draws
+    // Whether source stores a positive in every spelling class for every arm of the list and every excluded control it must
+    // leave out. Discovery draws
     // only such lists, so a drawn list failing here is a defect in what was drawn; verification still never sends a list the
     // invariant does not cover.
     private bool Witnessed(ShardDescriptor source, ResourceKey[] keys) =>
-        ReferenceListPattern.IsWitnessed(keys, [.. Shards.Select(shard => shard.Id)], _inventory.ExactlyReferenced(source), _inventory.Referenced(source));
+        ReferenceListPattern.IsWitnessed(keys, [.. Shards.Select(shard => shard.Id)], _inventory.Spellings(source));
 
     // Exactly the expected rows, each at its inventoried version and with the same relevant body.
     private static bool Matches(List<ShardEntry> returned, List<ReferenceRow> expected) =>

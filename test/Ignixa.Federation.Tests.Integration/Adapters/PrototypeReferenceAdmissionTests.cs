@@ -115,6 +115,30 @@ public sealed class PrototypeReferenceAdmissionTests
     }
 
     /// <summary>
+    /// East stores ids a1 to a3 only as absolute references, under its own base and west's, and they sort before every other
+    /// id; east's backend never matches a stored relative reference in a list of three. A served revinclude page of three
+    /// matches would silently miss east's relative rows, so every own arm of every list must have a positive in both own
+    /// spellings: the a-ids are never arms, the lists of three carry relative rows, and the admission must not certify.
+    /// </summary>
+    [Fact]
+    public async Task ASourceDroppingRelativeMatchesOnlyInTriples_IsNotCertified()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        foreach (string id in (string[])["a1", "a2", "a3"])
+        {
+            world.East.AddObservation($"e-{id}", $"{rig.East.BaseUrl}/Patient/{id}", $"c-e-{id}");
+            world.East.AddObservation($"e-w-{id}", $"{rig.West.BaseUrl}/Patient/{id}", $"c-e-w-{id}");
+        }
+
+        world.East.DropsRelativeMatchesInTriples = true;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        (admission?.ReadableResourceTypes.Length ?? 0).ShouldBeLessThan(2, $"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
+    }
+    /// <summary>
     /// West answers every list in full unless it has three alternatives, where it keeps one alternative per bare id. A served
     /// revinclude page with the shared Patient of both owners and one more Patient sends west exactly such a triple, so
     /// every source is verified with triples naming one id under two bases: the admission must not certify.

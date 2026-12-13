@@ -17,7 +17,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// source must also store references to Patients enough to draw a list of every shape it can be served
 /// (<see cref="ReferenceListPattern.Servable"/>) under every assignment of other owners to it
 /// (<see cref="ReferenceListPattern.Assignments"/>), each list holding that same invariant
-/// (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId}, IReadOnlyList{ShardId}, IReadOnlySet{ResourceKey})"/>).</para>/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
+/// (<see cref="ReferenceListPattern.Draw(StoredSpellings, IReadOnlyList{ShardId}, IReadOnlyList{ShardId})"/>).</para>/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
 /// never does. Without proven absence and without a complete witness set within the prefixes, the outcome is
@@ -113,7 +113,7 @@ internal sealed class ReferenceWitnessDiscovery(
                     ResourceKey[] pairKeys = [Key(a, PatientType, parsed), Key(b, PatientType, parsed)];
                     ShardDescriptor[] unwitnessed =
                     [
-                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsWitnessed([key], Registered, inventory.ExactlyReferenced(source), inventory.Referenced(source)))),
+                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsWitnessed([key], Registered, inventory.Spellings(source)))),
                     ];
                     if (unwitnessed.Length == 0)
                     {
@@ -126,8 +126,8 @@ internal sealed class ReferenceWitnessDiscovery(
                         // Named against the pair owner whose exact spelling is missing, or the first owner whose base the id is
                         // missing under on it, or the pair's other owner when that is its own base.
                         IReadOnlySet<ResourceKey> stored = inventory.Referenced(proven);
-                        IReadOnlySet<ResourceKey> exact = inventory.ExactlyReferenced(proven);
-                        if (proven != a && proven != b && pairKeys.FirstOrDefault(key => !exact.Contains(key)) is { } inexact)
+                        StoredSpellings spellings = inventory.Spellings(proven);
+                        if (proven != a && proven != b && pairKeys.FirstOrDefault(key => !spellings.IsPositive(key)) is { } inexact)
                         {
                             incomplete ??= (proven, inexact.Shard == a.Id ? a : b, "third-party-foreign-absolute");
                         }
@@ -180,10 +180,9 @@ internal sealed class ReferenceWitnessDiscovery(
         bool drawsRanOut = false;
         foreach (ShardDescriptor shard in Shards)
         {
-            (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
             // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
             // differently from the same shape under another's.
-            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, shard.Id, own, foreign, Registered, Conclusive(shard), caller, token, inventory.Referenced(shard));
+            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, inventory.Spellings(shard), Registered, Conclusive(shard), caller, token);
             if (draws.Absent is { } absentShape)
             {
                 return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"));
@@ -220,19 +219,6 @@ internal sealed class ReferenceWitnessDiscovery(
         }
 
         return new Found(new ReferenceWitnessSet(witnesses, partners, lists));
-    }
-
-    // The distinct Patients shard's inventoried rows name in an exact spelling (the only keys a list may take as arms), split
-    // into the shard's own and other owners', each in canonical order: shard id, then id.
-    private (ResourceKey[] Own, ResourceKey[] Foreign) Referenced(ShardDescriptor shard)
-    {
-        ResourceKey[] named =
-        [
-            .. inventory.ExactlyReferenced(shard)
-                .OrderBy(key => key.Shard.Value, StringComparer.Ordinal)
-                .ThenBy(key => key.Id.Value, StringComparer.Ordinal),
-        ];
-        return ([.. named.Where(key => key.Shard == shard.Id)], [.. named.Where(key => key.Shard != shard.Id)]);
     }
 
     /// <summary>

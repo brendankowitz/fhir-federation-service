@@ -574,6 +574,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 foreach (string id in new[] { "x2", "x3" })
                 {
                     owner.AddObservation($"{owner.Name}-{id}", $"Patient/{id}", $"c-{owner.Name}-{id}");
+                    owner.AddObservation($"{owner.Name}-own-{id}", $"{owner.BaseUrl}/Patient/{id}", $"c-{owner.Name}-own-{id}");
                     foreach (WitnessOwner other in all.Where(other => other != owner))
                     {
                         owner.AddObservation($"{owner.Name}-{other.Name}-{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{other.Name}-{id}");

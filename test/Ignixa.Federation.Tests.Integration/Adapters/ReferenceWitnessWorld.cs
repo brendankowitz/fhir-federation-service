@@ -219,11 +219,13 @@ internal sealed class ReferenceWitnessWorld
         owner.AddObservation($"{prefix}-for2", $"{other.BaseUrl}/Patient/{other.Patients[1].Id}", $"c-{prefix}-for2");
         owner.AddObservation($"{prefix}-for3", $"{other.BaseUrl}/Patient/{other.Patients[2].Id}", $"c-{prefix}-for3");
 
-        // Two more ids referenced under both bases, like the shared one, so a list's every arm can have a row naming the
-        // same id under another base that the list leaves out: a backend that ignores the base then returns another set.
+        // Two more ids referenced under both bases, like the shared one, in both own spellings, so a list's every arm can have
+        // a positive in every spelling its lookup must match and a row naming the same id under another base that the list
+        // leaves out: a backend that ignores the base, or one spelling, then returns another set.
         foreach (string id in new[] { "x2", "x3" })
         {
             owner.AddObservation($"{prefix}-{id}", $"Patient/{id}", $"c-{prefix}-{id}");
+            owner.AddObservation($"{prefix}-o{id}", $"{owner.BaseUrl}/Patient/{id}", $"c-{prefix}-o{id}");
             owner.AddObservation($"{prefix}-f{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{prefix}-f{id}");
         }
     }
@@ -371,6 +373,12 @@ internal sealed class WitnessOwner
     /// while the sorted search the replay probe sends still sees every Patient.
     /// </summary>
     public bool UnsortedPatientSearchShowsOnlyTheSharedPatient { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list of exactly three alternatives never matches a stored relative reference;
+    /// every other list, and every absolute spelling, is matched as usual.
+    /// </summary>
+    public bool DropsRelativeMatchesInTriples { get; set; }
 
     /// <summary>
     /// Gets or sets the id of a stored Patient every <c>name</c> search also returns, whatever its names, as a backend whose
@@ -678,6 +686,7 @@ internal sealed class WitnessOwner
             _ when addsOwn && alternatives.Any(searched => observation.Subject == $"Patient/{IdOf(searched)}" || observation.Subject == $"{BaseUrl}/Patient/{IdOf(searched)}") => true,
             "code" => TokenArms(key, alternatives).Any(observation.Codes.Contains),
             _ when idOnly => answered.Any(searched => IdOf(observation.Subject) is { } stored && stored == IdOf(searched)),
+            _ when DropsRelativeMatchesInTriples && alternatives.Count == 3 && observation.Subject is { } stored && !stored.Contains("://", StringComparison.Ordinal) => false,
             _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)
                 || (sharedForeign.Contains(IdOf(searched)) && IdOf(observation.Subject) == IdOf(searched))),
         };
