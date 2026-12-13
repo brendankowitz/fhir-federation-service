@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
@@ -123,11 +124,14 @@ public sealed class PrototypeReferenceCommitTests
     /// <summary>
     /// West's witnesses come before its padding, so the prefix its byte budget let it read already holds a complete witness
     /// set; the expected results cannot be derived from a prefix, so the host stays cold naming the cut owner and its peer.
+    /// Inventories are read in shard-id order, so listing west first in the registry changes nothing.
     /// </summary>
-    [Fact]
-    public async Task ABudgetExhaustedAfterACompleteWitnessSetWasRead_LeavesTheHostCold()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABudgetExhaustedAfterACompleteWitnessSetWasRead_LeavesTheHostCold(bool westFirst)
     {
-        await using var rig = await LoggedRig.StartAsync();
+        await using var rig = await LoggedRig.StartAsync(westFirst: westFirst);
         ExhaustTheBudgetOnWest(rig.World);
 
         (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
@@ -648,12 +652,13 @@ public sealed class PrototypeReferenceCommitTests
         private readonly Task _run;
         private readonly DateTimeOffset _started;
 
-        private LoggedRig(Action<ReferenceWitnessWorld>? arrange, IReadOnlyDictionary<string, ShardRequestLimits>? limits)
+        private LoggedRig(Action<ReferenceWitnessWorld>? arrange, IReadOnlyDictionary<string, ShardRequestLimits>? limits, bool westFirst)
         {
             World = new ReferenceWitnessWorld(Owners.East, Owners.West).Seed();
             arrange?.Invoke(World);
             Owners.Override = World.Answer;
-            ShardRegistry registry = ShardRegistry.Create(Owners.ShardOptions(), PrototypeBackendCatalog.Profiles);
+            IReadOnlyList<ShardOptions> options = Owners.ShardOptions();
+            ShardRegistry registry = ShardRegistry.Create(westFirst ? [.. options.Reverse()] : options, PrototypeBackendCatalog.Profiles);
             Router = PrototypeOwners.CreateRouter(
                 registry, Credentials, TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter, limits);
             _services = new ServiceCollection()
@@ -685,9 +690,9 @@ public sealed class PrototypeReferenceCommitTests
         public IReadOnlyDictionary<string, int> RouterSends => _meter.Sends.ToDictionary(p => p.Key.Value, p => p.Value);
 
         public static async Task<LoggedRig> StartAsync(
-            Action<ReferenceWitnessWorld>? arrange = null, IReadOnlyDictionary<string, ShardRequestLimits>? limits = null)
+            Action<ReferenceWitnessWorld>? arrange = null, IReadOnlyDictionary<string, ShardRequestLimits>? limits = null, bool westFirst = false)
         {
-            var rig = new LoggedRig(arrange, limits);
+            var rig = new LoggedRig(arrange, limits, westFirst);
             await AdapterRig.UntilAsync(() => rig.Refresher.Current.Shards.Values.All(e => e.Evidence is not null));
             return rig;
         }

@@ -315,13 +315,14 @@ internal sealed class ReferenceWitnessDiscovery(
             ? throw new ShardFailureException(row.Entry.Key.Shard, ShardFailureReason.ContractViolation, null)
             : row;
 
-    // Reads every owner's inventory of one type in registry order. Rows are decoded as they arrive, so an undecodable row
-    // breaks the contract even if the read later runs out. A read the run's budget or deadline cuts short keeps the rows it
-    // read as a prefix, and every later read is a budget-cut empty prefix: nothing more can be sent. Any other failure,
-    // including a contract violation, propagates.
+    // Reads every owner's inventory of one type in shard-id order, never registry order, so which owner a shared budget cuts
+    // short does not depend on how the registry lists them. Rows are decoded as they arrive, so an undecodable row breaks the
+    // contract even if the read later runs out. A read the run's budget or deadline cuts short keeps the rows it read as a
+    // prefix, and every later read is a budget-cut empty prefix: nothing more can be sent. Any other failure, including a
+    // contract violation, propagates.
     private async Task ReadInventoriesAsync(ResourceType type, Dictionary<ShardId, ShardInventory> inventories)
     {
-        foreach (ShardDescriptor shard in Shards)
+        foreach (ShardDescriptor shard in Shards.OrderBy(shard => shard.Id.Value, StringComparer.Ordinal))
         {
             step.Enter(ReferenceProbe.Inventory, shard);
             var rows = new List<ReferenceRow>();
