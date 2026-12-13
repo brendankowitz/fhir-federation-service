@@ -16,8 +16,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// excluded-control invariant (<see cref="ReferenceListPattern.ExcludedControls"/>). Every combination is searched. Every
 /// source must also store references to Patients enough to draw a list of every shape it can be served
 /// (<see cref="ReferenceListPattern.Servable"/>) under every assignment of other owners to it
-/// (<see cref="ReferenceListPattern.Assignments"/>), each list holding that same invariant
-/// (<see cref="ReferenceListPattern.Draw(StoredSpellings, IReadOnlyList{ShardId}, IReadOnlyList{ShardId})"/>).</para>/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
+/// (<see cref="ReferenceListPattern.Assignments"/>) in every wire arrangement the served builders can give it
+/// (<see cref="ReferenceListPattern.Arrangements"/>), each list holding that same invariant
+/// (<see cref="ReferenceListPattern.Draw(StoredSpellings, IReadOnlyList{ShardId}, IReadOnlyList{ShardId}, int[])"/>).</para>/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
 /// never does. Without proven absence and without a complete witness set within the prefixes, the outcome is
@@ -44,6 +45,9 @@ internal sealed class ReferenceWitnessDiscovery(
 
     // Every owner's id, in the same order.
     private IReadOnlyList<ShardId> Registered => [.. Shards.Select(shard => shard.Id)];
+
+    // Every owner's id in registry order: the order the served builders put a list's owners in, so its wire arrangement.
+    private IReadOnlyList<ShardId> WireOrder => [.. start.Descriptors.OrderBy(shard => shard.Ordinal).Select(shard => shard.Id)];
 
     private ShardRegistry Registry => start.Registry;
 
@@ -182,7 +186,7 @@ internal sealed class ReferenceWitnessDiscovery(
         {
             // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
             // differently from the same shape under another's.
-            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, inventory.Spellings(shard), Registered, Conclusive(shard), caller, token);
+            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, inventory.Spellings(shard), Registered, WireOrder, Conclusive(shard), caller, token);
             if (draws.Absent is { } absentShape)
             {
                 return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"));

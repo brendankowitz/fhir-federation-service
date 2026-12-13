@@ -381,6 +381,14 @@ internal sealed class WitnessOwner
     public bool DropsRelativeMatchesInTriples { get; set; }
 
     /// <summary>
+    /// Gets or sets whether, in a <c>subject</c> OR list of three alternatives whose first names this store's own Patient, whose
+    /// second names another owner's, and whose third names the first's id under that other base (own=F1,F1 with the shared-id
+    /// partner third), a stored relative reference never matches; the same list with the
+    /// shared-id partner second, and every other list, is matched as usual.
+    /// </summary>
+    public bool DropsOwnRelativeWhenTheSharedPartnerIsThird { get; set; }
+
+    /// <summary>
     /// Gets or sets the id of a stored Patient every <c>name</c> search also returns, whatever its names, as a backend whose
     /// name matching is wider than its stored names suggest; <see langword="null"/> for none.
     /// </summary>
@@ -687,6 +695,9 @@ internal sealed class WitnessOwner
             "code" => TokenArms(key, alternatives).Any(observation.Codes.Contains),
             _ when idOnly => answered.Any(searched => IdOf(observation.Subject) is { } stored && stored == IdOf(searched)),
             _ when DropsRelativeMatchesInTriples && alternatives.Count == 3 && observation.Subject is { } stored && !stored.Contains("://", StringComparison.Ordinal) => false,
+            _ when DropsOwnRelativeWhenTheSharedPartnerIsThird && alternatives is [{ } first, { } second, { } third] && first.StartsWith(BaseUrl + "/", StringComparison.Ordinal) && !second.StartsWith(BaseUrl + "/", StringComparison.Ordinal)
+                && !third.StartsWith(BaseUrl + "/", StringComparison.Ordinal) && IdOf(first) == IdOf(third)
+                && observation.Subject is { } local && !local.Contains("://", StringComparison.Ordinal) => false,
             _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)
                 || (sharedForeign.Contains(IdOf(searched)) && IdOf(observation.Subject) == IdOf(searched))),
         };

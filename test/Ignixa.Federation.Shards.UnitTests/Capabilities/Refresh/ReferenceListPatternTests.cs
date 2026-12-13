@@ -245,6 +245,75 @@ public sealed class ReferenceListPatternTests
 
         drawn.ShouldBeGreaterThan(ReferenceListPattern.Servable(owners).Count - 1);
     }
+    /// <summary>
+    /// The served builders order a list's arms by their owner's registry ordinal, then by id. For every shape, assignment and
+    /// two registry orders (the source first and last) of two, three and four owners, the arrangements drawn, read back in
+    /// that wire order, are exactly the arrangements reachable by sorting the groups' ids every possible way: none missing,
+    /// none extra.
+    /// </summary>
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    [InlineData(4, false)]
+    [InlineData(4, true)]
+    public void TheDrawnWireArrangements_AreExactlyTheReachableOnes(int owners, bool sourceLast)
+    {
+        ShardId[] registry = Registry(owners);
+        ShardId[] wireOrder = sourceLast ? [.. registry.Skip(1), registry[0]] : registry;
+        string[] ids = ["full1", "full2", "full3"];
+        StoredSpellings stored = Stored(
+            [.. ids.Select(id => Key("a", id))],
+            [.. registry.Skip(1).SelectMany(owner => ids.Select(id => Key(owner.Value, id)))]);
+        ShardId[] others = [.. registry.Skip(1)];
+        foreach (ReferenceListPattern pattern in ReferenceListPattern.Servable(owners))
+        {
+            foreach (IReadOnlyList<ShardId> assignment in pattern.Assignments(others))
+            {
+                (int Rank, int Group)[] arms = Arms(pattern, assignment, registry[0]);
+                HashSet<string> reachable = [];
+                foreach (string[] order in Orderings(ids, arms.Max(arm => arm.Group) + 1))
+                {
+                    reachable.Add(Wire([.. arms.Select(arm => new ResourceKey(arm.Rank == 0 ? registry[0] : assignment[arm.Rank - 1], Patient, ResourceId.Parse(order[arm.Group])))], registry[0], assignment, wireOrder));
+                }
+
+                HashSet<string> drawn = [];
+                foreach (int[][] arrangement in pattern.Arrangements(registry[0], assignment, wireOrder))
+                {
+                    ResourceKey[]? keys = arrangement.Select(order => pattern.Draw(stored, assignment, registry, order).Keys).FirstOrDefault(found => found is not null);
+                    keys.ShouldNotBeNull(pattern.Describe(assignment));
+                    drawn.Add(Wire(keys, registry[0], assignment, wireOrder)).ShouldBeTrue($"{pattern.Describe(assignment)}: one arrangement drawn twice");
+                }
+
+                drawn.ShouldBe(reachable, ignoreOrder: true, pattern.Describe(assignment));
+            }
+        }
+    }
+
+    // The shape's arms, each with its owner rank and group, read back from a list the shape draws over plenty of ids.
+    private static (int Rank, int Group)[] Arms(ReferenceListPattern pattern, IReadOnlyList<ShardId> assignment, ShardId source)
+    {
+        string[] ids = ["g0", "g1", "g2"];
+        ResourceKey[] wide = [.. new[] { source }.Concat(assignment).SelectMany(owner => ids.Select(id => new ResourceKey(owner, Patient, ResourceId.Parse(id))))];
+        ResourceKey[] keys = pattern.Draw(new StoredSpellings(source, wide.ToHashSet(), wide.ToHashSet(), wide.ToHashSet()), assignment, [source, .. assignment]).Keys!;
+        string[] groups = [.. keys.Select(key => key.Id.Value).Distinct()];
+        return [.. keys.Select(key => (key.Shard == source ? 0 : assignment.ToList().IndexOf(key.Shard) + 1, Array.IndexOf(groups, key.Id.Value)))];
+    }
+
+    // The wire arrangement of keys as the served builders order them, owner registry ordinal then id, labelled by owner rank
+    // and by which ranks share each position's id; never a value.
+    private static string Wire(ResourceKey[] keys, ShardId source, IReadOnlyList<ShardId> assignment, ShardId[] wireOrder)
+    {
+        string Rank(ResourceKey key) => key.Shard == source ? "own" : $"F{assignment.ToList().IndexOf(key.Shard) + 1}";
+        return string.Join(';', keys
+            .OrderBy(key => Array.IndexOf(wireOrder, key.Shard)).ThenBy(key => key.Id.Value, StringComparer.Ordinal)
+            .Select(key => $"{Rank(key)}|{string.Join(',', keys.Where(other => other.Id == key.Id).Select(Rank).Order(StringComparer.Ordinal))}"));
+    }
+
+    // Every way to give count groups distinct ids from ids.
+    private static IEnumerable<string[]> Orderings(string[] ids, int count) =>
+        count == 0 ? [[]] : Orderings(ids, count - 1).SelectMany(prefix => ids.Where(id => !prefix.Contains(id)).Select(id => (string[])[.. prefix, id]));
     [Fact]
     public void Draw_ThatStopsAtItsChoiceBudget_IsOverBudget_NeitherAbsentNorFound()
     {
@@ -327,11 +396,11 @@ public sealed class ReferenceListPatternTests
         using var caller = new CancellationTokenSource();
         deadline.Cancel();
 
-        ReferenceListPattern.Draws drawn = ReferenceListPattern.DrawEvery(patterns, Stored(Under("a"), [.. Under("b"), .. Under("c"), .. Under("d")]), Registry(4), conclusive: true, caller.Token, deadline.Token);
+        ReferenceListPattern.Draws drawn = ReferenceListPattern.DrawEvery(patterns, Stored(Under("a"), [.. Under("b"), .. Under("c"), .. Under("d")]), Registry(4), Registry(4), conclusive: true, caller.Token, deadline.Token);
 
         drawn.ShouldBe(new ReferenceListPattern.Draws(null, null, RanOut: true));
         caller.Cancel();
-        Should.Throw<OperationCanceledException>(() => ReferenceListPattern.DrawEvery(patterns, Stored(Under("a"), Under("b")), Registry(4), conclusive: true, caller.Token, deadline.Token));
+        Should.Throw<OperationCanceledException>(() => ReferenceListPattern.DrawEvery(patterns, Stored(Under("a"), Under("b")), Registry(4), Registry(4), conclusive: true, caller.Token, deadline.Token));
     }
 
     /// <summary>
@@ -345,11 +414,11 @@ public sealed class ReferenceListPatternTests
         ResourceKey[] own = Under("a");
         ResourceKey[] onlyB = Under("b");
 
-        ReferenceListPattern.DrawEvery(patterns, Stored(own, onlyB), Registry(3), conclusive: true, CancellationToken.None, CancellationToken.None)
+        ReferenceListPattern.DrawEvery(patterns, Stored(own, onlyB), Registry(3), Registry(3), conclusive: true, CancellationToken.None, CancellationToken.None)
             .ShouldBe(new ReferenceListPattern.Draws(null, "own", RanOut: false));
-        ReferenceListPattern.DrawEvery(patterns, Stored(own, onlyB), Registry(3), conclusive: false, CancellationToken.None, CancellationToken.None)
+        ReferenceListPattern.DrawEvery(patterns, Stored(own, onlyB), Registry(3), Registry(3), conclusive: false, CancellationToken.None, CancellationToken.None)
             .ShouldBe(new ReferenceListPattern.Draws(null, null, RanOut: false));
-        ReferenceListPattern.DrawEvery(patterns, Stored(own, [.. onlyB, .. Under("c")]), Registry(3), conclusive: true, CancellationToken.None, CancellationToken.None)
+        ReferenceListPattern.DrawEvery(patterns, Stored(own, [.. onlyB, .. Under("c")]), Registry(3), Registry(3), conclusive: true, CancellationToken.None, CancellationToken.None)
             .Lists.ShouldNotBeNull().Count.ShouldBeGreaterThan(patterns.Count);
     }
 

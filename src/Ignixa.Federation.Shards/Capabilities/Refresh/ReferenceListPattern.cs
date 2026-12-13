@@ -119,11 +119,13 @@ internal sealed record ReferenceListPattern
     /// <param name="assignment">The other owner each rank names: <c>F1</c> the first, and so on; one of <see cref="Assignments"/>.</param>
     /// <param name="registered">Every registered owner, the source included.</param>
     /// <returns>The outcome, and the keys in the shape's arm order when one was drawn.</returns>
-    public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(StoredSpellings stored, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered) =>
-        Draw(stored, assignment, registered, SearchBudget);
+    /// <param name="idOrder">For each group, its rank among the groups' ids in ordinal order, so the served builders put the arms in
+    /// one wire arrangement (<see cref="Arrangements"/>); <see langword="null"/> for any.</param>
+    public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(StoredSpellings stored, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered, int[]? idOrder = null) =>
+        Draw(stored, assignment, registered, SearchBudget, idOrder);
 
-    /// <summary>Draws one list as <see cref="Draw(StoredSpellings, IReadOnlyList{ShardId}, IReadOnlyList{ShardId})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
-    internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(StoredSpellings stored, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered, int choices)
+    /// <summary>Draws one list as <see cref="Draw(StoredSpellings, IReadOnlyList{ShardId}, IReadOnlyList{ShardId}, int[])"/> does, exploring at most <paramref name="choices"/> choices.</summary>
+    internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(StoredSpellings stored, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered, int choices, int[]? idOrder = null)
     {
         if (assignment.Count != Others)
         {
@@ -162,6 +164,10 @@ internal sealed record ReferenceListPattern
             return ChooseFrom(arm, rank == 0 ? ownCandidates : owners[rank - 1]);
         }
 
+        // Whether binding group to id keeps every bound group's id in the requested ordinal order.
+        bool InOrder(int group, string id) =>
+            idOrder is null || boundId.All(bound => (idOrder[group] < idOrder[bound.Key]) == (string.CompareOrdinal(id, bound.Value) < 0));
+
         // A singleton arm after another singleton of the same owner takes a later key, so each set is tried once.
         bool ChooseFrom(int arm, ResourceKey[] keys)
         {
@@ -172,7 +178,7 @@ internal sealed record ReferenceListPattern
                 string id = keys[i].Id.Value;
                 bool fits = boundId.TryGetValue(group, out string? shared)
                     ? shared == id
-                    : !boundId.ContainsValue(id);
+                    : !boundId.ContainsValue(id) && InOrder(group, id);
                 if (!fits)
                 {
                     continue;
@@ -223,6 +229,52 @@ internal sealed record ReferenceListPattern
     }
 
     /// <summary>
+    /// The distinct wire arrangements the served builders can give this shape under <paramref name="assignment"/>: they put a
+    /// list's arms in order of their owner's registry ordinal, then of their id, ordinally, so which arm sits at which
+    /// position depends on the owners' registry order and on how the groups' ids sort against each other. Each arrangement is
+    /// returned with every order of the groups' ids that produces it; groups of the same shape are interchangeable, so orders
+    /// that only swap them are one arrangement.
+    /// </summary>
+    /// <param name="source">The owner the list is sent to.</param>
+    /// <param name="assignment">The other owner each rank names.</param>
+    /// <param name="wireOrder">Every registered owner in registry order, the order the builders sort owners in.</param>
+    /// <returns>For each arrangement, the id orders (each group's rank among the groups' ids) that produce it.</returns>
+    public IReadOnlyList<int[][]> Arrangements(ShardId source, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> wireOrder)
+    {
+        int OwnerOrdinal(int rank)
+        {
+            ShardId owner = rank == 0 ? source : assignment[rank - 1];
+            for (int ordinal = 0; ordinal < wireOrder.Count; ordinal++)
+            {
+                if (wireOrder[ordinal] == owner)
+                {
+                    return ordinal;
+                }
+            }
+
+            throw new ArgumentException("Every owner the list names is registered.", nameof(wireOrder));
+        }
+
+        (int Rank, int Group)[] arms = [.. _groups.SelectMany((group, index) => group.Select(rank => (rank, index)))];
+        var arrangements = new Dictionary<ImmutableArray<ImmutableArray<int>>, List<int[]>>(GroupOrder.Instance);
+        foreach (int[] idOrder in Permutations(_groups.Length))
+        {
+            ImmutableArray<ImmutableArray<int>> wire =
+            [
+                .. arms.OrderBy(arm => OwnerOrdinal(arm.Rank)).ThenBy(arm => idOrder[arm.Group])
+                    .Select(arm => ImmutableArray.Create([arm.Rank, .. _groups[arm.Group]])),
+            ];
+            if (!arrangements.TryGetValue(wire, out List<int[]>? orders))
+            {
+                arrangements.Add(wire, orders = []);
+            }
+
+            orders.Add(idOrder);
+        }
+
+        return [.. arrangements.Values.Select(orders => orders.ToArray())];
+    }
+    /// <summary>
     /// Draws a list of every one of <paramref name="patterns"/> under every assignment of the other registered owners, for one
     /// source, and stops at the first assignment no list can be drawn for: on a source whose inventories were read to their
     /// end that proves the witness set absent, otherwise it proves nothing. Every assignment is a unit of work bounded by its
@@ -231,6 +283,7 @@ internal sealed record ReferenceListPattern
     /// <param name="patterns">The shapes the source can be served.</param>
     /// <param name="stored">What the source stores, by spelling class.</param>
     /// <param name="registered">Every registered owner, the source included, in canonical order.</param>
+    /// <param name="wireOrder">Every registered owner in registry order, the order the served builders sort owners in.</param>
     /// <param name="conclusive">Whether the source's inventories were read to their end.</param>
     /// <param name="caller">The caller's token; its cancellation propagates.</param>
     /// <param name="deadline">The run's elapsed token; its cancellation stops the drawing as running out.</param>
@@ -240,6 +293,7 @@ internal sealed record ReferenceListPattern
         IReadOnlyList<ReferenceListPattern> patterns,
         StoredSpellings stored,
         IReadOnlyList<ShardId> registered,
+        IReadOnlyList<ShardId> wireOrder,
         bool conclusive,
         CancellationToken caller,
         CancellationToken deadline)
@@ -257,22 +311,40 @@ internal sealed record ReferenceListPattern
                     return new Draws(null, null, RanOut: true);
                 }
 
-                switch (pattern.Draw(stored, assignment, registered))
+                // Every wire arrangement the builders can give this composition is its own list: a backend may treat an arm
+                // differently by where it sits. One drawn under any id order that produces the arrangement covers it.
+                IReadOnlyList<int[][]> arrangements = pattern.Arrangements(stored.Source, assignment, wireOrder);
+                for (int arrangement = 0; arrangement < arrangements.Count; arrangement++)
                 {
-                    case (DrawOutcome.Found, { } keys):
-                        drawn.Add((pattern, keys));
-                        break;
-                    case (DrawOutcome.Absent, _):
-                        return new Draws(null, conclusive ? pattern.Describe(assignment) : null, ranOut);
-                    default:
-                        // A draw that ran out proves nothing; on a complete inventory a later assignment may still prove absence.
+                    DrawOutcome outcome = DrawOutcome.Absent;
+                    foreach (int[] idOrder in arrangements[arrangement])
+                    {
+                        (DrawOutcome tried, ResourceKey[]? keys) = pattern.Draw(stored, assignment, registered, idOrder);
+                        if (tried == DrawOutcome.Found)
+                        {
+                            drawn.Add((pattern, keys!));
+                            outcome = DrawOutcome.Found;
+                            break;
+                        }
+
+                        outcome = tried == DrawOutcome.OverBudget ? DrawOutcome.OverBudget : outcome;
+                    }
+
+                    if (outcome == DrawOutcome.Absent)
+                    {
+                        string described = arrangements.Count == 1 ? pattern.Describe(assignment) : $"{pattern.Describe(assignment)} arrangement {arrangement + 1} of {arrangements.Count}";
+                        return new Draws(null, conclusive ? described : null, ranOut);
+                    }
+
+                    if (outcome == DrawOutcome.OverBudget)
+                    {
+                        // A draw that ran out proves nothing; on a complete inventory a later one may still prove absence.
                         ranOut = true;
                         if (!conclusive)
                         {
                             return new Draws(null, null, RanOut: true);
                         }
-
-                        break;
+                    }
                 }
             }
         }

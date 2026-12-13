@@ -115,6 +115,24 @@ public sealed class PrototypeReferenceAdmissionTests
     }
 
     /// <summary>
+    /// East's backend drops its own relative rows from a list of three only when the list's first arm is east's Patient and
+    /// the third is the same id under west's base. The served builders put east first, then west's arms by id, so for
+    /// own=F1,F1 the shared-id partner is second or third depending on how its id sorts against the other: a served page
+    /// can produce either. Every wire arrangement is verified, so the admission must not certify.
+    /// </summary>
+    [Fact]
+    public async Task ASourceThatDropsAnArmOnlyInOneWireArrangement_IsNotCertified()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.East.DropsOwnRelativeWhenTheSharedPartnerIsThird = true;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        (admission?.ReadableResourceTypes.Length ?? 0).ShouldBeLessThan(2, $"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
+    }
+    /// <summary>
     /// East stores ids a1 to a3 only as absolute references, under its own base and west's, and they sort before every other
     /// id; east's backend never matches a stored relative reference in a list of three. A served revinclude page of three
     /// matches would silently miss east's relative rows, so every own arm of every list must have a positive in both own
