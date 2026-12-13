@@ -63,6 +63,45 @@ public sealed class PrototypeReferenceAdmissionTests
         relative.Length.ShouldBe(2);
         relative.ShouldAllBe(r => r.Target.Contains(ReferenceWitnessWorld.SharedId, StringComparison.Ordinal) && !r.Target.Contains("aa-early", StringComparison.Ordinal));
     }
+
+    /// <summary>
+    /// Both owners hold <c>aa-early</c>, which sorts before the shared id and has every reference spelling a witness needs,
+    /// but its names are a bare O and every Patient's names start with O, so no inventoried Patient is one a search for its
+    /// name must leave out. The shared Patients' name, Orchid, has such Patients (OBirch, say), so the later <c>shared</c>
+    /// is preferred as the witness: the view is certified, and no forward-chain name search sends the bare O.
+    /// </summary>
+    [Fact]
+    public async Task ALaterCandidateWhoseNameDiscriminates_IsPreferredOverAnEarlierOne()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        foreach (WitnessOwner owner in new[] { world.East, world.West })
+        {
+            for (int i = 0; i < owner.Patients.Count; i++)
+            {
+                StoredPatient patient = owner.Patients[i];
+                owner.Patients[i] = patient with
+                {
+                    Family = patient.Id == ReferenceWitnessWorld.SharedId ? patient.Family : "O" + patient.Family,
+                    Given = "O" + patient.Given,
+                };
+            }
+
+            owner.AddPatient("aa-early", "O", "O");
+            owner.AddObservation($"{owner.Name}-early-rel", "Patient/aa-early", $"c-{owner.Name}-early-rel");
+            owner.AddObservation($"{owner.Name}-early-own", $"{owner.BaseUrl}/Patient/aa-early", $"c-{owner.Name}-early-own");
+            owner.AddObservation($"{owner.Name}-early-for", $"{owner.Partner!.BaseUrl}/Patient/aa-early", $"c-{owner.Name}-early-for");
+        }
+
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldNotBeNull();
+
+        admission.ReadableResourceTypes.ShouldContain(Observation);
+        Shards.UnitTests.Http.RecordedRequest[] requests = [.. rig.East.Requests.Concat(rig.West.Requests)];
+        requests.ShouldContain(r => r.Target.Contains($"name={ReferenceWitnessWorld.SharedFamily}", StringComparison.Ordinal));
+        requests.ShouldNotContain(r => r.Target.Contains("name=O&", StringComparison.Ordinal) || r.Target.EndsWith("name=O", StringComparison.Ordinal));
+    }
     /// <summary>A name read from a witness is FHIR-escaped before it is sent or planned: a comma is not an OR list.</summary>
     [Fact]
     public async Task ACommaBearingSharedFamilyName_IsProbedAsOneValue()

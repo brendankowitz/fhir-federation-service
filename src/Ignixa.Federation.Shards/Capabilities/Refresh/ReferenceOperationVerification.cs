@@ -87,7 +87,8 @@ internal sealed class ReferenceOperationVerification
     /// <summary>Runs every verification step; the lookups come first, since every operation probe after them relies on them.</summary>
     /// <returns>
     /// The refusal of the first step that failed; otherwise <see cref="ReferenceCertificationOutcome.NoWitnesses"/> for the
-    /// first forward-chain list the excluded-control invariant does not cover, or <see cref="ReferenceCertificationOutcome.Certified"/>
+    /// first forward-chain probe whose evidence is incomplete (no Patient its name must leave out, or a list the excluded-control
+    /// invariant does not cover), or <see cref="ReferenceCertificationOutcome.Certified"/>
     /// with the view.
     /// </returns>
     public async Task<ReferenceCertificationOutcome> VerifyAsync(ReferenceWitnessSet witnesses)
@@ -100,9 +101,9 @@ internal sealed class ReferenceOperationVerification
             }
         }
 
-        // An uncontrolled forward-chain list makes the witness set incomplete, but only its primaries are skipped: every other
-        // probe still runs, and any failure refuses. Only when all pass does the first incomplete list, in the run's order,
-        // keep the Patient view.
+        // A forward-chain probe without the evidence to judge it makes the witness set incomplete, but only that probe is
+        // skipped: every other probe still runs, and any failure refuses. Only when all pass does the first incomplete one, in
+        // the run's order, keep the Patient view.
         ReferenceCertificationOutcome.NoWitnesses? incomplete = null;
         foreach ((ReferenceWitness a, ReferenceWitness b) in witnesses.Pairs)
         {
@@ -113,13 +114,10 @@ internal sealed class ReferenceOperationVerification
 
             foreach (ReferenceWitness witness in new[] { a, b })
             {
-                (bool passed, ShardDescriptor? uncontrolled) = await ForwardChainAsync(witness).ConfigureAwait(false);
-                if (uncontrolled is not null)
+                (bool passed, ReferenceCertificationOutcome.NoWitnesses? missing) = await ForwardChainAsync(witness).ConfigureAwait(false);
+                if (missing is not null)
                 {
-                    // The live name search found a list the excluded-control invariant does not cover: an incomplete
-                    // witness set, as discovery would have found it.
-                    incomplete ??= new ReferenceCertificationOutcome.NoWitnesses(
-                        uncontrolled, uncontrolled == witness.Owner ? witness.Other : witness.Owner, "forward-chain-same-id-control");
+                    incomplete ??= missing;
                     continue;
                 }
 
@@ -363,11 +361,21 @@ internal sealed class ReferenceOperationVerification
 
     // The gateway's distributed forward chain on the shared Patient's name: its id-only witness search must find exactly what
     // the ordinary name search finds, and its rewrite on every owner must return exactly the Observations naming those keys.
-    // Passed is false for a failed probe. Uncontrolled names the first owner, in shard-id order, on which the agreed key set,
-    // within the bound, lacks an excluded control: no primary is sent, and the witness set is incomplete.
-    private async Task<(bool Passed, ShardDescriptor? Uncontrolled)> ForwardChainAsync(ReferenceWitness w)
+    // Passed is false for a failed probe. Incomplete is the witness set's missing evidence, and nothing more is sent for the
+    // probe: no inventoried Patient the name must leave out, decided before any search, or a first owner, in shard-id order, on
+    // which the agreed key set, within the bound, lacks a positive or an excluded control, decided before any primary.
+    private async Task<(bool Passed, ReferenceCertificationOutcome.NoWitnesses? Incomplete)> ForwardChainAsync(ReferenceWitness w)
     {
         _step.Enter(ReferenceProbe.ForwardChain, w.Owner, w.Other);
+
+        // A correct search for a name every inventoried Patient might match can return them all, which proves nothing about
+        // its filter: the evidence a discriminating probe needs is missing, not failed.
+        HashSet<ResourceKey> unrelated = _inventory.Unrelated(w.Name);
+        if (unrelated.Count == 0)
+        {
+            return (false, new ReferenceCertificationOutcome.NoWitnesses(w.Owner, w.Other, "forward-chain-discriminating-name"));
+        }
+
         var named = new List<ReferenceRow>();
         foreach (ShardDescriptor shard in Shards)
         {
@@ -384,10 +392,10 @@ internal sealed class ReferenceOperationVerification
             }
         }
 
-        // The name must discriminate: it finds the witness and leaves out some Patient the inventory holds.
+        // The name must discriminate: it finds the witness and leaves out every Patient clearly unrelated to it. Returning one is
+        // a search that ignored its filter, whatever else it matched.
         HashSet<ResourceKey> keys = [.. named.Select(r => r.Entry.Key)];
-        if (!keys.Contains(Key(w.Owner, PatientType, w.Id))
-            || Shards.All(shard => _inventory.Patients[shard.Id].Rows.All(r => keys.Contains(r.Entry.Key))))
+        if (!keys.Contains(Key(w.Owner, PatientType, w.Id)) || keys.Overlaps(unrelated))
         {
             return (false, null);
         }
@@ -422,7 +430,7 @@ internal sealed class ReferenceOperationVerification
         // arm and every excluded control before any primary is sent, or the witness set is incomplete.
         if (Shards.FirstOrDefault(shard => !Witnessed(shard, [.. keys])) is { } uncontrolled)
         {
-            return (false, uncontrolled);
+            return (false, new ReferenceCertificationOutcome.NoWitnesses(uncontrolled, uncontrolled == w.Owner ? w.Other : w.Owner, "forward-chain-same-id-control"));
         }
 
         // The resolver's own primaries, each sent exactly as built, in the run's shard-id order rather than the registry's.

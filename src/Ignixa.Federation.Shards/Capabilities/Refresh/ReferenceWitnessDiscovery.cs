@@ -100,6 +100,7 @@ internal sealed class ReferenceWitnessDiscovery(
         {
             (ShardDescriptor Owner, ShardDescriptor Other, string Missing)? incomplete = null;
             (ReferenceWitness A, ReferenceWitness B)? found = null;
+            (ReferenceWitness A, ReferenceWitness B)? fallback = null;
             bool undecided = false;
             foreach (string id in ids)
             {
@@ -121,8 +122,16 @@ internal sealed class ReferenceWitnessDiscovery(
                     ];
                     if (unwitnessed.Length == 0)
                     {
-                        found = (ca, cb);
-                        break;
+                        // Prefer an id whose names each leave some inventoried Patient out, so the forward-chain probe can
+                        // discriminate; otherwise the first, whose forward-chain probe verification then skips as incomplete.
+                        fallback ??= (ca, cb);
+                        if (inventory.Unrelated(ca.Name).Count > 0 && inventory.Unrelated(cb.Name).Count > 0)
+                        {
+                            found = (ca, cb);
+                            break;
+                        }
+
+                        continue;
                     }
 
                     if (unwitnessed.FirstOrDefault(Conclusive) is { } proven)
@@ -158,7 +167,7 @@ internal sealed class ReferenceWitnessDiscovery(
                 incomplete ??= missingA is not null ? (a, b, missingA) : (b, a, missingB!);
             }
 
-            if (found is { } pair)
+            if ((found ?? fallback) is { } pair)
             {
                 candidates.Add(pair);
             }

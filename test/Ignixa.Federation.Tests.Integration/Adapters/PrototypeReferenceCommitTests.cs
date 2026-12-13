@@ -327,15 +327,19 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// East's name search, ordinary and id-only alike, also returns ep2, whose id is stored only under east's base, though its
-    /// names do not start with the shared one. The two searches agree, so the live key set decides: it would send a list
-    /// without every excluded same-id row, so the witness set is incomplete and the Patient view is kept, with no rewritten
-    /// request naming ep2.
+    /// East's name search, ordinary and id-only alike, also returns ep2, whose id is stored only under east's base. Its family
+    /// is Orc, which the probe name Orchid starts with, so an engine may well match it: it is no Patient the search must leave
+    /// out, and the two searches agree, so the live key set decides. It would send a list without every excluded same-id row,
+    /// so the witness set is incomplete and the Patient view is kept, with no rewritten request naming ep2.
     /// </summary>
     [Fact]
     public async Task AChainNameSearchReturningAnUncontrolledPatient_KeepsThePatientView_WithoutAnyPrimary()
     {
-        await using var rig = await LoggedRig.StartAsync(world => world.East.NameSearchAlsoReturns = "ep2");
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Patients[1] = world.East.Patients[1] with { Family = "Orc" };
+            world.East.NameSearchAlsoReturns = "ep2";
+        });
 
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
 
@@ -452,6 +456,52 @@ public sealed class PrototypeReferenceCommitTests
         rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
             .Message.ShouldContain("probe ForwardChain failed on shard east (k7q2) against shard west (p5w8)");
     }
+
+    /// <summary>
+    /// Every Patient on both owners has the shared family name, so the inventory holds no Patient a correct search for it
+    /// must leave out: a backend answering it correctly returns every Patient, which proves nothing about its filter. That is
+    /// missing evidence, not a failed probe: only the forward-chain probe is skipped, every other probe passes, and the
+    /// Patient view is kept with information naming the missing discriminating name.
+    /// </summary>
+    [Fact]
+    public async Task EveryPatientSharingTheProbeName_KeepsThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            foreach (WitnessOwner owner in new[] { world.East, world.West })
+            {
+                for (int i = 0; i < owner.Patients.Count; i++)
+                {
+                    owner.Patients[i] = owner.Patients[i] with { Family = ReferenceWitnessWorld.SharedFamily };
+                }
+            }
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing forward-chain-discriminating-name", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
+    /// The control for <see cref="EveryPatientSharingTheProbeName_KeepsThePatientView"/>: east ignores the name filter, so its
+    /// name search also returns Birch and Cedar, whose every name part is clearly unrelated to the probe name Orchid. The
+    /// inventory holds such Patients, so the evidence is complete and the probe failed: the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task ANameSearchIgnoringItsFilter_LeavesTheHostCold()
+    {
+        await using var rig = await LoggedRig.StartAsync(world => world.East.NameSearchIgnoresTheFilter = true);
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe ForwardChain failed on shard east (k7q2) against shard west (p5w8)");
+    }
+
     /// <summary>
     /// West's Patient inventory runs into the byte budget: nothing read proves the witnesses absent, so the Patient view is kept
     /// with a warning that no witness set was found before the probe budget ran out.

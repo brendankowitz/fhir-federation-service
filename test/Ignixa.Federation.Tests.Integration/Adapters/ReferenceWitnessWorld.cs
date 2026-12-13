@@ -401,6 +401,12 @@ internal sealed class WitnessOwner
     public string? NameSearchAlsoReturns { get; set; }
 
     /// <summary>
+    /// Gets or sets whether a Patient search ignores its <c>name</c> filter, ordinary and projected alike, so it returns every
+    /// Patient its other filters match.
+    /// </summary>
+    public bool NameSearchIgnoresTheFilter { get; set; }
+
+    /// <summary>
     /// Gets or sets whether a <c>subject</c> lookup returns the right rows, at the same version, with a subject that names the
     /// other owner's shared Patient: every key and version is right, the body is not.
     /// </summary>
@@ -600,7 +606,8 @@ internal sealed class WitnessOwner
         bool reformat = ReformatsFilteredBodies && filters.Count > 0;
         if (type == "Patient")
         {
-            IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, TokenArms(f.Key, Alternatives(f.Value)))));
+            IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f =>
+                (NameSearchIgnoresTheFilter && f.Key == "name") || p.Matches(f.Key, TokenArms(f.Key, Alternatives(f.Value)))));
             if (NameSearchAlsoReturns is { } extra && filters.Any(f => f.Key == "name"))
             {
                 patients = patients.Concat(Patients.Where(p => p.Id == extra && !patients.Contains(p))).ToList();

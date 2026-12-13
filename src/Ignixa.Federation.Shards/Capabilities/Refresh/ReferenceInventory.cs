@@ -72,4 +72,12 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
 
     /// <summary>The inventoried Patient at <paramref name="key"/>.</summary>
     public ReferenceRow PatientRow(ResourceKey key) => Patients[key.Shard].Rows.Single(r => r.Id == key.Id.Value);
+
+    /// <summary>
+    /// The keys of every inventoried Patient, on every owner, that a search for <paramref name="name"/> must leave out: each
+    /// clearly unrelated to it (<see cref="ReferenceRow.ClearlyUnrelatedTo"/>). Empty when the inventory holds none, so a
+    /// correct search for that name could return every Patient and prove nothing about its filter.
+    /// </summary>
+    public HashSet<ResourceKey> Unrelated(string name) =>
+        [.. Patients.Values.SelectMany(inventory => inventory.Rows).Where(row => row.ClearlyUnrelatedTo(name)).Select(row => row.Entry.Key)];
 }
