@@ -399,6 +399,29 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// The forward-chain probe's name has more witnesses than the certified bound, and east answers the resolver's own id-only
+    /// witness search with one Patient too many, but every later repeat of it correctly. The keys that caused the refusal are
+    /// the ones the resolver read, so a clean repeat proves nothing: the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task AnOverBoundWitnessSearchWrongOnlyWhenTheResolverSentIt_IsNotTakenForTheBoundsRefusal()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Patients[0] = world.East.Patients[0] with { Family = "Willow" };
+            world.West.Patients[0] = world.West.Patients[0] with { Family = "Willow" };
+            world.East.AddPatient("willow-1", "Willow", "Lu");
+            world.East.AddPatient("willow-2", "Willow", "Lo");
+            world.East.FirstProjectedPatientSearchAddsAPatient = true;
+        });
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe ForwardChain failed on shard east (k7q2) against shard west (p5w8)");
+    }
+    /// <summary>
     /// The forward-chain probe's name has more witnesses than the certified bound, and every owner's wire limit admits the
     /// ordinary name lookup but not the chain's witness request (<c>_elements=id</c>). The chain is refused at the witness
     /// stage, not by the bound at the primary stage, so nothing is proven: the host stays cold.

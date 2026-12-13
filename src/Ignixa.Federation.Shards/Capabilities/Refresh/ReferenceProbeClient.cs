@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
@@ -16,6 +17,32 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </remarks>
 internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferenceProbeBudget budget, ShardRegistry registry) : IShardClient
 {
+    private ConcurrentQueue<ShardEntry>? _recording;
+
+    /// <summary>
+    /// Runs <paramref name="read"/> and returns, beside its result, every row of every page this client returned meanwhile,
+    /// first pages and continuations alike: the evidence a Core resolver acted on, not a later repeat of its requests.
+    /// </summary>
+    /// <remarks>One recording at a time; a run's steps are sequential, though a resolver may read pages concurrently.</remarks>
+    /// <exception cref="InvalidOperationException">Another recording is running.</exception>
+    public async Task<(T Result, IReadOnlyList<ShardEntry> Rows)> RecordAsync<T>(Func<Task<T>> read)
+    {
+        var rows = new ConcurrentQueue<ShardEntry>();
+        if (Interlocked.CompareExchange(ref _recording, rows, null) is not null)
+        {
+            throw new InvalidOperationException("A recording is already running.");
+        }
+
+        try
+        {
+            T result = await read().ConfigureAwait(false);
+            return (result, [.. rows]);
+        }
+        finally
+        {
+            Volatile.Write(ref _recording, null);
+        }
+    }
     public async Task<ShardPage> SearchAsync(ShardSearchRequest request, CancellationToken cancellationToken) =>
         Charge(request.Shard, request.PageSize, await inner.SearchAsync(request, cancellationToken).ConfigureAwait(false));
 
@@ -103,6 +130,14 @@ internal sealed class ReferenceProbeClient(RequestShardClient inner, ReferencePr
         }
 
         budget.ChargeRows(page.Entries.Count);
+        if (Volatile.Read(ref _recording) is { } recording)
+        {
+            foreach (ShardEntry entry in page.Entries)
+            {
+                recording.Enqueue(entry);
+            }
+        }
+
         return page;
     }
 }

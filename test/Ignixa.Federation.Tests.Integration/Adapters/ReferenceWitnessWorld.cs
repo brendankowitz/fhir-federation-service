@@ -259,6 +259,7 @@ internal sealed class WitnessOwner
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Continuation> _continuations = [];
     private int _unfilteredObservationSearches;
+    private int _projectedPatientSearches;
     private int _sortedRedemptions;
     private int _nextToken;
     private int _clock;
@@ -338,6 +339,12 @@ internal sealed class WitnessOwner
     /// the projection does not: the id-only witness search finds another key set than the ordinary one.
     /// </summary>
     public bool ProjectedPatientSearchAddsAPatient { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether only the first filtered Patient search projected with <c>_elements</c> also returns one Patient the
+    /// same search without the projection does not; every later one is answered correctly.
+    /// </summary>
+    public bool FirstProjectedPatientSearchAddsAPatient { get; set; }
 
     /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterCodeArms { get; set; }
@@ -549,7 +556,8 @@ internal sealed class WitnessOwner
         if (type == "Patient")
         {
             IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
-            if (ProjectedPatientSearchAddsAPatient && pairs.Any(p => p.Key == "_elements") && filters.Count > 0)
+            bool projected = pairs.Any(p => p.Key == "_elements") && filters.Count > 0;
+            if (projected && (ProjectedPatientSearchAddsAPatient || (FirstProjectedPatientSearchAddsAPatient && Interlocked.Increment(ref _projectedPatientSearches) == 1)))
             {
                 patients = patients.Concat(Patients.Where(p => !patients.Contains(p)).Take(1)).ToList();
             }
