@@ -43,8 +43,9 @@ public static class PrototypeShardBackendExtensions
     /// <para>It also registers one <see cref="IReadOnlyDictionary{TKey, TValue}"/> from <see cref="ShardId"/> to
     /// <see cref="Core.Execution.Counts.CountDialect"/> covering every shard, chosen by its pinned profile. The map certifies
     /// no count: a host still refuses every count-only search and requested total, because the catalog proves no exact-count
-    /// shape. It exists for the distributed reverse chain, which measures count requests, and admission verifies each
-    /// shard's dialect against a known cardinality before it certifies that chain.</para>
+    /// shape. It exists for the distributed reverse chain, which measures count requests; the stock catalog certifies no
+    /// distributed reverse chain, so admission does not verify the dialects and nothing on the stock host sends a count
+    /// through them.</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="services"/>, <paramref name="options"/> or <paramref name="wireLimits"/> is <see langword="null"/>.</exception>
     /// <exception cref="OptionsValidationException">

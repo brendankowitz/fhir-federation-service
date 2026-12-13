@@ -16,8 +16,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <para><b>Profiles.</b> Both are GET only, follow <c>next</c> links, honor <c>_count</c> up to one, and certify no
 /// <c>_lastUpdated</c> order, modifier, repetition or exact count. Every admission covers Patient <c>_id</c>, <c>given</c>
 /// and <c>name</c> search plus qualified Patient read. Only live witnesses add the <c>Observation.subject:Patient</c>
-/// reference paths, Observation <c>_id</c> and <c>code</c> search, OR alternatives on token and reference parameters, and
-/// qualified Observation read. There is no default: a shard uses one only when an operator names it.</para>
+/// reference paths the catalog certifies (revinclude and the distributed forward chain), single-value Observation <c>_id</c>
+/// and <c>code</c> search, OR alternatives on reference parameters, and qualified Observation read; no token OR list is
+/// certified. There is no default: a shard uses one only when an operator names it.</para>
 /// <para><b>Trust.</b> Naming a profile for a backend is the operator's attestation of what is deployed there. The
 /// advertised software identity and any local build digest cannot attest a remote binary, so admission checks the
 /// advertisement and the live behavior, nothing about the binary.</para>
@@ -101,10 +102,12 @@ public static class PrototypeBackendCatalog
     /// one shard at a time, and they sample behavior only: sampling is not sort certification. No second metadata exchange
     /// is made. A failure other than a shard call failure, such as a credential provider's own bug, propagates unchanged.</para>
     /// <para>The reference certification emits only each owner's canonical absolute URL, own side and foreign alike, never
-    /// a relative reference; it certifies OR alternatives for token and reference parameters and no exact count, modifier
-    /// or repetition. Its own strict and replay probes run on Observation, and its include, revinclude, forward-chain and
-    /// reverse-chain probes run the gateway's own Core components against the very view returned. A registry with link base
-    /// aliases is refused once candidates exist.</para>
+    /// a relative reference. It certifies only the revinclude and the distributed forward chain on
+    /// <c>Observation.subject:Patient</c>, OR alternatives on reference parameters up to
+    /// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms, and no token OR list, include extraction, distributed
+    /// reverse chain, exact count, modifier or repetition. Its own strict and replay probes run on Observation, and its
+    /// revinclude-lookup and forward-chain probes run the gateway's own Core components against the very view returned. A
+    /// registry with link base aliases is refused once candidates exist.</para>
     /// </remarks>
     public static async Task<PrototypeBackendAdmission?> TryAdmitAsync(
         MultiShardHttpClient router,

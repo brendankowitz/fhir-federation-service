@@ -38,9 +38,10 @@ public sealed class PrototypeBackendAdmission
 
     /// <summary>
     /// Gets the planner input. Always <c>Patient</c> with only <c>_id</c>, <c>given</c> and <c>name</c>. Only when live witnesses
-    /// certified it, also <c>Observation</c> with <c>_id</c>, <c>code</c> and the <c>subject</c> reference paths to
-    /// <c>Patient</c> (include, revinclude, distributed forward and reverse chains) and OR alternatives on token and
-    /// reference parameters; never an exact count, modifier or repetition. Its registry is the refresher's.
+    /// certified it, also <c>Observation</c> with single-value <c>_id</c> and <c>code</c> and the <c>subject</c> reference
+    /// paths to <c>Patient</c> that it certifies (revinclude and the distributed forward chain) with OR alternatives on
+    /// reference parameters only; never a token OR list, include extraction, distributed reverse chain, exact count,
+    /// modifier or repetition. Its registry is the refresher's.
     /// </summary>
     public SearchCapabilities SearchCapabilities { get; }
 
