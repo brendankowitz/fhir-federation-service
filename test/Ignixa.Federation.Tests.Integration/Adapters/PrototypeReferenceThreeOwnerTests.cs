@@ -257,6 +257,26 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
+    /// North keeps three own ids it also references under other bases, but of the other owners' Patients it references with
+    /// such a twin, east's are only the shared one and x2, and west's only the shared one and x3: no single other owner
+    /// supplies three distinguishable arms. A list of three of one other owner's Patients cannot be drawn, so the witness set
+    /// is incomplete and the Patient view is kept with that shape named.
+    /// </summary>
+    [Fact]
+    public async Task ASourceWhoseForeignTwinsAreSplitAcrossOwners_KeepsThePatientView()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r => r.Extras["north"].Observations.RemoveAll(o => o.Id is "north-east-x3" or "north-west-x2"),
+            "north");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(1, rig.AllLogs());
+        rig.AllLogs().ShouldContain("shard north (n3x9) has no complete witness set", customMessage: rig.AllLogs());
+        rig.AllLogs().ShouldContain("missing reference-list F1,F1,F1", customMessage: rig.AllLogs());
+    }
+
+    /// <summary>
     /// East, west, north and optionally south (the extra owners Ignixa-profile stores) in registry order, each seeded with a
     /// complete witness set against every other.
     /// </summary>
