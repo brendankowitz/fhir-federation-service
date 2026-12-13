@@ -17,7 +17,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// source must also store references to Patients enough to draw a list of every shape it can be served
 /// (<see cref="ReferenceListPattern.Servable"/>) under every assignment of other owners to it
 /// (<see cref="ReferenceListPattern.Assignments"/>), each list holding that same invariant
-/// (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId}, IReadOnlyList{ShardId})"/>).</para>/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
+/// (<see cref="ReferenceListPattern.Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId}, IReadOnlyList{ShardId}, IReadOnlySet{ResourceKey})"/>).</para>/// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix
 /// never does. Without proven absence and without a complete witness set within the prefixes, the outcome is
@@ -105,16 +105,15 @@ internal sealed class ReferenceWitnessDiscovery(
                 {
                     // The pair's lookups (one key, the other, both) are sent to every owner, and each is held to the same
                     // invariant as every list: every owner must store the id under every base a lookup leaves out, so in
-                    // practice under every registered base. On an owner outside the pair each key is an arm whose positive
-                    // must also be stored in the exact unversioned absolute spelling the lookup sends, as on the pair owners
-                    // themselves: a semantically equal versioned spelling is not a row the lookup can match. Every owner
-                    // missing one is weighed: one read to its end proves the set absent whatever the registry lists before it.
+                    // practice under every registered base, and on every owner each key is an arm whose positive must be stored
+                    // in an exact spelling (on an owner outside the pair, the exact unversioned absolute URL the lookup sends).
+                    // Every owner missing one is weighed: one read to its end proves the set absent whatever the registry
+                    // lists before it.
                     ResourceId parsed = ResourceId.Parse(id);
                     ResourceKey[] pairKeys = [Key(a, PatientType, parsed), Key(b, PatientType, parsed)];
                     ShardDescriptor[] unwitnessed =
                     [
-                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsWitnessed([key], Registered, inventory.Referenced(source)))
-                            || (source != a && source != b && !pairKeys.All(key => StoresExactly(source, key)))),
+                        .. Shards.Where(source => !pairKeys.All(key => ReferenceListPattern.IsWitnessed([key], Registered, inventory.ExactlyReferenced(source), inventory.Referenced(source)))),
                     ];
                     if (unwitnessed.Length == 0)
                     {
@@ -127,7 +126,8 @@ internal sealed class ReferenceWitnessDiscovery(
                         // Named against the pair owner whose exact spelling is missing, or the first owner whose base the id is
                         // missing under on it, or the pair's other owner when that is its own base.
                         IReadOnlySet<ResourceKey> stored = inventory.Referenced(proven);
-                        if (proven != a && proven != b && pairKeys.FirstOrDefault(key => !StoresExactly(proven, key)) is { } inexact)
+                        IReadOnlySet<ResourceKey> exact = inventory.ExactlyReferenced(proven);
+                        if (proven != a && proven != b && pairKeys.FirstOrDefault(key => !exact.Contains(key)) is { } inexact)
                         {
                             incomplete ??= (proven, inexact.Shard == a.Id ? a : b, "third-party-foreign-absolute");
                         }
@@ -183,7 +183,7 @@ internal sealed class ReferenceWitnessDiscovery(
             (ResourceKey[] own, ResourceKey[] foreign) = Referenced(shard);
             // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
             // differently from the same shape under another's.
-            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, shard.Id, own, foreign, Registered, Conclusive(shard), caller, token);
+            ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, shard.Id, own, foreign, Registered, Conclusive(shard), caller, token, inventory.Referenced(shard));
             if (draws.Absent is { } absentShape)
             {
                 return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"));
@@ -222,13 +222,13 @@ internal sealed class ReferenceWitnessDiscovery(
         return new Found(new ReferenceWitnessSet(witnesses, partners, lists));
     }
 
-    // The distinct Patients shard's inventoried rows name, as the gateway's classifier reads them, split into the shard's own
-    // and other owners', each in canonical order: owner registry ordinal, then id.
+    // The distinct Patients shard's inventoried rows name in an exact spelling (the only keys a list may take as arms), split
+    // into the shard's own and other owners', each in canonical order: shard id, then id.
     private (ResourceKey[] Own, ResourceKey[] Foreign) Referenced(ShardDescriptor shard)
     {
         ResourceKey[] named =
         [
-            .. inventory.Referenced(shard)
+            .. inventory.ExactlyReferenced(shard)
                 .OrderBy(key => key.Shard.Value, StringComparer.Ordinal)
                 .ThenBy(key => key.Id.Value, StringComparer.Ordinal),
         ];
@@ -327,9 +327,6 @@ internal sealed class ReferenceWitnessDiscovery(
         }
     }
 
-    // Whether source stores a row whose subject is exactly key's unversioned absolute URL, the spelling a lookup sends.
-    private bool StoresExactly(ShardDescriptor source, ResourceKey key) =>
-        inventory.Observations[source.Id].Rows.Any(row => row.Subject == Registry.FullUrl(key));
     // The witness set on owner around a Patient id the other owner also holds, or the first kind of witness the bounded
     // inventory does not supply.
     private (ReferenceWitness? Witness, string? Missing) FindCandidate(ShardDescriptor owner, ShardDescriptor other, string id)

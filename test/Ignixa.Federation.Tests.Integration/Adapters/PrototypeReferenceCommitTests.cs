@@ -370,6 +370,52 @@ public sealed class PrototypeReferenceCommitTests
             .ShouldAllBe(r => !r.Target.StartsWith("/fhir/Observation", StringComparison.Ordinal) || !r.Target.Contains("orchid-3", StringComparison.Ordinal), logs);
     }
     /// <summary>
+    /// East stores west's x2 only in a versioned absolute spelling. The classifier reads it as west's x2, so x2 is still
+    /// stored under every base, but no served lookup for west's x2 emits that spelling: a list with west's x2 as an arm would
+    /// have no exact positive on east, so it is never drawn. East then has only two of west's Patients with exact positives
+    /// stored under every base, too few for a list of three of them: the witness set is incomplete, the Patient view.
+    /// </summary>
+    [Fact]
+    public async Task ADrawnArmWhoseOnlyPositiveIsVersioned_KeepsThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            int at = world.East.Observations.FindIndex(o => o.Id == "e-fx2");
+            world.East.Observations[at] = world.East.Observations[at] with { Subject = world.West.BaseUrl + "/Patient/x2/_history/1" };
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing reference-list F1,F1,F1", customMessage: logs);
+    }
+
+    /// <summary>
+    /// East's third Orchid is stored under every base on both owners, but west stores east's orchid-3 only in a versioned
+    /// absolute spelling. The forward chain's agreed key set names east's orchid-3, which has no exact positive on west: the
+    /// witness set is incomplete, so the Patient view; no primary is sent, so no backend verdict decides it.
+    /// </summary>
+    [Fact]
+    public async Task AForwardChainArmWhoseOnlyPositiveIsVersioned_KeepsThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.AddPatient("orchid-3", ReferenceWitnessWorld.SharedFamily, "Ola");
+            world.East.AddObservation("e-o3", "Patient/orchid-3", "c-e-o3");
+            world.East.AddObservation("e-w-o3", world.West.BaseUrl + "/Patient/orchid-3", "c-e-w-o3");
+            world.West.AddObservation("w-own-o3", world.West.BaseUrl + "/Patient/orchid-3", "c-w-own-o3");
+            world.West.AddObservation("w-e-o3", world.East.BaseUrl + "/Patient/orchid-3/_history/1", "c-w-e-o3");
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("missing forward-chain-same-id-control", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+    /// <summary>
     /// East's third Orchid leaves the forward chain's name list uncontrolled, which alone keeps the Patient view; but west also
     /// drops the third arm of every list of three, which the reference-list matrix, verified after the forward chain, shows.
     /// The uncontrolled list is recorded and only its primaries skipped; every other probe still runs, and any failure wins:

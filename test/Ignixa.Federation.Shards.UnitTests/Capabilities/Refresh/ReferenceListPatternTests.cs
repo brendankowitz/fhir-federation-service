@@ -80,6 +80,22 @@ public sealed class ReferenceListPatternTests
         ReferenceListPattern.ExcludedControls([Key("a", "x"), Key("b", "x"), Key("c", "x")], Registry(3)).ShouldBeEmpty();
     }
 
+    /// <summary>
+    /// An arm needs an exact positive; an excluded control may be stored in any spelling. A key stored only in an equivalent
+    /// spelling counts as a control but never as an arm.
+    /// </summary>
+    [Fact]
+    public void IsWitnessed_TakesArmsFromExactPositives_AndControlsFromAnySpelling()
+    {
+        HashSet<ResourceKey> exact = [Key("a", "x"), Key("b", "y")];
+        HashSet<ResourceKey> any = [Key("a", "x"), Key("b", "x"), Key("a", "y"), Key("b", "y")];
+
+        ReferenceListPattern.IsWitnessed([Key("a", "x")], Registry(2), exact, any).ShouldBeTrue();
+        ReferenceListPattern.IsWitnessed([Key("b", "x")], Registry(2), exact, any).ShouldBeFalse("b/x is stored, but not in an exact spelling");
+        ReferenceListPattern.IsWitnessed([Key("b", "y")], Registry(2), exact, any).ShouldBeTrue();
+        ReferenceListPattern.IsWitnessed([Key("a", "x")], Registry(2), exact, exact).ShouldBeFalse("b/x, its excluded control, is not stored");
+        Render(Pattern("F1", owners: 2).Draw([Key("a", "x"), Key("a", "y")], [Key("b", "y")], As("b"), Registry(2), any).Keys).ShouldBe(["b/y"]);
+    }
     [Fact]
     public void Draw_TakesOnlyIdsStoredUnderEveryRegisteredBase()
     {

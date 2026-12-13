@@ -42,6 +42,19 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
     public IReadOnlySet<ResourceKey> Referenced(ShardDescriptor source) =>
         Observations[source.Id].Rows.Select(row => Meaning(source, row)).Where(meant => meant is { Ambiguous: false, Key: not null }).Select(meant => meant.Key!).ToHashSet();
 
+    /// <summary>
+    /// Every Patient a row on <paramref name="source"/> names in a spelling a served lookup for it emits or certifiably
+    /// matches: another owner's Patient in its exact unversioned canonical absolute URL, the source's own Patient in its
+    /// exact unversioned relative reference or its own canonical absolute URL (the local spellings the own-absolute lookup
+    /// is proven to return). A versioned or otherwise equivalent spelling names the Patient but is not such a positive.
+    /// </summary>
+    public IReadOnlySet<ResourceKey> ExactlyReferenced(ShardDescriptor source) =>
+        Observations[source.Id].Rows
+            .Where(row => Meaning(source, row) is { Ambiguous: false, Key: { } key }
+                && (row.Subject == registry.FullUrl(key) || (key.Shard == source.Id && row.Subject == $"Patient/{key.Id.Value}")))
+            .Select(row => Meaning(source, row).Key!)
+            .ToHashSet();
+
     /// <summary>Exactly the Observations inventoried on <paramref name="queried"/> whose stored reference names one of <paramref name="targets"/>.</summary>
     public List<ReferenceRow> Expected(ShardDescriptor queried, IReadOnlyCollection<ResourceKey> targets) =>
         [.. Observations[queried.Id].Rows.Where(r => Meaning(queried, r).Key is { } meant && targets.Contains(meant))];

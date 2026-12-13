@@ -98,12 +98,18 @@ internal sealed record ReferenceListPattern
             .Where(control => !list.Contains(control));
 
     /// <summary>
-    /// Whether a list may be sent to a source: <paramref name="referenced"/>, what the source stores references to, holds a
-    /// positive for every arm of <paramref name="list"/> and every one of its <see cref="ExcludedControls"/>. This is the one
-    /// check every drawn list, pair lookup and forward-chain list is held to before it is sent.
+    /// Whether a list may be sent to a source: every arm has an exact positive on it, a stored row in a spelling the served
+    /// request emits or certifiably matches (<paramref name="positives"/>), and every one of its
+    /// <see cref="ExcludedControls"/> is stored on it in any spelling that names it (<paramref name="controls"/>). This is
+    /// the one check every drawn list, pair lookup and forward-chain list is held to before it is sent.
     /// </summary>
-    public static bool IsWitnessed(IReadOnlyCollection<ResourceKey> list, IReadOnlyList<ShardId> registered, IReadOnlySet<ResourceKey> referenced) =>
-        list.All(referenced.Contains) && ExcludedControls(list, registered).All(referenced.Contains);
+    /// <param name="list">The list's keys.</param>
+    /// <param name="registered">Every registered owner.</param>
+    /// <param name="positives">What the source stores in an exact spelling (<see cref="ReferenceInventory.ExactlyReferenced"/>).</param>
+    /// <param name="controls">What the source stores in any spelling that names it (<see cref="ReferenceInventory.Referenced"/>).</param>
+    public static bool IsWitnessed(
+        IReadOnlyCollection<ResourceKey> list, IReadOnlyList<ShardId> registered, IReadOnlySet<ResourceKey> positives, IReadOnlySet<ResourceKey> controls) =>
+        list.All(positives.Contains) && ExcludedControls(list, registered).All(controls.Contains);
 
     /// <summary>
     /// Draws one list of this shape from the Patients a source stores references to, or says they cannot supply it, or that
@@ -111,29 +117,31 @@ internal sealed record ReferenceListPattern
     /// different groups have distinct ids, and every arm is a referenced Patient, so every arm has a row of its own; the
     /// list must also have every one of its <see cref="ExcludedControls"/> stored on the source (<see cref="IsWitnessed"/>).
     /// </summary>
-    /// <param name="own">The source's own referenced keys, in canonical order.</param>
-    /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
+    /// <param name="own">The source's own keys it stores an exact positive for, in canonical order.</param>
+    /// <param name="foreign">Other owners' keys it stores an exact positive for, in canonical order.</param>
     /// <param name="assignment">The other owner each rank names: <c>F1</c> the first, and so on; one of <see cref="Assignments"/>.</param>
     /// <param name="registered">Every registered owner, the source included.</param>
+    /// <param name="controls">Every key the source stores in any spelling; <see langword="null"/> when that is exactly <paramref name="own"/> and <paramref name="foreign"/>.</param>
     /// <returns>The outcome, and the keys in the shape's arm order when one was drawn.</returns>
     public (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(
-        IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered) =>
-        Draw(own, foreign, assignment, registered, SearchBudget);
+        IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered, IReadOnlySet<ResourceKey>? controls = null) =>
+        Draw(own, foreign, assignment, registered, SearchBudget, controls);
 
-    /// <summary>Draws one list as <see cref="Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId}, IReadOnlyList{ShardId})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
+    /// <summary>Draws one list as <see cref="Draw(IReadOnlyList{ResourceKey}, IReadOnlyList{ResourceKey}, IReadOnlyList{ShardId}, IReadOnlyList{ShardId}, IReadOnlySet{ResourceKey})"/> does, exploring at most <paramref name="choices"/> choices.</summary>
     internal (DrawOutcome Outcome, ResourceKey[]? Keys) Draw(
-        IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered, int choices)
+        IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign, IReadOnlyList<ShardId> assignment, IReadOnlyList<ShardId> registered, int choices, IReadOnlySet<ResourceKey>? controls = null)
     {
         if (assignment.Count != Others)
         {
             throw new ArgumentException("The assignment names one other owner per rank of the shape.", nameof(assignment));
         }
 
-        HashSet<ResourceKey> referenced = [.. own, .. foreign];
+        HashSet<ResourceKey> positives = [.. own, .. foreign];
+        IReadOnlySet<ResourceKey> stored = controls ?? positives;
 
         // Only an arm whose id the source stores under every registered base can meet the invariant, whatever list it is in:
         // the others are never tried. The drawn list is still held to the invariant itself.
-        bool Complete(ResourceKey key) => IsWitnessed([key], registered, referenced);
+        bool Complete(ResourceKey key) => IsWitnessed([key], registered, positives, stored);
         ResourceKey[] ownCandidates = [.. own.Where(Complete)];
         ResourceKey[][] owners = [.. assignment.Select(shard => foreign.Where(key => key.Shard == shard && Complete(key)).ToArray())];
 
@@ -154,7 +162,7 @@ internal sealed record ReferenceListPattern
         {
             if (arm == arms.Length)
             {
-                return IsWitnessed(chosen, registered, referenced);
+                return IsWitnessed(chosen, registered, positives, stored);
             }
 
             int rank = arms[arm].Rank;
@@ -229,12 +237,13 @@ internal sealed record ReferenceListPattern
     /// </summary>
     /// <param name="patterns">The shapes the source can be served.</param>
     /// <param name="source">The owner the lists are sent to.</param>
-    /// <param name="own">The source's own referenced keys, in canonical order.</param>
-    /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
+    /// <param name="own">The source's own keys it stores an exact positive for, in canonical order.</param>
+    /// <param name="foreign">Other owners' keys it stores an exact positive for, in canonical order.</param>
     /// <param name="registered">Every registered owner, the source included, in canonical order.</param>
     /// <param name="conclusive">Whether the source's inventories were read to their end.</param>
     /// <param name="caller">The caller's token; its cancellation propagates.</param>
     /// <param name="deadline">The run's elapsed token; its cancellation stops the drawing as running out.</param>
+    /// <param name="controls">Every key the source stores in any spelling; <see langword="null"/> when that is exactly <paramref name="own"/> and <paramref name="foreign"/>.</param>
     /// <returns>Every list, or the proven-absent composition, or neither, with whether a limit stopped the drawing.</returns>
     /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
     public static Draws DrawEvery(
@@ -245,7 +254,8 @@ internal sealed record ReferenceListPattern
         IReadOnlyList<ShardId> registered,
         bool conclusive,
         CancellationToken caller,
-        CancellationToken deadline)
+        CancellationToken deadline,
+        IReadOnlySet<ResourceKey>? controls = null)
     {
         ShardId[] others = [.. registered.Where(owner => owner != source)];
         var drawn = new List<(ReferenceListPattern Pattern, ResourceKey[] Keys)>(patterns.Count);
@@ -260,7 +270,7 @@ internal sealed record ReferenceListPattern
                     return new Draws(null, null, RanOut: true);
                 }
 
-                switch (pattern.Draw(own, foreign, assignment, registered))
+                switch (pattern.Draw(own, foreign, assignment, registered, controls))
                 {
                     case (DrawOutcome.Found, { } keys):
                         drawn.Add((pattern, keys));
