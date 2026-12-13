@@ -271,6 +271,41 @@ public sealed class PrototypeReferenceCommitTests
             .ShouldAllBe(r => !r.Target.Contains("Observation", StringComparison.Ordinal), logs);
     }
     /// <summary>
+    /// East lacks its relative witness, so the run would keep the Patient view; but one of east's Patients carries a later
+    /// name entry whose family, or given name, is an undecodable string. Every string an inventory row's names and codings
+    /// hold is decoded as the row arrives, though only the first family is kept, so the row breaks the shard's contract:
+    /// the host stays cold, never a Patient view over a row it could not read. An undecodable coding on an Observation is
+    /// the same.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"family":"\uD800"}""")]
+    [InlineData("""{"family":"Ok","given":["\uD800"]}""")]
+    [InlineData("coding")]
+    public async Task AnUndecodableLaterNameOrCoding_IsAContractFailure_NotThePatientView(string raw)
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Observations.RemoveAll(o => o.Id == "e-rel");
+            if (raw == "coding")
+            {
+                world.East.AddObservation("e-bad", null, "c-bad");
+                world.East.Observations[^1] = world.East.Observations[^1] with { RawLaterCoding = """{"code":"\uD800"}""" };
+            }
+            else
+            {
+                int at = world.East.Patients.FindIndex(p => p.Id == "ep2");
+                world.East.Patients[at] = world.East.Patients[at] with { RawLaterName = raw };
+            }
+        });
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe Inventory failed on shard east (k7q2)");
+        logs.ShouldNotContain("without Observation reference paths", customMessage: logs);
+    }
+    /// <summary>
     /// West's Patient inventory runs into the byte budget: nothing read proves the witnesses absent, so the Patient view is kept
     /// with a warning that no witness set was found before the probe budget ran out.
     /// </summary>

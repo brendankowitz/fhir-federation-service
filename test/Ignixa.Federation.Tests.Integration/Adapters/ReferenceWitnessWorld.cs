@@ -804,6 +804,9 @@ internal sealed record StoredPatient(string Id, string Family, string Given, str
     /// <summary>Gets free text written into the body, to make the resource as large as a test needs; <see langword="null"/> for none.</summary>
     public string? Padding { get; init; }
 
+    /// <summary>Gets a raw JSON object appended as a later <c>name</c> entry, such as one with an undecodable string; <see langword="null"/> for none.</summary>
+    public string? RawLaterName { get; init; }
+
     public bool Matches(string key, List<string> alternatives) => key switch
     {
         "_id" => alternatives.Contains(Id),
@@ -825,7 +828,7 @@ internal sealed record StoredPatient(string Id, string Family, string Given, str
         return $"{{\"resourceType\":\"Patient\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"1\",\"lastUpdated\":\"{LastUpdated}\"}},"
             + (Identifier is null ? string.Empty : $"\"identifier\":[{{\"value\":{JsonSerializer.Serialize(Identifier)}}}],")
             + (Padding is null ? string.Empty : $"\"text\":{{\"status\":\"generated\",\"div\":\"{Padding}\"}},")
-            + $"\"name\":[{{\"family\":{JsonSerializer.Serialize(Family)},\"given\":[{JsonSerializer.Serialize(Given)}]}}]}}";
+            + $"\"name\":[{{\"family\":{JsonSerializer.Serialize(Family)},\"given\":[{JsonSerializer.Serialize(Given)}]}}{(RawLaterName is null ? string.Empty : "," + RawLaterName)}]}}";
     }
 
     /// <summary>A JSON string literal whose letters are written as <c>\u</c> escapes and whose slashes as <c>\/</c>.</summary>
@@ -841,6 +844,9 @@ internal sealed record StoredObservation(string Id, string? Subject, string[] Co
 
     /// <summary>Gets a raw JSON value written as the subject's <c>reference</c> in place of <see cref="Subject"/>, such as an undecodable string.</summary>
     public string? RawSubject { get; init; }
+
+    /// <summary>Gets a raw JSON object appended as a later coding, such as one with an undecodable code; <see langword="null"/> for none.</summary>
+    public string? RawLaterCoding { get; init; }
 
     /// <summary>Gets the raw JSON number of the stored quantity, whose precision is significant.</summary>
     public string Quantity { get; init; } = "1.50";
@@ -861,7 +867,7 @@ internal sealed record StoredObservation(string Id, string? Subject, string[] Co
                 + $" \"meta\" : {{ \"lastUpdated\" : \"{LastUpdated}\" , \"versionId\" : \"{Version}\" }} , \"id\" : \"{Id}\" , \"resourceType\" : \"Observation\" }}";
         }
 
-        string coding = string.Join(',', Codes.Select(code => $"{{\"system\":\"urn:example:witness\",\"code\":{JsonSerializer.Serialize(code)}}}"));
+        string coding = string.Join(',', Codes.Select(code => $"{{\"system\":\"urn:example:witness\",\"code\":{JsonSerializer.Serialize(code)}}}").Concat(RawLaterCoding is null ? [] : [RawLaterCoding]));
         return $"{{\"resourceType\":\"Observation\",\"id\":\"{Id}\",\"meta\":{{\"versionId\":\"{Version}\",\"lastUpdated\":\"{LastUpdated}\"}},"
             + $"\"status\":\"final\",\"code\":{{\"coding\":[{coding}]}},\"valueQuantity\":{{\"value\":{Quantity}}}"
             + (Padding is null ? string.Empty : $",\"note\":[{{\"text\":\"{Padding}\"}}]")

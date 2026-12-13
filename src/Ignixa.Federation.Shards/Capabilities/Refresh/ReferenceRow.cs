@@ -44,7 +44,11 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
                 }
             }
 
-            return new ReferenceRow(entry, subject, malformed, FamiliesOf(root).FirstOrDefault() is { Length: > 0 } family ? family : null);
+            // Every coding and name string is decoded, though only the first family is kept: a row holding one that cannot be
+            // decoded is not a row the gateway could serve, wherever it sits.
+            DecodeEvery(root, "code", "coding", "code");
+            string[] families = [.. FamiliesOf(root)];
+            return new ReferenceRow(entry, subject, malformed, families is [{ Length: > 0 } family, ..] ? family : null);
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
@@ -62,6 +66,25 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
         && returned.LastUpdated == Entry.LastUpdated
         && StructuralJson.Equal(Entry.Resource, returned.Resource);
 
+    // Decodes every string leaf of root.property.array[*].leaf; an undecodable one throws InvalidOperationException.
+    private static void DecodeEvery(JsonElement root, string property, string array, string leaf)
+    {
+        if (!root.TryGetProperty(property, out JsonElement element) || element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty(array, out JsonElement items) || items.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        foreach (JsonElement item in items.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty(leaf, out JsonElement value) && value.ValueKind == JsonValueKind.String)
+            {
+                _ = value.GetString();
+            }
+        }
+    }
+
+    // Every family name, in order, decoding every given name on the way; an undecodable string throws InvalidOperationException.
     private static IEnumerable<string> FamiliesOf(JsonElement root)
     {
         if (!root.TryGetProperty("name", out JsonElement names) || names.ValueKind != JsonValueKind.Array)
@@ -74,6 +97,14 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
             if (name.TryGetProperty("family", out JsonElement family) && family.ValueKind == JsonValueKind.String)
             {
                 yield return family.GetString()!;
+            }
+
+            if (name.TryGetProperty("given", out JsonElement given) && given.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement part in given.EnumerateArray().Where(g => g.ValueKind == JsonValueKind.String))
+                {
+                    _ = part.GetString();
+                }
             }
         }
     }
