@@ -311,18 +311,19 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// A source that stores references to fewer than three of another owner's Patients, or of its own, cannot be verified with
-    /// lists of three: the witness set is incomplete, so the Patient view is kept with the missing list named.
+    /// A source that no longer references enough ids under two owners' bases cannot draw a list of some composition with an
+    /// excluded same-id row per arm: the witness set is incomplete, so the Patient view is kept with that composition named.
     /// </summary>
     [Theory]
-    [InlineData("e-for3", "shard east (k7q2) has no complete witness set against shard west (p5w8); missing reference-list F1,F1,F1")]
-    [InlineData("w-own3", "shard west (p5w8) has no complete witness set against shard east (k7q2); missing reference-list own,own,own")]
+    [InlineData("e-x2|e-x3", "shard east (k7q2) has no complete witness set against shard west (p5w8); missing reference-list own,own")]
+    [InlineData("w-x3|w-fx3", "shard west (p5w8) has no complete witness set against shard east (k7q2); missing reference-list own,own,own")]
     public async Task ASourceWithoutThreeDistinguishableArms_KeepsThePatientView(string removed, string logged)
     {
         await using var rig = await LoggedRig.StartAsync(world =>
         {
-            world.East.Observations.RemoveAll(o => o.Id == removed);
-            world.West.Observations.RemoveAll(o => o.Id == removed);
+            string[] ids = removed.Split('|');
+            world.East.Observations.RemoveAll(o => ids.Contains(o.Id));
+            world.West.Observations.RemoveAll(o => ids.Contains(o.Id));
         });
 
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
@@ -443,10 +444,11 @@ public sealed class PrototypeReferenceCommitTests
         refused.Message.ShouldNotContain("127.0.0.1");
     }
 
-    // West's Observation inventory outgrows the run's byte budget: about 36 MB in 600 KB pages against 32 MiB.
+    // West's Observation inventory outgrows the run's byte budget within its 64-row bound: 700 KB pages after its witness rows,
+    // more than 32 MiB before the row bound is reached.
     private static void ExhaustTheBudgetOnWest(ReferenceWitnessWorld world)
     {
-        string padding = new('x', 600_000);
+        string padding = new('x', 700_000);
         for (int i = 0; i < 60; i++)
         {
             world.West.Observations.Add(new StoredObservation($"pad-{i:00}", null, ["c-pad"], "2026-01-01T10:00:00Z") { Padding = padding });
@@ -469,7 +471,7 @@ public sealed class PrototypeReferenceCommitTests
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
         rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
-            .Message.ShouldContain($"no witness set found before the probe budget ran out (truncated); {pair}");
+            .Message.ShouldContain($"no witness set found before the probe budget ran out (truncated); {pair}", customMessage: logs);
         logs.ShouldNotContain("no witnesses (complete inventory)", customMessage: logs);
         logs.ShouldNotContain("admission refused", customMessage: logs);
     }

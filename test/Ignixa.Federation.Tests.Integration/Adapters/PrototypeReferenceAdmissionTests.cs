@@ -109,6 +109,24 @@ public sealed class PrototypeReferenceAdmissionTests
     }
 
     /// <summary>
+    /// West matches a list of exactly two of east's Patients by id alone. A served revinclude page with two of east's
+    /// Patients sharing ids with Patients west references under another base would overmatch, so every arm of every list
+    /// must have such an excluded same-id row: the admission must not certify.
+    /// </summary>
+    [Fact]
+    public async Task ASourceThatIgnoresTheBaseForTwoOfOneForeignBase_IsNotCertified()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.West.IgnoresTheBaseForTwoOfOneForeignBase = true;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        admission.ShouldBeNull($"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
+    }
+
+    /// <summary>
     /// West honours singleton and pair lookups but ignores the third arm of any longer list. A served revinclude page of three
     /// matches would silently miss includes on west, so the admission must not certify: every source is sent lists of three.
     /// </summary>

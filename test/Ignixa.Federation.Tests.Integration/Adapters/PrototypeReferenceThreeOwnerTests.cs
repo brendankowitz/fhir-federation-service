@@ -260,6 +260,17 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 // Three of one other owner's Patients, so a list of three from a single other owner can be verified too.
                 WitnessOwner first = all.First(other => other != owner);
                 owner.AddObservation($"{owner.Name}-for-{first.Name}-p3", $"{first.BaseUrl}/Patient/{first.Name}-p3", $"c-{owner.Name}-for-{first.Name}-p3");
+
+                // Two more ids referenced under every owner's base, like the shared one, so every arm of every list can have
+                // a row naming the same id under another base that the list leaves out.
+                foreach (string id in new[] { "x2", "x3" })
+                {
+                    owner.AddObservation($"{owner.Name}-{id}", $"Patient/{id}", $"c-{owner.Name}-{id}");
+                    foreach (WitnessOwner other in all.Where(other => other != owner))
+                    {
+                        owner.AddObservation($"{owner.Name}-{other.Name}-{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{other.Name}-{id}");
+                    }
+                }
             }
         }
 

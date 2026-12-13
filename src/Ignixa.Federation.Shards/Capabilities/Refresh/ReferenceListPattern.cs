@@ -16,6 +16,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </remarks>
 internal sealed record ReferenceListPattern
 {
+    // The most choices one draw explores before giving up; an inventory has at most a few dozen referenced Patients.
+    private const int SearchBudget = 100_000;
+
     private ReferenceListPattern(int own, ImmutableArray<int> foreign)
     {
         Own = own;
@@ -59,37 +62,116 @@ internal sealed record ReferenceListPattern
 
     /// <summary>
     /// Draws one list of this composition from the Patients a source stores references to, or returns <see langword="null"/>
-    /// when they cannot supply it: the first own keys, then for each foreign part, largest first, the first keys of a distinct
-    /// other owner holding enough, choosing among owners with the most keys first.
+    /// when they cannot supply it. Every arm is a referenced Patient whose id the source also references under another
+    /// owner's base, and no two arms share an id, so each arm has a row of its own and an excluded row naming the same id
+    /// under another base: a backend that ignores the base, or drops an arm, returns another set.
     /// </summary>
     /// <param name="own">The source's own referenced keys, in canonical order.</param>
     /// <param name="foreign">Other owners' referenced keys, in canonical order.</param>
     public ResourceKey[]? Draw(IReadOnlyList<ResourceKey> own, IReadOnlyList<ResourceKey> foreign)
     {
-        if (own.Count < Own)
-        {
-            return null;
-        }
+        // Ids referenced under at least two owners' bases: only their keys have an excluded same-id row to tell apart.
+        HashSet<string> twinned =
+        [
+            .. own.Concat(foreign).GroupBy(key => key.Id.Value, StringComparer.Ordinal)
+                .Where(id => id.Select(key => key.Shard).Distinct().Skip(1).Any())
+                .Select(id => id.Key),
+        ];
+        ResourceKey[] ownCandidates = [.. own.Where(key => twinned.Contains(key.Id.Value))];
+        IGrouping<ShardId, ResourceKey>[] owners =
+        [
+            .. foreign.Where(key => twinned.Contains(key.Id.Value)).GroupBy(key => key.Shard).OrderByDescending(owner => owner.Count()),
+        ];
 
-        List<IGrouping<ShardId, ResourceKey>> owners = [.. foreign.GroupBy(key => key.Shard).OrderByDescending(owner => owner.Count())];
-        if (owners.Count < Foreign.Length)
-        {
-            return null;
-        }
+        var chosen = new List<ResourceKey>(Length);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var usedOwners = new HashSet<ShardId>();
+        int budget = SearchBudget;
+        return ChooseOwn(0, 0) ? [.. chosen] : null;
 
-        var keys = new List<ResourceKey>(own.Take(Own));
-        for (int part = 0; part < Foreign.Length; part++)
+        // Own arms first, from start onwards, then the foreign parts; every arm takes an id no other arm has.
+        bool ChooseOwn(int start, int taken)
         {
-            // Largest parts against owners with the most keys: if this pairing fails, no other assignment succeeds.
-            if (owners[part].Count() < Foreign[part])
+            if (taken == Own)
             {
-                return null;
+                return ChoosePart(0);
             }
 
-            keys.AddRange(owners[part].Take(Foreign[part]));
+            for (int i = start; i < ownCandidates.Length && --budget > 0; i++)
+            {
+                if (Take(ownCandidates[i]) && (ChooseOwn(i + 1, taken + 1) || Untake()))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
-        return [.. keys];
+        bool ChoosePart(int part)
+        {
+            if (part == Foreign.Length)
+            {
+                return true;
+            }
+
+            foreach (IGrouping<ShardId, ResourceKey> owner in owners)
+            {
+                if (--budget <= 0)
+                {
+                    return false;
+                }
+
+                if (usedOwners.Add(owner.Key))
+                {
+                    if (ChooseFrom([.. owner], 0, 0, part))
+                    {
+                        return true;
+                    }
+
+                    usedOwners.Remove(owner.Key);
+                }
+            }
+
+            return false;
+        }
+
+        bool ChooseFrom(ResourceKey[] keys, int start, int taken, int part)
+        {
+            if (taken == Foreign[part])
+            {
+                return ChoosePart(part + 1);
+            }
+
+            for (int i = start; i < keys.Length && --budget > 0; i++)
+            {
+                if (Take(keys[i]) && (ChooseFrom(keys, i + 1, taken + 1, part) || Untake()))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        bool Take(ResourceKey key)
+        {
+            if (!ids.Add(key.Id.Value))
+            {
+                return false;
+            }
+
+            chosen.Add(key);
+            return true;
+        }
+
+        // Undoes the last Take; false, so a failed branch reads as one expression.
+        bool Untake()
+        {
+            ids.Remove(chosen[^1].Id.Value);
+            chosen.RemoveAt(chosen.Count - 1);
+            return false;
+        }
     }
 
     /// <summary>Returns the fixed label of the composition, such as <c>own,F1,F1</c>; never a value.</summary>

@@ -15,7 +15,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// cross-owner Observation whose id no other inventoried Observation shares; and on every owner outside the pair, a row
 /// storing each pair owner's absolute URL for that id, since the served revinclude sends both keys there too. Every
 /// combination is searched. Every source must also store references to Patients enough to draw a list of every base
-/// composition it can be served (<see cref="ReferenceListPattern.Servable"/>), each arm with a row of its own.</para>
+/// composition it can be served (<see cref="ReferenceListPattern.Servable"/>), each arm with a row of its own and a row naming the same id under another base that the list leaves out (<see cref="ReferenceListPattern.Draw"/>).</para>
 /// <para><b>Proven absence versus a bound.</b> Every owner's inventory is read up to
 /// <see cref="ReferenceProbeBudget.MaxRowsPerSearch"/> rows and within the run's budget. Only an inventory read to its end
 /// proves what it lacks absent (<see cref="ReferenceCertificationOutcome.NoWitnesses"/>); a row-capped or budget-cut prefix

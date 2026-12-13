@@ -57,6 +57,7 @@ internal sealed class ReferenceWitnessWorld
         ("own absolute misses the relative spelling", "ReferenceLookup", "east", "west"),
         ("reference OR drops an arm", "ReferenceLookup", "west", "east"),
         ("reference OR drops the third arm of a triple", "ReferenceLookup", "west", "east"),
+        ("reference OR ignores the base for two of one foreign base", "ReferenceLookup", "west", "east"),
         ("lookup returns a changed subject at the same version", "ReferenceLookup", "west", "east"),
         ("lookup returns a newer version with the same subject", "ReferenceLookup", "west", "east"),
         ("include returns a Patient with another identifier under the same key, version and names", "Include", "east", "west"),
@@ -123,6 +124,9 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "reference OR drops the third arm of a triple":
                 West.DropsThirdReferenceArm = true;
+                break;
+            case "reference OR ignores the base for two of one foreign base":
+                West.IgnoresTheBaseForTwoOfOneForeignBase = true;
                 break;
             case "lookup returns a changed subject at the same version":
                 West.ChangesLookupSubjects = true;
@@ -233,6 +237,14 @@ internal sealed class ReferenceWitnessWorld
         owner.AddObservation($"{prefix}-own3", $"Patient/{owner.Patients[2].Id}", $"c-{prefix}-own3");
         owner.AddObservation($"{prefix}-for2", $"{other.BaseUrl}/Patient/{other.Patients[1].Id}", $"c-{prefix}-for2");
         owner.AddObservation($"{prefix}-for3", $"{other.BaseUrl}/Patient/{other.Patients[2].Id}", $"c-{prefix}-for3");
+
+        // Two more ids referenced under both bases, like the shared one, so a list's every arm can have a row naming the
+        // same id under another base that the list leaves out: a backend that ignores the base then returns another set.
+        foreach (string id in new[] { "x2", "x3" })
+        {
+            owner.AddObservation($"{prefix}-{id}", $"Patient/{id}", $"c-{prefix}-{id}");
+            owner.AddObservation($"{prefix}-f{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{prefix}-f{id}");
+        }
     }
 }
 
@@ -304,6 +316,12 @@ internal sealed class WitnessOwner
     /// store's own, is answered for its first two alternatives only; any other list is answered in full.
     /// </summary>
     public bool DropsAnArmAcrossThreeForeignBases { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list of exactly two alternatives under one other owner's base is matched by
+    /// id alone, ignoring the base, so it also returns rows naming those ids under any other base; any other list is exact.
+    /// </summary>
+    public bool IgnoresTheBaseForTwoOfOneForeignBase { get; set; }
 
     /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterCodeArms { get; set; }
@@ -566,13 +584,20 @@ internal sealed class WitnessOwner
             : DropsThirdReferenceArm || (DropsAnArmAcrossThreeBases && threeBases) || (DropsAnArmAcrossThreeForeignBases && threeForeignBases)
                 ? alternatives.Take(2)
             : alternatives;
+        bool idOnly = IgnoresTheBaseForTwoOfOneForeignBase && alternatives.Count == 2 && bases is [{ } onlyBase]
+            && onlyBase.Length > 0 && onlyBase != BaseUrl;
         return key switch
         {
             "_id" => alternatives.Contains(observation.Id),
             "code" => (DropsLaterCodeArms ? alternatives.Take(1) : alternatives).Any(observation.Codes.Contains),
+            _ when idOnly => answered.Any(searched => IdOf(observation.Subject) is { } stored && stored == IdOf(searched)),
             _ => answered.Any(searched => SubjectMatches(observation.Subject, searched)),
         };
     }
+
+    // The Patient id a stored or searched reference names, whatever its base.
+    private static string? IdOf(string? reference) =>
+        reference is not null && reference.LastIndexOf("Patient/", StringComparison.Ordinal) is int at and >= 0 ? reference[(at + "Patient/".Length)..] : null;
 
     // The measured table: relative over-matches, own absolute is local-only, another owner's absolute is exact.
     private bool SubjectMatches(string? stored, string searched)

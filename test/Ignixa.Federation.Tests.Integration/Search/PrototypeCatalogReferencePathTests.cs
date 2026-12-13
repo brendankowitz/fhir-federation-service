@@ -16,8 +16,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// </summary>
 public sealed class PrototypeCatalogReferencePathTests
 {
-    private static readonly string[] EastObservations = ["e-rel", "e-own", "e-for", "e-ctl", "e-own3", "e-for2", "e-for3"];
-    private static readonly string[] WestObservations = ["w-rel", "w-own", "w-for", "w-ctl", "w-own3", "w-for2", "w-for3"];
+    private static readonly string[] EastObservations = ["e-rel", "e-own", "e-for", "e-ctl", "e-own3", "e-for2", "e-for3", "e-x2", "e-fx2", "e-x3", "e-fx3"];
+    private static readonly string[] WestObservations = ["w-rel", "w-own", "w-for", "w-ctl", "w-own3", "w-for2", "w-for3", "w-x2", "w-fx2", "w-x3", "w-fx3"];
 
     private static readonly string[] ReferencePathSearchTargets =
     [
