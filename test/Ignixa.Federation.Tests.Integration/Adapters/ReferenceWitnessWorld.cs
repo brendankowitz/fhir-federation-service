@@ -323,6 +323,12 @@ internal sealed class WitnessOwner
     /// </summary>
     public bool IgnoresTheBaseForTwoOfOneForeignBase { get; set; }
 
+    /// <summary>
+    /// Gets or sets whether a Patient search projected with <c>_elements</c> also returns one Patient the same search without
+    /// the projection does not: the id-only witness search finds another key set than the ordinary one.
+    /// </summary>
+    public bool ProjectedPatientSearchAddsAPatient { get; set; }
+
     /// <summary>Gets or sets whether a <c>code</c> OR list is answered for its first alternative only.</summary>
     public bool DropsLaterCodeArms { get; set; }
 
@@ -527,6 +533,11 @@ internal sealed class WitnessOwner
         if (type == "Patient")
         {
             IEnumerable<StoredPatient> patients = Patients.Where(p => filters.All(f => p.Matches(f.Key, Alternatives(f.Value))));
+            if (ProjectedPatientSearchAddsAPatient && pairs.Any(p => p.Key == "_elements") && filters.Count > 0)
+            {
+                patients = patients.Concat(Patients.Where(p => !patients.Contains(p)).Take(1)).ToList();
+            }
+
             bool swap = AddsIdentifierToSinglePatientFetches && filters is [("_id", string single)] && Alternatives(single).Count == 1;
             rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients)
                 .Select(p => (swap ? p with { Identifier = "added" } : p).Json(reformat))];

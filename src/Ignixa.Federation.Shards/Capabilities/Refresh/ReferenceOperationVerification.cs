@@ -387,11 +387,14 @@ internal sealed class ReferenceOperationVerification
         ForwardChainResolution resolution = await resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, ReferenceProbeBudget.MaxBytes, _token).ConfigureAwait(false);
 
         // More witnesses than the certified bound: served as 400 too-costly, refused by the bound when the primary is built
-        // (ordinal -1), after every witness request was sent and fit. A refusal at the witness stage proves nothing. The
-        // rewrite itself is verified list by list on every source.
+        // (ordinal -1), after every witness request was sent and fit. A refusal at the witness stage proves nothing, and the
+        // refusal does not show which keys the id-only witness search found, so that search is repeated exactly as the
+        // resolver sends it and must find the same keys as the ordinary name search. The rewrite itself is verified list by
+        // list on every source.
         if (keys.Count > MaxReferenceAlternatives)
         {
-            return resolution is ForwardChainRefusal { Reason: ForwardChainRefusalReason.RequestTooLarge, Ordinal: -1 };
+            return resolution is ForwardChainRefusal { Reason: ForwardChainRefusalReason.RequestTooLarge, Ordinal: -1 }
+                && (await ProjectedWitnessKeysAsync(plan).ConfigureAwait(false)).SetEquals(keys);
         }
 
         if (resolution is not ForwardChainReady ready || !ready.Witnesses.Values.Single().ToHashSet().SetEquals(keys))
@@ -408,6 +411,23 @@ internal sealed class ReferenceOperationVerification
         }
 
         return true;
+    }
+
+    // The keys the chain's id-only witness search finds on every owner: the planned terminal with _elements=id, at each owner's
+    // largest page, by the method its profile offers, exactly as the forward resolver builds it, read to the end.
+    private async Task<HashSet<ResourceKey>> ProjectedWitnessKeysAsync(QueryPlan plan)
+    {
+        ReferenceHop hop = plan.Occurrences.Single(o => o.ReplacementKey is not null).Hop!;
+        ParameterOccurrence[] parameters = [hop.Terminal!, new ParameterOccurrence("_elements", "id")];
+        var found = new HashSet<ResourceKey>();
+        foreach (ShardDescriptor shard in Shards)
+        {
+            ShardSearchMethod method = shard.Profile.SupportsPostSearch ? ShardSearchMethod.PostSearch : ShardSearchMethod.Get;
+            found.UnionWith((await _client.ExhaustAsync(new ShardSearchRequest(shard.Id, hop.Path.Target, parameters, shard.Profile.MaxCount, method), _token)
+                .ConfigureAwait(false)).Select(entry => entry.Key));
+        }
+
+        return found;
     }
 
     // The gateway's distributed reverse chain with a terminal selecting only the cross-owner witness: it must name the other
