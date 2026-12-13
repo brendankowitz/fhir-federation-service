@@ -98,22 +98,24 @@ internal sealed record ReferenceListPattern
             .Where(control => !list.Contains(control));
 
     /// <summary>
-    /// Whether a list may be sent to a source: every arm is a positive there, with a stored row in every spelling class its
-    /// lookup must match (<see cref="StoredSpellings.IsPositive"/>), and every one of its <see cref="ExcludedControls"/> is
-    /// stored there in any spelling that names it. This is the one check every drawn list, pair lookup and forward-chain list
-    /// is held to before it is sent, so every position of every list sent carries a positive of every class it must match.
+    /// Whether a list may be sent to a source: every arm, and every one of its <see cref="ExcludedControls"/>, is stored there
+    /// in every spelling class its lookup must match (<see cref="StoredSpellings.IsPositive"/>): a key of the source's own
+    /// base as both its exact relative reference and its own canonical absolute URL, any other owner's key as its exact
+    /// canonical absolute URL. An arm so stored is a physical positive of every class at its position; a control so stored is
+    /// a row of every class the list must leave out. This is the one check every drawn list, pair lookup and forward-chain
+    /// list is held to before it is sent.
     /// </summary>
     /// <param name="list">The list's keys.</param>
     /// <param name="registered">Every registered owner.</param>
     /// <param name="stored">What the source stores, by spelling class.</param>
     public static bool IsWitnessed(IReadOnlyCollection<ResourceKey> list, IReadOnlyList<ShardId> registered, StoredSpellings stored) =>
-        list.All(stored.IsPositive) && ExcludedControls(list, registered).All(stored.Any.Contains);
+        list.All(stored.IsPositive) && ExcludedControls(list, registered).All(stored.IsPositive);
 
     /// <summary>
     /// Draws one list of this shape from what a source stores, or says it cannot supply one, or that the search stopped at
     /// its choice budget first. Arms of one group share an id and name distinct owners, arms of different groups have
-    /// distinct ids, and the list must pass <see cref="IsWitnessed"/>: every arm a positive in every spelling class it must
-    /// match, and every excluded control stored.
+    /// distinct ids, and the list must pass <see cref="IsWitnessed"/>: every arm and every excluded control stored in every
+    /// spelling class its lookup must match.
     /// </summary>
     /// <param name="stored">What the source stores, by spelling class.</param>
     /// <param name="assignment">The other owner each rank names: <c>F1</c> the first, and so on; one of <see cref="Assignments"/>.</param>
@@ -134,8 +136,8 @@ internal sealed record ReferenceListPattern
 
         (ResourceKey[] own, ResourceKey[] foreign) = stored.Positives();
 
-        // Only an arm whose id the source stores under every registered base can meet the invariant, whatever list it is in:
-        // the others are never tried. The drawn list is still held to the invariant itself.
+        // Only an arm whose id the source stores under every registered base, in every spelling class, can meet the invariant,
+        // whatever list it is in: the others are never tried. The drawn list is still held to the invariant itself.
         bool Complete(ResourceKey key) => IsWitnessed([key], registered, stored);
         ResourceKey[] ownCandidates = [.. own.Where(Complete)];
         ResourceKey[][] owners = [.. assignment.Select(shard => foreign.Where(key => key.Shard == shard && Complete(key)).ToArray())];

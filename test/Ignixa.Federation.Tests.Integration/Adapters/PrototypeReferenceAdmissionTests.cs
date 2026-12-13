@@ -115,6 +115,32 @@ public sealed class PrototypeReferenceAdmissionTests
     }
 
     /// <summary>
+    /// East stores ids a1 to a3 only as absolute references, under its own base and west's, sorting before every other id,
+    /// and its backend adds its own relative rows naming the same ids to any list of three of west's Patients. A list of
+    /// west's a1 to a3 would pass, since east stores no relative row for them to over-match; the served page of west's
+    /// shared, x2 and x3 would then also return east's relative rows. Every excluded control must be stored in every
+    /// spelling class its owner's lookup matches, east's own in both, so the a-ids are never drawn and the admission must
+    /// not certify.
+    /// </summary>
+    [Fact]
+    public async Task ASourceAddingLocalRelativeRowsOnlyToAllForeignTriples_IsNotCertified()
+    {
+        await using var rig = new AdapterRig();
+        ReferenceWitnessWorld world = Witnesses(rig);
+        foreach (string id in (string[])["a1", "a2", "a3"])
+        {
+            world.East.AddObservation($"e-{id}", $"{rig.East.BaseUrl}/Patient/{id}", $"c-e-{id}");
+            world.East.AddObservation($"e-w-{id}", $"{rig.West.BaseUrl}/Patient/{id}", $"c-e-w-{id}");
+        }
+
+        world.East.AddsLocalRelativeMatchesToAllForeignTriples = true;
+        await rig.StartAsync();
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        (admission?.ReadableResourceTypes.Length ?? 0).ShouldBeLessThan(2, $"certified readable types: {string.Join(",", admission?.ReadableResourceTypes.Select(t => t.Value) ?? [])}");
+    }
+    /// <summary>
     /// East's backend drops its own relative rows from a list of three only when the list's first arm is east's Patient and
     /// the third is the same id under west's base. The served builders put east first, then west's arms by id, so for
     /// own=F1,F1 the shared-id partner is second or third depending on how its id sorts against the other: a served page

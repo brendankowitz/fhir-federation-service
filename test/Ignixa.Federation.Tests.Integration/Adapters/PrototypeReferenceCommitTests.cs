@@ -371,9 +371,9 @@ public sealed class PrototypeReferenceCommitTests
     }
     /// <summary>
     /// East stores west's x2 only in a versioned absolute spelling. The classifier reads it as west's x2, so x2 is still
-    /// stored under every base, but no served lookup for west's x2 emits that spelling: a list with west's x2 as an arm would
-    /// have no exact positive on east, so it is never drawn. East then has only two of west's Patients with exact positives
-    /// stored under every base, too few for a list of three of them: the witness set is incomplete, the Patient view.
+    /// stored under every base, but no served lookup for west's x2 emits or excludes that spelling: west's x2 can be neither an
+    /// arm nor an excluded control on east, so no list naming x2 is drawn there. East then has only two ids stored in every
+    /// spelling class under every base, too few for a list of three: the witness set is incomplete, the Patient view.
     /// </summary>
     [Fact]
     public async Task ADrawnArmWhoseOnlyPositiveIsVersioned_KeepsThePatientView()
@@ -388,7 +388,7 @@ public sealed class PrototypeReferenceCommitTests
 
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
-        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing reference-list F1,F1,F1", customMessage: logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing reference-list own,own,own", customMessage: logs);
     }
 
     /// <summary>

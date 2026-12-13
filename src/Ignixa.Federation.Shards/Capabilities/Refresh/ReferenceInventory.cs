@@ -38,10 +38,6 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
         };
     }
 
-    /// <summary>Every Patient a stored reference inventoried on <paramref name="source"/> names, as the classifier reads it.</summary>
-    public IReadOnlySet<ResourceKey> Referenced(ShardDescriptor source) =>
-        Observations[source.Id].Rows.Select(row => Meaning(source, row)).Where(meant => meant is { Ambiguous: false, Key: not null }).Select(meant => meant.Key!).ToHashSet();
-
     /// <summary>
     /// What <paramref name="source"/> stores references to, by spelling class (<see cref="StoredSpellings"/>): only an exact
     /// unversioned relative reference or canonical absolute URL counts as that spelling; a versioned or otherwise equivalent
@@ -68,7 +64,7 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
             }
         }
 
-        return new StoredSpellings(source.Id, relative, absolute, Referenced(source));
+        return new StoredSpellings(source.Id, relative, absolute);
     }
     /// <summary>Exactly the Observations inventoried on <paramref name="queried"/> whose stored reference names one of <paramref name="targets"/>.</summary>
     public List<ReferenceRow> Expected(ShardDescriptor queried, IReadOnlyCollection<ResourceKey> targets) =>

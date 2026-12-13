@@ -81,24 +81,26 @@ public sealed class ReferenceListPatternTests
     }
 
     /// <summary>
-    /// An own arm needs both own spellings stored, relative and own absolute; a foreign arm its absolute spelling; an excluded
-    /// control may be stored in any spelling. A key stored in fewer classes counts as a control but never as an arm.
+    /// Every arm and every excluded control needs every spelling class its lookup matches: a key of the source's own base
+    /// both relative and own absolute, another owner's key absolute. A key stored in fewer classes is neither.
     /// </summary>
     [Fact]
-    public void IsWitnessed_TakesArmsWithEverySpellingClass_AndControlsFromAnySpelling()
+    public void IsWitnessed_HoldsArmsAndControlsToEverySpellingClass()
     {
         ShardId a = ShardId.Parse("a");
-        HashSet<ResourceKey> any = [Key("a", "x"), Key("b", "x"), Key("a", "y"), Key("b", "y"), Key("a", "z"), Key("b", "z")];
-        var stored = new StoredSpellings(a, Relative: new HashSet<ResourceKey> { Key("a", "x"), Key("a", "z") }, Absolute: new HashSet<ResourceKey> { Key("a", "x"), Key("a", "y"), Key("b", "y") }, any);
+        var stored = new StoredSpellings(
+            a,
+            Relative: new HashSet<ResourceKey> { Key("a", "x"), Key("a", "z"), Key("a", "v") },
+            Absolute: new HashSet<ResourceKey> { Key("a", "x"), Key("b", "x"), Key("a", "y"), Key("b", "y"), Key("a", "v") });
 
         ReferenceListPattern.IsWitnessed([Key("a", "x")], Registry(2), stored).ShouldBeTrue();
+        ReferenceListPattern.IsWitnessed([Key("b", "x")], Registry(2), stored).ShouldBeTrue();
         ReferenceListPattern.IsWitnessed([Key("a", "y")], Registry(2), stored).ShouldBeFalse("a/y is stored own-absolute only, never relative");
+        ReferenceListPattern.IsWitnessed([Key("b", "y")], Registry(2), stored).ShouldBeFalse("its excluded control a/y is stored own-absolute only, never relative");
         ReferenceListPattern.IsWitnessed([Key("a", "z")], Registry(2), stored).ShouldBeFalse("a/z is stored relative only, never own-absolute");
-        ReferenceListPattern.IsWitnessed([Key("b", "x")], Registry(2), stored).ShouldBeFalse("b/x is stored, but not in its absolute spelling");
-        ReferenceListPattern.IsWitnessed([Key("b", "y")], Registry(2), stored).ShouldBeTrue();
-        ReferenceListPattern.IsWitnessed([Key("a", "x")], Registry(2), stored with { Any = new HashSet<ResourceKey> { Key("a", "x") } }).ShouldBeFalse("b/x, its excluded control, is not stored");
+        ReferenceListPattern.IsWitnessed([Key("a", "v")], Registry(2), stored).ShouldBeFalse("its excluded control b/v is not stored absolute");
         Render(Pattern("own", owners: 2).Draw(stored, As(), Registry(2)).Keys).ShouldBe(["a/x"]);
-        Render(Pattern("F1", owners: 2).Draw(stored, As("b"), Registry(2)).Keys).ShouldBe(["b/y"]);
+        Render(Pattern("F1", owners: 2).Draw(stored, As("b"), Registry(2)).Keys).ShouldBe(["b/x"]);
     }
     [Fact]
     public void Draw_TakesOnlyIdsStoredUnderEveryRegisteredBase()
@@ -168,11 +170,9 @@ public sealed class ReferenceListPatternTests
         ShardId source = registry[0];
         var relative = new HashSet<ResourceKey>();
         var absolute = new HashSet<ResourceKey>();
-        var any = new HashSet<ResourceKey>();
         void Store(ShardId owner, string id, bool relativeSpelling, bool absoluteSpelling)
         {
             ResourceKey key = new(owner, Patient, ResourceId.Parse(id));
-            any.Add(key);
             if (relativeSpelling && owner == source)
             {
                 relative.Add(key);
@@ -209,7 +209,7 @@ public sealed class ReferenceListPatternTests
             }
         }
 
-        var stored = new StoredSpellings(source, relative, absolute, any);
+        var stored = new StoredSpellings(source, relative, absolute);
         ShardId[] others = [.. registry.Skip(1)];
         int drawn = 0;
         foreach (ReferenceListPattern pattern in ReferenceListPattern.Servable(owners))
@@ -235,7 +235,20 @@ public sealed class ReferenceListPatternTests
                     foreach (ShardId owner in registry)
                     {
                         var control = new ResourceKey(owner, Patient, arm.Id);
-                        (keys.Contains(control) || any.Contains(control)).ShouldBeTrue($"{at} lacks {owner.Value}/{arm.Id.Value}");
+                        if (keys.Contains(control))
+                        {
+                            continue;
+                        }
+
+                        if (owner == source)
+                        {
+                            relative.ShouldContain(control, $"{at}: excluded control {owner.Value}/{arm.Id.Value} has no relative row");
+                            absolute.ShouldContain(control, $"{at}: excluded control {owner.Value}/{arm.Id.Value} has no own-absolute row");
+                        }
+                        else
+                        {
+                            absolute.ShouldContain(control, $"{at}: excluded control {owner.Value}/{arm.Id.Value} has no absolute row");
+                        }
                     }
                 }
 
@@ -296,7 +309,7 @@ public sealed class ReferenceListPatternTests
     {
         string[] ids = ["g0", "g1", "g2"];
         ResourceKey[] wide = [.. new[] { source }.Concat(assignment).SelectMany(owner => ids.Select(id => new ResourceKey(owner, Patient, ResourceId.Parse(id))))];
-        ResourceKey[] keys = pattern.Draw(new StoredSpellings(source, wide.ToHashSet(), wide.ToHashSet(), wide.ToHashSet()), assignment, [source, .. assignment]).Keys!;
+        ResourceKey[] keys = pattern.Draw(new StoredSpellings(source, wide.ToHashSet(), wide.ToHashSet()), assignment, [source, .. assignment]).Keys!;
         string[] groups = [.. keys.Select(key => key.Id.Value).Distinct()];
         return [.. keys.Select(key => (key.Shard == source ? 0 : assignment.ToList().IndexOf(key.Shard) + 1, Array.IndexOf(groups, key.Id.Value)))];
     }
@@ -447,7 +460,7 @@ public sealed class ReferenceListPatternTests
     {
         HashSet<ResourceKey> ownKeys = [.. own];
         HashSet<ResourceKey> all = [.. ownKeys, .. foreign];
-        return new StoredSpellings(ShardId.Parse("a"), ownKeys, all, all);
+        return new StoredSpellings(ShardId.Parse("a"), ownKeys, all);
     }
 
     private static (ReferenceListPattern.DrawOutcome Outcome, ResourceKey[]? Keys) DrawFor(

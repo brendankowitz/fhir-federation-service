@@ -128,8 +128,7 @@ internal sealed class ReferenceWitnessDiscovery(
                     if (unwitnessed.FirstOrDefault(Conclusive) is { } proven)
                     {
                         // Named against the pair owner whose exact spelling is missing, or the first owner whose base the id is
-                        // missing under on it, or the pair's other owner when that is its own base.
-                        IReadOnlySet<ResourceKey> stored = inventory.Referenced(proven);
+                        // not stored under on it in every spelling class, or the pair's other owner when that is its own base.
                         StoredSpellings spellings = inventory.Spellings(proven);
                         if (proven != a && proven != b && pairKeys.FirstOrDefault(key => !spellings.IsPositive(key)) is { } inexact)
                         {
@@ -137,7 +136,7 @@ internal sealed class ReferenceWitnessDiscovery(
                         }
                         else
                         {
-                            ShardDescriptor unnamed = Shards.First(owner => !stored.Contains(Key(owner, PatientType, parsed)));
+                            ShardDescriptor unnamed = Shards.First(owner => !spellings.IsPositive(Key(owner, PatientType, parsed)));
                             incomplete ??= (proven, unnamed != proven ? unnamed : proven == a ? b : a, "same-id-control");
                         }
                     }                    else

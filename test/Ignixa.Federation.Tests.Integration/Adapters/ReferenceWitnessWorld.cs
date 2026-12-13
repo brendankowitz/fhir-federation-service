@@ -381,6 +381,12 @@ internal sealed class WitnessOwner
     public bool DropsRelativeMatchesInTriples { get; set; }
 
     /// <summary>
+    /// Gets or sets whether a <c>subject</c> OR list of exactly three alternatives, all under one other owner's base, also
+    /// matches this store's own rows that name the same ids by a relative reference; every other list is exact.
+    /// </summary>
+    public bool AddsLocalRelativeMatchesToAllForeignTriples { get; set; }
+
+    /// <summary>
     /// Gets or sets whether, in a <c>subject</c> OR list of three alternatives whose first names this store's own Patient, whose
     /// second names another owner's, and whose third names the first's id under that other base (own=F1,F1 with the shared-id
     /// partner third), a stored relative reference never matches; the same list with the
@@ -691,6 +697,8 @@ internal sealed class WitnessOwner
         return key switch
         {
             "_id" => TokenArms(key, alternatives).Contains(observation.Id),
+            _ when AddsLocalRelativeMatchesToAllForeignTriples && alternatives.Count == 3 && bases is [{ Length: > 0 } tripleBase] && tripleBase != BaseUrl
+                && alternatives.Any(searched => observation.Subject == $"Patient/{IdOf(searched)}") => true,
             _ when addsOwn && alternatives.Any(searched => observation.Subject == $"Patient/{IdOf(searched)}" || observation.Subject == $"{BaseUrl}/Patient/{IdOf(searched)}") => true,
             "code" => TokenArms(key, alternatives).Any(observation.Codes.Contains),
             _ when idOnly => answered.Any(searched => IdOf(observation.Subject) is { } stored && stored == IdOf(searched)),
