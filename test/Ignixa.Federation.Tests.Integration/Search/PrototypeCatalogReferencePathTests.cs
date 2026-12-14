@@ -88,7 +88,7 @@ public sealed class PrototypeCatalogReferencePathTests
         await using var rig = new CatalogBackendRig();
         ReferenceWitnessWorld world = Witnesses(rig);
         world.West.Patients.RemoveAll(p => p.Id == ReferenceWitnessWorld.SharedId);
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
 
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?_id=e-rel");
@@ -116,7 +116,7 @@ public sealed class PrototypeCatalogReferencePathTests
         world.West.AddObservation("obs-xref", rig.Owners.East.BaseUrl + "/Patient/dup", "c-xref");
         rig.Owners.Override = world.Answer;
         using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
         (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
 
@@ -144,7 +144,7 @@ public sealed class PrototypeCatalogReferencePathTests
         ReferenceWitnessWorld world = Witnesses(rig);
         world.East.Observations.RemoveAll(o => o.Id == "e-rel");
         using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
         (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
 
@@ -171,7 +171,7 @@ public sealed class PrototypeCatalogReferencePathTests
         (WitnessOwner lacking, WitnessOwner overflowing) = eastLacksTheRelativeWitness ? (world.East, world.West) : (world.West, world.East);
         lacking.Observations.RemoveAll(o => o.Id.EndsWith("-rel", StringComparison.Ordinal));
         using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
         (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
 
@@ -224,7 +224,7 @@ public sealed class PrototypeCatalogReferencePathTests
     {
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
 
         (await host.GetAsync("/Patient?given=Ana&_revinclude=Observation:subject", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, "the reference view is admitted");
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
@@ -240,7 +240,7 @@ public sealed class PrototypeCatalogReferencePathTests
         await using var rig = new CatalogBackendRig();
         ReferenceWitnessWorld world = Witnesses(rig);
         world.West.DropsThirdTokenArm = true;
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
 
         (await host.GetAsync("/Patient?given=Ana&_revinclude=Observation:subject", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
         (await host.GetAsync("/Observation?subject:Patient.name=Bo", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -253,7 +253,7 @@ public sealed class PrototypeCatalogReferencePathTests
     {
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
         string east = rig.Owners.East.BaseUrl;
         string west = rig.Owners.West.BaseUrl;
 
@@ -270,7 +270,7 @@ public sealed class PrototypeCatalogReferencePathTests
     {
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
         string east = rig.Owners.East.BaseUrl;
         string west = rig.Owners.West.BaseUrl;
 
@@ -296,7 +296,7 @@ public sealed class PrototypeCatalogReferencePathTests
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
         using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
         string[] forms = [.. logs.Entries.Select(e => e.Message).Where(m => m.Contains("lookup forms", StringComparison.Ordinal))];
 
@@ -327,7 +327,7 @@ public sealed class PrototypeCatalogReferencePathTests
         world.Seed();
         rig.Owners.Override = world.Answer;
         using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
         (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
 
@@ -355,7 +355,7 @@ public sealed class PrototypeCatalogReferencePathTests
         ReferenceWitnessWorld.AddFillerObservations(world.West);
         world.West.Observations.AddRange(seeded);
         using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
         (string Category, LogLevel Level, string Message) fallback = await logs.WaitForAsync(e => e.Message.Contains("without Observation reference paths", StringComparison.Ordinal));
 
@@ -397,7 +397,7 @@ public sealed class PrototypeCatalogReferencePathTests
     {
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
 
         SearchResult three = await host.GetAsync("/Patient?_revinclude=Observation:subject&_count=3", host.Token());
         int eastBefore = rig.Owners.East.Requests.Count;
@@ -428,7 +428,7 @@ public sealed class PrototypeCatalogReferencePathTests
         world.East.AddPatient("trio-0", "Trio", "T");
         world.East.AddPatient("trio-1", "Trio", "T");
         world.West.AddPatient("trio-2", "Trio", "T");
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
 
         SearchResult three = await host.GetAsync("/Observation?subject:Patient.name=Trio", host.Token());
         int eastBefore = rig.Owners.East.Requests.Count;
@@ -448,7 +448,7 @@ public sealed class PrototypeCatalogReferencePathTests
     {
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
 
         await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, search);
     }
@@ -459,7 +459,7 @@ public sealed class PrototypeCatalogReferencePathTests
     {
         await using var rig = new CatalogBackendRig();
         Witnesses(rig);
-        using SearchHost host = await StartAdmittedAsync(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
 
         SearchResult refused = await host.GetAsync(search, host.Token());
 
@@ -520,7 +520,7 @@ public sealed class PrototypeCatalogReferencePathTests
             ? throw new ShardCredentialException(ShardCredentialFailure.TokenUnavailable)
             : ValueTask.FromResult(Shards.UnitTests.Http.SyntheticCredentials.Token);
         using var logs = new CapturedLogs();
-        using SearchHost host = await StartAdmittedAsync(rig, logs);
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
         (string Category, LogLevel Level, string Message) refusal = logs.Entries.Single(e => e.Message.Contains("admission refused", StringComparison.Ordinal));
         refusal.Level.ShouldBe(LogLevel.Warning);
@@ -563,40 +563,6 @@ public sealed class PrototypeCatalogReferencePathTests
         ReferenceWitnessWorld world = new ReferenceWitnessWorld(rig.Owners.East, rig.Owners.West).Seed();
         rig.Owners.Override = world.Answer;
         return world;
-    }
-
-    // The witnessed admission makes about a hundred owner exchanges, so under a loaded parallel suite it can outlast the
-    // host's default readiness wait; this waits longer, for readiness only. Logs, when given, capture the host's entries.
-    private static async Task<SearchHost> StartAdmittedAsync(CatalogBackendRig rig, CapturedLogs? logs = null)
-    {
-        SearchHost? host = rig.Start(setup =>
-        {
-            if (logs is not null)
-            {
-                setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs);
-            }
-        });
-        try
-        {
-            using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-            guard.CancelAfter(TimeSpan.FromSeconds(90));
-            while (true)
-            {
-                using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), guard.Token);
-                if (ready.IsSuccessStatusCode)
-                {
-                    SearchHost admitted = host;
-                    host = null;
-                    return admitted;
-                }
-
-                await Task.Delay(TimeSpan.FromMilliseconds(20), guard.Token);
-            }
-        }
-        finally
-        {
-            host?.Dispose();
-        }
     }
 
     private static async Task ShouldStayColdAsync(SearchHost host)
