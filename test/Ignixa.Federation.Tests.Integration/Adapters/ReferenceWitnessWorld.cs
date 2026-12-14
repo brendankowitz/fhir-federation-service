@@ -83,6 +83,7 @@ internal sealed class ReferenceWitnessWorld
         ("token OR drops only the fourth arm", "TokenAlternatives", "west", "east"),
         ("token OR honours one arm", "TokenAlternatives", "west", "east"),
         ("token OR honours two arms", "TokenAlternatives", "west", "east"),
+        ("reverse-chain sub-query floods its source rows", "ReverseChain", "east", "west"),
     ];
 
     /// <summary>The standard witness set on both owners.</summary>
@@ -211,6 +212,10 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "token OR honours two arms":
                 West.HonoursTokenArms = 2;
+                break;
+            case "reverse-chain sub-query floods its source rows":
+                // East's reverse-chain terminal is e-for, within the bound; west's answer to it passes the source-row limit.
+                West.FloodsIdSearchFor = "e-for";
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(mutation), mutation, "Unknown mutation.");
@@ -403,6 +408,12 @@ internal sealed class WitnessOwner
     /// <see langword="null"/> answers every arm.
     /// </summary>
     public int? HonoursTokenArms { get; set; }
+
+    /// <summary>
+    /// Gets or sets an Observation id whose single-value <c>_id</c> search also returns 70 unstored rows, more than a reverse
+    /// chain's source-row limit, as the reverse-chain sub-query for it does; <see langword="null"/> floods none.
+    /// </summary>
+    public string? FloodsIdSearchFor { get; set; }
 
     /// <summary>
     /// Gets or sets whether an unfiltered, unsorted Patient search (the reference inventory) returns only the shared Patient,
@@ -682,6 +693,10 @@ internal sealed class WitnessOwner
             }
 
             rows = [.. (sorted ? observations.OrderBy(o => o.LastUpdated, StringComparer.Ordinal) : observations).Select(o => o.Json(reformat))];
+            if (FloodsIdSearchFor is { } flooded && filters is [("_id", string single)] && single == flooded)
+            {
+                rows.AddRange(Enumerable.Range(0, 70).Select(i => $$"""{"resourceType":"Observation","id":"flood-{{i}}","status":"final"}"""));
+            }
         }
 
         if (pageSize == 0)

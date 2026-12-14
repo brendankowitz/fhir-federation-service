@@ -177,6 +177,40 @@ public sealed class PrototypeReferenceThreeOwnerTests
         sent.Sum().ShouldBeLessThanOrEqualTo(2048, counts);
     }
 
+    /// <summary>
+    /// The reverse-chain probe needs a terminal whose target set is known and within the bound. East's only Observation storing
+    /// west's absolute spelling of the shared Patient is <c>dup-for</c>, an id every owner also holds, each naming another of
+    /// west's Patients, so its <c>_has</c> would send west four ids, over the bound; and north floods its answer to that id, so
+    /// the resolver would refuse for source rows, an unrelated reason. Such a terminal is no witness: the reference view is kept,
+    /// logged as missing <c>reverse-chain-terminal</c> (incomplete, not cold), and no reverse probe is sent.
+    /// </summary>
+    [Fact]
+    public async Task AnOverCapReverseTerminal_IsNoWitness_SoAnUnrelatedRefusalCannotCertifyHas()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r =>
+            {
+                WitnessOwner east = r.World.East;
+                WitnessOwner west = r.World.West;
+                east.Observations.RemoveAll(o => o.Id == "east-for-west");
+                east.AddObservation("dup-for", $"{west.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", "c-dup-east");
+                west.AddObservation("dup-for", "Patient/west-p2", "c-dup-west");
+                r.Extras["north"].AddObservation("dup-for", $"{west.BaseUrl}/Patient/west-p3", "c-dup-north");
+                r.Extras["south"].AddObservation("dup-for", $"{west.BaseUrl}/Patient/west-p4", "c-dup-south");
+                r.Extras["north"].FloodsIdSearchFor = "dup-for";
+            },
+            "north",
+            "south");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(2, rig.AllLogs());
+        TokenListsAreCertified(admission.SearchCapabilities).ShouldBeFalse(rig.AllLogs());
+        rig.AllLogs().ShouldContain("shard east (k7q2) has no complete token witness set against shard west (p5w8); missing reverse-chain-terminal", customMessage: rig.AllLogs());
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, rig.AllLogs());
+        rig.Servers.SelectMany(server => server.Requests).ShouldNotContain(request => request.Target.Contains("_id=dup-for", StringComparison.Ordinal));
+    }
+
     /// <summary>Whether a view plans a three-alternative token list, <c>_include</c> and <c>_has</c>, and refuses a four-alternative list.</summary>
     internal static bool TokenListsAreCertified(SearchCapabilities view)
     {

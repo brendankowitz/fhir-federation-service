@@ -30,7 +30,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// the inventoried rows matching an arm, page by page. The one-longer list is the control: an owner that drops its last arm
 /// or honours fewer arms than that returns another set. Then, per witness pair and in both directions, the gateway's own
 /// include resolver over the relative and cross-owner witnesses, and its reverse-chain resolver on a cross-owner witness's
-/// id, against the full view.</para>
+/// id whose exact target set is known and within the bound, against the full view; any refusal of either fails it.</para>
 /// <para><b>Privacy.</b> Nothing is logged here; a refusal names its step and owners.</para>
 /// </remarks>
 internal sealed class TokenArityCertification(
@@ -136,12 +136,23 @@ internal sealed class TokenArityCertification(
                     return (null, null, new ReferenceCertificationOutcome.NotWithinBound(shard, partner, InventoryEnd.Budget, PartialWitnesses: true));
                 }
 
-                if (TokenListRule.Find(Values(shard, parameter), TokenListRule.Arms) is not { } arms)
+                ImmutableArray<string>? arms;
+                try
+                {
+                    arms = TokenListRule.Find(Values(shard, parameter), TokenListRule.Arms, token);
+                }
+                catch (OperationCanceledException) when (!caller.IsCancellationRequested)
+                {
+                    // The run's deadline stopped the search: the budget bound, never absence.
+                    return (null, null, new ReferenceCertificationOutcome.NotWithinBound(shard, partner, InventoryEnd.Budget, PartialWitnesses: true));
+                }
+
+                if (arms is not { } witnessed)
                 {
                     return (null, null, new ReferenceCertificationOutcome.NoWitnesses(shard, partner, parameter.Label));
                 }
 
-                found.Add(new TokenListWitness(shard, parameter, arms));
+                found.Add(new TokenListWitness(shard, parameter, witnessed));
             }
 
             lists[shard.Id] = [.. found];
@@ -173,8 +184,10 @@ internal sealed class TokenArityCertification(
     }
 
     // The id of the first Observation on the witness owner storing the other owner's absolute spelling of the shared Patient
-    // whose id is plain and has no case variant on any owner, and whose rows name only Patients each owner's _id search can
-    // answer predictably, so every answer the reverse-chain probe reads is predictable; null for none.
+    // whose id is plain and has no case variant on any owner, and whose rows name, on every owner, at most the token bound of
+    // Patients, each one that owner's _id search can answer predictably: a terminal whose exact, served target set is known.
+    // An id naming more Patients of one owner is no terminal, so the probe never has to tell a bound refusal from another.
+    // Null for none.
     private string? Terminal(ReferenceWitness w)
     {
         string foreign = Registry.FullUrl(Key(w.Other, PatientType, w.Id));
@@ -183,7 +196,8 @@ internal sealed class TokenArityCertification(
             .Where(row => row.Subject == foreign)
             .Select(row => row.Id)
             .FirstOrDefault(id => TokenListRule.IsPlainAndUnambiguous(id, everyId)
-                && Targets(id).All(owner => owner.Value.All(patient => TokenListRule.IsPlainAndUnambiguous(patient, PatientIds(Shards.Single(s => s.Id == owner.Key))))));
+                && Targets(id).All(owner => owner.Value.Count <= MaxTokenAlternatives
+                    && owner.Value.All(patient => TokenListRule.IsPlainAndUnambiguous(patient, PatientIds(Shards.Single(s => s.Id == owner.Key))))));
     }
 
     // The Patient ids, by owner, that every owner's Observations with this id name.
@@ -216,7 +230,7 @@ internal sealed class TokenArityCertification(
         for (int arity = 1; arity <= list.Arms.Length; arity++)
         {
             ImmutableArray<string> arms = list.Arms[..arity];
-            if (!TokenListRule.IsWitnessed(arms, values))
+            if (!TokenListRule.IsWitnessed(arms, values, token))
             {
                 return false;
             }
@@ -258,9 +272,11 @@ internal sealed class TokenArityCertification(
             && ReferenceOperationVerification.Matches([.. result.Includes], [inventory.PatientRow(own), inventory.PatientRow(foreign)]);
     }
 
-    // The gateway's distributed reverse chain on a cross-owner witness's id: it must target exactly the owners of the Patients
-    // that every owner's Observations of that id name, each with exactly their ids, and each target's _id search must return
-    // exactly those Patients; an owner that would be sent more ids than the bound must be refused as too costly instead.
+    // The gateway's distributed reverse chain on a cross-owner witness's id, whose target set discovery made sure is within the
+    // bound: it must target exactly the owners of the Patients that every owner's Observations of that id name, each with
+    // exactly their ids, and each target's _id search must return exactly those Patients. Any refusal fails the probe, whatever
+    // its reason. Its call budget lets every owner's source rows reach the resolver's row limit, so a flooded answer is refused
+    // by that limit rather than by the budget.
     private async Task<bool> ReverseChainAsync(SearchPlanner planner, SearchCapabilities view, ReferenceWitness w, string terminal)
     {
         if (TryPlan(planner, PatientType, $"_has:Observation:subject:_id={terminal}") is not { } plan)
@@ -272,20 +288,7 @@ internal sealed class TokenArityCertification(
         var resolver = new ReverseChainResolver(
             client, view, new FederatedCountExecutor(client, view, PrototypeBackendCatalog.CountDialects(start.Descriptors), 1), router.FitsSearchRequest,
             ReferenceProbeBudget.MaxRowsPerSearch, ReferenceProbeBudget.MaxRowsPerSearch, 1, TimeSpan.FromSeconds(30));
-        if (expected.Values.Any(ids => ids.Count > MaxTokenAlternatives))
-        {
-            try
-            {
-                await resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, token).ConfigureAwait(false);
-                return false;
-            }
-            catch (ReverseChainRefusedException refused) when (refused.Reason == ReverseChainRefusal.TooCostly)
-            {
-                return true;
-            }
-        }
-
-        ReverseChainResolution resolution = await resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, token).ConfigureAwait(false);
+        ReverseChainResolution resolution = await resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch + Shards.Count, token).ConfigureAwait(false);
         if (resolution.Targets.Count != expected.Count)
         {
             return false;

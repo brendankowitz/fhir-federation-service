@@ -60,50 +60,62 @@ internal sealed record TokenListWitness(ShardDescriptor Owner, TokenParameter Pa
 /// <para>The search is deterministic and greedy: rows with fewer values first, then in inventory order, each giving its
 /// first usable value as an arm while it keeps every chosen arm's exclusive row. It is sound (it returns only witnessed
 /// lists) but not complete; not finding a list keeps the narrower view, never a refusal.</para>
+/// <para><b>Bounds.</b> Case variants are indexed once, case-folded, so the rule and the search do work linear in the
+/// owner's values. An owner holding more than <see cref="MaxValues"/> values for the parameter witnesses nothing, and a
+/// row holding more than <see cref="MaxValuesPerRow"/> is never an arm's exclusive positive (it still counts in every
+/// answer and may be the excluded control); both are decided before any per-value work. The cancellation token is
+/// observed at every row.</para>
 /// </remarks>
 internal static partial class TokenListRule
 {
     /// <summary>The arms one witness holds: the certified bound and one more, the control that a dropped last arm shows.</summary>
     public const int Arms = ReferencePathTerms.MaxTokenAlternatives + 1;
 
-    /// <summary>Whether <paramref name="arms"/> is witnessed by <paramref name="rows"/>, every row of one owner's complete inventory.</summary>
-    public static bool IsWitnessed(IReadOnlyList<string> arms, IReadOnlyList<TokenValues> rows)
-    {
-        if (arms.Count == 0
-            || arms.Distinct(StringComparer.Ordinal).Count() != arms.Count
-            || !arms.All(IsPlain)
-            || rows.Any(row => row.Irregular)
-            || rows.Any(row => row.Values.Any(value => arms.Any(arm => !string.Equals(arm, value, StringComparison.Ordinal) && string.Equals(arm, value, StringComparison.OrdinalIgnoreCase)))))
-        {
-            return false;
-        }
+    /// <summary>
+    /// The most values one owner may hold for a parameter and still witness it: 64 inventoried rows of up to 256 codings each.
+    /// Real Observations carry a handful of codings; past this the owner keeps the narrower view.
+    /// </summary>
+    public const int MaxValues = 16_384;
 
-        var armSet = new HashSet<string>(arms, StringComparer.Ordinal);
-        List<HashSet<string>> matched = [.. rows.Select(row => row.Values.Where(armSet.Contains).ToHashSet(StringComparer.Ordinal))];
-        return arms.All(arm => matched.Any(hit => hit.Count == 1 && hit.Contains(arm)))
-            && matched.Any(hit => hit.Count == 0);
+    /// <summary>The most values a row may hold and still be an arm's exclusive positive; real codings number a few.</summary>
+    public const int MaxValuesPerRow = 16;
+
+    /// <summary>Whether <paramref name="arms"/> is witnessed by <paramref name="rows"/>, every row of one owner's complete inventory.</summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static bool IsWitnessed(IReadOnlyList<string> arms, IReadOnlyList<TokenValues> rows, CancellationToken cancellationToken = default)
+    {
+        long work = 0;
+        return Witnessed(arms, rows, Index(rows, cancellationToken, ref work), cancellationToken, ref work);
     }
 
     /// <summary>Whether a row holding <paramref name="values"/> is in the answer to <paramref name="arms"/>.</summary>
     public static bool Matches(IReadOnlyList<string> arms, TokenValues values) => values.Values.Any(value => arms.Contains(value, StringComparer.Ordinal));
 
     /// <summary>The first list of <paramref name="count"/> arms the greedy search finds witnessed, or <see langword="null"/>.</summary>
-    public static ImmutableArray<string>? Find(IReadOnlyList<TokenValues> rows, int count)
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static ImmutableArray<string>? Find(IReadOnlyList<TokenValues> rows, int count, CancellationToken cancellationToken = default) =>
+        Find(rows, count, cancellationToken, out _);
+
+    /// <summary>As <see cref="Find(IReadOnlyList{TokenValues}, int, CancellationToken)"/>, counting the values it examined.</summary>
+    internal static ImmutableArray<string>? Find(IReadOnlyList<TokenValues> rows, int count, CancellationToken cancellationToken, out long work)
     {
-        if (rows.Any(row => row.Irregular))
+        work = 0;
+        if (Index(rows, cancellationToken, ref work) is not { } index)
         {
             return null;
         }
 
         var arms = new List<string>();
         var exclusive = new List<HashSet<string>>();
-        foreach (TokenValues row in rows.OrderBy(row => row.Values.Count))
+        foreach (TokenValues row in rows.Where(row => row.Values.Count <= MaxValuesPerRow).OrderBy(row => row.Values.Count))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (arms.Count == count)
             {
                 break;
             }
 
+            work += row.Values.Count;
             var values = row.Values.ToHashSet(StringComparer.Ordinal);
             if (arms.Any(values.Contains))
             {
@@ -111,8 +123,7 @@ internal static partial class TokenListRule
             }
 
             // A value already in a chosen arm's exclusive row would take that exclusivity away.
-            string? arm = row.Values.FirstOrDefault(value =>
-                IsPlain(value) && !exclusive.Any(other => other.Contains(value)) && !CaseVariantIn(value, rows));
+            string? arm = row.Values.FirstOrDefault(value => IsPlain(value) && !exclusive.Any(other => other.Contains(value)) && !index.Ambiguous(value));
             if (arm is not null)
             {
                 arms.Add(arm);
@@ -120,17 +131,84 @@ internal static partial class TokenListRule
             }
         }
 
-        return arms.Count == count && IsWitnessed(arms, rows) ? [.. arms] : null;
+        return arms.Count == count && Witnessed(arms, rows, index, cancellationToken, ref work) ? [.. arms] : null;
     }
 
     /// <summary>Whether <paramref name="value"/> is plain and no row of <paramref name="rows"/> holds a case variant of it.</summary>
-    public static bool IsPlainAndUnambiguous(string value, IReadOnlyList<TokenValues> rows) => IsPlain(value) && !CaseVariantIn(value, rows);
+    public static bool IsPlainAndUnambiguous(string value, IReadOnlyList<TokenValues> rows)
+    {
+        long work = 0;
+        return IsPlain(value) && Index(rows, CancellationToken.None, ref work) is { } index && !index.Ambiguous(value);
+    }
 
-    private static bool CaseVariantIn(string value, IReadOnlyList<TokenValues> rows) =>
-        rows.Any(row => row.Values.Any(other => !string.Equals(other, value, StringComparison.Ordinal) && string.Equals(other, value, StringComparison.OrdinalIgnoreCase)));
+    private static bool Witnessed(IReadOnlyList<string> arms, IReadOnlyList<TokenValues> rows, CaseIndex? index, CancellationToken cancellationToken, ref long work)
+    {
+        if (index is null
+            || arms.Count == 0
+            || arms.Distinct(StringComparer.Ordinal).Count() != arms.Count
+            || !arms.All(IsPlain)
+            || arms.Any(index.Ambiguous))
+        {
+            return false;
+        }
+
+        var armSet = new HashSet<string>(arms, StringComparer.Ordinal);
+        var positives = new HashSet<string>(StringComparer.Ordinal);
+        bool control = false;
+        foreach (TokenValues row in rows)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            work += row.Values.Count;
+            string[] hits = [.. row.Values.Where(armSet.Contains).Distinct(StringComparer.Ordinal)];
+            if (hits.Length == 0)
+            {
+                control = true;
+            }
+            else if (hits.Length == 1 && row.Values.Count <= MaxValuesPerRow)
+            {
+                positives.Add(hits[0]);
+            }
+        }
+
+        return control && positives.Count == arms.Count;
+    }
+
+    // Every value the rows hold, case-folded, with whether it is spelled in more than one case; null when a row is irregular
+    // or the rows hold more than MaxValues values, checked before any value is indexed.
+    private static CaseIndex? Index(IReadOnlyList<TokenValues> rows, CancellationToken cancellationToken, ref long work)
+    {
+        if (rows.Any(row => row.Irregular) || rows.Sum(row => (long)row.Values.Count) > MaxValues)
+        {
+            return null;
+        }
+
+        var spellings = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (TokenValues row in rows)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            work += row.Values.Count;
+            foreach (string value in row.Values)
+            {
+                if (!spellings.TryAdd(value, value) && spellings[value] is { } known && !string.Equals(known, value, StringComparison.Ordinal))
+                {
+                    spellings[value] = null;
+                }
+            }
+        }
+
+        return new CaseIndex(spellings);
+    }
 
     private static bool IsPlain(string value) => PlainValue().IsMatch(value);
 
     [GeneratedRegex("^[A-Za-z0-9.-]{1,64}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex PlainValue();
+
+    // Each case-folded value and its one ordinal spelling, or null when the rows spell it in more than one case. A value is
+    // ambiguous when the rows hold it in any other case.
+    private sealed class CaseIndex(Dictionary<string, string?> spellings)
+    {
+        public bool Ambiguous(string value) =>
+            spellings.TryGetValue(value, out string? spelling) && !string.Equals(spelling, value, StringComparison.Ordinal);
+    }
 }
