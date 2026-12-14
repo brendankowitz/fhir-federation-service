@@ -60,6 +60,9 @@ public sealed class SearchCapabilities
         Resources = new ReadOnlyCollection<ResourceSearchSupport>(
             [.. _resources.OrderBy(p => p.Key.Value, StringComparer.Ordinal).Select(p => Project(p.Key, p.Value))]);
         SupportsLastUpdatedSort = registry.Shards.All(d => d.Profile.LastUpdatedOrder?.StableTies == true);
+        TokenBounds = _shards.Where(s => s.Certification.MaxTokenAlternatives is not null)
+            .ToFrozenDictionary(s => s.Shard, s => s.Certification.MaxTokenAlternatives!.Value);
+        MaxTokenAlternatives = TokenBounds.Count == 0 ? null : TokenBounds.Values.Min();
     }
 
     /// <summary>Gets the shard registry the capabilities were admitted against.</summary>
@@ -83,6 +86,18 @@ public sealed class SearchCapabilities
 
     /// <summary>Gets a value indicating whether every shard's profile certifies a <c>_lastUpdated</c> order with stable ties.</summary>
     public bool SupportsLastUpdatedSort { get; }
+
+    /// <summary>
+    /// Gets each shard's <see cref="SearchCertification.MaxTokenAlternatives"/>, for the shards that have one: the most OR
+    /// alternatives a token list sent to that shard may carry.
+    /// </summary>
+    internal FrozenDictionary<ShardId, int> TokenBounds { get; }
+
+    /// <summary>
+    /// Gets the smallest <see cref="SearchCertification.MaxTokenAlternatives"/> of any shard, or <see langword="null"/> when no
+    /// shard bounds token lists: the most OR alternatives a token list every shard receives may carry.
+    /// </summary>
+    internal int? MaxTokenAlternatives { get; }
 
     internal bool Searches(ResourceType type) => _resources.ContainsKey(type);
 
@@ -181,7 +196,7 @@ public sealed class SearchCapabilities
             return false;
         }
 
-        hop = new ReferenceHop(path, definition.Url, definition.Expression, null, null, certifications);
+        hop = new ReferenceHop(path, definition.Url, definition.Expression, null, null, certifications, TokenBounds);
         return true;
     }
 

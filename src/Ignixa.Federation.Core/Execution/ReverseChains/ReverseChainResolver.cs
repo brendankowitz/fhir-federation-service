@@ -17,7 +17,10 @@ namespace Ignixa.Federation.Core.Execution.ReverseChains;
 /// The sub-query requests full resources because a hop's FHIRPath need not depend on a single element.
 /// Once every clause is witnessed, each generated primary and count request is measured with the host's transport
 /// predicate in its selected method on every owning shard, before any of them is sent. One that does not fit refuses
-/// the search as too costly; requests are never split, re-encoded, deduplicated or retried.
+/// the search as too costly; requests are never split, re-encoded, deduplicated or retried. Each owner's <c>_id</c> list
+/// is a token OR list, so one longer than that owner's <see cref="SearchCertification.MaxTokenAlternatives"/> refuses the
+/// search as too costly too, once the source-side sub-queries have run and before any primary or count request is
+/// measured or sent: its length is known only then.
 /// </remarks>
 public sealed class ReverseChainResolver
 {
@@ -92,8 +95,10 @@ public sealed class ReverseChainResolver
     /// <exception cref="ReverseChainRefusedException">
     /// <see cref="ReverseChainRefusal.UnauthorizedType"/>: the caller cannot read a source or target type;
     /// <see cref="ReverseChainRefusal.NotCertified"/>: the operation is no longer certified on exactly the planned shards;
-    /// <see cref="ReverseChainRefusal.TooCostly"/>: a distributed clause exceeded its source-row or distinct-key limit, or
-    /// a generated primary or count request does not fit an owning shard in its selected method.
+    /// <see cref="ReverseChainRefusal.TooCostly"/>: a distributed clause exceeded its source-row or distinct-key limit, an
+    /// owner's generated <c>_id</c> list has more alternatives than its token bound, or a generated primary or count request
+    /// does not fit an owning shard in its selected method. Every source-side sub-query has been sent by then; no primary or
+    /// count request has.
     /// </exception>
     /// <exception cref="FetchBudgetExhaustedException">Another sub-query call would exceed <paramref name="fetchBudget"/>.</exception>
     /// <exception cref="ShardFailureException">A participating shard failed, timed out, or broke its search contract.</exception>
@@ -132,11 +137,19 @@ public sealed class ReverseChainResolver
             IReadOnlyDictionary<int, string> replacements = FrozenDictionary<int, string>.Empty;
             if (candidates is not null)
             {
-                string ids = string.Join(',', candidates.Where(k => k.Shard == shard.Id).Select(k => k.Id));
-                if (ids.Length == 0)
+                ResourceKey[] owned = [.. candidates.Where(k => k.Shard == shard.Id)];
+                if (owned.Length == 0)
                 {
                     continue;
                 }
+
+                // The same list replaces every distributed clause on this owner; it is never split or truncated.
+                if (_capabilities.TokenBounds.TryGetValue(shard.Id, out int bound) && owned.Length > bound)
+                {
+                    throw new ReverseChainRefusedException(distributed[0].Hop!.Path, ReverseChainRefusal.TooCostly);
+                }
+
+                string ids = string.Join(',', owned.Select(k => k.Id));
 
                 replacements = distributed.ToFrozenDictionary(o => o.Occurrence.Ordinal, _ => ids);
             }

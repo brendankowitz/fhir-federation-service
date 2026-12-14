@@ -349,11 +349,11 @@ public sealed class SearchPlanner
         return (search.Syntax, search.Ir) switch
         {
             (SearchSyntax.ForwardChain, ChainedExpression { Reversed: false } chain) =>
-                PlanForwardChain(draft, occurrence, chain, search.TerminalStart, search.HasAlternatives),
+                PlanForwardChain(draft, occurrence, chain, search.TerminalStart, search.Alternatives),
             (SearchSyntax.ReverseChain, ChainedExpression { Reversed: true } chain) =>
-                PlanReverseChain(draft, occurrence, chain, search.TerminalStart, search.HasAlternatives),
+                PlanReverseChain(draft, occurrence, chain, search.TerminalStart, search.Alternatives),
             (SearchSyntax.ParameterKey, SearchParameterExpressionBase predicate) =>
-                PlanPredicate(draft, occurrence, predicate, search.HasAlternatives),
+                PlanPredicate(draft, occurrence, predicate, search.Alternatives),
             _ => search.Syntax == SearchSyntax.ParameterKey ? SearchFailureCode.UnsupportedParameter : SearchFailureCode.UnsupportedChain,
         };
     }
@@ -412,12 +412,13 @@ public sealed class SearchPlanner
             return notCompiled;
         }
 
-        search = new CompiledSearch(syntax, trace.Ir, terminalStart, alternatives.Count > 1);
+        search = new CompiledSearch(syntax, trace.Ir, terminalStart, alternatives.Count);
         return null;
     }
 
-    private SearchFailureCode? PlanPredicate(Draft draft, QueryOccurrence occurrence, SearchParameterExpressionBase compiled, bool alternatives)
+    private SearchFailureCode? PlanPredicate(Draft draft, QueryOccurrence occurrence, SearchParameterExpressionBase compiled, int alternativeCount)
     {
+        bool alternatives = alternativeCount > 1;
         string code = CodeOf(occurrence.Key);
         if (_capabilities.FindParameter(draft.Type, code) is not { } definition || !BindsDefinition(compiled, definition))
         {
@@ -435,6 +436,12 @@ public sealed class SearchPlanner
             return SearchFailureCode.UnsupportedAlternatives;
         }
 
+        // Every shard is sent the list unchanged, so the smallest token bound decides; it is never split or truncated.
+        if (OverTokenBound(definition.Type, alternativeCount))
+        {
+            return SearchFailureCode.TooManyAlternatives;
+        }
+
         draft.Occurrences.Add(new PlannedOccurrence(occurrence, OccurrenceKind.Predicate, OccurrenceAction.Keep, null, _capabilities.Specification));
         draft.Outbound.Add(new Outbound(occurrence.Ordinal, code, definition.Type, Shape(occurrence.Key, alternatives)));
         return null;
@@ -444,7 +451,7 @@ public sealed class SearchPlanner
     /// Plans <c>code[:Target].terminal</c>, checking the compiler read the hop exactly as written; the compiler's terminal
     /// key starts at <c>terminalStart</c>, just after the hop's <c>.</c>.
     /// </summary>
-    private SearchFailureCode? PlanForwardChain(Draft draft, QueryOccurrence occurrence, ChainedExpression chain, int terminalStart, bool alternatives)
+    private SearchFailureCode? PlanForwardChain(Draft draft, QueryOccurrence occurrence, ChainedExpression chain, int terminalStart, int alternatives)
     {
         string key = occurrence.Key;
         if (key[terminalStart - 1] != '.')
@@ -489,7 +496,7 @@ public sealed class SearchPlanner
     /// Plans <c>_has:Source:code:terminal</c>, checking the compiler read the hop exactly as written; the compiler's
     /// terminal key starts at <c>terminalStart</c>, just after the hop's last <c>:</c>.
     /// </summary>
-    private SearchFailureCode? PlanReverseChain(Draft draft, QueryOccurrence occurrence, ChainedExpression chain, int terminalStart, bool alternatives)
+    private SearchFailureCode? PlanReverseChain(Draft draft, QueryOccurrence occurrence, ChainedExpression chain, int terminalStart, int alternatives)
     {
         string key = occurrence.Key;
         string terminalKey = key[terminalStart..];
@@ -517,8 +524,9 @@ public sealed class SearchPlanner
         ReferencePath path,
         SearchParameterInfo definition,
         string terminalKey,
-        bool alternatives)
+        int alternativeCount)
     {
+        bool alternatives = alternativeCount > 1;
         // The terminal is evaluated on the path's far side: the target of a forward hop, the source of a reverse one.
         bool forward = kind == OccurrenceKind.ForwardChain;
         ResourceType terminalType = forward ? path.Target : path.Source;
@@ -567,13 +575,21 @@ public sealed class SearchPlanner
             return SearchFailureCode.UnsupportedAlternatives;
         }
 
+        // The terminal reaches every shard unchanged, as a distributed hop's sub-query or inside a passthrough chain; the
+        // generated reverse-chain id list is held to the bound once its length is known (ReverseChainResolver).
+        if (OverTokenBound(terminal.Type, alternativeCount))
+        {
+            return SearchFailureCode.TooManyAlternatives;
+        }
+
         ReferenceHop hop = new(
             path,
             definition.Url,
             definition.Expression,
             passthrough ? ChainResolutionMode.Passthrough : ChainResolutionMode.Distributed,
             passthrough ? null : QueryRewriter.Encode(terminalKey, occurrence.Value),
-            certifications);
+            certifications,
+            _capabilities.TokenBounds);
         draft.Occurrences.Add(new PlannedOccurrence(occurrence, kind, passthrough ? OccurrenceAction.Keep : OccurrenceAction.Replace, hop, _capabilities.Specification));
         string group = passthrough ? occurrence.Key : forward ? path.Code : "_id";
         draft.Outbound.Add(new Outbound(occurrence.Ordinal, group, outboundType, passthrough ? Shape(occurrence.Key, alternatives) : group + "=,"));
@@ -589,7 +605,11 @@ public sealed class SearchPlanner
 
     private bool OrProven(SearchParamType type) => _capabilities.ProvesAlternatives(type);
 
-    private readonly record struct CompiledSearch(string Syntax, Expression? Ir, int TerminalStart, bool HasAlternatives);
+    // Whether a token list of this many alternatives exceeds the smallest shard token bound (design spec §7.5).
+    private bool OverTokenBound(SearchParamType type, int alternatives) =>
+        type == SearchParamType.Token && _capabilities.MaxTokenAlternatives is { } max && alternatives > max;
+
+    private readonly record struct CompiledSearch(string Syntax, Expression? Ir, int TerminalStart, int Alternatives);
 
     /// <summary>One outbound backend parameter: its AND group, value type, and count-shape descriptor.</summary>
     private sealed record Outbound(int Ordinal, string Group, SearchParamType Type, string Shape);

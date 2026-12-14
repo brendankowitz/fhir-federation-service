@@ -408,6 +408,28 @@ public sealed class PrimarySearchForwardIncludeTests
         host.Shards.Calls.Count(c => c.Parameters != null && c.Parameters.StartsWith("link=", StringComparison.Ordinal)).ShouldBe(2);
     }
 
+    /// <summary>
+    /// An include's <c>_id</c> fetch is a token list, so an owner whose token bound is two is sent its three targets as two
+    /// lists, in discovery order, and the page carries exactly the includes one unbounded list returns.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 2, new[] { "_id=b1,b2", "_id=b3" })]
+    [InlineData(true, 2, new[] { "_id=b1,b2", "_id=b3" })]
+    [InlineData(false, null, new[] { "_id=b1,b2,b3" })]
+    public async Task AnIncludeFetchIsSplitIntoListsOfAtMostTheOwnersTokenBound(bool post, int? bound, string[] fetches)
+    {
+        var corpus = Corpus(east: [Linking("root", "Patient/b1", "Patient/b2", "Patient/b3"),
+            new("Patient", "b1", Linked("b1")), new("Patient", "b2", Linked("b2")), new("Patient", "b3", Linked("b3"))]);
+        using SearchHost host = StartMixed(corpus, 10, s =>
+            s.Capabilities = SearchWorld.Capabilities(selfRevInclude: true, patientLinkInclude: true, maxTokenAlternatives: bound));
+
+        SearchResult result = await SendAsync(host, post, "_id=root&_include=Patient:link:Patient");
+
+        result.StatusCode.ShouldBe(HttpStatusCode.OK, result.Body);
+        Parse(result).Where(e => e.Mode == "include").Select(e => e.FullUrl)
+            .ShouldBe([East + "Patient/b1", East + "Patient/b2", East + "Patient/b3"]);
+        IncludeCalls(host).Where(c => c.Parameters != "_id=root").Select(c => c.Parameters).ShouldBe(fetches);
+    }
     [Theory]
     [InlineData(true, false)]
     [InlineData(true, true)]
