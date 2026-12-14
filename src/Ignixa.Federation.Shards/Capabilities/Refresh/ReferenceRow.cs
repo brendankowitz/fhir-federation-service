@@ -107,11 +107,24 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
     /// Each check can only find a pair related. The scalar fold is simple case mapping, so a full fold's expansions (ß to ss,
     /// ﬀ to ff) escape it; the culture comparison equates whole expansions but not a prefix ending inside one (STRAS against
     /// Straße), and under invariant globalization it compares ordinally. So a side holding an expanding scalar discriminates
-    /// nothing, whatever the platform's collation.
+    /// nothing, whatever the platform's collation; and when the collation is not real (<see cref="CollationAvailable"/>),
+    /// equivalences only it knows, such as kana types or accents, cannot be ruled out, so a side holding any non-ASCII scalar
+    /// discriminates nothing and only ASCII names serve as controls.
     /// </remarks>
-    public bool ClearlyUnrelatedTo(string name)
+    public bool ClearlyUnrelatedTo(string name) => ClearlyUnrelatedTo(name, CollationAvailable);
+
+    /// <summary>
+    /// Gets whether the runtime's Unicode collation and normalization data are real, probed once by behaviour rather than read
+    /// from configuration: the invariant culture equates katakana and hiragana ignoring kana type, ß with SS ignoring case, and
+    /// finds a prefix ignoring accents, and compatibility decomposition splits Ö into O and its diaeresis. Under invariant
+    /// globalization comparison is ordinal and normalization leaves such text unchanged, so none holds.
+    /// </summary>
+    internal static bool CollationAvailable { get; } = ProbeCollation();
+
+    /// <summary>The rule of <see cref="ClearlyUnrelatedTo(string)"/> with the culture collation present or absent.</summary>
+    internal bool ClearlyUnrelatedTo(string name, bool collation)
     {
-        if (Forms(name) is not { Count: > 0 } searched || NameParts.Count == 0)
+        if (Forms(name, collation) is not { Count: > 0 } searched || NameParts.Count == 0)
         {
             return false;
         }
@@ -119,7 +132,7 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
         var parts = new List<string>();
         foreach (string part in NameParts)
         {
-            if (Forms(part) is not { Count: > 0 } forms)
+            if (Forms(part, collation) is not { Count: > 0 } forms)
             {
                 return false;
             }
@@ -127,12 +140,28 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
             parts.AddRange(forms);
         }
 
-        return !parts.Any(part => searched.Any(form => Related(form, part) || Related(part, form)));
+        return !parts.Any(part => searched.Any(form => Related(form, part, collation) || Related(part, form, collation)));
     }
 
-    // Whether value starts with prefix, ordinally or under the invariant culture's loosest comparison.
-    private static bool Related(string value, string prefix) =>
-        value.StartsWith(prefix, StringComparison.Ordinal) || CultureInfo.InvariantCulture.CompareInfo.IsPrefix(value, prefix, Loose);
+    // Whether value starts with prefix, ordinally or, when the collation is real, under the invariant culture's loosest comparison.
+    private static bool Related(string value, string prefix, bool collation) =>
+        value.StartsWith(prefix, StringComparison.Ordinal) || (collation && CultureInfo.InvariantCulture.CompareInfo.IsPrefix(value, prefix, Loose));
+
+    private static bool ProbeCollation()
+    {
+        try
+        {
+            CompareInfo invariant = CultureInfo.InvariantCulture.CompareInfo;
+            return invariant.Compare("\u30A2", "\u3042", Loose) == 0
+                && invariant.Compare("Stra\u00DFe", "STRASSE", Loose) == 0
+                && invariant.IsPrefix("\u00D6rchid", "orc", Loose)
+                && "\u00D6".Normalize(NormalizationForm.FormKD) == "O\u0308";
+        }
+        catch (Exception exception) when (exception is PlatformNotSupportedException or ArgumentException)
+        {
+            return false;
+        }
+    }
 
     // Whether rune's full case folding (Unicode 18.0 CaseFolding.txt status F) differs from its simple one by expanding, or it is
     // the combining ypogegrammeni, a mark whose folding is a letter.
@@ -154,11 +183,12 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
     };
 
     // The folded value whole, then each of its runs of letters and digits, every form whole scalars; empty when the value folds
-    // to no letter or holds an expanding scalar, before or after decomposition, so it can discriminate nothing.
-    private static List<string> Forms(string value)
+    // to no letter or holds an expanding scalar, before or after decomposition, or, without the collation, any non-ASCII scalar,
+    // so it can discriminate nothing.
+    private static List<string> Forms(string value, bool collation)
     {
         string decomposed = value.Normalize(NormalizationForm.FormKD);
-        if (value.EnumerateRunes().Any(Expands) || decomposed.EnumerateRunes().Any(Expands))
+        if (value.EnumerateRunes().Any(Expands) || decomposed.EnumerateRunes().Any(Expands) || (!collation && !Ascii.IsValid(value)))
         {
             return [];
         }

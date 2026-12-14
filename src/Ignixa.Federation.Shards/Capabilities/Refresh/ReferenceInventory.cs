@@ -75,7 +75,7 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
 
     /// <summary>
     /// The keys of every inventoried Patient, on every owner, that a search for <paramref name="name"/> must leave out: each
-    /// clearly unrelated to it (<see cref="ReferenceRow.ClearlyUnrelatedTo"/>). Empty when the inventory holds none, so a
+    /// clearly unrelated to it (<see cref="ReferenceRow.ClearlyUnrelatedTo(string)"/>). Empty when the inventory holds none, so a
     /// correct search for that name could return every Patient and prove nothing about its filter.
     /// </summary>
     public HashSet<ResourceKey> Unrelated(string name) =>

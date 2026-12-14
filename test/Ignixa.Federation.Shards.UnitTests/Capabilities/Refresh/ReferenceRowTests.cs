@@ -29,12 +29,10 @@ public sealed class ReferenceRowTests
     [InlineData("""[{"family":"Birch"}]""", "Straße", false)]
     [InlineData("""[{"family":"Birch"}]""", "Strasse", true)]
     [InlineData("""[{"family":"\u1FB3x"}]""", "\u0391\u0399X", false)]
-    [InlineData("""[{"family":"\u30A2"}]""", "\u3042", false)]
     [InlineData("""[{"family":"Orc","given":["Cy"]}]""", "Orchid", false)]
     [InlineData("""[{"family":"Orchidaceae"}]""", "Orchid", false)]
     [InlineData("""[{"family":"Birch","given":["Or"]}]""", "Orchid", false)]
     [InlineData("""[{"family":"orchid"}]""", "Orchid", false)]
-    [InlineData("""[{"family":"Örchid"}]""", "Orchid", false)]
     [InlineData("""[{"family":"Birch","text":"Jane Orchid Birch"}]""", "Orchid", false)]
     [InlineData("""[{"family":"Birch","prefix":["Orch"]}]""", "Orchid", false)]
     [InlineData("""[{"family":"Birch","suffix":["ORCHIDII"]}]""", "Orchid", false)]
@@ -45,7 +43,47 @@ public sealed class ReferenceRowTests
     [InlineData("""[{"family":"Smith"}]""", "Smith,Jr", false)]
     [InlineData("""[{"family":"Jones","given":["Jr"]}]""", "Smith,Jr", false)]
     public void ClearlyUnrelatedTo_ExcludesOnlyRowsSharingNoPrefixEitherWay(string names, string probe, bool unrelated) =>
-        Patient($$"""{"resourceType":"Patient","id":"p","name":{{names}}}""").ClearlyUnrelatedTo(probe).ShouldBe(unrelated);
+        Names(names).ClearlyUnrelatedTo(probe, collation: true).ShouldBe(unrelated);
+
+    /// <summary>
+    /// Equivalences only the runtime's Unicode collation and normalization data know, kana types and accents; skipped on a
+    /// runtime without them (invariant globalization), where the fallback below applies instead.
+    /// </summary>
+    [Theory]
+    [InlineData("""[{"family":"\u30A2"}]""", "\u3042")]
+    [InlineData("""[{"family":"\u3042"}]""", "\u30A2")]
+    [InlineData("""[{"family":"\u00D6rchid"}]""", "Orchid")]
+    public void WithTheCultureCollation_KanaTypesAndAccentsAreRelated(string names, string probe)
+    {
+        Assert.SkipUnless(ReferenceRow.CollationAvailable, "This runtime has no culture collation (invariant globalization).");
+        Names(names).ClearlyUnrelatedTo(probe, collation: true).ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Without the culture collation (invariant globalization), equivalences such as kana types cannot be ruled out, so any
+    /// name or name part holding a non-ASCII character discriminates nothing: only ASCII names serve as controls.
+    /// </summary>
+    [Theory]
+    [InlineData("""[{"family":"Birch","given":["Cy"]}]""", "Orchid", true)]
+    [InlineData("""[{"family":"Birch","given":["Cy"]}]""", "Van Orchid", true)]
+    [InlineData("""[{"family":"Orc"}]""", "Orchid", false)]
+    [InlineData("""[{"family":"\u30A2"}]""", "\u3042", false)]
+    [InlineData("""[{"family":"\u3042"}]""", "\u30A2", false)]
+    [InlineData("""[{"family":"\u30A2"}]""", "Orchid", false)]
+    [InlineData("""[{"family":"Birch"}]""", "\u00D6rchid", false)]
+    [InlineData("""[{"family":"Jos\u00E9"}]""", "Orchid", false)]
+    [InlineData("""[{"family":"Birch","given":["Zo\u00EB"]}]""", "Orchid", false)]
+    [InlineData("""[{"family":"\uFF22irch"}]""", "Orchid", false)]
+    [InlineData("""[{"family":"\uD801\uDC28\uD801\uDC29"}]""", "Orchid", false)]
+    public void WithoutTheCultureCollation_OnlyAsciiNamesAreControls(string names, string probe, bool unrelated) =>
+        Names(names).ClearlyUnrelatedTo(probe, collation: false).ShouldBe(unrelated);
+
+    /// <summary>The rule the inventory uses is the one for the collation this runtime has.</summary>
+    [Theory]
+    [InlineData("""[{"family":"\u30A2"}]""", "\u3042")]
+    [InlineData("""[{"family":"Birch"}]""", "Orchid")]
+    public void ClearlyUnrelatedTo_UsesThisRuntimesCollation(string names, string probe) =>
+        Names(names).ClearlyUnrelatedTo(probe).ShouldBe(Names(names).ClearlyUnrelatedTo(probe, ReferenceRow.CollationAvailable));
 
     /// <summary>Every name string the rule reads is decoded as the row arrives; one that cannot be breaks the contract.</summary>
     [Theory]
@@ -54,6 +92,8 @@ public sealed class ReferenceRowTests
     [InlineData("""{"family":"Ok","suffix":["\uD800"]}""")]
     public void AnUndecodableNameString_IsAContractFailure(string name) =>
         Should.Throw<ShardFailureException>(() => Patient($$"""{"resourceType":"Patient","id":"p","name":[{{name}}]}"""));
+
+    private static ReferenceRow Names(string names) => Patient($$"""{"resourceType":"Patient","id":"p","name":{{names}}}""");
 
     private static ReferenceRow Patient(string json) =>
         ReferenceRow.Read(new ShardEntry(new ResourceKey(ShardId.Parse("east"), ResourceType.Parse("Patient"), ResourceId.Parse("p")), "1", null, Encoding.UTF8.GetBytes(json)));
