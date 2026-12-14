@@ -22,10 +22,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SEEDS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds"
@@ -196,9 +197,10 @@ def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]
     """The committed east and west resources: the collision corpus, then the reference supplement, Patients first.
 
     The only change is to subject references that start with a reserved placeholder base (PLACEHOLDERS), spelled exactly:
-    the placeholder base becomes that shard's real base. Any other string that still names a reserved host (any scheme,
-    port, case or trailing dot) fails the load; the only exception is ORACLE_CODE_SYSTEM as a code.coding[].system. A
-    resource both corpora define for one shard fails the load too.
+    the placeholder base becomes that shard's real base. Any other string that names a reserved host (in any scheme,
+    port, case, trailing dot or encoding), and any URL whose authority is not plain canonical ASCII, fails the load; the
+    only exception is ORACLE_CODE_SYSTEM as a code.coding[].system. A resource both corpora define for one shard fails the
+    load too.
     """
     bases = {"east": east_base, "west": west_base}
     sides = []
@@ -239,17 +241,33 @@ def is_coding_system(path: tuple) -> bool:
     return len(path) == 4 and path[:2] == ("code", "coding") and isinstance(path[2], int) and path[3] == "system"
 
 
+def canonical(text: str) -> str:
+    """Percent-decoded, compatibility-normalized (fullwidth and ideographic dots become ".") and lowercased."""
+    return unicodedata.normalize("NFKC", unquote(text)).lower()
+
+
 def names_reserved_host(value: str) -> bool:
-    """Whether a seed string names a reserved host: as the parsed host of any URL in it, whatever its scheme, port,
-    user information or case, or as any bare dotted token. An unparsable URL counts as one."""
+    """Whether a seed string names a reserved host, or might hide one.
+
+    A URL whose authority is not plain canonical ASCII (a percent escape, a backslash, a non-ASCII character or an IDNA
+    "xn--" label) counts as one, as does an unparsable URL. Otherwise the parsed host of every URL, whatever its scheme,
+    port, user information or case, and every bare dotted token are checked, each also canonicalized (percent-decoded,
+    normalized, lowercased, trailing dot removed).
+    """
     lowered = value.lower()
-    hosts = set(re.findall(r"[a-z0-9.-]+", lowered))
+    hosts = set()
+    for text in (lowered, canonical(lowered)):
+        hosts.update(re.findall(r"[a-z0-9.-]+", text))
     for url in re.findall(r"[a-z][a-z0-9+.-]*://\S+", lowered):
+        authority = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
+        if "%" in authority or "\\" in authority or not authority.isascii() or "xn--" in authority:
+            return True
         try:
-            hosts.add(urlsplit(url).hostname or "")
+            host = urlsplit(url).hostname or ""
         except ValueError:
             return True
-    return any(RESERVED_HOST.search(host) for host in hosts if host)
+        hosts.update((host, canonical(host)))
+    return any(RESERVED_HOST.search(host.rstrip(".")) for host in hosts if host)
 
 
 # --- HTTP ------------------------------------------------------------------------------------------

@@ -1443,6 +1443,17 @@ class SeedingTests(unittest.TestCase):
             with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
                 self.load(reference_east=[self.observation(reference)])
 
+    def test_an_encoded_or_noncanonical_authority_fails_the_load(self):
+        """Percent-encoded or fullwidth dots, IDNA labels, non-ASCII or backslashes in a URL authority could hide a
+        reserved host from a plain hostname check; the load refuses every such authority, and also checks the host
+        percent-decoded, normalized, lowercased and without a trailing dot."""
+        for reference in ("https://fhir-east%2Eexample%2Eorg/Patient/dup", "https://fhir-north%2eexample%2eorg/Patient/dup",
+                          "https://fhir-east%2Eexample.org/Patient/dup", "https://fhir-east\uff0eexample\uff0eorg/Patient/dup",
+                          "https://fhir-east\u3002example\u3002org/Patient/dup", "https://xn--80ak6aa92e.com/Patient/dup",
+                          "https://shard\u00e9.com/Patient/dup", "https://shard\\host/Patient/dup",
+                          "https://localhost%3A1234/Patient/dup", "fhir-east%2Eexample%2Eorg/Patient/dup"):
+            with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
+                self.load(reference_east=[self.observation(reference)])
     def test_the_code_system_is_allowed_only_as_a_coding_system(self):
         oracle = "https://example.org/fhir/CodeSystem/oracle"
         coding = {"code": {"coding": [{"system": oracle, "code": "oracle-code"}]}}

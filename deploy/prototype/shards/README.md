@@ -109,8 +109,9 @@ Only subject references under a reserved placeholder base are rewritten, in both
 becomes the real east base and `https://fhir-west.example.org/` the real west base (for example west's `obs-dup-xref`
 and east's `ref-dup-west`); only that exact spelling, at the start of a subject reference, is rewritten. Nothing else is
 altered. Any other value that names a reserved host (`example.com`, `example.net`, `example.org` or a `.example`,
-`.test` or `.invalid` name, in any case, with or without a scheme, port, user information or trailing dot) fails the
-launch; the one exception is the oracle code system `https://example.org/fhir/CodeSystem/oracle` as a
+`.test` or `.invalid` name, in any case, with or without a scheme, port, user information, trailing dot or percent
+encoding) fails the launch, as does any URL whose authority is not plain canonical ASCII (a percent escape, backslash,
+non-ASCII character or `xn--` label); the one exception is the oracle code system `https://example.org/fhir/CodeSystem/oracle` as a
 `code.coding[].system`. A resource that both corpora define for the same shard also fails the launch.
 
 ## Reference supplement
