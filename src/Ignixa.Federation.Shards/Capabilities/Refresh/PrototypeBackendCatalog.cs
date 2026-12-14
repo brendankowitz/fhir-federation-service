@@ -69,6 +69,11 @@ public static class PrototypeBackendCatalog
         new EventId(9, "TokenWitnessesNotWithinBudget"),
         "Prototype catalog admitted the reference view without token OR lists, _include or _has: no token witness set found before the probe budget ran out (truncated); shard {Shard} ({Alias}) against shard {Other} ({OtherAlias}).");
 
+    private static readonly Action<ILogger, string, string, string, string, string, Exception?> LogTokenNotSelected = LoggerMessage.Define<string, string, string, string, string>(
+        LogLevel.Warning,
+        new EventId(10, "TokenWitnessesNotSelected"),
+        "Prototype catalog admitted the reference view without token OR lists, _include or _has: no token witness found by bounded selection (the search reached its work bound; nothing is proven absent); shard {Shard} ({Alias}) against shard {Other} ({OtherAlias}); {Missing}.");
+
     private static readonly Pinned Ignixa = new(
         new BackendProfile("Ignixa-src-2f07ac88", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
         SoftwareIdentityPolicy.Exact(
@@ -123,7 +128,8 @@ public static class PrototypeBackendCatalog
     /// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms; then, when every shard advertises the typed include and
     /// every owner holds complete token witnesses, token OR lists up to <see cref="ReferencePathTerms.MaxTokenAlternatives"/>
     /// arms, include extraction and the distributed reverse chain. Without those token witnesses the reference view is
-    /// admitted and the reason logged as information (a warning when the run's deadline passed first); a token, include or
+    /// admitted and the reason logged as information when an exact search of the complete inventories proves them absent, or
+    /// as a warning when the run's deadline or the search's work bound came first; a token, include or
     /// reverse-chain probe that fails once they are found is a refusal. No exact count, modifier or repetition is certified.
     /// Its own strict and replay probes run on Observation, and its lookup, forward-chain, include and reverse-chain probes run
     /// the gateway's own Core components against the very view returned. A registry with link base aliases is refused once
@@ -229,6 +235,9 @@ public static class PrototypeBackendCatalog
                 break;
             case ReferenceCertificationOutcome.Certified { Narrowed: ReferenceCertificationOutcome.NotWithinBound bound }:
                 LogTokenNotWithinBudget(logger, bound.Owner.Id.Value, bound.Owner.Alias.Value, bound.Other.Id.Value, bound.Other.Alias.Value, null);
+                break;
+            case ReferenceCertificationOutcome.Certified { Narrowed: ReferenceCertificationOutcome.NotSelected bounded }:
+                LogTokenNotSelected(logger, bounded.Owner.Id.Value, bounded.Owner.Alias.Value, bounded.Other.Id.Value, bounded.Other.Alias.Value, bounded.Missing, null);
                 break;
         }
     }

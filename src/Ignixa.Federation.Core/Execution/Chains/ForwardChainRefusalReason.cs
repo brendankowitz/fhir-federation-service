@@ -43,4 +43,17 @@ public enum ForwardChainRefusalReason
     /// base aliases for its own keys but has none. The chain is refused rather than replaced without that key.
     /// </summary>
     UnspellableReference,
+
+    /// <summary>
+    /// A token OR list the plan sends unchanged (a chain terminal or a kept predicate) has more alternatives than a shard's current
+    /// <see cref="Search.SearchCertification.MaxTokenAlternatives"/>. Decided before any request is sent, by a resolver given the
+    /// current capabilities.
+    /// </summary>
+    TooManyAlternatives,
+
+    /// <summary>
+    /// A token OR list the plan sends unchanged goes to a shard that no longer proves token alternatives at all. Decided before any
+    /// request is sent, by a resolver given the current capabilities.
+    /// </summary>
+    AlternativesNotCertified,
 }

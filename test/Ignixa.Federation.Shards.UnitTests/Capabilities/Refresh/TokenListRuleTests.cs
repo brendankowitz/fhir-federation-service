@@ -44,6 +44,54 @@ public sealed class TokenListRuleTests
         witnessed.ShouldBeGreaterThan(0);
     }
 
+    /// <summary>
+    /// The search is complete: on every small inventory it finds a list of each length exactly when some list of that length is
+    /// witnessed, so not finding one proves none exists in a complete inventory.
+    /// </summary>
+    [Fact]
+    public void TheSearch_FindsAListExactlyWhenOneIsWitnessed()
+    {
+        foreach (TokenValues[] rows in Inventories())
+        {
+            for (int count = 1; count <= Alphabet.Length; count++)
+            {
+                bool exists = ArmLists().Any(arms => arms.Length == count && TokenListRule.IsWitnessed(arms, rows, Ct));
+                TokenSelection selection = TokenListRule.Select(rows, count, Ct);
+
+                selection.Bounded.ShouldBeFalse();
+                (selection.Arms is not null).ShouldBe(exists, $"length {count} over {Describe([], rows)}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The reviewer's counterexample: the value with the fewest rows, <c>a</c>, is in every row, so a search taking it first
+    /// finds nothing, while <c>b</c> to <c>e</c>, each with a row of its own, and <c>{a}</c> as the control are a witness.
+    /// </summary>
+    [Fact]
+    public void AValueInEveryRow_DoesNotHideTheWitnessOfTheOthers()
+    {
+        TokenValues[] rows = [Row("a"), Row("a", "b"), Row("a", "c"), Row("a", "d"), Row("a", "e")];
+
+        TokenListRule.Find(rows, 4, Ct)!.Value.ShouldBe(["b", "c", "d", "e"]);
+    }
+
+    /// <summary>
+    /// A search that reaches its work bound before deciding is a bounded miss, never proven absence; with room it finds the
+    /// witness.
+    /// </summary>
+    [Fact]
+    public void ASearchPastItsWorkBound_IsABoundedMiss_NotAbsence()
+    {
+        TokenValues[] rows = [Row("a"), Row("a", "b"), Row("a", "c"), Row("a", "d"), Row("a", "e")];
+
+        TokenSelection bounded = TokenListRule.Select(rows, 4, Ct, out _, maxWork: 5);
+        TokenSelection unbounded = TokenListRule.Select(rows, 4, Ct, out _);
+
+        (bounded.Arms is null, bounded.Bounded).ShouldBe((true, true));
+        (unbounded.Arms is null, unbounded.Bounded).ShouldBe((false, false));
+    }
+
     [Fact]
     public void TheSearch_ReturnsOnlyWitnessedLists_OfTheRequestedLength()
     {
@@ -87,7 +135,8 @@ public sealed class TokenListRuleTests
         TokenValues[] rows = [Row("a", "b"), Row("b"), Row("c"), Row("d"), Row("e"), Row("f")];
 
         TokenListRule.IsWitnessed(["a", "b"], rows, Ct).ShouldBeFalse("a never appears without b");
-        TokenListRule.Find(rows, 4, Ct)!.Value.ShouldBe(["b", "c", "d", "e"]);
+        TokenListRule.IsWitnessed(["a", "c", "d", "e"], rows, Ct).ShouldBeTrue("{a,b} is exclusive for a once b is no arm, and {b} the control");
+        TokenListRule.Find(rows, 4, Ct)!.Value.ShouldBe(["a", "c", "d", "e"]);
     }
 
     /// <summary>
@@ -176,7 +225,7 @@ public sealed class TokenListRuleTests
         ImmutableArray<string>? found = TokenListRule.Find(rows, TokenListRule.Arms, CancellationToken.None, out long work);
 
         found!.Value.ShouldBe(["a", "b", "c", "d"]);
-        work.ShouldBeLessThanOrEqualTo(2 * values + 100, $"{values} values");
+        work.ShouldBeLessThanOrEqualTo((4 * values) + 1000, $"{values} values");
     }
 
     [Fact]

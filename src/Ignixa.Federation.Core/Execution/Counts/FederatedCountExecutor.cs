@@ -94,7 +94,9 @@ public sealed class FederatedCountExecutor
     /// registered shard; or a target's replacements do not match the occurrences the plan replaces.
     /// </exception>
     /// <exception cref="ExactCountNotCertifiedException">
-    /// Not every shard searches the plan's type or certifies its count shape exact; or a chain's hop is not certified by
+    /// Not every shard searches the plan's type or certifies its count shape exact; a token list of two or more alternatives
+    /// the count would send, kept from the plan or a distributed reverse replacement, goes to a shard that no longer proves
+    /// token alternatives; or a chain's hop is not certified by
     /// these capabilities as the plan certified it: the operation the planner required (native or distributed, forward or
     /// reverse) is no longer certified on every shard, the certified shards differ from the plan's, or, for a reference
     /// rewrite, a shard's coverage is not attested for the current registry version, its emitted forms or coverage
@@ -201,8 +203,7 @@ public sealed class FederatedCountExecutor
         foreach (PlannedOccurrence occurrence in plan.Occurrences)
         {
             // A kept occurrence reaches the shard unchanged; a replaced chain's terminal is not part of the count.
-            if (occurrence is { Action: OccurrenceAction.Keep, TokenAlternatives: > 0 and int kept }
-                && !_capabilities.AdmitsTokenList(shard, kept))
+            if (occurrence is { Action: OccurrenceAction.Keep, TokenAlternatives: > 0 and int kept } && !AdmitsTokenList(shard, kept))
             {
                 return false;
             }
@@ -210,7 +211,7 @@ public sealed class FederatedCountExecutor
             // A generated id list is plain ids joined by commas, so its alternatives are its comma-separated parts.
             if (occurrence is { Kind: OccurrenceKind.ReverseChain, Action: OccurrenceAction.Replace }
                 && replacements.TryGetValue(occurrence.Occurrence.Ordinal, out string? ids)
-                && !_capabilities.AdmitsTokenList(shard, ids.Split(',').Length))
+                && !AdmitsTokenList(shard, ids.Split(',').Length))
             {
                 return false;
             }
@@ -226,6 +227,27 @@ public sealed class FederatedCountExecutor
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="shard"/> admits a token list of <paramref name="alternatives"/> alternatives
+    /// (<see cref="SearchCapabilities.AdmitsTokenList"/>); a shard that no longer proves token alternatives refuses the count as
+    /// not certified rather than as too costly.
+    /// </summary>
+    /// <exception cref="ExactCountNotCertifiedException">The list has two or more alternatives and the shard no longer proves token alternatives.</exception>
+    private bool AdmitsTokenList(ShardId shard, int alternatives)
+    {
+        if (_capabilities.AdmitsTokenList(shard, alternatives))
+        {
+            return true;
+        }
+
+        if (!_capabilities.ProvesTokenAlternatives(shard))
+        {
+            throw new ExactCountNotCertifiedException();
+        }
+
+        return false;
     }
 
     /// <summary>Builds the exact count request this executor sends one registered shard, in that shard's dialect.</summary>

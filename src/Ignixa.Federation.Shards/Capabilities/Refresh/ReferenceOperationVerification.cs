@@ -418,7 +418,7 @@ internal sealed class ReferenceOperationVerification
             return (false, null);
         }
 
-        var resolver = new ForwardChainResolver(_client, Registry, _view.Specification, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
+        var resolver = new ForwardChainResolver(_client, _view, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
         (ForwardChainResolution resolution, IReadOnlyList<ShardEntry> read) = await _client.RecordAsync(
             () => resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, ReferenceProbeBudget.MaxBytes, _token)).ConfigureAwait(false);
 

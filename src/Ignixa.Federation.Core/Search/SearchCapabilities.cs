@@ -23,6 +23,9 @@ public sealed class SearchCapabilities
     private readonly FrozenDictionary<ResourceType, Published> _resources;
     private readonly ShardSearchCapability[] _shards;
 
+    // Each shard that proves token alternatives, with its bound, or null when it proves them without one.
+    private readonly FrozenDictionary<ShardId, int?> _tokenOr;
+
     /// <summary>Initializes a new instance of the <see cref="SearchCapabilities"/> class.</summary>
     /// <param name="registry">The shard registry.</param>
     /// <param name="shards">Exactly one capability per registered shard.</param>
@@ -62,7 +65,8 @@ public sealed class SearchCapabilities
         SupportsLastUpdatedSort = registry.Shards.All(d => d.Profile.LastUpdatedOrder?.StableTies == true);
         TokenBounds = _shards.Where(s => s.Certification.MaxTokenAlternatives is not null)
             .ToFrozenDictionary(s => s.Shard, s => s.Certification.MaxTokenAlternatives!.Value);
-        MaxTokenAlternatives = TokenBounds.Count == 0 ? null : TokenBounds.Values.Min();
+        _tokenOr = _shards.Where(s => s.Certification.OrAlternatives.Contains(SearchParamType.Token))
+            .ToFrozenDictionary(s => s.Shard, s => s.Certification.MaxTokenAlternatives);
     }
 
     /// <summary>Gets the shard registry the capabilities were admitted against.</summary>
@@ -88,20 +92,27 @@ public sealed class SearchCapabilities
     public bool SupportsLastUpdatedSort { get; }
 
     /// <summary>
-    /// Gets each shard's <see cref="SearchCertification.MaxTokenAlternatives"/>, for the shards that have one: the most OR
-    /// alternatives a token list sent to that shard may carry.
+    /// Gets each shard's <see cref="SearchCertification.MaxTokenAlternatives"/>, for the shards that have one: the bound a hop
+    /// records for the lists generated for it. Whether a shard may be sent a token list at all is
+    /// <see cref="AdmitsTokenList"/>'s to decide.
     /// </summary>
     internal FrozenDictionary<ShardId, int> TokenBounds { get; }
 
     /// <summary>
-    /// Gets the smallest <see cref="SearchCertification.MaxTokenAlternatives"/> of any shard, or <see langword="null"/> when no
-    /// shard bounds token lists: the most OR alternatives a token list every shard receives may carry.
+    /// Whether <paramref name="shard"/> may be sent a token list of <paramref name="alternatives"/> alternatives, the one rule every
+    /// token-list emitter applies (design spec §7.5). A single value is no OR list and goes anywhere; a list of two or more goes
+    /// only to a shard that proves token alternatives, and within its <see cref="SearchCertification.MaxTokenAlternatives"/>
+    /// when it has one. A shard that proves token alternatives without a bound takes any length; one that does not prove them
+    /// takes no list, whatever bound it once had.
     /// </summary>
-    internal int? MaxTokenAlternatives { get; }
-
-    /// <summary>Whether a token list of <paramref name="alternatives"/> alternatives is within <paramref name="shard"/>'s current bound.</summary>
     internal bool AdmitsTokenList(ShardId shard, int alternatives) =>
-        !TokenBounds.TryGetValue(shard, out int bound) || alternatives <= bound;
+        alternatives <= 1 || (_tokenOr.TryGetValue(shard, out int? bound) && (bound is not { } max || alternatives <= max));
+
+    /// <summary>Whether every shard may be sent a token list of <paramref name="alternatives"/> alternatives (<see cref="AdmitsTokenList"/>).</summary>
+    internal bool AdmitsTokenListOnEveryShard(int alternatives) => _shards.All(s => AdmitsTokenList(s.Shard, alternatives));
+
+    /// <summary>Whether <paramref name="shard"/> proves token alternatives at all; for telling a withdrawn proof from a bound that is too small.</summary>
+    internal bool ProvesTokenAlternatives(ShardId shard) => _tokenOr.ContainsKey(shard);
 
     internal bool Searches(ResourceType type) => _resources.ContainsKey(type);
 

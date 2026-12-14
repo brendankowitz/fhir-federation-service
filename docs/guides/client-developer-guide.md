@@ -43,8 +43,9 @@ The shipped `PrototypeCatalog` profile admits Patient `_id`, `given` and `name` 
 read. When the reference witness rows are loaded, it also admits two Observation-to-Patient reference paths:
 `_revinclude=Observation:subject` and the distributed forward chain `Observation?subject:Patient.name=…`. See
 [Follow included and chained results](#follow-included-and-chained-results). It admits `_include`, `_has` and token OR
-lists such as `_id=a,b` only when every owner also certifies token-list arity. This guide's corpus does not, so on the
-deployment it ran against they are refused (see [Limits](#limits)).
+lists such as `_id=a,b` only when every owner also certifies token-list arity. This guide's corpus does not hold the
+witnesses for that: they were refused on the deployment it ran against, before token arity could be certified, and an
+offline test predicts they still are (see [Limits](#limits)).
 
 So the shipped client can run the oracle's `name=Orchid` query, which returns both patients; search by id, which also
 returns both; or add `given`, which selects one. For the mode and its registration, see
@@ -368,8 +369,9 @@ such as `_id=a,b` on this corpus, what a token-certified deployment does instead
   send generated `_id` OR lists, so the stock prototype admits `_include=Observation:subject:Patient`, the distributed
   `_has` and token OR lists of up to 3 values only when every owner also certifies token-list arity, from witness rows
   [Search support](../site/status.md) lists. The committed seeds this guide's native run used do not hold them (four
-  Patients per owner, and one code on every Observation), so there both return 400 `not-supported` before any owner is
-  searched, and so do token OR lists such as `_id=a,b`. On a deployment whose owners certify token arity, a token list
+  Patients per owner, and one code on every Observation). The observed refusals below predate that certification; an
+  offline test of the same seeds predicts they stay refused, with 400 `not-supported` before any owner is searched, as
+  do token OR lists such as `_id=a,b`, but that is a prediction, not a native observation. On a deployment whose owners certify token arity, a token list
   of more than 3 values gets 400 `too-costly` before any owner call, an include fetch for more than 3 targets on one
   owner is sent as consecutive lists of at most 3, and a `_has` whose generated id list for some owner would hold more
   than 3 ids gets 400 `too-costly` after its source-side sub-queries have run (they are charged to the request's

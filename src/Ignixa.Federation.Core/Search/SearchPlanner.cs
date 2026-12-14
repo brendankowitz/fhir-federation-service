@@ -612,9 +612,10 @@ public sealed class SearchPlanner
 
     private bool OrProven(SearchParamType type) => _capabilities.ProvesAlternatives(type);
 
-    // Whether a token list of this many alternatives exceeds the smallest shard token bound (design spec §7.5).
+    // Whether a token list of this many alternatives may not reach every shard (design spec §7.5). Checked after the alternatives
+    // proof, so a shard that does not prove token alternatives has refused it already; here only a bound can.
     private bool OverTokenBound(SearchParamType type, int alternatives) =>
-        type == SearchParamType.Token && _capabilities.MaxTokenAlternatives is { } max && alternatives > max;
+        type == SearchParamType.Token && !_capabilities.AdmitsTokenListOnEveryShard(alternatives);
 
     // The token list an occurrence sends unchanged, recorded so an executor can hold it to the bounds current when it sends.
     private static int TokenAlternatives(SearchParamType type, int alternatives) => type == SearchParamType.Token ? alternatives : 0;

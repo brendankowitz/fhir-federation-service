@@ -36,6 +36,13 @@ internal sealed record TokenParameter(ResourceType Type, string Code)
 /// <param name="Irregular">Whether the row stores the element in a shape whose token match cannot be predicted.</param>
 internal readonly record struct TokenValues(IReadOnlyList<string> Values, bool Irregular);
 
+/// <summary>What the witness search concluded for one parameter on one owner.</summary>
+/// <param name="Arms">The arms found, or <see langword="null"/> when none were.</param>
+/// <param name="Bounded">
+/// Whether the search stopped at its work bound before deciding: no list was found, but none is proven absent either.
+/// </param>
+internal readonly record struct TokenSelection(ImmutableArray<string>? Arms, bool Bounded);
+
 /// <summary>One owner's arms for one token parameter: every prefix of them is probed as an OR list.</summary>
 /// <param name="Owner">The owner whose inventory holds the rows.</param>
 /// <param name="Parameter">The token parameter.</param>
@@ -57,9 +64,11 @@ internal sealed record TokenListWitness(ShardDescriptor Owner, TokenParameter Pa
 /// list is cut short (a later arm's exclusive row goes) or if the filter is ignored (the control comes back). The rule
 /// holds for every prefix of a witnessed list, so its prefixes, arities one to <see cref="ReferencePathTerms.MaxTokenAlternatives"/>
 /// and the one-longer control, are all witnessed by it.</para>
-/// <para>The search is deterministic and greedy: rows with fewer values first, then in inventory order, each giving its
-/// first usable value as an arm while it keeps every chosen arm's exclusive row. It is sound (it returns only witnessed
-/// lists) but not complete; not finding a list keeps the narrower view, never a refusal.</para>
+/// <para>The search is exact and deterministic: depth-first over the rows that can be exclusive positives, in inventory
+/// order, it tries every set of distinct rows and every control row, so it finds a witnessed list exactly when one exists
+/// (the first in row order); an exhaustive miss over a complete inventory proves the witness absent. Its work is bounded by
+/// <see cref="MaxSelectionWork"/>; a search that reaches the bound first stops undecided (<see cref="TokenSelection.Bounded"/>),
+/// which is reported as a bounded miss, never as absence.</para>
 /// <para><b>Bounds.</b> Case variants are indexed once, case-folded, so the rule and the search do work linear in the
 /// owner's values. An owner holding more than <see cref="MaxValues"/> values for the parameter witnesses nothing, and a
 /// row holding more than <see cref="MaxValuesPerRow"/> is never an arm's exclusive positive (it still counts in every
@@ -80,6 +89,13 @@ internal static partial class TokenListRule
     /// <summary>The most values a row may hold and still be an arm's exclusive positive; real codings number a few.</summary>
     public const int MaxValuesPerRow = 16;
 
+    /// <summary>
+    /// The most steps one exact search may take (row extensions, candidate updates and control checks) before it stops
+    /// undecided. Over at most 64 inventoried rows the search is bounded anyway, by the 4-row subsets of the eligible rows times
+    /// a control scan; this keeps even an adversarial inventory to a few million steps.
+    /// </summary>
+    public const long MaxSelectionWork = 4_000_000;
+
     /// <summary>Whether <paramref name="arms"/> is witnessed by <paramref name="rows"/>, every row of one owner's complete inventory.</summary>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static bool IsWitnessed(IReadOnlyList<string> arms, IReadOnlyList<TokenValues> rows, CancellationToken cancellationToken = default)
@@ -91,47 +107,60 @@ internal static partial class TokenListRule
     /// <summary>Whether a row holding <paramref name="values"/> is in the answer to <paramref name="arms"/>.</summary>
     public static bool Matches(IReadOnlyList<string> arms, TokenValues values) => values.Values.Any(value => arms.Contains(value, StringComparer.Ordinal));
 
-    /// <summary>The first list of <paramref name="count"/> arms the greedy search finds witnessed, or <see langword="null"/>.</summary>
+    /// <summary>
+    /// The first list of <paramref name="count"/> arms the exact search finds witnessed (rows in inventory order), none when it
+    /// proves no list exists, or none and <see cref="TokenSelection.Bounded"/> when it reached <see cref="MaxSelectionWork"/> first.
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static TokenSelection Select(IReadOnlyList<TokenValues> rows, int count, CancellationToken cancellationToken = default) =>
+        Select(rows, count, cancellationToken, out _);
+
+    /// <summary>The arms <see cref="Select(IReadOnlyList{TokenValues}, int, CancellationToken)"/> finds, or <see langword="null"/>.</summary>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static ImmutableArray<string>? Find(IReadOnlyList<TokenValues> rows, int count, CancellationToken cancellationToken = default) =>
-        Find(rows, count, cancellationToken, out _);
+        Select(rows, count, cancellationToken, out _).Arms;
 
-    /// <summary>As <see cref="Find(IReadOnlyList{TokenValues}, int, CancellationToken)"/>, counting the values it examined.</summary>
-    internal static ImmutableArray<string>? Find(IReadOnlyList<TokenValues> rows, int count, CancellationToken cancellationToken, out long work)
+    /// <summary>As <see cref="Find(IReadOnlyList{TokenValues}, int, CancellationToken)"/>, counting the work it did.</summary>
+    internal static ImmutableArray<string>? Find(IReadOnlyList<TokenValues> rows, int count, CancellationToken cancellationToken, out long work) =>
+        Select(rows, count, cancellationToken, out work).Arms;
+
+    /// <summary>As <see cref="Select(IReadOnlyList{TokenValues}, int, CancellationToken)"/>, counting the work it did, under <paramref name="maxWork"/>.</summary>
+    internal static TokenSelection Select(IReadOnlyList<TokenValues> rows, int count, CancellationToken cancellationToken, out long work, long maxWork = MaxSelectionWork)
     {
         work = 0;
         if (Index(rows, cancellationToken, ref work) is not { } index)
         {
-            return null;
+            return new TokenSelection(null, Bounded: false);
         }
 
-        var arms = new List<string>();
-        var exclusive = new List<HashSet<string>>();
-        foreach (TokenValues row in rows.Where(row => row.Values.Count <= MaxValuesPerRow).OrderBy(row => row.Values.Count))
+        // Every row's values, and the rows that can be an arm's exclusive positive with their usable values in stored order.
+        HashSet<string>[] values = [.. rows.Select(row => row.Values.ToHashSet(StringComparer.Ordinal))];
+        var eligible = new List<(int Row, string[] Usable)>();
+        for (int i = 0; i < rows.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (arms.Count == count)
+            work += rows[i].Values.Count;
+            if (rows[i].Values.Count <= MaxValuesPerRow
+                && rows[i].Values.Where(value => IsPlain(value) && !index.Ambiguous(value)).Distinct(StringComparer.Ordinal).ToArray() is { Length: > 0 } usable)
             {
-                break;
-            }
-
-            work += row.Values.Count;
-            var values = row.Values.ToHashSet(StringComparer.Ordinal);
-            if (arms.Any(values.Contains))
-            {
-                continue;
-            }
-
-            // A value already in a chosen arm's exclusive row would take that exclusivity away.
-            string? arm = row.Values.FirstOrDefault(value => IsPlain(value) && !exclusive.Any(other => other.Contains(value)) && !index.Ambiguous(value));
-            if (arm is not null)
-            {
-                arms.Add(arm);
-                exclusive.Add(values);
+                eligible.Add((i, usable));
             }
         }
 
-        return arms.Count == count && Witnessed(arms, rows, index, cancellationToken, ref work) ? [.. arms] : null;
+        var search = new ExactSearch(values, eligible, count, maxWork, cancellationToken);
+        ImmutableArray<string>? arms = search.Extend(0, 0);
+        work += search.Work;
+        if (search.Bounded)
+        {
+            return new TokenSelection(null, Bounded: true);
+        }
+
+        if (arms is { } found && !Witnessed(found, rows, index, cancellationToken, ref work))
+        {
+            throw new InvalidOperationException("The exact search returned a list the witness rule does not hold.");
+        }
+
+        return new TokenSelection(arms, Bounded: false);
     }
 
     /// <summary>Whether <paramref name="value"/> is plain and no row of <paramref name="rows"/> holds a case variant of it.</summary>
@@ -211,6 +240,105 @@ internal static partial class TokenListRule
 
     [GeneratedRegex("^[A-Za-z0-9.-]{1,64}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex PlainValue();
+
+    // The exact search: depth-first over eligible rows in inventory order, choosing count distinct exclusive-positive rows. Each
+    // chosen row keeps the usable values no other chosen row holds; a row whose own set, or any earlier row's, would become
+    // empty is skipped, which loses nothing since adding rows only shrinks the sets. With count rows chosen, any other row that
+    // leaves every chosen row a value it does not hold is the excluded control, and those values are the arms. Every choice is
+    // tried before the search reports none, so it is complete; it stops undecided past its work bound.
+    private sealed class ExactSearch(
+        HashSet<string>[] values, List<(int Row, string[] Usable)> eligible, int count, long maxWork, CancellationToken cancellationToken)
+    {
+        private readonly int[] _rows = new int[count];
+        private readonly List<string>[] _candidates = new List<string>[count];
+
+        public long Work { get; private set; }
+
+        public bool Bounded { get; private set; }
+
+        public ImmutableArray<string>? Extend(int depth, int from)
+        {
+            if (depth == count)
+            {
+                return Control();
+            }
+
+            for (int e = from; e < eligible.Count; e++)
+            {
+                (int row, string[] usable) = eligible[e];
+                if (!Charge(1 + usable.Length + (depth * MaxValuesPerRow)))
+                {
+                    return null;
+                }
+
+                List<string> own = [.. usable.Where(value => !Enumerable.Range(0, depth).Any(i => values[_rows[i]].Contains(value)))];
+                List<string>[] narrowed = [.. Enumerable.Range(0, depth).Select(i => _candidates[i].Where(value => !values[row].Contains(value)).ToList())];
+                if (own.Count == 0 || narrowed.Any(candidates => candidates.Count == 0))
+                {
+                    continue;
+                }
+
+                List<string>[] saved = [.. _candidates[..depth]];
+                narrowed.CopyTo(_candidates, 0);
+                _rows[depth] = row;
+                _candidates[depth] = own;
+                if (Extend(depth + 1, e + 1) is { } found)
+                {
+                    return found;
+                }
+
+                saved.CopyTo(_candidates, 0);
+                if (Bounded)
+                {
+                    return null;
+                }
+            }
+
+            return null;
+        }
+
+        // The arms when some row outside the chosen ones leaves each chosen row a candidate it does not hold.
+        private ImmutableArray<string>? Control()
+        {
+            for (int k = 0; k < values.Length; k++)
+            {
+                if (!Charge(count))
+                {
+                    return null;
+                }
+
+                if (Array.IndexOf(_rows, k) >= 0)
+                {
+                    continue;
+                }
+
+                string?[] arms = [.. _candidates.Select(candidates => candidates.FirstOrDefault(value => !values[k].Contains(value)))];
+                if (arms.All(arm => arm is not null))
+                {
+                    return [.. arms!];
+                }
+            }
+
+            return null;
+        }
+
+        private bool Charge(long steps)
+        {
+            Work += steps;
+            if (Work > maxWork)
+            {
+                Bounded = true;
+                return false;
+            }
+
+            if ((Work & 0xFFF) < steps)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            return true;
+        }
+    }
 
     /// <summary>Each case-folded value of some rows and its one ordinal spelling; a value is ambiguous when they hold it in another case.</summary>
     internal sealed class CaseIndex(Dictionary<string, string?> spellings)

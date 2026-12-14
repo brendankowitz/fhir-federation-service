@@ -145,9 +145,15 @@ internal sealed class TokenArityCertification(
                 foreach (TokenParameter parameter in TokenParameter.All)
                 {
                     token.ThrowIfCancellationRequested();
-                    if (TokenListRule.Find(Values(shard, parameter), TokenListRule.Arms, token) is not { } witnessed)
+                    TokenSelection selection = TokenListRule.Select(Values(shard, parameter), TokenListRule.Arms, token);
+                    if (selection.Arms is not { } witnessed)
                     {
-                        return Settle(new ReferenceCertificationOutcome.NoWitnesses(current.A, current.B, parameter.Label), current);
+                        // An exhaustive miss over the complete inventory proves the witness absent; a search stopped at its work
+                        // bound proves nothing, and says so.
+                        ReferenceCertificationOutcome missing = selection.Bounded
+                            ? new ReferenceCertificationOutcome.NotSelected(current.A, current.B, parameter.Label)
+                            : new ReferenceCertificationOutcome.NoWitnesses(current.A, current.B, parameter.Label);
+                        return Settle(missing, current);
                     }
 
                     found.Add(new TokenListWitness(shard, parameter, witnessed));
