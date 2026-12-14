@@ -486,7 +486,77 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// The control for <see cref="EveryPatientSharingTheProbeName_KeepsThePatientView"/>: east ignores the name filter, so its
+    /// Every east Patient has the shared family name; only west holds Patients clearly unrelated to it. East ignores the name
+    /// filter, which its answers cannot show, since every east Patient may match; west excludes its controls, and the ordinary
+    /// and id-only searches agree (over the bound). Discrimination is per owner: east has no control for any selected name, so
+    /// the witness set is incomplete and the Patient view is kept, never certified.
+    /// </summary>
+    [Fact]
+    public async Task AnOwnerWithoutItsOwnNameControl_KeepsThePatientView()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            for (int i = 0; i < world.East.Patients.Count; i++)
+            {
+                world.East.Patients[i] = world.East.Patients[i] with { Family = ReferenceWitnessWorld.SharedFamily };
+            }
+
+            world.East.NameSearchIgnoresTheFilter = true;
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing forward-chain-discriminating-name", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
+    /// The variant of <see cref="AnOwnerWithoutItsOwnNameControl_KeepsThePatientView"/> where east does hold a control: ep3 is
+    /// a Birch, clearly unrelated to Orchid, and east, ignoring the name filter, returns it. A returned control is a failed
+    /// probe: the host stays cold.
+    /// </summary>
+    [Fact]
+    public async Task AnOwnerReturningItsOwnNameControl_LeavesTheHostCold()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Patients[1] = world.East.Patients[1] with { Family = ReferenceWitnessWorld.SharedFamily };
+            world.East.NameSearchIgnoresTheFilter = true;
+        });
+
+        (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
+            .Message.ShouldContain("probe ForwardChain failed on shard east (k7q2) against shard west (p5w8)");
+    }
+
+    /// <summary>
+    /// Each owner's control comes from the other owner's probe name: every east Patient is an Orchid and every west Patient a
+    /// Willow, the shared Patient included, so the Orchid probe discriminates only on west and the Willow probe only on east.
+    /// Across the selected name probes every owner has a control it must leave out, and leaves it out: certified.
+    /// </summary>
+    [Fact]
+    public async Task NameControlsFromEitherProbe_CoverEveryOwner()
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.AddPatient("ep4", ReferenceWitnessWorld.SharedFamily, "Gil");
+            world.West.AddPatient("wp4", "Willow", "Hal");
+            for (int i = 0; i < world.East.Patients.Count; i++)
+            {
+                world.East.Patients[i] = world.East.Patients[i] with { Family = ReferenceWitnessWorld.SharedFamily };
+                world.West.Patients[i] = world.West.Patients[i] with { Family = "Willow" };
+            }
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(2, logs);
+    }
     /// name search also returns Birch and Cedar, whose every name part is clearly unrelated to the probe name Orchid. The
     /// inventory holds such Patients, so the evidence is complete and the probe failed: the host stays cold.
     /// </summary>

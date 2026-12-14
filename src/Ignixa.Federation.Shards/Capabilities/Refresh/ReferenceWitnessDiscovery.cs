@@ -122,10 +122,12 @@ internal sealed class ReferenceWitnessDiscovery(
                     ];
                     if (unwitnessed.Length == 0)
                     {
-                        // Prefer an id whose names each leave some inventoried Patient out, so the forward-chain probe can
-                        // discriminate; otherwise the first, whose forward-chain probe verification then skips as incomplete.
+                        // Prefer an id whose two names give each pair owner a Patient of its own that one of them must leave
+                        // out, so the forward-chain probes discriminate on both; otherwise the first, which verification then
+                        // finds incomplete unless another pair's names cover the owner.
                         fallback ??= (ca, cb);
-                        if (inventory.Unrelated(ca.Name).Count > 0 && inventory.Unrelated(cb.Name).Count > 0)
+                        HashSet<ShardId> controlled = [.. inventory.Unrelated(ca.Name).Concat(inventory.Unrelated(cb.Name)).Select(key => key.Shard)];
+                        if (controlled.Contains(a.Id) && controlled.Contains(b.Id))
                         {
                             found = (ca, cb);
                             break;

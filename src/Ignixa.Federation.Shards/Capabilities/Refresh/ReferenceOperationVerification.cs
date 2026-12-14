@@ -87,8 +87,8 @@ internal sealed class ReferenceOperationVerification
     /// <summary>Runs every verification step; the lookups come first, since every operation probe after them relies on them.</summary>
     /// <returns>
     /// The refusal of the first step that failed; otherwise <see cref="ReferenceCertificationOutcome.NoWitnesses"/> for the
-    /// first forward-chain probe whose evidence is incomplete (no Patient its name must leave out, or a list the excluded-control
-    /// invariant does not cover), or <see cref="ReferenceCertificationOutcome.Certified"/>
+    /// first forward-chain probe whose evidence is incomplete (a list the excluded-control invariant does not cover), then for the
+    /// first owner no selected name probe holds a control on, or <see cref="ReferenceCertificationOutcome.Certified"/>
     /// with the view.
     /// </returns>
     public async Task<ReferenceCertificationOutcome> VerifyAsync(ReferenceWitnessSet witnesses)
@@ -105,6 +105,10 @@ internal sealed class ReferenceOperationVerification
         // skipped: every other probe still runs, and any failure refuses. Only when all pass does the first incomplete one, in
         // the run's order, keep the Patient view.
         ReferenceCertificationOutcome.NoWitnesses? incomplete = null;
+
+        // The owners holding a Patient some name probe run against them had to leave out: each owner applies the name filter on
+        // its own, so only its own control shows it did.
+        var discriminated = new HashSet<ShardId>();
         foreach ((ReferenceWitness a, ReferenceWitness b) in witnesses.Pairs)
         {
             if (!await ReferenceLookupsAsync(a).ConfigureAwait(false))
@@ -125,7 +129,16 @@ internal sealed class ReferenceOperationVerification
                 {
                     return _step.Refuse();
                 }
+
+                discriminated.UnionWith(_inventory.Unrelated(witness.Name).Select(key => key.Shard));
             }
+        }
+
+        // An owner whose every Patient may match every selected name could ignore the filter unseen: missing evidence, so the
+        // Patient view unless a later probe fails.
+        if (Shards.FirstOrDefault(shard => !discriminated.Contains(shard.Id)) is { } blind)
+        {
+            incomplete ??= new ReferenceCertificationOutcome.NoWitnesses(blind, witnesses.Partners[blind.Id], "forward-chain-discriminating-name");
         }
 
         foreach (ShardDescriptor shard in Shards)
@@ -361,19 +374,19 @@ internal sealed class ReferenceOperationVerification
 
     // The gateway's distributed forward chain on the shared Patient's name: its id-only witness search must find exactly what
     // the ordinary name search finds, and its rewrite on every owner must return exactly the Observations naming those keys.
-    // Passed is false for a failed probe. Incomplete is the witness set's missing evidence, and nothing more is sent for the
-    // probe: no inventoried Patient the name must leave out, decided before any search, or a first owner, in shard-id order, on
-    // which the agreed key set, within the bound, lacks a positive or an excluded control, decided before any primary.
+    // Passed is false for a failed probe. Incomplete is the witness set's missing evidence: a first owner, in shard-id order, on
+    // which the agreed key set, within the bound, lacks a positive or an excluded control, decided before any primary is sent.
+    // A name no owner holds a control for is not probed at all; the caller's per-owner coverage check accounts for it.
     private async Task<(bool Passed, ReferenceCertificationOutcome.NoWitnesses? Incomplete)> ForwardChainAsync(ReferenceWitness w)
     {
         _step.Enter(ReferenceProbe.ForwardChain, w.Owner, w.Other);
 
         // A correct search for a name every inventoried Patient might match can return them all, which proves nothing about
-        // its filter: the evidence a discriminating probe needs is missing, not failed.
+        // its filter: nothing is sent, and the owners it would have covered stay uncovered.
         HashSet<ResourceKey> unrelated = _inventory.Unrelated(w.Name);
         if (unrelated.Count == 0)
         {
-            return (false, new ReferenceCertificationOutcome.NoWitnesses(w.Owner, w.Other, "forward-chain-discriminating-name"));
+            return (true, null);
         }
 
         var named = new List<ReferenceRow>();
@@ -392,8 +405,8 @@ internal sealed class ReferenceOperationVerification
             }
         }
 
-        // The name must discriminate: it finds the witness and leaves out every Patient clearly unrelated to it. Returning one is
-        // a search that ignored its filter, whatever else it matched.
+        // The name must discriminate: it finds the witness, and every owner leaves out each of its Patients clearly unrelated to
+        // it. Returning one is a failed probe, whatever else was matched.
         HashSet<ResourceKey> keys = [.. named.Select(r => r.Entry.Key)];
         if (!keys.Contains(Key(w.Owner, PatientType, w.Id)) || keys.Overlaps(unrelated))
         {
