@@ -395,7 +395,9 @@ def _check_pages(out: _Output, exp: Expectation, expected: _Expected, failures: 
 def _check_page_includes(out: _Output, exp: Expectation, expected: _Expected, failures: list[str]) -> None:
     """Spec 7.6: a page's includes are computed from that page's matches only. On each page the expected
     includes must be exactly those referencing a Patient/dup that is a match on that page. Includes outside
-    the expected set are reported by _check_entries, not here."""
+    the expected set are reported by _check_entries, not here. An include printed on no page is a whole-run
+    "missing include" failure; per page it is reported only when it is printed on another page, i.e. misplaced."""
+    printed_anywhere = {url for page in out.pages for url, _ in page.includes}
     for page in out.pages:
         match_urls = {url for url, _ in page.matches}
         printed = {url for url, _ in page.includes}
@@ -406,7 +408,7 @@ def _check_page_includes(out: _Output, exp: Expectation, expected: _Expected, fa
                 failures.append(
                     f"page {page.number}: include {url} references {target}, which is not a match on this page"
                 )
-            elif url not in printed and target in match_urls:
+            elif url in printed_anywhere and url not in printed and target in match_urls:
                 failures.append(f"page {page.number}: missing include {url} for match {target}")
 
 

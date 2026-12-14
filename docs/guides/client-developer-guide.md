@@ -289,8 +289,8 @@ credential; see
 [FederationClient.cs](../../samples/Ignixa.Federation.SampleClient/FederationClient.cs). An include may live on a
 different owner than its match. If that owner's base is not in `--direct-shard`, `ReadDirectAsync` rejects the entry
 with `LinkRejectedException` before it sends anything. Without that owner's credential, the request goes out
-unauthenticated. If the owner requires a credential, it can refuse, and the refusal surfaces as an HTTP error. Treat the alternate link as opaque: don't build
-`shards/<alias>/...` yourself, follow the link the entry carries. See
+unauthenticated. If the owner requires a credential, it can refuse, and the refusal surfaces as an HTTP error. Treat
+the alternate link as opaque: don't build `shards/<alias>/...` yourself, follow the link the entry carries. See
 [Read a match](../site/client-reads.md) for both routes and their credentials.
 
 ### Search through a forward chain
@@ -526,13 +526,14 @@ For each of the five runs:
 - Each page header agrees with the lines under it, and no page has more than one match (an empty trailing page is
   allowed). The `revinclude` run is the exception: a page may have up to 3 matches. The `chain` run's six matches
   are checked as an exact set instead.
-- The run terminates: no `stopped after` line within `--max-pages`.
+- The run terminates: no `stopped after` line, and no more pages than `--max-pages`.
 - Include lines appear only in the `revinclude` run, and no run has an outcome line. The summary agrees with the
   pages: matches=2 for `walk`, 1 for each `given=` run, 2 for `revinclude` and 6 for `chain`; includes=6 for
   `revinclude` and 0 for every other run; outcomes=0.
 - The matches are exactly the expected owner URLs from the run table, with no repeat across pages. In `revinclude`,
-  the includes are exactly the six expected include URLs, also with no repeat. These are the URLs
-  as the sample prints them: reduced to scheme, authority and path, and normalised by .NET's `Uri`. They are not the
+  the includes are exactly the six expected include URLs, also with no repeat, and each page's includes are exactly
+  those that reference that page's matches (a page's includes are computed from its own matches only). These are the
+  URLs as the sample prints them: reduced to scheme, authority and path, and normalised by .NET's `Uri`. They are not the
   raw Bundle `fullUrl` or the request sent on the wire.
 - Every match and include has a shard alias, and in `walk` the two aliases differ. Each `given=` run's match, and each
   `revinclude` and `chain` entry, carries the alias `walk` printed for its owner's `Patient/dup`.

@@ -531,6 +531,12 @@ class RevincludeJudgeTests(VerdictAsserts, unittest.TestCase):
             "summary includes=5, expected 6",
         )
 
+    def test_a_wholly_missing_include_is_reported_once_not_per_page(self):
+        text = without_line(REVINCLUDE_RUN, "obs-dup-xref").replace(" includes=6", " includes=5")
+        verdict = judge_revinclude(text)
+        self.assertFailsWith(verdict, "missing include fullUrl: " + self.WEST_XREF)
+        self.assertEqual([f for f in verdict.failures if "page 1: missing include" in f], [])
+
     def test_an_unrelated_include_fails_and_is_named(self):
         for control in ("Patient/east-only", "Observation/ref-a-1", "Observation/ref-b-1"):
             with self.subTest(control):
