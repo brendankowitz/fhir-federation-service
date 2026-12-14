@@ -1,4 +1,4 @@
-"""Start two stock FHIR R4 shards natively and load the committed collision corpus.
+"""Start two stock FHIR R4 shards natively and load the committed collision corpus and reference supplement.
 
 east  stock Ignixa on a private LocalDB instance and catalog
 west  stock Microsoft FHIR Server on a fresh, GUID-guarded catalog on the local
@@ -27,8 +27,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-CORPUS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds" / "collision"
-EAST_PLACEHOLDER = "https://fhir-east.example.org/"
+SEEDS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds"
+# Loaded in this order for each shard: the collision corpus, then the reference supplement.
+CORPORA = ("collision", "reference")
+# The reserved placeholder base of each shard in the committed corpora; the only values the launcher rewrites.
+PLACEHOLDERS = {"east": "https://fhir-east.example.org/", "west": "https://fhir-west.example.org/"}
+CODE_SYSTEM = "https://example.org/fhir/CodeSystem/"
 
 DEVELOPER_SERVER = "lpc:localhost"
 STARTUP_BUDGET_SECONDS = 300
@@ -162,9 +166,7 @@ def check_prerequisites(args: argparse.Namespace) -> Prerequisites:
     curl = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "curl.exe"
     if not curl.is_file():
         raise PrerequisiteError("System32 curl.exe is missing")
-    for side in ("east", "west"):
-        if not (CORPUS_DIR / f"{side}.json").is_file():
-            raise PrerequisiteError(f"committed corpus file {side}.json is missing")
+    require_corpora()
     runtimes = installed_runtimes(dotnet)
     prerequisites = Prerequisites(
         dotnet=dotnet,
@@ -179,23 +181,38 @@ def check_prerequisites(args: argparse.Namespace) -> Prerequisites:
 # --- corpus ----------------------------------------------------------------------------------------
 
 
-def collision_corpus(east_base: str) -> tuple[list[dict], list[dict]]:
-    """The committed east and west resources, Patients first, with the one synthetic reference rewritten.
+def require_corpora() -> None:
+    for corpus in CORPORA:
+        for side in ("east", "west"):
+            if not (SEEDS_DIR / corpus / f"{side}.json").is_file():
+                raise PrerequisiteError(f"committed corpus file {corpus}/{side}.json is missing")
 
-    The only change is the west ``obs-dup-xref`` subject: its reserved placeholder base becomes the real east base.
-    Anything else that still carries the placeholder fails the load.
+
+def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]:
+    """The committed east and west resources: the collision corpus, then the reference supplement, Patients first.
+
+    The only change is to subject references under a reserved placeholder base (PLACEHOLDERS): the placeholder base
+    becomes that shard's real base. Anything else that still carries an example.org host outside the code system fails
+    the load, as does a resource both corpora define for one shard.
     """
+    bases = {"east": east_base, "west": west_base}
     sides = []
     for side in ("east", "west"):
-        resources = json.loads((CORPUS_DIR / f"{side}.json").read_text(encoding="utf-8"))
-        for resource in resources:
-            if side == "west" and resource["id"] == "obs-dup-xref":
-                reference = resource["subject"]["reference"]
-                if not reference.startswith(EAST_PLACEHOLDER):
-                    raise LaunchError("the committed corpus no longer has the expected cross-shard reference")
-                resource["subject"]["reference"] = east_base + "/" + reference[len(EAST_PLACEHOLDER):]
-            if "example.org/" in json.dumps(resource).replace("https://example.org/fhir/CodeSystem/", ""):
-                raise LaunchError("the committed corpus has an unexpected placeholder reference")
+        resources, seen = [], set()
+        for corpus in CORPORA:
+            for resource in json.loads((SEEDS_DIR / corpus / f"{side}.json").read_text(encoding="utf-8")):
+                key = (resource["resourceType"], resource["id"])
+                if key in seen:
+                    raise LaunchError(f"the committed corpora define {key[0]}/{key[1]} twice for {side}")
+                seen.add(key)
+                subject = resource.get("subject")
+                reference = subject.get("reference") if isinstance(subject, dict) else None
+                for owner, placeholder in PLACEHOLDERS.items():
+                    if isinstance(reference, str) and reference.startswith(placeholder):
+                        subject["reference"] = bases[owner] + "/" + reference[len(placeholder):]
+                if "example.org/" in json.dumps(resource).replace(CODE_SYSTEM, ""):
+                    raise LaunchError("the committed corpus has an unexpected placeholder reference")
+                resources.append(resource)
         sides.append(sorted(resources, key=lambda r: r["resourceType"] != "Patient"))
     return sides[0], sides[1]
 
@@ -501,9 +518,12 @@ def microsoft_command(prereq: Prerequisites, catalog: str, folder: Path) -> tupl
 # --- the run ---------------------------------------------------------------------------------------
 
 
-def verify(east: Endpoint, west: Endpoint) -> None:
-    """Read the loaded corpus back: literal Eli/Gus, and the cross-shard reference and its target."""
+def verify(east: Endpoint, west: Endpoint, planned: dict[str, list[dict]]) -> None:
+    """Read the loaded corpora back: literal Eli/Gus, the cross-shard reference and its target, then every planned
+    resource, each Patient with the names it was given and each Observation with exactly the subject spelling it was
+    given (the reference paths are certified on those exact spellings)."""
     given = lambda patient: patient["name"][0]["given"]
+    names = lambda patient: [(n.get("family"), n.get("given")) for n in patient.get("name", [])]
     if given(east.get_resource("Patient", "dup")) != ["Eli"] or given(west.get_resource("Patient", "dup")) != ["Gus"]:
         raise LaunchError("Patient/dup does not hold Eli on east and Gus on west")
     xref = west.get_resource("Observation", "obs-dup-xref")["subject"]["reference"]
@@ -511,6 +531,15 @@ def verify(east: Endpoint, west: Endpoint) -> None:
         raise LaunchError("west obs-dup-xref does not reference the east Patient/dup")
     if given(east.get_resource("Patient", "dup", url=xref)) != ["Eli"]:
         raise LaunchError("the cross-shard reference does not resolve to the east Patient/dup")
+    for side, endpoint in (("east", east), ("west", west)):
+        for resource in planned[side]:
+            checkpoint()
+            stored = endpoint.get_resource(resource["resourceType"], resource["id"])
+            if resource["resourceType"] == "Observation":
+                if (stored.get("subject") or {}).get("reference") != resource["subject"]["reference"]:
+                    raise LaunchError(f"{side} Observation/{resource['id']} does not hold the subject it was given")
+            elif names(stored) != names(resource):
+                raise LaunchError(f"{side} Patient/{resource['id']} does not hold the names it was given")
 
 
 def guarded(problems: list[str], label: str, action, *args) -> None:
@@ -626,15 +655,15 @@ def launch(stack: contextlib.ExitStack, prereq: Prerequisites, verify_only: bool
     deadline = time.monotonic() + STARTUP_BUDGET_SECONDS
     east = await_ready(children[0], prereq.curl, "/tenant/1", deadline)
     west = await_ready(children[1], prereq.curl, "", deadline)
-    log("both shards are serving R4 metadata; loading the collision corpus")
+    log("both shards are serving R4 metadata; loading the collision corpus and the reference supplement")
 
-    east_resources, west_resources = collision_corpus(east.base)
+    east_resources, west_resources = seed_corpus(east.base, west.base)
     for endpoint, resources in ((east, east_resources), (west, west_resources)):
         for resource in resources:
             checkpoint()
             endpoint.put(resource)
     checkpoint()
-    verify(east, west)
+    verify(east, west, {"east": east_resources, "west": west_resources})
     checkpoint()  # a press during final verification must exit 130 before any endpoint is advertised
 
     if verify_only:
@@ -694,7 +723,8 @@ def main(argv: list[str]) -> int:
     for problem in problems:
         log(problem)
     if args.verify and status == 0 and not problems:
-        log("verified: Eli on east, Gus on west, cross-shard reference resolves; cleanup complete")
+        log("verified: Eli on east, Gus on west, cross-shard reference resolves, every seeded resource reads back; "
+            "cleanup complete")
         print(json.dumps({"verified": True}), flush=True)
     return status if not problems else (status or 3)
 

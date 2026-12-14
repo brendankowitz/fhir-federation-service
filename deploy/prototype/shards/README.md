@@ -1,8 +1,9 @@
 # Native prototype shards
 
 One foreground command starts two **stock, unmodified** FHIR R4 servers natively on Windows, loads the
-committed collision corpus (`test/fixtures/federation-oracle/seeds/collision/{east,west}.json`) and prints
-their real base URLs:
+committed collision corpus (`test/fixtures/federation-oracle/seeds/collision/{east,west}.json`) and then the
+reference supplement (`test/fixtures/federation-oracle/seeds/reference/{east,west}.json`, see
+[Reference supplement](#reference-supplement)), and prints their real base URLs:
 
 | Shard | Server                          | Database                                              |
 |-------|---------------------------------|-------------------------------------------------------|
@@ -34,7 +35,7 @@ deployment, and it makes **no statement about any container image**.
     the launcher.
 
 Before it creates anything the launcher checks: Windows, `dotnet.exe`, `sqlcmd`, `SqlLocalDB`, `curl.exe`,
-the committed corpus files, that both `.dll`s are built hosts whose runtimes are installed, and (read-only, in
+the committed corpus and supplement files, that both `.dll`s are built hosts whose runtimes are installed, and (read-only, in
 `master`) that `lpc:localhost` answers, is a Developer edition and accepts `declare @probe vector(1536);`. A failure
 there, including an instance without vector support, exits `2` with a bounded `prerequisite: …`
 message on stderr, having started and created nothing.
@@ -71,7 +72,9 @@ launcher's console, so a press cannot cut them off before the launcher can estab
 
 If interrupted during the final verification, the launcher exits `130` without advertising endpoints.
 
-`--verify` runs the identical launch, seed and live reads, then stops and cleans up. It prints
+`--verify` runs the identical launch, seed and live reads, then stops and cleans up. The live reads check Eli on
+east and Gus on west, that west's `obs-dup-xref` resolves to east's `Patient/dup`, and that every seeded resource reads
+back from its shard: each Patient with its names and each Observation with exactly the subject spelling it was given. It prints
 `{"verified": true}` only after cleanup has finished without a problem; if any resource could not be removed
 it prints nothing on stdout and exits `3`.
 
@@ -98,12 +101,47 @@ been run for your user). In Windows PowerShell `curl` is an alias for `Invoke-We
 curl.exe --noproxy "*" <east>/Patient/dup                 # east: Eli
 curl.exe --noproxy "*" <west>/Patient/dup                 # west: Gus, same id, different resource
 curl.exe --noproxy "*" <west>/Observation/obs-dup-xref    # subject -> <east>/Patient/dup
+curl.exe --noproxy "*" <east>/Observation/ref-dup-west    # subject -> <west>/Patient/dup
 curl.exe --noproxy "*" <east>/metadata                    # R4 CapabilityStatement
 ```
 
-The west `obs-dup-xref` subject is the only value rewritten from the committed corpus: its reserved
-placeholder base `https://fhir-east.example.org/` becomes the real east base. Nothing else is altered, and
-any other placeholder host fails the launch.
+Only subject references under a reserved placeholder base are rewritten, in both corpora: `https://fhir-east.example.org/`
+becomes the real east base and `https://fhir-west.example.org/` the real west base (for example west's `obs-dup-xref`
+and east's `ref-dup-west`). Nothing else is altered. Any other `example.org` host, or a placeholder anywhere but at the
+start of a subject reference, fails the launch, as does a resource that both corpora define for the same shard.
+
+## Reference supplement
+
+The supplement exists so that the stock prototype catalog (`Federation:Backend:Mode=PrototypeCatalog`) can certify the
+`Observation.subject:Patient` reference paths it serves, `_revinclude=Observation:subject` and the distributed forward
+chain (`Observation?subject:Patient.name=…`), against these two shards. The collision corpus alone stores only a relative
+reference to `Patient/dup` on each shard and west's absolute one to east's, so the catalog keeps the Patient view and logs
+the witness set as missing `own-absolute`. The rule is described in [Status](../../../docs/site/status.md).
+
+With two shards the rule needs, on each shard, three Patient ids that are each referenced under both bases, in every
+spelling a lookup for that base must match: a relative `Patient/<id>` reference and the shard's own absolute URL for its
+own base, and the other shard's exact unversioned absolute URL for the other. One of the ids is the shared Orchid
+(`Patient/dup`), which is the witness the forward-chain probe searches for by name; each shard also needs a Patient whose
+names are clearly unrelated to Orchid (ASCII, sharing no prefix with it either way). The supplement adds:
+
+| Resource | Shard | Purpose |
+|----------|-------|---------|
+| `Patient/ref-a` (Birch; Ada on east, Cal on west) | both | second id; the same id on both shards, so each is the other's same-id control; a name control |
+| `Patient/ref-b` (Maple; Bea on east, Dot on west) | both | third id, as `ref-a` |
+| `Observation/ref-dup-own` | both | `Patient/dup` by the shard's own absolute URL (`obs-dup` is the relative one) |
+| `Observation/ref-dup-west` | east | west's `Patient/dup` by west's absolute URL (west's `obs-dup-xref` is the east one) |
+| `Observation/ref-a-rel`, `ref-a-own`, `ref-b-rel`, `ref-b-own` | both | `ref-a` and `ref-b` by relative and own absolute reference |
+| `Observation/ref-a-west`, `ref-b-west` | east | `ref-a` and `ref-b` under west's base |
+| `Observation/ref-a-east`, `ref-b-east` | west | `ref-a` and `ref-b` under east's base |
+
+No Orchid is added: each shard's `Patient/dup` stays its only `name=Orchid` match, so the name walkthrough still has
+exactly two matches. Each shard holds 4 Patients and 9 Observations, far within the 64-row inventories the certification
+reads. Every Observation has `status` and the oracle `code`, like the collision corpus.
+
+The integration test `CommittedReferenceSeedTests` loads both committed corpora, rewritten the same way, into scripted
+owners behind the stock catalog host and checks that admission certifies the reference paths; that proves the files meet
+the rule, not how a native engine answers them. The opt-in `NativePrototypeReferencePathTests` runs the same requests
+against these shards (`FED_NATIVE_EAST_BASE` and `FED_NATIVE_WEST_BASE` set to the printed bases).
 
 ## Intentional constraints
 
@@ -151,9 +189,10 @@ instance at `lpc:localhost` that your login may create and drop databases on, `S
 version 15.0 instance) and `sqlcmd` on `PATH`, and the built artifacts above. They create and remove real
 `FedProto…` LocalDB instances and `FedProtoWest_…` catalogs and read the real inventory before and after, so run
 them only on a machine where that is acceptable. The acceptance tests use an independent `curl` witness to read
-the shards. On each pinned build they also check exact Patient matches for `_id` and `given` separately and
+the shards. On each pinned build they also check exact Patient matches for `_id`, `given` and `name` separately and
 in combination: a matching pair returns the expected Patient, and a pair whose filters match different
-Patients returns none. This is a check on the synthetic corpus, not a probe on tenant data.
+Patients returns none. They read every supplement resource back with its exact subject spelling. This is a check on the
+synthetic corpus, not a probe on tenant data.
 The tests also check teardown against canary LocalDB instances and Developer catalogs. On timeout, the test
 harness asks its launcher to stop and gives it up to 750 seconds
 to finish in-flight work and clean up before force-stopping it. A forced stop fails the test and reports that
