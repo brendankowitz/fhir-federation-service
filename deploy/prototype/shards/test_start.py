@@ -545,11 +545,12 @@ class ReadmeTests(unittest.TestCase):
     def test_windows_powershell_examples_call_curl_exe_not_the_invoke_webrequest_alias(self):
         lines = (HERE / "README.md").read_text(encoding="utf-8").splitlines()
         self.assertEqual([], [line for line in lines if re.match(r"\s*curl\s", line)])
-        self.assertEqual(4, len([line for line in lines if line.startswith("curl.exe --noproxy ")]))
+        self.assertEqual(5, len([line for line in lines if line.startswith("curl.exe --noproxy ")]))
 
     def test_the_default_and_opted_in_test_runs_are_documented(self):
         text = (HERE / "README.md").read_text(encoding="utf-8")
-        for phrase in ("no SQL or data access", "touches real SQL", "FED_PROTO_DOTNET", "lpc:localhost", "SqlLocalDB", "sqlcmd"):
+        for phrase in ("no SQL or data access", "touches real SQL", "FED_PROTO_DOTNET", "lpc:localhost", "SqlLocalDB", "sqlcmd",
+                       "seeds/reference", "https://fhir-west.example.org/", "`_id`, `given` and `name`"):
             self.assertIn(phrase, text)
 
 
@@ -609,7 +610,7 @@ class FlowTests(unittest.TestCase):
                     ("ignixa_command", mock.Mock(return_value=([], {}))),
                     ("microsoft_command", mock.Mock(return_value=([], {}))),
                     ("start_child", child), ("await_ready", ready),
-                    ("collision_corpus", mock.Mock(return_value=([], []))), ("verify", verify or mock.Mock()),
+                    ("seed_corpus", mock.Mock(return_value=([], []))), ("verify", verify or mock.Mock()),
                     ("remove_tree", lambda path: (real_remove(path), events.append("remove workdir")))):
                 patches.enter_context(mock.patch.object(start, target, replacement))
             if sleep:
@@ -690,7 +691,7 @@ class FlowTests(unittest.TestCase):
             for flags in ((), ("--verify",)):
                 with self.subTest(signal=sig.name, flags=flags):
                     self.events.clear()
-                    status, out, err = self.run_main(*flags, verify=lambda east, west: signal.raise_signal(sig),
+                    status, out, err = self.run_main(*flags, verify=lambda east, west, planned: signal.raise_signal(sig),
                                                      sleep=lambda seconds: self.fail("the run loop must not be reached"))
                     self.assertEqual(130, status, err)
                     self.assertEqual("", out, "no endpoint and no verified line after an interrupt")
@@ -1340,22 +1341,260 @@ class LauncherTeardownTests(unittest.TestCase):
 
 
 class SeedingTests(unittest.TestCase):
-    """The pure parts of seeding: what is loaded, in what order, and the single rewrite."""
+    """The pure parts of seeding: what is loaded, in what order, and the placeholder rewrite."""
 
-    def test_only_the_synthetic_canonical_reference_changes_and_patients_load_first(self):
+    EAST_BASE = "https://localhost:1234/tenant/1"
+    WEST_BASE = "https://localhost:5678"
+
+    def setUp(self):
         import start
-        corpus = Path(start.__file__).resolve().parents[3] / "test" / "fixtures" / "federation-oracle" / "seeds" / "collision"
-        east_base = "https://localhost:1234/tenant/1"
-        planned = dict(zip(("east", "west"), start.collision_corpus(east_base)))
+        self.start = start
+
+    def committed(self, corpus, side):
+        return json.loads((self.start.SEEDS_DIR / corpus / f"{side}.json").read_text(encoding="utf-8"))
+
+    def planned(self):
+        return dict(zip(("east", "west"), self.start.seed_corpus(self.EAST_BASE, self.WEST_BASE)))
+
+    def test_only_placeholder_references_change_and_patients_load_first(self):
+        bases = {"https://fhir-east.example.org/": self.EAST_BASE + "/", "https://fhir-west.example.org/": self.WEST_BASE + "/"}
+        planned = self.planned()
         for side in ("east", "west"):
-            expected = json.loads((corpus / f"{side}.json").read_text(encoding="utf-8"))
+            expected = self.committed("collision", side) + self.committed("reference", side)
             for resource in expected:
-                if resource["id"] == "obs-dup-xref":  # the one known synthetic canonical reference
-                    resource["subject"]["reference"] = east_base + "/Patient/dup"
+                reference = resource.get("subject", {}).get("reference", "")
+                for placeholder, base in bases.items():
+                    if reference.startswith(placeholder):
+                        resource["subject"]["reference"] = base + reference[len(placeholder):]
             kinds = [r["resourceType"] for r in planned[side]]
             self.assertEqual(sorted(kinds, key=lambda kind: kind != "Patient"), kinds, "Patients must precede Observations")
             key = lambda r: (r["resourceType"], r["id"])
             self.assertEqual(sorted(expected, key=key), sorted(planned[side], key=key))
+
+    def test_the_supplement_loads_after_the_collision_corpus(self):
+        planned = self.planned()
+        for side in ("east", "west"):
+            collision = [r["id"] for r in self.committed("collision", side)]
+            reference = [r["id"] for r in self.committed("reference", side)]
+            for kind in ("Patient", "Observation"):
+                ids = [r["id"] for r in planned[side] if r["resourceType"] == kind]
+                self.assertEqual([i for i in collision if i in ids] + [i for i in reference if i in ids], ids)
+
+    def test_each_placeholder_base_becomes_its_own_shards_real_base(self):
+        planned = {side: {(r["resourceType"], r["id"]): r for r in resources} for side, resources in self.planned().items()}
+        subject = lambda side, id_: planned[side][("Observation", id_)]["subject"]["reference"]
+        self.assertEqual(self.EAST_BASE + "/Patient/dup", subject("west", "obs-dup-xref"))
+        self.assertEqual(self.EAST_BASE + "/Patient/dup", subject("east", "ref-dup-own"))
+        self.assertEqual(self.WEST_BASE + "/Patient/dup", subject("east", "ref-dup-west"))
+        self.assertEqual(self.WEST_BASE + "/Patient/dup", subject("west", "ref-dup-own"))
+        self.assertEqual("Patient/dup", subject("east", "obs-dup"))
+        for resources in planned.values():
+            self.assertNotIn("example.org/", json.dumps(list(resources.values())).replace(self.start.ORACLE_CODE_SYSTEM, ""))
+
+    def test_the_supplement_meets_the_reference_witness_rule_for_two_shards(self):
+        """Three ids, the shared Orchid one included, each stored on every shard relative, own-absolute and under the
+        other shard's base, within the 64-row inventories; the two Orchids stay the only Orchids, and each shard holds a
+        Patient with a clearly unrelated ASCII name."""
+        planned = self.planned()
+        bases = {"east": self.EAST_BASE, "west": self.WEST_BASE}
+        for side, other in (("east", "west"), ("west", "east")):
+            patients = [r for r in planned[side] if r["resourceType"] == "Patient"]
+            subjects = {r["subject"]["reference"] for r in planned[side] if r["resourceType"] == "Observation"}
+            self.assertLessEqual(len(patients), 64)
+            self.assertLessEqual(len(planned[side]) - len(patients), 64)
+            self.assertEqual(["dup"], [p["id"] for p in patients if p["name"][0]["family"] == "Orchid"])
+            self.assertTrue(any(p["name"][0]["family"].isascii() and not p["name"][0]["family"].upper().startswith("O")
+                                for p in patients), "a clearly unrelated ASCII name")
+            for id_ in ("dup", "ref-a", "ref-b"):
+                with self.subTest(shard=side, id=id_):
+                    self.assertIn(f"Patient/{id_}", subjects)
+                    self.assertIn(f"{bases[side]}/Patient/{id_}", subjects)
+                    self.assertIn(f"{bases[other]}/Patient/{id_}", subjects)
+                    self.assertIn(id_, [p["id"] for p in patients])
+
+    def corpora(self, folder, **sides):
+        """Writes a collision and a reference corpus per side into folder, defaulting to an empty corpus."""
+        for corpus in ("collision", "reference"):
+            (folder / corpus).mkdir()
+            for side in ("east", "west"):
+                resources = sides.get(f"{corpus}_{side}", [])
+                (folder / corpus / f"{side}.json").write_text(json.dumps(resources), encoding="utf-8")
+
+    def load(self, **sides):
+        with tempfile.TemporaryDirectory() as folder:
+            self.corpora(Path(folder), **sides)
+            with mock.patch.object(self.start, "SEEDS_DIR", Path(folder)):
+                return self.start.seed_corpus(self.EAST_BASE, self.WEST_BASE)
+
+    def observation(self, reference, **extra):
+        return {"resourceType": "Observation", "id": "o", "status": "final", "subject": {"reference": reference}, **extra}
+
+    def launch(self, **sides):
+        """Runs main --verify over corpora written from sides, with every resource replaced by a recorder and real
+        seeding; returns the exit status, stderr and every PUT attempted, in order."""
+        start, puts = self.start, []
+
+        @contextlib.contextmanager
+        def held(*_):
+            yield "held"
+
+        class Shard:
+            def __init__(self, base):
+                self.base = base
+
+            def put(self, resource):
+                puts.append((self.base, resource["resourceType"], resource["id"]))
+
+        child = lambda label, *_: types.SimpleNamespace(
+            label=label, process=types.SimpleNamespace(poll=lambda: None, returncode=None), stop=lambda: None)
+        ready = lambda child, curl, suffix, deadline: Shard(self.EAST_BASE if suffix else self.WEST_BASE)
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, preserved_signals(), contextlib.ExitStack() as patches:
+            self.corpora(Path(folder), **sides)
+            prerequisites = start.Prerequisites(Path("dotnet.exe"), Path("i.dll"), Path("m.dll"), Path("curl.exe"))
+            for target, replacement in (
+                    ("SEEDS_DIR", Path(folder)), ("check_prerequisites", mock.Mock(return_value=prerequisites)),
+                    ("private_localdb", held), ("west_catalog", held),
+                    ("ignixa_command", mock.Mock(return_value=([], {}))), ("microsoft_command", mock.Mock(return_value=([], {}))),
+                    ("start_child", child), ("await_ready", ready), ("verify", mock.Mock())):
+                patches.enter_context(mock.patch.object(start, target, replacement))
+            patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            patches.enter_context(contextlib.redirect_stderr(err))
+            status = start.main(["--verify", "--dotnet", "d", "--ignixa-dll", "i", "--microsoft-dll", "m"])
+        return status, err.getvalue(), puts
+
+    def test_a_reference_outside_the_seed_grammar_is_refused_before_any_put(self):
+        """A seed reference must be Patient/<id> or a placeholder base followed by Patient/<id>, exactly; anything else,
+        in a subject or in any other reference field, stops the launch before anything is written."""
+        legal = [{"resourceType": "Patient", "id": "p", "name": [{"family": "Birch"}]}]
+        for resource in (
+                self.observation("https://fhir.contoso.com/Patient/x"),
+                self.observation("urn:uuid:9f0c0e0e-6c2b-4d4a-9a59-2f3c4b5d6e7f"),
+                self.observation("Patient/../x"),
+                self.observation("Patient/."),
+                self.observation("Group/x"),
+                self.observation("https://fhir-east.example.org/Patient/x/_history/1"),
+                self.observation("https://fhir-east.example.org//Patient/x"),
+                self.observation("http://fhir-east.example.org/Patient/x"),
+                self.observation("Patient/" + "x" * 65),
+                self.observation("Patient/x?_format=json"),
+                self.observation("Patient/x", performer=[{"reference": "Practitioner/x"}]),
+                self.observation("Patient/x", performer=[{"reference": "https://fhir-east.example.org/Patient/x"}]),
+                self.observation("Patient/x", hasMember=[{"reference": "https://fhir.contoso.com/Observation/y"}]),
+                self.observation("Patient/x", subject={"reference": 42}),
+                {"resourceType": "Observation", "id": "o", "status": "final", "subject": {"display": "x"}, "focus": [{"reference": "#x"}]}):
+            with self.subTest(resource=resource):
+                status, err, puts = self.launch(reference_east=legal + [resource])
+                self.assertEqual(1, status, err)
+                self.assertEqual([], puts, "nothing may be written before every seed reference is checked")
+                self.assertIn("Observation/o", err)
+
+    def test_a_later_invalid_west_reference_stops_the_load_before_any_east_rewrite(self):
+        """Every corpus of both shards is validated before anything is rewritten: a rewritable east subject is left as
+        committed, and nothing is written, when a nested west reference is outside the grammar."""
+        east = [self.observation("https://fhir-east.example.org/Patient/p")]
+        west = [self.observation("Patient/p", hasMember=[{"reference": "https://fhir.contoso.com/Observation/y"}])]
+        rewrite = mock.Mock(wraps=self.start.rewrite_subject)
+        with mock.patch.object(self.start, "rewrite_subject", rewrite):
+            status, err, puts = self.launch(reference_east=east, reference_west=west)
+        self.assertEqual(1, status, err)
+        self.assertIn("west Observation/o", err)
+        self.assertEqual([], puts)
+        self.assertEqual([], rewrite.call_args_list, "no subject may be rewritten before every corpus is validated")
+    def test_references_in_the_seed_grammar_are_written(self):
+        """The control for the refusals above: the same harness writes legal seeds, Patients first, on both shards."""
+        legal = [{"resourceType": "Patient", "id": "p", "name": [{"family": "Birch"}]},
+                 self.observation("Patient/p"),
+                 dict(self.observation("https://fhir-east.example.org/Patient/p"), id="o2"),
+                 dict(self.observation("https://fhir-west.example.org/Patient/a-b.c"), id="o3")]
+        status, err, puts = self.launch(reference_east=legal, reference_west=legal)
+        self.assertEqual(0, status, err)
+        self.assertEqual(8, len(puts))
+        self.assertEqual(("Patient", "p"), puts[0][1:])
+    def test_another_placeholder_host_fails_the_load(self):
+        for reference in ("https://fhir-north.example.org/Patient/dup", "https://example.org/Patient/dup",
+                          "https://localhost/Patient/https://fhir-east.example.org/"):
+            with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
+                self.load(reference_east=[self.observation(reference)])
+
+    def test_a_reserved_host_with_a_port_or_in_another_case_fails_the_load(self):
+        for reference in ("https://fhir-north.example.org:443/Patient/dup", "https://fhir-east.example.org:443/Patient/dup",
+                          "https://FHIR-NORTH.EXAMPLE.ORG/Patient/dup", "HTTPS://FHIR-EAST.EXAMPLE.ORG/Patient/dup",
+                          "https://user@fhir-north.example.org/Patient/dup", "https://fhir-north.example.org./Patient/dup",
+                          "fhir-north.example.org/Patient/dup", "https://shard.test/Patient/dup", "https://shard.invalid/Patient/dup"):
+            with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
+                self.load(reference_east=[self.observation(reference)])
+
+    def test_an_encoded_or_noncanonical_authority_fails_the_load(self):
+        """Percent-encoded or fullwidth dots, IDNA labels, non-ASCII or backslashes in a URL authority could hide a
+        reserved host from a plain hostname check; the load refuses every such authority, and also checks the host
+        percent-decoded, normalized, lowercased and without a trailing dot."""
+        for reference in ("https://fhir-east%2Eexample%2Eorg/Patient/dup", "https://fhir-north%2eexample%2eorg/Patient/dup",
+                          "https://fhir-east%2Eexample.org/Patient/dup", "https://fhir-east\uff0eexample\uff0eorg/Patient/dup",
+                          "https://fhir-east\u3002example\u3002org/Patient/dup", "https://xn--80ak6aa92e.com/Patient/dup",
+                          "https://shard\u00e9.com/Patient/dup", "https://shard\\host/Patient/dup",
+                          "https://localhost%3A1234/Patient/dup", "fhir-east%2Eexample%2Eorg/Patient/dup",
+                          "https://fhir-east\uff61example\uff61org/Patient/dup", "fhir-east\u3002example\u3002org/Patient/dup",
+                          "fhir-east\uff61example\uff61org/Patient/dup", "fhir-east\uff0eexample\uff0eorg/Patient/dup",
+                          "fhir-north\u3002EXAMPLE\uff61org"):
+            with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
+                self.load(reference_east=[self.observation(reference)])
+    def test_the_code_system_is_allowed_only_as_a_coding_system(self):
+        oracle = "https://example.org/fhir/CodeSystem/oracle"
+        coding = {"code": {"coding": [{"system": oracle, "code": "oracle-code"}]}}
+        self.load(reference_east=[self.observation("Patient/dup", **coding)])
+        for resource in (
+                self.observation(oracle + "/Patient/dup", **coding),
+                self.observation("https://example.org/fhir/CodeSystem/Patient/dup"),
+                self.observation("Patient/dup", identifier=[{"system": oracle, "value": "x"}]),
+                self.observation("Patient/dup", code={"coding": [{"system": oracle + "/https://fhir-north.example.org/x"}]}),
+                self.observation("Patient/dup", code={"coding": [{"system": "https://example.org/fhir/CodeSystem/other"}]})):
+            with self.subTest(resource=resource), self.assertRaises(self.start.LaunchError):
+                self.load(reference_east=[resource])
+
+    def test_a_placeholder_outside_a_subject_reference_fails_the_load(self):
+        with self.assertRaises(self.start.LaunchError):
+            self.load(reference_west=[self.observation("Patient/dup", note=[{"text": "https://fhir-east.example.org/x"}])])
+
+    def test_a_resource_both_corpora_define_for_one_shard_fails_the_load(self):
+        with self.assertRaises(self.start.LaunchError) as raised:
+            self.load(collision_east=[self.observation("Patient/dup")], reference_east=[self.observation("Patient/dup")])
+        self.assertIn("Observation/o", str(raised.exception))
+        self.load(collision_east=[self.observation("Patient/dup")], reference_west=[self.observation("Patient/dup")])
+
+    def test_a_missing_supplement_file_is_a_prerequisite_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.corpora(Path(folder))
+            (Path(folder) / "reference" / "west.json").unlink()
+            with mock.patch.object(self.start, "SEEDS_DIR", Path(folder)):
+                with self.assertRaises(self.start.PrerequisiteError) as raised:
+                    self.start.require_corpora()
+        self.assertIn("reference/west.json", str(raised.exception))
+
+    def test_verify_reads_back_every_seeded_resource_with_its_exact_subject(self):
+        planned = self.planned()
+
+        class Shard:
+            def __init__(self, base, resources):
+                self.base, self.stored = base, {(r["resourceType"], r["id"]): json.loads(json.dumps(r)) for r in resources}
+
+            def get_resource(self, resource_type, resource_id, *, url=None):
+                return self.stored[(resource_type, resource_id)]
+
+        east, west = Shard(self.EAST_BASE, planned["east"]), Shard(self.WEST_BASE, planned["west"])
+        self.start.verify(east, west, planned)
+        for side, shard, key, change in (
+                ("east", east, ("Observation", "ref-dup-own"), lambda r: r["subject"].update(reference="Patient/dup")),
+                ("west", west, ("Observation", "ref-a-east"), lambda r: r["subject"].update(
+                    reference=self.EAST_BASE + "/Patient/ref-a/_history/1")),
+                ("west", west, ("Patient", "ref-b"), lambda r: r["name"][0].update(family="Maples"))):
+            with self.subTest(side=side, resource=key):
+                saved = json.loads(json.dumps(shard.stored[key]))
+                change(shard.stored[key])
+                with self.assertRaises(self.start.LaunchError) as raised:
+                    self.start.verify(east, west, planned)
+                self.assertIn(f"{side} {key[0]}/{key[1]}", str(raised.exception))
+                shard.stored[key] = saved
 
     def test_children_do_not_inherit_host_overrides_credentials_or_proxies(self):
         import start
@@ -1519,7 +1758,12 @@ class NativeAcceptanceTests(unittest.TestCase):
                 (f"given={local_given}", ["dup"]),
                 (f"given={other_given}", [side + "-only"]),
                 (f"_id=dup&given={local_given}", ["dup"]),
-                (f"_id=dup&given={other_given}", [])):
+                (f"_id=dup&given={other_given}", []),
+                ("name=Orchid", ["dup"]),
+                ("name=Cedar", [side + "-only"]),
+                ("name=Birch", ["ref-a"]),
+                ("_id=dup&name=Orchid", ["dup"]),
+                ("_id=dup&name=Cedar", [])):
             with self.subTest(shard=side, filters=filters):
                 status, page = curl(f"{base}/Patient?{filters}&_count=1", strict=True)
                 self.assertEqual(200, status)
@@ -1529,6 +1773,25 @@ class NativeAcceptanceTests(unittest.TestCase):
                 self.assertEqual([("match", "Patient", id_) for id_ in expected],
                                  [(entry["search"]["mode"], entry["resource"]["resourceType"], entry["resource"]["id"])
                                   for entry in page.get("entry", [])])
+
+    def assert_reference_supplement(self, east, west):
+        """Every supplement resource reads back from its own shard: each Patient with its names, each Observation with
+        exactly the committed subject spelling, the reserved placeholder bases rewritten to the real bases."""
+        bases = {"https://fhir-east.example.org/": east + "/", "https://fhir-west.example.org/": west + "/"}
+        supplement = HERE.parents[2] / "test" / "fixtures" / "federation-oracle" / "seeds" / "reference"
+        for side, base in (("east", east), ("west", west)):
+            for resource in json.loads((supplement / f"{side}.json").read_text(encoding="utf-8")):
+                with self.subTest(shard=side, resource=resource["id"]):
+                    stored = read_ok(f"{base}/{resource['resourceType']}/{resource['id']}")
+                    if resource["resourceType"] == "Patient":
+                        self.assertEqual(resource["name"][0]["family"], stored["name"][0]["family"])
+                        self.assertEqual(resource["name"][0]["given"], stored["name"][0]["given"])
+                        continue
+                    reference = resource["subject"]["reference"]
+                    for placeholder, real in bases.items():
+                        if reference.startswith(placeholder):
+                            reference = real + reference[len(placeholder):]
+                    self.assertEqual(reference, stored["subject"]["reference"])
 
     def test_run_mode_serves_the_collision_corpus_and_cleans_up_on_interrupt(self):
         instances, databases = localdb_instances(), developer_databases()
@@ -1564,6 +1827,7 @@ class NativeAcceptanceTests(unittest.TestCase):
             self.assertEqual(("Patient", "dup", ["Eli"]),
                              (target["resourceType"], target["id"], target["name"][0]["given"]))
             self.assertEqual("Patient/dup", read_ok(west + "/Observation/obs-dup")["subject"]["reference"])
+            self.assert_reference_supplement(east, west)
 
             self.assertEqual(0, run.interrupt(), run.stderr()[-500:])
             self.assertEqual("", run.proc.stdout.read(), "nothing more may be written to stdout")
