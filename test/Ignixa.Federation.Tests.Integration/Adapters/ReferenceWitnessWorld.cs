@@ -19,9 +19,10 @@ namespace Ignixa.Federation.Tests.Integration.Adapters;
 /// one requires, and an unknown parameter is refused with 400 as strict handling does.
 /// </para>
 /// <para>
-/// <see cref="Seed"/> stores the witness set: a Patient id both owners hold, and on each owner one Observation for each stored
-/// spelling (relative, own absolute, the other owner's absolute) plus an unrelated control. Each <see cref="WitnessOwner"/>
-/// carries the switches that break one behavior at a time.
+/// <see cref="Seed"/> stores the witness set: a Patient id both owners hold, five Patients on each owner (enough for a
+/// four-arm Patient <c>_id</c> list and one it leaves out), and on each owner one Observation for each stored spelling
+/// (relative, own absolute, the other owner's absolute) plus an unrelated control, each Observation with a code of its own.
+/// Each <see cref="WitnessOwner"/> carries the switches that break one behavior at a time.
 /// </para>
 /// </remarks>
 internal sealed class ReferenceWitnessWorld
@@ -76,6 +77,13 @@ internal sealed class ReferenceWitnessWorld
         ("Observation inventory page exceeds _count", "Inventory", "west", "none"),
         ("Observation inventory continuation is not a searchset", "Inventory", "west", "none"),
         ("undecodable stored subject", "Inventory", "east", "none"),
+        ("token OR drops the first arm", "TokenAlternatives", "west", "east"),
+        ("token OR drops the second arm", "TokenAlternatives", "west", "east"),
+        ("token OR drops the third arm", "TokenAlternatives", "west", "east"),
+        ("token OR drops only the fourth arm", "TokenAlternatives", "west", "east"),
+        ("token OR honours one arm", "TokenAlternatives", "west", "east"),
+        ("token OR honours two arms", "TokenAlternatives", "west", "east"),
+        ("reverse-chain sub-query floods its source rows", "ReverseChain", "east", "west"),
     ];
 
     /// <summary>The standard witness set on both owners.</summary>
@@ -85,9 +93,13 @@ internal sealed class ReferenceWitnessWorld
         East.AddPatient(SharedId, sharedFamily, "Ana");
         East.AddPatient("ep2", "Birch", "Cy");
         East.AddPatient("ep3", "Cedar", "Di");
+        East.AddPatient("ep4", "Fir", "Gil");
+        East.AddPatient("ep5", "Gum", "Hal");
         West.AddPatient(SharedId, sharedFamily, "Bo");
         West.AddPatient("wp2", "Dune", "Ed");
         West.AddPatient("wp3", "Elm", "Fay");
+        West.AddPatient("wp4", "Hazel", "Ike");
+        West.AddPatient("wp5", "Ivy", "Jo");
         SeedObservations(East, West, "e");
         SeedObservations(West, East, "w");
         return this;
@@ -182,6 +194,28 @@ internal sealed class ReferenceWitnessWorld
                 break;
             case "undecodable stored subject":
                 East.Observations.Add(new StoredObservation("e-bad", null, ["c-e-bad"], "2026-01-01T00:00:59Z") { RawSubject = "\"\\uD800\"" });
+                break;
+            case "token OR drops the first arm":
+                West.DropsTokenArm = 1;
+                break;
+            case "token OR drops the second arm":
+                West.DropsTokenArm = 2;
+                break;
+            case "token OR drops the third arm":
+                West.DropsTokenArm = 3;
+                break;
+            case "token OR drops only the fourth arm":
+                West.DropsTokenArm = 4;
+                break;
+            case "token OR honours one arm":
+                West.HonoursTokenArms = 1;
+                break;
+            case "token OR honours two arms":
+                West.HonoursTokenArms = 2;
+                break;
+            case "reverse-chain sub-query floods its source rows":
+                // East's reverse-chain terminal is e-for, within the bound; west's answer to it passes the source-row limit.
+                West.FloodsIdSearchFor = "e-for";
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(mutation), mutation, "Unknown mutation.");
@@ -363,10 +397,23 @@ internal sealed class WitnessOwner
     public bool FirstProjectedPatientSearchAddsAPatient { get; set; }
 
     /// <summary>
-    /// Gets or sets whether a token OR list (<c>_id</c> or <c>code</c>) of three or more alternatives is answered for its first
-    /// two only; shorter lists are exact.
+    /// Gets or sets the 1-based position of the arm a token OR list (<c>_id</c> or <c>code</c>, two or more alternatives) loses:
+    /// a list long enough to have it is answered without it, shorter lists and single values are exact. <see langword="null"/>
+    /// drops none.
     /// </summary>
-    public bool DropsThirdTokenArm { get; set; }
+    public int? DropsTokenArm { get; set; }
+
+    /// <summary>
+    /// Gets or sets how many leading arms of a token OR list (<c>_id</c> or <c>code</c>) are answered; the rest are ignored.
+    /// <see langword="null"/> answers every arm.
+    /// </summary>
+    public int? HonoursTokenArms { get; set; }
+
+    /// <summary>
+    /// Gets or sets an Observation id whose single-value <c>_id</c> search also returns 70 unstored rows, more than a reverse
+    /// chain's source-row limit, as the reverse-chain sub-query for it does; <see langword="null"/> floods none.
+    /// </summary>
+    public string? FloodsIdSearchFor { get; set; }
 
     /// <summary>
     /// Gets or sets whether an unfiltered, unsorted Patient search (the reference inventory) returns only the shared Patient,
@@ -646,6 +693,10 @@ internal sealed class WitnessOwner
             }
 
             rows = [.. (sorted ? observations.OrderBy(o => o.LastUpdated, StringComparer.Ordinal) : observations).Select(o => o.Json(reformat))];
+            if (FloodsIdSearchFor is { } flooded && filters is [("_id", string single)] && single == flooded)
+            {
+                rows.AddRange(Enumerable.Range(0, 70).Select(i => $$"""{"resourceType":"Observation","id":"flood-{{i}}","status":"final"}"""));
+            }
         }
 
         if (pageSize == 0)
@@ -718,9 +769,17 @@ internal sealed class WitnessOwner
         };
     }
 
-    // The token alternatives this store answers: the first two of three or more when it drops the third arm.
-    private List<string> TokenArms(string key, List<string> alternatives) =>
-        DropsThirdTokenArm && key is "_id" or "code" && alternatives.Count >= 3 ? alternatives[..2] : alternatives;
+    // The token alternatives this store answers: without its dropped arm, and only its honoured leading arms.
+    private List<string> TokenArms(string key, List<string> alternatives)
+    {
+        if (key is not ("_id" or "code") || alternatives.Count < 2)
+        {
+            return alternatives;
+        }
+
+        List<string> answered = DropsTokenArm is { } arm && alternatives.Count >= arm ? [.. alternatives.Where((_, i) => i != arm - 1)] : alternatives;
+        return HonoursTokenArms is { } honoured ? [.. answered.Take(honoured)] : answered;
+    }
 
     // The Patient id a stored or searched reference names, whatever its base.
     private static string? IdOf(string? reference) =>

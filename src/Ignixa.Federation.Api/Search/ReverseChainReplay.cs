@@ -7,7 +7,10 @@ using Ignixa.Federation.Core.Shards;
 
 namespace Ignixa.Federation.Api.Search;
 
-/// <summary>Reconstructs frozen reverse-chain owner requests and checks current transport fit without consulting a shard.</summary>
+/// <summary>
+/// Reconstructs frozen reverse-chain owner requests and checks current transport fit and token bounds without consulting a
+/// shard; a saved request the current view no longer admits is not rebuilt, so its continuation returns 410 Gone.
+/// </summary>
 internal static class ReverseChainReplay
 {
     public static bool TryRebuild(ShardRegistry registry, QueryPlan plan, UnsortedContinuationSnapshot snapshot, int maxKeys,
@@ -41,7 +44,9 @@ internal static class ReverseChainReplay
                 if (ownerIds is null)
                 {
                     string[] ids = decoded.Split(',');
+                    // A saved list longer than the owner's current token bound is not rebuilt: the client repeats the search.
                     if (ids.Length > remainingKeys || ids.Any(id => !ResourceId.TryParse(id, out _))
+                        || (outbound[i].Hop!.MaxTokenAlternatives.TryGetValue(owner.Id, out int bound) && ids.Length > bound)
                         || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
                     {
                         return false;

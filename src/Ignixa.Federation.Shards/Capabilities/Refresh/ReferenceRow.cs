@@ -43,6 +43,12 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
 
     public string Id => Entry.Key.Id.Value;
 
+    /// <summary>Gets every <c>code.coding[*].code</c> the resource stores, in order; empty for a Patient.</summary>
+    public IReadOnlyList<string> Codes { get; init; } = [];
+
+    /// <summary>Gets whether the stored <c>code</c> deviates from a CodeableConcept of codings with string codes.</summary>
+    public bool CodesIrregular { get; init; }
+
     /// <summary>Reads an inventoried resource; an undecodable body breaks the shard's contract, and its value is never kept.</summary>
     /// <exception cref="ShardFailureException">The body cannot be read.</exception>
     public static ReferenceRow Read(ShardEntry entry) =>
@@ -71,12 +77,16 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
                 }
             }
 
-            // Every coding and name string is decoded, though no coding is kept: a row holding one that cannot be decoded is not
-            // a row the gateway could serve, wherever it sits.
-            DecodeEvery(root, "code", "coding", "code");
+            // Every coding and name string is decoded: a row holding one that cannot be decoded is not a row the gateway could
+            // serve, wherever it sits.
+            (string[] codes, bool irregular) = CodesOf(root);
             (string Part, bool Family)[] names = [.. NamesOf(root)];
             return new ReferenceRow(
-                entry, subject, malformed, names.FirstOrDefault(name => name.Family).Part is { Length: > 0 } family ? family : null, [.. names.Select(name => name.Part)]);
+                entry, subject, malformed, names.FirstOrDefault(name => name.Family).Part is { Length: > 0 } family ? family : null, [.. names.Select(name => name.Part)])
+            {
+                Codes = codes,
+                CodesIrregular = irregular,
+            };
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
@@ -94,22 +104,53 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
         && returned.LastUpdated == Entry.LastUpdated
         && StructuralJson.Equal(Entry.Resource, returned.Resource);
 
-    // Decodes every string leaf of root.property.array[*].leaf; an undecodable one throws InvalidOperationException.
-    private static void DecodeEvery(JsonElement root, string property, string array, string leaf)
+    // Every code.coding[*].code string, decoded (an undecodable one throws InvalidOperationException), and whether the code
+    // element deviates from that shape anywhere: not an object, a coding list that is not an array, a coding that is not an
+    // object, or a code that is not a string. A token search's answer for such a row cannot be predicted.
+    private static (string[] Codes, bool Irregular) CodesOf(JsonElement root)
     {
-        if (!root.TryGetProperty(property, out JsonElement element) || element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(array, out JsonElement items) || items.ValueKind != JsonValueKind.Array)
+        if (!root.TryGetProperty("code", out JsonElement element))
         {
-            return;
+            return ([], false);
         }
 
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return ([], true);
+        }
+
+        if (!element.TryGetProperty("coding", out JsonElement items))
+        {
+            return ([], false);
+        }
+
+        if (items.ValueKind != JsonValueKind.Array)
+        {
+            return ([], true);
+        }
+
+        var codes = new List<string>();
+        bool irregular = false;
         foreach (JsonElement item in items.EnumerateArray())
         {
-            if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty(leaf, out JsonElement value) && value.ValueKind == JsonValueKind.String)
+            if (item.ValueKind != JsonValueKind.Object)
             {
-                _ = value.GetString();
+                irregular = true;
+            }
+            else if (item.TryGetProperty("code", out JsonElement value))
+            {
+                if (value.ValueKind == JsonValueKind.String)
+                {
+                    codes.Add(value.GetString()!);
+                }
+                else
+                {
+                    irregular = true;
+                }
             }
         }
+
+        return ([.. codes], irregular);
     }
 
     /// <summary>

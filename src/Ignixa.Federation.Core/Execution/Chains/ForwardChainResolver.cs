@@ -38,6 +38,7 @@ public sealed class ForwardChainResolver
     private readonly int _maxChainKeys;
     private readonly int _maxParallelBackendCalls;
     private readonly TimeSpan _chainSubquery;
+    private readonly SearchCapabilities? _capabilities;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ForwardChainResolver"/> class that measures requests against
@@ -128,6 +129,32 @@ public sealed class ForwardChainResolver
         _specification = specification;
     }
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ForwardChainResolver"/> class over the current capabilities of a view, which
+    /// it also rechecks every plan against before any request: every token OR list the plan sends unchanged (a distributed
+    /// chain's terminal, sent as its witness sub-query to every shard, and every kept predicate, sent in every primary) must go
+    /// only to shards that still prove token alternatives, within their current
+    /// <see cref="SearchCertification.MaxTokenAlternatives"/> (design spec §7.5). A plan made earlier, under a view with a
+    /// larger bound or token alternatives still proven, is refused instead of sent.
+    /// </summary>
+    /// <param name="client">The client every witness search is sent through.</param>
+    /// <param name="capabilities">The current view: its registry and specification, and the token bounds each plan is held to.</param>
+    /// <param name="limits">As for the other constructors.</param>
+    /// <param name="timeouts">As for the other constructors.</param>
+    /// <param name="fitsRequest">As for <see cref="ForwardChainResolver(IShardClient, ShardRegistry, IFederationSearchSpecification, LimitOptions, TimeoutOptions, Func{ShardSearchRequest, bool})"/>.</param>
+    /// <exception cref="ArgumentNullException">A required argument is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A limit or timeout is not positive.</exception>
+    public ForwardChainResolver(
+        IShardClient client,
+        SearchCapabilities capabilities,
+        LimitOptions limits,
+        TimeoutOptions timeouts,
+        Func<ShardSearchRequest, bool> fitsRequest)
+        : this(client, (capabilities ?? throw new ArgumentNullException(nameof(capabilities))).Registry, capabilities.Specification, limits, timeouts, fitsRequest)
+    {
+        _capabilities = capabilities;
+    }
+
     /// <summary>Resolves <paramref name="plan"/>'s distributed forward chains.</summary>
     /// <param name="plan">A plan the planner made against this resolver's registry instance.</param>
     /// <param name="readableTypes">The resource types the caller may read.</param>
@@ -192,6 +219,11 @@ public sealed class ForwardChainResolver
             return allowance.Refuse(refused.Reason, refused.Ordinal, null);
         }
 
+        if (RefuseTokenLists(plan) is { } tokens)
+        {
+            return allowance.Refuse(tokens.Reason, tokens.Ordinal, tokens.Shard);
+        }
+
         int pageSize = plan.PageSize!.Value; // Refuse rejected a count-only plan.
         // With reverse chains refused, the replaced occurrences are exactly the distributed forward chains. Each chain's
         // witness requests are built once, in registry order, so the requests measured are the very ones drained.
@@ -244,6 +276,34 @@ public sealed class ForwardChainResolver
             new ReadOnlyDictionary<int, IReadOnlyList<ResourceKey>>(witnesses),
             allowance.Fetches,
             allowance.PayloadBytes);
+    }
+
+    /// <summary>
+    /// With the current capabilities, when the resolver was given them, the first token list the plan sends unchanged that some
+    /// shard does not admit (<see cref="SearchCapabilities.AdmitsTokenList"/>): a distributed chain's terminal, sent to every
+    /// shard as its witness sub-query, or a kept predicate, sent in every primary. Decided before any I/O.
+    /// </summary>
+    private (ForwardChainRefusalReason Reason, int Ordinal, ShardId Shard)? RefuseTokenLists(QueryPlan plan)
+    {
+        if (_capabilities is not { } current)
+        {
+            return null;
+        }
+
+        foreach (PlannedOccurrence planned in plan.Occurrences)
+        {
+            if (planned.TokenAlternatives > 1
+                && planned.Action != OccurrenceAction.Remove
+                && current.Registry.Shards.FirstOrDefault(shard => !current.AdmitsTokenList(shard.Id, planned.TokenAlternatives)) is { } refusing)
+            {
+                ForwardChainRefusalReason reason = current.ProvesTokenAlternatives(refusing.Id)
+                    ? ForwardChainRefusalReason.TooManyAlternatives
+                    : ForwardChainRefusalReason.AlternativesNotCertified;
+                return (reason, planned.Occurrence.Ordinal, refusing.Id);
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Finds the first reason to refuse <paramref name="plan"/> before any I/O: authorization, then semantics.</summary>

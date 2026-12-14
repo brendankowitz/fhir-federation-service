@@ -611,6 +611,67 @@ public sealed class PrimarySearchReverseChainTests
         redeemer.Shards.Calls.ShouldBeEmpty();
     }
 
+    /// <summary>
+    /// With a foreign witness, east's generated id list holds two ids. Over east's token bound of one, the search is too
+    /// costly once the source-side sub-queries have run: no primary or count request is sent. At a bound of two it is served.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public async Task AnOwnersGeneratedIdListOverItsTokenBound_IsTooCostly_AfterOnlyTheSourceSubQueries(int bound, bool served)
+    {
+        using SearchHost host = Start(configure: s => s.Capabilities = Capabilities(maxTokenAlternatives: bound));
+        host.Shards.FilterGeneratedIds = true;
+        host.Shards.Resources = CorpusWithForeignWitness();
+
+        SearchResult result = await SendAsync(host, true, Has);
+
+        if (served)
+        {
+            result.StatusCode.ShouldBe(HttpStatusCode.OK);
+            host.Shards.Calls.ShouldContain(c => c.Shard == "east" && c.Parameters == "_id=dup%2Ceast-only");
+            return;
+        }
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        result.IssueCode.ShouldBe("too-costly");
+        host.Shards.Calls.Select(c => c.Parameters).ShouldBe(["code=oracle-code", "code=oracle-code"]);
+    }
+
+    /// <summary>
+    /// A continuation saved with east's two-id list is not rebuilt by a host whose current token bound for east is one: it
+    /// returns 410 Gone before any client exists, and the client repeats the search. An unbounded host resumes it.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(null, true)]
+    public async Task ASavedIdListOverTheCurrentTokenBound_IsNotRebuilt(int? bound, bool resumed)
+    {
+        using var ring = new IsolatedKeyRing();
+        using SearchHost issuer = Start(configure: s => s.Protection = ring.CreateProvider());
+        issuer.Shards.FilterGeneratedIds = true;
+        issuer.Shards.Resources = CorpusWithForeignWitness();
+        SearchResult first = await SendAsync(issuer, false, Paged);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        issuer.Shards.Calls.ShouldContain(c => c.Shard == "east" && c.Parameters == "_id=dup%2Ceast-only");
+        string token = new Uri(first.Link("next").ShouldNotBeNull()).Query["?ct=".Length..];
+
+        using SearchHost redeemer = Start(configure: s =>
+        {
+            s.Protection = ring.CreateProvider();
+            s.Capabilities = Capabilities(maxTokenAlternatives: bound);
+        });
+        redeemer.Shards.FilterGeneratedIds = true;
+        redeemer.Shards.Resources = CorpusWithForeignWitness();
+
+        if (resumed)
+        {
+            (await redeemer.GetAsync("/Patient?ct=" + token)).StatusCode.ShouldBe(HttpStatusCode.OK);
+            return;
+        }
+
+        await AssertRestartWithoutClientAsync(redeemer, token);
+    }
     private static async Task AssertRestartWithoutClientAsync(SearchHost host, string token)
     {
         SearchResult refused = await host.GetAsync("/Patient?ct=" + token);
@@ -694,6 +755,6 @@ public sealed class PrimarySearchReverseChainTests
             }
         });
 
-    private static SearchCapabilities Capabilities(ShardRegistry? registry = null) =>
-        SearchWorld.Capabilities(exactCountShapes: ["Patient?", "Patient?_id=,"], reverseChain: true, registry: registry);
+    private static SearchCapabilities Capabilities(ShardRegistry? registry = null, int? maxTokenAlternatives = null) =>
+        SearchWorld.Capabilities(exactCountShapes: ["Patient?", "Patient?_id=,"], reverseChain: true, registry: registry, maxTokenAlternatives: maxTokenAlternatives);
 }

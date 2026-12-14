@@ -30,6 +30,18 @@ internal enum ReferenceProbe
     /// <summary>The distributed forward-chain probe did not resolve or rewrite exactly.</summary>
     ForwardChain,
 
+    /// <summary>
+    /// A token OR list (Patient or Observation <c>_id</c>, Observation <c>code</c>) of one to the certified bound of arms, or
+    /// the one-longer control, did not return exactly the rows matching its arms, in either comma spelling.
+    /// </summary>
+    TokenAlternatives,
+
+    /// <summary>The include probe did not fetch exactly each subject from the owner its stored spelling names.</summary>
+    Include,
+
+    /// <summary>The distributed reverse-chain probe did not resolve to exactly the Patients its terminal's rows name.</summary>
+    ReverseChain,
+
     /// <summary>The probes needed more calls, bytes, rows or time than their ceilings allow, after the witness set was found.</summary>
     Budget,
 

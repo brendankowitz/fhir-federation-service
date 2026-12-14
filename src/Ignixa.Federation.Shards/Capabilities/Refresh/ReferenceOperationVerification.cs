@@ -226,7 +226,7 @@ internal sealed class ReferenceOperationVerification
         ReferenceListPattern.IsWitnessed(keys, [.. Shards.Select(shard => shard.Id)], _inventory.Spellings(source));
 
     // Exactly the expected rows, each at its inventoried version and with the same relevant body.
-    private static bool Matches(List<ShardEntry> returned, List<ReferenceRow> expected) =>
+    internal static bool Matches(List<ShardEntry> returned, List<ReferenceRow> expected) =>
         returned.Count == expected.Count
         && returned.All(entry => expected.SingleOrDefault(row => row.Entry.Key == entry.Key) is { } row && row.SameAs(entry));
 
@@ -418,7 +418,7 @@ internal sealed class ReferenceOperationVerification
             return (false, null);
         }
 
-        var resolver = new ForwardChainResolver(_client, Registry, _view.Specification, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
+        var resolver = new ForwardChainResolver(_client, _view, new LimitOptions(), new TimeoutOptions(), _router.FitsSearchRequest);
         (ForwardChainResolution resolution, IReadOnlyList<ShardEntry> read) = await _client.RecordAsync(
             () => resolver.ResolveAsync(plan, Readable, ReferenceProbeBudget.MaxRowsPerSearch, ReferenceProbeBudget.MaxBytes, _token)).ConfigureAwait(false);
 

@@ -18,7 +18,7 @@ public sealed class PrototypeReferenceAdmissionTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task WitnessedOwners_AreAdmittedWithTheObservationReferenceView()
+    public async Task WitnessedOwners_AreAdmittedWithTheFullView()
     {
         await using var rig = new AdapterRig();
         Witnesses(rig);
@@ -30,10 +30,11 @@ public sealed class PrototypeReferenceAdmissionTests
         ResourceSearchSupport[] resources = [.. admission.SearchCapabilities.Resources];
         resources.Select(r => r.Type).ShouldBe([Observation, Patient]);
         resources[0].Parameters.Select(p => p.Code).ShouldBe(["_id", "code"], "subject is a reference; status has no evidence");
-        resources[0].SearchIncludes.ShouldBeEmpty("include extraction sends token _id lists, whose arity is not certified");
+        resources[0].SearchIncludes.ShouldBe(["Observation:subject:Patient"], "the typed include, once token lists are certified; the untyped one is never kept");
         resources[1].Parameters.Select(p => p.Code).ShouldBe(["_id", "given", "name"]);
         resources[1].SearchIncludes.ShouldBeEmpty("Patient:organization is advertised but not certified");
         resources[1].SearchRevIncludes.ShouldBe(["Observation:subject"]);
+        PrototypeReferenceThreeOwnerTests.TokenListsAreCertified(admission.SearchCapabilities).ShouldBeTrue();
         admission.IsCurrent().ShouldBeTrue();
         // The relative form is measured once per queried owner, never certified; every other lookup is absolute.
         rig.East.Requests.Count(r => r.Target.Contains("subject=Patient", StringComparison.Ordinal)).ShouldBe(1);

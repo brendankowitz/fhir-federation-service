@@ -159,11 +159,11 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
     /// <summary>
     /// Four owners, each storing references to its own Patients and to every other owner's: one list of every composition
-    /// is verified on every source, a list naming three other owners included, within the run's budget, and the reference
-    /// view is admitted.
+    /// is verified on every source, a list naming three other owners included, and every owner's token lists of one to three
+    /// alternatives and the four-arm control, within the run's budget, and the full view is admitted.
     /// </summary>
     [Fact]
-    public async Task FourOwnersWithCompleteWitnesses_AdmitTheReferenceView_WithinTheBudget()
+    public async Task FourOwnersWithCompleteWitnesses_AdmitTheFullView_WithinTheBudget()
     {
         await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(null, "north", "south");
         int[] before = [.. rig.Servers.Select(server => server.Requests.Count)];
@@ -171,8 +171,53 @@ public sealed class PrototypeReferenceThreeOwnerTests
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
 
         int[] sent = [.. rig.Servers.Select((server, i) => server.Requests.Count - before[i])];
+        string counts = $"requests per owner: {string.Join(", ", sent)} (total {sent.Sum()})";
         admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(2, rig.AllLogs());
-        sent.Sum().ShouldBeLessThanOrEqualTo(2048, $"requests per owner: {string.Join(", ", sent)}");
+        TokenListsAreCertified(admission.SearchCapabilities).ShouldBeTrue(rig.AllLogs());
+        sent.Sum().ShouldBeLessThanOrEqualTo(2048, counts);
+    }
+
+    /// <summary>
+    /// The reverse-chain probe needs a terminal whose target set is known and within the bound. East's only Observation storing
+    /// west's absolute spelling of the shared Patient is <c>dup-for</c>, an id every owner also holds, each naming another of
+    /// west's Patients, so its <c>_has</c> would send west four ids, over the bound; and north floods its answer to that id, so
+    /// the resolver would refuse for source rows, an unrelated reason. Such a terminal is no witness: the reference view is kept,
+    /// logged as missing <c>reverse-chain-terminal</c> (incomplete, not cold), and no reverse probe is sent.
+    /// </summary>
+    [Fact]
+    public async Task AnOverCapReverseTerminal_IsNoWitness_SoAnUnrelatedRefusalCannotCertifyHas()
+    {
+        await using ThreeOwnerRig rig = await ThreeOwnerRig.StartAsync(
+            r =>
+            {
+                WitnessOwner east = r.World.East;
+                WitnessOwner west = r.World.West;
+                east.Observations.RemoveAll(o => o.Id == "east-for-west");
+                east.AddObservation("dup-for", $"{west.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", "c-dup-east");
+                west.AddObservation("dup-for", "Patient/west-p2", "c-dup-west");
+                r.Extras["north"].AddObservation("dup-for", $"{west.BaseUrl}/Patient/west-p3", "c-dup-north");
+                r.Extras["south"].AddObservation("dup-for", $"{west.BaseUrl}/Patient/west-p4", "c-dup-south");
+                r.Extras["north"].FloodsIdSearchFor = "dup-for";
+            },
+            "north",
+            "south");
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        admission.ShouldNotBeNull(rig.AllLogs()).ReadableResourceTypes.Length.ShouldBe(2, rig.AllLogs());
+        TokenListsAreCertified(admission.SearchCapabilities).ShouldBeFalse(rig.AllLogs());
+        rig.AllLogs().ShouldContain("shard east (k7q2) has no complete token witness set against shard west (p5w8); missing reverse-chain-terminal", customMessage: rig.AllLogs());
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, rig.AllLogs());
+        rig.Servers.SelectMany(server => server.Requests).ShouldNotContain(request => request.Target.Contains("_id=dup-for", StringComparison.Ordinal));
+    }
+
+    /// <summary>Whether a view plans a three-alternative token list, <c>_include</c> and <c>_has</c>, and refuses a four-alternative list.</summary>
+    internal static bool TokenListsAreCertified(SearchCapabilities view)
+    {
+        var planner = new SearchPlanner(view, new ChainResolutionOptions(), new LimitOptions());
+        bool Plans(string type, string query) => planner.Plan(ResourceType.Parse(type), SearchQuery.Parse(query).Query!).Plan is not null;
+        return Plans("Observation", "code=a,b,c") && Plans("Patient", "_id=a,b,c") && Plans("Observation", "_include=Observation:subject:Patient")
+            && Plans("Patient", "_has:Observation:subject:code=a") && !Plans("Observation", "code=a,b,c,d");
     }
 
     /// <summary>
@@ -549,6 +594,10 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
                 owner.AddPatient($"{owner.Name}-p2", "Birch", "Cy");
                 owner.AddPatient($"{owner.Name}-p3", "Cedar", "Di");
+
+                // Two more, so every owner can witness a four-arm Patient _id list and still hold a Patient it leaves out.
+                owner.AddPatient($"{owner.Name}-p4", "Fir", "Gil");
+                owner.AddPatient($"{owner.Name}-p5", "Gum", "Hal");
                 owner.AddObservation($"{owner.Name}-rel", $"Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-rel");
                 owner.AddObservation($"{owner.Name}-own", $"{owner.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-own");
                 foreach (WitnessOwner other in all.Where(other => other != owner))

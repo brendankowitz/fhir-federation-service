@@ -24,7 +24,7 @@ internal sealed class DistributedForwardSearch : IDistributedForwardSearch
         long payloadByteAllowance,
         CancellationToken cancellationToken)
     {
-        var resolver = new ForwardChainResolver(client, capabilities.Registry, capabilities.Specification, limits, timeouts, fits);
+        var resolver = new ForwardChainResolver(client, capabilities, limits, timeouts, fits);
         ForwardChainResolution resolution = await resolver.ResolveAsync(
             plan, readableTypes, fetchAllowance, payloadByteAllowance, cancellationToken);
 
@@ -34,7 +34,8 @@ internal sealed class DistributedForwardSearch : IDistributedForwardSearch
             ForwardChainEmpty empty => ([], empty.RemainingFetchBudget),
             ForwardChainRefusal
             {
-                Reason: ForwardChainRefusalReason.TooManyKeys or ForwardChainRefusalReason.PayloadBudgetExceeded or ForwardChainRefusalReason.RequestTooLarge,
+                Reason: ForwardChainRefusalReason.TooManyKeys or ForwardChainRefusalReason.PayloadBudgetExceeded or ForwardChainRefusalReason.RequestTooLarge
+                    or ForwardChainRefusalReason.TooManyAlternatives,
             } => throw new FetchBudgetExhaustedException("The distributed forward chain exceeded a work limit."),
             ForwardChainRefusal => null,
             _ => throw new UnreachableException(),

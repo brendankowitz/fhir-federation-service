@@ -6,6 +6,7 @@ using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Search;
 using Ignixa.Federation.Core.UnitTests.Shards;
+using Ignixa.Specification.ValueSets.Normative;
 
 namespace Ignixa.Federation.Core.UnitTests.Execution.Chains;
 
@@ -41,6 +42,7 @@ internal static class ChainScenario
         "Observation?code=a%7Cb&@Observation.subject:Patient&@Observation.subject:Patient",
         "Observation?code=abc&@Observation.subject:Patient&code=abc",
         "Observation?code=a%20b&@Observation.subject:Patient",
+        "Observation?code=a%2Cb%2Cc&@Observation.subject:Patient",
     ];
 
     public static IReadOnlySet<ResourceType> AllReadable { get; } = new HashSet<ResourceType> { Patient, Observation, Practitioner };
@@ -88,12 +90,18 @@ internal static class ChainScenario
     /// bounds its reference lists to <paramref name="maxAlternatives"/> alternatives (unbounded when null).
     /// </summary>
     public static SearchCapabilities Capabilities(
-        ShardRegistry registry, ReferenceSearchForms westOwnSide = ReferenceSearchForms.CanonicalAbsolute, int? maxAlternatives = null) => new(
+        ShardRegistry registry,
+        ReferenceSearchForms westOwnSide = ReferenceSearchForms.CanonicalAbsolute,
+        int? maxAlternatives = null,
+        int? maxTokenAlternatives = null,
+        bool tokenOr = true) => new(
         registry,
         registry.Shards.Select(s => new ShardSearchCapability(
             s.Id,
             TestSearch.AllResources,
             TestSearch.Certification(
+                or: tokenOr ? null : [.. TestSearch.AllTypes.Where(type => type != SearchParamType.Token)],
+                maxTokenAlternatives: maxTokenAlternatives,
                 paths:
                 [
                     Forward(TestSearch.ObservationSubjectPatient, registry, s.Id, westOwnSide, maxAlternatives),

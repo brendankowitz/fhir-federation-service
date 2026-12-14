@@ -450,8 +450,11 @@ internal sealed class PrimarySearch
             : UnsupportedShape();
     }
 
+    // A token list over a shard's certified bound is too costly, as a generated list over its bound is; never split or truncated.
     private static IResult Rejected(SearchFailure failure) =>
-        failure.Code == SearchFailureCode.UnsupportedFormat
+        failure.Code == SearchFailureCode.TooManyAlternatives
+            ? SearchOutcome.TooCostly()
+            : failure.Code == SearchFailureCode.UnsupportedFormat
             ? SearchOutcome.NotSupported(StatusCodes.Status415UnsupportedMediaType, failure.Message)
             : failure.IsNotSupported
                 ? SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, failure.Message)

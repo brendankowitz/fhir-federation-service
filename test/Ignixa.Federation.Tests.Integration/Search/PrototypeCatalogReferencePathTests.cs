@@ -10,9 +10,11 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
 /// The stock prototype catalog admits the Observation.subject:Patient reference paths it certifies (<c>_revinclude</c> and the
-/// distributed forward chain) only when live witnesses on every owner prove the own-base absolute lookup form is local-only.
-/// No token OR list is certified, so <c>_include</c>, the distributed <c>_has</c> and token lists stay refused. Without witness candidates it admits exactly the Patient view and refuses the
-/// reference searches with <c>400 not-supported</c> before any owner I/O; with witnesses that fail a probe the host stays cold.
+/// distributed forward chain) only when live witnesses on every owner prove the own-base absolute lookup form is local-only,
+/// and token OR lists of up to three values, <c>_include</c> and the distributed <c>_has</c> only when every owner also proves
+/// token lists arm by arm; without the token witnesses those stay refused. Without witness candidates it admits exactly the
+/// Patient view and refuses the reference searches with <c>400 not-supported</c> before any owner I/O; with witnesses that fail
+/// a probe the host stays cold.
 /// </summary>
 public sealed class PrototypeCatalogReferencePathTests
 {
@@ -203,9 +205,10 @@ public sealed class PrototypeCatalogReferencePathTests
     }
 
     /// <summary>
-    /// What the admitted reference view does not certify: no token OR list (its arity is not proven), and so neither include
-    /// extraction nor the distributed reverse chain, which send generated <c>_id</c> lists. Each is refused with 400
-    /// not-supported before any owner I/O on a host whose reference view is admitted.
+    /// What the reference view certifies without a complete token-arity witness set: no token OR list, and so neither include
+    /// extraction nor the distributed reverse chain, which send generated <c>_id</c> lists. West stores one Patient too few to
+    /// witness a four-arm <c>_id</c> list, so the token stage is incomplete: the reference view is admitted and each of these
+    /// is refused with 400 not-supported before any owner I/O.
     /// </summary>
     public static TheoryData<string> UncertifiedTokenSearches => new()
     {
@@ -220,10 +223,11 @@ public sealed class PrototypeCatalogReferencePathTests
 
     [Theory]
     [MemberData(nameof(UncertifiedTokenSearches))]
-    public async Task TokenListsIncludeAndReverseChains_AreRefusedOnTheAdmittedReferenceHost(string search)
+    public async Task TokenListsIncludeAndReverseChains_AreRefusedWhenTheTokenWitnessSetIsIncomplete(string search)
     {
         await using var rig = new CatalogBackendRig();
-        Witnesses(rig);
+        ReferenceWitnessWorld world = Witnesses(rig);
+        world.West.Patients.RemoveAll(p => p.Id == "wp5");
         using SearchHost host = await rig.StartAdmittedAsync();
 
         (await host.GetAsync("/Patient?given=Ana&_revinclude=Observation:subject", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, "the reference view is admitted");
@@ -231,21 +235,81 @@ public sealed class PrototypeCatalogReferencePathTests
     }
 
     /// <summary>
-    /// West answers token OR lists of three or more for their first two alternatives only. Nothing token-OR is certified, so
-    /// that does not stop the reference view, and token lists stay refused: the gateway never sends west such a list.
+    /// Precedence: west would drop the second arm of every token list, but its Patient inventory, read to its end, holds one
+    /// Patient too few to witness a four-arm <c>_id</c> list. The token witness set is incomplete, so no token list is probed:
+    /// the reference view is admitted with the missing witness logged as information, nothing is refused, and token lists,
+    /// <c>_include</c> and <c>_has</c> stay refused before any owner I/O.
     /// </summary>
     [Fact]
-    public async Task AnOwnerThatDropsTheThirdTokenArm_StillAdmitsTheReferenceView_AndTokenListsStayRefused()
+    public async Task AnArmDroppingOwnerWithAnIncompleteTokenWitnessSet_KeepsTheReferenceView_WithoutAnyTokenProbe()
     {
         await using var rig = new CatalogBackendRig();
         ReferenceWitnessWorld world = Witnesses(rig);
-        world.West.DropsThirdTokenArm = true;
-        using SearchHost host = await rig.StartAdmittedAsync();
+        world.West.Patients.RemoveAll(p => p.Id == "wp5");
+        world.West.DropsTokenArm = 2;
+        using var logs = new CapturedLogs();
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
 
+        (string Category, LogLevel Level, string Message) narrowed = await logs.WaitForAsync(e => e.Message.Contains("without token OR lists", StringComparison.Ordinal));
+
+        narrowed.Level.ShouldBe(LogLevel.Information);
+        narrowed.Message.ShouldContain("shard west (p5w8) has no complete token witness set against shard east (k7q2); missing token-list Patient._id");
+        logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning && e.Category.Contains("PrototypeBackendCatalog", StringComparison.Ordinal));
+        rig.Owners.West.Requests.ShouldNotContain(r => SendsATokenList(r.Target), "no token list was probed");
         (await host.GetAsync("/Patient?given=Ana&_revinclude=Observation:subject", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
-        (await host.GetAsync("/Observation?subject:Patient.name=Bo", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
-        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?code=c-w-rel,c-w-own,c-w-for");
-        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Patient?_id=shared,wp2,wp3");
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?code=c-w-rel,c-w-own");
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?_include=Observation:subject:Patient");
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Patient?_has:Observation:subject:code=c-e-for");
+    }
+
+    /// <summary>
+    /// A complete token witness set on every owner, every arity of one to three and the four-arm control exact: the stock host
+    /// admits client token lists of up to three alternatives, <c>_include</c> of the typed subject and the distributed
+    /// <c>_has</c>, each answered from every owner.
+    /// </summary>
+    [Fact]
+    public async Task ACertifiedTokenArity_AdmitsTokenListsIncludeAndReverseChains()
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using var logs = new CapturedLogs();
+        using SearchHost host = await rig.StartAdmittedAsync(logs);
+        string east = rig.Owners.East.BaseUrl;
+        string west = rig.Owners.West.BaseUrl;
+
+        logs.Entries.ShouldNotContain(e => e.Message.Contains("without token OR lists", StringComparison.Ordinal) || e.Message.Contains("admission refused", StringComparison.Ordinal));
+        (await ReadAllAsync(host, "/Observation?code=c-e-rel,c-e-own,c-w-for")).Select(e => e.FullUrl).ShouldBe(
+            [$"{east}/Observation/e-rel", $"{east}/Observation/e-own", $"{west}/Observation/w-for"], ignoreOrder: true);
+        (await ReadAllAsync(host, "/Patient?_id=ep2,ep3,wp2")).Select(e => e.FullUrl).ShouldBe(
+            [$"{east}/Patient/ep2", $"{east}/Patient/ep3", $"{west}/Patient/wp2"], ignoreOrder: true);
+        IReadOnlyList<(string FullUrl, string Mode)> included = await ReadAllAsync(host, "/Observation?_id=e-rel,e-for&_include=Observation:subject:Patient");
+        included.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe([$"{east}/Observation/e-rel", $"{east}/Observation/e-for"], ignoreOrder: true);
+        included.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([$"{east}/Patient/shared", $"{west}/Patient/shared"], ignoreOrder: true);
+        (await ReadAllAsync(host, "/Patient?_has:Observation:subject:code=c-e-for")).Select(e => e.FullUrl).ShouldBe([$"{west}/Patient/shared"]);
+    }
+
+    /// <summary>The certified bound is three: a fourth alternative is refused as too costly before any owner I/O, never split.</summary>
+    [Theory]
+    [InlineData("/Observation?code=c1,c2,c3,c4")]
+    [InlineData("/Observation?_id=e-rel,e-own,e-for,e-ctl")]
+    [InlineData("/Patient?_id=shared,ep2,ep3,ep4")]
+    [InlineData("/Patient?_has:Observation:subject:code=c1,c2,c3,c4")]
+    [InlineData("/Observation?subject:Patient._id=shared,ep2,ep3,ep4")]
+    public async Task ATokenListOfFourAlternatives_IsTooCostly_WithNoOwnerIo(string search)
+    {
+        await using var rig = new CatalogBackendRig();
+        Witnesses(rig);
+        using SearchHost host = await rig.StartAdmittedAsync();
+        (await host.GetAsync("/Observation?code=c1,c2,c3", host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, "three alternatives are certified");
+        int eastBefore = rig.Owners.East.Requests.Count;
+        int westBefore = rig.Owners.West.Requests.Count;
+
+        SearchResult refused = await host.GetAsync(search, host.Token());
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        refused.IssueCode.ShouldBe("too-costly");
+        rig.Owners.East.Requests.Count.ShouldBe(eastBefore);
+        rig.Owners.West.Requests.Count.ShouldBe(westBefore);
     }
 
     [Fact]
@@ -550,6 +614,12 @@ public sealed class PrototypeCatalogReferencePathTests
     // Request-time lookups emit only absolute references: a relative subject value is never sent.
     private static void ShouldSendNoRelativeLookup(IEnumerable<Shards.UnitTests.Http.RecordedRequest> requests) =>
         requests.ShouldAllBe(r => !r.Target.Contains("subject=Patient", StringComparison.Ordinal), "relative references are never sent at request time");
+
+    // Whether a request target carries an _id or code parameter with more than one alternative, in either comma spelling.
+    private static bool SendsATokenList(string target) =>
+        target.Split('?') is [_, string query]
+        && query.Split('&').Any(pair => pair.Split('=', 2) is [("_id" or "code"), string value]
+            && Uri.UnescapeDataString(value).Contains(',', StringComparison.Ordinal));
 
     private static string Alias(string shard) => shard switch
     {
