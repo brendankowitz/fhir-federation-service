@@ -515,6 +515,33 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// A full case fold expands ß to ss, which no rune-by-rune fold reproduces. In each direction a correct engine may return
+    /// the other spelling's Patient (scripted here as the extra name-search result): it is never a control, never cold. With ß
+    /// in the probe name, the name discriminates nothing; with ß only in the candidate, the candidate is no control, and its
+    /// id is not stored under every base, so the chain's list is incomplete. Either way, the Patient view.
+    /// </summary>
+    [Theory]
+    [InlineData("Straße", "STRASSE", "missing forward-chain-discriminating-name")]
+    [InlineData("STRASSE", "Straße", "missing forward-chain-same-id-control")]
+    public async Task AnExpandingCaseFoldOfTheProbeName_IsNoControl(string shared, string candidate, string missing)
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Patients[0] = world.East.Patients[0] with { Family = shared };
+            world.West.Patients[0] = world.West.Patients[0] with { Family = shared };
+            world.East.AddPatient("st", candidate, candidate);
+            world.East.NameSearchAlsoReturns = "st";
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain(missing, customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
     /// Every east Patient has the shared family name; only west holds Patients clearly unrelated to it. East ignores the name
     /// filter, which its answers cannot show, since every east Patient may match; west excludes its controls, and the ordinary
     /// and id-only searches agree (over the bound). Discrimination is per owner: east has no control for any selected name, so

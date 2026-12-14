@@ -17,6 +17,8 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <param name="NameParts">Every string of every name: each family, given, prefix, suffix and text, in order.</param>
 internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool SubjectMalformed, string? Name, IReadOnlyList<string> NameParts)
 {
+    private const CompareOptions Loose = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreWidth | CompareOptions.IgnoreKanaType;
+
     public string Id => Entry.Key.Id.Value;
 
     /// <summary>Reads an inventoried resource; an undecodable body breaks the shard's contract, and its value is never kept.</summary>
@@ -93,14 +95,19 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
     /// applies, so the probe treats returning it as a failure. Both sides are folded by Unicode scalar, never by UTF-16 unit:
     /// compatibility decomposition, every combining mark dropped, each scalar lower- then upper-cased invariantly. Each is taken
     /// whole and split into its runs of letters and digits. The row is clearly unrelated only when the name and every one of
-    /// its name parts (every family, given, prefix, suffix and text) fold to a form holding a letter, and no form of the name
-    /// and no form of any part is a prefix of the other.
+    /// its name parts (every family, given, prefix, suffix and text) fold to a form holding a letter and hold no scalar whose
+    /// full case folding expands, and no form of the name and no form of any part is a prefix of the other, neither ordinally
+    /// nor under the invariant culture's comparison ignoring case, non-spacing marks, width and kana type.
     /// </summary>
     /// <remarks>
     /// Deliberately conservative: engines match names more broadly than can be predicted (accents, case, words within text),
     /// so a row sharing any prefix either way is never counted as one the search must exclude. A wrong "related" only narrows
     /// the controls, which can keep the Patient view; a wrong "unrelated" would turn a correct answer cold. So a side that folds
     /// to no letter at all, such as a lone combining mark, discriminates nothing, and a row without names is never a control.
+    /// Each check can only find a pair related. The scalar fold is simple case mapping, so a full fold's expansions (ß to ss,
+    /// ﬀ to ff) escape it; the culture comparison equates whole expansions but not a prefix ending inside one (STRAS against
+    /// Straße), and under invariant globalization it compares ordinally. So a side holding an expanding scalar discriminates
+    /// nothing, whatever the platform's collation.
     /// </remarks>
     public bool ClearlyUnrelatedTo(string name)
     {
@@ -120,17 +127,45 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
             parts.AddRange(forms);
         }
 
-        return !parts.Any(part => searched.Any(form =>
-            form.StartsWith(part, StringComparison.Ordinal) || part.StartsWith(form, StringComparison.Ordinal)));
+        return !parts.Any(part => searched.Any(form => Related(form, part) || Related(part, form)));
     }
 
+    // Whether value starts with prefix, ordinally or under the invariant culture's loosest comparison.
+    private static bool Related(string value, string prefix) =>
+        value.StartsWith(prefix, StringComparison.Ordinal) || CultureInfo.InvariantCulture.CompareInfo.IsPrefix(value, prefix, Loose);
+
+    // Whether rune's full case folding (Unicode 18.0 CaseFolding.txt status F) differs from its simple one by expanding, or it is
+    // the combining ypogegrammeni, a mark whose folding is a letter.
+    private static bool Expands(Rune rune) => rune.Value switch
+    {
+        0x00DF or 0x0130 or 0x0149 or 0x01F0 or 0x0345 or 0x0390 or 0x03B0 or 0x0587 or 0x1E9E => true,
+        >= 0x1E96 and <= 0x1E9A => true,
+        0x1F50 or 0x1F52 or 0x1F54 or 0x1F56 => true,
+        >= 0x1F80 and <= 0x1FAF => true,
+        >= 0x1FB2 and <= 0x1FB4 or 0x1FB6 or 0x1FB7 or 0x1FBC => true,
+        >= 0x1FC2 and <= 0x1FC4 or 0x1FC6 or 0x1FC7 or 0x1FCC => true,
+        0x1FD2 or 0x1FD3 or 0x1FD6 or 0x1FD7 => true,
+        >= 0x1FE2 and <= 0x1FE4 or 0x1FE6 or 0x1FE7 => true,
+        >= 0x1FF2 and <= 0x1FF4 or 0x1FF6 or 0x1FF7 or 0x1FFC => true,
+        >= 0xFB00 and <= 0xFB06 => true,
+        >= 0xFB13 and <= 0xFB17 => true,
+        0x1DF95 => true,
+        _ => false,
+    };
+
     // The folded value whole, then each of its runs of letters and digits, every form whole scalars; empty when the value folds
-    // to no letter, so it can discriminate nothing.
+    // to no letter or holds an expanding scalar, before or after decomposition, so it can discriminate nothing.
     private static List<string> Forms(string value)
     {
+        string decomposed = value.Normalize(NormalizationForm.FormKD);
+        if (value.EnumerateRunes().Any(Expands) || decomposed.EnumerateRunes().Any(Expands))
+        {
+            return [];
+        }
+
         var folded = new StringBuilder(value.Length);
         bool letter = false;
-        foreach (Rune rune in value.Normalize(NormalizationForm.FormKD).EnumerateRunes())
+        foreach (Rune rune in decomposed.EnumerateRunes())
         {
             if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
             {
