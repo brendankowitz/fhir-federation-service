@@ -461,10 +461,13 @@ public sealed class PrototypeReferenceCommitTests
     /// Every Patient on both owners has the shared family name, so the inventory holds no Patient a correct search for it
     /// must leave out: a backend answering it correctly returns every Patient, which proves nothing about its filter. That is
     /// missing evidence, not a failed probe: only the forward-chain probe is skipped, every other probe passes, and the
-    /// Patient view is kept with information naming the missing discriminating name.
+    /// Patient view is kept with information naming the missing discriminating name. A family of a lone combining mark folds
+    /// to no letter at all, so it discriminates nothing, even against Patients whose other names are letters.
     /// </summary>
-    [Fact]
-    public async Task EveryPatientSharingTheProbeName_KeepsThePatientView()
+    [Theory]
+    [InlineData(ReferenceWitnessWorld.SharedFamily)]
+    [InlineData("\u0301")]
+    public async Task EveryPatientSharingTheProbeName_KeepsThePatientView(string family)
     {
         await using var rig = await LoggedRig.StartAsync(world =>
         {
@@ -472,7 +475,7 @@ public sealed class PrototypeReferenceCommitTests
             {
                 for (int i = 0; i < owner.Patients.Count; i++)
                 {
-                    owner.Patients[i] = owner.Patients[i] with { Family = ReferenceWitnessWorld.SharedFamily };
+                    owner.Patients[i] = owner.Patients[i] with { Family = family };
                 }
             }
         });
@@ -482,6 +485,32 @@ public sealed class PrototypeReferenceCommitTests
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
         logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing forward-chain-discriminating-name", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
+    /// The shared family name is written in Deseret capitals, and east also holds a Patient whose every name is the same
+    /// letters in Deseret small letters, a case pair outside the Basic Multilingual Plane. A correct engine matches it case-
+    /// insensitively, so it is no Patient the search must leave out: never a control, never cold. Its id is not stored under
+    /// every base, so the chain's list for it is incomplete: the Patient view.
+    /// </summary>
+    [Fact]
+    public async Task ASupplementaryPlaneCaseVariantOfTheProbeName_IsNoControl()
+    {
+        const string Capitals = "\U00010400\U00010401\U00010402";
+        const string Smalls = "\U00010428\U00010429\U0001042A";
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Patients[0] = world.East.Patients[0] with { Family = Capitals };
+            world.West.Patients[0] = world.West.Patients[0] with { Family = Capitals };
+            world.East.AddPatient("ds", Smalls, Smalls);
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("missing forward-chain-same-id-control", customMessage: logs);
         rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
     }
 

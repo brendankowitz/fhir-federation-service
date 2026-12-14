@@ -90,53 +90,85 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
 
     /// <summary>
     /// Whether a search for <paramref name="name"/> must leave this Patient out under any string matching an engine plausibly
-    /// applies, so returning it proves the search ignored its filter. Both sides are folded (canonical decomposition, combining
-    /// marks dropped, upper-cased invariantly) and each is taken whole and split into its runs of letters and digits. The row is
-    /// clearly unrelated only when no form of the name and no form of any of its name parts (every family, given, prefix,
-    /// suffix and text) is a prefix of the other. A row without names is clearly unrelated to every name.
+    /// applies, so the probe treats returning it as a failure. Both sides are folded by Unicode scalar, never by UTF-16 unit:
+    /// compatibility decomposition, every combining mark dropped, each scalar lower- then upper-cased invariantly. Each is taken
+    /// whole and split into its runs of letters and digits. The row is clearly unrelated only when the name and every one of
+    /// its name parts (every family, given, prefix, suffix and text) fold to a form holding a letter, and no form of the name
+    /// and no form of any part is a prefix of the other.
     /// </summary>
     /// <remarks>
     /// Deliberately conservative: engines match names more broadly than can be predicted (accents, case, words within text),
-    /// so a row sharing any prefix either way is never counted as one the search must exclude.
+    /// so a row sharing any prefix either way is never counted as one the search must exclude. A wrong "related" only narrows
+    /// the controls, which can keep the Patient view; a wrong "unrelated" would turn a correct answer cold. So a side that folds
+    /// to no letter at all, such as a lone combining mark, discriminates nothing, and a row without names is never a control.
     /// </remarks>
     public bool ClearlyUnrelatedTo(string name)
     {
-        string[] searched = [.. Forms(name)];
-        return !NameParts.SelectMany(Forms).Any(part => searched.Any(form =>
+        if (Forms(name) is not { Count: > 0 } searched || NameParts.Count == 0)
+        {
+            return false;
+        }
+
+        var parts = new List<string>();
+        foreach (string part in NameParts)
+        {
+            if (Forms(part) is not { Count: > 0 } forms)
+            {
+                return false;
+            }
+
+            parts.AddRange(forms);
+        }
+
+        return !parts.Any(part => searched.Any(form =>
             form.StartsWith(part, StringComparison.Ordinal) || part.StartsWith(form, StringComparison.Ordinal)));
     }
 
-    // The folded value whole, then each of its runs of letters and digits; never an empty form.
-    private static IEnumerable<string> Forms(string value)
+    // The folded value whole, then each of its runs of letters and digits, every form whole scalars; empty when the value folds
+    // to no letter, so it can discriminate nothing.
+    private static List<string> Forms(string value)
     {
         var folded = new StringBuilder(value.Length);
-        foreach (char c in value.Normalize(NormalizationForm.FormD))
+        bool letter = false;
+        foreach (Rune rune in value.Normalize(NormalizationForm.FormKD).EnumerateRunes())
         {
-            if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
+            if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
             {
-                folded.Append(char.ToUpperInvariant(c));
+                continue;
             }
+
+            Rune upper = Rune.ToUpperInvariant(Rune.ToLowerInvariant(rune));
+            letter |= Rune.IsLetter(upper);
+            folded.Append(upper);
+        }
+
+        if (!letter)
+        {
+            return [];
         }
 
         string whole = folded.ToString();
-        if (whole.Length > 0)
+        var forms = new List<string> { whole };
+        var run = new StringBuilder();
+        foreach (Rune rune in whole.EnumerateRunes())
         {
-            yield return whole;
-        }
-
-        int start = 0;
-        for (int i = 0; i <= whole.Length; i++)
-        {
-            if (i == whole.Length || !char.IsLetterOrDigit(whole[i]))
+            if (Rune.IsLetterOrDigit(rune))
             {
-                if (i > start)
-                {
-                    yield return whole[start..i];
-                }
-
-                start = i + 1;
+                run.Append(rune);
+            }
+            else if (run.Length > 0)
+            {
+                forms.Add(run.ToString());
+                run.Clear();
             }
         }
+
+        if (run.Length > 0)
+        {
+            forms.Add(run.ToString());
+        }
+
+        return forms;
     }
 
     // Every family, given, prefix, suffix and text, in order, each decoded; an undecodable string throws InvalidOperationException.
