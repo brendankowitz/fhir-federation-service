@@ -56,7 +56,10 @@ internal sealed class ReferenceWitnessDiscovery(
     public async Task<Result> DiscoverAsync()
     {
         await ReadInventoriesAsync(PatientType, inventory.Patients).ConfigureAwait(false);
-        List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions = Collisions();
+        if (!TryCollisions(out List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions, out (ShardDescriptor A, ShardDescriptor B) stopped))
+        {
+            return new Settled(NotWithinBound(stopped.A, stopped.B, partial: false, listsRanOut: true));
+        }
 
         // Every pair of owners must be witnessed, so one pair whose completed Patient inventories share no id proves the set
         // absent, whichever pair the registry lists first.
@@ -80,20 +83,21 @@ internal sealed class ReferenceWitnessDiscovery(
         }
 
         await ReadInventoriesAsync(ObservationType, inventory.Observations).ConfigureAwait(false);
-        return Decide();
+        return Decide(collisions);
     }
 
     /// <summary>
     /// Decides from the inventories already read, with no further I/O: a complete witness set for every pair, proven absence,
-    /// or a bound. Every pair's Patient inventories share an id, as <see cref="DiscoverAsync"/> has checked by then. The run's
+    /// or a bound, over <paramref name="collisions"/> as <see cref="TryCollisions"/> enumerated them, never intersected again.
+    /// Every pair's Patient inventories share an id, as <see cref="DiscoverAsync"/> has checked by then. The run's
     /// deadline is observed at every pair and every candidate id, whether or not it reaches name classification, and before
     /// witnesses are returned: once it has passed, the run settles on the budget bound, never on absence or witnesses.
     /// </summary>
+    /// <param name="collisions">Every owner pair with the Patient ids both inventories hold.</param>
     /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
     /// <returns><see cref="Found"/> with the witnesses, or <see cref="Settled"/> with absence or a bound.</returns>
-    internal Result Decide()
+    internal Result Decide(IReadOnlyList<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions)
     {
-        List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions = Collisions();
 
         // Absence first, for every pair, from the inexpensive prerequisites in both directions: one owner ruling an id out
         // settles it. Only an owner whose inventories were read
@@ -302,25 +306,43 @@ internal sealed class ReferenceWitnessDiscovery(
         return token.IsCancellationRequested;
     }
 
-    // Every pair of owners, in the canonical order, with the Patient ids both inventories hold, in ordinal order.
-    private List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> Collisions()
+    /// <summary>Gets how many owner pairs' Patient inventories this run has intersected: the work the deadline stops.</summary>
+    internal int PairsIntersected { get; private set; }
+
+    /// <summary>
+    /// Every pair of owners, in the canonical order, with the Patient ids both inventories hold, in ordinal order. The run's
+    /// deadline is observed before each pair is intersected: once it has passed, nothing more is intersected.
+    /// </summary>
+    /// <param name="collisions">Every pair, when every pair was intersected.</param>
+    /// <param name="stopped">The pair the deadline stopped before, when it did.</param>
+    /// <returns>Whether every pair was intersected.</returns>
+    /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
+    internal bool TryCollisions(out List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions, out (ShardDescriptor A, ShardDescriptor B) stopped)
     {
-        var collisions = new List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)>();
+        collisions = [];
+        stopped = default;
         for (int i = 0; i < Shards.Count; i++)
         {
             ShardDescriptor a = Shards[i];
             foreach (ShardDescriptor b in Shards.Skip(i + 1))
             {
+                if (DeadlinePassed())
+                {
+                    stopped = (a, b);
+                    return false;
+                }
+
+                PairsIntersected++;
                 string[] ids = [.. inventory.Patients[a.Id].Rows.Select(r => r.Id).Intersect(inventory.Patients[b.Id].Rows.Select(r => r.Id), StringComparer.Ordinal).Order(StringComparer.Ordinal)];
                 collisions.Add((a, b, ids));
             }
         }
 
-        return collisions;
+        return true;
     }
 
     // The owner a refusal, absence or bound about shard is reported against: the other side of its first required pair.
-    private static ShardDescriptor PeerOf(ShardDescriptor shard, List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions)
+    private static ShardDescriptor PeerOf(ShardDescriptor shard, IReadOnlyList<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions)
     {
         (ShardDescriptor a, ShardDescriptor b, _) = collisions.First(pair => pair.A == shard || pair.B == shard);
         return a == shard ? b : a;

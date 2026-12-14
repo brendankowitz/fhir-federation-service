@@ -32,7 +32,7 @@ public sealed class ReferenceWitnessDiscoveryTests
             run.Observations(owner);
         }
 
-        ReferenceWitnessDiscovery.Result result = run.Discovery(CancellationToken.None, Passed()).Decide();
+        ReferenceWitnessDiscovery.Result result = run.Discovery(CancellationToken.None, Passed()).Decide(run.Collisions());
 
         ShouldBeTheBudgetBound(result);
     }
@@ -50,7 +50,7 @@ public sealed class ReferenceWitnessDiscoveryTests
 
         _ = run.Inventory.Unrelated("Orchid", CancellationToken.None);
 
-        ReferenceWitnessDiscovery.Result result = run.Discovery(CancellationToken.None, Passed()).Decide();
+        ReferenceWitnessDiscovery.Result result = run.Discovery(CancellationToken.None, Passed()).Decide(run.Collisions());
 
         ShouldBeTheBudgetBound(result);
     }
@@ -62,9 +62,44 @@ public sealed class ReferenceWitnessDiscoveryTests
         await using var run = new Run();
         TwoWitnessedPairsAndOneAbsent(run);
 
-        ReferenceWitnessDiscovery.Result result = run.Discovery(CancellationToken.None, CancellationToken.None).Decide();
+        ReferenceWitnessDiscovery.Result result = run.Discovery(CancellationToken.None, CancellationToken.None).Decide(run.Collisions());
 
         result.ShouldBeOfType<ReferenceWitnessDiscovery.Settled>().Outcome.ShouldBeOfType<ReferenceCertificationOutcome.NoWitnesses>();
+    }
+
+    /// <summary>
+    /// Enumerating the owner pairs once the deadline has passed intersects no pair's Patient inventories: the deadline is
+    /// observed before each pair, so an expired run does none of that quadratic work before settling.
+    /// </summary>
+    [Fact]
+    public async Task APassedDeadline_StopsTheCollisionEnumeration_BeforeAnyPair()
+    {
+        await using var run = new Run();
+        TwoWitnessedPairsAndOneAbsent(run);
+        ReferenceWitnessDiscovery discovery = run.Discovery(CancellationToken.None, Passed());
+
+        discovery.TryCollisions(out _, out (ShardDescriptor A, ShardDescriptor B) stopped).ShouldBeFalse();
+
+        discovery.PairsIntersected.ShouldBe(0);
+        stopped.ShouldBe((run.East, run.North));
+    }
+
+    /// <summary>
+    /// The decision reuses the pairs enumerated before the Observation inventory was read: deciding after the deadline has
+    /// passed intersects no pair again, and settles on the budget bound.
+    /// </summary>
+    [Fact]
+    public async Task APassedDeadline_DecidesWithoutIntersectingAnyPairAgain()
+    {
+        await using var run = new Run();
+        TwoWitnessedPairsAndOneAbsent(run);
+        IReadOnlyList<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions = run.Collisions();
+        ReferenceWitnessDiscovery discovery = run.Discovery(CancellationToken.None, Passed());
+
+        ReferenceWitnessDiscovery.Result result = discovery.Decide(collisions);
+
+        ShouldBeTheBudgetBound(result);
+        discovery.PairsIntersected.ShouldBe(0);
     }
 
     /// <summary>The caller's cancellation is never taken for the deadline: it propagates, whatever the inventories hold.</summary>
@@ -80,7 +115,8 @@ public sealed class ReferenceWitnessDiscoveryTests
 
         CancellationToken cancelled = Passed();
 
-        Should.Throw<OperationCanceledException>(() => run.Discovery(cancelled, cancelled).Decide());
+        Should.Throw<OperationCanceledException>(() => run.Discovery(cancelled, cancelled).TryCollisions(out _, out _));
+        Should.Throw<OperationCanceledException>(() => run.Discovery(cancelled, cancelled).Decide(run.Collisions()));
     }
 
     private static readonly string[] WitnessedIds = ["en", "ew"];
@@ -139,6 +175,15 @@ public sealed class ReferenceWitnessDiscoveryTests
         // The id on source in every spelling class under every registered base: relative, and each owner's absolute URL.
         public IEnumerable<string> EverySpelling(ShardDescriptor source, string id) =>
             [$"Patient/{id}", .. Owners.Select(owner => _rig.Registry.FullUrl(new ResourceKey(owner.Id, Patient, ResourceId.Parse(id))))];
+
+        // Every owner pair as a run with its deadline ahead enumerates them, intersecting each pair once.
+        public List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> Collisions()
+        {
+            ReferenceWitnessDiscovery live = Discovery(CancellationToken.None, CancellationToken.None);
+            live.TryCollisions(out List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions, out _).ShouldBeTrue();
+            live.PairsIntersected.ShouldBe(3);
+            return collisions;
+        }
 
         public ReferenceWitnessDiscovery Discovery(CancellationToken caller, CancellationToken deadline)
         {
