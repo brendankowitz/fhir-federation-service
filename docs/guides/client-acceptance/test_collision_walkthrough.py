@@ -215,6 +215,18 @@ class JudgeTests(VerdictAsserts, unittest.TestCase):
         text = GOOD.replace(ALTERNATE_READ, DIRECT_READ.replace("shard-east", "shard-west"))
         self.assertFailsWith(judge(text, read="direct"), "https://shard-east.example/fhir/Patient/dup")
 
+    def test_the_read_follows_a_first_match_that_is_not_the_east_one(self):
+        lines = GOOD.splitlines()
+        west_first = "\n".join([lines[0], lines[3], lines[2], lines[1], lines[4]])
+        direct = west_first + "\n" + WEST_DIRECT_READ + "\n"
+        alternate = west_first + "\n" + ALTERNATE_READ.replace("east1", "west1") + "\n"
+        self.assertPasses(judge(direct, read="direct"))
+        self.assertPasses(judge(alternate))
+        self.assertFailsWith(
+            judge(west_first + "\n" + DIRECT_READ + "\n", read="direct"),
+            "expected https://shard-west.example/fhir/Patient/dup",
+        )
+
     def test_missing_read_line_fails(self):
         self.assertFailsWith(judge(GOOD.replace(ALTERNATE_READ + "\n", "")), "expected exactly one read line, found 0")
 
@@ -684,6 +696,50 @@ class ChainJudgeTests(VerdictAsserts, unittest.TestCase):
         self.assertFailsWith(
             judge_chain(west_first.replace("shards/west1/", "shards/east1/")),
             "expected https://fed.example/fhir/shards/west1/Observation/obs-dup",
+        )
+
+    @staticmethod
+    def first_printed(owner, resource, mode="alternate"):
+        """CHAIN_RUN with owner's resource printed first and the read line for that resource."""
+        alias = ALIASES[owner]
+        moved = entry_line("match", owner, resource)
+        lines = CHAIN_RUN.splitlines()
+        rest = [line for line in lines[1:7] if line != moved]
+        read = (
+            f"{resource} read via alternate from https://fed.example/fhir/shards/{alias}/{resource}"
+            if mode == "alternate"
+            else f"{resource} read via direct from https://shard-{owner}.example/fhir/{resource}"
+        )
+        return "\n".join([lines[0], moved, *rest, *lines[7:-1], read]) + "\n"
+
+    def test_the_read_resource_is_the_first_printed_matchs_not_a_fixed_one(self):
+        # Every other fixture prints Observation/obs-dup first; these pin the resource to whatever prints first.
+        for owner, resource in (
+            ("east", "Observation/ref-dup-own"), ("east", "Observation/ref-dup-west"),
+            ("west", "Observation/obs-dup-xref"), ("west", "Observation/ref-dup-own"),
+        ):
+            for mode in ("alternate", "direct"):
+                with self.subTest(owner=owner, resource=resource, mode=mode):
+                    self.assertPasses(judge_chain(self.first_printed(owner, resource, mode), read=mode))
+
+    def test_a_read_of_obs_dup_fails_when_another_observation_prints_first(self):
+        text = self.first_printed("east", "Observation/ref-dup-own").replace(
+            "Observation/ref-dup-own read via alternate from https://fed.example/fhir/shards/east1/Observation/ref-dup-own",
+            CHAIN_READ,
+        )
+        self.assertFailsWith(judge_chain(text), "read line is for Observation/obs-dup, expected Observation/ref-dup-own")
+
+    def test_a_direct_read_must_come_from_the_url_of_a_west_first_match(self):
+        text = self.first_printed("west", "Observation/obs-dup-xref", "direct")
+        self.assertPasses(judge_chain(text, read="direct"))
+        wrong = text.replace(
+            "from https://shard-west.example/fhir/Observation/obs-dup-xref",
+            "from https://shard-east.example/fhir/Observation/obs-dup-xref",
+        )
+        self.assertNotEqual(wrong, text)
+        self.assertFailsWith(
+            judge_chain(wrong, read="direct"),
+            "expected https://shard-west.example/fhir/Observation/obs-dup-xref",
         )
 
     def test_an_include_line_fails(self):
