@@ -126,7 +126,18 @@ internal sealed class ReferenceWitnessDiscovery(
                         // out, so the forward-chain probes discriminate on both; otherwise the first, which verification then
                         // finds incomplete unless another pair's names cover the owner.
                         fallback ??= (ca, cb);
-                        HashSet<ShardId> controlled = [.. inventory.Unrelated(ca.Name).Concat(inventory.Unrelated(cb.Name)).Select(key => key.Shard)];
+                        // Classifying names is bounded per Patient but runs over every inventoried row: the run's deadline stops it
+                        // as running out, like the list drawing, and the caller's cancellation propagates.
+                        HashSet<ShardId> controlled;
+                        try
+                        {
+                            controlled = [.. inventory.Unrelated(ca.Name, token).Concat(inventory.Unrelated(cb.Name, token)).Select(key => key.Shard)];
+                        }
+                        catch (OperationCanceledException) when (!caller.IsCancellationRequested)
+                        {
+                            return new Settled(NotWithinBound(a, b, partial: true, listsRanOut: true));
+                        }
+
                         if (controlled.Contains(a.Id) && controlled.Contains(b.Id))
                         {
                             found = (ca, cb);

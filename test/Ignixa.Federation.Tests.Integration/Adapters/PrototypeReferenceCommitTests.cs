@@ -517,6 +517,31 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// The shared family name and another east Patient's family each hold 20,000 distinct words, every one unrelated to every
+    /// other: within the byte budget, but quadratic in words to compare. Past the length ceiling, neither discriminates, so
+    /// the classifier decides without reading a word, no name search sends the shared name, and no owner has a control: the
+    /// Patient view, promptly.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task HugeNames_KeepThePatientView_Promptly()
+    {
+        string shared = string.Join(' ', Enumerable.Range(0, 20_000).Select(i => $"Q{i:x4}"));
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Patients[0] = world.East.Patients[0] with { Family = shared };
+            world.West.Patients[0] = world.West.Patients[0] with { Family = shared };
+            world.East.AddPatient("big", string.Join(' ', Enumerable.Range(0, 20_000).Select(i => $"B{i:x4}")), "Tam");
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, TestContext.Current.CancellationToken);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain("no witnesses (complete inventory); shard east (k7q2) has no complete witness set against shard west (p5w8); missing forward-chain-discriminating-name", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
     /// Compatibility decomposition turns ™ into the letters TM, so a name holding Birch™Orchid tokenized only after it is one
     /// word, BIRCHTMORCHID, while a whole-word engine sees Birch and Orchid. In each direction that engine returns the other
     /// spelling's Patient (scripted as the extra name-search result): it is never a control, never cold. With Orchid probed,
@@ -860,13 +885,15 @@ public sealed class PrototypeReferenceCommitTests
     /// <summary>
     /// The forward-chain probe's name has more witnesses than the certified bound, and every owner's wire limit admits the
     /// ordinary name lookup but not the chain's witness request (<c>_elements=id</c>). The chain is refused at the witness
-    /// stage, not by the bound at the primary stage, so nothing is proven: the host stays cold.
+    /// stage, not by the bound at the primary stage, so nothing is proven: the host stays cold. The family is within the name
+    /// length ceiling, so it discriminates; its percent signs, each sent as %25, make the lookup long enough that every other
+    /// request the run sends still fits the limit.
     /// </summary>
     [Fact]
     public async Task AWitnessRequestThatDoesNotFit_IsNotTakenForTheBoundsRefusal()
     {
-        string family = new('L', 400);
-        int limit = $"/fhir/Patient?name={family}&_count=1".Length + 4;
+        string family = "L" + new string('%', 127);
+        int limit = $"/fhir/Patient?name={Uri.EscapeDataString(family)}&_count=1".Length + 4;
         await using var rig = await LoggedRig.StartAsync(
             world =>
             {

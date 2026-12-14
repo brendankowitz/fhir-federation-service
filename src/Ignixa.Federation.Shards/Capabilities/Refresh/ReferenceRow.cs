@@ -17,6 +17,28 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <param name="NameParts">Every string of every name: each family, given, prefix, suffix and text, in order.</param>
 internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool SubjectMalformed, string? Name, IReadOnlyList<string> NameParts)
 {
+    /// <summary>
+    /// The longest probe name or name part, in UTF-16 units of the value as stored, that can discriminate; checked before any
+    /// reading, so a longer one costs nothing. Every token of every reading is held to it too, since a compatibility
+    /// decomposition can lengthen a value. Clinical registries' name fields are far shorter; a longer one merely is no control.
+    /// </summary>
+    internal const int MaxNameLength = 128;
+
+    /// <summary>
+    /// The most tokens one reading of a value can give (the whole value and up to 11 words) and still discriminate: a name part
+    /// rarely holds more than a few words, and a formatted text a handful.
+    /// </summary>
+    internal const int MaxTokensPerReading = 12;
+
+    /// <summary>The most name parts (family, given, prefix, suffix and text, across every name) a control can have.</summary>
+    internal const int MaxNameParts = 16;
+
+    /// <summary>
+    /// The most token pairs one <see cref="Related"/> call compares; past it the pair is related without comparing any. Within
+    /// the ceilings above it is a backstop: the work for one Patient is at most <see cref="MaxNameParts"/> such calls.
+    /// </summary>
+    internal const int MaxComparisons = 1024;
+
     private const CompareOptions Loose = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreWidth | CompareOptions.IgnoreKanaType;
 
     public string Id => Entry.Key.Id.Value;
@@ -106,7 +128,9 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
     /// folding expands (ß to ss, which simple case mapping misses and the culture comparison does not prefix-match), or, when
     /// the runtime lacks collation and normalization support (<see cref="CollationAvailable"/>), when it holds any non-ASCII
     /// scalar, since equivalences only that support knows, such as kana types or accents, cannot then be ruled out. A row
-    /// without names is never a control.
+    /// without names is never a control. The work is bounded before it starts: a value past <see cref="MaxNameLength"/> or a
+    /// reading past <see cref="MaxTokensPerReading"/> discriminates nothing, and a row with more than <see cref="MaxNameParts"/>
+    /// name parts is no control.
     /// </remarks>
     public bool ClearlyUnrelatedTo(string name) => ClearlyUnrelatedTo(name, CollationAvailable);
 
@@ -130,7 +154,7 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
 
     /// <summary>The rule of <see cref="ClearlyUnrelatedTo(string)"/> with the culture collation present or absent.</summary>
     internal bool ClearlyUnrelatedTo(string name, bool collation) =>
-        NameParts.Count > 0
+        NameParts.Count is > 0 and <= MaxNameParts
         && Discriminates(name, collation)
         && NameParts.All(part => Discriminates(part, collation))
         && !NameParts.Any(part => Related(name, part, Forms, collation));
@@ -138,26 +162,38 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
     /// <summary>
     /// Whether some token of <paramref name="name"/> and some token of <paramref name="part"/>, read under any of
     /// <paramref name="forms"/>, are related: either is a prefix of the other, ordinally or, with <paramref name="collation"/>,
-    /// under the invariant culture's loosest comparison. Monotone in <paramref name="forms"/>: a form only adds tokens.
+    /// under the invariant culture's loosest comparison. A value past <see cref="MaxNameLength"/> is related before any reading,
+    /// and a pair whose distinct tokens make more than <see cref="MaxComparisons"/> pairs is related without comparing them.
+    /// Monotone in <paramref name="forms"/>: a form only adds tokens, so only more pairs.
     /// </summary>
     internal static bool Related(string name, string part, IEnumerable<NameForm> forms, bool collation)
     {
+        if (name.Length > MaxNameLength || part.Length > MaxNameLength)
+        {
+            return true;
+        }
+
         NameForm[] read = [.. forms];
         string[] searched = [.. read.SelectMany(form => form.Tokens(name)).Distinct(StringComparer.Ordinal)];
-        return read.SelectMany(form => form.Tokens(part)).Distinct(StringComparer.Ordinal)
-            .Any(token => searched.Any(other => Prefix(other, token, collation) || Prefix(token, other, collation)));
+        string[] tokens = [.. read.SelectMany(form => form.Tokens(part)).Distinct(StringComparer.Ordinal)];
+        return (long)searched.Length * tokens.Length > MaxComparisons
+            || tokens.Any(token => searched.Any(other => Prefix(other, token, collation) || Prefix(token, other, collation)));
     }
 
     // Whether value starts with prefix, ordinally or, when the collation is real, under the invariant culture's loosest comparison.
     private static bool Prefix(string value, string prefix, bool collation) =>
         value.StartsWith(prefix, StringComparison.Ordinal) || (collation && CultureInfo.InvariantCulture.CompareInfo.IsPrefix(value, prefix, Loose));
 
-    // Whether value can tell names apart: every form gives it a token holding a letter, it holds no expanding scalar as stored or
-    // decomposed, and, without the collation, it is ASCII.
+    // Whether value can tell names apart: it is within the length ceiling as stored, checked first so a longer value is never
+    // read; without the collation, it is ASCII; it holds no expanding scalar as stored or decomposed; and every form reads it
+    // into at most MaxTokensPerReading tokens, each within the length ceiling, one of them holding a letter.
     private static bool Discriminates(string value, bool collation) =>
-        (collation || Ascii.IsValid(value))
+        value.Length <= MaxNameLength
+        && (collation || Ascii.IsValid(value))
         && !new[] { value, value.Normalize(NormalizationForm.FormD), value.Normalize(NormalizationForm.FormKD) }.Any(read => read.EnumerateRunes().Any(Expands))
-        && Forms.All(form => form.Tokens(value).Any(token => token.EnumerateRunes().Any(Rune.IsLetter)));
+        && Forms.All(form => form.Tokens(value).Take(MaxTokensPerReading + 1).ToList() is { Count: <= MaxTokensPerReading } tokens
+            && tokens.All(token => token.Length <= MaxNameLength)
+            && tokens.Any(token => token.EnumerateRunes().Any(Rune.IsLetter)));
 
     private static bool ProbeCollation()
     {

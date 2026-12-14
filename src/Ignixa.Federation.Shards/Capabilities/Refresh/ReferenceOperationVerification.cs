@@ -130,7 +130,7 @@ internal sealed class ReferenceOperationVerification
                     return _step.Refuse();
                 }
 
-                discriminated.UnionWith(_inventory.Unrelated(witness.Name).Select(key => key.Shard));
+                discriminated.UnionWith(_inventory.Unrelated(witness.Name, _token).Select(key => key.Shard));
             }
         }
 
@@ -383,7 +383,7 @@ internal sealed class ReferenceOperationVerification
 
         // A correct search for a name every inventoried Patient might match can return them all, which proves nothing about
         // its filter: nothing is sent, and the owners it would have covered stay uncovered.
-        HashSet<ResourceKey> unrelated = _inventory.Unrelated(w.Name);
+        IReadOnlySet<ResourceKey> unrelated = _inventory.Unrelated(w.Name, _token);
         if (unrelated.Count == 0)
         {
             return (true, null);

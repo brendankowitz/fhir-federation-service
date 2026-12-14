@@ -13,6 +13,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 internal sealed class ReferenceInventory(ShardRegistry registry)
 {
     private readonly ReferenceClassifier _classifier = new(registry);
+    private readonly Dictionary<string, IReadOnlySet<ResourceKey>> _unrelated = new(StringComparer.Ordinal);
 
     /// <summary>Gets each read owner's Patient inventory.</summary>
     public Dictionary<ShardId, ShardInventory> Patients { get; } = [];
@@ -76,8 +77,28 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
     /// <summary>
     /// The keys of every inventoried Patient, on every owner, that a search for <paramref name="name"/> must leave out: each
     /// clearly unrelated to it (<see cref="ReferenceRow.ClearlyUnrelatedTo(string)"/>). Empty when the inventory holds none, so a
-    /// correct search for that name could return every Patient and prove nothing about its filter.
+    /// correct search for that name could return every Patient and prove nothing about its filter. Each name is classified once
+    /// per run, the Patient inventories being complete by then; the token is observed before every row.
     /// </summary>
-    public HashSet<ResourceKey> Unrelated(string name) =>
-        [.. Patients.Values.SelectMany(inventory => inventory.Rows).Where(row => row.ClearlyUnrelatedTo(name)).Select(row => row.Entry.Key)];
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled; nothing is kept.</exception>
+    public IReadOnlySet<ResourceKey> Unrelated(string name, CancellationToken cancellationToken)
+    {
+        if (_unrelated.TryGetValue(name, out IReadOnlySet<ResourceKey>? known))
+        {
+            return known;
+        }
+
+        var keys = new HashSet<ResourceKey>();
+        foreach (ReferenceRow row in Patients.Values.SelectMany(inventory => inventory.Rows))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (row.ClearlyUnrelatedTo(name))
+            {
+                keys.Add(row.Entry.Key);
+            }
+        }
+
+        _unrelated[name] = keys;
+        return keys;
+    }
 }
