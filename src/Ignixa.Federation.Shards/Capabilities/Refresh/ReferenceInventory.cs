@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Ignixa.Federation.Core.Execution.References;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
@@ -71,6 +72,9 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
     public List<ReferenceRow> Expected(ShardDescriptor queried, IReadOnlyCollection<ResourceKey> targets) =>
         [.. Observations[queried.Id].Rows.Where(r => Meaning(queried, r).Key is { } meant && targets.Contains(meant))];
 
+    /// <summary>Gets how many names this run has classified and kept.</summary>
+    internal int ClassifiedNames => _unrelated.Count;
+
     /// <summary>The inventoried Patient at <paramref name="key"/>.</summary>
     public ReferenceRow PatientRow(ResourceKey key) => Patients[key.Shard].Rows.Single(r => r.Id == key.Id.Value);
 
@@ -78,11 +82,19 @@ internal sealed class ReferenceInventory(ShardRegistry registry)
     /// The keys of every inventoried Patient, on every owner, that a search for <paramref name="name"/> must leave out: each
     /// clearly unrelated to it (<see cref="ReferenceRow.ClearlyUnrelatedTo(string)"/>). Empty when the inventory holds none, so a
     /// correct search for that name could return every Patient and prove nothing about its filter. Each name is classified once
-    /// per run, the Patient inventories being complete by then; the token is observed before every row.
+    /// per run, the Patient inventories being complete by then. The token is observed first, before the cache, and before every
+    /// row; a name past <see cref="ReferenceRow.MaxNameLength"/> discriminates nothing, so it gets the one empty answer without
+    /// being hashed or kept.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled; nothing is kept.</exception>
     public IReadOnlySet<ResourceKey> Unrelated(string name, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (name.Length > ReferenceRow.MaxNameLength)
+        {
+            return FrozenSet<ResourceKey>.Empty;
+        }
+
         if (_unrelated.TryGetValue(name, out IReadOnlySet<ResourceKey>? known))
         {
             return known;

@@ -61,11 +61,31 @@ internal sealed class ReferenceWitnessDiscovery(
             return new Settled(NotWithinBound(stopped.A, stopped.B, partial: false, listsRanOut: true));
         }
 
+        if (SettleFromPatients(collisions) is { } settled)
+        {
+            return settled;
+        }
+
+        await ReadInventoriesAsync(ObservationType, inventory.Observations).ConfigureAwait(false);
+        return Decide(collisions);
+    }
+
+    /// <summary>Gets or sets a test seam called at fixed points of the work ("pair", "candidate", "draw"); never set in production.</summary>
+    internal Action<string>? Checkpoint { get; set; }
+
+    /// <summary>
+    /// What the Patient inventories alone settle, before any Observation is read: a pair proven to share no Patient, an owner
+    /// with too few Patients, or a pair whose prefixes share none.
+    /// </summary>
+    /// <param name="collisions">Every owner pair with the Patient ids both inventories hold.</param>
+    /// <returns>The settlement, or <see langword="null"/> when the Observation inventories must be read.</returns>
+    internal Settled? SettleFromPatients(IReadOnlyList<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions)
+    {
         // Every pair of owners must be witnessed, so one pair whose completed Patient inventories share no id proves the set
         // absent, whichever pair the registry lists first.
         if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0 && PatientsComplete(pair.A) && PatientsComplete(pair.B)) is { A: { } lonelyA, B: { } lonelyB })
         {
-            return new Settled(new ReferenceCertificationOutcome.NoWitnesses(lonelyA, lonelyB, "shared-patient"));
+            return Settle(new ReferenceCertificationOutcome.NoWitnesses(lonelyA, lonelyB, "shared-patient"), lonelyA, lonelyB, partial: false);
         }
 
         // An owner whose completed Patient inventory holds no Patient beside the shared one proves absence from the Patient
@@ -73,17 +93,16 @@ internal sealed class ReferenceWitnessDiscovery(
         // catalog's replay probe needs two Patients too, but it is a separate, earlier read.
         if (Shards.FirstOrDefault(shard => PatientsComplete(shard) && inventory.Patients[shard.Id].Rows.Count < MinimumPatients) is { } small)
         {
-            return new Settled(new ReferenceCertificationOutcome.NoWitnesses(small, PeerOf(small, collisions), "other-patient"));
+            return Settle(new ReferenceCertificationOutcome.NoWitnesses(small, PeerOf(small, collisions), "other-patient"), small, PeerOf(small, collisions), partial: false);
         }
 
         // A pair whose Patient prefixes share no id cannot be witnessed within the bound; no Observation is read for it.
         if (collisions.FirstOrDefault(pair => pair.Ids.Length == 0) is { A: { } boundA, B: { } boundB })
         {
-            return new Settled(NotWithinBound(boundA, boundB, partial: false, listsRanOut: false));
+            return Settle(NotWithinBound(boundA, boundB, partial: false, listsRanOut: false), boundA, boundB, partial: false);
         }
 
-        await ReadInventoriesAsync(ObservationType, inventory.Observations).ConfigureAwait(false);
-        return Decide(collisions);
+        return null;
     }
 
     /// <summary>
@@ -91,7 +110,8 @@ internal sealed class ReferenceWitnessDiscovery(
     /// or a bound, over <paramref name="collisions"/> as <see cref="TryCollisions"/> enumerated them, never intersected again.
     /// Every pair's Patient inventories share an id, as <see cref="DiscoverAsync"/> has checked by then. The run's
     /// deadline is observed at every pair and every candidate id, whether or not it reaches name classification, and before
-    /// witnesses are returned: once it has passed, the run settles on the budget bound, never on absence or witnesses.
+    /// witnesses are returned, and again at every settlement: once it has passed, the run settles on the budget bound, never on
+    /// absence or witnesses.
     /// </summary>
     /// <param name="collisions">Every owner pair with the Patient ids both inventories hold.</param>
     /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
@@ -125,6 +145,7 @@ internal sealed class ReferenceWitnessDiscovery(
 
                 (ReferenceWitness? ca, string? missingA) = FindCandidate(a, b, id);
                 (ReferenceWitness? cb, string? missingB) = FindCandidate(b, a, id);
+                Checkpoint?.Invoke("candidate");
                 if (ca is not null && cb is not null)
                 {
                     // The pair's lookups (one key, the other, both) are sent to every owner, and each is held to the same
@@ -206,7 +227,7 @@ internal sealed class ReferenceWitnessDiscovery(
             else if (!undecided && PatientsComplete(a) && PatientsComplete(b))
             {
                 (ShardDescriptor owner, ShardDescriptor other, string missing) = incomplete ?? (a, b, "shared-patient");
-                return new Settled(new ReferenceCertificationOutcome.NoWitnesses(owner, other, missing));
+                return Settle(new ReferenceCertificationOutcome.NoWitnesses(owner, other, missing), a, b, partial: true);
             }
             else
             {
@@ -227,9 +248,10 @@ internal sealed class ReferenceWitnessDiscovery(
             // Every concrete assignment of other owners, not one: a backend may treat a list under one owner's base
             // differently from the same shape under another's.
             ReferenceListPattern.Draws draws = ReferenceListPattern.DrawEvery(patterns, inventory.Spellings(shard), Registered, WireOrder, Conclusive(shard), caller, token);
+            Checkpoint?.Invoke("draw");
             if (draws.Absent is { } absentShape)
             {
-                return new Settled(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"));
+                return Settle(new ReferenceCertificationOutcome.NoWitnesses(shard, PeerOf(shard, collisions), $"reference-list {absentShape}"), shard, PeerOf(shard, collisions), partial: true);
             }
 
             if (draws.Lists is { } drawn)
@@ -246,18 +268,12 @@ internal sealed class ReferenceWitnessDiscovery(
         // and as the budget running out when a list search stopped at its own.
         if (unresolved.FirstOrDefault() is { A: { } openA, B: { } openB })
         {
-            return new Settled(NotWithinBound(openA, openB, partial: true, drawsRanOut));
+            return Settle(NotWithinBound(openA, openB, partial: true, drawsRanOut), openA, openB, partial: true);
         }
 
         if (unlisted is not null)
         {
-            return new Settled(NotWithinBound(unlisted, PeerOf(unlisted, collisions), partial: true, drawsRanOut));
-        }
-
-        if (DeadlinePassed())
-        {
-            (ReferenceWitness first, ReferenceWitness second) = candidates[0];
-            return new Settled(NotWithinBound(first.Owner, second.Owner, partial: true, listsRanOut: true));
+            return Settle(NotWithinBound(unlisted, PeerOf(unlisted, collisions), partial: true, drawsRanOut), unlisted, PeerOf(unlisted, collisions), partial: true);
         }
 
         List<(ReferenceWitness A, ReferenceWitness B)> witnesses = candidates;
@@ -268,7 +284,15 @@ internal sealed class ReferenceWitnessDiscovery(
             partners.TryAdd(b.Owner.Id, a.Owner);
         }
 
-        return new Found(new ReferenceWitnessSet(witnesses, partners, lists));
+        // The final set is built: a cancellation that arrived while it was is observed before it is returned.
+        var set = new ReferenceWitnessSet(witnesses, partners, lists);
+        if (DeadlinePassed())
+        {
+            (ReferenceWitness first, ReferenceWitness second) = witnesses[0];
+            return new Settled(NotWithinBound(first.Owner, second.Owner, partial: true, listsRanOut: true));
+        }
+
+        return new Found(set);
     }
 
     /// <summary>
@@ -297,6 +321,11 @@ internal sealed class ReferenceWitnessDiscovery(
 
         return null;
     }
+
+    // Every settlement passes here, so a cancellation that arrived during the work that reached it is never hidden behind it:
+    // the caller's propagates, and once the run's deadline has passed the outcome is the budget bound for the same pair.
+    private Settled Settle(ReferenceCertificationOutcome outcome, ShardDescriptor a, ShardDescriptor b, bool partial) =>
+        new(DeadlinePassed() ? NotWithinBound(a, b, partial, listsRanOut: true) : outcome);
 
     // Whether the run's deadline has passed, so the decision must settle on the budget bound; the caller's own cancellation is
     // never taken for it and propagates.
@@ -335,6 +364,7 @@ internal sealed class ReferenceWitnessDiscovery(
                 PairsIntersected++;
                 string[] ids = [.. inventory.Patients[a.Id].Rows.Select(r => r.Id).Intersect(inventory.Patients[b.Id].Rows.Select(r => r.Id), StringComparer.Ordinal).Order(StringComparer.Ordinal)];
                 collisions.Add((a, b, ids));
+                Checkpoint?.Invoke("pair");
             }
         }
 

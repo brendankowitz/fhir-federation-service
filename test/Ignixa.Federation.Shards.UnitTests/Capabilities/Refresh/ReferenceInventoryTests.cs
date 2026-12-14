@@ -24,7 +24,7 @@ public sealed class ReferenceInventoryTests
         inventory.Unrelated("Orchid", CancellationToken.None).ShouldHaveSingleItem().Id.Value.ShouldBe("p");
     }
 
-    /// <summary>Each name is classified once per run: a second call for it reads no row and returns the same answer.</summary>
+    /// <summary>Each name is classified once per run: a second call for it returns the same answer.</summary>
     [Fact]
     public async Task Unrelated_ClassifiesEachNameOncePerRun()
     {
@@ -33,7 +33,39 @@ public sealed class ReferenceInventoryTests
 
         IReadOnlySet<ResourceKey> first = inventory.Unrelated("Orchid", CancellationToken.None);
 
-        inventory.Unrelated("Orchid", new CancellationToken(canceled: true)).ShouldBeSameAs(first);
+        inventory.Unrelated("Orchid", CancellationToken.None).ShouldBeSameAs(first);
+        inventory.ClassifiedNames.ShouldBe(1);
+    }
+
+    /// <summary>The token is observed before the cache too: a name already classified still throws once cancelled.</summary>
+    [Fact]
+    public async Task ACachedName_StillObservesCancellation()
+    {
+        await using var rig = new RefreshRig();
+        ReferenceInventory inventory = Inventory(rig, "Birch");
+        _ = inventory.Unrelated("Orchid", CancellationToken.None);
+
+        Should.Throw<OperationCanceledException>(() => inventory.Unrelated("Orchid", new CancellationToken(canceled: true)));
+    }
+
+    /// <summary>
+    /// A name past the length ceiling discriminates nothing, so it is unrelated to no Patient, decided before the name is
+    /// hashed or kept: every such name gets the same empty answer and the run's cache is untouched. Cancellation still comes
+    /// first.
+    /// </summary>
+    [Fact]
+    public async Task AnOverlengthName_IsUnrelatedToNothing_AndIsNeverKept()
+    {
+        await using var rig = new RefreshRig();
+        ReferenceInventory inventory = Inventory(rig, "Birch");
+        string overlength = "Q" + new string('x', ReferenceRow.MaxNameLength);
+
+        IReadOnlySet<ResourceKey> none = inventory.Unrelated(overlength, CancellationToken.None);
+
+        none.ShouldBeEmpty();
+        inventory.Unrelated(overlength + "y", CancellationToken.None).ShouldBeSameAs(none);
+        inventory.ClassifiedNames.ShouldBe(0);
+        Should.Throw<OperationCanceledException>(() => inventory.Unrelated(overlength, new CancellationToken(canceled: true)));
     }
 
     private static ReferenceInventory Inventory(RefreshRig rig, string family)

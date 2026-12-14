@@ -903,12 +903,40 @@ public sealed class PrototypeReferenceCommitTests
                 world.East.AddPatient("long-2", family, "Lo");
             },
             new Dictionary<string, ShardRequestLimits> { ["east"] = new(limit, 8192), ["west"] = new(limit, 8192) });
+        var answered = new System.Collections.Concurrent.ConcurrentQueue<(string Target, int? Status)>();
+        Func<Shards.UnitTests.Http.LoopbackFhirServer, Shards.UnitTests.Http.RecordedRequest, Shards.UnitTests.Http.ScriptedResponse?> answer = rig.Owners.Override!;
+        rig.Owners.Override = (server, request) =>
+        {
+            Shards.UnitTests.Http.ScriptedResponse? response = answer(server, request);
+            answered.Enqueue((request.Target, response?.StatusCode));
+            return response;
+        };
 
         (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
 
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         rig.Logs.Entries.Where(e => e.Level == LogLevel.Warning).ShouldHaveSingleItem(logs)
             .Message.ShouldContain("probe ForwardChain failed on shard east (k7q2) against shard west (p5w8)");
+
+        // The ordinary name lookup reached both owners and was answered, every page of it; nothing but its continuation pages
+        // followed on either owner, so the chain's id-only witness request was refused before it was sent, and no rewritten
+        // primary followed.
+        string lookup = $"/fhir/Patient?name={Uri.EscapeDataString(family)}&_count=1";
+        foreach (Shards.UnitTests.Http.LoopbackFhirServer owner in new[] { rig.Owners.East, rig.Owners.West })
+        {
+            string[] targets = [.. owner.Requests.Select(r => r.Target)];
+            int sent = Array.IndexOf(targets, lookup);
+            sent.ShouldBeGreaterThanOrEqualTo(0, logs);
+            string[] after = targets[(sent + 1)..];
+            after.ShouldAllBe(target => target.StartsWith("/fhir/Patient?ct=", StringComparison.Ordinal), logs);
+            answered.Where(a => a.Target == lookup || after.Contains(a.Target)).ShouldAllBe(a => a.Status == 200, logs);
+        }
+
+        answered.Count(a => a.Target == lookup).ShouldBe(2, logs);
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests).ShouldAllBe(
+            r => !r.Target.Contains("_elements", StringComparison.Ordinal)
+                && !(r.Target.StartsWith("/fhir/Observation", StringComparison.Ordinal) && r.Target.Contains("long-", StringComparison.Ordinal)),
+            logs);
     }
 
     /// <summary>

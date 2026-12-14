@@ -119,7 +119,116 @@ public sealed class ReferenceWitnessDiscoveryTests
         Should.Throw<OperationCanceledException>(() => run.Discovery(cancelled, cancelled).Decide(run.Collisions()));
     }
 
+    /// <summary>
+    /// The caller cancels, or the deadline passes, while the last candidate id is examined: the pair it belongs to would then
+    /// be proven absent. The settlement observes both, the caller's first: it throws, or settles on the budget bound.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACancellationArrivingAtTheLastCandidate_IsObservedAtTheSettlement(bool callerCancels)
+    {
+        await using var run = new Run();
+        TwoWitnessedPairsAndOneAbsent(run);
+        IReadOnlyList<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions = run.Collisions();
+        (ReferenceWitnessDiscovery discovery, CancellationTokenSource arriving) = run.CancelledAt("candidate", 3, callerCancels);
+
+        ShouldObserve(callerCancels, () => discovery.Decide(collisions));
+        arriving.IsCancellationRequested.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// The caller cancels, or the deadline passes, as the first owner's lists are drawn: a shape it cannot draw would then
+    /// prove the witnesses absent. The settlement observes both, the caller's first.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACancellationArrivingDuringTheDraws_IsObservedAtTheSettlement(bool callerCancels)
+    {
+        await using var run = new Run();
+        EveryPairWitnessedByOneId(run);
+        IReadOnlyList<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions = run.Collisions();
+        (ReferenceWitnessDiscovery discovery, CancellationTokenSource arriving) = run.CancelledAt("draw", 1, callerCancels);
+
+        ShouldObserve(callerCancels, () => discovery.Decide(collisions));
+        arriving.IsCancellationRequested.ShouldBeTrue();
+    }
+
+    /// <summary>The control for the draws: with nothing cancelled, one id per pair proves a list shape absent.</summary>
+    [Fact]
+    public async Task OneIdPerPair_ProvesAListShapeAbsent()
+    {
+        await using var run = new Run();
+        EveryPairWitnessedByOneId(run);
+
+        ReferenceWitnessDiscovery.Result result = run.Discovery(CancellationToken.None, CancellationToken.None).Decide(run.Collisions());
+
+        result.ShouldBeOfType<ReferenceWitnessDiscovery.Settled>().Outcome.ShouldBeOfType<ReferenceCertificationOutcome.NoWitnesses>()
+            .Missing.ShouldStartWith("reference-list");
+    }
+
+    /// <summary>
+    /// The caller cancels, or the deadline passes, as the last owner pair is intersected; east and north share no Patient,
+    /// which the Patient inventories alone would prove absent. That early settlement observes both, the caller's first.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ACancellationArrivingAsThePairsAreEnumerated_IsObservedAtTheEarlySettlement(bool callerCancels)
+    {
+        await using var run = new Run();
+        run.Patients(run.East, ("e1", "Orchid"), ("ew", "Birch"));
+        run.Patients(run.North, ("n1", "Orchid"), ("nw", "Birch"));
+        run.Patients(run.West, ("ew", "Orchid"), ("nw", "Birch"));
+        (ReferenceWitnessDiscovery discovery, CancellationTokenSource arriving) = run.CancelledAt("pair", 3, callerCancels);
+        discovery.TryCollisions(out List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions, out _).ShouldBeTrue();
+
+        ShouldObserve(callerCancels, () => discovery.SettleFromPatients(collisions)!);
+        arriving.IsCancellationRequested.ShouldBeTrue();
+    }
+
+    /// <summary>The control for the early settlement: with nothing cancelled, east and north are proven to share no Patient.</summary>
+    [Fact]
+    public async Task APairSharingNoPatient_IsProvenAbsentFromThePatientsAlone()
+    {
+        await using var run = new Run();
+        run.Patients(run.East, ("e1", "Orchid"), ("ew", "Birch"));
+        run.Patients(run.North, ("n1", "Orchid"), ("nw", "Birch"));
+        run.Patients(run.West, ("ew", "Orchid"), ("nw", "Birch"));
+        ReferenceWitnessDiscovery discovery = run.Discovery(CancellationToken.None, CancellationToken.None);
+        discovery.TryCollisions(out List<(ShardDescriptor A, ShardDescriptor B, string[] Ids)> collisions, out _).ShouldBeTrue();
+
+        discovery.SettleFromPatients(collisions).ShouldNotBeNull().Outcome.ShouldBeOfType<ReferenceCertificationOutcome.NoWitnesses>();
+    }
+
     private static readonly string[] WitnessedIds = ["en", "ew"];
+
+    private static readonly string[] SharedIds = ["x"];
+
+    // Every owner holds x and y, and stores x in every spelling under every base: every pair is witnessed by x, with y as a
+    // name control, but no owner stores a reference to a second id of its own, so no list of two own Patients can be drawn.
+    private static void EveryPairWitnessedByOneId(Run run)
+    {
+        foreach (ShardDescriptor owner in run.Owners)
+        {
+            run.Patients(owner, ("x", "Orchid"), ("y", "Birch"));
+            run.Observations(owner, [.. SharedIds.SelectMany(id => run.EverySpelling(owner, id))]);
+        }
+    }
+
+    // The caller's cancellation must throw; the deadline must settle on the budget bound, never on absence or witnesses.
+    private static void ShouldObserve(bool callerCancels, Func<ReferenceWitnessDiscovery.Result> decide)
+    {
+        if (callerCancels)
+        {
+            Should.Throw<OperationCanceledException>(() => decide());
+        }
+        else
+        {
+            ShouldBeTheBudgetBound(decide());
+        }
+    }
 
     // East and north share en, east and west ew, each referenced by every owner in every spelling under every base; north and
     // west share only nw, which no owner references.
@@ -145,6 +254,7 @@ public sealed class ReferenceWitnessDiscoveryTests
     {
         private readonly RefreshRig _rig = new();
         private readonly MultiShardHttpClient _router;
+        private readonly List<CancellationTokenSource> _sources = [];
 
         public Run()
         {
@@ -185,8 +295,31 @@ public sealed class ReferenceWitnessDiscoveryTests
             return collisions;
         }
 
+        // A discovery whose caller cancels, or whose deadline passes, when its checkpoint is reached for the nth time.
+        public (ReferenceWitnessDiscovery Discovery, CancellationTokenSource Arriving) CancelledAt(string point, int nth, bool callerCancels)
+        {
+            var caller = new CancellationTokenSource();
+            var deadline = new CancellationTokenSource();
+            _sources.Add(caller);
+            _sources.Add(deadline);
+            CancellationTokenSource arriving = callerCancels ? caller : deadline;
+            ReferenceWitnessDiscovery discovery = Discovery(caller.Token, deadline.Token);
+            int reached = 0;
+            discovery.Checkpoint = at =>
+            {
+                if (at == point && ++reached == nth)
+                {
+                    arriving.Cancel();
+                }
+            };
+            return (discovery, arriving);
+        }
+
+        // As production links them: the run's token carries the caller's cancellation as well as the deadline.
         public ReferenceWitnessDiscovery Discovery(CancellationToken caller, CancellationToken deadline)
         {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, deadline);
+            _sources.Add(linked);
             ReferenceProbeBudget budget = ReferenceProbeBudget.ForOneRun();
             ShardCapabilitySnapshot start = _rig.Refresher.Current;
             return new ReferenceWitnessDiscovery(
@@ -195,12 +328,13 @@ public sealed class ReferenceWitnessDiscoveryTests
                 Inventory,
                 new ReferenceStep(ReferencePathTerms.InShardIdOrder(start.Descriptors)[0]),
                 caller,
-                deadline);
+                linked.Token);
         }
 
         public async ValueTask DisposeAsync()
         {
             _router.Dispose();
+            _sources.ForEach(source => source.Dispose());
             await _rig.DisposeAsync();
         }
 
