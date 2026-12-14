@@ -287,10 +287,10 @@ hold the include entries. `ReadViaFederationAsync(entry)` reads a match or an in
 the federation credential. `ReadDirectAsync(entry)` reads it from its `fullUrl` on an allowed owner, with that owner's
 credential; see
 [FederationClient.cs](../../samples/Ignixa.Federation.SampleClient/FederationClient.cs). An include may live on a
-different owner than its match. A direct read then needs that owner's base in `--direct-shard` and that owner's
-credential. Otherwise `ReadDirectAsync` rejects the entry with `LinkRejectedException` before it sends anything.
-Treat the alternate link as
-opaque: don't build `shards/<alias>/...` yourself, follow the link the entry carries. See
+different owner than its match. If that owner's base is not in `--direct-shard`, `ReadDirectAsync` rejects the entry
+with `LinkRejectedException` before it sends anything. Without that owner's credential, the request goes out
+unauthenticated and the owner's refusal surfaces as an HTTP error. Treat the alternate link as opaque: don't build
+`shards/<alias>/...` yourself, follow the link the entry carries. See
 [Read a match](../site/client-reads.md) for both routes and their credentials.
 
 ### Search through a forward chain
@@ -339,8 +339,8 @@ owners needed no token, so that run used a placeholder `SHARD_ACCESS_TOKEN` and 
 Three of these limits were observed: the `_revinclude` cap at `_count=4` (with the 200 at `_count=3`), the `_include`
 400 and the `_has` 400. The rest come from [Search support](../site/status.md) and the
 [sample README](../../samples/Ignixa.Federation.SampleClient/README.md), and were not observed here: the chain cap of
-3 witnesses, "before any owner is searched", the refusal of token OR lists such as `_id=a,b`, and the combination
-limits.
+3 witnesses, that the `_include` and `_has` refusals come before any owner is searched, the refusal of token OR lists
+such as `_id=a,b`, and the combination limits.
 
 - **At most 3 matches or witnesses.** Each owner is sent one list that holds the page's matches (for `_revinclude`) or
   the witnesses (for the chain) from all owners, at most 3. A `_revinclude` page with more than 3 matches in total, or
@@ -384,7 +384,8 @@ limits.
     issue error/not-supported: Search parameter 0 is not supported: the chain is not supported; one certified reference hop is the limit.
   ```
 - **No combinations.** Neither path combines with a count-only search (`_summary=count` or `_count=0`), a paged total
-  (`_total`), a `_sort` or a second chain. The forward chain also does not combine with an include.
+  (`_total`) or a `_sort`. `_revinclude` does not combine with any chain; the forward chain does not combine with
+  another chain or with an include.
 - **Grants for both types.** Per [Search support](../site/status.md), a denied include type is omitted with a generic
   outcome, and the chain needs read grants for both types. This was not observed with a missing grant; the
   documentation states it.
