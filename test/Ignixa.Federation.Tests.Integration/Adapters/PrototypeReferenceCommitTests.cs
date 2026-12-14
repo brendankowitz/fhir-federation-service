@@ -517,6 +517,35 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
+    /// Compatibility decomposition turns ™ into the letters TM, so a name holding Birch™Orchid tokenized only after it is one
+    /// word, BIRCHTMORCHID, while a whole-word engine sees Birch and Orchid. In each direction that engine returns the other
+    /// spelling's Patient (scripted as the extra name-search result): it is never a control, never cold. With Orchid probed,
+    /// the candidate's id is not stored under every base, so the chain's list is incomplete; with Birch™Orchid probed the
+    /// same holds, unless the runtime lacks collation and normalization support, where a non-ASCII name discriminates nothing.
+    /// Either way, the Patient view.
+    /// </summary>
+    [Theory]
+    [InlineData(ReferenceWitnessWorld.SharedFamily, "Birch\u2122Orchid", true)]
+    [InlineData("Birch\u2122Orchid", ReferenceWitnessWorld.SharedFamily, false)]
+    public async Task ACompatibilityDecompositionThatJoinsWords_IsNoControl(string shared, string candidate, bool asciiProbe)
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.Patients[0] = world.East.Patients[0] with { Family = shared };
+            world.West.Patients[0] = world.West.Patients[0] with { Family = shared };
+            world.East.AddPatient("tm", candidate, "Tam");
+            world.East.NameSearchAlsoReturns = "tm";
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
+        logs.ShouldContain(asciiProbe || CollationAvailable ? "missing forward-chain-same-id-control" : "missing forward-chain-discriminating-name", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
     /// A full case fold expands ß to ss, which no rune-by-rune fold reproduces. In each direction a correct engine may return
     /// the other spelling's Patient (scripted here as the extra name-search result): it is never a control, never cold. With ß
     /// in the probe name, the name discriminates nothing; with ß only in the candidate, the candidate is no control, and its

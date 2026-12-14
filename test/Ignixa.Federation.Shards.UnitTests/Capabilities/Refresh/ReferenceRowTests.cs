@@ -23,6 +23,11 @@ public sealed class ReferenceRowTests
     [InlineData("""[{"family":"\uD801\uDC28\uD801\uDC29","given":["\uD801\uDC28"]}]""", "\uD801\uDC00\uD801\uDC01", false)]
     [InlineData("""[{"family":"\uD801\uDC28\uD801\uDC29"}]""", "Orchid", true)]
     [InlineData("""[{"family":"\uFB01eld"}]""", "Field", false)]
+    [InlineData("""[{"family":"Birch\u2122Orchid"}]""", "Orchid", false)]
+    [InlineData("""[{"family":"Orchid"}]""", "Birch\u2122Orchid", false)]
+    [InlineData("""[{"family":"Cedar"}]""", "Birch\u2122Orchid", true)]
+    [InlineData("""[{"family":"Birch\u2460Orchid"}]""", "Orchid", false)]
+    [InlineData("""[{"family":"\u2122"}]""", "Orchid", false)]
     [InlineData("""[{"family":"STRASSE"}]""", "Straße", false)]
     [InlineData("""[{"family":"Straße"}]""", "STRASSE", false)]
     [InlineData("""[{"family":"Straße"}]""", "STRAS", false)]
@@ -85,6 +90,66 @@ public sealed class ReferenceRowTests
     public void ClearlyUnrelatedTo_UsesThisRuntimesCollation(string names, string probe) =>
         Names(names).ClearlyUnrelatedTo(probe).ShouldBe(Names(names).ClearlyUnrelatedTo(probe, ReferenceRow.CollationAvailable));
 
+    /// <summary>
+    /// A corpus of name pairs holding compatibility characters (™, ①, ligatures, full-width letters), combining marks, an
+    /// expanding fold and a supplementary-plane case pair, each read both ways round.
+    /// </summary>
+    public static TheoryData<string, string> NamePairs => new()
+    {
+        { "Birch\u2122Orchid", "Orchid" },
+        { "Birch\u2460Orchid", "Orchid" },
+        { "\uFB01eld", "Field" },
+        { "\uFF2Frchid", "Orchid" },
+        { "Jose\u0301", "Jos\u00E9" },
+        { "Zoe\u0308y", "Zoey" },
+        { "\u0301", "Orchid" },
+        { "Stra\u00DFe", "STRAS" },
+        { "\U00010400\U00010401", "\U00010428\U00010429" },
+        { "\u2122", "TM" },
+        { "Birch", "Orchid" },
+        { "Van Orchid", "Orchidee" },
+    };
+
+    /// <summary>
+    /// Adding a form never turns a related pair unrelated: for every pair of form sets S ⊆ T, related under S implies related
+    /// under T, with and without the culture collation, in both argument orders. So every form the classifier reads can only
+    /// take a candidate out of the controls.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(NamePairs))]
+    public void Relatedness_IsMonotoneInTheForms(string a, string b)
+    {
+        IReadOnlyList<ReferenceRow.NameForm> all = ReferenceRow.Forms;
+        all.Count.ShouldBe(6);
+        for (int s = 0; s < 1 << all.Count; s++)
+        {
+            for (int t = s; t < 1 << all.Count; t = (t + 1) | s)
+            {
+                ReferenceRow.NameForm[] smaller = Subset(all, s);
+                ReferenceRow.NameForm[] larger = Subset(all, t);
+                foreach (bool collation in (bool[])[true, false])
+                {
+                    foreach ((string name, string part) in new[] { (a, b), (b, a) })
+                    {
+                        if (ReferenceRow.Related(name, part, smaller, collation))
+                        {
+                            ReferenceRow.Related(name, part, larger, collation).ShouldBeTrue(
+                                $"{name} and {part} are related under forms {s} but not under {t} (collation {collation}).");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Under all forms together, the pair the decomposition joins is related, whichever side is probed.</summary>
+    [Theory]
+    [InlineData("Birch\u2122Orchid", "Orchid")]
+    [InlineData("Orchid", "Birch\u2122Orchid")]
+    [InlineData("Birch\u2460Orchid", "Orchid")]
+    public void CompatibilityCharactersBetweenWords_LeaveEachWordAToken(string name, string part) =>
+        ReferenceRow.Related(name, part, ReferenceRow.Forms, collation: false).ShouldBeTrue();
+
     /// <summary>Every name string the rule reads is decoded as the row arrives; one that cannot be breaks the contract.</summary>
     [Theory]
     [InlineData("""{"text":"\uD800"}""")]
@@ -92,6 +157,9 @@ public sealed class ReferenceRowTests
     [InlineData("""{"family":"Ok","suffix":["\uD800"]}""")]
     public void AnUndecodableNameString_IsAContractFailure(string name) =>
         Should.Throw<ShardFailureException>(() => Patient($$"""{"resourceType":"Patient","id":"p","name":[{{name}}]}"""));
+
+    private static ReferenceRow.NameForm[] Subset(IReadOnlyList<ReferenceRow.NameForm> forms, int mask) =>
+        [.. forms.Where((_, i) => (mask & (1 << i)) != 0)];
 
     private static ReferenceRow Names(string names) => Patient($$"""{"resourceType":"Patient","id":"p","name":{{names}}}""");
 

@@ -92,24 +92,21 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
 
     /// <summary>
     /// Whether a search for <paramref name="name"/> must leave this Patient out under any string matching an engine plausibly
-    /// applies, so the probe treats returning it as a failure. Both sides are folded by Unicode scalar, never by UTF-16 unit:
-    /// compatibility decomposition, every combining mark dropped, each scalar lower- then upper-cased invariantly. Each is taken
-    /// whole and split into its runs of letters and digits. The row is clearly unrelated only when the name and every one of
-    /// its name parts (every family, given, prefix, suffix and text) fold to a form holding a letter and hold no scalar whose
-    /// full case folding expands, and no form of the name and no form of any part is a prefix of the other, neither ordinally
-    /// nor under the invariant culture's comparison ignoring case, non-spacing marks, width and kana type.
+    /// applies, so the probe treats returning it as a failure. The row is clearly unrelated only when the name and every one of
+    /// its name parts (every family, given, prefix, suffix and text) can discriminate, and no token of the name is related to
+    /// any token of any part under any of <see cref="Forms"/>: neither is an ordinal prefix of the other, nor one under the
+    /// invariant culture's comparison ignoring case, non-spacing marks, width and kana type.
     /// </summary>
     /// <remarks>
-    /// Deliberately conservative: engines match names more broadly than can be predicted (accents, case, words within text),
-    /// so a row sharing any prefix either way is never counted as one the search must exclude. A wrong "related" only narrows
-    /// the controls, which can keep the Patient view; a wrong "unrelated" would turn a correct answer cold. So a side that folds
-    /// to no letter at all, such as a lone combining mark, discriminates nothing, and a row without names is never a control.
-    /// Each check can only find a pair related. The scalar fold is simple case mapping, so a full fold's expansions (ß to ss,
-    /// ﬀ to ff) escape it; the culture comparison equates whole expansions but not a prefix ending inside one (STRAS against
-    /// Straße), and under invariant globalization it compares ordinally. So a side holding an expanding scalar discriminates
-    /// nothing, whatever the platform's collation; and when the collation is not real (<see cref="CollationAvailable"/>),
-    /// equivalences only it knows, such as kana types or accents, cannot be ruled out, so a side holding any non-ASCII scalar
-    /// discriminates nothing and only ASCII names serve as controls.
+    /// Deliberately conservative and monotone toward "related": engines match names more broadly than can be predicted
+    /// (accents, case, words, compatibility characters), so every plausible way to read a name is a form, the tokens of all
+    /// of them are pooled, and one related pair of tokens rules the row out. A wrong "related" only narrows the controls, which
+    /// can keep the Patient view; a wrong "unrelated" would turn a correct answer cold. A side discriminates nothing when some
+    /// form gives it no token holding a letter (a lone combining mark, ™ read raw), when it holds a scalar whose full case
+    /// folding expands (ß to ss, which simple case mapping misses and the culture comparison does not prefix-match), or, when
+    /// the runtime lacks collation and normalization support (<see cref="CollationAvailable"/>), when it holds any non-ASCII
+    /// scalar, since equivalences only that support knows, such as kana types or accents, cannot then be ruled out. A row
+    /// without names is never a control.
     /// </remarks>
     public bool ClearlyUnrelatedTo(string name) => ClearlyUnrelatedTo(name, CollationAvailable);
 
@@ -121,31 +118,46 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
     /// </summary>
     internal static bool CollationAvailable { get; } = ProbeCollation();
 
+    /// <summary>
+    /// Every way a name is read into tokens: as stored, canonically decomposed and compatibility decomposed, each normalized
+    /// before it is split into words and split before each word is normalized. Each form reads the whole value as a token too.
+    /// </summary>
+    internal static IReadOnlyList<NameForm> Forms { get; } =
+    [
+        .. new NormalizationForm?[] { null, NormalizationForm.FormD, NormalizationForm.FormKD }
+            .SelectMany(normalization => new[] { new NameForm(normalization, SplitFirst: false), new NameForm(normalization, SplitFirst: true) }),
+    ];
+
     /// <summary>The rule of <see cref="ClearlyUnrelatedTo(string)"/> with the culture collation present or absent.</summary>
-    internal bool ClearlyUnrelatedTo(string name, bool collation)
+    internal bool ClearlyUnrelatedTo(string name, bool collation) =>
+        NameParts.Count > 0
+        && Discriminates(name, collation)
+        && NameParts.All(part => Discriminates(part, collation))
+        && !NameParts.Any(part => Related(name, part, Forms, collation));
+
+    /// <summary>
+    /// Whether some token of <paramref name="name"/> and some token of <paramref name="part"/>, read under any of
+    /// <paramref name="forms"/>, are related: either is a prefix of the other, ordinally or, with <paramref name="collation"/>,
+    /// under the invariant culture's loosest comparison. Monotone in <paramref name="forms"/>: a form only adds tokens.
+    /// </summary>
+    internal static bool Related(string name, string part, IEnumerable<NameForm> forms, bool collation)
     {
-        if (Forms(name, collation) is not { Count: > 0 } searched || NameParts.Count == 0)
-        {
-            return false;
-        }
-
-        var parts = new List<string>();
-        foreach (string part in NameParts)
-        {
-            if (Forms(part, collation) is not { Count: > 0 } forms)
-            {
-                return false;
-            }
-
-            parts.AddRange(forms);
-        }
-
-        return !parts.Any(part => searched.Any(form => Related(form, part, collation) || Related(part, form, collation)));
+        NameForm[] read = [.. forms];
+        string[] searched = [.. read.SelectMany(form => form.Tokens(name)).Distinct(StringComparer.Ordinal)];
+        return read.SelectMany(form => form.Tokens(part)).Distinct(StringComparer.Ordinal)
+            .Any(token => searched.Any(other => Prefix(other, token, collation) || Prefix(token, other, collation)));
     }
 
     // Whether value starts with prefix, ordinally or, when the collation is real, under the invariant culture's loosest comparison.
-    private static bool Related(string value, string prefix, bool collation) =>
+    private static bool Prefix(string value, string prefix, bool collation) =>
         value.StartsWith(prefix, StringComparison.Ordinal) || (collation && CultureInfo.InvariantCulture.CompareInfo.IsPrefix(value, prefix, Loose));
+
+    // Whether value can tell names apart: every form gives it a token holding a letter, it holds no expanding scalar as stored or
+    // decomposed, and, without the collation, it is ASCII.
+    private static bool Discriminates(string value, bool collation) =>
+        (collation || Ascii.IsValid(value))
+        && !new[] { value, value.Normalize(NormalizationForm.FormD), value.Normalize(NormalizationForm.FormKD) }.Any(read => read.EnumerateRunes().Any(Expands))
+        && Forms.All(form => form.Tokens(value).Any(token => token.EnumerateRunes().Any(Rune.IsLetter)));
 
     private static bool ProbeCollation()
     {
@@ -182,60 +194,63 @@ internal sealed record ReferenceRow(ShardEntry Entry, string? Subject, bool Subj
         _ => false,
     };
 
-    // The folded value whole, then each of its runs of letters and digits, every form whole scalars; empty when the value folds
-    // to no letter or holds an expanding scalar, before or after decomposition, or, without the collation, any non-ASCII scalar,
-    // so it can discriminate nothing.
-    private static List<string> Forms(string value, bool collation)
+    /// <summary>One way to read a name into tokens.</summary>
+    /// <param name="Normalization">The normalization applied, or <see langword="null"/> to read the value as stored.</param>
+    /// <param name="SplitFirst">Whether the value is split into words before each is normalized, rather than after.</param>
+    internal readonly record struct NameForm(NormalizationForm? Normalization, bool SplitFirst)
     {
-        string decomposed = value.Normalize(NormalizationForm.FormKD);
-        if (value.EnumerateRunes().Any(Expands) || decomposed.EnumerateRunes().Any(Expands) || (!collation && !Ascii.IsValid(value)))
+        /// <summary>
+        /// The value whole and each of its words (runs of letters, digits and marks), normalized in this form's order, then
+        /// folded by Unicode scalar: every combining mark dropped, each scalar lower- then upper-cased invariantly. Never empty.
+        /// </summary>
+        public IEnumerable<string> Tokens(string value)
         {
-            return [];
+            IEnumerable<string> pieces = SplitFirst
+                ? Pieces(value).Select(Normalized)
+                : Pieces(Normalized(value));
+            return pieces.Select(Fold).Where(token => token.Length > 0);
         }
 
-        var folded = new StringBuilder(value.Length);
-        bool letter = false;
-        foreach (Rune rune in decomposed.EnumerateRunes())
+        private string Normalized(string value) => Normalization is { } form ? value.Normalize(form) : value;
+
+        // The value whole, then each run of letters, digits and marks.
+        private static IEnumerable<string> Pieces(string value)
         {
-            if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
+            yield return value;
+            var run = new StringBuilder();
+            foreach (Rune rune in value.EnumerateRunes())
             {
-                continue;
+                if (Rune.IsLetterOrDigit(rune) || IsMark(rune))
+                {
+                    run.Append(rune);
+                }
+                else if (run.Length > 0)
+                {
+                    yield return run.ToString();
+                    run.Clear();
+                }
             }
 
-            Rune upper = Rune.ToUpperInvariant(Rune.ToLowerInvariant(rune));
-            letter |= Rune.IsLetter(upper);
-            folded.Append(upper);
-        }
-
-        if (!letter)
-        {
-            return [];
-        }
-
-        string whole = folded.ToString();
-        var forms = new List<string> { whole };
-        var run = new StringBuilder();
-        foreach (Rune rune in whole.EnumerateRunes())
-        {
-            if (Rune.IsLetterOrDigit(rune))
+            if (run.Length > 0)
             {
-                run.Append(rune);
-            }
-            else if (run.Length > 0)
-            {
-                forms.Add(run.ToString());
-                run.Clear();
+                yield return run.ToString();
             }
         }
 
-        if (run.Length > 0)
+        private static string Fold(string value)
         {
-            forms.Add(run.ToString());
+            var folded = new StringBuilder(value.Length);
+            foreach (Rune rune in value.EnumerateRunes().Where(rune => !IsMark(rune)))
+            {
+                folded.Append(Rune.ToUpperInvariant(Rune.ToLowerInvariant(rune)));
+            }
+
+            return folded.ToString();
         }
 
-        return forms;
+        private static bool IsMark(Rune rune) =>
+            Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark;
     }
-
     // Every family, given, prefix, suffix and text, in order, each decoded; an undecodable string throws InvalidOperationException.
     private static IEnumerable<(string Part, bool Family)> NamesOf(JsonElement root)
     {
