@@ -199,39 +199,53 @@ def require_corpora() -> None:
 def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]:
     """The committed east and west resources: the collision corpus, then the reference supplement, Patients first.
 
-    Before anything is rewritten, every value under a "reference" key, at any depth, must match SEED_REFERENCE: a relative
-    Patient/<id>, or an exact placeholder base followed by Patient/<id>. Anything else fails the load before any write.
-    The only change is to subject references that start with a reserved placeholder base (PLACEHOLDERS), spelled exactly:
-    the placeholder base becomes that shard's real base. Any other string that names a reserved host (in any scheme,
-    port, case, trailing dot or encoding), and any URL whose authority is not plain canonical ASCII, fails the load; the
-    only exception is ORACLE_CODE_SYSTEM as a code.coding[].system. A resource both corpora define for one shard fails the
-    load too.
+    Two passes. First every corpus of both shards is loaded and validated, and nothing is changed: a resource both corpora
+    define for one shard fails the load; every value under a "reference" key, at any depth, must match SEED_REFERENCE (a
+    relative Patient/<id>, or an exact placeholder base followed by Patient/<id>); and no other string may name a reserved
+    host (in any scheme, port, case, trailing dot or encoding) or be a URL whose authority is not plain canonical ASCII,
+    except ORACLE_CODE_SYSTEM as a code.coding[].system and a valid placeholder reference as subject.reference, the one
+    place it is rewritten. Only then is each subject reference that starts with a placeholder base (PLACEHOLDERS) rewritten
+    to that shard's real base. A failure in either shard's corpora therefore leaves every resource as committed, and the
+    caller writes nothing.
     """
-    bases = {"east": east_base, "west": west_base}
-    sides = []
-    for side in ("east", "west"):
-        resources, seen = [], set()
+    loaded = {side: [] for side in ("east", "west")}
+    for side, resources in loaded.items():
+        seen = set()
         for corpus in CORPORA:
             for resource in json.loads((SEEDS_DIR / corpus / f"{side}.json").read_text(encoding="utf-8")):
                 key = (resource["resourceType"], resource["id"])
                 if key in seen:
                     raise LaunchError(f"the committed corpora define {key[0]}/{key[1]} twice for {side}")
                 seen.add(key)
-                for path, value in seed_references(resource):
-                    if not (isinstance(value, str) and SEED_REFERENCE.fullmatch(value)):
-                        raise LaunchError(f"{side} {key[0]}/{key[1]} has a reference outside the seed grammar at "
-                                          + ".".join(map(str, path)))
-                subject = resource.get("subject")
-                reference = subject.get("reference") if isinstance(subject, dict) else None
-                for owner, placeholder in PLACEHOLDERS.items():
-                    if isinstance(reference, str) and reference.startswith(placeholder):
-                        subject["reference"] = bases[owner] + "/" + reference[len(placeholder):]
-                for path, value in seed_strings(resource):
-                    if names_reserved_host(value) and not (is_coding_system(path) and value == ORACLE_CODE_SYSTEM):
-                        raise LaunchError(f"the committed corpus has an unexpected placeholder in {key[0]}/{key[1]}")
+                validate_seed(side, key, resource)
                 resources.append(resource)
-        sides.append(sorted(resources, key=lambda r: r["resourceType"] != "Patient"))
-    return sides[0], sides[1]
+    bases = {"east": east_base, "west": west_base}
+    for resources in loaded.values():
+        for resource in resources:
+            rewrite_subject(resource, bases)
+    return tuple(sorted(loaded[side], key=lambda r: r["resourceType"] != "Patient") for side in ("east", "west"))
+
+
+def validate_seed(side: str, key: tuple[str, str], resource: dict) -> None:
+    """Fails the load unless every reference in the resource is in the seed grammar and no other string names a reserved
+    host; changes nothing."""
+    for path, value in seed_references(resource):
+        if not (isinstance(value, str) and SEED_REFERENCE.fullmatch(value)):
+            raise LaunchError(f"{side} {key[0]}/{key[1]} has a reference outside the seed grammar at "
+                              + ".".join(map(str, path)))
+    for path, value in seed_strings(resource):
+        allowed = ((is_coding_system(path) and value == ORACLE_CODE_SYSTEM)
+                   or (path == ("subject", "reference") and SEED_REFERENCE.fullmatch(value) is not None))
+        if not allowed and names_reserved_host(value):
+            raise LaunchError(f"the committed corpus has an unexpected placeholder in {side} {key[0]}/{key[1]}")
+
+def rewrite_subject(resource: dict, bases: dict[str, str]) -> None:
+    """Rewrites, in place, a subject reference that starts with a placeholder base (PLACEHOLDERS) to that shard's base."""
+    subject = resource.get("subject")
+    reference = subject.get("reference") if isinstance(subject, dict) else None
+    for owner, placeholder in PLACEHOLDERS.items():
+        if isinstance(reference, str) and reference.startswith(placeholder):
+            subject["reference"] = bases[owner] + "/" + reference[len(placeholder):]
 
 
 def seed_references(node, path: tuple = ()):

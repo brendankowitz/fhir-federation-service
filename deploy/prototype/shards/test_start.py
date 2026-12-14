@@ -1479,6 +1479,7 @@ class SeedingTests(unittest.TestCase):
                 self.observation("Patient/" + "x" * 65),
                 self.observation("Patient/x?_format=json"),
                 self.observation("Patient/x", performer=[{"reference": "Practitioner/x"}]),
+                self.observation("Patient/x", performer=[{"reference": "https://fhir-east.example.org/Patient/x"}]),
                 self.observation("Patient/x", hasMember=[{"reference": "https://fhir.contoso.com/Observation/y"}]),
                 self.observation("Patient/x", subject={"reference": 42}),
                 {"resourceType": "Observation", "id": "o", "status": "final", "subject": {"display": "x"}, "focus": [{"reference": "#x"}]}):
@@ -1488,6 +1489,18 @@ class SeedingTests(unittest.TestCase):
                 self.assertEqual([], puts, "nothing may be written before every seed reference is checked")
                 self.assertIn("Observation/o", err)
 
+    def test_a_later_invalid_west_reference_stops_the_load_before_any_east_rewrite(self):
+        """Every corpus of both shards is validated before anything is rewritten: a rewritable east subject is left as
+        committed, and nothing is written, when a nested west reference is outside the grammar."""
+        east = [self.observation("https://fhir-east.example.org/Patient/p")]
+        west = [self.observation("Patient/p", hasMember=[{"reference": "https://fhir.contoso.com/Observation/y"}])]
+        rewrite = mock.Mock(wraps=self.start.rewrite_subject)
+        with mock.patch.object(self.start, "rewrite_subject", rewrite):
+            status, err, puts = self.launch(reference_east=east, reference_west=west)
+        self.assertEqual(1, status, err)
+        self.assertIn("west Observation/o", err)
+        self.assertEqual([], puts)
+        self.assertEqual([], rewrite.call_args_list, "no subject may be rewritten before every corpus is validated")
     def test_references_in_the_seed_grammar_are_written(self):
         """The control for the refusals above: the same harness writes legal seeds, Patients first, on both shards."""
         legal = [{"resourceType": "Patient", "id": "p", "name": [{"family": "Birch"}]},
