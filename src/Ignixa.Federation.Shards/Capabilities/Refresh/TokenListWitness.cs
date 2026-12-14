@@ -69,11 +69,11 @@ internal sealed record TokenListWitness(ShardDescriptor Owner, TokenParameter Pa
 /// (the first in row order); an exhaustive miss over a complete inventory proves the witness absent. Its work is bounded by
 /// <see cref="MaxSelectionWork"/>; a search that reaches the bound first stops undecided (<see cref="TokenSelection.Bounded"/>),
 /// which is reported as a bounded miss, never as absence.</para>
-/// <para><b>Bounds.</b> Case variants are indexed once, case-folded, so the rule and the search do work linear in the
-/// owner's values. An owner holding more than <see cref="MaxValues"/> values for the parameter witnesses nothing, and a
+/// <para><b>Bounds.</b> Case variants are indexed once, case-folded, so the rule and the case index do work linear in the
+/// owner's values; the exact selection is combinatorial in the eligible rows and capped by <see cref="MaxSelectionWork"/>. An owner holding more than <see cref="MaxValues"/> values for the parameter witnesses nothing, and a
 /// row holding more than <see cref="MaxValuesPerRow"/> is never an arm's exclusive positive (it still counts in every
 /// answer and may be the excluded control); both are decided before any per-value work. The cancellation token is
-/// observed at every row.</para>
+/// observed at every row and, during the selection, every 4,096 steps.</para>
 /// </remarks>
 internal static partial class TokenListRule
 {
