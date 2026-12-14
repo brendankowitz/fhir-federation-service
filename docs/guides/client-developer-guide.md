@@ -289,7 +289,7 @@ credential; see
 [FederationClient.cs](../../samples/Ignixa.Federation.SampleClient/FederationClient.cs). An include may live on a
 different owner than its match. If that owner's base is not in `--direct-shard`, `ReadDirectAsync` rejects the entry
 with `LinkRejectedException` before it sends anything. Without that owner's credential, the request goes out
-unauthenticated and the owner's refusal surfaces as an HTTP error. Treat the alternate link as opaque: don't build
+unauthenticated. If the owner requires a credential, it can refuse, and the refusal surfaces as an HTTP error. Treat the alternate link as opaque: don't build
 `shards/<alias>/...` yourself, follow the link the entry carries. See
 [Read a match](../site/client-reads.md) for both routes and their credentials.
 

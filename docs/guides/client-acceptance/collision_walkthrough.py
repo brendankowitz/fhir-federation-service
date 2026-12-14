@@ -57,6 +57,12 @@ REFERENCING = (
     (0, "Observation/obs-dup"), (0, "Observation/ref-dup-own"), (0, "Observation/ref-dup-west"),
     (1, "Observation/obs-dup"), (1, "Observation/obs-dup-xref"), (1, "Observation/ref-dup-own"),
 )
+# The owner index of the Patient/dup each REFERENCING Observation references (its subject), per the fixed fixture
+# seeds. An include is printed on the page of the match it references, whichever owner hosts it (spec 7.6).
+REFERENCING_TARGET_OWNER = {
+    (0, "Observation/obs-dup"): 0, (0, "Observation/ref-dup-own"): 0, (0, "Observation/ref-dup-west"): 1,
+    (1, "Observation/obs-dup"): 1, (1, "Observation/obs-dup-xref"): 0, (1, "Observation/ref-dup-own"): 1,
+}
 REVINCLUDE_COUNT = 3
 
 
@@ -377,11 +383,31 @@ def _check_pages(out: _Output, exp: Expectation, expected: _Expected, failures: 
             failures.append(
                 f"page {page.number}: outcomes={outcomes}, expected 0 (any outcome means the run is not clean)"
             )
+    if len(out.pages) > exp.max_pages:
+        failures.append(f"the sample printed {len(out.pages)} pages, more than --max-pages={exp.max_pages}")
     if out.stopped:
         failures.append(
             f"the sample stopped after --max-pages={exp.max_pages} with more pages available; "
             "the search must end by itself"
         )
+
+
+def _check_page_includes(out: _Output, exp: Expectation, expected: _Expected, failures: list[str]) -> None:
+    """Spec 7.6: a page's includes are computed from that page's matches only. On each page the expected
+    includes must be exactly those referencing a Patient/dup that is a match on that page. Includes outside
+    the expected set are reported by _check_entries, not here."""
+    for page in out.pages:
+        match_urls = {url for url, _ in page.matches}
+        printed = {url for url, _ in page.includes}
+        for owner, resource in expected.includes:
+            url = _url(exp, owner, resource)
+            target = _url(exp, REFERENCING_TARGET_OWNER[(owner, resource)], RESOURCE)
+            if url in printed and target not in match_urls:
+                failures.append(
+                    f"page {page.number}: include {url} references {target}, which is not a match on this page"
+                )
+            elif url not in printed and target in match_urls:
+                failures.append(f"page {page.number}: missing include {url} for match {target}")
 
 
 def _check_summary(out: _Output, expected: _Expected, failures: list[str]) -> None:
@@ -489,6 +515,7 @@ def _judge_run(stdout: str, exit_code: int, exp: Expectation, kind: str, owner: 
     expected_includes = [_url(exp, o, resource) for o, resource in expected.includes]
     out = _parse(stdout, failures)
     _check_pages(out, exp, expected, failures)
+    _check_page_includes(out, exp, expected, failures)
     _check_summary(out, expected, failures)
     matches = [match for page in out.pages for match in page.matches]
     includes = [include for page in out.pages for include in page.includes]

@@ -36,8 +36,8 @@ GOOD = "\n".join([
 ]) + "\n"
 
 
-def expectation(read="alternate", east=EAST, west=WEST):
-    return cw.Expectation(federation_base=FED, shard_bases=(east, west), read=read, max_pages=10)
+def expectation(read="alternate", east=EAST, west=WEST, max_pages=10):
+    return cw.Expectation(federation_base=FED, shard_bases=(east, west), read=read, max_pages=max_pages)
 
 
 def judge(stdout, exit_code=0, **kwargs):
@@ -177,6 +177,12 @@ class JudgeTests(VerdictAsserts, unittest.TestCase):
             "summary:", "stopped after 2 page(s): more pages are available (not fetched).\nsummary:"
         )
         self.assertFailsWith(judge(text), "the sample stopped after --max-pages=10")
+
+    def test_more_pages_than_max_pages_fail_even_without_a_stopped_line(self):
+        self.assertFailsWith(judge(GOOD, max_pages=1), "the sample printed 2 pages, more than --max-pages=1")
+
+    def test_pages_up_to_max_pages_pass(self):
+        self.assertPasses(judge(GOOD, max_pages=2))
 
     def test_page_header_count_must_match_its_lines(self):
         self.assertFailsWith(judge(GOOD.replace("page 1: matches=1", "page 1: matches=0")), "page 1: header declares")
@@ -450,18 +456,62 @@ class RevincludeJudgeTests(VerdictAsserts, unittest.TestCase):
     def test_direct_read_passes(self):
         self.assertPasses(judge_revinclude(REVINCLUDE_RUN.replace(ALTERNATE_READ, DIRECT_READ), read="direct"))
 
-    def test_matches_and_includes_may_span_pages(self):
-        text = "\n".join([
-            "page 1: matches=1 includes=3 outcomes=0",
-            entry_line("match", "east", "Patient/dup"),
-            *(entry_line("include", "east", resource) for resource in REFERENCING["east"]),
-            "page 2: matches=1 includes=3 outcomes=0",
-            entry_line("match", "west", "Patient/dup"),
-            *(entry_line("include", "west", resource) for resource in REFERENCING["west"]),
+    # Spec 7.6: includes are computed from the page's own matches, so an include sits on the page of the
+    # Patient/dup it references, whichever owner hosts it.
+    EAST_MATCH = entry_line("match", "east", "Patient/dup")
+    WEST_MATCH = entry_line("match", "west", "Patient/dup")
+    REFERENCES_EAST = [("east", "Observation/obs-dup"), ("east", "Observation/ref-dup-own"), ("west", "Observation/obs-dup-xref")]
+    REFERENCES_WEST = [("west", "Observation/obs-dup"), ("west", "Observation/ref-dup-own"), ("east", "Observation/ref-dup-west")]
+
+    def two_page_run(self, first, second):
+        """Page 1: the east match and the includes in first; page 2: the west match and the includes in second."""
+        return "\n".join([
+            f"page 1: matches=1 includes={len(first)} outcomes=0",
+            self.EAST_MATCH,
+            *(entry_line("include", owner, resource) for owner, resource in first),
+            f"page 2: matches=1 includes={len(second)} outcomes=0",
+            self.WEST_MATCH,
+            *(entry_line("include", owner, resource) for owner, resource in second),
             "summary: pages=2 matches=2 includes=6 outcomes=0",
             ALTERNATE_READ,
         ]) + "\n"
-        self.assertPasses(judge_revinclude(text))
+
+    def test_matches_and_includes_may_span_pages(self):
+        self.assertPasses(judge_revinclude(self.two_page_run(self.REFERENCES_EAST, self.REFERENCES_WEST)))
+
+    def test_includes_split_by_hosting_owner_instead_of_by_referenced_match_fail(self):
+        hosted_by_east = [("east", resource) for resource in REFERENCING["east"]]
+        hosted_by_west = [("west", resource) for resource in REFERENCING["west"]]
+        verdict = judge_revinclude(self.two_page_run(hosted_by_east, hosted_by_west))
+        self.assertFailsWith(
+            verdict,
+            "page 1: include https://shard-east.example/fhir/Observation/ref-dup-west references "
+            "https://shard-west.example/fhir/Patient/dup, which is not a match on this page",
+            "page 2: include https://shard-west.example/fhir/Observation/obs-dup-xref references "
+            "https://shard-east.example/fhir/Patient/dup, which is not a match on this page",
+            "page 1: missing include https://shard-west.example/fhir/Observation/obs-dup-xref "
+            "for match https://shard-east.example/fhir/Patient/dup",
+            "page 2: missing include https://shard-east.example/fhir/Observation/ref-dup-west "
+            "for match https://shard-west.example/fhir/Patient/dup",
+        )
+
+    def test_includes_on_a_page_without_matches_fail(self):
+        text = "\n".join([
+            "page 1: matches=2 includes=0 outcomes=0",
+            self.EAST_MATCH,
+            self.WEST_MATCH,
+            "page 2: matches=0 includes=6 outcomes=0",
+            *(entry_line("include", owner, resource) for owner, resources in REFERENCING.items() for resource in resources),
+            "summary: pages=2 matches=2 includes=6 outcomes=0",
+            ALTERNATE_READ,
+        ]) + "\n"
+        self.assertFailsWith(
+            judge_revinclude(text),
+            "page 2: include https://shard-east.example/fhir/Observation/obs-dup references "
+            "https://shard-east.example/fhir/Patient/dup, which is not a match on this page",
+            "page 1: missing include https://shard-east.example/fhir/Observation/obs-dup "
+            "for match https://shard-east.example/fhir/Patient/dup",
+        )
 
     def test_a_page_over_the_count_bound_fails(self):
         text = REVINCLUDE_RUN.replace(
