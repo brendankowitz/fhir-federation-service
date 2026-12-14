@@ -2,7 +2,9 @@ using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution;
+using Ignixa.Federation.Core.Execution.Includes;
 using Ignixa.Federation.Core.Execution.References;
+using Ignixa.Federation.Core.Execution.ReverseChains;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Credentials;
@@ -16,9 +18,10 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <summary>
 /// Certifies <c>Observation.subject:Patient</c> for the prototype catalog from live witnesses: the revinclude and distributed
 /// forward-chain operations, emitting only the owner's canonical absolute form, own side and foreign alike, and never a
-/// relative reference. Only reference OR lists are certified, up to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/>
-/// arms; no token OR list is, since its arity is not proven, and so neither include extraction nor the distributed reverse
-/// chain, which send generated <c>_id</c> lists, is admitted.
+/// relative reference, with reference OR lists of up to <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms; then,
+/// in a second stage (<see cref="TokenArityCertification"/>), token OR lists of up to
+/// <see cref="ReferencePathTerms.MaxTokenAlternatives"/> arms and with them include extraction and the distributed reverse
+/// chain, which send generated <c>_id</c> lists.
 /// </summary>
 /// <remarks>
 /// <para><b>Candidates.</b> A candidate exists only when the bounded inventory finds a complete witness set for every pair of
@@ -35,6 +38,11 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// results cannot be derived. A malformed or undecodable inventory page, an oversized page, a repeated row or cursor, a
 /// credential failure or any other failure that is not the run running out refuses too; it is neither absence nor a
 /// bound.</para>
+/// <para><b>Token stage.</b> Only a certified reference view goes on to it, with the same precedence, budget, deadline and
+/// (by then complete) inventories: no typed include advertised on every shard, missing token witnesses or the deadline
+/// passing before they are found keep the reference view, saying why in
+/// <see cref="ReferenceCertificationOutcome.Certified.Narrowed"/>; once they are all found every token, include and
+/// reverse-chain probe must pass or the run is refused.</para>
 /// <para><b>Meaning.</b> Which Patient any stored reference names is decided by the gateway's own
 /// <see cref="ReferenceClassifier"/> (<see cref="ReferenceInventory"/>); a spelling it cannot read, or a present literal
 /// that is not a string, refuses rather than counting as a negative.</para>
@@ -53,6 +61,13 @@ internal static class PrototypeReferenceCertification
     [
         new(PatientType, PrototypeBackendCatalog.RequiredCodes, [], [], [RevInclude]),
         new(ObservationType, ["_id", "code"], ["subject"], [], []),
+    ];
+
+    /// <summary>The full view's resources and declarations: the reference view's, and the typed Observation include.</summary>
+    internal static ImmutableArray<ProjectedResource> FullSelection { get; } =
+    [
+        new(PatientType, PrototypeBackendCatalog.RequiredCodes, [], [], [RevInclude]),
+        new(ObservationType, ["_id", "code"], ["subject"], [IncludeTyped], []),
     ];
 
     /// <summary>Runs the certification against the evidence <paramref name="start"/> holds.</summary>
@@ -76,7 +91,7 @@ internal static class PrototypeReferenceCertification
 
         // A view that does not plan is not absence: whether it refuses depends on whether the witnesses are complete, which
         // only the inventories can tell.
-        SearchCapabilities? view = TryCreateView(start, out SearchCapabilities? planned) ? planned : null;
+        SearchCapabilities? view = TryCreateView(start, full: false, out SearchCapabilities? planned) ? planned : null;
 
         // The deadline runs on the refresher's clock; the linked token also carries the caller's cancellation, which the
         // handlers below tell apart from the deadline by the caller's own token.
@@ -115,8 +130,16 @@ internal static class PrototypeReferenceCertification
                 return unusable;
             }
 
-            return await new ReferenceOperationVerification(router, client, budget, start, view, inventory, log, step, elapsed.Token)
+            ReferenceCertificationOutcome reference = await new ReferenceOperationVerification(router, client, budget, start, view, inventory, log, step, elapsed.Token)
                 .VerifyAsync(witnesses).ConfigureAwait(false);
+            if (reference is not ReferenceCertificationOutcome.Certified certified)
+            {
+                return reference;
+            }
+
+            // The token stage widens the certified reference view, on the same budget, deadline and complete inventories.
+            return await new TokenArityCertification(router, client, start, inventory, step, cancellationToken, elapsed.Token)
+                .RunAsync(certified, witnesses).ConfigureAwait(false);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested && ReferenceProbeBudget.IsExhaustion(exception, elapsed.Token))
         {
@@ -145,12 +168,23 @@ internal static class PrototypeReferenceCertification
     private static bool Declares(ShardCapabilityEvidence evidence, ResourceSearchEvidence resource, string code, SearchParameterType type) =>
         evidence.CommonSearchParameters.Concat(resource.SearchParameters).Any(parameter => parameter.Code == code && parameter.Type == type);
 
-    // The certification every shard is asked to earn, and the view it would publish: only if the reference paths plan on it.
-    private static bool TryCreateView(ShardCapabilitySnapshot start, [NotNullWhen(true)] out SearchCapabilities? view)
+    /// <summary>
+    /// The certification every shard is asked to earn and the view it would publish, only if its operations plan on it: the
+    /// reference view (the revinclude and the distributed forward chain, reference OR lists only), or the full view, which adds
+    /// include extraction, the distributed reverse chain and token OR lists of up to
+    /// <see cref="ReferencePathTerms.MaxTokenAlternatives"/> arms, and keeps the typed Observation include.
+    /// </summary>
+    internal static bool TryCreateView(ShardCapabilitySnapshot start, bool full, [NotNullWhen(true)] out SearchCapabilities? view)
     {
+        ReferencePathOperations operations = ReferencePathOperations.RevIncludeSearch | ReferencePathOperations.DistributedForward;
+        if (full)
+        {
+            operations |= ReferencePathOperations.IncludeExtraction | ReferencePathOperations.DistributedReverse;
+        }
+
         var path = new ReferencePathCertification(
             new ReferencePath(ObservationType, "subject", PatientType),
-            ReferencePathOperations.RevIncludeSearch | ReferencePathOperations.DistributedForward,
+            operations,
             ReferenceSearchForms.CanonicalAbsolute,
             ReferenceSearchForms.CanonicalAbsolute,
             start.RegistryVersion,
@@ -160,24 +194,31 @@ internal static class PrototypeReferenceCertification
         var certification = new SearchCertification(
             new Dictionary<SearchParamType, IReadOnlyCollection<string>>(),
             [],
-            [SearchParamType.Reference],
+            full ? [SearchParamType.Token, SearchParamType.Reference] : [SearchParamType.Reference],
             [],
-            [path]);
+            [path],
+            full ? MaxTokenAlternatives : null);
         ImmutableArray<ShardCapabilityProof> proofs =
             [.. start.Descriptors.Select(shard => new ShardCapabilityProof(shard, start.Shards[shard.Id].Evidence!, certification))];
-        if (!start.TryProjectSearchCapabilities(proofs, Selection, out view))
+        if (!start.TryProjectSearchCapabilities(proofs, full ? FullSelection : Selection, out view))
         {
             return false;
         }
 
         var planner = new SearchPlanner(view, new ChainResolutionOptions(), new LimitOptions());
         return TryPlan(planner, PatientType, $"_revinclude={RevInclude}") is not null
-            && TryPlan(planner, ObservationType, "subject:Patient.name=probe") is not null;
+            && TryPlan(planner, ObservationType, "subject:Patient.name=probe") is not null
+            && (!full
+                || (TryPlan(planner, ObservationType, $"_include={IncludeTyped}") is not null
+                    && TryPlan(planner, PatientType, "_has:Observation:subject:code=probe") is not null
+                    && TryPlan(planner, ObservationType, "code=a,b,c") is not null
+                    && TryPlan(planner, PatientType, "_id=a,b,c") is not null));
     }
 
     // Failures that say the witnesses were not proven, as opposed to defects, which propagate. A classified credential outage
     // is one: the inventories and lookups use the ordinary search exchange, which does not translate it as the startup
     // probes' exchange does. Any other provider exception is a defect.
     private static bool IsProbeFailure(Exception exception) => exception is ShardCallException or ShardFailureException
-        or ShardCredentialException or RevIncludeCompilationException or TimeoutException or OperationCanceledException;
+        or ShardCredentialException or RevIncludeCompilationException or ReverseChainRefusedException
+        or ForwardIncludeRequestTooLargeException or TimeoutException or OperationCanceledException;
 }

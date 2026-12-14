@@ -101,11 +101,12 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// East declares only the untyped include and west only the typed one. No include is certified, so the owners' include
-    /// declarations no longer decide anything: the reference view is admitted.
+    /// East declares only the untyped include and west only the typed one. The full view publishes the typed include, so it
+    /// is no candidate: the reference view is admitted, with token lists, <c>_include</c> and <c>_has</c> left out and the
+    /// reason logged as information.
     /// </summary>
     [Fact]
-    public async Task MixedIncludeDeclarations_NoLongerKeepTheReferenceViewOut()
+    public async Task MixedIncludeDeclarations_KeepTheReferenceView_WithoutTokenLists()
     {
         await using var rig = await LoggedRig.StartAsync(world => world.East.AdvertisesOnlyUntypedInclude = true);
 
@@ -113,6 +114,9 @@ public sealed class PrototypeReferenceCommitTests
 
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(2, logs);
+        PrototypeReferenceThreeOwnerTests.TokenListsAreCertified(admission.SearchCapabilities).ShouldBeFalse(logs);
+        logs.ShouldContain("without token OR lists, _include or _has: not every shard advertises the Observation:subject:Patient include", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
     }
     /// <summary>
     /// West's witnesses come before its padding, so the prefix its byte budget let it read already holds a complete witness
@@ -243,7 +247,7 @@ public sealed class PrototypeReferenceCommitTests
     [Fact]
     public async Task AnOwnerWithOnlyTheSharedPatient_IsRefusedByThePatientProbes_BeforeAnyObservationIo()
     {
-        await using var rig = await LoggedRig.StartAsync(world => world.East.Patients.RemoveAll(p => p.Id is "ep2" or "ep3"));
+        await using var rig = await LoggedRig.StartAsync(world => world.East.Patients.RemoveAll(p => p.Id != ReferenceWitnessWorld.SharedId));
 
         (await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct)).ShouldBeNull();
 
@@ -656,8 +660,8 @@ public sealed class PrototypeReferenceCommitTests
     {
         await using var rig = await LoggedRig.StartAsync(world =>
         {
-            world.East.AddPatient("ep4", ReferenceWitnessWorld.SharedFamily, "Gil");
-            world.West.AddPatient("wp4", "Willow", "Hal");
+            world.East.AddPatient("ep6", ReferenceWitnessWorld.SharedFamily, "Gil");
+            world.West.AddPatient("wp6", "Willow", "Hal");
             for (int i = 0; i < world.East.Patients.Count; i++)
             {
                 world.East.Patients[i] = world.East.Patients[i] with { Family = ReferenceWitnessWorld.SharedFamily };

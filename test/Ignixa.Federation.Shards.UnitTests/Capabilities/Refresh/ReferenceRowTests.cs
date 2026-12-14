@@ -263,6 +263,36 @@ public sealed class ReferenceRowTests
 
     private static ReferenceRow Names(string names) => Patient($$"""{"resourceType":"Patient","id":"p","name":{{names}}}""");
 
+    /// <summary>
+    /// The token stage reads every stored coding's code; a code element in any other shape is irregular, so no token answer on
+    /// that owner can be predicted, and a missing one is simply no code.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"coding":[{"system":"s","code":"a"},{"code":"b"}]}""", "a,b", false)]
+    [InlineData("""{"text":"t"}""", "", false)]
+    [InlineData("""{"coding":[{"system":"s"}]}""", "", false)]
+    [InlineData("""{"coding":[{"code":1}]}""", "", true)]
+    [InlineData("""{"coding":["a"]}""", "", true)]
+    [InlineData("""{"coding":{"code":"a"}}""", "", true)]
+    [InlineData("\"a\"", "", true)]
+    public void StoredCodes_AreReadWithTheirShape(string code, string codes, bool irregular)
+    {
+        ArgumentNullException.ThrowIfNull(codes);
+        ReferenceRow row = Patient($$"""{"resourceType":"Observation","id":"p","code":{{code}}}""");
+
+        row.Codes.ShouldBe(codes.Length == 0 ? [] : codes.Split(','));
+        row.CodesIrregular.ShouldBe(irregular);
+    }
+
+    [Fact]
+    public void AResourceWithoutACode_HasNoCodes()
+    {
+        ReferenceRow row = Patient("""{"resourceType":"Observation","id":"p"}""");
+
+        row.Codes.ShouldBeEmpty();
+        row.CodesIrregular.ShouldBeFalse();
+    }
+
     private static ReferenceRow Patient(string json) =>
         ReferenceRow.Read(new ShardEntry(new ResourceKey(ShardId.Parse("east"), ResourceType.Parse("Patient"), ResourceId.Parse("p")), "1", null, Encoding.UTF8.GetBytes(json)));
 }

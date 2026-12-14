@@ -17,8 +17,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// <c>_lastUpdated</c> order, modifier, repetition or exact count. Every admission covers Patient <c>_id</c>, <c>given</c>
 /// and <c>name</c> search plus qualified Patient read. Only live witnesses add the <c>Observation.subject:Patient</c>
 /// reference paths the catalog certifies (revinclude and the distributed forward chain), single-value Observation <c>_id</c>
-/// and <c>code</c> search, OR alternatives on reference parameters, and qualified Observation read; no token OR list is
-/// certified. There is no default: a shard uses one only when an operator names it.</para>
+/// and <c>code</c> search, OR alternatives on reference parameters, and qualified Observation read; and only further token
+/// witnesses add token OR lists of up to three values, the typed include and the distributed reverse chain.
+/// There is no default: a shard uses one only when an operator names it.</para>
 /// <para><b>Trust.</b> Naming a profile for a backend is the operator's attestation of what is deployed there. The
 /// advertised software identity and any local build digest cannot attest a remote binary, so admission checks the
 /// advertisement and the live behavior, nothing about the binary.</para>
@@ -52,6 +53,21 @@ public static class PrototypeBackendCatalog
         LogLevel.Warning,
         new EventId(6, "ReferenceWitnessesNotWithinBudget"),
         "Prototype catalog admitted the Patient view without Observation reference paths: no witness set found before the probe budget ran out (truncated); shard {Shard} ({Alias}) against shard {Other} ({OtherAlias}); partial witnesses seen: {Partial}.");
+
+    private static readonly Action<ILogger, string, Exception?> LogTokenNotCandidates = LoggerMessage.Define<string>(
+        LogLevel.Information,
+        new EventId(7, "TokenListsNotCandidates"),
+        "Prototype catalog admitted the reference view without token OR lists, _include or _has: {Reason}.");
+
+    private static readonly Action<ILogger, string, string, string, string, string, Exception?> LogTokenNoWitnesses = LoggerMessage.Define<string, string, string, string, string>(
+        LogLevel.Information,
+        new EventId(8, "TokenWitnessesAbsent"),
+        "Prototype catalog admitted the reference view without token OR lists, _include or _has: no token-arity witnesses (complete inventory); shard {Shard} ({Alias}) has no complete token witness set against shard {Other} ({OtherAlias}); missing {Missing}.");
+
+    private static readonly Action<ILogger, string, string, string, string, Exception?> LogTokenNotWithinBudget = LoggerMessage.Define<string, string, string, string>(
+        LogLevel.Warning,
+        new EventId(9, "TokenWitnessesNotWithinBudget"),
+        "Prototype catalog admitted the reference view without token OR lists, _include or _has: no token witness set found before the probe budget ran out (truncated); shard {Shard} ({Alias}) against shard {Other} ({OtherAlias}).");
 
     private static readonly Pinned Ignixa = new(
         new BackendProfile("Ignixa-src-2f07ac88", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
@@ -102,12 +118,16 @@ public static class PrototypeBackendCatalog
     /// one shard at a time, and they sample behavior only: sampling is not sort certification. No second metadata exchange
     /// is made. A failure other than a shard call failure, such as a credential provider's own bug, propagates unchanged.</para>
     /// <para>The reference certification emits only each owner's canonical absolute URL, own side and foreign alike, never
-    /// a relative reference. It certifies only the revinclude and the distributed forward chain on
-    /// <c>Observation.subject:Patient</c>, OR alternatives on reference parameters up to
-    /// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms, and no token OR list, include extraction, distributed
-    /// reverse chain, exact count, modifier or repetition. Its own strict and replay probes run on Observation, and its
-    /// revinclude-lookup and forward-chain probes run the gateway's own Core components against the very view returned. A
-    /// registry with link base aliases is refused once candidates exist.</para>
+    /// a relative reference. It certifies the revinclude and the distributed forward chain on
+    /// <c>Observation.subject:Patient</c> and OR alternatives on reference parameters up to
+    /// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms; then, when every shard advertises the typed include and
+    /// every owner holds complete token witnesses, token OR lists up to <see cref="ReferencePathTerms.MaxTokenAlternatives"/>
+    /// arms, include extraction and the distributed reverse chain. Without those token witnesses the reference view is
+    /// admitted and the reason logged as information (a warning when the run's deadline passed first); a token, include or
+    /// reverse-chain probe that fails once they are found is a refusal. No exact count, modifier or repetition is certified.
+    /// Its own strict and replay probes run on Observation, and its lookup, forward-chain, include and reverse-chain probes run
+    /// the gateway's own Core components against the very view returned. A registry with link base aliases is refused once
+    /// candidates exist.</para>
     /// </remarks>
     public static async Task<PrototypeBackendAdmission?> TryAdmitAsync(
         MultiShardHttpClient router,
@@ -187,7 +207,7 @@ public static class PrototypeBackendCatalog
         return null;
     }
 
-    // Why the run admitted the Patient view without reference paths; nothing for a certified run.
+    // Why the run admitted a narrower view: the Patient view without reference paths, or the reference view without token lists.
     private static void LogPatientOnlyOutcome(ILogger logger, ReferenceCertificationOutcome reference)
     {
         switch (reference)
@@ -200,6 +220,15 @@ public static class PrototypeBackendCatalog
                 break;
             case ReferenceCertificationOutcome.NotWithinBound bound:
                 LogBound(logger, bound);
+                break;
+            case ReferenceCertificationOutcome.Certified { Narrowed: ReferenceCertificationOutcome.NoCandidates none }:
+                LogTokenNotCandidates(logger, none.Reason, null);
+                break;
+            case ReferenceCertificationOutcome.Certified { Narrowed: ReferenceCertificationOutcome.NoWitnesses absent }:
+                LogTokenNoWitnesses(logger, absent.Owner.Id.Value, absent.Owner.Alias.Value, absent.Other.Id.Value, absent.Other.Alias.Value, absent.Missing, null);
+                break;
+            case ReferenceCertificationOutcome.Certified { Narrowed: ReferenceCertificationOutcome.NotWithinBound bound }:
+                LogTokenNotWithinBudget(logger, bound.Owner.Id.Value, bound.Owner.Alias.Value, bound.Other.Id.Value, bound.Other.Alias.Value, null);
                 break;
         }
     }

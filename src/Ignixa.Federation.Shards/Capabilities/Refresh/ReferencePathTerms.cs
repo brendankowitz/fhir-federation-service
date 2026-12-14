@@ -13,12 +13,20 @@ internal static class ReferencePathTerms
 {
     public const string Shape = "Observation?@Observation.subject:Patient";
     public const string RevInclude = "Observation:subject";
+    public const string IncludeTyped = "Observation:subject:Patient";
 
     /// <summary>
     /// The longest reference OR list the certification proves on every source, arm by arm, and so the bound it certifies:
     /// a served revinclude page or forward chain that would send a longer list is refused as too costly.
     /// </summary>
     public const int MaxReferenceAlternatives = 3;
+
+    /// <summary>
+    /// The longest token OR list the certification proves on every owner, arm by arm, for every token parameter it publishes,
+    /// and so the token bound it certifies: a longer client list, <c>_has</c> terminal or generated reverse-chain id list is
+    /// refused as too costly, and a longer include fetch is split.
+    /// </summary>
+    public const int MaxTokenAlternatives = 3;
 
     public static readonly ResourceType PatientType = ResourceType.Parse("Patient");
     public static readonly ResourceType ObservationType = ResourceType.Parse("Observation");
