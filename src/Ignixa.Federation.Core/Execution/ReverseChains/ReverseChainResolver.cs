@@ -20,7 +20,9 @@ namespace Ignixa.Federation.Core.Execution.ReverseChains;
 /// the search as too costly; requests are never split, re-encoded, deduplicated or retried. Each owner's <c>_id</c> list
 /// is a token OR list, so one longer than that owner's <see cref="SearchCertification.MaxTokenAlternatives"/> refuses the
 /// search as too costly too, once the source-side sub-queries have run and before any primary or count request is
-/// measured or sent: its length is known only then.
+/// measured or sent: its length is known only then. Those sub-queries are the ones every distributed clause runs, charged
+/// to the same fetch budget and deadlines. The plan's own token lists, each clause's terminal and the kept predicates, are
+/// known before any call, so they are held to every registered shard's current bound before the first sub-query.
 /// </remarks>
 public sealed class ReverseChainResolver
 {
@@ -95,7 +97,9 @@ public sealed class ReverseChainResolver
     /// <exception cref="ReverseChainRefusedException">
     /// <see cref="ReverseChainRefusal.UnauthorizedType"/>: the caller cannot read a source or target type;
     /// <see cref="ReverseChainRefusal.NotCertified"/>: the operation is no longer certified on exactly the planned shards;
-    /// <see cref="ReverseChainRefusal.TooCostly"/>: a distributed clause exceeded its source-row or distinct-key limit, an
+    /// <see cref="ReverseChainRefusal.TooCostly"/>: a token list the plan sends, a distributed clause's terminal or a kept
+    /// predicate or chain, has more alternatives than a registered shard's current token bound, refused before any call; or a
+    /// distributed clause exceeded its source-row or distinct-key limit, an
     /// owner's generated <c>_id</c> list has more alternatives than its token bound, or a generated primary or count request
     /// does not fit an owning shard in its selected method. Every source-side sub-query has been sent by then; no primary or
     /// count request has.
@@ -116,6 +120,7 @@ public sealed class ReverseChainResolver
         ArgumentOutOfRangeException.ThrowIfNegative(fetchBudget);
         cancellationToken.ThrowIfCancellationRequested();
         Admit(plan, authorizedTypes);
+        AdmitTokenLists(plan);
         var budget = new CallBudget(fetchBudget);
         var distributed = plan.Occurrences.Where(o => o.Action == OccurrenceAction.Replace).ToArray();
         List<ResourceKey>? candidates = null;
@@ -300,6 +305,33 @@ public sealed class ReverseChainResolver
             {
                 throw new FetchBudgetExhaustedException(limit);
             }
+        }
+    }
+
+    /// <summary>
+    /// Refuses, before any call, a plan that would send a token list over a shard's current bound. The plan may have been
+    /// made under another view, so its token lists are rechecked here rather than trusted: a distributed clause's terminal
+    /// goes to every source shard, and the kept predicates go to owners not yet known, so every registered shard's bound
+    /// holds both, as at planning.
+    /// </summary>
+    /// <exception cref="ReverseChainRefusedException">A token list is over a shard's bound: <see cref="ReverseChainRefusal.TooCostly"/>.</exception>
+    /// <exception cref="ArgumentException">A token list is over a shard's bound in a plan without a reverse chain, which no planner of this view makes.</exception>
+    private void AdmitTokenLists(QueryPlan plan)
+    {
+        foreach (PlannedOccurrence occurrence in plan.Occurrences)
+        {
+            if (occurrence.TokenAlternatives == 0
+                || occurrence.Action == OccurrenceAction.Remove
+                || _capabilities.Registry.Shards.All(shard => _capabilities.AdmitsTokenList(shard.Id, occurrence.TokenAlternatives)))
+            {
+                continue;
+            }
+
+            ReferencePath path = occurrence is { Kind: OccurrenceKind.ReverseChain, Hop: { } hop }
+                ? hop.Path
+                : plan.Occurrences.FirstOrDefault(o => o.Kind == OccurrenceKind.ReverseChain)?.Hop?.Path
+                    ?? throw new ArgumentException("The plan was made against another federation view.", nameof(plan));
+            throw new ReverseChainRefusedException(path, ReverseChainRefusal.TooCostly);
         }
     }
 

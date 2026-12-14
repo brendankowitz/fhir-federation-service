@@ -13,8 +13,8 @@ namespace Ignixa.Federation.Core.UnitTests.Execution.Includes;
 /// A forward include's <c>_id</c> fetch is a token OR list, so it is held to the owner's
 /// <see cref="SearchCertification.MaxTokenAlternatives"/> as the hop recorded it: a group of more ids is fetched as lists of
 /// at most the bound, in discovery order, each its own initial request with its own <c>next</c> chain. Ids are distinct,
-/// so the lists select disjoint resources and the merged includes are exactly the unsplit ones, in the same order. A
-/// federation continuation never carries include state, so nothing about paging changes.
+/// so the lists select disjoint resources: fully drained, they hold exactly the unsplit includes, emitted in list order and
+/// then each backend's order. A federation continuation never carries include state, so nothing about paging changes.
 /// </summary>
 public sealed class ForwardIncludeTokenBoundTests
 {
@@ -133,6 +133,28 @@ public sealed class ForwardIncludeTokenBoundTests
 
         client.Calls.Select(c => c.Search is null ? "next" : string.Join(",", RequestedIds(c.Search))).ShouldBe(["p1,p2,p3", "next", "p4"]);
         result.Rendered().ShouldBe(["east/Patient/p1@1", "east/Patient/p2@1", "east/Patient/p3@1", "east/Patient/p4@1"]);
+    }
+
+    /// <summary>
+    /// Lists are emitted in list order, each in its backend's order, which is not the order one unsplit search would return:
+    /// a backend that answers in reverse yields p2, p1, p3 split and p3, p2, p1 unsplit. Under overflow the retained includes
+    /// are therefore the first ones in that chunk order, not the unsplit search's.
+    /// </summary>
+    [Theory]
+    [InlineData(2, 1000, new[] { "p2", "p1", "p3" })]
+    [InlineData(null, 1000, new[] { "p3", "p2", "p1" })]
+    [InlineData(2, 2, new[] { "p2", "p1" })]
+    [InlineData(null, 2, new[] { "p3", "p2" })]
+    public async Task IncludesFollowListOrder_ThenEachBackendsOrder(int? bound, int maxIncludes, string[] retained)
+    {
+        ArgumentNullException.ThrowIfNull(retained);
+        var client = new FakeShardClient();
+        client.OnSearch(East, (request, _) => Task.FromResult(Page(null, [.. RequestedIds(request).Reverse().Select(id => Pat(East, id))])));
+
+        IncludeResult result = await Resolver(client, maxIncludesPerPage: maxIncludes)
+            .ResolveAsync([.. Ids(3).Select(id => Obs("o-" + id, "Patient/" + id))], Subject(bound, bound));
+
+        result.Rendered().ShouldBe([.. retained.Select(id => $"east/Patient/{id}@1")]);
     }
 
     private static IEnumerable<string> Ids(int count) => Enumerable.Range(1, count).Select(i => "p" + i);

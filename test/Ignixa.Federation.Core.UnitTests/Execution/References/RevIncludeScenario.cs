@@ -102,7 +102,8 @@ internal static class RevIncludeScenario
             original.Action,
             Construct<ReferenceHop>(hop.Path, hop.Definition, hop.Expression, hop.Mode, hop.Terminal, certifications.ToFrozenDictionary(),
                 hop.MaxTokenAlternatives.ToFrozenDictionary()),
-            original.Specification);
+            original.Specification,
+            0);
         var recertified = Construct<QueryPlan>(
             plan.Type,
             plan.Query,

@@ -30,10 +30,11 @@ namespace Ignixa.Federation.Core.Execution.Includes;
 /// A group's <c>_id</c> list is a token OR list, so it is held to its owner's
 /// <see cref="SearchCertification.MaxTokenAlternatives"/> as the hop recorded it (<see cref="ReferenceHop.MaxTokenAlternatives"/>):
 /// a group of more ids is fetched as consecutive lists of at most that many, in discovery order (design spec §7.6). The
-/// ids are distinct and <c>_id</c> matches by identity, so the lists select disjoint resources and the merged includes are
-/// exactly those one list would return, in the same order. Each list is its own initial request with its own <c>next</c>
-/// chain, followed to its end before the next list is sent. No federation continuation carries include state (includes are
-/// recomputed for every page), so splitting needs no cursor change.
+/// ids are distinct and <c>_id</c> matches by identity, so the lists select disjoint resources: fully drained, they hold
+/// exactly the resources one list would. They are emitted in list order and then each backend's order, which need not be
+/// the order one unsplit search returns, so under overflow the retained includes are the first in that order. Each list is
+/// its own initial request with its own <c>next</c> chain, followed to its end before the next list is sent. No federation
+/// continuation carries include state (includes are recomputed for every page), so splitting needs no cursor change.
 /// </para>
 /// <para>
 /// Each reached list must fit one initial request. The host checks the final GET request-target or POST body, including

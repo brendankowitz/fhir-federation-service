@@ -99,6 +99,10 @@ public sealed class SearchCapabilities
     /// </summary>
     internal int? MaxTokenAlternatives { get; }
 
+    /// <summary>Whether a token list of <paramref name="alternatives"/> alternatives is within <paramref name="shard"/>'s current bound.</summary>
+    internal bool AdmitsTokenList(ShardId shard, int alternatives) =>
+        !TokenBounds.TryGetValue(shard, out int bound) || alternatives <= bound;
+
     internal bool Searches(ResourceType type) => _resources.ContainsKey(type);
 
     /// <summary>Finds the selected-release definition of <paramref name="code"/> on <paramref name="type"/> when every shard advertises it.</summary>

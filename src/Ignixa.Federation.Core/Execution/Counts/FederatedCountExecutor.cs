@@ -101,9 +101,9 @@ public sealed class FederatedCountExecutor
     /// differ from the plan's, or it no longer includes every planned count shape.
     /// </exception>
     /// <exception cref="FetchBudgetExhaustedException">
-    /// The count needs more calls than <paramref name="callBudget"/>, a distributed forward replacement for a shard has
-    /// more alternatives than that shard's current certificate allows for the path, or a distributed reverse replacement more
-    /// ids than that shard's current token bound.
+    /// The count needs more calls than <paramref name="callBudget"/>; a token list it would send a shard, kept from the plan
+    /// or a distributed reverse replacement, has more alternatives than that shard's current token bound; or a distributed
+    /// forward replacement for a shard has more alternatives than that shard's current certificate allows for the path.
     /// </exception>
     /// <exception cref="ShardFailureException">
     /// A shard failed, timed out, or answered with something other than a bare total of at most 2147483647: no total,
@@ -190,20 +190,27 @@ public sealed class FederatedCountExecutor
     }
 
     /// <summary>
-    /// Whether every distributed forward replacement supplied for <paramref name="shard"/> is within the alternatives bound
-    /// that shard's current certificate sets for the path, and every distributed reverse replacement (an <c>_id</c> list)
-    /// within that shard's current token bound (design spec §7.5). The caller supplies the replacements, so their arity is
-    /// checked here rather than trusted; a list over the bound is too costly, before any shard is called.
+    /// Whether every token list the count sends <paramref name="shard"/> is within that shard's current token bound, and
+    /// every distributed forward replacement within the alternatives bound its current certificate sets for the path (design
+    /// spec §7.5). The plan may have been made under another view, so its kept token predicates and native chain terminals
+    /// are rechecked here rather than trusted; the caller supplies the replacements, so a reverse chain's <c>_id</c> list and
+    /// a forward chain's reference list are checked too. A list over its bound is too costly, before any shard is called.
     /// </summary>
     private bool WithinAlternativesBound(QueryPlan plan, ShardId shard, FrozenDictionary<int, string> replacements)
     {
         foreach (PlannedOccurrence occurrence in plan.Occurrences)
         {
+            // A kept occurrence reaches the shard unchanged; a replaced chain's terminal is not part of the count.
+            if (occurrence is { Action: OccurrenceAction.Keep, TokenAlternatives: > 0 and int kept }
+                && !_capabilities.AdmitsTokenList(shard, kept))
+            {
+                return false;
+            }
+
             // A generated id list is plain ids joined by commas, so its alternatives are its comma-separated parts.
             if (occurrence is { Kind: OccurrenceKind.ReverseChain, Action: OccurrenceAction.Replace }
                 && replacements.TryGetValue(occurrence.Occurrence.Ordinal, out string? ids)
-                && _capabilities.TokenBounds.TryGetValue(shard, out int bound)
-                && ids.Split(',').Length > bound)
+                && !_capabilities.AdmitsTokenList(shard, ids.Split(',').Length))
             {
                 return false;
             }

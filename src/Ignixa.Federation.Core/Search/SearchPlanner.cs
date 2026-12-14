@@ -442,7 +442,8 @@ public sealed class SearchPlanner
             return SearchFailureCode.TooManyAlternatives;
         }
 
-        draft.Occurrences.Add(new PlannedOccurrence(occurrence, OccurrenceKind.Predicate, OccurrenceAction.Keep, null, _capabilities.Specification));
+        draft.Occurrences.Add(new PlannedOccurrence(
+            occurrence, OccurrenceKind.Predicate, OccurrenceAction.Keep, null, _capabilities.Specification, TokenAlternatives(definition.Type, alternativeCount)));
         draft.Outbound.Add(new Outbound(occurrence.Ordinal, code, definition.Type, Shape(occurrence.Key, alternatives)));
         return null;
     }
@@ -590,7 +591,13 @@ public sealed class SearchPlanner
             passthrough ? null : QueryRewriter.Encode(terminalKey, occurrence.Value),
             certifications,
             _capabilities.TokenBounds);
-        draft.Occurrences.Add(new PlannedOccurrence(occurrence, kind, passthrough ? OccurrenceAction.Keep : OccurrenceAction.Replace, hop, _capabilities.Specification));
+        draft.Occurrences.Add(new PlannedOccurrence(
+            occurrence,
+            kind,
+            passthrough ? OccurrenceAction.Keep : OccurrenceAction.Replace,
+            hop,
+            _capabilities.Specification,
+            TokenAlternatives(terminal.Type, alternativeCount)));
         string group = passthrough ? occurrence.Key : forward ? path.Code : "_id";
         draft.Outbound.Add(new Outbound(occurrence.Ordinal, group, outboundType, passthrough ? Shape(occurrence.Key, alternatives) : group + "=,"));
         return null;
@@ -608,6 +615,9 @@ public sealed class SearchPlanner
     // Whether a token list of this many alternatives exceeds the smallest shard token bound (design spec §7.5).
     private bool OverTokenBound(SearchParamType type, int alternatives) =>
         type == SearchParamType.Token && _capabilities.MaxTokenAlternatives is { } max && alternatives > max;
+
+    // The token list an occurrence sends unchanged, recorded so an executor can hold it to the bounds current when it sends.
+    private static int TokenAlternatives(SearchParamType type, int alternatives) => type == SearchParamType.Token ? alternatives : 0;
 
     private readonly record struct CompiledSearch(string Syntax, Expression? Ir, int TerminalStart, int Alternatives);
 
