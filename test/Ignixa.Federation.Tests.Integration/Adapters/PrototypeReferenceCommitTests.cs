@@ -491,8 +491,10 @@ public sealed class PrototypeReferenceCommitTests
     /// <summary>
     /// The shared family name is written in Deseret capitals, and east also holds a Patient whose every name is the same
     /// letters in Deseret small letters, a case pair outside the Basic Multilingual Plane. A correct engine matches it case-
-    /// insensitively, so it is no Patient the search must leave out: never a control, never cold. Its id is not stored under
-    /// every base, so the chain's list for it is incomplete: the Patient view.
+    /// insensitively, so it is no Patient the search must leave out: never a control, never cold. Either way the Patient view,
+    /// with the diagnostic depending on the runtime: with Unicode collation and normalization support, the Deseret name still
+    /// discriminates (east's Birch and Cedar are controls), but the id of the Patient it also finds is not stored under every
+    /// base, so the chain's list is incomplete; without it (invariant globalization), a non-ASCII name discriminates nothing.
     /// </summary>
     [Fact]
     public async Task ASupplementaryPlaneCaseVariantOfTheProbeName_IsNoControl()
@@ -510,7 +512,7 @@ public sealed class PrototypeReferenceCommitTests
 
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(1, logs);
-        logs.ShouldContain("missing forward-chain-same-id-control", customMessage: logs);
+        logs.ShouldContain(CollationAvailable ? "missing forward-chain-same-id-control" : "missing forward-chain-discriminating-name", customMessage: logs);
         rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
     }
 
@@ -518,7 +520,8 @@ public sealed class PrototypeReferenceCommitTests
     /// A full case fold expands ß to ss, which no rune-by-rune fold reproduces. In each direction a correct engine may return
     /// the other spelling's Patient (scripted here as the extra name-search result): it is never a control, never cold. With ß
     /// in the probe name, the name discriminates nothing; with ß only in the candidate, the candidate is no control, and its
-    /// id is not stored under every base, so the chain's list is incomplete. Either way, the Patient view.
+    /// id is not stored under every base, so the chain's list is incomplete. Either way, the Patient view. The diagnostics do
+    /// not depend on the runtime's collation support: ß is never discriminating, and STRASSE is ASCII.
     /// </summary>
     [Theory]
     [InlineData("Straße", "STRASSE", "missing forward-chain-discriminating-name")]
@@ -933,6 +936,13 @@ public sealed class PrototypeReferenceCommitTests
         logs.ShouldNotContain("no witnesses (complete inventory)", customMessage: logs);
         logs.ShouldNotContain("admission refused", customMessage: logs);
     }
+
+    // The certification's own probe of the runtime's Unicode collation and normalization support (ReferenceRow, internal to
+    // the Shards assembly): read rather than re-derived, so a regression's expected diagnostic follows the real classifier.
+    private static bool CollationAvailable { get; } = (bool)(typeof(PrototypeBackendCatalog).Assembly
+        .GetType("Ignixa.Federation.Shards.Capabilities.Refresh.ReferenceRow", throwOnError: true)!
+        .GetProperty("CollationAvailable", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+        .GetValue(null)!);
 
     private sealed class LoggedRig : IAsyncDisposable
     {
