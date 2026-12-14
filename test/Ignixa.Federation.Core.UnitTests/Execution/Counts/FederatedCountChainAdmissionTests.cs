@@ -1,3 +1,4 @@
+using Ignixa.Federation.Core.Execution;
 using Ignixa.Federation.Core.Execution.Counts;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
@@ -171,6 +172,72 @@ public sealed class FederatedCountChainAdmissionTests
         _client.Calls.Count.ShouldBe(2);
     }
 
+    /// <summary>
+    /// A distributed forward replacement within the current certificate's alternatives bound counts; the replacement the
+    /// caller supplies for each destination is checked, not trusted.
+    /// </summary>
+    [Fact]
+    public async Task AReplacementWithinTheCurrentAlternativesBound_Counts()
+    {
+        (QueryPlan plan, string shape, _) = PlanBeforeTheChange(DistributedForward);
+        SearchCapabilities capabilities = CertifiedWith(shape, SubjectHop(maxAlternatives: 2));
+
+        (await Count(plan, capabilities, new Dictionary<int, string> { [0] = "Patient/a,Patient/b" })).ShouldBe(5);
+    }
+
+    /// <summary>
+    /// The plan was made under an unbounded certificate that has since shrunk to one alternative: a supplied replacement of
+    /// two is refused as too costly, before any shard is called. Other chains send no reference list and are unaffected.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Chains))]
+    public async Task AReplacementOverTheShrunkCertificatesBound_IsTooCostly_WithNoShardCall(string chain)
+    {
+        (QueryPlan plan, string shape, IReadOnlyDictionary<int, string> replacements) = PlanBeforeTheChange(chain);
+        SearchCapabilities capabilities = CertifiedWith(shape, SubjectHop(maxAlternatives: 1));
+        IReadOnlyDictionary<int, string> wide = replacements.Count == 0 ? replacements : new Dictionary<int, string> { [0] = $"{replacements[0]},{replacements[0]}2" };
+
+        if (chain == DistributedForward)
+        {
+            await Should.ThrowAsync<FetchBudgetExhaustedException>(() => Count(plan, capabilities, wide));
+            _client.Calls.ShouldBeEmpty();
+        }
+        else
+        {
+            (await Count(plan, capabilities, wide)).ShouldBe(5);
+        }
+    }
+
+    /// <summary>
+    /// A supplied replacement that does not parse completely as a list of nonempty alternatives cannot be counted against a
+    /// bounded certificate, however few arms it parses before stopping: it is refused as too costly before any shard call.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(",Patient/a,Patient/b,Patient/c")]
+    [InlineData("Patient/a,,Patient/b,Patient/c")]
+    [InlineData("Patient/a|x,Patient/b,Patient/c")]
+    [InlineData("Patient/a\\")]
+    [InlineData("Patient/a,")]
+    public async Task AMalformedReplacementUnderABoundedCertificate_IsTooCostly_WithNoShardCall(string list)
+    {
+        (QueryPlan plan, string shape, _) = PlanBeforeTheChange(DistributedForward);
+        SearchCapabilities capabilities = CertifiedWith(shape, SubjectHop(maxAlternatives: 2));
+
+        await Should.ThrowAsync<FetchBudgetExhaustedException>(() => Count(plan, capabilities, new Dictionary<int, string> { [0] = list }));
+        _client.Calls.ShouldBeEmpty();
+    }
+
+    /// <summary>An unbounded certificate does not read the supplied replacement at all, as before the bound existed.</summary>
+    [Fact]
+    public async Task AMalformedReplacementUnderAnUnboundedCertificate_IsNotChecked()
+    {
+        (QueryPlan plan, string shape, _) = PlanBeforeTheChange(DistributedForward);
+        SearchCapabilities capabilities = CertifiedWith(shape, SubjectHop());
+
+        (await Count(plan, capabilities, new Dictionary<int, string> { [0] = ",Patient/a,Patient/b,Patient/c" })).ShouldBe(5);
+    }
+
     private async Task ShouldRefuse(QueryPlan plan, SearchCapabilities capabilities, IReadOnlyDictionary<int, string> replacements)
     {
         await Should.ThrowAsync<ExactCountNotCertifiedException>(() => Count(plan, capabilities, replacements));
@@ -205,14 +272,16 @@ public sealed class FederatedCountChainAdmissionTests
         ReferencePathOperations operations = AllOperations,
         ReferenceSearchForms ownSideForms = ReferenceSearchForms.Relative | ReferenceSearchForms.CanonicalAbsolute,
         string[]? forwardShapes = null,
-        ReferenceSearchForms foreignForms = ReferenceSearchForms.CanonicalAbsolute | ReferenceSearchForms.LinkBaseAliases) => new(
+        ReferenceSearchForms foreignForms = ReferenceSearchForms.CanonicalAbsolute | ReferenceSearchForms.LinkBaseAliases,
+        int? maxAlternatives = null) => new(
         ObservationSubjectPatient,
         operations,
         ownSideForms,
         foreignForms,
         Registry().Version,
         operations.HasFlag(ReferencePathOperations.DistributedForward) ? forwardShapes ?? [PlannedCountShape] : [],
-        StandaloneShape(ObservationSubjectPatient));
+        StandaloneShape(ObservationSubjectPatient),
+        maxAlternatives);
 
     /// <summary>Plans a count of <paramref name="chain"/> on east and west under the default registry.</summary>
     private static (QueryPlan Plan, string Shape, IReadOnlyDictionary<int, string> Replacements) PlanBeforeTheChange(string chain)

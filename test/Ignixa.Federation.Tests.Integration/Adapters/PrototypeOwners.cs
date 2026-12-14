@@ -49,7 +49,9 @@ internal sealed class PrototypeOwners : IAsyncDisposable
         IShardCredentialProvider credentials,
         TimeSpan callTimeout,
         long maxResponseBytes,
-        ShardRequestLimits limits)
+        ShardRequestLimits limits,
+        IShardTransferMeter? meter = null,
+        IReadOnlyDictionary<string, ShardRequestLimits>? perShard = null)
     {
         // Shards exposes leaf trust only to its own tests. Reuse that existing seam, not a new production hook.
         ConstructorInfo constructor = typeof(MultiShardHttpClient).GetConstructor(
@@ -58,7 +60,7 @@ internal sealed class PrototypeOwners : IAsyncDisposable
                 typeof(IReadOnlyDictionary<ShardId, ShardRequestLimits>), typeof(IShardTransferMeter), typeof(X509Certificate2)])!;
         return (MultiShardHttpClient)constructor.Invoke(
             [registry, credentials, callTimeout, maxResponseBytes,
-                registry.Shards.ToDictionary(s => s.Id, _ => limits), null, LoopbackCertificate.Trust]);
+                registry.Shards.ToDictionary(s => s.Id, s => perShard?.GetValueOrDefault(s.Id.Value) ?? limits), meter, LoopbackCertificate.Trust]);
     }
 
     public async ValueTask DisposeAsync()

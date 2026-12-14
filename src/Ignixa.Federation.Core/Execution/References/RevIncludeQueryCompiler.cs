@@ -32,7 +32,8 @@ public static class RevIncludeQueryCompiler
     /// <remarks>
     /// Each request is a POST when the queried shard's profile supports it, otherwise a GET, with exactly one pair: the reference
     /// parameter and the OR list of every key, spelled in the forms that shard certified for this exact search. A request that
-    /// does not fit is refused; none is split, retried, resent by another method or truncated, and no partial result returns.
+    /// does not fit, or whose list has more alternatives than the shard's <see cref="ReferencePathCertification.MaxReferenceAlternatives"/>,
+    /// is refused; none is split, retried, resent by another method or truncated, and no partial result returns.
     /// </remarks>
     /// <exception cref="ArgumentException">
     /// An argument is not valid for <paramref name="plan"/>: the occurrence is not its reverse include, a target has another
@@ -40,8 +41,9 @@ public static class RevIncludeQueryCompiler
     /// </exception>
     /// <exception cref="RevIncludeCompilationException">
     /// A queried shard has no current proof of this search or no spelling for a key
-    /// (<see cref="RevIncludeCompilationReason.UnsupportedEvidence"/>), or a request does not fit
-    /// (<see cref="RevIncludeCompilationReason.TooCostly"/>). An exception thrown by <paramref name="fits"/> propagates unchanged.
+    /// (<see cref="RevIncludeCompilationReason.UnsupportedEvidence"/>), or a request has more alternatives than that shard
+    /// proved or does not fit (<see cref="RevIncludeCompilationReason.TooCostly"/>). An exception thrown by
+    /// <paramref name="fits"/> propagates unchanged.
     /// </exception>
     public static IReadOnlyList<ShardSearchRequest> Compile(
         QueryPlan plan,
@@ -122,6 +124,12 @@ public static class RevIncludeQueryCompiler
             || !ReferenceOrList.TryRender(keys, source.Id, registry, certified.OwnSideForms, certified.ForeignForms, out string? orList))
         {
             throw new RevIncludeCompilationException(RevIncludeCompilationReason.UnsupportedEvidence, source.Id);
+        }
+
+        // A list longer than the source proved it honours arm by arm is too costly, like one that does not fit the wire.
+        if (!certified.AdmitsAlternatives(orList))
+        {
+            throw new RevIncludeCompilationException(RevIncludeCompilationReason.TooCostly, source.Id);
         }
 
         return new ShardSearchRequest(

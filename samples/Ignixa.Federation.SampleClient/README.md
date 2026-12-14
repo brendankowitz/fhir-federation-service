@@ -45,7 +45,19 @@ dotnet run --project samples/Ignixa.Federation.SampleClient -- --help
 
 Search a federation. The stock host serves search only when you opt in with `Federation:Backend:Mode=PrototypeCatalog`.
 Its pinned prototype profiles allow Patient `_id`, `given` and `name` search and qualified Patient read, and cap each outbound
-request to an owner at one match. `_count=1` in the examples below is a different limit: the federation page size the
+request to an owner at one match. The `Observation.subject:Patient` reference paths `_revinclude` and the distributed
+forward chain, and single-value Observation `_id`/`code` search, are admitted only when live witnesses on every owner
+prove that the owner's own-base absolute lookup form is local-only. `_include`, `_has` and token OR lists (`code=a,b`,
+`_id=a,b`) are refused on the stock prototype with 400 (pending token-arity certification). Startup measures one relative-reference lookup per owner
+pair for its log, but relative references are never certified or emitted in served rewrites, and no count or total is
+admitted. A tenant gets the reference paths only when its witness rows are within the first 64 Patients and 64
+Observations of every owner. Even then, a `_revinclude` page with more than 3 matches, or a forward chain with more than 3
+witnesses, gets 400 `too-costly`: each owner is sent one list holding the matches or witnesses from all owners, so
+four in total overflow even when no owner holds more than three. Use `_count` of 3 or less with `_revinclude`. Without a complete witness set those searches get 400 as before (the Patient view only), with
+an information log when complete inventories prove the witnesses absent, or a warning saying the inventory was truncated
+(row bound or probe budget) before any witness set was found. Once a complete witness set is found, a failed probe, an
+unplannable view, a truncated inventory or a budget run out during verification leaves the host cold (not ready), as does
+a malformed inventory page, a contract violation or a credential failure. `_count=1` in the examples below is a different limit: the federation page size the
 client asks the gateway for, one match per federation page. The examples use only `_id`, `given` and `_count=1`. The
 hosts (`fed.example`, `shard-*.example`) are placeholders; substitute your own gateway and owners.
 See [status](../../docs/site/status.md) and [binding](../../docs/site/binding.md).
