@@ -1429,6 +1429,75 @@ class SeedingTests(unittest.TestCase):
     def observation(self, reference, **extra):
         return {"resourceType": "Observation", "id": "o", "status": "final", "subject": {"reference": reference}, **extra}
 
+    def launch(self, **sides):
+        """Runs main --verify over corpora written from sides, with every resource replaced by a recorder and real
+        seeding; returns the exit status, stderr and every PUT attempted, in order."""
+        start, puts = self.start, []
+
+        @contextlib.contextmanager
+        def held(*_):
+            yield "held"
+
+        class Shard:
+            def __init__(self, base):
+                self.base = base
+
+            def put(self, resource):
+                puts.append((self.base, resource["resourceType"], resource["id"]))
+
+        child = lambda label, *_: types.SimpleNamespace(
+            label=label, process=types.SimpleNamespace(poll=lambda: None, returncode=None), stop=lambda: None)
+        ready = lambda child, curl, suffix, deadline: Shard(self.EAST_BASE if suffix else self.WEST_BASE)
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, preserved_signals(), contextlib.ExitStack() as patches:
+            self.corpora(Path(folder), **sides)
+            prerequisites = start.Prerequisites(Path("dotnet.exe"), Path("i.dll"), Path("m.dll"), Path("curl.exe"))
+            for target, replacement in (
+                    ("SEEDS_DIR", Path(folder)), ("check_prerequisites", mock.Mock(return_value=prerequisites)),
+                    ("private_localdb", held), ("west_catalog", held),
+                    ("ignixa_command", mock.Mock(return_value=([], {}))), ("microsoft_command", mock.Mock(return_value=([], {}))),
+                    ("start_child", child), ("await_ready", ready), ("verify", mock.Mock())):
+                patches.enter_context(mock.patch.object(start, target, replacement))
+            patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            patches.enter_context(contextlib.redirect_stderr(err))
+            status = start.main(["--verify", "--dotnet", "d", "--ignixa-dll", "i", "--microsoft-dll", "m"])
+        return status, err.getvalue(), puts
+
+    def test_a_reference_outside_the_seed_grammar_is_refused_before_any_put(self):
+        """A seed reference must be Patient/<id> or a placeholder base followed by Patient/<id>, exactly; anything else,
+        in a subject or in any other reference field, stops the launch before anything is written."""
+        legal = [{"resourceType": "Patient", "id": "p", "name": [{"family": "Birch"}]}]
+        for resource in (
+                self.observation("https://fhir.contoso.com/Patient/x"),
+                self.observation("urn:uuid:9f0c0e0e-6c2b-4d4a-9a59-2f3c4b5d6e7f"),
+                self.observation("Patient/../x"),
+                self.observation("Patient/."),
+                self.observation("Group/x"),
+                self.observation("https://fhir-east.example.org/Patient/x/_history/1"),
+                self.observation("https://fhir-east.example.org//Patient/x"),
+                self.observation("http://fhir-east.example.org/Patient/x"),
+                self.observation("Patient/" + "x" * 65),
+                self.observation("Patient/x?_format=json"),
+                self.observation("Patient/x", performer=[{"reference": "Practitioner/x"}]),
+                self.observation("Patient/x", hasMember=[{"reference": "https://fhir.contoso.com/Observation/y"}]),
+                self.observation("Patient/x", subject={"reference": 42}),
+                {"resourceType": "Observation", "id": "o", "status": "final", "subject": {"display": "x"}, "focus": [{"reference": "#x"}]}):
+            with self.subTest(resource=resource):
+                status, err, puts = self.launch(reference_east=legal + [resource])
+                self.assertEqual(1, status, err)
+                self.assertEqual([], puts, "nothing may be written before every seed reference is checked")
+                self.assertIn("Observation/o", err)
+
+    def test_references_in_the_seed_grammar_are_written(self):
+        """The control for the refusals above: the same harness writes legal seeds, Patients first, on both shards."""
+        legal = [{"resourceType": "Patient", "id": "p", "name": [{"family": "Birch"}]},
+                 self.observation("Patient/p"),
+                 dict(self.observation("https://fhir-east.example.org/Patient/p"), id="o2"),
+                 dict(self.observation("https://fhir-west.example.org/Patient/a-b.c"), id="o3")]
+        status, err, puts = self.launch(reference_east=legal, reference_west=legal)
+        self.assertEqual(0, status, err)
+        self.assertEqual(8, len(puts))
+        self.assertEqual(("Patient", "p"), puts[0][1:])
     def test_another_placeholder_host_fails_the_load(self):
         for reference in ("https://fhir-north.example.org/Patient/dup", "https://example.org/Patient/dup",
                           "https://localhost/Patient/https://fhir-east.example.org/"):

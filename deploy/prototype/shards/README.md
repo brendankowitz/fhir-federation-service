@@ -105,7 +105,7 @@ curl.exe --noproxy "*" <east>/Observation/ref-dup-west    # subject -> <west>/Pa
 curl.exe --noproxy "*" <east>/metadata                    # R4 CapabilityStatement
 ```
 
-Only subject references under a reserved placeholder base are rewritten, in both corpora: `https://fhir-east.example.org/`
+Before anything is rewritten or written, every reference in either corpus (any `reference` field, at any depth) must be exactly `Patient/<id>`, `https://fhir-east.example.org/Patient/<id>` or `https://fhir-west.example.org/Patient/<id>`, where `<id>` is a FHIR id other than `.` or `..`; any other reference (another host, a URN, another resource type, a version, a query) fails the launch before any resource is written. Only subject references under a reserved placeholder base are rewritten, in both corpora: `https://fhir-east.example.org/`
 becomes the real east base and `https://fhir-west.example.org/` the real west base (for example west's `obs-dup-xref`
 and east's `ref-dup-west`); only that exact spelling, at the start of a subject reference, is rewritten. Nothing else is
 altered. Any other value that names a reserved host (`example.com`, `example.net`, `example.org` or a `.example`,

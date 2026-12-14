@@ -34,6 +34,9 @@ SEEDS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds"
 CORPORA = ("collision", "reference")
 # The reserved placeholder base of each shard in the committed corpora; the only values the launcher rewrites.
 PLACEHOLDERS = {"east": "https://fhir-east.example.org/", "west": "https://fhir-west.example.org/"}
+# Every reference a seed may hold, anywhere: a relative Patient reference, or one placeholder base followed by a Patient
+# reference, spelled exactly. The id is a FHIR id other than "." or "..".
+SEED_REFERENCE = re.compile(r"(?:https://fhir-(?:east|west)\.example\.org/)?Patient/(?!\.{1,2}$)[A-Za-z0-9\-.]{1,64}")
 # The one reserved-domain value a seed may keep, and only as code.coding[].system.
 ORACLE_CODE_SYSTEM = "https://example.org/fhir/CodeSystem/oracle"
 # RFC 2606 reserved names, matched against a lowercased host or token, with or without a trailing dot.
@@ -196,6 +199,8 @@ def require_corpora() -> None:
 def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]:
     """The committed east and west resources: the collision corpus, then the reference supplement, Patients first.
 
+    Before anything is rewritten, every value under a "reference" key, at any depth, must match SEED_REFERENCE: a relative
+    Patient/<id>, or an exact placeholder base followed by Patient/<id>. Anything else fails the load before any write.
     The only change is to subject references that start with a reserved placeholder base (PLACEHOLDERS), spelled exactly:
     the placeholder base becomes that shard's real base. Any other string that names a reserved host (in any scheme,
     port, case, trailing dot or encoding), and any URL whose authority is not plain canonical ASCII, fails the load; the
@@ -212,6 +217,10 @@ def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]
                 if key in seen:
                     raise LaunchError(f"the committed corpora define {key[0]}/{key[1]} twice for {side}")
                 seen.add(key)
+                for path, value in seed_references(resource):
+                    if not (isinstance(value, str) and SEED_REFERENCE.fullmatch(value)):
+                        raise LaunchError(f"{side} {key[0]}/{key[1]} has a reference outside the seed grammar at "
+                                          + ".".join(map(str, path)))
                 subject = resource.get("subject")
                 reference = subject.get("reference") if isinstance(subject, dict) else None
                 for owner, placeholder in PLACEHOLDERS.items():
@@ -223,6 +232,18 @@ def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]
                 resources.append(resource)
         sides.append(sorted(resources, key=lambda r: r["resourceType"] != "Patient"))
     return sides[0], sides[1]
+
+
+def seed_references(node, path: tuple = ()):
+    """Every value held under a "reference" key in a seed resource, at any depth, with the path that reaches it."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "reference":
+                yield path + (key,), value
+            yield from seed_references(value, path + (key,))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from seed_references(value, path + (index,))
 
 
 def seed_strings(node, path: tuple = ()):
