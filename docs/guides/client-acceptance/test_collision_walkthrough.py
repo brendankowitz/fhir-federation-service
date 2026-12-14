@@ -63,6 +63,49 @@ def walkthrough(runs, **kwargs):
     return cw.judge_walkthrough(runs, expectation(**kwargs))
 
 
+# The revinclude and chain runs print the same six Observations (three per owner); revinclude prints them
+# as includes behind the two Patient/dup matches, chain prints them as matches.
+REFERENCING = {
+    "east": ["Observation/obs-dup", "Observation/ref-dup-own", "Observation/ref-dup-west"],
+    "west": ["Observation/obs-dup", "Observation/obs-dup-xref", "Observation/ref-dup-own"],
+}
+ALIASES = {"east": "east1", "west": "west1"}
+
+
+def entry_line(word, owner, resource, alias=None):
+    alias = ALIASES[owner] if alias is None else alias
+    return f"{word}  https://shard-{owner}.example/fhir/{resource}  (shard={alias})"
+
+
+REVINCLUDE_RUN = "\n".join([
+    "page 1: matches=2 includes=6 outcomes=0",
+    entry_line("match", "east", "Patient/dup"),
+    entry_line("match", "west", "Patient/dup"),
+    *(entry_line("include", owner, resource) for owner, resources in REFERENCING.items() for resource in resources),
+    "summary: pages=1 matches=2 includes=6 outcomes=0",
+    ALTERNATE_READ,
+]) + "\n"
+
+CHAIN_READ = "Observation/obs-dup read via alternate from https://fed.example/fhir/shards/east1/Observation/obs-dup"
+CHAIN_DIRECT_READ = "Observation/obs-dup read via direct from https://shard-east.example/fhir/Observation/obs-dup"
+CHAIN_RUN = "\n".join([
+    "page 1: matches=6 includes=0 outcomes=0",
+    *(entry_line("match", owner, resource) for owner, resources in REFERENCING.items() for resource in resources),
+    "summary: pages=1 matches=6 includes=0 outcomes=0",
+    CHAIN_READ,
+]) + "\n"
+
+FIVE_RUNS = [(GOOD, 0), (EAST_RUN, 0), (WEST_RUN, 0), (REVINCLUDE_RUN, 0), (CHAIN_RUN, 0)]
+
+
+def judge_revinclude(stdout, exit_code=0, **kwargs):
+    return cw.judge_revinclude(stdout, exit_code, expectation(**kwargs))
+
+
+def judge_chain(stdout, exit_code=0, **kwargs):
+    return cw.judge_chain(stdout, exit_code, expectation(**kwargs))
+
+
 class VerdictAsserts:
     def assertFailsWith(self, verdict, *fragments):
         self.assertFalse(verdict.passed, "expected FAIL, got PASS")
@@ -282,7 +325,7 @@ class OwnerJudgeTests(VerdictAsserts, unittest.TestCase):
         ]) + "\n"
         self.assertPasses(judge_owner(text, 0))
         self.assertPasses(judge_owner(text.replace(ALTERNATE_READ, DIRECT_READ), 0, read="direct"))
-        self.assertPasses(walkthrough([(GOOD, 0), (text, 0), (WEST_RUN, 0)]))
+        self.assertPasses(walkthrough([(GOOD, 0), (text, 0), *FIVE_RUNS[2:]]))
 
     def test_empty_trailing_page_still_needs_a_consistent_summary_and_one_match(self):
         text = EAST_RUN.replace(
@@ -374,59 +417,488 @@ class OwnerJudgeTests(VerdictAsserts, unittest.TestCase):
         self.assertFailsWith(judge_owner(text, 0), "read from https://fed.example:443/")
 
 
-class WalkthroughTests(VerdictAsserts, unittest.TestCase):
-    ALTERNATE = [(GOOD, 0), (EAST_RUN, 0), (WEST_RUN, 0)]
+def without_line(text, fragment):
+    """text minus the single line containing fragment."""
+    lines = text.splitlines(keepends=True)
+    kept = [line for line in lines if fragment not in line]
+    assert len(kept) == len(lines) - 1, f"{fragment!r} must match exactly one line"
+    return "".join(kept)
 
-    def test_three_valid_runs_pass(self):
+
+class RevincludeJudgeTests(VerdictAsserts, unittest.TestCase):
+    """Patient?name=Orchid&_revinclude=Observation:subject&_count=3: two Patient/dup matches, six includes."""
+
+    EAST_OBS = "https://shard-east.example/fhir/Observation/obs-dup"
+    WEST_XREF = "https://shard-west.example/fhir/Observation/obs-dup-xref"
+    EAST_INCLUDE = entry_line("include", "east", "Observation/obs-dup")
+
+    def test_alternate_read_passes(self):
+        self.assertPasses(judge_revinclude(REVINCLUDE_RUN))
+
+    def test_direct_read_passes(self):
+        self.assertPasses(judge_revinclude(REVINCLUDE_RUN.replace(ALTERNATE_READ, DIRECT_READ), read="direct"))
+
+    def test_matches_and_includes_may_span_pages(self):
+        text = "\n".join([
+            "page 1: matches=1 includes=3 outcomes=0",
+            entry_line("match", "east", "Patient/dup"),
+            *(entry_line("include", "east", resource) for resource in REFERENCING["east"]),
+            "page 2: matches=1 includes=3 outcomes=0",
+            entry_line("match", "west", "Patient/dup"),
+            *(entry_line("include", "west", resource) for resource in REFERENCING["west"]),
+            "summary: pages=2 matches=2 includes=6 outcomes=0",
+            ALTERNATE_READ,
+        ]) + "\n"
+        self.assertPasses(judge_revinclude(text))
+
+    def test_a_page_over_the_count_bound_fails(self):
+        text = REVINCLUDE_RUN.replace(
+            "page 1: matches=2", "page 1: matches=4"
+        ).replace(
+            entry_line("match", "west", "Patient/dup"),
+            "\n".join([entry_line("match", "west", "Patient/dup")] * 3),
+        )
+        self.assertFailsWith(judge_revinclude(text), "page 1: 4 matches, at most 3 allowed")
+
+    def test_a_missing_include_fails(self):
+        text = without_line(REVINCLUDE_RUN, "obs-dup-xref").replace(" includes=6", " includes=5")
+        self.assertFailsWith(
+            judge_revinclude(text),
+            "missing include fullUrl: " + self.WEST_XREF,
+            "expected exactly 6 include lines, found 5",
+            "summary includes=5, expected 6",
+        )
+
+    def test_an_unrelated_include_fails_and_is_named(self):
+        for control in ("Patient/east-only", "Observation/ref-a-1", "Observation/ref-b-1"):
+            with self.subTest(control):
+                text = REVINCLUDE_RUN.replace(
+                    "summary:", entry_line("include", "east", control) + "\nsummary:"
+                ).replace(" includes=6", " includes=7")
+                self.assertFailsWith(
+                    judge_revinclude(text),
+                    f"unexpected include fullUrl: https://shard-east.example/fhir/{control}",
+                    "expected exactly 6 include lines, found 7",
+                )
+
+    def test_an_unrelated_control_match_fails_and_is_named(self):
+        text = REVINCLUDE_RUN.replace(
+            entry_line("match", "west", "Patient/dup"), entry_line("match", "west", "Patient/west-only")
+        )
+        self.assertFailsWith(
+            judge_revinclude(text),
+            "unexpected match fullUrl: https://shard-west.example/fhir/Patient/west-only",
+            "missing match fullUrl: https://shard-west.example/fhir/Patient/dup",
+        )
+
+    def test_an_include_printed_as_a_match_fails(self):
+        text = REVINCLUDE_RUN.replace(
+            self.EAST_INCLUDE, self.EAST_INCLUDE.replace("include  ", "match  ")
+        ).replace("matches=2 includes=6", "matches=3 includes=5")
+        self.assertFailsWith(
+            judge_revinclude(text),
+            "unexpected match fullUrl: " + self.EAST_OBS,
+            "missing include fullUrl: " + self.EAST_OBS,
+            "expected exactly 2 match lines, found 3",
+            "summary matches=3, expected 2",
+        )
+
+    def test_a_match_printed_as_an_include_fails(self):
+        match = entry_line("match", "east", "Patient/dup")
+        text = REVINCLUDE_RUN.replace(match, match.replace("match  ", "include  ")).replace(
+            "matches=2 includes=6", "matches=1 includes=7"
+        )
+        self.assertFailsWith(
+            judge_revinclude(text),
+            "missing match fullUrl: https://shard-east.example/fhir/Patient/dup",
+            "unexpected include fullUrl: https://shard-east.example/fhir/Patient/dup",
+        )
+
+    def test_noncanonical_include_urls_fail(self):
+        spellings = {
+            "versioned": self.EAST_OBS + "/_history/1",
+            "trailing slash": self.EAST_OBS + "/",
+            "uppercase host": "https://Shard-East.example/fhir/Observation/obs-dup",
+            "explicit 443": "https://shard-east.example:443/fhir/Observation/obs-dup",
+        }
+        for name, url in spellings.items():
+            with self.subTest(name):
+                verdict = judge_revinclude(REVINCLUDE_RUN.replace(self.EAST_OBS, url))
+                self.assertFailsWith(verdict, "missing include fullUrl: " + self.EAST_OBS, "unexpected include fullUrl: " + url)
+
+    def test_a_repeated_match_or_include_fails(self):
+        repeated_include = REVINCLUDE_RUN.replace(
+            entry_line("include", "west", "Observation/ref-dup-own"), self.EAST_INCLUDE
+        )
+        self.assertFailsWith(
+            judge_revinclude(repeated_include),
+            "fullUrl repeated across include lines: " + self.EAST_OBS,
+            "missing include fullUrl: https://shard-west.example/fhir/Observation/ref-dup-own",
+        )
+        repeated_match = REVINCLUDE_RUN.replace("shard-west.example/fhir/Patient/dup", "shard-east.example/fhir/Patient/dup")
+        self.assertFailsWith(judge_revinclude(repeated_match), "fullUrl repeated across match lines")
+
+    def test_an_include_without_an_alias_fails(self):
+        text = REVINCLUDE_RUN.replace(self.EAST_INCLUDE, self.EAST_INCLUDE.replace("  (shard=east1)", ""))
+        self.assertFailsWith(judge_revinclude(text), "an include line has no (shard=<alias>) source-shard extension")
+
+    def test_a_match_without_an_alias_fails(self):
+        match = entry_line("match", "west", "Patient/dup")
+        text = REVINCLUDE_RUN.replace(match, match.replace("  (shard=west1)", ""))
+        self.assertFailsWith(judge_revinclude(text), "a match line has no (shard=<alias>) source-shard extension")
+
+    def test_an_include_with_the_other_owners_alias_fails(self):
+        text = REVINCLUDE_RUN.replace(self.EAST_INCLUDE, self.EAST_INCLUDE.replace("east1", "west1"))
+        self.assertFailsWith(
+            judge_revinclude(text),
+            "carry different shard aliases",
+            "https://shard-east.example/fhir/",
+            "carry the same shard alias",
+        )
+
+    def test_aliases_mixed_within_one_owner_fail(self):
+        text = REVINCLUDE_RUN.replace(self.EAST_INCLUDE, self.EAST_INCLUDE.replace("east1", "east9"))
+        self.assertFailsWith(judge_revinclude(text), "carry different shard aliases: east1, east9")
+        # Also when the match and the includes disagree outright.
+        text = REVINCLUDE_RUN.replace("(shard=east1)", "(shard=east9)", 1)
+        self.assertFailsWith(judge_revinclude(text), "carry different shard aliases: east1, east9")
+
+    def test_both_owners_sharing_one_alias_fail(self):
+        self.assertFailsWith(judge_revinclude(REVINCLUDE_RUN.replace("west1", "east1")), "carry the same shard alias")
+
+    def test_summary_must_count_six_includes(self):
+        text = REVINCLUDE_RUN.replace("matches=2 includes=6 outcomes=0\n" + ALTERNATE_READ, "matches=2 includes=5 outcomes=0\n" + ALTERNATE_READ)
+        self.assertFailsWith(judge_revinclude(text), "summary includes=5, expected 6")
+
+    def test_summary_must_count_two_matches_and_the_printed_pages(self):
+        self.assertFailsWith(
+            judge_revinclude(REVINCLUDE_RUN.replace("summary: pages=1 matches=2", "summary: pages=1 matches=3")),
+            "summary matches=3, expected 2",
+        )
+        self.assertFailsWith(
+            judge_revinclude(REVINCLUDE_RUN.replace("summary: pages=1", "summary: pages=2")),
+            "summary pages=2 but the sample printed 1 page lines",
+        )
+
+    def test_header_counts_must_equal_the_printed_lines(self):
+        self.assertFailsWith(
+            judge_revinclude(REVINCLUDE_RUN.replace("includes=6 outcomes=0\nmatch", "includes=5 outcomes=0\nmatch")),
+            "page 1: header declares matches/includes/outcomes=(2, 5, 0) but the lines that follow number (2, 6, 0)",
+        )
+
+    def test_a_stopped_line_fails(self):
+        text = REVINCLUDE_RUN.replace(
+            "summary:", "stopped after 10 page(s): more pages are available (not fetched).\nsummary:"
+        )
+        self.assertFailsWith(judge_revinclude(text), "the sample stopped after --max-pages=10")
+
+    def test_an_outcome_fails(self):
+        text = REVINCLUDE_RUN.replace(
+            "outcomes=0\nmatch", "outcomes=1\nmatch", 1
+        ).replace("summary: pages=1 matches=2 includes=6 outcomes=0", "outcome something went wrong\nsummary: pages=1 matches=2 includes=6 outcomes=1")
+        self.assertFailsWith(judge_revinclude(text), "page 1: outcomes=1, expected 0", "summary outcomes=1, expected 0")
+
+    def test_a_nonzero_exit_fails_and_explains_the_http_error(self):
+        # The sample prints "error: The request failed with HTTP 400 (BadRequest)." and its issues to stderr and
+        # nothing to stdout, so the judge sees only the exit code.
+        self.assertFailsWith(judge_revinclude("", exit_code=4), "exit code 4: federation or HTTP error")
+        self.assertFailsWith(
+            judge_revinclude(REVINCLUDE_RUN, exit_code=4), "exit code 4: federation or HTTP error"
+        )
+
+    def test_a_missing_read_fails(self):
+        self.assertFailsWith(
+            judge_revinclude(REVINCLUDE_RUN.replace(ALTERNATE_READ + "\n", "")), "expected exactly one read line, found 0"
+        )
+
+    def test_a_read_before_the_summary_fails(self):
+        text = REVINCLUDE_RUN.replace(ALTERNATE_READ + "\n", "").replace("summary:", ALTERNATE_READ + "\nsummary:")
+        self.assertFailsWith(judge_revinclude(text), "the read line appears before the summary")
+
+    def test_the_read_must_be_for_the_patient_not_an_include(self):
+        text = REVINCLUDE_RUN.replace(
+            ALTERNATE_READ,
+            "Observation/obs-dup read via alternate from https://fed.example/fhir/shards/east1/Observation/obs-dup",
+        )
+        self.assertFailsWith(
+            judge_revinclude(text),
+            "read line is for Observation/obs-dup, expected Patient/dup",
+            "expected https://fed.example/fhir/shards/east1/Patient/dup",
+        )
+
+    def test_the_read_mode_must_be_the_requested_one(self):
+        self.assertFailsWith(
+            judge_revinclude(REVINCLUDE_RUN.replace("via alternate", "via direct")),
+            "read via direct, expected read via alternate",
+        )
+
+    def test_an_alternate_read_must_use_the_first_matchs_route(self):
+        self.assertFailsWith(
+            judge_revinclude(REVINCLUDE_RUN.replace("shards/east1/", "shards/west1/")),
+            "read from https://fed.example/fhir/shards/west1/Patient/dup, "
+            "expected https://fed.example/fhir/shards/east1/Patient/dup",
+        )
+
+    def test_a_direct_read_must_come_from_the_first_matchs_shard(self):
+        text = REVINCLUDE_RUN.replace(ALTERNATE_READ, DIRECT_READ.replace("shard-east", "shard-west"))
+        self.assertFailsWith(
+            judge_revinclude(text, read="direct"),
+            "expected https://shard-east.example/fhir/Patient/dup",
+        )
+
+
+class ChainJudgeTests(VerdictAsserts, unittest.TestCase):
+    """Observation?subject:Patient.name=Orchid: the same six Observations as matches, no includes."""
+
+    EAST_OBS = "https://shard-east.example/fhir/Observation/obs-dup"
+    WEST_OBS = "https://shard-west.example/fhir/Observation/obs-dup"
+    EAST_LINE = entry_line("match", "east", "Observation/obs-dup")
+
+    def test_alternate_read_passes(self):
+        self.assertPasses(judge_chain(CHAIN_RUN))
+
+    def test_direct_read_passes(self):
+        self.assertPasses(judge_chain(CHAIN_RUN.replace(CHAIN_READ, CHAIN_DIRECT_READ), read="direct"))
+
+    def test_there_is_no_count_bound_per_page(self):
+        # Six matches on one page is fine here; the revinclude run is bound by _count=3.
+        self.assertEqual(CHAIN_RUN.count("match  "), 6)
+        self.assertPasses(judge_chain(CHAIN_RUN))
+
+    def test_matches_may_span_pages(self):
+        lines = CHAIN_RUN.splitlines()
+        text = "\n".join([
+            "page 1: matches=2 includes=0 outcomes=0", *lines[1:3],
+            "page 2: matches=2 includes=0 outcomes=0", *lines[3:5],
+            "page 3: matches=2 includes=0 outcomes=0", *lines[5:7],
+            "summary: pages=3 matches=6 includes=0 outcomes=0", CHAIN_READ,
+        ]) + "\n"
+        self.assertPasses(judge_chain(text))
+
+    def test_the_read_follows_the_first_printed_match(self):
+        lines = CHAIN_RUN.splitlines()
+        west_first = "\n".join([lines[0], *lines[4:7], *lines[1:4], *lines[7:]]).replace(
+            CHAIN_READ, CHAIN_READ.replace("east1", "west1")
+        ) + "\n"
+        self.assertPasses(judge_chain(west_first))
+        self.assertFailsWith(
+            judge_chain(west_first.replace("shards/west1/", "shards/east1/")),
+            "expected https://fed.example/fhir/shards/west1/Observation/obs-dup",
+        )
+
+    def test_an_include_line_fails(self):
+        text = CHAIN_RUN.replace(
+            "summary:", entry_line("include", "east", "Patient/dup") + "\nsummary:"
+        ).replace("matches=6 includes=0", "matches=6 includes=1")
+        self.assertFailsWith(
+            judge_chain(text),
+            "page 1: includes=1, expected 0",
+            "summary includes=1, expected 0",
+            "unexpected include fullUrl: https://shard-east.example/fhir/Patient/dup",
+        )
+
+    def test_a_summary_with_includes_fails(self):
+        text = CHAIN_RUN.replace("summary: pages=1 matches=6 includes=0", "summary: pages=1 matches=6 includes=2")
+        self.assertFailsWith(judge_chain(text), "summary includes=2, expected 0")
+
+    def test_a_missing_match_fails(self):
+        text = without_line(CHAIN_RUN, "ref-dup-west").replace("matches=6", "matches=5")
+        self.assertFailsWith(
+            judge_chain(text),
+            "missing match fullUrl: https://shard-east.example/fhir/Observation/ref-dup-west",
+            "summary matches=5, expected 6",
+        )
+
+    def test_an_unrelated_match_fails_and_is_named(self):
+        for control in ("Observation/ref-a-1", "Observation/ref-b-1", "Patient/dup"):
+            with self.subTest(control):
+                text = CHAIN_RUN.replace("summary:", entry_line("match", "west", control) + "\nsummary:").replace(
+                    "matches=6", "matches=7"
+                )
+                self.assertFailsWith(
+                    judge_chain(text),
+                    f"unexpected match fullUrl: https://shard-west.example/fhir/{control}",
+                    "summary matches=7, expected 6",
+                )
+
+    def test_noncanonical_match_urls_fail(self):
+        for name, url in {
+            "versioned": self.EAST_OBS + "/_history/1",
+            "trailing slash": self.EAST_OBS + "/",
+            "uppercase host": "https://Shard-East.example/fhir/Observation/obs-dup",
+        }.items():
+            with self.subTest(name):
+                self.assertFailsWith(
+                    judge_chain(CHAIN_RUN.replace(self.EAST_OBS, url)),
+                    "missing match fullUrl: " + self.EAST_OBS,
+                    "unexpected match fullUrl: " + url,
+                )
+
+    def test_a_match_without_an_alias_fails(self):
+        text = CHAIN_RUN.replace(self.EAST_LINE, self.EAST_LINE.replace("  (shard=east1)", ""))
+        self.assertFailsWith(judge_chain(text), "a match line has no (shard=<alias>) source-shard extension")
+
+    def test_aliases_mixed_within_one_owner_fail(self):
+        text = CHAIN_RUN.replace(
+            entry_line("match", "west", "Observation/obs-dup-xref"),
+            entry_line("match", "west", "Observation/obs-dup-xref", alias="west9"),
+        )
+        self.assertFailsWith(judge_chain(text), "carry different shard aliases: west1, west9")
+
+    def test_both_owners_sharing_one_alias_fail(self):
+        self.assertFailsWith(judge_chain(CHAIN_RUN.replace("west1", "east1")), "carry the same shard alias")
+
+    def test_a_stopped_line_or_an_outcome_fails(self):
+        stopped = CHAIN_RUN.replace(
+            "summary:", "stopped after 10 page(s): more pages are available (not fetched).\nsummary:"
+        )
+        self.assertFailsWith(judge_chain(stopped), "the sample stopped after --max-pages=10")
+        outcome = CHAIN_RUN.replace("outcomes=0\nmatch", "outcomes=1\nmatch", 1).replace(
+            "summary: pages=1 matches=6 includes=0 outcomes=0",
+            "outcome something went wrong\nsummary: pages=1 matches=6 includes=0 outcomes=1",
+        )
+        self.assertFailsWith(judge_chain(outcome), "page 1: outcomes=1, expected 0", "summary outcomes=1, expected 0")
+
+    def test_a_nonzero_exit_fails(self):
+        self.assertFailsWith(judge_chain("", exit_code=4), "exit code 4: federation or HTTP error")
+        self.assertFailsWith(judge_chain(CHAIN_RUN, exit_code=4), "exit code 4: federation or HTTP error")
+
+    def test_a_missing_read_fails(self):
+        self.assertFailsWith(
+            judge_chain(CHAIN_RUN.replace(CHAIN_READ + "\n", "")), "expected exactly one read line, found 0"
+        )
+
+    def test_the_read_must_be_for_the_first_printed_match(self):
+        for resource in ("Patient/dup", "Observation/ref-dup-own"):
+            with self.subTest(resource):
+                text = CHAIN_RUN.replace(
+                    CHAIN_READ,
+                    f"{resource} read via alternate from https://fed.example/fhir/shards/east1/{resource}",
+                )
+                self.assertFailsWith(
+                    judge_chain(text), f"read line is for {resource}, expected Observation/obs-dup"
+                )
+
+    def test_the_read_mode_must_be_the_requested_one(self):
+        self.assertFailsWith(
+            judge_chain(CHAIN_RUN.replace("via alternate", "via direct")), "read via direct, expected read via alternate"
+        )
+
+    def test_an_alternate_read_through_the_wrong_route_fails(self):
+        self.assertFailsWith(
+            judge_chain(CHAIN_RUN.replace("shards/east1/", "shards/west1/")),
+            "read from https://fed.example/fhir/shards/west1/Observation/obs-dup, "
+            "expected https://fed.example/fhir/shards/east1/Observation/obs-dup",
+        )
+
+    def test_a_direct_read_must_come_from_the_first_matchs_shard(self):
+        text = CHAIN_RUN.replace(CHAIN_READ, CHAIN_DIRECT_READ.replace("shard-east", "shard-west"))
+        self.assertFailsWith(judge_chain(text, read="direct"), "expected " + self.EAST_OBS)
+
+
+class WalkthroughTests(VerdictAsserts, unittest.TestCase):
+    ALTERNATE = FIVE_RUNS
+
+    @classmethod
+    def with_run(cls, index, run):
+        return [run if i == index else existing for i, existing in enumerate(cls.ALTERNATE)]
+
+    def test_five_valid_runs_pass(self):
         self.assertPasses(walkthrough(self.ALTERNATE))
 
-    def test_three_valid_direct_runs_pass(self):
+    def test_five_valid_direct_runs_pass(self):
         runs = [
             (GOOD.replace(ALTERNATE_READ, DIRECT_READ), 0),
             (EAST_RUN.replace(ALTERNATE_READ, DIRECT_READ), 0),
             (WEST_RUN.replace(WEST_RUN.splitlines()[-1], WEST_DIRECT_READ), 0),
+            (REVINCLUDE_RUN.replace(ALTERNATE_READ, DIRECT_READ), 0),
+            (CHAIN_RUN.replace(CHAIN_READ, CHAIN_DIRECT_READ), 0),
         ]
         self.assertPasses(walkthrough(runs, read="direct"))
 
-    def test_only_the_walk_and_the_eli_run_fail(self):
-        self.assertFailsWith(walkthrough(self.ALTERNATE[:2]), "expected 3 sample transcripts", "got 2")
+    def test_run_labels_are_the_five_runs_in_order(self):
+        self.assertEqual(cw.RUN_LABELS, ("walk", "given=Eli", "given=Gus", "revinclude", "chain"))
+
+    def test_fewer_than_five_transcripts_fail(self):
+        self.assertFailsWith(walkthrough(self.ALTERNATE[:2]), "expected 5 sample transcripts", "got 2")
+        self.assertFailsWith(walkthrough(self.ALTERNATE[:4]), "expected 5 sample transcripts", "got 4")
 
     def test_extra_or_missing_transcripts_fail(self):
-        self.assertFailsWith(walkthrough([]), "expected 3 sample transcripts")
-        self.assertFailsWith(walkthrough(self.ALTERNATE + [(GOOD, 0)]), "expected 3 sample transcripts", "got 4")
+        self.assertFailsWith(walkthrough([]), "expected 5 sample transcripts")
+        self.assertFailsWith(walkthrough(self.ALTERNATE + [(GOOD, 0)]), "expected 5 sample transcripts", "got 6")
 
     def test_gus_run_without_a_read_line_fails(self):
-        runs = [*self.ALTERNATE[:2], (WEST_RUN.replace(WEST_RUN.splitlines()[-1] + "\n", ""), 0)]
-        self.assertFailsWith(walkthrough(runs), "given=Gus: expected exactly one read line, found 0")
+        run = (WEST_RUN.replace(WEST_RUN.splitlines()[-1] + "\n", ""), 0)
+        self.assertFailsWith(walkthrough(self.with_run(2, run)), "given=Gus: expected exactly one read line, found 0")
 
     def test_gus_run_with_a_nonzero_exit_fails(self):
-        runs = [*self.ALTERNATE[:2], (WEST_RUN, 4)]
-        self.assertFailsWith(walkthrough(runs), "given=Gus: sample exited with exit code 4")
+        self.assertFailsWith(walkthrough(self.with_run(2, (WEST_RUN, 4))), "given=Gus: sample exited with exit code 4")
 
     def test_failures_carry_their_run_label(self):
         # Swapped owners: the walk is fine, each owner run returns the other owner.
-        verdict = walkthrough([(GOOD, 0), (WEST_RUN, 0), (EAST_RUN, 0)])
+        verdict = walkthrough([(GOOD, 0), (WEST_RUN, 0), (EAST_RUN, 0), *self.ALTERNATE[3:]])
         self.assertFalse(verdict.passed)
         self.assertEqual(
             sorted({failure.split(": ", 1)[0] for failure in verdict.failures}), ["given=Eli", "given=Gus"]
         )
 
     def test_a_walk_failure_is_labelled_walk(self):
-        verdict = walkthrough([(GOOD.replace("  (shard=west1)", ""), 0), *self.ALTERNATE[1:]])
+        verdict = walkthrough(self.with_run(0, (GOOD.replace("  (shard=west1)", ""), 0)))
         self.assertFailsWith(verdict, "walk: a match line has no (shard=<alias>)")
         self.assertTrue(all(failure.startswith("walk: ") for failure in verdict.failures))
 
+    def test_revinclude_and_chain_failures_carry_their_labels(self):
+        verdict = walkthrough([
+            *self.ALTERNATE[:3],
+            (REVINCLUDE_RUN.replace(" includes=6", " includes=5", 1), 0),
+            (CHAIN_RUN.replace("summary: pages=1 matches=6", "summary: pages=1 matches=5"), 0),
+        ])
+        self.assertFailsWith(verdict, "revinclude: page 1: header declares", "chain: summary matches=5, expected 6")
+        self.assertEqual(sorted({failure.split(": ", 1)[0] for failure in verdict.failures}), ["chain", "revinclude"])
+
     def test_owner_run_alias_must_match_the_walks_alias_for_that_owner(self):
         # West's URL labelled and read via east's alias: both "reads" would go through east1.
-        runs = [(GOOD, 0), (EAST_RUN, 0), (WEST_RUN.replace("west1", "east1"), 0)]
+        verdict = walkthrough(self.with_run(2, (WEST_RUN.replace("west1", "east1"), 0)))
         self.assertFailsWith(
-            walkthrough(runs),
+            verdict,
             "given=Gus: match https://shard-west.example/fhir/Patient/dup carries shard=east1, "
             "but the walk printed shard=west1 for it",
         )
 
     def test_a_run_that_could_not_start_fails_with_its_label(self):
-        self.assertFailsWith(walkthrough([(GOOD, 0), None, (WEST_RUN, 0)]), "given=Eli: the run produced no transcript")
+        self.assertFailsWith(walkthrough(self.with_run(1, None)), "given=Eli: the run produced no transcript")
+
+    def test_a_revinclude_or_chain_run_that_could_not_start_fails_with_its_label(self):
+        self.assertFailsWith(walkthrough(self.with_run(3, None)), "revinclude: the run produced no transcript")
+        self.assertFailsWith(walkthrough(self.with_run(4, None)), "chain: the run produced no transcript")
+        self.assertEqual(len(walkthrough(self.with_run(3, None)).failures), 1)
+
+    def test_revinclude_aliases_must_match_the_walks_aliases(self):
+        # Self-consistent within the run (one alias per owner, the two differ) but not the walk's aliases.
+        verdict = walkthrough(self.with_run(3, (REVINCLUDE_RUN.replace("west1", "west2"), 0)))
+        self.assertFailsWith(
+            verdict,
+            "revinclude: match https://shard-west.example/fhir/Patient/dup carries shard=west2, "
+            "but the walk printed shard=west1 for it",
+            "revinclude: include https://shard-west.example/fhir/Observation/obs-dup carries shard=west2, "
+            "but the walk printed shard=west1 for it",
+        )
+
+    def test_chain_aliases_must_match_the_walks_aliases(self):
+        verdict = walkthrough(self.with_run(4, (CHAIN_RUN.replace("east1", "east2"), 0)))
+        self.assertFailsWith(
+            verdict,
+            "chain: match https://shard-east.example/fhir/Observation/ref-dup-west carries shard=east2, "
+            "but the walk printed shard=east1 for it",
+        )
+
+    def test_swapped_but_self_consistent_aliases_are_caught_only_by_the_walk_binding(self):
+        swapped = REVINCLUDE_RUN.replace("east1", "tmp").replace("west1", "east1").replace("tmp", "west1")
+        self.assertPasses(cw.judge_revinclude(swapped, 0, expectation()))
+        self.assertFailsWith(
+            walkthrough(self.with_run(3, (swapped, 0))), "revinclude: match https://shard-east.example/fhir/Patient/dup "
+            "carries shard=west1, but the walk printed shard=east1 for it"
+        )
 
 
 class OwnerArgumentsTests(VerdictAsserts, unittest.TestCase):
@@ -479,7 +951,7 @@ class OwnerArgumentsTests(VerdictAsserts, unittest.TestCase):
 
 
 class ExecuteTests(VerdictAsserts, unittest.TestCase):
-    """_execute builds once, runs the sample three times and judges the three transcripts (no subprocess)."""
+    """_execute builds once, runs the sample five times and judges the five transcripts (no subprocess)."""
 
     def execute(self, run):
         built = mock.patch.object(cw, "_build", return_value=("C:/out/Sample.dll", None))
@@ -491,17 +963,26 @@ class ExecuteTests(VerdictAsserts, unittest.TestCase):
 
     @staticmethod
     def transcripts(command, timeout):
-        stdout = EAST_RUN if "given=Eli" in command else WEST_RUN if "given=Gus" in command else GOOD
+        stdout = (
+            EAST_RUN if "given=Eli" in command
+            else WEST_RUN if "given=Gus" in command
+            else REVINCLUDE_RUN if "_revinclude=Observation:subject" in command
+            else CHAIN_RUN if "subject:Patient.name=Orchid" in command
+            else GOOD
+        )
         return subprocess.CompletedProcess(command, 0, stdout, "")
 
-    def test_builds_once_and_runs_walk_then_eli_then_gus(self):
+    def test_builds_once_and_runs_walk_eli_gus_revinclude_then_chain(self):
         verdict, build, runner, output = self.execute(self.transcripts)
         self.assertPasses(verdict)
         build.assert_called_once()
         commands = [call.args[0] for call in runner.call_args_list]
         self.assertEqual(
             commands,
-            [cw.run_command("dotnet", "C:/out/Sample.dll", expectation(), owner) for owner in (None, 0, 1)],
+            [
+                cw.run_command("dotnet", "C:/out/Sample.dll", expectation(), owner, kind)
+                for owner, kind in ((None, "walk"), (0, "walk"), (1, "walk"), (None, "revinclude"), (None, "chain"))
+            ],
         )
         self.assertEqual(
             [line for line in output.splitlines() if line.startswith("== ")],
@@ -509,8 +990,22 @@ class ExecuteTests(VerdictAsserts, unittest.TestCase):
                 "== walk: Patient?name=Orchid&_count=1 ==",
                 "== given=Eli: Patient?name=Orchid&given=Eli&_count=1 ==",
                 "== given=Gus: Patient?name=Orchid&given=Gus&_count=1 ==",
+                "== revinclude: Patient?name=Orchid&_revinclude=Observation:subject&_count=3 ==",
+                "== chain: Observation?subject:Patient.name=Orchid ==",
             ],
         )
+
+    def test_the_new_runs_issue_the_documented_sample_arguments(self):
+        _, _, runner, _ = self.execute(self.transcripts)
+        revinclude, chain = (call.args[0][2:] for call in runner.call_args_list[3:])
+        self.assertEqual(revinclude, [
+            "--base", FED, "--type", "Patient", "--param", "name=Orchid", "--param", "_revinclude=Observation:subject",
+            "--param", "_count=3", "--max-pages", "10", "--read", "alternate",
+        ])
+        self.assertEqual(chain, [
+            "--base", FED, "--type", "Observation", "--param", "subject:Patient.name=Orchid",
+            "--max-pages", "10", "--read", "alternate",
+        ])
 
     def test_a_run_that_cannot_start_fails_and_the_rest_are_still_judged(self):
         def run(command, timeout):
@@ -519,20 +1014,38 @@ class ExecuteTests(VerdictAsserts, unittest.TestCase):
             return self.transcripts(command, timeout)
 
         verdict, _, runner, output = self.execute(run)
-        self.assertEqual(runner.call_count, 3)
+        self.assertEqual(runner.call_count, 5)
         self.assertFailsWith(verdict, "given=Eli: the run produced no transcript")
         self.assertEqual(len(verdict.failures), 1)
         self.assertIn("could not run given=Eli: OSError", output)
 
-    def test_a_timeout_in_the_walk_fails_without_misaligning_the_owner_runs(self):
+    def test_a_timeout_in_the_walk_fails_without_misaligning_the_other_runs(self):
         def run(command, timeout):
-            if "given=Eli" not in command and "given=Gus" not in command:
+            if not any(marker in command for marker in ("given=Eli", "given=Gus", "_revinclude=Observation:subject", "subject:Patient.name=Orchid")):
                 raise subprocess.TimeoutExpired(command, timeout)
             return self.transcripts(command, timeout)
 
         verdict, *_ = self.execute(run)
         self.assertFailsWith(verdict, "walk: the run produced no transcript")
         self.assertEqual(len(verdict.failures), 1)
+
+    def test_a_revinclude_http_400_fails_that_run_and_echoes_the_sample_stderr(self):
+        stderr = (
+            "error: The request failed with HTTP 400 (BadRequest).\n"
+            "  issue error/not-supported: _revinclude is not supported for this search\n"
+        )
+
+        def run(command, timeout):
+            if "_revinclude=Observation:subject" in command:
+                return subprocess.CompletedProcess(command, 4, "", stderr)
+            return self.transcripts(command, timeout)
+
+        verdict, _, runner, output = self.execute(run)
+        self.assertEqual(runner.call_count, 5)
+        self.assertFailsWith(verdict, "revinclude: sample exited with exit code 4: federation or HTTP error")
+        self.assertEqual(len(verdict.failures), 1)
+        self.assertIn("sample stderr: error: The request failed with HTTP 400 (BadRequest).", output)
+        self.assertIn("sample stderr:   issue error/not-supported: _revinclude is not supported", output)
 
     def test_sample_stderr_is_echoed(self):
         verdict, _, _, output = self.execute(
@@ -543,6 +1056,38 @@ class ExecuteTests(VerdictAsserts, unittest.TestCase):
 
 
 class SampleArgumentsTests(unittest.TestCase):
+    @staticmethod
+    def values(args, option):
+        return [args[i + 1] for i, a in enumerate(args) if a == option]
+
+    def test_revinclude_arguments_in_both_read_modes(self):
+        for mode in ("alternate", "direct"):
+            with self.subTest(mode):
+                args = cw.sample_arguments(expectation(mode), kind="revinclude")
+                self.assertEqual(self.values(args, "--type"), ["Patient"])
+                self.assertEqual(
+                    self.values(args, "--param"), ["name=Orchid", "_revinclude=Observation:subject", "_count=3"]
+                )
+                self.assertEqual(self.values(args, "--base"), [FED])
+                self.assertEqual(self.values(args, "--max-pages"), ["10"])
+                self.assertEqual(self.values(args, "--read"), [mode])
+                self.assertEqual(self.values(args, "--direct-shard"), [EAST, WEST] if mode == "direct" else [])
+
+    def test_chain_arguments_in_both_read_modes(self):
+        for mode in ("alternate", "direct"):
+            with self.subTest(mode):
+                args = cw.sample_arguments(expectation(mode), kind="chain")
+                self.assertEqual(self.values(args, "--type"), ["Observation"])
+                self.assertEqual(self.values(args, "--param"), ["subject:Patient.name=Orchid"])
+                self.assertEqual(self.values(args, "--base"), [FED])
+                self.assertEqual(self.values(args, "--max-pages"), ["10"])
+                self.assertEqual(self.values(args, "--read"), [mode])
+                self.assertEqual(self.values(args, "--direct-shard"), [EAST, WEST] if mode == "direct" else [])
+
+    def test_run_command_passes_the_kind_through(self):
+        command = cw.run_command("dotnet", "C:/out/Sample.dll", expectation("direct"), kind="chain")
+        self.assertEqual(command[2:], cw.sample_arguments(expectation("direct"), kind="chain"))
+
     def test_alternate_has_no_direct_shard(self):
         args = cw.sample_arguments(expectation("alternate"))
         self.assertNotIn("--direct-shard", args)
