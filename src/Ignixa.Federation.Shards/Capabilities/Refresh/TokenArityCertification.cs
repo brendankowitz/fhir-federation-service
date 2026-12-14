@@ -61,7 +61,14 @@ internal sealed class TokenArityCertification(
     {
         if (!Shards.All(AdvertisesTypedInclude))
         {
-            return reference with { Narrowed = new ReferenceCertificationOutcome.NoCandidates($"not every shard advertises the {IncludeTyped} include") };
+            // Settled like discovery: the caller's cancellation first, then a passed deadline is the budget bound.
+            ShardDescriptor first = Shards[0];
+            return reference with
+            {
+                Narrowed = DeadlinePassed()
+                    ? Bound((first, witnesses.Partners[first.Id]))
+                    : new ReferenceCertificationOutcome.NoCandidates($"not every shard advertises the {IncludeTyped} include"),
+            };
         }
 
         (Dictionary<ShardId, TokenListWitness[]>? lists, Dictionary<ReferenceWitness, string>? terminals, ReferenceCertificationOutcome? missing) = Discover(witnesses);
@@ -118,94 +125,141 @@ internal sealed class TokenArityCertification(
     /// <summary>
     /// Every owner's token witnesses and every reference witness's reverse-chain terminal, from the complete inventories and
     /// with no I/O, or the first thing missing in the run's order: <see cref="ReferenceCertificationOutcome.NoWitnesses"/>, or
-    /// <see cref="ReferenceCertificationOutcome.NotWithinBound"/> once the run's deadline has passed, which is observed at every
-    /// owner, parameter and witness. The caller's cancellation propagates.
+    /// <see cref="ReferenceCertificationOutcome.NotWithinBound"/> once the run's deadline has passed. The linked token is observed
+    /// throughout the searches, at every owner, parameter, witness and terminal candidate, and every settlement, the witnesses
+    /// found included, observes the caller's cancellation first (it propagates) and the deadline second (the budget bound), so
+    /// an expiry during the last search is never reported as absence or handed to verification.
     /// </summary>
     internal (Dictionary<ShardId, TokenListWitness[]>? Lists, Dictionary<ReferenceWitness, string>? Terminals, ReferenceCertificationOutcome? Missing) Discover(
         ReferenceWitnessSet witnesses)
     {
-        var lists = new Dictionary<ShardId, TokenListWitness[]>();
-        foreach (ShardDescriptor shard in Shards)
+        // The pair a deadline stopping discovery is reported against: the owner and partner, or witness, being searched.
+        (ShardDescriptor A, ShardDescriptor B) current = (Shards[0], witnesses.Partners[Shards[0].Id]);
+        try
         {
-            ShardDescriptor partner = witnesses.Partners[shard.Id];
-            var found = new List<TokenListWitness>(TokenParameter.All.Length);
-            foreach (TokenParameter parameter in TokenParameter.All)
+            var lists = new Dictionary<ShardId, TokenListWitness[]>();
+            foreach (ShardDescriptor shard in Shards)
             {
-                if (DeadlinePassed())
+                current = (shard, witnesses.Partners[shard.Id]);
+                var found = new List<TokenListWitness>(TokenParameter.All.Length);
+                foreach (TokenParameter parameter in TokenParameter.All)
                 {
-                    return (null, null, new ReferenceCertificationOutcome.NotWithinBound(shard, partner, InventoryEnd.Budget, PartialWitnesses: true));
+                    token.ThrowIfCancellationRequested();
+                    if (TokenListRule.Find(Values(shard, parameter), TokenListRule.Arms, token) is not { } witnessed)
+                    {
+                        return Settle(new ReferenceCertificationOutcome.NoWitnesses(current.A, current.B, parameter.Label), current);
+                    }
+
+                    found.Add(new TokenListWitness(shard, parameter, witnessed));
                 }
 
-                ImmutableArray<string>? arms;
-                try
-                {
-                    arms = TokenListRule.Find(Values(shard, parameter), TokenListRule.Arms, token);
-                }
-                catch (OperationCanceledException) when (!caller.IsCancellationRequested)
-                {
-                    // The run's deadline stopped the search: the budget bound, never absence.
-                    return (null, null, new ReferenceCertificationOutcome.NotWithinBound(shard, partner, InventoryEnd.Budget, PartialWitnesses: true));
-                }
-
-                if (arms is not { } witnessed)
-                {
-                    return (null, null, new ReferenceCertificationOutcome.NoWitnesses(shard, partner, parameter.Label));
-                }
-
-                found.Add(new TokenListWitness(shard, parameter, witnessed));
+                lists[shard.Id] = [.. found];
             }
 
-            lists[shard.Id] = [.. found];
-        }
+            // Built once and reused by every witness: the case indexes of every owner's Patient ids and of every Observation id,
+            // and every owner's Observations by id.
+            Dictionary<ShardId, TokenListRule.CaseIndex?> patientIds = Shards.ToDictionary(shard => shard.Id, shard => TokenListRule.IndexOf(PatientIds(shard), token));
+            TokenListRule.CaseIndex? observationIds = TokenListRule.IndexOf(
+                [.. Shards.SelectMany(shard => inventory.Observations[shard.Id].Rows).Select(row => new TokenValues([row.Id], Irregular: false))], token);
+            Dictionary<string, List<(ShardDescriptor Owner, ReferenceRow Row)>> byId = ObservationsById();
+            var terminals = new Dictionary<ReferenceWitness, string>();
+            foreach (ReferenceWitness w in witnesses.Pairs.SelectMany(pair => new[] { pair.A, pair.B }))
+            {
+                current = (w.Owner, w.Other);
+                token.ThrowIfCancellationRequested();
+                if (Terminal(w, observationIds, patientIds, byId) is not { } terminal)
+                {
+                    return Settle(new ReferenceCertificationOutcome.NoWitnesses(w.Owner, w.Other, "reverse-chain-terminal"), current);
+                }
 
-        var terminals = new Dictionary<ReferenceWitness, string>();
-        foreach (ReferenceWitness w in witnesses.Pairs.SelectMany(pair => new[] { pair.A, pair.B }))
+                // The include probe fetches the shared Patient from both owners by _id, so neither may hold a case variant of it.
+                if (!new[] { w.Owner, w.Other }.All(owner => patientIds[owner.Id] is { } index && index.IsPlainAndUnambiguous(w.Id.Value)))
+                {
+                    return Settle(new ReferenceCertificationOutcome.NoWitnesses(w.Owner, w.Other, "include-subject"), current);
+                }
+
+                terminals[w] = terminal;
+            }
+
+            // The witnesses found settle like absence: a cancellation that arrived while they were built is observed first.
+            var settled = Settle(null, current);
+            return settled.Missing is not null ? settled : (lists, terminals, null);
+        }
+        catch (OperationCanceledException) when (!caller.IsCancellationRequested)
         {
-            if (DeadlinePassed())
-            {
-                return (null, null, new ReferenceCertificationOutcome.NotWithinBound(w.Owner, w.Other, InventoryEnd.Budget, PartialWitnesses: true));
-            }
-
-            if (Terminal(w) is not { } terminal)
-            {
-                return (null, null, new ReferenceCertificationOutcome.NoWitnesses(w.Owner, w.Other, "reverse-chain-terminal"));
-            }
-
-            // The include probe fetches the shared Patient from both owners by _id, so neither may hold a case variant of it.
-            if (!new[] { w.Owner, w.Other }.All(owner => TokenListRule.IsPlainAndUnambiguous(w.Id.Value, PatientIds(owner))))
-            {
-                return (null, null, new ReferenceCertificationOutcome.NoWitnesses(w.Owner, w.Other, "include-subject"));
-            }
-
-            terminals[w] = terminal;
+            // The run's deadline stopped a search: the budget bound, never absence.
+            return (null, null, Bound(current));
         }
-
-        return (lists, terminals, null);
     }
+
+    // Every settlement of discovery passes here: the caller's cancellation propagates first, then a passed deadline replaces
+    // the outcome (absence, or the witnesses found when it is null) with the budget bound for the same pair.
+    private (Dictionary<ShardId, TokenListWitness[]>? Lists, Dictionary<ReferenceWitness, string>? Terminals, ReferenceCertificationOutcome? Missing) Settle(
+        ReferenceCertificationOutcome? outcome, (ShardDescriptor A, ShardDescriptor B) pair) =>
+        DeadlinePassed() ? (null, null, Bound(pair)) : (null, null, outcome);
+
+    private static ReferenceCertificationOutcome.NotWithinBound Bound((ShardDescriptor A, ShardDescriptor B) pair) =>
+        new(pair.A, pair.B, InventoryEnd.Budget, PartialWitnesses: true);
 
     // The id of the first Observation on the witness owner storing the other owner's absolute spelling of the shared Patient
     // whose id is plain and has no case variant on any owner, and whose rows name, on every owner, at most the token bound of
     // Patients, each one that owner's _id search can answer predictably: a terminal whose exact, served target set is known.
     // An id naming more Patients of one owner is no terminal, so the probe never has to tell a bound refusal from another.
-    // Null for none.
-    private string? Terminal(ReferenceWitness w)
+    // The linked token is observed before every candidate. Null for none.
+    private string? Terminal(
+        ReferenceWitness w,
+        TokenListRule.CaseIndex? observationIds,
+        Dictionary<ShardId, TokenListRule.CaseIndex?> patientIds,
+        Dictionary<string, List<(ShardDescriptor Owner, ReferenceRow Row)>> byId)
     {
         string foreign = Registry.FullUrl(Key(w.Other, PatientType, w.Id));
-        List<TokenValues> everyId = [.. Shards.SelectMany(shard => inventory.Observations[shard.Id].Rows).Select(row => new TokenValues([row.Id], Irregular: false))];
-        return inventory.Observations[w.Owner.Id].Rows
-            .Where(row => row.Subject == foreign)
-            .Select(row => row.Id)
-            .FirstOrDefault(id => TokenListRule.IsPlainAndUnambiguous(id, everyId)
-                && Targets(id).All(owner => owner.Value.Count <= MaxTokenAlternatives
-                    && owner.Value.All(patient => TokenListRule.IsPlainAndUnambiguous(patient, PatientIds(Shards.Single(s => s.Id == owner.Key))))));
+        foreach (ReferenceRow row in inventory.Observations[w.Owner.Id].Rows.Where(row => row.Subject == foreign))
+        {
+            Checkpoint?.Invoke("terminal");
+            token.ThrowIfCancellationRequested();
+            if (observationIds is { } ids && ids.IsPlainAndUnambiguous(row.Id)
+                && TargetsIn(byId, row.Id).All(owner => owner.Value.Count <= MaxTokenAlternatives
+                    && patientIds[owner.Key] is { } patients && owner.Value.All(patients.IsPlainAndUnambiguous)))
+            {
+                return row.Id;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Gets or sets a test seam called at fixed points of discovery ("terminal" before each candidate); never set in production.</summary>
+    internal Action<string>? Checkpoint { get; set; }
+
+    // Every owner's Observations, by id (ordinal).
+    private Dictionary<string, List<(ShardDescriptor Owner, ReferenceRow Row)>> ObservationsById()
+    {
+        var byId = new Dictionary<string, List<(ShardDescriptor Owner, ReferenceRow Row)>>(StringComparer.Ordinal);
+        foreach (ShardDescriptor shard in Shards)
+        {
+            foreach (ReferenceRow row in inventory.Observations[shard.Id].Rows)
+            {
+                if (!byId.TryGetValue(row.Id, out List<(ShardDescriptor Owner, ReferenceRow Row)>? rows))
+                {
+                    byId[row.Id] = rows = [];
+                }
+
+                rows.Add((shard, row));
+            }
+        }
+
+        return byId;
     }
 
     // The Patient ids, by owner, that every owner's Observations with this id name.
-    private Dictionary<ShardId, HashSet<string>> Targets(string terminal) => Shards
-        .SelectMany(shard => inventory.Observations[shard.Id].Rows.Where(row => row.Id == terminal).Select(row => inventory.Meaning(shard, row).Key))
-        .OfType<ResourceKey>()
-        .GroupBy(key => key.Shard)
-        .ToDictionary(group => group.Key, group => group.Select(key => key.Id.Value).ToHashSet(StringComparer.Ordinal));
+    private Dictionary<ShardId, HashSet<string>> Targets(string terminal) => TargetsIn(ObservationsById(), terminal);
+
+    private Dictionary<ShardId, HashSet<string>> TargetsIn(Dictionary<string, List<(ShardDescriptor Owner, ReferenceRow Row)>> byId, string terminal) =>
+        (byId.TryGetValue(terminal, out List<(ShardDescriptor Owner, ReferenceRow Row)>? rows) ? rows : [])
+            .Select(found => inventory.Meaning(found.Owner, found.Row).Key)
+            .OfType<ResourceKey>()
+            .GroupBy(key => key.Shard)
+            .ToDictionary(group => group.Key, group => group.Select(key => key.Id.Value).ToHashSet(StringComparer.Ordinal));
 
     private List<TokenValues> PatientIds(ShardDescriptor owner) => [.. inventory.Patients[owner.Id].Rows.Select(row => new TokenValues([row.Id], Irregular: false))];
 

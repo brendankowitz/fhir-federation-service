@@ -135,10 +135,18 @@ internal static partial class TokenListRule
     }
 
     /// <summary>Whether <paramref name="value"/> is plain and no row of <paramref name="rows"/> holds a case variant of it.</summary>
-    public static bool IsPlainAndUnambiguous(string value, IReadOnlyList<TokenValues> rows)
+    public static bool IsPlainAndUnambiguous(string value, IReadOnlyList<TokenValues> rows) =>
+        IndexOf(rows, CancellationToken.None) is { } index && index.IsPlainAndUnambiguous(value);
+
+    /// <summary>
+    /// The case index of <paramref name="rows"/>, built once so a caller asking about many values reuses it; <see langword="null"/>
+    /// when a row is irregular or the rows hold more than <see cref="MaxValues"/> values.
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static CaseIndex? IndexOf(IReadOnlyList<TokenValues> rows, CancellationToken cancellationToken)
     {
         long work = 0;
-        return IsPlain(value) && Index(rows, CancellationToken.None, ref work) is { } index && !index.Ambiguous(value);
+        return Index(rows, cancellationToken, ref work);
     }
 
     private static bool Witnessed(IReadOnlyList<string> arms, IReadOnlyList<TokenValues> rows, CaseIndex? index, CancellationToken cancellationToken, ref long work)
@@ -204,10 +212,12 @@ internal static partial class TokenListRule
     [GeneratedRegex("^[A-Za-z0-9.-]{1,64}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex PlainValue();
 
-    // Each case-folded value and its one ordinal spelling, or null when the rows spell it in more than one case. A value is
-    // ambiguous when the rows hold it in any other case.
-    private sealed class CaseIndex(Dictionary<string, string?> spellings)
+    /// <summary>Each case-folded value of some rows and its one ordinal spelling; a value is ambiguous when they hold it in another case.</summary>
+    internal sealed class CaseIndex(Dictionary<string, string?> spellings)
     {
+        /// <summary>Whether <paramref name="value"/> is plain and the indexed rows hold no case variant of it.</summary>
+        public bool IsPlainAndUnambiguous(string value) => IsPlain(value) && !Ambiguous(value);
+
         public bool Ambiguous(string value) =>
             spellings.TryGetValue(value, out string? spelling) && !string.Equals(spelling, value, StringComparison.Ordinal);
     }

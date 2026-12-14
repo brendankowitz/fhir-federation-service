@@ -81,12 +81,55 @@ public sealed class TokenArityCertificationTests
         Should.Throw<OperationCanceledException>(() => run.Certification(cancelled, cancelled).Discover(run.Witnesses()));
     }
 
+    /// <summary>
+    /// The deadline passes during the last witness's terminal search, whether that search would find the terminal or prove it
+    /// missing: discovery settles on the budget bound, never on absence or on witnesses handed to verification.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ADeadlineDuringTheFinalTerminalSearch_SettlesOnTheBudgetBound(bool lastTerminalMissing)
+    {
+        await using var run = new Run();
+        run.Complete(westTerminalAmbiguous: lastTerminalMissing);
+
+        var (lists, terminals, missing) = run.CancelledAt("terminal", 2, callerCancels: false).Discover(run.Witnesses());
+
+        (lists, terminals).ShouldBe((null, null));
+        missing.ShouldBeOfType<ReferenceCertificationOutcome.NotWithinBound>().Bound.ShouldBe(InventoryEnd.Budget);
+    }
+
+    /// <summary>The caller cancels during the last witness's terminal search: its cancellation propagates, whatever the search finds.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACallerCancellationDuringTheFinalTerminalSearch_Propagates(bool lastTerminalMissing)
+    {
+        await using var run = new Run();
+        run.Complete(westTerminalAmbiguous: lastTerminalMissing);
+
+        Should.Throw<OperationCanceledException>(() => run.CancelledAt("terminal", 2, callerCancels: true).Discover(run.Witnesses()));
+    }
+
+    /// <summary>Without cancellation, the ambiguous variant proves the last terminal missing: the control for the theories above.</summary>
+    [Fact]
+    public async Task AnAmbiguousLastTerminal_IsMissing()
+    {
+        await using var run = new Run();
+        run.Complete(westTerminalAmbiguous: true);
+
+        var (_, _, missing) = run.Certification(CancellationToken.None, CancellationToken.None).Discover(run.Witnesses());
+
+        missing.ShouldBeOfType<ReferenceCertificationOutcome.NoWitnesses>().Missing.ShouldBe("reverse-chain-terminal");
+    }
+
     // Three owners, each with a complete hand-filled inventory; east and west are the witness pair, north is east's partner.
     private sealed class Run : IAsyncDisposable
     {
         private readonly RefreshRig _rig = new();
         private readonly MultiShardHttpClient _router;
         private readonly ReferenceInventory _inventory;
+        private readonly List<CancellationTokenSource> _sources = [];
 
         public Run()
         {
@@ -102,7 +145,7 @@ public sealed class TokenArityCertificationTests
 
         // Five Patients (the shared one first) and six Observations with their own codes on every owner, unless told otherwise;
         // each owner's first Observation stores its partner's absolute spelling of the shared Patient.
-        public void Complete(int westPatients = 5, bool sharedCode = false)
+        public void Complete(int westPatients = 5, bool sharedCode = false, bool westTerminalAmbiguous = false)
         {
             foreach (ShardDescriptor owner in Owners)
             {
@@ -117,6 +160,13 @@ public sealed class TokenArityCertificationTests
                         .Select(o => Row(owner, Observation, o.Id, $$$"""{"resourceType":"Observation","id":"{{{o.Id}}}","code":{"coding":[{"code":"{{{o.Code}}}"}]},"subject":{"reference":"{{{o.Subject}}}"}}"""))],
                     InventoryEnd.Complete);
             }
+
+            if (westTerminalAmbiguous)
+            {
+                // North stores west's only candidate terminal id in another case, so it is no terminal.
+                ShardDescriptor north = Owners.Single(owner => owner != East && owner != West);
+                _inventory.Observations[north.Id].Rows.Add(Row(north, Observation, "WEST-FOR", """{"resourceType":"Observation","id":"WEST-FOR","subject":{"reference":"Patient/x"}}"""));
+            }
         }
 
         public ReferenceWitnessSet Witnesses()
@@ -126,8 +176,31 @@ public sealed class TokenArityCertificationTests
             return new ReferenceWitnessSet([(east, west)], Owners.ToDictionary(owner => owner.Id, owner => owner == East ? West : East), new Dictionary<ShardId, IReadOnlyList<(ReferenceListPattern, ResourceKey[])>>());
         }
 
+        // A certification whose caller cancels, or whose deadline passes, when its checkpoint is reached for the nth time.
+        public TokenArityCertification CancelledAt(string point, int nth, bool callerCancels)
+        {
+            var caller = new CancellationTokenSource();
+            var deadline = new CancellationTokenSource();
+            _sources.Add(caller);
+            _sources.Add(deadline);
+            CancellationTokenSource arriving = callerCancels ? caller : deadline;
+            TokenArityCertification certification = Certification(caller.Token, deadline.Token);
+            int reached = 0;
+            certification.Checkpoint = at =>
+            {
+                if (at == point && ++reached == nth)
+                {
+                    arriving.Cancel();
+                }
+            };
+            return certification;
+        }
+
+        // As production links them: the run's token carries the caller's cancellation as well as the deadline.
         public TokenArityCertification Certification(CancellationToken caller, CancellationToken deadline)
         {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, deadline);
+            _sources.Add(linked);
             ReferenceProbeBudget budget = ReferenceProbeBudget.ForOneRun();
             ShardCapabilitySnapshot start = _rig.Refresher.Current;
             return new TokenArityCertification(
@@ -137,11 +210,12 @@ public sealed class TokenArityCertificationTests
                 _inventory,
                 new ReferenceStep(ReferencePathTerms.InShardIdOrder(start.Descriptors)[0]),
                 caller,
-                deadline);
+                linked.Token);
         }
 
         public async ValueTask DisposeAsync()
         {
+            _sources.ForEach(source => source.Dispose());
             _router.Dispose();
             await _rig.DisposeAsync();
         }
