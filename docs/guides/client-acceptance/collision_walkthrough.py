@@ -8,13 +8,25 @@ confines them. Nothing is written to the federation or the shards.
 
 Scenario (oracle case collision.tagged-union): two owners each hold Patient/dup with family Orchid; the
 first --shard-base owns the Orchid whose given name is Eli, the second owns the one given Gus. The sample
-cannot print a given name, so the driver binds given to owner server-side with three runs of the sample:
+cannot print a given name, so the driver binds given to owner server-side with three runs of the sample,
+then checks the reference supplement with two more:
 
   walk       Patient?name=Orchid&_count=1            two match entries, one per owner, with exact
                                                      unversioned printed fullUrls <base 1>Patient/dup and
                                                      <base 2>Patient/dup
   given=Eli  Patient?name=Orchid&given=Eli&_count=1  exactly one match: <base 1>Patient/dup, then its read
   given=Gus  Patient?name=Orchid&given=Gus&_count=1  exactly one match: <base 2>Patient/dup, then its read
+  revinclude Patient?name=Orchid&_revinclude=Observation:subject&_count=3
+                                                     the two Patient/dup matches plus exactly six include
+                                                     entries (three Observations per owner), then a read
+                                                     of the first match
+  chain      Observation?subject:Patient.name=Orchid the same six Observations as matches, no includes,
+                                                     then a read of the first match
+
+The revinclude and chain runs need the reference supplement
+(test/fixtures/federation-oracle/seeds/reference/{east,west}.json) loaded on top of the collision corpus.
+Their entries must carry the (shard=<alias>) the walk printed for that owner's Patient/dup, which proves the
+alternate routes are the two owners' routes. The driver still judges transcripts only.
 
 Every printed URL is compared as an exact string (no case folding, port, version or slash tolerance). The
 result depends on the configured federation (an unconfigured host answers search with 503).
@@ -31,6 +43,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 SAMPLE_PROJECT = Path(__file__).resolve().parent.parents[2] / "samples" / "Ignixa.Federation.SampleClient"
@@ -39,7 +52,36 @@ RUN_TIMEOUT_SECONDS = 300
 RESOURCE = "Patient/dup"
 # Given name of the Orchid Patient/dup held by the owner of the first / second --shard-base.
 OWNER_GIVEN = ("Eli", "Gus")
-RUN_LABELS = ("walk", *(f"given={given}" for given in OWNER_GIVEN))
+# The reference supplement's Observations referencing Patient/dup, as (owner index, resource): three per owner.
+REFERENCING = (
+    (0, "Observation/obs-dup"), (0, "Observation/ref-dup-own"), (0, "Observation/ref-dup-west"),
+    (1, "Observation/obs-dup"), (1, "Observation/obs-dup-xref"), (1, "Observation/ref-dup-own"),
+)
+# The owner index of the Patient/dup each REFERENCING Observation references (its subject), per the fixed fixture
+# seeds. An include is printed on the page of the match it references, whichever owner hosts it (spec 7.6).
+REFERENCING_TARGET_OWNER = {
+    (0, "Observation/obs-dup"): 0, (0, "Observation/ref-dup-own"): 0, (0, "Observation/ref-dup-west"): 1,
+    (1, "Observation/obs-dup"): 1, (1, "Observation/obs-dup-xref"): 0, (1, "Observation/ref-dup-own"): 1,
+}
+REVINCLUDE_COUNT = 3
+
+
+class Run(NamedTuple):
+    """One sample invocation: kind is walk (owner None: both shards; 0 or 1: filtered to that owner's given),
+    revinclude or chain."""
+
+    label: str
+    kind: str
+    owner: int | None = None
+
+
+RUNS = (
+    Run("walk", "walk"),
+    *(Run(f"given={given}", "walk", owner) for owner, given in enumerate(OWNER_GIVEN)),
+    Run("revinclude", "revinclude"),
+    Run("chain", "chain"),
+)
+RUN_LABELS = tuple(run.label for run in RUNS)
 
 SAMPLE_EXIT_CODES = {
     2: "usage error",
@@ -95,20 +137,29 @@ def canonical(url: str) -> str:
 
 # Command line
 
-def search_params(expectation: Expectation, owner: int | None = None) -> list[str]:
-    """Search parameters of the walk (owner None) or of the run filtered to OWNER_GIVEN[owner]."""
+def search_type(kind: str = "walk") -> str:
+    return "Observation" if kind == "chain" else "Patient"
+
+
+def search_params(expectation: Expectation, owner: int | None = None, kind: str = "walk") -> list[str]:
+    """Search parameters of a run: the walk (owner None) or the walk filtered to OWNER_GIVEN[owner], the
+    _revinclude run (always _count=3) or the forward-chain run."""
+    if kind == "revinclude":
+        return ["name=Orchid", "_revinclude=Observation:subject", f"_count={REVINCLUDE_COUNT}"]
+    if kind == "chain":
+        return ["subject:Patient.name=Orchid"]
     given = [] if owner is None else [f"given={OWNER_GIVEN[owner]}"]
     return ["name=Orchid", *given, f"_count={expectation.count}"]
 
 
-def sample_arguments(expectation: Expectation, owner: int | None = None) -> list[str]:
+def sample_arguments(expectation: Expectation, owner: int | None = None, kind: str = "walk") -> list[str]:
     """Arguments for the sample client (everything after `dotnet run ... --`).
 
-    owner None is the walk; 0 or 1 is the run filtered to that --shard-base's given name. A direct read
-    lists every shard base for the walk and only the owner's for an owner run.
+    owner None with kind walk is the walk; 0 or 1 is the run filtered to that --shard-base's given name. A
+    direct read lists every shard base, except for an owner run, which lists only the owner's.
     """
-    args = ["--base", expectation.federation_base, "--type", "Patient"]
-    for param in search_params(expectation, owner):
+    args = ["--base", expectation.federation_base, "--type", search_type(kind)]
+    for param in search_params(expectation, owner, kind):
         args += ["--param", param]
     args += ["--max-pages", str(expectation.max_pages), "--read", expectation.read]
     if expectation.read == "direct":
@@ -186,6 +237,8 @@ def parse_arguments(argv: list[str] | None = None) -> Arguments:
     parser = argparse.ArgumentParser(
         prog="collision_walkthrough.py",
         description="Read-only acceptance check for the two-shard collision walkthrough. "
+        "It runs the sample client five times (walk, given=Eli, given=Gus, revinclude, chain); the last two "
+        "need the reference supplement loaded on both native servers. "
         "Tokens are never read by this script; set FEDERATION_ACCESS_TOKEN / SHARD_ACCESS_TOKEN "
         "in your shell if the sample needs them.",
     )
@@ -227,7 +280,7 @@ class _Page:
     number: int
     declared: tuple[int, int, int]
     matches: list[tuple[str, str | None]]
-    includes: int = 0
+    includes: list[tuple[str, str | None]]
     outcomes: int = 0
 
 
@@ -248,14 +301,13 @@ def _parse(stdout: str, failures: list[str]) -> _Output:
             if after_summary:
                 failures.append(f"line {number}: a page line appears after the summary")
             n, matches, includes, outcomes = map(int, m.groups())
-            out.pages.append(_Page(n, (matches, includes, outcomes), []))
+            out.pages.append(_Page(n, (matches, includes, outcomes), [], []))
         elif m := _ENTRY.fullmatch(line):
             if after_summary or not out.pages:
                 failures.append(f"line {number}: a {m.group(1)} line is outside any page")
-            elif m.group(1) == "match":
-                out.pages[-1].matches.append((m.group(2), m.group(3)))
             else:
-                out.pages[-1].includes += 1
+                page = out.pages[-1]
+                (page.matches if m.group(1) == "match" else page.includes).append((m.group(2), m.group(3)))
         elif _OUTCOME.fullmatch(line):
             if after_summary or not out.pages:
                 failures.append(f"line {number}: an outcome line is outside any page")
@@ -276,29 +328,63 @@ def _parse(stdout: str, failures: list[str]) -> _Output:
     return out
 
 
-def _check_pages(out: _Output, exp: Expectation, failures: list[str]) -> None:
+@dataclass(frozen=True)
+class _Expected:
+    """What one run must print: its matches and includes as (owner index, resource), in any order."""
+
+    matches: tuple[tuple[int, str], ...]
+    includes: tuple[tuple[int, str], ...] = ()
+    per_page: int | None = None  # bound on matches per page (_count); None: unbounded
+    owner_run: bool = False  # the read must be of the owner's URL, not just the first printed match
+
+
+def _expected(exp: Expectation, kind: str, owner: int | None) -> _Expected:
+    if kind == "revinclude":
+        return _Expected(((0, RESOURCE), (1, RESOURCE)), REFERENCING, REVINCLUDE_COUNT)
+    if kind == "chain":
+        return _Expected(REFERENCING)
+    if owner is None:
+        return _Expected(((0, RESOURCE), (1, RESOURCE)), per_page=exp.count)
+    return _Expected(((owner, RESOURCE),), per_page=exp.count, owner_run=True)
+
+
+def _url(exp: Expectation, owner: int, resource: str) -> str:
+    """The URL the sample prints for a resource of a shard base (exactly as .NET prints it)."""
+    return canonical(_with_slash(exp.shard_bases[owner]) + resource)
+
+
+def _owner_of(exp: Expectation, expected: _Expected) -> dict[str, int]:
+    """The shard base index each expected match or include URL lives under."""
+    return {_url(exp, owner, resource): owner for owner, resource in (*expected.matches, *expected.includes)}
+
+
+def _check_pages(out: _Output, exp: Expectation, expected: _Expected, failures: list[str]) -> None:
     if not out.pages:
         failures.append("the sample printed no page lines")
     if [p.number for p in out.pages] != list(range(1, len(out.pages) + 1)):
         failures.append("page numbers do not run 1..P in order")
     for page in out.pages:
-        actual = (len(page.matches), page.includes, page.outcomes)
+        actual = (len(page.matches), len(page.includes), page.outcomes)
         if actual != page.declared:
             failures.append(
                 f"page {page.number}: header declares matches/includes/outcomes={page.declared} "
                 f"but the lines that follow number {actual}"
             )
-        if len(page.matches) > exp.count:
-            failures.append(f"page {page.number}: {len(page.matches)} matches, at most {exp.count} allowed (_count)")
+        if expected.per_page is not None and len(page.matches) > expected.per_page:
+            failures.append(
+                f"page {page.number}: {len(page.matches)} matches, at most {expected.per_page} allowed (_count)"
+            )
         _, declared_includes, declared_outcomes = page.declared
-        includes = max(declared_includes, page.includes)
+        includes = max(declared_includes, len(page.includes))
         outcomes = max(declared_outcomes, page.outcomes)
-        if includes > 0:
+        if includes > 0 and not expected.includes:
             failures.append(f"page {page.number}: includes={includes}, expected 0 (no _include was requested)")
         if outcomes > 0:
             failures.append(
                 f"page {page.number}: outcomes={outcomes}, expected 0 (any outcome means the run is not clean)"
             )
+    if len(out.pages) > exp.max_pages:
+        failures.append(f"the sample printed {len(out.pages)} pages, more than --max-pages={exp.max_pages}")
     if out.stopped:
         failures.append(
             f"the sample stopped after --max-pages={exp.max_pages} with more pages available; "
@@ -306,80 +392,118 @@ def _check_pages(out: _Output, exp: Expectation, failures: list[str]) -> None:
         )
 
 
-def _check_summary(out: _Output, expected_matches: int, failures: list[str]) -> None:
+def _check_page_includes(out: _Output, exp: Expectation, expected: _Expected, failures: list[str]) -> None:
+    """Spec 7.6: a page's includes are computed from that page's matches only. On each page the expected
+    includes must be exactly those referencing a Patient/dup that is a match on that page. Includes outside
+    the expected set are reported by _check_entries, not here. An include printed on no page is a whole-run
+    "missing include" failure; per page it is reported only when it is printed on another page, i.e. misplaced."""
+    printed_anywhere = {url for page in out.pages for url, _ in page.includes}
+    for page in out.pages:
+        match_urls = {url for url, _ in page.matches}
+        printed = {url for url, _ in page.includes}
+        for owner, resource in expected.includes:
+            url = _url(exp, owner, resource)
+            target = _url(exp, REFERENCING_TARGET_OWNER[(owner, resource)], RESOURCE)
+            if url in printed and target not in match_urls:
+                failures.append(
+                    f"page {page.number}: include {url} references {target}, which is not a match on this page"
+                )
+            elif url in printed_anywhere and url not in printed and target in match_urls:
+                failures.append(f"page {page.number}: missing include {url} for match {target}")
+
+
+def _check_summary(out: _Output, expected: _Expected, failures: list[str]) -> None:
     if len(out.summaries) != 1:
         failures.append(f"expected exactly one summary line, found {len(out.summaries)}")
         return
     pages, matches, includes, outcomes = out.summaries[0]
     if pages != len(out.pages):
         failures.append(f"summary pages={pages} but the sample printed {len(out.pages)} page lines")
-    if matches != expected_matches:
-        failures.append(f"summary matches={matches}, expected {expected_matches}")
-    if includes != 0:
-        failures.append(f"summary includes={includes}, expected 0 (no _include was requested)")
+    if matches != len(expected.matches):
+        failures.append(f"summary matches={matches}, expected {len(expected.matches)}")
+    if includes != len(expected.includes):
+        note = "" if expected.includes else " (no _include was requested)"
+        failures.append(f"summary includes={includes}, expected {len(expected.includes)}{note}")
     if outcomes != 0:
         failures.append(f"summary outcomes={outcomes}, expected 0 (any outcome means the run is not clean)")
 
 
-def _owner_url(base: str) -> str:
-    """The Patient/dup URL the sample prints for a shard base (exactly as .NET prints it)."""
-    return canonical(_with_slash(base) + RESOURCE)
-
-
-def _check_matches(
-    out: _Output, expected: Sequence[str], failures: list[str]
-) -> list[tuple[str, str | None]]:
-    """The printed match URLs must be exactly the expected ones: compared as strings, never folded."""
-    matches = [match for page in out.pages for match in page.matches]
-    urls = [url for url, _ in matches]
-
-    if len(matches) != len(expected):
-        failures.append(f"expected exactly {len(expected)} match lines, found {len(matches)}")
+def _check_entries(
+    word: str, entries: Sequence[tuple[str, str | None]], expected: Sequence[str], failures: list[str]
+) -> None:
+    """The printed match or include URLs must be exactly the expected ones: compared as strings, never folded."""
+    urls = [url for url, _ in entries]
+    if len(entries) != len(expected):
+        failures.append(f"expected exactly {len(expected)} {word} lines, found {len(entries)}")
     for url in sorted({u for u in urls if urls.count(u) > 1}):
-        failures.append(f"fullUrl repeated across match lines: {url}")
+        failures.append(f"fullUrl repeated across {word} lines: {url}")
     for url in sorted(set(expected) - set(urls)):
-        failures.append(f"missing match fullUrl: {url}")
+        failures.append(f"missing {word} fullUrl: {url}")
     for url in sorted(set(urls) - set(expected)):
-        failures.append(f"unexpected match fullUrl: {url}")
+        failures.append(f"unexpected {word} fullUrl: {url}")
+    if any(alias is None for _, alias in entries):
+        failures.append(f"{'an' if word == 'include' else 'a'} {word} line has no (shard=<alias>) source-shard extension")
 
-    aliases = [alias for _, alias in matches]
-    if any(alias is None for alias in aliases):
-        failures.append("a match line has no (shard=<alias>) source-shard extension")
-    elif len(set(aliases)) != len(aliases):
-        failures.append("match lines carry the same shard alias; they must come from different shards")
-    return matches
+
+def _check_aliases(
+    entries: Sequence[tuple[str, str | None]], owner_of: dict[str, int], bases: Sequence[str], failures: list[str]
+) -> None:
+    """Every expected entry of one owner carries that owner's single alias, and the owners' aliases differ."""
+    aliases: dict[int, set[str]] = {}
+    for url, alias in entries:
+        if alias is not None and url in owner_of:
+            aliases.setdefault(owner_of[url], set()).add(alias)
+    for owner, owner_aliases in sorted(aliases.items()):
+        if len(owner_aliases) > 1:
+            failures.append(
+                f"entries under {bases[owner]} carry different shard aliases: {', '.join(sorted(owner_aliases))}"
+            )
+    if len(aliases) == 2 and aliases[0] & aliases[1]:
+        failures.append("entries of the two owners carry the same shard alias; they must come from different shards")
 
 
 def _check_read(
-    out: _Output, exp: Expectation, direct_url: str | None, alias: str | None, failures: list[str]
+    out: _Output, exp: Expectation, resource: str | None, direct_url: str | None, alias: str | None,
+    failures: list[str],
 ) -> None:
-    """The read must be for Patient/dup via exp.read from exactly direct_url, or via the federation's
-    shards/<alias>/ route. A None expectation is skipped: its absence is reported by the match checks."""
+    """The read must be for resource via exp.read from exactly direct_url, or via the federation's
+    shards/<alias>/ route. A None expectation is skipped: its absence is reported by the entry checks."""
     if out.no_read:
         failures.append("the sample reported there is no match to read")
     if len(out.reads) != 1:
         if not out.no_read:
             failures.append(f"expected exactly one read line, found {len(out.reads)}")
         return
-    resource, mode, url = out.reads[0]
-    if resource != RESOURCE:
-        failures.append(f"read line is for {resource}, expected {RESOURCE}")
+    read_resource, mode, url = out.reads[0]
+    if resource is not None and read_resource != resource:
+        failures.append(f"read line is for {read_resource}, expected {resource}")
     if mode != exp.read:
         failures.append(f"read via {mode}, expected read via {exp.read}")
     if exp.read == "direct":
-        expected = direct_url
+        expected_url = direct_url
+    elif alias is None or resource is None:
+        expected_url = None
     else:
-        expected = None if alias is None else canonical(f"{_with_slash(exp.federation_base)}shards/{alias}/{RESOURCE}")
-    if expected is not None and url != expected:
-        failures.append(f"read from {url}, expected {expected}")
+        expected_url = canonical(f"{_with_slash(exp.federation_base)}shards/{alias}/{resource}")
+    if expected_url is not None and url != expected_url:
+        failures.append(f"read from {url}, expected {expected_url}")
 
 
-def _judge_run(
-    stdout: str, exit_code: int, exp: Expectation, expected_urls: Sequence[str], owner_run: bool
-) -> Verdict:
-    """Shared judgment of one sample run: grammar, pages, summary, exact match URLs and the read.
+def _entries(out: _Output) -> list[tuple[str, str, str | None]]:
+    """Every printed (word, url, alias), matches first then includes."""
+    return [
+        (word, url, alias)
+        for word, field in (("match", "matches"), ("include", "includes"))
+        for page in out.pages
+        for url, alias in getattr(page, field)
+    ]
 
-    A walk reads its first match, wherever it came from; an owner run must read the owner's URL.
+
+def _judge_run(stdout: str, exit_code: int, exp: Expectation, kind: str, owner: int | None = None) -> Verdict:
+    """Shared judgment of one sample run: grammar, pages, summary, exact match and include URLs, aliases
+    and the read.
+
+    The read is of the first printed match, wherever it came from; an owner run must read the owner's URL.
     """
     failures: list[str] = []
     if exit_code != 0:
@@ -388,39 +512,59 @@ def _judge_run(
         if not stdout.strip():
             return Verdict(tuple(failures))
 
+    expected = _expected(exp, kind, owner)
+    expected_matches = [_url(exp, o, resource) for o, resource in expected.matches]
+    expected_includes = [_url(exp, o, resource) for o, resource in expected.includes]
     out = _parse(stdout, failures)
-    _check_pages(out, exp, failures)
-    _check_summary(out, len(expected_urls), failures)
-    matches = _check_matches(out, expected_urls, failures)
+    _check_pages(out, exp, expected, failures)
+    _check_page_includes(out, exp, expected, failures)
+    _check_summary(out, expected, failures)
+    matches = [match for page in out.pages for match in page.matches]
+    includes = [include for page in out.pages for include in page.includes]
+    _check_entries("match", matches, expected_matches, failures)
+    _check_entries("include", includes, expected_includes, failures)
+    _check_aliases(matches + includes, _owner_of(exp, expected), exp.shard_bases, failures)
+
     first_url, first_alias = matches[0] if matches else (None, None)
-    _check_read(out, exp, expected_urls[0] if owner_run else first_url, first_alias, failures)
+    resource_of = dict(zip(expected_matches, (resource for _, resource in expected.matches)))
+    resource = resource_of.get(first_url)
+    direct_url = expected_matches[0] if expected.owner_run else first_url
+    _check_read(out, exp, resource, direct_url, first_alias, failures)
     return Verdict(tuple(failures))
 
 
 def judge(stdout: str, exit_code: int, expectation: Expectation) -> Verdict:
     """Judge the walk run: both owners' Patient/dup, one per match, then a read of the first. Pure: no I/O."""
-    expected = [_owner_url(base) for base in expectation.shard_bases]
-    return _judge_run(stdout, exit_code, expectation, expected, owner_run=False)
+    return _judge_run(stdout, exit_code, expectation, "walk")
 
 
 def judge_owner(stdout: str, exit_code: int, expectation: Expectation, owner: int) -> Verdict:
     """Judge the run filtered to OWNER_GIVEN[owner]: exactly that owner's Patient/dup, then its read."""
-    expected = [_owner_url(expectation.shard_bases[owner])]
-    return _judge_run(stdout, exit_code, expectation, expected, owner_run=True)
+    return _judge_run(stdout, exit_code, expectation, "walk", owner)
 
 
-def _printed_aliases(stdout: str) -> dict[str, str]:
-    """The alias each match line printed for its fullUrl; grammar failures are reported by the run's own judgment."""
-    out = _parse(stdout, [])
-    return {url: alias for page in out.pages for url, alias in page.matches if alias is not None}
+def judge_revinclude(stdout: str, exit_code: int, expectation: Expectation) -> Verdict:
+    """Judge the _revinclude run: both owners' Patient/dup as matches and the six referencing Observations
+    as includes (never matches), then a read of the first match. Pure: no I/O."""
+    return _judge_run(stdout, exit_code, expectation, "revinclude")
+
+
+def judge_chain(stdout: str, exit_code: int, expectation: Expectation) -> Verdict:
+    """Judge the forward-chain run: the six referencing Observations as matches and no includes, then a read
+    of the first match. Pure: no I/O."""
+    return _judge_run(stdout, exit_code, expectation, "chain")
+
+
+def _judge(run: Run, stdout: str, exit_code: int, expectation: Expectation) -> Verdict:
+    return _judge_run(stdout, exit_code, expectation, run.kind, run.owner)
 
 
 def judge_walkthrough(runs: Sequence[tuple[str, int] | None], expectation: Expectation) -> Verdict:
     """Judge (stdout, exit_code) transcripts in RUN_LABELS order; None is a run that never produced one.
 
-    PASS needs all three runs to pass: the walk, then the two owner-bound reads. Each owner run's match
-    must carry the alias the walk printed for that owner's URL, so the two alternate reads use the two
-    owners' routes rather than one route twice.
+    PASS needs all five runs to pass. Every entry of every later run must carry the alias the walk printed
+    for its owner's Patient/dup, so the alternate reads use the two owners' routes rather than one route
+    twice.
     """
     if len(runs) != len(RUN_LABELS):
         return Verdict((
@@ -429,23 +573,23 @@ def judge_walkthrough(runs: Sequence[tuple[str, int] | None], expectation: Expec
         ))
     failures: list[str] = []
     walk_aliases: dict[str, str] = {}
-    for label, run, owner in zip(RUN_LABELS, runs, (None, 0, 1)):
-        if run is None:
-            failures.append(f"{label}: the run produced no transcript")
+    for run, transcript in zip(RUNS, runs):
+        if transcript is None:
+            failures.append(f"{run.label}: the run produced no transcript")
             continue
-        stdout, exit_code = run
-        verdict = judge(stdout, exit_code, expectation) if owner is None else judge_owner(
-            stdout, exit_code, expectation, owner
-        )
-        failures += [f"{label}: {failure}" for failure in verdict.failures]
-        if owner is None:
-            walk_aliases = _printed_aliases(stdout)
+        stdout, exit_code = transcript
+        failures += [f"{run.label}: {failure}" for failure in _judge(run, stdout, exit_code, expectation).failures]
+        entries = _entries(_parse(stdout, []))
+        if run == RUNS[0]:
+            walk_aliases = {url: alias for _, url, alias in entries if alias is not None}
             continue
-        for url, alias in _printed_aliases(stdout).items():
-            walk_alias = walk_aliases.get(url)
-            if walk_alias is not None and alias != walk_alias:
+        owner_of = _owner_of(expectation, _expected(expectation, run.kind, run.owner))
+        for word, url, alias in entries:
+            # The alias the walk printed for the Patient/dup of the owner this entry lives under.
+            walk_alias = walk_aliases.get(_url(expectation, owner_of[url], RESOURCE)) if url in owner_of else None
+            if alias is not None and walk_alias is not None and alias != walk_alias:
                 failures.append(
-                    f"{label}: match {url} carries shard={alias}, but the walk printed shard={walk_alias} for it"
+                    f"{run.label}: {word} {url} carries shard={alias}, but the walk printed shard={walk_alias} for it"
                 )
     return Verdict(tuple(failures))
 
@@ -470,8 +614,10 @@ def target_path(build_stdout: str) -> str | None:
     return lines[-1] if lines else None
 
 
-def run_command(dotnet: str, assembly: str, expectation: Expectation, owner: int | None = None) -> list[str]:
-    return [dotnet, assembly, *sample_arguments(expectation, owner)]
+def run_command(
+    dotnet: str, assembly: str, expectation: Expectation, owner: int | None = None, kind: str = "walk"
+) -> list[str]:
+    return [dotnet, assembly, *sample_arguments(expectation, owner, kind)]
 
 
 def _run(command: list[str], timeout: int) -> subprocess.CompletedProcess:
@@ -496,14 +642,15 @@ def _build(dotnet: str) -> tuple[str | None, Verdict | None]:
     return assembly, None
 
 
-def _run_sample(args: Arguments, assembly: str, label: str, owner: int | None) -> tuple[str, int] | None:
+def _run_sample(args: Arguments, assembly: str, run: Run) -> tuple[str, int] | None:
     """Run one sample invocation, echo its output, and return (stdout, exit code); None if it cannot run."""
     expectation = args.expectation
-    print(f"== {label}: Patient?{'&'.join(search_params(expectation, owner))} ==")
+    params = "&".join(search_params(expectation, run.owner, run.kind))
+    print(f"== {run.label}: {search_type(run.kind)}?{params} ==")
     try:
-        result = _run(run_command(args.dotnet, assembly, expectation, owner), RUN_TIMEOUT_SECONDS)
+        result = _run(run_command(args.dotnet, assembly, expectation, run.owner, run.kind), RUN_TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired) as error:
-        print(f"could not run {label}: {type(error).__name__}")
+        print(f"could not run {run.label}: {type(error).__name__}")
         return None
     for line in result.stdout.splitlines():
         print(line)
@@ -516,11 +663,7 @@ def _execute(args: Arguments) -> Verdict:
     assembly, failed = _build(args.dotnet)
     if failed:
         return failed
-    runs = [
-        _run_sample(args, assembly, label, owner)
-        for label, owner in zip(RUN_LABELS, (None, 0, 1))
-    ]
-    return judge_walkthrough(runs, args.expectation)
+    return judge_walkthrough([_run_sample(args, assembly, run) for run in RUNS], args.expectation)
 
 
 def main(argv: list[str] | None = None) -> int:
