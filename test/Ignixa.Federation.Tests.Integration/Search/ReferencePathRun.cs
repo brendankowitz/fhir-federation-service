@@ -11,7 +11,7 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// certify (a Patient view or a refusal fails with the catalog's own logged reason), the host's <c>/metadata</c> must publish
 /// the Observation reference view, <c>Patient?name=Orchid&amp;_revinclude=Observation:subject&amp;_count=3</c> and
 /// <c>Observation?subject:Patient.name=Orchid</c> must return exactly the entries <see cref="ReferencePathWitness"/> expects,
-/// and <c>_include</c> and the distributed <c>_has</c> must be refused with 400. The opt-in native test runs it over native
+/// and <c>_include=Observation:subject:Patient</c> and the distributed <c>_has</c> must be refused with 400 not-supported. The opt-in native test runs it over native
 /// shards; <see cref="CommittedReferenceSeedTests"/> runs the identical procedure over scripted owners.
 /// </summary>
 internal static class ReferencePathRun
@@ -51,16 +51,21 @@ internal static class ReferencePathRun
         IReadOnlyList<string> chain = await ReadPagesAsync(host, ForwardChain, "forward-chain", receipts, cancellationToken);
         ReferencePathWitness.AssertForwardChain(chain, eastBase, westBase);
 
-        // 4. Neither _include nor the distributed _has is certified (they send token OR lists): both are refused.
-        foreach ((string file, string search) in new[]
+        // 4. Neither _include nor the distributed _has is certified (they send token OR lists): both are refused as
+        // capabilities the host does not have (not-supported), never as a malformed request (invalid). The include is typed,
+        // so the refusal is not Core's separate rule against an untyped polymorphic include; _has is typed by the Patient
+        // it is searched on.
+        foreach ((string file, string search, string reason) in new[]
         {
-            ("include.json", "/Observation?_include=Observation:subject"),
-            ("has.json", "/Patient?_has:Observation:subject:code=oracle-code"),
+            ("include.json", "/Observation?_include=Observation:subject:Patient", "the include is not supported on every shard"),
+            ("has.json", "/Patient?_has:Observation:subject:code=oracle-code", "the chain is not supported"),
         })
         {
             SearchResult refused = await host.GetAsync(search, host.Token());
             await WriteAsync(receipts, file, Receipt(search, refused), cancellationToken);
             refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest, search);
+            refused.IssueCode.ShouldBe("not-supported", refused.Body);
+            refused.Json.GetProperty("issue")[0].GetProperty("diagnostics").GetString().ShouldNotBeNull().ShouldContain(reason, Case.Sensitive, refused.Body);
         }
     }
     // Waits for readiness, failing fast with the catalog's own reason when it keeps the Patient view or stays cold. Every

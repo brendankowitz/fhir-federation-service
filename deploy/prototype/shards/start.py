@@ -25,6 +25,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SEEDS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds"
@@ -32,7 +33,10 @@ SEEDS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds"
 CORPORA = ("collision", "reference")
 # The reserved placeholder base of each shard in the committed corpora; the only values the launcher rewrites.
 PLACEHOLDERS = {"east": "https://fhir-east.example.org/", "west": "https://fhir-west.example.org/"}
-CODE_SYSTEM = "https://example.org/fhir/CodeSystem/"
+# The one reserved-domain value a seed may keep, and only as code.coding[].system.
+ORACLE_CODE_SYSTEM = "https://example.org/fhir/CodeSystem/oracle"
+# RFC 2606 reserved names, matched against a lowercased host or token, with or without a trailing dot.
+RESERVED_HOST = re.compile(r"(?:^|\.)(?:example\.(?:com|net|org)|[a-z0-9-]+\.(?:example|test|invalid))\.?$")
 
 DEVELOPER_SERVER = "lpc:localhost"
 STARTUP_BUDGET_SECONDS = 300
@@ -191,9 +195,10 @@ def require_corpora() -> None:
 def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]:
     """The committed east and west resources: the collision corpus, then the reference supplement, Patients first.
 
-    The only change is to subject references under a reserved placeholder base (PLACEHOLDERS): the placeholder base
-    becomes that shard's real base. Anything else that still carries an example.org host outside the code system fails
-    the load, as does a resource both corpora define for one shard.
+    The only change is to subject references that start with a reserved placeholder base (PLACEHOLDERS), spelled exactly:
+    the placeholder base becomes that shard's real base. Any other string that still names a reserved host (any scheme,
+    port, case or trailing dot) fails the load; the only exception is ORACLE_CODE_SYSTEM as a code.coding[].system. A
+    resource both corpora define for one shard fails the load too.
     """
     bases = {"east": east_base, "west": west_base}
     sides = []
@@ -210,11 +215,41 @@ def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]
                 for owner, placeholder in PLACEHOLDERS.items():
                     if isinstance(reference, str) and reference.startswith(placeholder):
                         subject["reference"] = bases[owner] + "/" + reference[len(placeholder):]
-                if "example.org/" in json.dumps(resource).replace(CODE_SYSTEM, ""):
-                    raise LaunchError("the committed corpus has an unexpected placeholder reference")
+                for path, value in seed_strings(resource):
+                    if names_reserved_host(value) and not (is_coding_system(path) and value == ORACLE_CODE_SYSTEM):
+                        raise LaunchError(f"the committed corpus has an unexpected placeholder in {key[0]}/{key[1]}")
                 resources.append(resource)
         sides.append(sorted(resources, key=lambda r: r["resourceType"] != "Patient"))
     return sides[0], sides[1]
+
+
+def seed_strings(node, path: tuple = ()):
+    """Every string value in a seed resource, with the path of keys and indexes that reaches it."""
+    if isinstance(node, str):
+        yield path, node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield from seed_strings(value, path + (key,))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from seed_strings(value, path + (index,))
+
+
+def is_coding_system(path: tuple) -> bool:
+    return len(path) == 4 and path[:2] == ("code", "coding") and isinstance(path[2], int) and path[3] == "system"
+
+
+def names_reserved_host(value: str) -> bool:
+    """Whether a seed string names a reserved host: as the parsed host of any URL in it, whatever its scheme, port,
+    user information or case, or as any bare dotted token. An unparsable URL counts as one."""
+    lowered = value.lower()
+    hosts = set(re.findall(r"[a-z0-9.-]+", lowered))
+    for url in re.findall(r"[a-z][a-z0-9+.-]*://\S+", lowered):
+        try:
+            hosts.add(urlsplit(url).hostname or "")
+        except ValueError:
+            return True
+    return any(RESERVED_HOST.search(host) for host in hosts if host)
 
 
 # --- HTTP ------------------------------------------------------------------------------------------

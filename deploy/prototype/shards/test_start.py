@@ -1389,7 +1389,7 @@ class SeedingTests(unittest.TestCase):
         self.assertEqual(self.WEST_BASE + "/Patient/dup", subject("west", "ref-dup-own"))
         self.assertEqual("Patient/dup", subject("east", "obs-dup"))
         for resources in planned.values():
-            self.assertNotIn("example.org/", json.dumps(list(resources.values())).replace(self.start.CODE_SYSTEM, ""))
+            self.assertNotIn("example.org/", json.dumps(list(resources.values())).replace(self.start.ORACLE_CODE_SYSTEM, ""))
 
     def test_the_supplement_meets_the_reference_witness_rule_for_two_shards(self):
         """Three ids, the shared Orchid one included, each stored on every shard relative, own-absolute and under the
@@ -1434,6 +1434,27 @@ class SeedingTests(unittest.TestCase):
                           "https://localhost/Patient/https://fhir-east.example.org/"):
             with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
                 self.load(reference_east=[self.observation(reference)])
+
+    def test_a_reserved_host_with_a_port_or_in_another_case_fails_the_load(self):
+        for reference in ("https://fhir-north.example.org:443/Patient/dup", "https://fhir-east.example.org:443/Patient/dup",
+                          "https://FHIR-NORTH.EXAMPLE.ORG/Patient/dup", "HTTPS://FHIR-EAST.EXAMPLE.ORG/Patient/dup",
+                          "https://user@fhir-north.example.org/Patient/dup", "https://fhir-north.example.org./Patient/dup",
+                          "fhir-north.example.org/Patient/dup", "https://shard.test/Patient/dup", "https://shard.invalid/Patient/dup"):
+            with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
+                self.load(reference_east=[self.observation(reference)])
+
+    def test_the_code_system_is_allowed_only_as_a_coding_system(self):
+        oracle = "https://example.org/fhir/CodeSystem/oracle"
+        coding = {"code": {"coding": [{"system": oracle, "code": "oracle-code"}]}}
+        self.load(reference_east=[self.observation("Patient/dup", **coding)])
+        for resource in (
+                self.observation(oracle + "/Patient/dup", **coding),
+                self.observation("https://example.org/fhir/CodeSystem/Patient/dup"),
+                self.observation("Patient/dup", identifier=[{"system": oracle, "value": "x"}]),
+                self.observation("Patient/dup", code={"coding": [{"system": oracle + "/https://fhir-north.example.org/x"}]}),
+                self.observation("Patient/dup", code={"coding": [{"system": "https://example.org/fhir/CodeSystem/other"}]})):
+            with self.subTest(resource=resource), self.assertRaises(self.start.LaunchError):
+                self.load(reference_east=[resource])
 
     def test_a_placeholder_outside_a_subject_reference_fails_the_load(self):
         with self.assertRaises(self.start.LaunchError):

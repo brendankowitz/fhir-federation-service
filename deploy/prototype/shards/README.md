@@ -107,8 +107,11 @@ curl.exe --noproxy "*" <east>/metadata                    # R4 CapabilityStateme
 
 Only subject references under a reserved placeholder base are rewritten, in both corpora: `https://fhir-east.example.org/`
 becomes the real east base and `https://fhir-west.example.org/` the real west base (for example west's `obs-dup-xref`
-and east's `ref-dup-west`). Nothing else is altered. Any other `example.org` host, or a placeholder anywhere but at the
-start of a subject reference, fails the launch, as does a resource that both corpora define for the same shard.
+and east's `ref-dup-west`); only that exact spelling, at the start of a subject reference, is rewritten. Nothing else is
+altered. Any other value that names a reserved host (`example.com`, `example.net`, `example.org` or a `.example`,
+`.test` or `.invalid` name, in any case, with or without a scheme, port, user information or trailing dot) fails the
+launch; the one exception is the oracle code system `https://example.org/fhir/CodeSystem/oracle` as a
+`code.coding[].system`. A resource that both corpora define for the same shard also fails the launch.
 
 ## Reference supplement
 
