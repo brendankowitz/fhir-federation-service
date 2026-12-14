@@ -1451,7 +1451,10 @@ class SeedingTests(unittest.TestCase):
                           "https://fhir-east%2Eexample.org/Patient/dup", "https://fhir-east\uff0eexample\uff0eorg/Patient/dup",
                           "https://fhir-east\u3002example\u3002org/Patient/dup", "https://xn--80ak6aa92e.com/Patient/dup",
                           "https://shard\u00e9.com/Patient/dup", "https://shard\\host/Patient/dup",
-                          "https://localhost%3A1234/Patient/dup", "fhir-east%2Eexample%2Eorg/Patient/dup"):
+                          "https://localhost%3A1234/Patient/dup", "fhir-east%2Eexample%2Eorg/Patient/dup",
+                          "https://fhir-east\uff61example\uff61org/Patient/dup", "fhir-east\u3002example\u3002org/Patient/dup",
+                          "fhir-east\uff61example\uff61org/Patient/dup", "fhir-east\uff0eexample\uff0eorg/Patient/dup",
+                          "fhir-north\u3002EXAMPLE\uff61org"):
             with self.subTest(reference=reference), self.assertRaises(self.start.LaunchError):
                 self.load(reference_east=[self.observation(reference)])
     def test_the_code_system_is_allowed_only_as_a_coding_system(self):

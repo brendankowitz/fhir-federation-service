@@ -241,9 +241,17 @@ def is_coding_system(path: tuple) -> bool:
     return len(path) == 4 and path[:2] == ("code", "coding") and isinstance(path[2], int) and path[3] == "system"
 
 
+# Every IDNA (UTS #46) label separator: full stop, ideographic full stop, fullwidth and halfwidth ideographic full stop.
+LABEL_SEPARATORS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
 def canonical(text: str) -> str:
-    """Percent-decoded, compatibility-normalized (fullwidth and ideographic dots become ".") and lowercased."""
-    return unicodedata.normalize("NFKC", unquote(text)).lower()
+    """Percent-decoded, every IDNA label separator mapped to ".", compatibility-normalized and lowercased.
+
+    Separators are mapped both before and after normalization: NFKC itself maps the halfwidth ideographic full stop to
+    the ideographic one, not to ".".
+    """
+    return unicodedata.normalize("NFKC", unquote(text).translate(LABEL_SEPARATORS)).translate(LABEL_SEPARATORS).lower()
 
 
 def names_reserved_host(value: str) -> bool:
@@ -252,7 +260,7 @@ def names_reserved_host(value: str) -> bool:
     A URL whose authority is not plain canonical ASCII (a percent escape, a backslash, a non-ASCII character or an IDNA
     "xn--" label) counts as one, as does an unparsable URL. Otherwise the parsed host of every URL, whatever its scheme,
     port, user information or case, and every bare dotted token are checked, each also canonicalized (percent-decoded,
-    normalized, lowercased, trailing dot removed).
+    every IDNA label separator mapped to ".", normalized, lowercased, trailing dot removed).
     """
     lowered = value.lower()
     hosts = set()
