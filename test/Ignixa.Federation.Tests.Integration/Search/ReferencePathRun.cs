@@ -88,8 +88,8 @@ internal static class ReferencePathRun
 
         // The distributed _has on the certification's reverse-chain shape: an _id list of two Observations on different owners.
         // east's tok-e-1 names east's tok-pat-east; west's obs-dup-xref names east's Patient/dup by absolute reference. The gateway
-        // resolves both subjects at east and sends west nothing, so the answer is exactly east's two Patients. A gateway that
-        // passed _has through to each shard would answer with west's own Patient/dup, and the witness fails it.
+        // resolves both subjects at east and sends west nothing, so the answer is exactly east's two Patients. Per-shard
+        // passthrough of _has cannot produce this owner-qualified result, and the witness fails it.
         string[] hasIds = ["tok-e-1", "obs-dup-xref"];
         IReadOnlyList<string> has = await ReadPagesAsync(host, $"/Patient?_has:Observation:subject:_id={string.Join(',', hasIds)}", "has", receipts, cancellationToken);
         ReferencePathWitness.AssertHas(has, "_id", hasIds, eastBase, westBase);

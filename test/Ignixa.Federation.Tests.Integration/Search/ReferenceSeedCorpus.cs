@@ -9,7 +9,9 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// <param name="Id">The resource id.</param>
 /// <param name="Codes">Every <c>code.coding[*].code</c>; empty for a Patient.</param>
 /// <param name="SubjectUrl">The owner-qualified URL of the Patient the subject names, or <see langword="null"/> without a subject.</param>
-internal sealed record SeededResource(string Owner, string Type, string Id, IReadOnlyList<string> Codes, string? SubjectUrl)
+/// <param name="Given">The Patient's given names, comma-joined as <see cref="NameWalkthroughWitness.GivenName"/> reads them: the marker
+/// that tells one owner's <c>Patient/dup</c> from the other's. <see langword="null"/> for an Observation.</param>
+internal sealed record SeededResource(string Owner, string Type, string Id, IReadOnlyList<string> Codes, string? SubjectUrl, string? Given = null)
 {
     /// <summary>Gets the resource's URL on its owner.</summary>
     public string FullUrl => $"{Owner}/{Type}/{Id}";
@@ -109,7 +111,10 @@ internal static class ReferenceSeedCorpus
             string type = r["resourceType"]!.GetValue<string>();
             string[] codes = [.. (r["code"]?["coding"]?.AsArray() ?? []).Select(c => c!["code"]!.GetValue<string>())];
             string? subject = r["subject"]?["reference"]?.GetValue<string>();
-            return new SeededResource(owner.Item2, type, r["id"]!.GetValue<string>(), codes, subject is null ? null : ResolveOn(owner.Item2, subject));
+            string? given = type == "Patient"
+                ? string.Join(',', r["name"]!.AsArray().SelectMany(n => n!["given"]?.AsArray() ?? []).Select(g => g!.GetValue<string>()))
+                : null;
+            return new SeededResource(owner.Item2, type, r["id"]!.GetValue<string>(), codes, subject is null ? null : ResolveOn(owner.Item2, subject), given);
         })),
     ];
 

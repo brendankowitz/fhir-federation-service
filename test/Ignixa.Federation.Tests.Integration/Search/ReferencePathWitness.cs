@@ -7,7 +7,9 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// Bundle pages (<see cref="NameWalkthroughWitness.Read"/>): the same rule for the scripted owners offline and for the opt-in
 /// native run. The two reference paths, the token OR lists and the narrow <c>_include</c> and <c>_has</c> requests all compare
 /// to entries derived from the committed seeds. Full URLs compare as strings, so a relative, versioned or other-owner URL
-/// fails, as does a missing, extra or repeated entry, or an entry in the wrong search mode.
+/// fails, as does a missing, extra or repeated entry, or an entry in the wrong search mode. Each entry's body must also be the
+/// seeded resource behind its URL (resourceType, id and, for a Patient, the owner's given name), so an omitted, swapped or
+/// wrong body fails even under the right URL and mode.
 /// </summary>
 internal static class ReferencePathWitness
 {
@@ -17,12 +19,14 @@ internal static class ReferencePathWitness
     /// </summary>
     public static void AssertRevInclude(IEnumerable<string> rawPageBodies, string eastBase, string westBase)
     {
+        IReadOnlyList<SeededResource> seeds = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'));
         IReadOnlyList<NameWalkthroughWitness.Entry> entries = NameWalkthroughWitness.Read(rawPageBodies);
         entries.Where(e => e.Mode == "match").Select(e => (e.FullUrl, e.ResourceType, e.Id)).OrderBy(e => e.FullUrl, StringComparer.Ordinal).ShouldBe(
             new[] { eastBase, westBase }.Select(b => (FullUrl: NameWalkthroughWitness.DupUrl(b), ResourceType: "Patient", Id: ReferenceSeedCorpus.SharedId)).OrderBy(e => e.FullUrl, StringComparer.Ordinal),
             "The matches must be exactly the two Orchids, at their owners' canonical URLs.");
+        AssertBodies(entries.Where(e => e.Mode == "match"), seeds, "Patient?name=Orchid&_revinclude=Observation:subject");
         NameWalkthroughWitness.Entry[] includes = [.. entries.Where(e => e.Mode == "include")];
-        ShouldBeTheObservationsOfTheSharedPatients(includes, eastBase, westBase, "include");
+        ShouldBeTheObservationsOfTheSharedPatients(includes, seeds, eastBase, westBase, "include");
         entries.ShouldAllBe(e => e.Mode == "match" || e.Mode == "include", "No other entry may appear.");
     }
 
@@ -34,7 +38,7 @@ internal static class ReferencePathWitness
     {
         IReadOnlyList<NameWalkthroughWitness.Entry> entries = NameWalkthroughWitness.Read(rawPageBodies);
         entries.ShouldAllBe(e => e.Mode == "match", "Every entry must be a match.");
-        ShouldBeTheObservationsOfTheSharedPatients(entries, eastBase, westBase, "match");
+        ShouldBeTheObservationsOfTheSharedPatients(entries, ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/')), eastBase, westBase, "match");
     }
 
     /// <summary>
@@ -59,16 +63,18 @@ internal static class ReferencePathWitness
         AssertEntries(
             rawPageBodies,
             seeds.Where(r => r.Type == type && Holds(r, parameter, arms)).Select(r => ("match", r.FullUrl)),
+            seeds,
             $"{type}?{parameter}={string.Join(',', arms)}");
     }
 
     // The expectation is derived from the same seeds as the response, so a typo in an arm shrinks both and the comparison alone
     // cannot see the arm dropped. Each arm must therefore be witnessed first: three alternatives as written (spec section 7.5),
-    // all distinct, and for each a resource that holds it and no other arm (an exclusive positive), on every configured owner
-    // for a code and on every owner holding the id (at least one) for an _id, since a code is seeded on both owners and an id
-    // may exist on one. The owners are the configured ones, not those the rows happen to name, so an owner with no rows fails.
-    // Every configured owner must also store a row of the type that holds none of the arms (an excluded control), or a list
-    // that matched every stored row would pass.
+    // all distinct, and for each a resource that holds it and no other arm (an exclusive positive) on every configured owner,
+    // for an _id as for a code, since the committed seeds hold every arm on both owners. A list whose arm one owner lacks would
+    // otherwise be judged by the other owner's rows alone. The owners are the configured ones, not those the rows happen to
+    // name, so an owner with no rows fails. Every configured owner must also store a row of the type that holds none of the arms
+    // (an excluded control), or a list that matched every stored row would pass. This rule is for the token lists only: the
+    // owner-specific ids of _include and _has go through AssertInclude and AssertHas, not here.
     private static void AssertArmsAreWitnessed(IReadOnlyList<SeededResource> all, IReadOnlyList<string> owners, string type, string parameter, IReadOnlyCollection<string> arms)
     {
         const int Alternatives = 3;
@@ -82,10 +88,7 @@ internal static class ReferencePathWitness
         foreach (string arm in arms)
         {
             string[] others = [.. arms.Where(a => a != arm)];
-            string[] holding = [.. owners.Where(o => all.Any(r => r.Owner == o && r.Type == type && Holds(r, parameter, [arm])))];
-            (parameter == "_id" ? holding.Length > 0 : holding.Length == owners.Count)
-                .ShouldBeTrue($"{type}.{parameter} arm '{arm}' is held on {holding.Length} of {owners.Count} owners in the committed seeds.");
-            foreach (string owner in holding)
+            foreach (string owner in owners)
             {
                 all.Any(r => r.Owner == owner && r.Type == type && Holds(r, parameter, [arm]) && !Holds(r, parameter, others))
                     .ShouldBeTrue($"{type}.{parameter} arm '{arm}' has no exclusive positive on {owner}.");
@@ -107,7 +110,8 @@ internal static class ReferencePathWitness
     public static void AssertInclude(IEnumerable<string> rawPageBodies, IReadOnlyCollection<string> ids, int matchesPerPage, string eastBase, string westBase)
     {
         string search = $"Observation?_id={string.Join(',', ids)}&_include=Observation:subject:Patient";
-        Dictionary<string, SeededResource> observations = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'))
+        IReadOnlyList<SeededResource> seeds = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'));
+        Dictionary<string, SeededResource> observations = seeds
             .Where(r => r.Type == "Observation" && ids.Contains(r.Id)).ToDictionary(r => r.FullUrl, StringComparer.Ordinal);
         IReadOnlyList<NameWalkthroughWitness.Entry>[] pages = [.. rawPageBodies.Select(body => NameWalkthroughWitness.Read([body]))];
 
@@ -132,6 +136,7 @@ internal static class ReferencePathWitness
             pages[i].Where(e => e.Mode != "match" && e.Mode != "include").ShouldBeEmpty($"Page {i + 1} of {search} holds an entry that is neither a match nor an include.");
             pages[i].Where(e => e.Mode == "include").Select(e => e.FullUrl).Order(StringComparer.Ordinal)
                 .ShouldBe(want, Case.Sensitive, $"Page {i + 1} of {search} must include exactly the Patients its own matches ({string.Join(", ", pageMatches)}) name, each once.");
+            AssertBodies(pages[i], seeds, search);
         }
     }
 
@@ -139,8 +144,8 @@ internal static class ReferencePathWitness
     /// <c>Patient?_has:Observation:subject:</c><paramref name="parameter"/><c>=</c><paramref name="values"/>: as matches, exactly the
     /// committed Patients, on either owner, that some committed Observation holding any of the <paramref name="values"/> (as
     /// <c>_id</c> or <c>code</c>) names, resolving each subject as the owner storing the Observation does: a relative subject on
-    /// that owner, an absolute one on the owner it names. With an <c>_id</c> list that spans owners, a gateway that passes
-    /// <c>_has</c> through to each shard instead answers with the other owner's own Patient, and fails.
+    /// that owner, an absolute one on the owner it names. With an <c>_id</c> list that spans owners, passing <c>_has</c> through
+    /// to each shard cannot produce this owner-qualified result, and the witness fails it.
     /// </summary>
     public static void AssertHas(IEnumerable<string> rawPageBodies, string parameter, IReadOnlyCollection<string> values, string eastBase, string westBase)
     {
@@ -149,25 +154,47 @@ internal static class ReferencePathWitness
         AssertEntries(
             rawPageBodies,
             all.Where(r => r.Type == "Patient" && named.Contains(r.FullUrl)).Select(r => ("match", r.FullUrl)),
+            all,
             $"Patient?_has:Observation:subject:{parameter}={string.Join(',', values)}");
     }
 
-    // Exactly the expected (mode, fullUrl) pairs, each once; a non-empty expectation, so a search whose seeds went missing cannot pass vacuously.
-    private static void AssertEntries(IEnumerable<string> rawPageBodies, IEnumerable<(string Mode, string FullUrl)> expected, string search)
+    // Exactly the expected (mode, fullUrl) pairs, each once, each with the seeded resource's body; a non-empty expectation, so a
+    // search whose seeds went missing cannot pass vacuously.
+    private static void AssertEntries(IEnumerable<string> rawPageBodies, IEnumerable<(string Mode, string FullUrl)> expected, IReadOnlyList<SeededResource> seeds, string search)
     {
         string[] want = [.. expected.Select(e => $"{e.Mode} {e.FullUrl}").Order(StringComparer.Ordinal)];
         want.ShouldNotBeEmpty($"The committed seeds must hold matches for {search}.");
-        NameWalkthroughWitness.Read(rawPageBodies).Select(e => $"{e.Mode} {e.FullUrl}").Order(StringComparer.Ordinal)
+        IReadOnlyList<NameWalkthroughWitness.Entry> entries = NameWalkthroughWitness.Read(rawPageBodies);
+        entries.Select(e => $"{e.Mode} {e.FullUrl}").Order(StringComparer.Ordinal)
             .ShouldBe(want, Case.Sensitive, $"{search} must return exactly the committed entries, each once, at its owner's base.");
+        AssertBodies(entries, seeds, search);
+    }
+
+    // Each entry's body is the seeded resource behind its URL: its resourceType and id, and for a Patient its seeded given name,
+    // which is what tells east's Patient/dup (Eli) from west's (Gus). An entry without a resource reads as empty and fails. The
+    // URLs were compared first, so a URL no seed holds fails here too.
+    private static void AssertBodies(IEnumerable<NameWalkthroughWitness.Entry> entries, IReadOnlyList<SeededResource> seeds, string search)
+    {
+        Dictionary<string, SeededResource> byUrl = seeds.ToDictionary(r => r.FullUrl, StringComparer.Ordinal);
+        foreach (NameWalkthroughWitness.Entry entry in entries)
+        {
+            byUrl.TryGetValue(entry.FullUrl, out SeededResource? seed).ShouldBeTrue($"{search}: {entry.FullUrl} is not a committed resource.");
+            (entry.ResourceType, entry.Id).ShouldBe((seed!.Type, seed.Id), $"{search}: the body of {entry.FullUrl} must be that resource's resourceType and id.");
+            if (seed.Given is not null)
+            {
+                entry.Given.ShouldBe(seed.Given, $"{search}: the body of {entry.FullUrl} must carry that owner's given name.");
+            }
+        }
     }
 
     // Owner-qualified: each full URL is its owner's base, /Observation/, and the resource's own id.
     private static void ShouldBeTheObservationsOfTheSharedPatients(
-        IReadOnlyCollection<NameWalkthroughWitness.Entry> entries, string eastBase, string westBase, string mode)
+        IReadOnlyCollection<NameWalkthroughWitness.Entry> entries, IReadOnlyList<SeededResource> seeds, string eastBase, string westBase, string mode)
     {
         entries.ShouldAllBe(e => e.ResourceType == "Observation" && e.FullUrl.EndsWith("/Observation/" + e.Id, StringComparison.Ordinal), $"Every {mode} entry must be an Observation at its own id.");
         entries.Select(e => e.FullUrl).OrderBy(u => u, StringComparer.Ordinal).ShouldBe(
             ReferenceSeedCorpus.ObservationsOfTheSharedPatients(eastBase.TrimEnd('/'), westBase.TrimEnd('/')).OrderBy(u => u, StringComparer.Ordinal),
             $"The {mode} entries must be exactly the committed Observations naming either Orchid, each once, at its owner's base.");
+        AssertBodies(entries, seeds, $"the {mode} entries");
     }
 }
