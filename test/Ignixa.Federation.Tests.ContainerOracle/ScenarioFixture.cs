@@ -109,44 +109,30 @@ public abstract class ScenarioFixture : IAsyncLifetime
     /// <summary>A Passthrough federation's answer: each shard runs the search natively, every page, and the matches are merged.</summary>
     internal async Task<IReadOnlyList<JsonNode>> EmulatedPassthroughAsync(string query, CancellationToken cancellationToken)
     {
-        var entries = new JsonArray();
+        var shards = new List<(string Owner, string BaseUrl, IReadOnlyList<JsonNode> Pages)>();
         foreach (string owner in Shards.Bases.Keys.Order(StringComparer.Ordinal))
         {
-            foreach (JsonNode page in await NativeSearchAsync(owner, Shards.Bases[owner], query, cancellationToken))
-            {
-                foreach (JsonNode? entry in page["entry"] as JsonArray ?? [])
-                {
-                    entries.Add(entry!.DeepClone());
-                }
-            }
+            shards.Add((owner, Shards.Bases[owner], await NativeSearchAsync(owner, Shards.Bases[owner], query, cancellationToken)));
         }
 
-        return [new JsonObject { ["resourceType"] = "Bundle", ["type"] = "searchset", ["entry"] = entries }];
+        // Every page is validated before merging, so a bogus answer from either shard fails rather than counting as empty.
+        return [NativeSearchsets.Merge(shards)];
     }
 
     /// <summary>The unique-id oracle server's own pages for a search.</summary>
-    internal Task<IReadOnlyList<JsonNode>> OracleSearchAsync(string query, CancellationToken cancellationToken) =>
-        NativeSearchAsync("oracle", Shards.OracleBase!, query, cancellationToken);
+    internal async Task<IReadOnlyList<JsonNode>> OracleSearchAsync(string query, CancellationToken cancellationToken) =>
+        [.. (await NativeSearchAsync("oracle", Shards.OracleBase!, query, cancellationToken)).Select(page => NativeSearchsets.Resolve(page, Shards.OracleBase!))];
 
-    // A server's own pages, every next link followed. Ignixa answers some searches with relative fullUrls (Type/id); a
-    // client reads those against the base it searched, so they are resolved here, and logged, before the comparator
-    // checks every fullUrl against the owning base. Absolute fullUrls are left exactly as returned.
+    // A server's own pages, every next link followed. Ignixa answers some searches with relative fullUrls (Type/id), which
+    // NativeSearchsets resolves against the base searched; their number is logged here.
     private async Task<IReadOnlyList<JsonNode>> NativeSearchAsync(string owner, string baseUrl, string query, CancellationToken cancellationToken)
     {
         IReadOnlyList<JsonNode> pages = await Shards.Http.SearchAllAsync(baseUrl, query, cancellationToken);
-        int resolved = 0;
-        foreach (JsonObject entry in pages.SelectMany(page => page["entry"] as JsonArray ?? []).OfType<JsonObject>())
+        int relative = pages.SelectMany(page => page["entry"] as JsonArray ?? [])
+            .Count(entry => (string?)entry?["fullUrl"] is { } fullUrl && !fullUrl.Contains("://", StringComparison.Ordinal));
+        if (relative > 0)
         {
-            if ((string?)entry["fullUrl"] is { } fullUrl && !fullUrl.Contains("://", StringComparison.Ordinal))
-            {
-                entry["fullUrl"] = $"{baseUrl.TrimEnd('/')}/{fullUrl.TrimStart('/')}";
-                resolved++;
-            }
-        }
-
-        if (resolved > 0)
-        {
-            Console.WriteLine($"[container-oracle] {owner} returned {resolved} relative fullUrl(s) for {query}; resolved against its base.");
+            Console.WriteLine($"[container-oracle] {owner} returned {relative} relative fullUrl(s) for {query}; resolved against its base.");
         }
 
         return pages;

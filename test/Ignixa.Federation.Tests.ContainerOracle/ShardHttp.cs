@@ -60,7 +60,7 @@ internal sealed class ShardHttp : IDisposable
         }
     }
 
-    /// <summary>Runs a search and follows every <c>next</c> link, requiring each page to be a 200 searchset.</summary>
+    /// <summary>Runs a search and follows every <c>next</c> link, requiring each page to be a 200 searchset Bundle.</summary>
     /// <exception cref="InvalidOperationException">A page failed, or the search did not end within the page bound.</exception>
     public async Task<IReadOnlyList<JsonNode>> SearchAllAsync(string baseUrl, string query, CancellationToken cancellationToken)
     {
@@ -77,6 +77,11 @@ internal sealed class ShardHttp : IDisposable
             if (status != HttpStatusCode.OK || body is null)
             {
                 throw new InvalidOperationException($"{query} answered HTTP {(int)status} on page {pages.Count + 1}.");
+            }
+
+            if ((string?)body["resourceType"] != "Bundle" || (string?)body["type"] != "searchset")
+            {
+                throw new InvalidOperationException($"{query} answered a 200 that is not a searchset Bundle on page {pages.Count + 1}.");
             }
 
             pages.Add(body);

@@ -26,6 +26,7 @@
   <!-- The offline oracle (seeds, resolver, admission, plan, comparator) is tested in the integration project; linked here unchanged. -->
   <ItemGroup>
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\ExpectedAdmission.cs" Link="Oracle\ExpectedAdmission.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\NativeSearchsets.cs" Link="Oracle\NativeSearchsets.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleCasePlan.cs" Link="Oracle\OracleCasePlan.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleFixtures.cs" Link="Oracle\OracleFixtures.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OraclePageComparator.cs" Link="Oracle\OraclePageComparator.cs" />
