@@ -1,3 +1,4 @@
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Microsoft.AspNetCore.DataProtection;
 
 namespace Ignixa.Federation.Tests.Integration.Continuations;
@@ -17,10 +18,18 @@ internal sealed class IsolatedKeyRing : IDisposable
     public IsolatedKeyRing()
     {
         _directory = Directory.CreateTempSubdirectory("ignixa-continuation-keys-");
-
-        // Materialise the default key before any provider under test loads the ring, so every provider over this
-        // directory resolves the same default key instead of racing to create its own.
-        CreateProvider().CreateProtector("Ignixa.Federation.Tests.KeyRingSeed").Protect([0]);
+        try
+        {
+            // Materialise the default key before any provider under test loads the ring, so every provider over this
+            // directory resolves the same default key instead of racing to create its own.
+            CreateProvider().CreateProtector("Ignixa.Federation.Tests.KeyRingSeed").Protect([0]);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a ring whose constructor threw, so it removes the directory it created.
+            RigStart.ReleaseAfterFailedSetup(setup, _directory);
+            throw;
+        }
     }
 
     /// <summary>Creates an independent provider over this ring's key files.</summary>

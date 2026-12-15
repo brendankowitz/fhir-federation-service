@@ -95,10 +95,12 @@ internal sealed class AdmissionRig : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         ShardHarness shard = ShardHarness.Start(profile);
-        var routes = new ProbeRoutes(shard.Server) { Advertisement = advertisement ?? Advertise() };
-        var rig = new AdmissionRig(shard, routes, fetch?.Invoke(shard), specification ?? TestSpecifications.R4);
+        IAsyncDisposable owned = shard;
         try
         {
+            var routes = new ProbeRoutes(shard.Server) { Advertisement = advertisement ?? Advertise() };
+            var rig = new AdmissionRig(shard, routes, fetch?.Invoke(shard), specification ?? TestSpecifications.R4);
+            owned = rig;
             created?.Invoke(rig);
             rig._run = rig.Refresher.RunAsync(rig._stop.Token);
             await Watchdog.EventuallyAsync(
@@ -112,8 +114,9 @@ internal sealed class AdmissionRig : IAsyncDisposable
         }
         catch (Exception startup)
         {
-            // The caller gets the rig only from a start that succeeded, so a failed start gives back what it started.
-            await RigStart.DisposeAfterFailedStartAsync(rig, startup);
+            // The caller gets the rig only from a start that succeeded, so a failed start gives back what it started: the rig
+            // once it exists, and before that the shard it opened.
+            await RigStart.DisposeAfterFailedStartAsync(owned, startup);
             throw;
         }
     }

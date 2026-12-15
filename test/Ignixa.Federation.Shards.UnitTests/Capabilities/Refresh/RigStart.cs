@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
 
 namespace Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
@@ -48,6 +49,53 @@ internal static class RigStart
         catch (Exception disposal)
         {
             throw new AggregateException("The rig failed to start, and then to dispose.", startup, disposal);
+        }
+    }
+
+    /// <summary>
+    /// Releases what a constructor or factory acquired before its setup failed with <paramref name="setup"/>; the caller then
+    /// rethrows that failure. Each of <paramref name="acquired"/> is released in the order given, newest first: an
+    /// <see cref="IAsyncDisposable"/> or <see cref="IDisposable"/> is disposed, a <see cref="DirectoryInfo"/> is deleted with
+    /// its contents, and <see langword="null"/> (not acquired yet) is skipped. Every release is attempted; a release that
+    /// fails is reported with the setup's failure, never instead of it.
+    /// </summary>
+    /// <exception cref="AggregateException">A release failed: the setup's failure and every release's.</exception>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Every release failure is collected and rethrown with the setup's failure.")]
+    public static void ReleaseAfterFailedSetup(Exception setup, params object?[] acquired)
+    {
+        List<Exception> failures = [setup];
+        foreach (object? resource in acquired)
+        {
+            try
+            {
+                switch (resource)
+                {
+                    case null:
+                        break;
+                    case IAsyncDisposable disposable:
+                        // A constructor cannot await. What the rigs acquire disposes without a synchronization context.
+                        disposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                        break;
+                    case IDisposable disposable:
+                        disposable.Dispose();
+                        break;
+                    case DirectoryInfo directory:
+                        directory.Delete(recursive: true);
+                        break;
+                    default:
+                        throw new ArgumentException($"A {resource.GetType().Name} cannot be released.", nameof(acquired));
+                }
+            }
+            catch (Exception release)
+            {
+                failures.Add(release);
+            }
+        }
+
+        if (failures.Count > 1)
+        {
+            throw new AggregateException("The rig failed to set up, and then to release what it had acquired.", failures);
         }
     }
 }

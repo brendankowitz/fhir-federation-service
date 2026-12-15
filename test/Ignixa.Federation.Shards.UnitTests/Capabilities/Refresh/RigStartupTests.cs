@@ -1,4 +1,5 @@
 using Ignixa.Federation.Shards.Capabilities.Refresh;
+using Ignixa.Federation.Shards.UnitTests.Http;
 using Shouldly;
 
 namespace Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
@@ -78,6 +79,86 @@ public sealed class RigStartupTests
         started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
     }
 
+    /// <summary>
+    /// The fetch factory runs after the rig has opened its listeners; one that throws must not leave them open.
+    /// </summary>
+    [Fact]
+    public async Task APrototypeRigWhoseFetchFactoryThrows_ClosesTheListenersItOpened()
+    {
+        var opened = new List<LoopbackFhirServer>();
+
+        await Should.ThrowAsync<InvalidOperationException>(() => PrototypeRig.StartAsync(
+                null, CancellationToken.None, _ => throw new InvalidOperationException("a broken fetch factory"), opened.Add)
+            .WaitAsync(Prompt, Ct));
+
+        opened.Count.ShouldBe(2);
+        opened.ShouldAllBe(server => server.IsDisposed);
+    }
+
+    /// <summary>The harness's listener is open before the fetch factory runs; one that throws must not leave it open.</summary>
+    [Fact]
+    public async Task AnAdmissionRigWhoseFetchFactoryThrows_ClosesTheShardItOpened()
+    {
+        ShardHarness? opened = null;
+
+        await Should.ThrowAsync<InvalidOperationException>(() => AdmissionRig.StartAsync(
+                null,
+                CancellationToken.None,
+                shard =>
+                {
+                    opened = shard;
+                    throw new InvalidOperationException("a broken fetch factory");
+                })
+            .WaitAsync(Prompt, Ct));
+
+        opened.ShouldNotBeNull().Server.IsDisposed.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// A setup that fails releases everything it acquired even when one release fails, and reports that release's failure with
+    /// the setup's rather than instead of it.
+    /// </summary>
+    [Fact]
+    public async Task ASetupWhoseReleaseFails_ReleasesTheRest_AndReportsBothFailures()
+    {
+        var setup = new InvalidOperationException("the setup failed");
+        await using var released = new Released();
+
+        AggregateException failed = Should.Throw<AggregateException>(() => RigStart.ReleaseAfterFailedSetup(setup, null, new FailsToRelease(), released));
+
+        released.IsReleased.ShouldBeTrue();
+        failed.InnerExceptions.Select(e => e.Message).ShouldBe(["the setup failed", FailsToRelease.Failure]);
+    }
+
+    /// <summary>A setup whose releases all succeed leaves the caller to rethrow its own failure.</summary>
+    [Fact]
+    public async Task ASetupWhoseReleasesSucceed_ThrowsNothingItself()
+    {
+        await using var released = new Released();
+
+        RigStart.ReleaseAfterFailedSetup(new InvalidOperationException("the setup failed"), released);
+
+        released.IsReleased.ShouldBeTrue();
+    }
+
     // A fetch with a programming error, which the refresher rethrows: its loop ends, faulted, before anything is published.
     private static ShardCapabilityFetch Broken => (_, _) => throw new InvalidOperationException("a broken fetch");
+
+    private sealed class FailsToRelease : IDisposable
+    {
+        public const string Failure = "the release failed";
+
+        public void Dispose() => throw new InvalidOperationException(Failure);
+    }
+
+    private sealed class Released : IAsyncDisposable
+    {
+        public bool IsReleased { get; private set; }
+
+        public ValueTask DisposeAsync()
+        {
+            IsReleased = true;
+            return ValueTask.CompletedTask;
+        }
+    }
 }

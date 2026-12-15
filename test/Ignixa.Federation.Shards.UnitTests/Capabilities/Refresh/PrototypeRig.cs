@@ -28,21 +28,33 @@ internal sealed class PrototypeRig : IAsyncDisposable
         BackendProfile west,
         string eastStatement,
         string westStatement,
-        Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch)
+        Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch,
+        Action<LoopbackFhirServer>? acquired)
     {
         _eastProfile = east;
         _westProfile = west;
         East = new LoopbackFhirServer();
-        West = new LoopbackFhirServer();
-        EastRoutes = new ProbeRoutes(East) { Advertisement = ScriptedResponse.Json(eastStatement) };
-        WestRoutes = new ProbeRoutes(West) { Advertisement = ScriptedResponse.Json(westStatement) };
-        Registry = CreateRegistry();
-        Router = Route(Registry);
-        Refresher = new ShardCapabilityRefresher(
-            Registry,
-            fetch?.Invoke(Router) ?? ((shard, cancellationToken) => Router.GetClient(shard).GetCapabilitiesAsync(cancellationToken)),
-            Time,
-            TestSpecifications.R4);
+        try
+        {
+            acquired?.Invoke(East);
+            West = new LoopbackFhirServer();
+            acquired?.Invoke(West);
+            EastRoutes = new ProbeRoutes(East) { Advertisement = ScriptedResponse.Json(eastStatement) };
+            WestRoutes = new ProbeRoutes(West) { Advertisement = ScriptedResponse.Json(westStatement) };
+            Registry = CreateRegistry();
+            Router = Route(Registry);
+            Refresher = new ShardCapabilityRefresher(
+                Registry,
+                fetch?.Invoke(Router) ?? ((shard, cancellationToken) => Router.GetClient(shard).GetCapabilitiesAsync(cancellationToken)),
+                Time,
+                TestSpecifications.R4);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, Router, West, East, _stop);
+            throw;
+        }
     }
 
 
@@ -83,12 +95,18 @@ internal sealed class PrototypeRig : IAsyncDisposable
         string? eastStatement = null,
         string? westStatement = null,
         Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch = null) =>
-        StartCoreAsync(east, west, eastStatement, westStatement, fetch, null, CancellationToken.None);
+        StartCoreAsync(east, west, eastStatement, westStatement, fetch, null, null, CancellationToken.None);
 
-    /// <summary>As the other overload; <paramref name="created"/> sees the rig before its refresh loop starts.</summary>
+    /// <summary>
+    /// As the other overload; <paramref name="created"/> sees the rig before its refresh loop starts, and
+    /// <paramref name="acquired"/> sees each listener as the rig opens it.
+    /// </summary>
     public static Task<PrototypeRig> StartAsync(
-        Action<PrototypeRig>? created, CancellationToken cancellationToken, Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch = null) =>
-        StartCoreAsync(null, null, null, null, fetch, created, cancellationToken);
+        Action<PrototypeRig>? created,
+        CancellationToken cancellationToken,
+        Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch = null,
+        Action<LoopbackFhirServer>? acquired = null) =>
+        StartCoreAsync(null, null, null, null, fetch, created, acquired, cancellationToken);
 
     private static async Task<PrototypeRig> StartCoreAsync(
         BackendProfile? east,
@@ -97,6 +115,7 @@ internal sealed class PrototypeRig : IAsyncDisposable
         string? westStatement,
         Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch,
         Action<PrototypeRig>? created,
+        Action<LoopbackFhirServer>? acquired,
         CancellationToken cancellationToken)
     {
         var rig = new PrototypeRig(
@@ -104,7 +123,8 @@ internal sealed class PrototypeRig : IAsyncDisposable
             west ?? PrototypeBackendCatalog.Profiles[1],
             eastStatement ?? PrototypeFixtures.East,
             westStatement ?? PrototypeFixtures.West,
-            fetch);
+            fetch,
+            acquired);
         try
         {
             created?.Invoke(rig);

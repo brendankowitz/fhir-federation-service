@@ -32,11 +32,20 @@ internal sealed class RefreshHostFixture : IAsyncDisposable
     public RefreshHostFixture(TimeSpan? callTimeout = null)
     {
         East = new LoopbackFhirServer();
-        West = new LoopbackFhirServer();
-        Registry = ShardRegistry.Create([Options("east", East), Options("west", West)], [Profile]);
-        TimeSpan timeout = callTimeout ?? TimeSpan.FromSeconds(30);
-        EastClient = new HttpShardClient(Registry.Shards[0], new SyntheticCredentials(), timeout, 1 << 20, SyntheticLimits.Generous, null, LoopbackCertificate.Trust);
-        WestClient = new HttpShardClient(Registry.Shards[1], new SyntheticCredentials(), timeout, 1 << 20, SyntheticLimits.Generous, null, LoopbackCertificate.Trust);
+        try
+        {
+            West = new LoopbackFhirServer();
+            Registry = ShardRegistry.Create([Options("east", East), Options("west", West)], [Profile]);
+            TimeSpan timeout = callTimeout ?? TimeSpan.FromSeconds(30);
+            EastClient = new HttpShardClient(Registry.Shards[0], new SyntheticCredentials(), timeout, 1 << 20, SyntheticLimits.Generous, null, LoopbackCertificate.Trust);
+            WestClient = new HttpShardClient(Registry.Shards[1], new SyntheticCredentials(), timeout, 1 << 20, SyntheticLimits.Generous, null, LoopbackCertificate.Trust);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a fixture whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, WestClient, EastClient, West, East);
+            throw;
+        }
     }
 
     public LoopbackFhirServer East { get; }

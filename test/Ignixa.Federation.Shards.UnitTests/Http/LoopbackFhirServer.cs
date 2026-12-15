@@ -27,12 +27,25 @@ internal sealed class LoopbackFhirServer : IAsyncDisposable
     public LoopbackFhirServer()
     {
         _listener = new TcpListener(IPAddress.Loopback, 0);
-        _listener.Start();
+        try
+        {
+            _listener.Start();
+        }
+        catch
+        {
+            // The listener's socket exists before Start binds it; no caller holds a server whose constructor threw.
+            _listener.Dispose();
+            throw;
+        }
+
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _acceptLoop = AcceptAsync();
     }
 
     public int Port { get; }
+
+    /// <summary>Gets whether <see cref="DisposeAsync"/> has completed: the listener is closed and every connection has ended.</summary>
+    public bool IsDisposed { get; private set; }
 
     public string Origin => $"https://127.0.0.1:{Port}";
 
@@ -71,6 +84,7 @@ internal sealed class LoopbackFhirServer : IAsyncDisposable
             finally
             {
                 await Task.WhenAll(_connections);
+                IsDisposed = true;
             }
         }
     }

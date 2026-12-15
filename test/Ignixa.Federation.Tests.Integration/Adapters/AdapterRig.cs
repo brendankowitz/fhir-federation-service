@@ -20,23 +20,32 @@ internal sealed class AdapterRig : IAsyncDisposable
 
     public AdapterRig(ShardRequestLimits? limits = null, TimeSpan? callTimeout = null, ShardRegistry? registry = null)
     {
-        Registry = registry ?? CreateRegistry();
-        Router = PrototypeOwners.CreateRouter(
-            Registry, Credentials, callTimeout ?? TimeSpan.FromSeconds(10), 1L << 20, limits ?? new ShardRequestLimits(8192, 8192));
-        Refresher = new ShardCapabilityRefresher(
-            Registry,
-            async (shard, token) =>
-            {
-                var evidence = await Router.GetClient(shard).GetCapabilitiesAsync(token);
-                if (AfterFetch is { } afterFetch)
+        try
+        {
+            Registry = registry ?? CreateRegistry();
+            Router = PrototypeOwners.CreateRouter(
+                Registry, Credentials, callTimeout ?? TimeSpan.FromSeconds(10), 1L << 20, limits ?? new ShardRequestLimits(8192, 8192));
+            Refresher = new ShardCapabilityRefresher(
+                Registry,
+                async (shard, token) =>
                 {
-                    await afterFetch(shard, token);
-                }
+                    var evidence = await Router.GetClient(shard).GetCapabilitiesAsync(token);
+                    if (AfterFetch is { } afterFetch)
+                    {
+                        await afterFetch(shard, token);
+                    }
 
-                return evidence;
-            },
-            Clock,
-            TestSpecifications.R4);
+                    return evidence;
+                },
+                Clock,
+                TestSpecifications.R4);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, Router, _owners, _stop);
+            throw;
+        }
     }
 
     public static ResourceType Patient { get; } = ResourceType.Parse("Patient");

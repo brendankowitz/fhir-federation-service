@@ -619,59 +619,68 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         private ThreeOwnerRig(string[] extras)
         {
-            World = new ReferenceWitnessWorld(Owners.East, Owners.West);
-            Owners.Override = World.Answer;
-            foreach (string name in extras)
+            try
             {
-                var server = new LoopbackFhirServer();
-                var owner = new WitnessOwner(name, server, countWithSummary: true) { MetadataFixture = "east" };
-                server.Router = request => owner.Answer(request, beforeHead: null)?.KeepingAlive();
-                _extraServers[name] = server;
-                Extras[name] = owner;
-            }
-
-            WitnessOwner[] all = [World.East, World.West, .. extras.Select(name => Extras[name])];
-            All = all;
-            foreach (WitnessOwner owner in all)
-            {
-                owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
-                owner.AddPatient($"{owner.Name}-p2", "Birch", "Cy");
-                owner.AddPatient($"{owner.Name}-p3", "Cedar", "Di");
-
-                // Two more, so every owner can witness a four-arm Patient _id list and still hold a Patient it leaves out.
-                owner.AddPatient($"{owner.Name}-p4", "Fir", "Gil");
-                owner.AddPatient($"{owner.Name}-p5", "Gum", "Hal");
-                owner.AddObservation($"{owner.Name}-rel", $"Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-rel");
-                owner.AddObservation($"{owner.Name}-own", $"{owner.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-own");
-                foreach (WitnessOwner other in all.Where(other => other != owner))
+                World = new ReferenceWitnessWorld(Owners.East, Owners.West);
+                Owners.Override = World.Answer;
+                foreach (string name in extras)
                 {
-                    owner.AddObservation($"{owner.Name}-for-{other.Name}", $"{other.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-for-{other.Name}");
+                    var server = new LoopbackFhirServer();
+                    _extraServers[name] = server;
+                    var owner = new WitnessOwner(name, server, countWithSummary: true) { MetadataFixture = "east" };
+                    server.Router = request => owner.Answer(request, beforeHead: null)?.KeepingAlive();
+                    Extras[name] = owner;
                 }
 
-                owner.AddObservation($"{owner.Name}-ctl", $"Patient/{owner.Name}-p2", $"c-{owner.Name}-ctl");
-
-                // A third own Patient and another Patient of each other owner, so every source has lists of three to verify.
-                owner.AddObservation($"{owner.Name}-own3", $"Patient/{owner.Name}-p3", $"c-{owner.Name}-own3");
-                foreach (WitnessOwner other in all.Where(other => other != owner))
+                WitnessOwner[] all = [World.East, World.West, .. extras.Select(name => Extras[name])];
+                All = all;
+                foreach (WitnessOwner owner in all)
                 {
-                    owner.AddObservation($"{owner.Name}-for-{other.Name}-p2", $"{other.BaseUrl}/Patient/{other.Name}-p2", $"c-{owner.Name}-for-{other.Name}-p2");
-                }
+                    owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
+                    owner.AddPatient($"{owner.Name}-p2", "Birch", "Cy");
+                    owner.AddPatient($"{owner.Name}-p3", "Cedar", "Di");
 
-                // Three of one other owner's Patients, so a list of three from a single other owner can be verified too.
-                WitnessOwner first = all.First(other => other != owner);
-                owner.AddObservation($"{owner.Name}-for-{first.Name}-p3", $"{first.BaseUrl}/Patient/{first.Name}-p3", $"c-{owner.Name}-for-{first.Name}-p3");
-
-                // Two more ids referenced under every owner's base, like the shared one, so every arm of every list can have
-                // a row naming the same id under another base that the list leaves out.
-                foreach (string id in new[] { "x2", "x3" })
-                {
-                    owner.AddObservation($"{owner.Name}-{id}", $"Patient/{id}", $"c-{owner.Name}-{id}");
-                    owner.AddObservation($"{owner.Name}-own-{id}", $"{owner.BaseUrl}/Patient/{id}", $"c-{owner.Name}-own-{id}");
+                    // Two more, so every owner can witness a four-arm Patient _id list and still hold a Patient it leaves out.
+                    owner.AddPatient($"{owner.Name}-p4", "Fir", "Gil");
+                    owner.AddPatient($"{owner.Name}-p5", "Gum", "Hal");
+                    owner.AddObservation($"{owner.Name}-rel", $"Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-rel");
+                    owner.AddObservation($"{owner.Name}-own", $"{owner.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-own");
                     foreach (WitnessOwner other in all.Where(other => other != owner))
                     {
-                        owner.AddObservation($"{owner.Name}-{other.Name}-{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{other.Name}-{id}");
+                        owner.AddObservation($"{owner.Name}-for-{other.Name}", $"{other.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-for-{other.Name}");
+                    }
+
+                    owner.AddObservation($"{owner.Name}-ctl", $"Patient/{owner.Name}-p2", $"c-{owner.Name}-ctl");
+
+                    // A third own Patient and another Patient of each other owner, so every source has lists of three to verify.
+                    owner.AddObservation($"{owner.Name}-own3", $"Patient/{owner.Name}-p3", $"c-{owner.Name}-own3");
+                    foreach (WitnessOwner other in all.Where(other => other != owner))
+                    {
+                        owner.AddObservation($"{owner.Name}-for-{other.Name}-p2", $"{other.BaseUrl}/Patient/{other.Name}-p2", $"c-{owner.Name}-for-{other.Name}-p2");
+                    }
+
+                    // Three of one other owner's Patients, so a list of three from a single other owner can be verified too.
+                    WitnessOwner first = all.First(other => other != owner);
+                    owner.AddObservation($"{owner.Name}-for-{first.Name}-p3", $"{first.BaseUrl}/Patient/{first.Name}-p3", $"c-{owner.Name}-for-{first.Name}-p3");
+
+                    // Two more ids referenced under every owner's base, like the shared one, so every arm of every list can have
+                    // a row naming the same id under another base that the list leaves out.
+                    foreach (string id in new[] { "x2", "x3" })
+                    {
+                        owner.AddObservation($"{owner.Name}-{id}", $"Patient/{id}", $"c-{owner.Name}-{id}");
+                        owner.AddObservation($"{owner.Name}-own-{id}", $"{owner.BaseUrl}/Patient/{id}", $"c-{owner.Name}-own-{id}");
+                        foreach (WitnessOwner other in all.Where(other => other != owner))
+                        {
+                            owner.AddObservation($"{owner.Name}-{other.Name}-{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{other.Name}-{id}");
+                        }
                     }
                 }
+            }
+            catch (Exception setup)
+            {
+                // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+                RigStart.ReleaseAfterFailedSetup(setup, [.. _extraServers.Values.Reverse(), Logs, Owners, _stop]);
+                throw;
             }
         }
 

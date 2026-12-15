@@ -72,6 +72,25 @@ public sealed class PrototypeReferenceCommitTests
         started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
     }
 
+    /// <summary>An arrangement that throws while the rig is built closes both owners the rig had already opened.</summary>
+    [Fact]
+    public async Task AnArrangementThatThrows_ClosesTheOwnersTheRigOpened()
+    {
+        LoopbackFhirServer[] opened = [];
+
+        await Should.ThrowAsync<InvalidOperationException>(() => LoggedRig.StartAsync(
+            null,
+            CancellationToken.None,
+            arrange: world =>
+            {
+                opened = [world.East.Server, world.West.Server];
+                throw new InvalidOperationException("the arrangement failed");
+            }));
+
+        opened.Length.ShouldBe(2);
+        opened.ShouldAllBe(server => server.IsDisposed);
+    }
+
     /// <summary>A startup cancelled while it waits for the owners disposes what it started before the cancellation propagates.</summary>
     [Fact]
     public async Task ACancelledStartup_DisposesTheRig()
@@ -1086,21 +1105,30 @@ public sealed class PrototypeReferenceCommitTests
 
         private LoggedRig(Action<ReferenceWitnessWorld>? arrange, IReadOnlyDictionary<string, ShardRequestLimits>? limits, bool westFirst)
         {
-            World = new ReferenceWitnessWorld(Owners.East, Owners.West).Seed();
-            arrange?.Invoke(World);
-            Owners.Override = World.Answer;
-            IReadOnlyList<ShardOptions> options = Owners.ShardOptions();
-            ShardRegistry registry = ShardRegistry.Create(westFirst ? [.. options.Reverse()] : options, PrototypeBackendCatalog.Profiles);
-            Router = PrototypeOwners.CreateRouter(
-                registry, Credentials, TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter, limits);
-            _services = new ServiceCollection()
-                .AddSingleton(registry)
-                .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
-                .AddSingleton<TimeProvider>(Clock)
-                .AddLogging(logging => logging.AddProvider(Logs))
-                .AddShardCapabilityRefresh((_, shard) => Router.GetClient(shard))
-                .BuildServiceProvider();
-            Refresher = _services.GetRequiredService<ShardCapabilityRefresher>();
+            try
+            {
+                World = new ReferenceWitnessWorld(Owners.East, Owners.West).Seed();
+                arrange?.Invoke(World);
+                Owners.Override = World.Answer;
+                IReadOnlyList<ShardOptions> options = Owners.ShardOptions();
+                ShardRegistry registry = ShardRegistry.Create(westFirst ? [.. options.Reverse()] : options, PrototypeBackendCatalog.Profiles);
+                Router = PrototypeOwners.CreateRouter(
+                    registry, Credentials, TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192), _meter, limits);
+                _services = new ServiceCollection()
+                    .AddSingleton(registry)
+                    .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
+                    .AddSingleton<TimeProvider>(Clock)
+                    .AddLogging(logging => logging.AddProvider(Logs))
+                    .AddShardCapabilityRefresh((_, shard) => Router.GetClient(shard))
+                    .BuildServiceProvider();
+                Refresher = _services.GetRequiredService<ShardCapabilityRefresher>();
+            }
+            catch (Exception setup)
+            {
+                // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+                RigStart.ReleaseAfterFailedSetup(setup, _services, Router, Logs, Owners, _stop);
+                throw;
+            }
         }
 
         public PrototypeOwners Owners { get; } = new();

@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Search;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Tests.Integration.Authentication;
 using Ignixa.Federation.Tests.Integration.Continuations;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -30,72 +31,65 @@ internal sealed class SearchHost : IDisposable
     {
         Shards = setup.Shards;
         IdentityProvider = setup.IdentityProvider;
-        IDataProtectionProvider protection;
-        if (setup.Protection is { } shared)
+        _ownedRing = setup.Protection is null ? new IsolatedKeyRing() : null;
+        try
         {
-            protection = shared;
-        }
-        else
-        {
-            _ownedRing = new IsolatedKeyRing();
-            protection = _ownedRing.CreateProvider();
-        }
-
-        _root = new WebApplicationFactory<Program>();
-        _factory = _root.WithWebHostBuilder(builder =>
-        {
-            foreach ((string key, string? value) in setup.Settings)
+            IDataProtectionProvider protection = setup.Protection ?? _ownedRing!.CreateProvider();
+            _root = new WebApplicationFactory<Program>();
+            _factory = _root.WithWebHostBuilder(builder =>
             {
-                builder.UseSetting(key, value);
-            }
-
-            builder.ConfigureLogging(logging => logging.ClearProviders());
-            builder.ConfigureTestServices(services =>
-            {
-                services.AddSingleton(protection);
-                services.AddSingleton(TestSpecifications.R4);
-                if (setup.Time is { } time)
+                foreach ((string key, string? value) in setup.Settings)
                 {
-                    services.AddSingleton(time);
+                    builder.UseSetting(key, value);
                 }
 
-                if (setup.Capabilities is { } capabilities)
+                builder.ConfigureLogging(logging => logging.ClearProviders());
+                builder.ConfigureTestServices(services =>
                 {
-                    services.AddSingleton(capabilities);
-                }
-
-                if (setup.RegisterTransport)
-                {
-                    services.AddSingleton<IShardClientFactory>(setup.Shards);
-                }
-
-                if (setup.MaxRequestLineSize is { } maxRequestLine)
-                {
-                    services.Configure<KestrelServerOptions>(options => options.Limits.MaxRequestLineSize = maxRequestLine);
-                }
-
-                services.Configure<JwtBearerOptions>(
-                    FederationCallerAuthentication.SchemeName,
-                    options =>
+                    services.AddSingleton(protection);
+                    services.AddSingleton(TestSpecifications.R4);
+                    if (setup.Time is { } time)
                     {
-                        options.BackchannelHttpHandler = setup.IdentityProvider;
-                        setup.ConfigureJwtBearer?.Invoke(options);
-                    });
-                setup.ConfigureServices?.Invoke(services);
+                        services.AddSingleton(time);
+                    }
+
+                    if (setup.Capabilities is { } capabilities)
+                    {
+                        services.AddSingleton(capabilities);
+                    }
+
+                    if (setup.RegisterTransport)
+                    {
+                        services.AddSingleton<IShardClientFactory>(setup.Shards);
+                    }
+
+                    if (setup.MaxRequestLineSize is { } maxRequestLine)
+                    {
+                        services.Configure<KestrelServerOptions>(options => options.Limits.MaxRequestLineSize = maxRequestLine);
+                    }
+
+                    services.Configure<JwtBearerOptions>(
+                        FederationCallerAuthentication.SchemeName,
+                        options =>
+                        {
+                            options.BackchannelHttpHandler = setup.IdentityProvider;
+                            setup.ConfigureJwtBearer?.Invoke(options);
+                        });
+                    setup.ConfigureServices?.Invoke(services);
+                });
             });
-        });
-        Client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
-        if (setup.WaitForReadiness)
-        {
-            try
+            // Creating the client starts the host, running the test's services; that and readiness can fail.
+            Client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            if (setup.WaitForReadiness)
             {
                 WaitForReadinessAsync().GetAwaiter().GetResult();
             }
-            catch
-            {
-                Dispose();
-                throw;
-            }
+        }
+        catch (Exception startup)
+        {
+            // No caller holds a host whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(startup, Client, _factory, _root, _ownedRing);
+            throw;
         }
     }
 

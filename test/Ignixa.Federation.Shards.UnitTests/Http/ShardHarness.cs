@@ -3,6 +3,7 @@ using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 
 namespace Ignixa.Federation.Shards.UnitTests.Http;
 
@@ -33,21 +34,30 @@ internal sealed class ShardHarness : IAsyncDisposable
         _maxResponseBytes = maxResponseBytes;
         _limits = limits;
         Server = new LoopbackFhirServer();
-        var options = new ShardOptions
+        try
         {
-            Id = id,
-            Alias = ShardAlias,
-            BaseUrl = basePath is null ? Server.BaseUrl : Server.Origin + basePath,
-            Profile = profile.Name,
-            Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.synthetic.example" },
-        };
-        options.LinkBaseAliases.Add(AliasBase);
-        Registry = ShardRegistry.Create([options], [Repost, Follow, GetOnly]);
-        Shard = Registry.Shards.Single();
-        Resilience = new ShardResilience(Shard, clock);
-        Client = trustLoopback
-            ? new HttpShardClient(Shard, Credentials, callTimeout, maxResponseBytes, limits, Meter, Resilience, LoopbackCertificate.Trust, deadlineClock)
-            : new HttpShardClient(Shard, Credentials, callTimeout, maxResponseBytes, limits, Meter, Resilience);
+            var options = new ShardOptions
+            {
+                Id = id,
+                Alias = ShardAlias,
+                BaseUrl = basePath is null ? Server.BaseUrl : Server.Origin + basePath,
+                Profile = profile.Name,
+                Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.synthetic.example" },
+            };
+            options.LinkBaseAliases.Add(AliasBase);
+            Registry = ShardRegistry.Create([options], [Repost, Follow, GetOnly]);
+            Shard = Registry.Shards.Single();
+            Resilience = new ShardResilience(Shard, clock);
+            Client = trustLoopback
+                ? new HttpShardClient(Shard, Credentials, callTimeout, maxResponseBytes, limits, Meter, Resilience, LoopbackCertificate.Trust, deadlineClock)
+                : new HttpShardClient(Shard, Credentials, callTimeout, maxResponseBytes, limits, Meter, Resilience);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a harness whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, Server);
+            throw;
+        }
     }
 
     public LoopbackFhirServer Server { get; }
