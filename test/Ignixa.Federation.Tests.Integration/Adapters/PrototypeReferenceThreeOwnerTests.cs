@@ -53,7 +53,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         };
         ShardOptions[] options = northFirst ? [northOptions, .. eastWest] : [.. eastWest, northOptions];
         ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
-        using MultiShardHttpClient router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
+        using MultiShardHttpClient router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), AdapterRig.Patience, 1L << 20, new ShardRequestLimits(8192, 8192));
         using var logs = new CapturedLogs();
         await using ServiceProvider services = new ServiceCollection()
             .AddSingleton(registry)
@@ -81,7 +81,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         finally
         {
             await stop.CancelAsync();
-            await run.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            await run.WaitAsync(AdapterRig.Patience, TestContext.Current.CancellationToken);
         }
     }
 
@@ -679,7 +679,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
             }
 
             ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
-            rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
+            rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), AdapterRig.Patience, 1L << 20, new ShardRequestLimits(8192, 8192));
             rig._services = new ServiceCollection()
                 .AddSingleton(registry)
                 .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
@@ -704,7 +704,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 await _stop.CancelAsync();
                 if (_run is not null)
                 {
-                    await _run.WaitAsync(TimeSpan.FromSeconds(10));
+                    await _run.WaitAsync(AdapterRig.Patience);
                 }
             }
             finally

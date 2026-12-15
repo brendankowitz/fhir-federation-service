@@ -90,13 +90,31 @@ internal sealed class AdapterRig : IAsyncDisposable
     public ShardSearchRequest Search(int owner = 0) =>
         new(Registry.Shards[owner].Id, Patient, [], 1, ShardSearchMethod.Get);
 
+    /// <summary>
+    /// How long a rig waits, on the real clock, for something that a healthy run reaches in well under a second over loopback:
+    /// a condition, the refresher loop's shutdown, or one owner exchange. It bounds only a run that is already failing, so it
+    /// is set far above any loaded runner's worst case; a passing run never waits for it.
+    /// </summary>
+    public static readonly TimeSpan Patience = TimeSpan.FromMinutes(2);
+
+    /// <summary>Polls <paramref name="ready"/> until it holds, failing with a <see cref="TimeoutException"/> after <see cref="Patience"/>.</summary>
+    /// <exception cref="TimeoutException">The condition did not hold within <see cref="Patience"/>.</exception>
+    /// <exception cref="OperationCanceledException">The test was cancelled.</exception>
     public static async Task UntilAsync(Func<bool> ready)
     {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(10));
-        while (!ready())
+        CancellationToken test = TestContext.Current.CancellationToken;
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(test);
+        guard.CancelAfter(Patience);
+        try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(10), guard.Token);
+            while (!ready())
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(10), guard.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!test.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The rig's condition did not hold within {Patience}.");
         }
     }
 
@@ -107,7 +125,7 @@ internal sealed class AdapterRig : IAsyncDisposable
             await _stop.CancelAsync();
             if (_refresh is not null)
             {
-                await _refresh.WaitAsync(TimeSpan.FromSeconds(10));
+                await _refresh.WaitAsync(Patience);
             }
         }
         finally
