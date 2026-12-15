@@ -1,0 +1,202 @@
+# Builds the gateway image from deploy/Dockerfile. Pull requests get a dry run: the same version, tags, labels,
+# provenance and SBOM as a release, written to a local OCI archive, never pushed. Publishing happens only from a v*
+# tag, pushed or re-run by manual dispatch, whose version equals the one Directory.Build.props builds.
+name: Release image
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, without the v (for example 1.0.0). Run from the tag v<version>.
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - 'src/**'
+      - 'Directory.Build.props'
+      - 'Directory.Packages.props'
+      - 'global.json'
+      - 'nuget.config'
+      - '.github/workflows/release-image.yml'
+
+permissions: {}
+
+concurrency:
+  group: release-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/brendankowitz/fhir-federation-service
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.props.outputs.version }}
+      prerelease: ${{ steps.props.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Dockerfile re-checks this against msbuild's own evaluation, so a misreading here fails the build.
+      - name: Read the version Directory.Build.props builds
+        id: props
+        run: |
+          python3 - <<'PY'
+          import os, re, xml.etree.ElementTree as ElementTree
+          root = ElementTree.parse('Directory.Build.props').getroot()
+          def single(name):
+              values = [element.text.strip() for element in root.iter(name) if element.text and element.text.strip()]
+              if len(values) > 1:
+                  raise SystemExit(f'::error::{name} is set {len(values)} times in Directory.Build.props')
+              return values[0] if values else ''
+          if single('Version'):
+              raise SystemExit('::error::Directory.Build.props sets Version; set VersionPrefix (and VersionSuffix) instead')
+          prefix, suffix = single('VersionPrefix'), single('VersionSuffix')
+          if not re.fullmatch(r'\d+\.\d+\.\d+', prefix) or not re.fullmatch(r'([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?', suffix):
+              raise SystemExit(f'::error::Directory.Build.props builds no semantic version (VersionPrefix {prefix!r}, VersionSuffix {suffix!r})')
+          version = f'{prefix}-{suffix}' if suffix else prefix
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'version={version}\nprerelease={str(bool(suffix)).lower()}\n')
+          print(f'Directory.Build.props builds {version}')
+          PY
+
+  dry-run:
+    if: github.event_name == 'pull_request'
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image tags and labels a release of this version would get
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.prerelease == 'false' }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build without pushing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          build-args: RELEASE_VERSION=${{ needs.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/image.oci.tar
+
+      - name: Summarise
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Release image dry run (not pushed)"
+            echo "Version: \`$VERSION\`"
+            echo "Tags a release would push:"
+            echo "$TAGS" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # A release is always a tag's commit: a dispatch re-runs a tag, it never publishes a branch.
+      - name: Refuse a ref or version that does not match Directory.Build.props
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          REQUESTED: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          if [ "$GITHUB_REF" != "refs/tags/v$VERSION" ]; then
+            echo "::error::Directory.Build.props builds $VERSION, so only the tag v$VERSION may publish it; this run is on $GITHUB_REF."
+            exit 1
+          fi
+          if [ "$EVENT" = workflow_dispatch ] && [ "$REQUESTED" != "$VERSION" ]; then
+            echo "::error::Requested version '$REQUESTED' is not the $VERSION that Directory.Build.props builds at v$VERSION."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.prerelease == 'false' }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          build-args: RELEASE_VERSION=${{ needs.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          push: true
+
+      - name: Summarise
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Published ${IMAGE}@${DIGEST}"
+            echo "Version: \`$VERSION\`"
+            echo "$TAGS" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"

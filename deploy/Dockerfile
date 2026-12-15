@@ -15,6 +15,16 @@ COPY src/ src/
 RUN dotnet publish src/Ignixa.Federation.Api/Ignixa.Federation.Api.csproj \
     -c Release --no-restore -o /app/publish /p:UseAppHost=false
 
+# A release build passes the version it publishes (the release image workflow does, and labels the image with it). The
+# build fails unless the published host is that version, the one Directory.Build.props sets, so tag, label and binaries
+# agree. Not named VERSION: a build arg is an environment variable in RUN, and MSBuild reads that one as its Version.
+ARG RELEASE_VERSION
+RUN if [ -n "$RELEASE_VERSION" ] \
+      && ! grep -qF "\"Ignixa.Federation.Api/$RELEASE_VERSION\"" /app/publish/Ignixa.Federation.Api.deps.json; then \
+      echo "RELEASE_VERSION=$RELEASE_VERSION, but the published host is $(grep -o '"Ignixa.Federation.Api/[^"]*"' /app/publish/Ignixa.Federation.Api.deps.json | head -n 1)" >&2; \
+      exit 1; \
+    fi
+
 FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 LABEL org.opencontainers.image.title="ignixa-federation" \
       org.opencontainers.image.description="Read-only FHIR R4 search federation gateway over multiple FHIR servers" \
