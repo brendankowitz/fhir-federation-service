@@ -192,9 +192,11 @@ production deployment: a real one needs real caller authentication and working s
 ## Follow included and chained results
 
 Searching by name needs no reference between resources. Two searches do: asking for the Observations that point at the
-matching patients, and asking for Observations whose subject is a matching patient. The reference-only view, which is what
-the stock profile serves until token arity is certified, admits exactly these two reference paths, and only for
-`Observation.subject` pointing at a `Patient`. (The
+matching patients, and asking for Observations whose subject is a matching patient. The reference-only view admits exactly
+these two reference paths, and only for `Observation.subject` pointing at a `Patient`. The stock host serves it only
+after reference certification succeeds; without reference candidates and witnesses it keeps the Patient-only view. The
+observed native run kept the reference-only view because the typed-include precondition for token arity was not met.
+(The
 [sample README](../../samples/Ignixa.Federation.SampleClient/README.md) also lists single-value Observation `_id` and
 `code` search under the same witness condition; this guide does not cover it.) This section shows each path, then
 what it cannot do. For the support rules, see [Search support](../site/status.md).

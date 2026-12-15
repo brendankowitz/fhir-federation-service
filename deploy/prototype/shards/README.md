@@ -178,8 +178,13 @@ matching rows for these requests, each case tried as written:
 - Patient `_id=dup,ref-a,ref-b` and Observation `_id=obs-dup,ref-a-rel,ref-b-rel`, three values each, with `,` only.
 - Patient `_id` with five values, `dup,ref-a,ref-b,tok-pat-east,tok-pat-west`, with `,` only; each shard returned the
   four of them it stores.
-- `Observation?_id=…&_include=Observation:subject:Patient` (typed) and `…&_include=Observation:subject` (untyped), two
-  separate probes; each shard returned the matching Observations and the Patients they point to on that shard.
+- `Observation?_id=tok-e-1,tok-w-1,obs-dup-xref&_include=Observation:subject:Patient` (typed) and the same `_id` with
+  `_include=Observation:subject` (untyped), two separate probes with identical results on each shard. East returned
+  `Observation/tok-e-1` and `Patient/tok-pat-east`. West returned `Observation/obs-dup-xref`, `Observation/tok-w-1`,
+  `Patient/dup` and `Patient/tok-pat-west`. West's `obs-dup-xref` is the cross-owner row: its committed seed
+  (`collision/west.json`) names east's `Patient/dup`, yet the `Patient/dup` west returned is its own. A third typed probe,
+  `_id=obs-dup-xref,ref-dup-west`, returned `Observation/obs-dup-xref` and west's `Patient/dup` from west, and only
+  `Observation/ref-dup-west`, with no Patient include, from east.
 - `Patient?_has:Observation:subject:code=` with `tok-amber`, and with `tok-amber,tok-basalt`.
 
 These are shard-local results. They show that the engines answer those requests, not that the gateway resolves
