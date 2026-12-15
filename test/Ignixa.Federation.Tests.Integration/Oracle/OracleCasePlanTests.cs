@@ -18,8 +18,8 @@ public sealed class OracleCasePlanTests
     public static TheoryData<string, int, int, int, int> TodaysCounts => new()
     {
         // scenario, compared, refused, passthrough equivalences, negative controls
-        { "unique-id-colocated", 1, 5, 1, 0 },
-        { "unique-id-cross-shard", 1, 5, 1, 1 },
+        { "unique-id-colocated", 0, 6, 1, 0 },
+        { "unique-id-cross-shard", 0, 6, 1, 1 },
         { "collision", 1, 5, 0, 0 },
         { "reference", 7, 7, 0, 0 },
     };
@@ -60,11 +60,35 @@ public sealed class OracleCasePlanTests
     }
 
     [Fact]
-    public void AV1BShapedSupplement_TurnsTokenListsIncludeAndHasIntoPositiveComparisons()
+    public void AColdHost_RefusesEveryGatewayCaseAsTransient_ButStillRunsTheNativeControls()
+    {
+        IReadOnlyList<OracleCase> plan = Plan(OracleScenario.UniqueIdCrossShard);
+
+        plan.Where(c => c.Kind == OracleCaseKind.Refused).ShouldAllBe(c => c.Status == 503 && c.IssueCode == "transient");
+        plan.Where(c => c.Kind != OracleCaseKind.Refused).Select(c => c.Id).ShouldBe(
+            ["chain.cross-shard.passthrough-control.emulated", "chain.cross-shard.passthrough-control.vs-distributed"]);
+    }
+
+    [Fact]
+    public void AV1BShapedSupplement_WithTheSwitchOff_KeepsTheReferenceViewAndItsExactRefusals()
     {
         OracleSeedSet seeds = ExpectedAdmissionTests.WithSupplement(ExpectedAdmissionTests.TokenSupplement("east"), ExpectedAdmissionTests.TokenSupplement("west"));
 
-        IReadOnlyList<OracleCase> plan = OracleCasePlan.For(OracleScenario.Reference, seeds, ExpectedAdmission.Derive(seeds), Bases);
+        IReadOnlyList<OracleCase> plan = OracleCasePlan.For(
+            OracleScenario.Reference, seeds, ExpectedAdmission.ForDeployment(seeds, PinnedImageCapabilities.DeploymentQualifies(productAcceptsUntyped: false)), Bases);
+
+        plan.Where(c => c.Kind == OracleCaseKind.Refused).Select(c => c.Id).ShouldBe(
+            ["ref.include", "ref.token.2", "ref.token.3", "ref.token.4", "ref.patient.ids.3", "ref.has", "ref.chain.passthrough"], ignoreOrder: true);
+        plan.Where(c => c.Kind == OracleCaseKind.Refused).ShouldAllBe(c => c.Status == 400 && c.IssueCode == "not-supported");
+    }
+
+    [Fact]
+    public void AV1BShapedSupplement_WithTheSwitchOn_TurnsTokenListsIncludeAndHasIntoPositiveComparisons()
+    {
+        OracleSeedSet seeds = ExpectedAdmissionTests.WithSupplement(ExpectedAdmissionTests.TokenSupplement("east"), ExpectedAdmissionTests.TokenSupplement("west"));
+
+        IReadOnlyList<OracleCase> plan = OracleCasePlan.For(
+            OracleScenario.Reference, seeds, ExpectedAdmission.ForDeployment(seeds, PinnedImageCapabilities.DeploymentQualifies(productAcceptsUntyped: true)), Bases);
 
         Ids(plan, OracleCaseKind.Compared).ShouldBe(
         [
@@ -120,7 +144,7 @@ public sealed class OracleCasePlanTests
     {
         OracleSeedSet supplemented = ExpectedAdmissionTests.WithSupplement(ExpectedAdmissionTests.TokenSupplement("east"), ExpectedAdmissionTests.TokenSupplement("west"));
         IEnumerable<OracleCase> compared = OracleScenario.All.SelectMany(Plan)
-            .Concat(OracleCasePlan.For(OracleScenario.Reference, supplemented, ExpectedAdmission.Derive(supplemented), Bases))
+            .Concat(OracleCasePlan.For(OracleScenario.Reference, supplemented, ExpectedAdmission.ForDeployment(supplemented, includeDeclarationsQualify: true), Bases))
             .Where(c => c.Kind is OracleCaseKind.Compared or OracleCaseKind.PassthroughEquivalence);
 
         foreach (OracleCase c in compared)
@@ -134,7 +158,7 @@ public sealed class OracleCasePlanTests
     private static IReadOnlyList<OracleCase> Plan(OracleScenario scenario)
     {
         OracleSeedSet seeds = scenario.LoadSeeds();
-        return OracleCasePlan.For(scenario, seeds, ExpectedAdmission.Derive(seeds), Bases);
+        return OracleCasePlan.For(scenario, seeds, ExpectedAdmission.ForDeployment(seeds, PinnedImageCapabilities.DeploymentQualifies()), Bases);
     }
 
     private static OracleCase Case(IReadOnlyList<OracleCase> plan, string id) => plan.Single(c => c.Id == id);

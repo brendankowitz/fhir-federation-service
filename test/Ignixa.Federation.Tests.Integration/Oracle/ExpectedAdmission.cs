@@ -6,6 +6,9 @@ namespace Ignixa.Federation.Tests.Integration.Oracle;
 /// <summary>The view the stock prototype catalog admits over a deployment.</summary>
 internal enum OracleAdmission
 {
+    /// <summary>Nothing: the catalog admits no view and the host never becomes ready.</summary>
+    Cold,
+
     /// <summary>Patient <c>_id</c>, <c>given</c> and <c>name</c> only: no complete reference witness set.</summary>
     PatientOnly,
 
@@ -41,12 +44,30 @@ internal static partial class ExpectedAdmission
     // Exhaustive arm selection is exact but combinatorial; the committed corpora are far below this.
     private const int MaxArmCandidates = 48;
 
+    /// <summary>
+    /// The view a deployment of these seeds admits: <see cref="Derive"/>, except that token certification also needs every
+    /// owner's include declaration to qualify (<see cref="PinnedImageCapabilities"/>); without that the reference view stays.
+    /// </summary>
+    public static AdmissionVerdict ForDeployment(OracleSeedSet seeds, bool includeDeclarationsQualify)
+    {
+        AdmissionVerdict verdict = Derive(seeds);
+        return verdict.State == OracleAdmission.TokenCertified && !includeDeclarationsQualify
+            ? verdict with { State = OracleAdmission.Reference, Reason = "include-declaration" }
+            : verdict;
+    }
+
     public static AdmissionVerdict Derive(OracleSeedSet seeds)
     {
         Owner[] owners = [.. OracleSeedGrammar.Placeholders.Keys.Select(name => new Owner(name, seeds.Owners.GetValueOrDefault(name) ?? []))];
         if (owners.Any(owner => owner.Patients.Count > InventoryBound || owner.Observations.Count > InventoryBound))
         {
             throw new NotSupportedException($"An owner holds more than {InventoryBound} rows of a type; truncated inventories are not modelled.");
+        }
+
+        // The sorted-replay probe redeems the cursor its first one-row page carries; an owner with one Patient has none to give.
+        if (owners.Any(owner => owner.Patients.Count < 2))
+        {
+            return new AdmissionVerdict(OracleAdmission.Cold, "patient-replay", null);
         }
 
         if (Reference(owners) is not { } witness)

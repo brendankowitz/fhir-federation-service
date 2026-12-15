@@ -10,12 +10,24 @@ namespace Ignixa.Federation.Tests.Integration.Oracle;
 /// </summary>
 public sealed class ExpectedAdmissionTests
 {
+    /// <summary>
+    /// Every owner of the unique-id placements holds one Patient, so the replay probe's sorted first page carries no cursor
+    /// to redeem: the catalog admits nothing and the host stays cold.
+    /// </summary>
     [Fact]
-    public void TheUniqueIdPlacements_ShareNoPatientId_SoOnlyThePatientViewIsAdmitted()
+    public void TheUniqueIdPlacements_HoldOnePatientPerOwner_SoTheHostStaysCold()
     {
-        ExpectedAdmission.Derive(OracleScenario.UniqueIdColocated.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "shared-patient", null));
-        ExpectedAdmission.Derive(OracleScenario.UniqueIdCrossShard.LoadSeeds()).State.ShouldBe(OracleAdmission.PatientOnly);
+        ExpectedAdmission.Derive(OracleScenario.UniqueIdColocated.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.Cold, "patient-replay", null));
+        ExpectedAdmission.Derive(OracleScenario.UniqueIdCrossShard.LoadSeeds()).State.ShouldBe(OracleAdmission.Cold);
     }
+
+    [Fact]
+    public void TwoOwnersWithTwoPatientsAndNoSharedId_AdmitThePatientView() =>
+        ExpectedAdmission.Derive(OracleSeedSet.FromJson(new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["east"] = ["""[{"resourceType": "Patient", "id": "a", "name": [{"family": "Ash"}]}, {"resourceType": "Patient", "id": "b", "name": [{"family": "Box"}]}]"""],
+            ["west"] = ["""[{"resourceType": "Patient", "id": "c", "name": [{"family": "Cox"}]}, {"resourceType": "Patient", "id": "d", "name": [{"family": "Dew"}]}]"""],
+        })).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "shared-patient", null));
 
     [Fact]
     public void TheCollisionCorpusAlone_LacksTheAbsoluteSpellings_SoOnlyThePatientViewIsAdmitted() =>
@@ -38,6 +50,18 @@ public sealed class ExpectedAdmissionTests
 
         verdict.ShouldBe(new AdmissionVerdict(OracleAdmission.TokenCertified, "certified", "dup"));
     }
+
+    /// <summary>Token certification also needs every owner's include declaration to qualify; the seeds alone are not enough.</summary>
+    [Theory]
+    [InlineData(true, nameof(OracleAdmission.TokenCertified), "certified")]
+    [InlineData(false, nameof(OracleAdmission.Reference), "include-declaration")]
+    public void ADeploymentCertifiesTokenArity_OnlyWhenItsIncludeDeclarationsQualify(bool qualify, string state, string reason) =>
+        ExpectedAdmission.ForDeployment(WithSupplement(TokenSupplement("east"), TokenSupplement("west")), qualify)
+            .ShouldBe(new AdmissionVerdict(Enum.Parse<OracleAdmission>(state), reason, "dup"));
+
+    [Fact]
+    public void QualifyingDeclarations_DoNotCertifySeedsThatLackTokenWitnesses() =>
+        ExpectedAdmission.ForDeployment(OracleScenario.Reference.LoadSeeds(), includeDeclarationsQualify: true).State.ShouldBe(OracleAdmission.Reference);
 
     [Fact]
     public void ASupplementWithOnlyTwoTokenCodesOnOneOwner_KeepsTheReferenceView()

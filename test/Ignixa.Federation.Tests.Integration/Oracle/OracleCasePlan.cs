@@ -19,6 +19,7 @@ internal enum OracleCaseKind
 
 /// <param name="PassthroughHost">Sent to the host that lists <c>Observation.subject:Patient</c> as a Passthrough path.</param>
 /// <param name="IssueCode">The OperationOutcome issue code a refusal carries.</param>
+/// <param name="Status">The HTTP status the gateway answers: 400 or 503 for a refusal, 200 otherwise.</param>
 /// <param name="Bound">The expectation the pages are compared with; null for a refusal.</param>
 /// <param name="ExpectedFailures">For a negative control, exactly the comparator failures it must produce.</param>
 internal sealed record OracleCase(
@@ -27,6 +28,7 @@ internal sealed record OracleCase(
     OracleCaseKind Kind,
     bool PassthroughHost,
     string? IssueCode,
+    int Status,
     BoundCase? Bound,
     IReadOnlyList<string> ExpectedFailures);
 
@@ -39,6 +41,7 @@ internal static class OracleCasePlan
 {
     public const string NotSupported = "not-supported";
     public const string TooCostly = "too-costly";
+    public const string Transient = "transient";
 
     // The certified token arity, and the witness bound a distributed chain, a reverse include page and a distributed _has
     // keep to; beyond it they are refused only after sending, so no case is planned beyond it.
@@ -73,7 +76,7 @@ internal static class OracleCasePlan
 
             // The gateway refuses Passthrough on this catalog, so the shards run the chain themselves and the merged
             // result stands in for a Passthrough federation.
-            cases.Add(new OracleCase($"{c.Id}.emulated", c.Query, OracleCaseKind.PassthroughEquivalence, false, null, c, []));
+            cases.Add(new OracleCase($"{c.Id}.emulated", c.Query, OracleCaseKind.PassthroughEquivalence, false, null, 200, c, []));
             if (c.IsNegativeControl)
             {
                 BoundCase distributed = bound.Single(other => other.Query == c.Query && other.ChainMode == "Distributed");
@@ -83,6 +86,7 @@ internal static class OracleCasePlan
                     OracleCaseKind.NegativeControl,
                     false,
                     null,
+                    200,
                     distributed,
                     [.. c.MissedVsOracle.Select(missed => $"[{distributed.Id}] federation: missing match {missed} (returned 0, expected 1)")]));
             }
@@ -137,6 +141,12 @@ internal static class OracleCasePlan
     // The refusal a search gets on the stock catalog in the given admission, or null when it is admitted.
     private static string? Refusal(SeedQuery query, OracleAdmission state, bool passthroughHost)
     {
+        // A host that admitted nothing answers every search 503 before planning.
+        if (state == OracleAdmission.Cold)
+        {
+            return Transient;
+        }
+
         if (passthroughHost && query.Chained)
         {
             return NotSupported;
@@ -182,11 +192,11 @@ internal static class OracleCasePlan
             SeedQuery parsed = SeedQuery.Parse(query);
             if (Refusal(parsed, state, passthroughHost) is { } code)
             {
-                return new OracleCase(id, query, OracleCaseKind.Refused, passthroughHost, code, null, []);
+                return new OracleCase(id, query, OracleCaseKind.Refused, passthroughHost, code, code == Transient ? 503 : 400, null, []);
             }
 
             KeepWithinWitnessBound(id, parsed);
-            return new OracleCase(id, query, OracleCaseKind.Compared, passthroughHost, null, bound, []);
+            return new OracleCase(id, query, OracleCaseKind.Compared, passthroughHost, null, 200, bound, []);
         }
 
         /// <summary>An expectation over owning fullUrls, worked out by the resolver from the seeds.</summary>
