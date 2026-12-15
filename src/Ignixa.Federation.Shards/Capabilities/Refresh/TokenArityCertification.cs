@@ -18,7 +18,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </summary>
 /// <remarks>
 /// <para><b>Precedence.</b> As the reference stage's, on the same budget, deadline and inventories, which are complete by now.
-/// Without the typed include, or the untyped one that covers it (<see cref="ReferencePathTerms.DeclaresTypedInclude"/>),
+/// Without the typed include, or the untyped one that covers it (<see cref="ReferencePathTerms.QualifiesForTypedInclude"/>),
 /// declared on every shard there is no candidate; without a complete token witness set
 /// (<see cref="TokenListRule"/>) on every owner for every parameter in <see cref="TokenParameter.All"/>, and a reverse-chain
 /// terminal for every reference witness, the witnesses are missing; once the deadline has passed before they are all found,
@@ -60,7 +60,7 @@ internal sealed class TokenArityCertification(
     /// </returns>
     public async Task<ReferenceCertificationOutcome> RunAsync(ReferenceCertificationOutcome.Certified reference, ReferenceWitnessSet witnesses)
     {
-        if (!Shards.All(DeclaresTheInclude))
+        if (!Shards.All(QualifiesForTheInclude))
         {
             // Settled like discovery: the caller's cancellation first, then a passed deadline is the budget bound.
             ShardDescriptor first = Shards[0];
@@ -121,8 +121,8 @@ internal sealed class TokenArityCertification(
     }
 
     // Whether the shard explicitly declares the typed include or the untyped one that covers it.
-    private bool DeclaresTheInclude(ShardDescriptor shard) =>
-        start.Shards[shard.Id].Evidence!.SearchableResources[ObservationType].Includes.Any(include => DeclaresTypedInclude(include.Value));
+    private bool QualifiesForTheInclude(ShardDescriptor shard) =>
+        start.Shards[shard.Id].Evidence!.SearchableResources[ObservationType].Includes.Any(include => QualifiesForTypedInclude(include.Value));
 
     /// <summary>
     /// Every owner's token witnesses and every reference witness's reverse-chain terminal, from the complete inventories and

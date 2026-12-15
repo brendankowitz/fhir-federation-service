@@ -29,7 +29,7 @@ internal sealed record ProjectedResource(
     /// <summary>
     /// The <c>searchInclude</c> values one shard's advertisement contributes, in advertised order and each once. When this
     /// projection names <see cref="ReferencePathTerms.IncludeTyped"/>, a declaration that qualifies for it
-    /// (<see cref="ReferencePathTerms.DeclaresTypedInclude"/>) contributes that typed value and never itself (design spec
+    /// (<see cref="ReferencePathTerms.QualifiesForTypedInclude"/>) contributes that typed value and never itself (design spec
     /// §9.1); every other value is kept only when named exactly.
     /// </summary>
     /// <param name="advertised">The shard's advertised <c>searchInclude</c> values for <see cref="Type"/>.</param>
@@ -37,7 +37,7 @@ internal sealed record ProjectedResource(
     {
         bool typed = Includes.Contains(ReferencePathTerms.IncludeTyped);
         return advertised
-            .Select(value => typed && ReferencePathTerms.DeclaresTypedInclude(value) ? ReferencePathTerms.IncludeTyped : value)
+            .Select(value => typed && ReferencePathTerms.QualifiesForTypedInclude(value) ? ReferencePathTerms.IncludeTyped : value)
             .Where(Includes.Contains)
             .Distinct(StringComparer.Ordinal);
     }

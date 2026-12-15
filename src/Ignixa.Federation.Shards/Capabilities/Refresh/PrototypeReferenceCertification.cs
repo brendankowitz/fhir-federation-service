@@ -40,7 +40,7 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// bound.</para>
 /// <para><b>Token stage.</b> Only a certified reference view goes on to it, with the same precedence, budget, deadline and
 /// (by then complete) inventories: a shard declaring neither the typed include nor the untyped one that covers it
-/// (<see cref="ReferencePathTerms.DeclaresTypedInclude"/>), missing token witnesses or the deadline
+/// (<see cref="ReferencePathTerms.QualifiesForTypedInclude"/>), missing token witnesses or the deadline
 /// passing before they are found keep the reference view, saying why in
 /// <see cref="ReferenceCertificationOutcome.Certified.Narrowed"/>; once they are all found every token, include and
 /// reverse-chain probe must pass or the run is refused.</para>

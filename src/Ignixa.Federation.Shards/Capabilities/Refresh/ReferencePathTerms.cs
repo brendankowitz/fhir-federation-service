@@ -34,13 +34,14 @@ internal static class ReferencePathTerms
     public static readonly FrozenSet<ResourceType> Readable = FrozenSet.Create(PatientType, ObservationType);
 
     /// <summary>
-    /// Whether one shard's Observation <c>searchInclude</c> value declares the include the full view publishes (design spec
-    /// §9.1): <see cref="IncludeTyped"/> itself, or the explicit <see cref="IncludeUntyped"/>, which covers every subject
-    /// target and so the certified Patient one. The comparison is ordinal; wildcards, which the reader never keeps, another
-    /// path or target, and another case do not qualify. Only the typed value is ever published, and a client's untyped include
-    /// stays refused, because subject is polymorphic and Patient is the only target the full view certifies.
+    /// Whether one shard's Observation <c>searchInclude</c> value qualifies it for the include the full view publishes (design
+    /// spec §9.1): <see cref="IncludeTyped"/> itself, or the explicit <see cref="IncludeUntyped"/>, which does not name the
+    /// Patient target but covers every subject target and so the certified Patient one. The comparison is ordinal; wildcards,
+    /// which the reader never keeps, another path or target, and another case do not qualify. Only the typed value is ever
+    /// published, and a client's untyped include stays refused, because subject is polymorphic and Patient is the only target
+    /// the full view certifies.
     /// </summary>
-    public static bool DeclaresTypedInclude(string declaration) => declaration is IncludeTyped or IncludeUntyped;
+    public static bool QualifiesForTypedInclude(string declaration) => declaration is IncludeTyped or IncludeUntyped;
 
     // FHIR-escapes one search value, so its own , | $ \ are not read as search syntax.
     public static string Escape(string value) =>
