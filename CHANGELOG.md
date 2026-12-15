@@ -47,7 +47,7 @@ has proved it can answer it.
 - **Sample client** for federated search, with a developer guide and collision walkthrough (#8, #11).
 - **Differential testing.**
   - Oracle fixtures and an observed-page comparator (#5, #7).
-  - Native reference and token seeds with receipts (#60, #61, #66).
+  - Native reference and token seeds with receipts (#60, #66).
   - A CI differential oracle that runs the stock gateway against real Microsoft FHIR Server and Ignixa containers
     (#65).
   - Hardened timing-sensitive tests and rig teardown (#63).
@@ -57,7 +57,8 @@ has proved it can answer it.
   - The documentation site (#21, #23, #30).
   - Measured all-shard search success and latency (#43).
   - Paging drain guidance (#46).
-  - Sample client wording (#34).
+  - Sample client wording (#34), and a client guide walkthrough of included and chained results on two native owners
+    (#61).
 - **Release.** A release image workflow that builds `ghcr.io/brendankowitz/fhir-federation-service` on pull requests
   and publishes it, with provenance and an SBOM, only from a `v*` tag or a manual dispatch whose version matches
   `Directory.Build.props`.
