@@ -135,6 +135,23 @@ public sealed class ExpectedAdmissionTests
         ExpectedAdmission.Derive(seeds).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "discriminating-name", null));
     }
 
+    /// <summary>
+    /// A supplement Observation that loses its <c>tok-</c> prefix while a baseline Observation gains one keeps the count of
+    /// prefixed resources at ten; stripping must still refuse, so the base corpus never silently loses a baseline row.
+    /// </summary>
+    [Fact]
+    public void StrippingTheTokenSupplement_RefusesASubstitutedId_EvenWhenTheCountIsUnchanged()
+    {
+        OracleSeedSet seeds = OracleScenario.Reference.LoadSeeds();
+        Rename(seeds, "east", "tok-e-2", "obs-e-2");
+        Rename(seeds, "east", "ref-a-rel", "tok-a-rel");
+        OracleSeedSet substituted = OracleSeedSet.FromJson(seeds.Owners.ToDictionary(
+            pair => pair.Key, pair => (IReadOnlyList<string>)[Document(pair.Value.Select(r => r.Body))]));
+        substituted.Owners.Values.SelectMany(resources => resources).Count(r => r.Id.StartsWith("tok-", StringComparison.Ordinal)).ShouldBe(10);
+
+        Should.Throw<ShouldAssertException>(() => WithoutTokenSupplement(substituted));
+    }
+
     [Fact]
     public void AnInventoryAboveTheProbeBound_IsNotModelled()
     {
@@ -175,11 +192,20 @@ public sealed class ExpectedAdmissionTests
             pair => (IReadOnlyList<string>)[Document(pair.Value.Select(r => r.Body)), pair.Key == "east" ? east : west]));
 
     /// <summary>The native corpora as they were before v1-B: the committed seeds without the <c>tok-</c> resources.</summary>
-    internal static OracleSeedSet WithoutTokenSupplement()
+    internal static OracleSeedSet WithoutTokenSupplement() => WithoutTokenSupplement(OracleScenario.Reference.LoadSeeds());
+
+    // v1-B's committed supplement, exactly: the tok- resources must be these and only these, so a renamed supplement row
+    // or a baseline row gaining the prefix fails here instead of silently changing the base corpus.
+    private static readonly string[] TokenSupplementResources =
+    [
+        "east Patient/tok-pat-east", "east Observation/tok-e-1", "east Observation/tok-e-2", "east Observation/tok-e-3", "east Observation/tok-e-4",
+        "west Patient/tok-pat-west", "west Observation/tok-w-1", "west Observation/tok-w-2", "west Observation/tok-w-3", "west Observation/tok-w-4",
+    ];
+
+    private static OracleSeedSet WithoutTokenSupplement(OracleSeedSet seeds)
     {
-        OracleSeedSet seeds = OracleScenario.Reference.LoadSeeds();
-        seeds.Owners.Values.SelectMany(resources => resources).Count(r => r.Id.StartsWith("tok-", StringComparison.Ordinal))
-            .ShouldBe(10, "v1-B's supplement: a Patient and four token Observations per owner");
+        seeds.Owners.SelectMany(pair => pair.Value.Where(r => r.Id.StartsWith("tok-", StringComparison.Ordinal)).Select(r => $"{pair.Key} {r.Type}/{r.Id}"))
+            .ShouldBe(TokenSupplementResources, ignoreOrder: true, "v1-B's supplement: a Patient and four token Observations per owner");
         return OracleSeedSet.FromJson(seeds.Owners.ToDictionary(
             pair => pair.Key,
             pair => (IReadOnlyList<string>)[Document(pair.Value.Where(r => !r.Id.StartsWith("tok-", StringComparison.Ordinal)).Select(r => r.Body))]));
@@ -194,6 +220,9 @@ public sealed class ExpectedAdmissionTests
         OracleSeedSet.FromJson(seeds.Owners.ToDictionary(
             pair => pair.Key,
             pair => (IReadOnlyList<string>)[Document(pair.Value.Where(r => pair.Key != owner || r.Key != key).Select(r => r.Body))]));
+
+    private static void Rename(OracleSeedSet seeds, string owner, string from, string to) =>
+        seeds.Owners[owner].Single(r => r.Id == from).Body["id"] = to;
 
     private static string Document(IEnumerable<JsonObject> resources) => new JsonArray([.. resources.Select(r => r.DeepClone())]).ToJsonString();
 }
