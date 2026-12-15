@@ -1,0 +1,116 @@
+# Changelog
+
+All notable changes to Ignixa Federation are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). The version is set once, in
+[`Directory.Build.props`](Directory.Build.props); every assembly and the release image report it.
+
+## [1.0.0] - Unreleased
+
+The first release: one read-only FHIR R4 search endpoint in front of several FHIR servers (shards). It keeps each
+result's owning shard, refuses rather than returns a partial answer, and admits a search shape only when every shard
+has proved it can answer it.
+
+### Added
+
+- **Foundation.** .NET 11 solution, shard registry contract (`Id`, `Alias`, `BaseUrl`, `Profile`, `Auth`,
+  `LinkBaseAliases`), resource identity types, options validation, health endpoints, telemetry, and CI (#4).
+  `Federation:Version` selects the FHIR release through a version-neutral search specification; R4 is the only
+  certified release (#22).
+- **Search planning in Core.** In-memory R4 planner, parameter classifier and rewriter, and reference classifier (#10,
+  #12).
+- **Execution in Core.**
+  - Unsorted primary page executor (#9).
+  - Sorted `_lastUpdated` page executor (#16).
+  - Exact federated count (#14).
+  - Forward `_include` after the page cut, with a request-size check before fetch (#13, #31).
+  - Depth-one distributed reverse chains (`_has`) (#15).
+  - Distributed forward chains and `_revinclude` pages (#18).
+- **HTTP API.** Authenticated read-only FHIR R4 search (GET and form POST), `/metadata`, owner-qualified reads, and
+  inline continuation tokens (#17). FHIR `OperationOutcome` responses for unsupported interactions (#37). Over HTTP:
+  - certified `_lastUpdated` sorts (#35);
+  - distributed forward chains and the default reverse-include resolver (#36, #38);
+  - certified forward `_include` (#40);
+  - certified paged totals (#42);
+  - passthrough depth-one `_has`, including repeats of the same `_has` (#44, #45).
+- **Continuations.** Cache-backed HTTP continuations when a shared store is registered (#39), and opt-in shared Redis
+  paging (#41). Unsorted continuations whose owner profile changed in place are refused (#47).
+- **Verified HTTPS shard backend.** Shard configuration, managed-identity and client-credential authentication, and
+  strict-handling probes (#19). The call deadline is judged by elapsed time, not timer delivery (#32).
+- **Prototype catalog backend.** The stock host wires the shard backend under opt-in
+  `Federation:Backend:Mode=PrototypeCatalog`, admitting owners only against pinned prototype profiles (#33).
+  - Patient `name` search (#48).
+  - `Observation.subject:Patient` reference paths (`_revinclude` and the distributed forward chain), certified by
+    witnessed collisions on every owner (#58).
+  - Token OR lists of at most three alternatives, which restore `_include` and the distributed `_has` (#62).
+  - Image pins for the published Ignixa and Microsoft FHIR Server images, alongside the source-build pins (#65).
+- **Sample client** for federated search, with a developer guide and collision walkthrough (#8, #11).
+- **Differential testing.**
+  - Oracle fixtures and an observed-page comparator (#5, #7).
+  - Native reference and token seeds with receipts (#60, #61, #66).
+  - A CI differential oracle that runs the stock gateway against real Microsoft FHIR Server and Ignixa containers
+    (#65).
+  - Hardened timing-sensitive tests and rig teardown (#63).
+- **Documentation.**
+  - The design spec (#1) and the vNext proposals for writes, bulk jobs and rebalancing (#3).
+  - The README (#20).
+  - The documentation site (#21, #23, #30).
+  - Measured all-shard search success and latency (#43).
+  - Paging drain guidance (#46).
+  - Sample client wording (#34).
+- **Release.** A release image workflow that builds `ghcr.io/brendankowitz/fhir-federation-service` on pull requests
+  and publishes it, with provenance and an SBOM, only from a `v*` tag or a manual dispatch whose version matches
+  `Directory.Build.props`.
+- TODO(#67): Linden's include-declaration change (owners may advertise the typed `Observation:subject:Patient` or the
+  untyped `Observation:subject` include) — replace this line with its entry, or remove it, before tagging.
+
+### Security
+
+- Whole-product v1 audit ([docs/security/v1-audit.md](docs/security/v1-audit.md)): no Critical or High findings. The
+  Medium finding M-1 (one caller can open a shard's shared circuit breaker) is partly fixed: a probe that proves
+  nothing no longer holds the circuit open. The initial trip is an accepted v1 risk, listed under Known limitations
+  (#64).
+- `Microsoft.Bcl.Cryptography` pinned to 10.0.16 for GHSA-jhxf-6qff-p2jg (#59).
+- The gateway never writes to a shard. Backend credentials go only to their own shard, redirects are not followed, and
+  attribution comes from the registry entry for the shard that answered, never from `fullUrl` or resource content
+  (#17, #19).
+
+### Known limitations
+
+These are documented in the [search support](docs/site/status.md), [limits](docs/site/limits.md) and
+[security](docs/site/security.md) guides and the [v1 security audit](docs/security/v1-audit.md).
+
+- **Shared circuit breaker (accepted v1 risk, M-1).** Each shard has one circuit breaker shared by every caller. One
+  authorized caller can trip it with timeouts or 429s, and other callers then get 503 for that shard until a recovery
+  probe succeeds. The gateway has no per-principal rate or concurrency limit and no process-wide concurrency gate, so
+  put per-principal limits at ingress.
+- **Token OR lists are capped at three alternatives.** A token list of four or more alternatives (a client predicate,
+  a chain terminal or a `_has` terminal) gets 400 `too-costly` with no owner call. Reference lookups have the same
+  bound: a `_revinclude` page with more than 3 matches, or a distributed forward chain with more than 3 witnesses, gets
+  400 `too-costly`, so use `_count` of 3 or less with `_revinclude`.
+- **Chains are depth one.** One distributed forward hop, which cannot be combined with another chain, include, sort,
+  count or paged total. `_has` is depth one. Deeper chains are not supported.
+- **Read-only.** Recognized writes return 405 with `Allow`. A batch or transaction posted to the base, system-level
+  search, shard-scoped search, history, vread and `$` operations return 501. No shard is contacted for any of them.
+- **FHIR R4 and JSON only.** A non-JSON representation or POST media type gets 415. Wildcard and `:iterate` includes, `_elements` and
+  non-count `_summary` are not supported, and unsupported parameters are never forwarded as best effort.
+- **Sorting and totals.** Only `_lastUpdated` sorts, and only when every shard profile certifies stable order. A paged
+  total is served only on an ordinary unsorted search and is not a snapshot. The pinned prototype profiles certify
+  neither, so the stock catalog host refuses both with 400.
+- **The stock backend is an opt-in prototype.** The shard backend is registered only under
+  `Federation:Backend:Mode=PrototypeCatalog`, and owners are admitted only against the pinned prototype profiles
+  (Ignixa `2f07ac8` and Microsoft FHIR Server `release/5.2.84`, as source builds or their published images). It is not
+  a certified production backend.
+- **Admission is all or nothing.** One shard that fails a probe leaves the whole federation cold (searches get 503).
+  Reference paths are certified only for `Observation.subject:Patient`, and witnesses are read from at most the first
+  64 Patients and 64 Observations of each owner.
+- **Token lists, `_include` and `_has` are not admitted on the pinned real images.** Both images declare only the
+  untyped `Observation:subject` include, which this release's catalog does not accept, so it keeps the reference view
+  and answers those searches with 400 `not-supported`. #67 is expected to change this.
+- **Deployment.** The container serves plain HTTP on port 8080, so terminate TLS at ingress. Base images are pinned by
+  tag, not digest. The stock host does not configure Data Protection key persistence; operators must persist and
+  protect the key ring shared by replicas.
+- **Capacity.** The 16- and 50-shard measurements use synthetic loopback owners. They are not capacity targets and do
+  not cover native backends, cold starts, large-result paging, chains or includes.
+
+[1.0.0]: https://github.com/brendankowitz/fhir-federation-service/releases/tag/v1.0.0
