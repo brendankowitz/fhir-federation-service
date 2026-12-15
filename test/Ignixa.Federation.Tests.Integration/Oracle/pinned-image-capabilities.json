@@ -1,0 +1,28 @@
+{
+  "description": "What each pinned shard image advertises in /metadata, as far as the container oracle's expectations depend on it: the software identity and the Observation searchInclude list, in the order advertised. Captured from the real containers the container oracle runs (Docker, HTTPS, the settings in OracleShards), not from the gateway. Recapture whenever an image pin changes. Whether these declarations qualify is decided in PinnedImageCapabilities, whose switch ProductAcceptsUntypedIncludeDeclaration encodes the gateway's declaration rule.",
+  "captured": "2026-12-15",
+  "images": [
+    {
+      "owner": "east",
+      "profile": "Ignixa-image-2f07ac88",
+      "image": "ghcr.io/brendankowitz/ignixa-fhir@sha256:ccd7d7ddaee94c9b6c3d9ba53c6123d8746e5a10eeb6b9bc6557b412f4b3060a",
+      "software": { "name": "Ignixa FHIR Server", "version": "0.6.104+Branch.main.Sha.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7" },
+      "observationSearchInclude": [
+        "Observation:based-on", "Observation:derived-from", "Observation:device", "Observation:encounter", "Observation:focus",
+        "Observation:has-member", "Observation:part-of", "Observation:patient", "Observation:performer", "Observation:specimen",
+        "Observation:subject", "Observation:*"
+      ]
+    },
+    {
+      "owner": "west",
+      "profile": "MicrosoftFhirServer-image-5.2.84",
+      "image": "mcr.microsoft.com/healthcareapis/r4-fhir-server:5.2.84@sha256:6f2798229c7f9f987909475c7ed99b1ddd87d30a08c55520f475f8a58c5c75f1",
+      "software": { "name": "FHIR Server for Azure", "version": "5.2.84" },
+      "observationSearchInclude": [
+        "Observation:performer", "Observation:specimen", "Observation:derived-from", "Observation:encounter", "Observation:has-member",
+        "Observation:device", "Observation:based-on", "Observation:part-of", "*", "Observation:subject", "Observation:focus",
+        "Observation:patient"
+      ]
+    }
+  ]
+}

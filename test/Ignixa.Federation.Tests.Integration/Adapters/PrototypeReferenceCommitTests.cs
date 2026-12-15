@@ -8,6 +8,7 @@ using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
+using Ignixa.Federation.Tests.Integration.Oracle;
 using Ignixa.Federation.Tests.Integration.Search;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -246,6 +247,32 @@ public sealed class PrototypeReferenceCommitTests
         { ["Observation:subject:Patient"], ["Observation:subject:*", "*"] },
         { ["Observation:subject"], [] },
     };
+
+    /// <summary>
+    /// Product-facing guard for the container oracle's <see cref="PinnedImageCapabilities.ProductAcceptsUntypedIncludeDeclaration"/>
+    /// switch, kept apart from the oracle's fixture-derived expectations: complete token witnesses on scripted owners that
+    /// declare only the untyped <c>Observation:subject</c> include, as both pinned images do, run through the real catalog.
+    /// Token lists are certified exactly when the switch says the product accepts the untyped declaration, so a product that
+    /// changes its rule while the switch stays put fails here. The typed declaration is the control: the same witnesses
+    /// certify, so the untyped outcome is not vacuous.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TokenListCertification_UnderUntypedOnlyIncludeDeclarations_MatchesTheOracleSwitch(bool untypedOnly)
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.AdvertisesOnlyUntypedInclude = untypedOnly;
+            world.West.AdvertisesOnlyUntypedInclude = untypedOnly;
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        PrototypeReferenceThreeOwnerTests.TokenListsAreCertified(admission.ShouldNotBeNull(logs).SearchCapabilities)
+            .ShouldBe(!untypedOnly || PinnedImageCapabilities.ProductAcceptsUntypedIncludeDeclaration, logs);
+    }
 
     /// <summary>
     /// West's witnesses come before its padding, so the prefix its byte budget let it read already holds a complete witness
