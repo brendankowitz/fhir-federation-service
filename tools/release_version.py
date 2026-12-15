@@ -262,14 +262,36 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_RefuseRedirects)
 
 
-def _http(method, url, headers):
+# Byte bounds on what one registry answer may hold: token and manifest answers, and blobs (the SBOM and provenance).
+_MAX_RESPONSE = 1024 * 1024
+_MAX_BLOB = 16 * 1024 * 1024
+
+
+def _http(method, url, headers, limit=None):
     """(status, body, headers) of one registry request, never following a redirect; an HTTP error or redirect status
-    is returned, and a transport failure raises OSError."""
+    is returned, and a transport failure raises OSError.
+
+    The read itself is bounded by `limit` bytes (_MAX_RESPONSE by default): a declared Content-Length over it is refused
+    before anything is read, and otherwise at most limit + 1 bytes are read; either way a body over the limit raises
+    ValueError, without buffering it.
+    """
+    limit = _MAX_RESPONSE if limit is None else limit
     try:
         with _OPENER.open(urllib.request.Request(url, method=method, headers=headers), timeout=30) as response:
-            return response.status, response.read(), dict(response.headers)
+            declared = response.headers.get('Content-Length')
+            if method != 'HEAD' and declared is not None and int(declared) > limit:
+                raise ValueError(f'The registry declared a {declared}-byte answer, over the {limit}-byte limit.')
+            body = response.read(limit + 1)
+            if len(body) > limit:
+                raise ValueError(f'The registry answer is over the {limit}-byte limit.')
+            return response.status, body, dict(response.headers)
     except urllib.error.HTTPError as error:
         return error.code, b'', dict(error.headers or {})
+
+
+def _blob_http(method, url, headers):
+    """_http for a blob fetch, bounded by _MAX_BLOB."""
+    return _http(method, url, headers, limit=_MAX_BLOB)
 
 
 _DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
@@ -320,16 +342,16 @@ def _registry_session(image, http, credentials, registry, scope):
 
 # Where a registry may send a blob GET: GHCR answers with a 307 to its blob storage.
 _BLOB_HOSTS = ('pkg-containers.githubusercontent.com',)
-_MAX_BLOB = 16 * 1024 * 1024
 
 
-def fetch_blob(image, digest, http=_http, credentials=None, registry=None):
+def fetch_blob(image, digest, http=_blob_http, credentials=None, registry=None):
     """The bytes of blob `digest` in image's repository, or None. The caller must check them against `digest`.
 
     A GET with the registry token, never following redirects itself. A registry that redirects to blob storage (GHCR
     does, with a 307) is followed exactly one hop, only to https on the registry's own host or a known blob host, and
     without the token. Integrity does not rest on that host: the caller compares the content with the digest the
-    authenticated manifest named. Any other answer, a second redirect, or a blob over 16 MiB is None.
+    authenticated manifest named. Any other answer, a second redirect, or a blob over _MAX_BLOB (16 MiB, bounded in
+    the read itself) is None.
     """
     session = _registry_session(image, http, credentials, registry, 'pull')
     if session is None:
@@ -346,7 +368,7 @@ def fetch_blob(image, digest, http=_http, credentials=None, registry=None):
             status, body, _ = http('GET', location, {})
     except (OSError, ValueError):
         return None
-    return body if status == 200 and isinstance(body, bytes) and len(body) <= _MAX_BLOB else None
+    return body if status == 200 and isinstance(body, bytes) else None
 
 
 _STATEMENT_TYPES = ('https://in-toto.io/Statement/v0.1', 'https://in-toto.io/Statement/v1')
@@ -365,10 +387,29 @@ def _statement_valid(blob, digest, predicate_type, subject):
     if document.get('predicateType') != predicate_type:
         return False
     predicate, subjects = document.get('predicate'), document.get('subject')
-    if not isinstance(predicate, dict) or not predicate or not isinstance(subjects, list):
+    if not isinstance(predicate, dict) or not _predicate_valid(predicate_type, predicate) or not isinstance(subjects, list):
         return False
     return any(isinstance(entry, dict) and isinstance(entry.get('digest'), dict)
                and entry['digest'].get('sha256') == subject.removeprefix('sha256:') for entry in subjects)
+
+
+def _predicate_valid(predicate_type, predicate):
+    """Whether `predicate` has the minimal required fields of its type's schema: an SPDX document (spdxVersion
+    SPDX-..., SPDXID, name), SLSA provenance v0.2 (builder.id, buildType) or v1 (buildDefinition.buildType,
+    runDetails.builder.id), each a non-empty string. Any other type is not valid."""
+    def text(*path):
+        value = predicate
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value if isinstance(value, str) and value else None
+
+    if predicate_type == _SBOM:
+        return bool((text('spdxVersion') or '').startswith('SPDX-') and text('SPDXID') and text('name'))
+    if predicate_type == 'https://slsa.dev/provenance/v0.2':
+        return bool(text('builder', 'id') and text('buildType'))
+    if predicate_type == 'https://slsa.dev/provenance/v1':
+        return bool(text('buildDefinition', 'buildType') and text('runDetails', 'builder', 'id'))
+    return False
 
 
 def exact_action(state, expected, labels_of):
@@ -509,8 +550,9 @@ def release_labels(image, digest, run=subprocess.run, fetch=None):
     attestation manifest for that image, and that attestation (read raw, by its digest) must carry an in-toto layer with
     an SPDX SBOM and one with SLSA provenance (v0.2 or v1). Each of those layers' blobs is fetched by its digest
     (`fetch(image, digest)`, fetch_blob by default) and must be exactly that blob and an in-toto Statement (v0.1 or v1)
-    whose predicateType is the layer's annotation, whose predicate is a non-empty object, and whose subject names the
-    runnable image's digest. Anything missing or unreadable is None.
+    whose predicateType is the layer's annotation, whose predicate has its schema's required fields (_predicate_valid),
+    and whose subject names the runnable image's digest. The `{{json .}}` inspection fetches the attestation manifest
+    but never these payloads; they come only through `fetch`, which bounds the read. Anything missing or unreadable is None.
 
     This establishes matching labels, platform and a self-consistent attestation, not who produced them: the provenance
     is not verified against a trusted signer.

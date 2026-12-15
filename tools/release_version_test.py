@@ -12,6 +12,9 @@ import json  # noqa: E402
 import re  # noqa: E402
 import subprocess  # noqa: E402
 import threading  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import release_version as release_module  # noqa: E402
 
 from release_version import (  # noqa: E402
     REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_labels, image_version,
@@ -545,6 +548,60 @@ class ExactTagTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.payloads(sbom=layer(SBOM, payload)), 'fail')
 
+    def test_a_predicate_of_another_schema_is_refused(self):
+        # An SPDX document labelled as provenance, and provenance labelled as SPDX: each is a non-empty object.
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V1, statement(PROVENANCE_V1, predicate=PREDICATES[SBOM]))), 'fail')
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V02, statement(PROVENANCE_V02, predicate=PREDICATES[SBOM]))), 'fail')
+        self.assertEqual(self.payloads(sbom=layer(SBOM, statement(SBOM, predicate=PREDICATES[PROVENANCE_V1]))), 'fail')
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V1, statement(PROVENANCE_V1, predicate=PREDICATES[PROVENANCE_V02]))), 'fail')
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V02, statement(PROVENANCE_V02, predicate=PREDICATES[PROVENANCE_V1]))), 'fail')
+
+    def test_each_required_predicate_field_is_required(self):
+        def without(predicate_type, *path, value=None, drop=True):
+            predicate = json.loads(json.dumps(PREDICATES[predicate_type]))
+            holder = predicate
+            for key in path[:-1]:
+                holder = holder[key]
+            if drop:
+                del holder[path[-1]]
+            else:
+                holder[path[-1]] = value
+            return predicate
+
+        sbom_cases = {
+            'no spdxVersion': without(SBOM, 'spdxVersion'),
+            'spdxVersion not SPDX-': without(SBOM, 'spdxVersion', value='2.3', drop=False),
+            'spdxVersion not a string': without(SBOM, 'spdxVersion', value=2.3, drop=False),
+            'no SPDXID': without(SBOM, 'SPDXID'),
+            'SPDXID empty': without(SBOM, 'SPDXID', value='', drop=False),
+            'no name': without(SBOM, 'name'),
+            'name not a string': without(SBOM, 'name', value=['sbom'], drop=False),
+        }
+        for name, predicate in sbom_cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.payloads(sbom=layer(SBOM, statement(SBOM, predicate=predicate))), 'fail')
+        provenance_cases = {
+            'v0.2 no builder': (PROVENANCE_V02, without(PROVENANCE_V02, 'builder')),
+            'v0.2 no builder.id': (PROVENANCE_V02, without(PROVENANCE_V02, 'builder', 'id')),
+            'v0.2 empty builder.id': (PROVENANCE_V02, without(PROVENANCE_V02, 'builder', 'id', value='', drop=False)),
+            'v0.2 builder not an object': (PROVENANCE_V02, without(PROVENANCE_V02, 'builder', value='x', drop=False)),
+            'v0.2 no buildType': (PROVENANCE_V02, without(PROVENANCE_V02, 'buildType')),
+            'v0.2 empty buildType': (PROVENANCE_V02, without(PROVENANCE_V02, 'buildType', value='', drop=False)),
+            'v1 no buildDefinition': (PROVENANCE_V1, without(PROVENANCE_V1, 'buildDefinition')),
+            'v1 no buildType': (PROVENANCE_V1, without(PROVENANCE_V1, 'buildDefinition', 'buildType')),
+            'v1 empty buildType': (PROVENANCE_V1, without(PROVENANCE_V1, 'buildDefinition', 'buildType', value='', drop=False)),
+            'v1 no runDetails': (PROVENANCE_V1, without(PROVENANCE_V1, 'runDetails')),
+            'v1 no builder': (PROVENANCE_V1, without(PROVENANCE_V1, 'runDetails', 'builder')),
+            'v1 no builder.id': (PROVENANCE_V1, without(PROVENANCE_V1, 'runDetails', 'builder', 'id')),
+            'v1 builder.id not a string': (PROVENANCE_V1, without(PROVENANCE_V1, 'runDetails', 'builder', 'id', value=7, drop=False)),
+        }
+        for name, (predicate_type, predicate) in provenance_cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.payloads(provenance=layer(predicate_type, statement(predicate_type, predicate=predicate))), 'fail')
+
+    def test_v02_provenance_with_its_own_schema_is_reused(self):
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V02, statement(PROVENANCE_V02))), 'reuse')
+
     def test_an_empty_predicate_is_refused(self):
         for predicate in ({}, [], 'x', None):
             with self.subTest(predicate=predicate):
@@ -673,12 +730,27 @@ def fetch_stored(image, digest):
     return BLOBS.get(digest)
 
 
+# A realistic minimal predicate for each accepted type, as buildx writes them.
+PREDICATES = {
+    'https://spdx.dev/Document': {
+        'spdxVersion': 'SPDX-2.3', 'dataLicense': 'CC0-1.0', 'SPDXID': 'SPDXRef-DOCUMENT',
+        'name': 'sbom', 'packages': []},
+    'https://slsa.dev/provenance/v0.2': {
+        'builder': {'id': 'https://github.com/actions/runner'}, 'buildType': 'https://mobyproject.org/buildkit@v1',
+        'invocation': {}},
+    'https://slsa.dev/provenance/v1': {
+        'buildDefinition': {'buildType': 'https://mobyproject.org/buildkit@v1', 'externalParameters': {}},
+        'runDetails': {'builder': {'id': 'https://github.com/actions/runner'}, 'metadata': {}}},
+}
+
+
 def statement(predicate_type, subject=AMD64_DIGEST, predicate=None, kind='https://in-toto.io/Statement/v0.1'):
-    """An in-toto Statement as buildx writes it: about the runnable image `subject`, with a non-empty predicate."""
+    """An in-toto Statement as buildx writes it: about the runnable image `subject`, with a realistic predicate for its
+    own type unless given."""
     return {'_type': kind, 'predicateType': predicate_type,
             'subject': [{'name': 'pkg:docker/ghcr.io/brendankowitz/fhir-federation-service@2.0.0',
                          'digest': {'sha256': subject.removeprefix('sha256:')}}],
-            'predicate': {'spdxVersion': 'SPDX-2.3'} if predicate is None else predicate}
+            'predicate': PREDICATES.get(predicate_type, {'unknown': 'schema'}) if predicate is None else predicate}
 
 
 def layer(annotation, payload, digest=None):
@@ -956,6 +1028,60 @@ class FetchBlobTests(unittest.TestCase):
         for name, answers in cases.items():
             with self.subTest(name):
                 self.assertIsNone(self.fetch(*answers)[0])
+
+
+class BlobSizeTests(unittest.TestCase):
+    """The blob read itself is bounded: a declared Content-Length over the cap is refused before reading, and a body
+    without one is read to at most the cap plus one byte and refused if it is longer. The server streams in chunks and
+    records how much it could send before the client hung up; an unbounded read would take all of it."""
+
+    CAP = 64
+    BLOB = 'sha256:' + 'd' * 64
+    LARGE = 32 * 1024 * 1024
+    CHUNK = 64 * 1024
+
+    def serve(self, size, declare_length):
+        sent = {'bytes': 0}
+        done = threading.Event()
+
+        def answer(handler):
+            if handler.path.startswith('/token'):
+                _respond(handler, 200, json.dumps({'token': 'registry-token'}).encode())
+                return
+            try:
+                handler.send_response(200)
+                if declare_length:
+                    handler.send_header('Content-Length', str(size))
+                handler.end_headers()
+                while sent['bytes'] < size:
+                    chunk = b'x' * min(self.CHUNK, size - sent['bytes'])
+                    handler.wfile.write(chunk)
+                    sent['bytes'] += len(chunk)
+            except OSError:
+                pass  # the client stopped reading
+            finally:
+                done.set()
+
+        registry = _Registry(answer)
+        self.addCleanup(registry.close)
+        with mock.patch.object(release_module, '_MAX_BLOB', self.CAP):
+            blob = fetch_blob(IMAGE, self.BLOB, credentials=('actor', 'job-token'), registry=registry.url)
+        self.assertTrue(done.wait(30), 'the server never finished sending')
+        return blob, sent['bytes']
+
+    def test_a_blob_at_the_cap_is_returned(self):
+        self.assertEqual(self.serve(self.CAP, declare_length=True)[0], b'x' * self.CAP)
+        self.assertEqual(self.serve(self.CAP, declare_length=False)[0], b'x' * self.CAP)
+
+    def test_a_declared_length_over_the_cap_is_refused_without_reading_the_body(self):
+        blob, sent = self.serve(self.LARGE, declare_length=True)
+        self.assertIsNone(blob)
+        self.assertLess(sent, self.LARGE, 'the whole declared body was read')
+
+    def test_an_undeclared_body_over_the_cap_is_refused_after_at_most_the_cap(self):
+        blob, sent = self.serve(self.LARGE, declare_length=False)
+        self.assertIsNone(blob)
+        self.assertLess(sent, self.LARGE, 'the whole body was read')
 
 
 if __name__ == '__main__':
