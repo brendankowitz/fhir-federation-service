@@ -98,12 +98,13 @@ public sealed class NativeSearchsetsTests
     }
 
     /// <summary>
-    /// Malformed <c>link</c> containers and members: a lone link object instead of an array (here a <c>next</c>, which would
+    /// Malformed <c>link</c> containers and members: an explicit null, a lone link object instead of an array (here a <c>next</c>, which would
     /// otherwise be dropped as if the page were the last), and members that are a string, null, an array, lack a
     /// <c>relation</c>, or have a numeric one. None of them may pass as "no next link".
     /// </summary>
     public static TheoryData<string> MalformedLinks => new()
     {
+        """null""",
         """{"relation": "next", "url": "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"}""",
         """["https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"]""",
         """[null]""",

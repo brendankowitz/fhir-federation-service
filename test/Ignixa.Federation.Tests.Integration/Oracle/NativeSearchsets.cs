@@ -109,12 +109,16 @@ internal static class NativeSearchsets
         return url;
     }
 
-    // An absent link is no links; anything else must be an array of objects with a string relation, so a malformed one
-    // can't hide a next and pass the page off as the last.
+    // An absent link key is no links; a present one (null included) must be an array of objects with a string relation,
+    // so a malformed one can't hide a next and pass the page off as the last.
     private static IEnumerable<JsonObject> Links(JsonNode page, string where)
     {
-        JsonNode? links = page["link"];
-        if (links is null)
+        if (page is not JsonObject bundle)
+        {
+            throw new InvalidDataException($"The {where} is not a JSON object.");
+        }
+
+        if (!bundle.TryGetPropertyValue("link", out JsonNode? links))
         {
             return [];
         }
