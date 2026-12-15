@@ -168,9 +168,11 @@ corpus: stock Ignixa R4 as east (base `https://localhost:<east-port>/tenant/1/`)
 as west (`https://localhost:<west-port>/`). The gateway was the stock API host, started in-process by a local test
 harness in `PrototypeCatalog` mode and listening on loopback HTTPS with the trusted local development certificate,
 with both owners registered and proxy reads on. Every hop used real TLS. The sample outputs in
-[Follow included and chained results](#follow-included-and-chained-results) and the acceptance-driver results were
-recorded at head `3534884` on 2026-12-16 with the unmodified sample CLI, and the two driver PASS runs (`--read alternate`
-and `--read direct`) on the same day at the same head. The name-search and direct-read outputs above,
+[Follow included and chained results](#follow-included-and-chained-results) were recorded at head `3534884` on
+2026-12-16 with the unmodified sample CLI. Only the two acceptance-driver PASS runs (`--read alternate` and
+`--read direct`) share that head and day; the other driver results came from earlier runs, which
+[Check the collision with the acceptance driver](#check-the-collision-with-the-acceptance-driver) describes. The
+name-search and direct-read outputs above,
 and the wire checks that this guide describes, were recorded in earlier runs of the same setup. Two parts were
 synthetic:
 
@@ -214,9 +216,17 @@ what it cannot do. For the support rules, see [Search support](../site/status.md
 - The reference supplement loaded into both owners, in addition to the collision corpus:
   `test/fixtures/federation-oracle/seeds/reference/east.json` and `west.json`. The
   [prototype shards script](../../deploy/prototype/shards/README.md) loads it for you.
-- On every owner: the supplement's witness rows within the first 64 Patients and 64 Observations that the host reads
-  (the reference paths need the reference witnesses, which prove the owner's own-base absolute lookup form; the
-  token-certified searches, meaning token OR lists, `_include` and `_has`, also need the token witness rows); for the
+- On every owner: complete inventories of Patients and of Observations, and the supplement's witness rows in them. The
+  host reads each owner's Patients and Observations with one search each, up to 64 rows per search. Once it has found a
+  witness set, it refuses to certify unless both inventories on every owner were read to their end
+  (`ReferenceWitnessDiscovery.RefuseUnusable`,
+  [ReferenceWitnessDiscovery.cs](../../src/Ignixa.Federation.Shards/Capabilities/Refresh/ReferenceWitnessDiscovery.cs)
+  lines 298–314; the design spec's prototype full view, §9.2, says the same), so in
+  practice an owner holds at most 64 Patients and at most 64 Observations. Witness rows within the first 64 of a longer
+  inventory do not meet the prerequisite: a truncated inventory in which a witness set is found leaves the host cold,
+  and one in which none is found keeps the narrower view. The reference paths need the reference witnesses, which prove
+  the owner's own-base absolute lookup form; the token-certified searches, meaning token OR lists, `_include` and
+  `_has`, also need the token witness rows. For the
   token-certified searches, a CapabilityStatement `searchInclude` that declares `Observation:subject`, typed
   (`Observation:subject:Patient`) or untyped, where a wildcard does not count; and every probe the host runs at
   admission must succeed. Both pinned natives declare the untyped `Observation:subject`. The gateway's `/metadata`
@@ -456,8 +466,11 @@ anyway, because the spec needs no native `_has` advertisement.
 
 ### Limits
 
-Observed limits: the `_revinclude` cap at `_count=4` (the Orchid-filtered `_count=3` request in "Search with reverse
-includes" returned 200 in the same run), the token list of four values, and the untyped client `_include`. The rest
+Observed limits: the `_revinclude` cap at `_count=4`, the token list of four values, and the untyped client `_include`.
+The Orchid-filtered `_count=3` request in "Search with reverse includes" is the other side of that cap: its sample
+transcript shows it succeeding (the sample prints no HTTP status), while the explicit 200 is recorded separately, in the
+in-memory test receipt of the same request (`GET /Patient?name=Orchid&_revinclude=Observation:subject&_count=3`), not in
+the `_count=4` refusal's run. The rest
 come from [Search support](../site/status.md) and the
 [sample README](../../samples/Ignixa.Federation.SampleClient/README.md), and were not observed here: the chain cap of
 3 witnesses, the consecutive lists for an include fetch that targets more than 3 ids on one owner, the `_has` whose
@@ -515,16 +528,24 @@ generated id list would exceed 3, and the combination limits.
   error: The request failed with HTTP 400 (BadRequest).
     issue error/not-supported: Search parameter 1 is not supported: the include is not supported on every shard.
   ```
-- **Certification depends on the data and the declarations.** The prerequisite is the one under "What you need": the
-  supplement's witness rows within the first 64 rows of each owner, every owner declaring `Observation:subject` (typed
-  or untyped; wildcards do not count), and successful admission probes. When it is not met, the documented fallback is
-  the narrower view with 400 `not-supported`, and a failed proof after complete discovery leaves the host cold. What was
-  observed of that fallback comes from earlier runs of the earlier product, before the token rows were committed and
-  before an untyped declaration qualified. An archived CLI probe got 400 `not-supported` for the typed
-  `_include=Observation:subject:Patient` ("the include is not supported on every shard") and for a `_has` with a code
-  terminal ("the chain is not supported; one certified reference hop is the limit"). No token OR list was refused for a
-  client in those runs. The later native test, on the earlier product, recorded admission narrowing to the reference
-  view, not a client request: "not every shard advertises the Observation:subject:Patient include". The
+- **Certification depends on the data and the declarations.** The prerequisite is the one under "What you need":
+  complete inventories of each owner's Patients and Observations (at most 64 of each in practice, not just witness rows
+  in the first 64), the supplement's witness rows in them, every owner declaring `Observation:subject` (typed or
+  untyped; wildcards do not count), and successful admission probes. When it is not met, the documented fallback is
+  the narrower view with 400 `not-supported`, and a failed proof after complete discovery leaves the host cold. Two
+  earlier observations of that fallback exist, each from its own local receipt (kept under `agent-working/`,
+  git-ignored, not published):
+  - Client searches: an archived CLI probe, `agent-working/issue-2-linden-task-p11c/native/runs/explore-limits.txt`
+    lines 19–26, got 400 `not-supported` for the typed `_include=Observation:subject:Patient` ("the include is not
+    supported on every shard") and for a `_has` with a code terminal ("the chain is not supported; one certified
+    reference hop is the limit"). That file records no token OR list refused for a client.
+  - Admission: a later native test, `agent-working/issue-2-linden-task-v1-b/native/runs/native-reference-path-run1.txt`
+    lines 2–5, ran at `751f597`, which already contains the token seed rows (commit `62ce561`), on the product that
+    required the typed include in each shard's own declaration. It recorded admission
+    narrowing to the reference view, not a client request: "not every shard advertises the Observation:subject:Patient
+    include". That file records no client token-OR refusal either.
+
+  The
   [shards README](../../deploy/prototype/shards/README.md#reference-supplement) holds the seed rows, engine pins, the
   declarations and direct probes.
 - **No combinations.** Neither path combines with a count-only search (`_summary=count` or `_count=0`), a paged total
@@ -574,14 +595,15 @@ credentials.
 - With the two `--shard-base` values swapped, it printed `verdict: FAIL` and exited 1, listing the missing and
   unexpected match URLs of the `given=Eli` and `given=Gus` runs. For `revinclude` and `chain`, it also listed the
   owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner. This was observed in an earlier
-  run of the same setup, not on 2026-12-16.
+  run of the same setup (receipt `agent-working/issue-2-linden-task-p11c/native/runs/final-driver-7923ae1-swapped.txt`
+  lines 41–54, git-ignored and not published), not on 2026-12-16.
 - Expected behaviour, not observed in the 2026-12-16 runs: against a host with no search configured, the host returns
   HTTP 503 with the message "Search is not configured on this host." (from the host's source), so the sample exits 4,
   and the driver prints `verdict: FAIL` and exits 1.
-- Against a gateway whose owners are not admitted for `name`, the search is refused with HTTP 400 `not-supported`
-  before any owner is searched or read. The sample prints no matches and no summary and exits 4, and the driver prints
-  `verdict: FAIL` and exits 1. This was observed in an earlier run, before the shipped `PrototypeCatalog` profile
-  admitted `name`, not on 2026-12-16.
+- Expected behaviour, not observed (no receipt exists): against a gateway whose owners are not admitted for `name`, the
+  search is refused with HTTP 400 `not-supported` before any owner is searched or read. From the source and the
+  driver's behaviour, the sample then prints no matches and no summary and exits 4, and the driver prints
+  `verdict: FAIL` and exits 1.
 
 A PASS is evidence about the federation you ran it against, not a certification of a deployment.
 
