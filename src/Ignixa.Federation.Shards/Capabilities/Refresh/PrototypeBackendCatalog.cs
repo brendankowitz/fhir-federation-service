@@ -9,11 +9,13 @@ using Microsoft.Extensions.Logging;
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
-/// The two backend builds the local prototype is willing to federate, and the admission that binds a deployment to them.
-/// This is an opt-in prototype, not a design spec §9.2 release certificate.
+/// The backend builds the local prototype is willing to federate, and the admission that binds a deployment to them: two
+/// commits, each pinned both as built from source and as its published container image. The two builds of one commit
+/// advertise different software versions, so each has its own pin; behaviour is certified by the same live probes either
+/// way. This is an opt-in prototype, not a design spec §9.2 release certificate.
 /// </summary>
 /// <remarks>
-/// <para><b>Profiles.</b> Both are GET only, follow <c>next</c> links, honor <c>_count</c> up to one, and certify no
+/// <para><b>Profiles.</b> All are GET only, follow <c>next</c> links, honor <c>_count</c> up to one, and certify no
 /// <c>_lastUpdated</c> order, modifier, repetition or exact count. Every admission covers Patient <c>_id</c>, <c>given</c>
 /// and <c>name</c> search plus qualified Patient read. Only live witnesses add the <c>Observation.subject:Patient</c>
 /// reference paths the catalog certifies (revinclude and the distributed forward chain), single-value Observation <c>_id</c>
@@ -74,6 +76,8 @@ public static class PrototypeBackendCatalog
         new EventId(10, "TokenWitnessesNotSelected"),
         "Prototype catalog admitted the reference view without token OR lists, _include or _has: no token witness found by bounded selection (the search reached its work bound; nothing is proven absent); shard {Shard} ({Alias}) against shard {Other} ({OtherAlias}); {Missing}.");
 
+    // brendankowitz/ignixa-fhir at 2f07ac88, built from source in a detached checkout: the version its metadata reported in
+    // the native prototype runs (the committed east capture).
     private static readonly Pinned Ignixa = new(
         new BackendProfile("Ignixa-src-2f07ac88", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
         SoftwareIdentityPolicy.Exact(
@@ -81,16 +85,35 @@ public static class PrototypeBackendCatalog
             "0.6.83--no-branch-.22+Branch.-no-branch-.Sha.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7"),
         CountDialect.CountZeroWithSummaryCount);
 
+    // microsoft/fhir-server release/5.2.84 (commit 2a67597a) built from source: the version its metadata reported in the
+    // native prototype runs (the committed west capture).
     private static readonly Pinned MicrosoftFhirServer = new(
         new BackendProfile("MicrosoftFhirServer-src-2a67597a", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
         SoftwareIdentityPolicy.Exact("FHIR Server for Azure", "1.0.0"),
         CountDialect.CountZero);
 
+    // The same Ignixa commit as published: ghcr.io/brendankowitz/ignixa-fhir:main-2f07ac8 (image revision label 2f07ac88).
+    // The version is the informational version built into the image's assemblies.
+    private static readonly Pinned IgnixaImage = new(
+        new BackendProfile("Ignixa-image-2f07ac88", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
+        SoftwareIdentityPolicy.Exact("Ignixa FHIR Server", "0.6.104+Branch.main.Sha.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7"),
+        CountDialect.CountZeroWithSummaryCount);
+
+    // The same Microsoft release as published: mcr.microsoft.com/healthcareapis/r4-fhir-server:5.2.84, whose metadata the
+    // backend contract job observed reporting this version.
+    private static readonly Pinned MicrosoftFhirServerImage = new(
+        new BackendProfile("MicrosoftFhirServer-image-5.2.84", SupportsPostSearch: false, MaxCount: 1, NextLinkRedemption.FollowGet, LastUpdatedOrder: null),
+        SoftwareIdentityPolicy.Exact("FHIR Server for Azure", "5.2.84"),
+        CountDialect.CountZero);
+
+    private static readonly ImmutableArray<Pinned> AllPinned = [Ignixa, MicrosoftFhirServer, IgnixaImage, MicrosoftFhirServerImage];
+
     /// <summary>
-    /// Gets the pinned profiles to pass to <see cref="ShardRegistry.Create"/>. Admission recognizes these exact instances,
-    /// not profiles that are equal in value or share a name.
+    /// Gets the pinned profiles to pass to <see cref="ShardRegistry.Create"/>: the Ignixa and Microsoft source builds, then
+    /// their published images. Admission recognizes these exact instances, not profiles that are equal in value or share a
+    /// name.
     /// </summary>
-    public static ImmutableArray<BackendProfile> Profiles { get; } = [Ignixa.Profile, MicrosoftFhirServer.Profile];
+    public static ImmutableArray<BackendProfile> Profiles { get; } = [.. AllPinned.Select(pinned => pinned.Profile)];
 
     /// <summary>Gets the Patient search codes every admission publishes.</summary>
     internal static ImmutableArray<string> RequiredCodes { get; } = ["_id", "given", "name"];
@@ -273,9 +296,7 @@ public static class PrototypeBackendCatalog
             shard => (PinnedFor(shard.Profile) ?? throw new ArgumentException("Every shard names a pinned prototype profile.", nameof(shards))).Dialect);
 
     private static Pinned? PinnedFor(BackendProfile profile) =>
-        ReferenceEquals(profile, Ignixa.Profile) ? Ignixa
-        : ReferenceEquals(profile, MicrosoftFhirServer.Profile) ? MicrosoftFhirServer
-        : null;
+        AllPinned.FirstOrDefault(pinned => ReferenceEquals(pinned.Profile, profile));
 
     /// <summary>Logs a refused reference certification: the step and the owners, by id and alias, and nothing else.</summary>
     internal static void LogRefusal(ILogger logger, ReferenceCertificationOutcome.Refused refused) =>

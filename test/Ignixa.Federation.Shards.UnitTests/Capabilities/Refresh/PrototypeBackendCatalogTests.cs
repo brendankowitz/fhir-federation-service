@@ -56,15 +56,100 @@ public sealed class PrototypeBackendCatalogTests
         ProbeRoutes.RedeemWire(Patient, method, redemption),
     ];
 
+    // The identities the published images advertise: Ignixa's informational version as built into the image's assemblies,
+    // and the Microsoft release the BackendContracts job observed in the image's metadata.
+    private const string IgnixaImageVersion = "0.6.104+Branch.main.Sha.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7";
+    private const string IgnixaSourceVersion =
+        "0.6.83--no-branch-.22+Branch.-no-branch-.Sha.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7";
+    private const string MicrosoftImageVersion = "5.2.84";
+
+    // Pins by index into Profiles: 0 Ignixa source, 1 Microsoft source, 2 Ignixa image, 3 Microsoft image.
+    public static TheoryData<string, int, int, string, string> MismatchedBuilds => new()
+    {
+        { "an Ignixa image pin facing the source build", 2, 1, "source", "source" },
+        { "a Microsoft image pin facing the source build", 0, 3, "source", "source" },
+        { "an Ignixa source pin facing the image", 0, 1, "image", "source" },
+        { "a Microsoft source pin facing the image", 0, 1, "source", "image" },
+        { "an Ignixa image pin facing an unknown version", 2, 3, "unknown", "image" },
+        { "a Microsoft image pin facing an unknown version", 2, 3, "image", "unknown" },
+    };
+
     [Fact]
-    public void Profiles_AreTheTwoPinnedGetOnlyBackendsWithNoCertifiedOrder()
+    public void Profiles_AreThePinnedSourceBuildsAndImages_AllGetOnlyWithNoCertifiedOrder()
     {
         ImmutableArray<BackendProfile> profiles = PrototypeBackendCatalog.Profiles;
 
-        profiles.Select(p => p.Name).ShouldBe(["Ignixa-src-2f07ac88", "MicrosoftFhirServer-src-2a67597a"]);
+        profiles.Select(p => p.Name).ShouldBe(
+            ["Ignixa-src-2f07ac88", "MicrosoftFhirServer-src-2a67597a", "Ignixa-image-2f07ac88", "MicrosoftFhirServer-image-5.2.84"]);
         profiles.ShouldAllBe(p => !p.SupportsPostSearch && p.MaxCount == 1 && p.LastUpdatedOrder == null && p.NextLinkRedemption == Follow);
         PrototypeBackendCatalog.Profiles[0].ShouldBeSameAs(profiles[0], "one immutable instance, recognized by reference");
     }
+
+    [Fact]
+    public async Task ThePublishedImages_AreAdmittedUnderTheirOwnPins_AfterTheSameProbes()
+    {
+        await using PrototypeRig rig = await PrototypeRig.StartAsync(
+            east: PrototypeBackendCatalog.Profiles[2],
+            west: PrototypeBackendCatalog.Profiles[3],
+            eastStatement: EastBuild("image"),
+            westStatement: WestBuild("image"));
+        rig.SucceedEverywhere();
+
+        PrototypeBackendAdmission? admission = await rig.AdmitAsync(Ct);
+
+        admission.ShouldNotBeNull();
+        rig.EastWires.ShouldBe([ProbeRoutes.Metadata, .. SuccessfulWires()]);
+        rig.WestWires.ShouldBe([ProbeRoutes.Metadata, .. SuccessfulWires()]);
+    }
+
+    [Fact]
+    public async Task AnImageAndASourceBuild_AreAdmittedTogether_EachUnderItsOwnPin()
+    {
+        await using PrototypeRig rig = await PrototypeRig.StartAsync(
+            east: PrototypeBackendCatalog.Profiles[2],
+            west: PrototypeBackendCatalog.Profiles[1],
+            eastStatement: EastBuild("image"));
+        rig.SucceedEverywhere();
+
+        (await rig.AdmitAsync(Ct)).ShouldNotBeNull();
+    }
+
+    /// <summary>Each pin matches its own build's exact identity: the other build of the same commit, or any other version, is refused.</summary>
+    [Theory]
+    [MemberData(nameof(MismatchedBuilds))]
+    public async Task APinFacingAnotherBuildOrAnUnknownVersion_IsRefused_BeforeAnyProbe(
+        string scenario, int eastPin, int westPin, string eastBuild, string westBuild)
+    {
+        await using PrototypeRig rig = await PrototypeRig.StartAsync(
+            east: PrototypeBackendCatalog.Profiles[eastPin],
+            west: PrototypeBackendCatalog.Profiles[westPin],
+            eastStatement: EastBuild(eastBuild),
+            westStatement: WestBuild(westBuild));
+        rig.SucceedEverywhere();
+
+        (await rig.AdmitAsync(Ct)).ShouldBeNull(scenario);
+
+        rig.EastWires.ShouldBe([ProbeRoutes.Metadata]);
+        rig.WestWires.ShouldBe([ProbeRoutes.Metadata]);
+    }
+
+    // A pinned capture re-identified as another build of the same commit, or as an unknown version; the advertised
+    // behaviour is unchanged.
+    private static string EastBuild(string build) => build switch
+    {
+        "source" => PrototypeFixtures.East,
+        "image" => Replace(PrototypeFixtures.East, IgnixaSourceVersion, IgnixaImageVersion),
+        "unknown" => Replace(PrototypeFixtures.East, IgnixaSourceVersion, "0.6.105+Branch.main.Sha.2f07ac88d655b3e8e87d41c39f6c2b4039b5a8d7"),
+        _ => throw new ArgumentOutOfRangeException(nameof(build), build, null),
+    };
+
+    private static string WestBuild(string build) => build switch
+    {
+        "source" => PrototypeFixtures.West,
+        "image" => Replace(PrototypeFixtures.West, "\"version\": \"1.0.0\"", $"\"version\": \"{MicrosoftImageVersion}\""),
+        "unknown" => Replace(PrototypeFixtures.West, "\"version\": \"1.0.0\"", "\"version\": \"5.2.85\""),
+        _ => throw new ArgumentOutOfRangeException(nameof(build), build, null),
+    };
 
     [Fact]
     public async Task BothPinnedBackends_AreAdmitted_AfterOneProbeExchangeEach_WithNoSecondMetadataFetch()
