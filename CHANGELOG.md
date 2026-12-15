@@ -43,6 +43,11 @@ has proved it can answer it.
   - `Observation.subject:Patient` reference paths (`_revinclude` and the distributed forward chain), certified by
     witnessed collisions on every owner (#58).
   - Token OR lists of at most three alternatives, which restore `_include` and the distributed `_has` (#62).
+  - Include declarations: each owner must explicitly declare the typed `Observation:subject:Patient` or the untyped
+    `Observation:subject` include, which qualifies for the typed one; a wildcard (`*`, `Observation:*`) never does.
+    Both pinned images declare the untyped form, so the stock prototype certifies token OR lists of up to three values,
+    `_include` and `_has` on them, and the CI container oracle's reference scenario certifies at N=3 on real
+    containers (#67).
   - Image pins for the published Ignixa and Microsoft FHIR Server images, alongside the source-build pins (#65).
 - **Sample client** for federated search, with a developer guide and collision walkthrough (#8, #11).
 - **Differential testing.**
@@ -61,10 +66,9 @@ has proved it can answer it.
     (#61).
 - **Release.** A release image workflow that builds `ghcr.io/brendankowitz/fhir-federation-service` on pull requests
   and publishes it, with provenance and an SBOM, only from a `v*` tag or a manual dispatch whose version matches
-  `Directory.Build.props`. The image is reproducible from its tag: both .NET base images are pinned by digest, and the
-  shipped projects restore in locked mode from committed `packages.lock.json` files.
-- TODO(#67): Linden's include-declaration change (owners may advertise the typed `Observation:subject:Patient` or the
-  untyped `Observation:subject` include) — replace this line with its entry, or remove it, before tagging.
+  `Directory.Build.props`. A release tag fixes the image's build inputs: both .NET base images are pinned by digest,
+  and the shipped projects restore in locked mode from committed `packages.lock.json` files. Byte-for-byte identical
+  image digests across rebuilds (which also carry provenance and an SBOM) are not verified.
 
 ### Security
 
@@ -88,8 +92,8 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
   put per-principal limits at ingress.
 - **Token OR lists are capped at three alternatives.** Where the catalog certifies token OR lists, a list of four or
   more alternatives (a client predicate, a chain terminal or a `_has` terminal) gets 400 `too-costly` with no owner call.
-  Where it does not (as on the pinned real images, below), every token list of two or more values gets 400
-  `not-supported`; a single value is always sent. Where the reference paths are certified, reference lookups have the
+  Where it does not (an owner without a qualifying include declaration, below, or without a complete token witness
+  set), every token list of two or more values gets 400 `not-supported`; a single value is always sent. Where the reference paths are certified, reference lookups have the
   same bound: a `_revinclude` page with more than 3 matches, or a distributed forward chain with more than 3 witnesses,
   gets 400 `too-costly`, so use `_count` of 3 or less with `_revinclude`.
 - **Chains are depth one.** One distributed forward hop, which cannot be combined with another chain, include, sort,
@@ -108,9 +112,9 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
 - **Admission is all or nothing.** One shard that fails a probe leaves the whole federation cold (searches get 503).
   Reference paths are certified only for `Observation.subject:Patient`, and witnesses are read from at most the first
   64 Patients and 64 Observations of each owner.
-- **Token lists, `_include` and `_has` are not admitted on the pinned real images.** Both images declare only the
-  untyped `Observation:subject` include, which this release's catalog does not accept, so it keeps the reference view
-  and answers those searches with 400 `not-supported`. #67 is expected to change this.
+- **Include declarations must be explicit.** An owner that declares only a wildcard include (`*` or `Observation:*`),
+  rather than the typed or untyped `Observation:subject` one, keeps the host at the reference view: token lists,
+  `_include` and `_has` get 400 `not-supported`.
 - **Deployment.** The container serves plain HTTP on port 8080, so terminate TLS at ingress. Only the release image is
   pinned: the Compose placeholder shards use the `busybox:stable` tag, and the test projects have no lock files. The
   stock host does not configure Data Protection key persistence; operators must persist and protect the key ring
