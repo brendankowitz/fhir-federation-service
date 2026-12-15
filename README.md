@@ -63,8 +63,8 @@ FHIR R4 is the only certified release today. `Federation:Version` selects the re
 | 🛡️ Authenticated FHIR R4 search API, `/metadata`, and HTTP continuations | Done ([#17](https://github.com/brendankowitz/fhir-federation-service/pull/17)); inline by default, Redis-backed references opt-in | [§5](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#5-request-surface), [§7.4](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#74-continuation-tokens), [§9](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#9-capabilities), [§10](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#10-security) |
 | 🛡️ Verified HTTPS shard backend and configuration | Done ([#19](https://github.com/brendankowitz/fhir-federation-service/pull/19)); the stock host composes it only in opt-in `PrototypeCatalog` mode; offline tests with synthetic owners only | [§6.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#62-backend-strictness-fail-closed-on-dropped-filters), [§9.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#92-backend-profiles), [§10.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#102-backend-credentials) |
 | 💻 Sample client | Done ([#8](https://github.com/brendankowitz/fhir-federation-service/pull/8)); scripted tests only | [samples/README.md](samples/README.md) |
-| 🧪 Live backend compatibility and differential federation tests | Planned | [§15](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#15-testing) |
-| 🧪 Load tests at 16 and 50 shards | Planned | [§3](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#3-constraints), [§15](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#15-testing) |
+| 🧪 Live backend compatibility and differential federation tests | Done for the pinned images ([#65](https://github.com/brendankowitz/fhir-federation-service/pull/65)): a CI differential oracle runs the stock host over real Microsoft FHIR Server and Ignixa containers; see [real-container evidence](docs/site/status.md#real-container-evidence) | [§15](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#15-testing) |
+| 🧪 Load tests at 16 and 50 shards | Measured with synthetic loopback owners only ([#43](https://github.com/brendankowitz/fhir-federation-service/pull/43)); not capacity targets, and no native-backend runs; see [limits](docs/site/limits.md#measured-all-shard-searches) | [§3](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#3-constraints), [§15](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#15-testing) |
 | 🔎 Search version-provider selection via `Federation:Version` (VP1) | Done ([#22](https://github.com/brendankowitz/fhir-federation-service/pull/22)); R4 is the only certified release | [§17](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#17-left-to-the-builder) |
 | 🚧 Write placement, import/export, and shard rebalancing | Proposed for vNext; not implemented | [Write placement](docs/vnext/write-placement.md), [Import and export](docs/vnext/import-export.md), [vNext overview](docs/vnext/README.md) |
 
@@ -145,6 +145,14 @@ curl http://localhost:5201/health/ready
 The sample client builds with the solution. Print its usage with `dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --help`; its tests run with `dotnet test --project test/Ignixa.Federation.SampleClient.UnitTests/Ignixa.Federation.SampleClient.UnitTests.csproj -c Release`. A live federation requires the host bindings and a shard transport; the stock host provides them only in opt-in `Federation:Backend:Mode=PrototypeCatalog` mode, against pinned prototype profiles. See [samples/README.md](samples/README.md).
 
 Docker instructions are in [deploy/README.md](deploy/README.md).
+
+## Releases
+
+Each version's changes and known limitations are in [CHANGELOG.md](CHANGELOG.md). The version is set once, in
+[Directory.Build.props](Directory.Build.props). Pushing the tag `v<version>` runs the
+[release image workflow](.github/workflows/release-image.yml), which publishes
+`ghcr.io/brendankowitz/fhir-federation-service` with provenance and an SBOM. Until a version is tagged, build the image
+locally as described in [deploy/README.md](deploy/README.md).
 
 ## Configuration
 

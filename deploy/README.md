@@ -11,6 +11,16 @@ Build the image:
 docker build -f deploy/Dockerfile -t ignixa-federation .
 ```
 
+A release build passes its version (here 1.0.0), and the build fails unless the published host is that version (the one
+[Directory.Build.props](../Directory.Build.props) sets):
+
+```sh
+docker build -f deploy/Dockerfile --build-arg RELEASE_VERSION=1.0.0 -t ignixa-federation:1.0.0 .
+```
+
+The [release image workflow](../.github/workflows/release-image.yml) builds this way on pull requests (without pushing)
+and publishes `ghcr.io/brendankowitz/fhir-federation-service` only from a `v<version>` tag.
+
 Run the compose stack:
 
 ```sh
