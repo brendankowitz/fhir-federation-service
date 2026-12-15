@@ -140,15 +140,15 @@ names are clearly unrelated to Orchid (ASCII, sharing no prefix with it either w
 | `Observation/ref-a-east`, `ref-b-east` | west | `ref-a` and `ref-b` under east's base |
 | `Patient/tok-pat-east` (Quince; Zane) | east | a fifth Patient on the shard: with it, each owner can pick four exclusive Patient `_id` positives and still keep a Patient that matches none of them as the excluded control; the subject of `tok-e-1` … `tok-e-4` |
 | `Patient/tok-pat-west` (Quince; Yuri) | west | as `tok-pat-east`, on west; the subject of `tok-w-1` … `tok-w-4` |
-| `Observation/tok-e-1` … `tok-e-4` | east | codes `tok-amber`, `tok-basalt`, `tok-coral`, `tok-dune` (one each, in the oracle code system), subject `Patient/tok-pat-east`: four exclusive positives for both Observation `_id` (by id) and Observation `code` (by code) |
+| `Observation/tok-e-1` … `tok-e-4` | east | codes `tok-amber`, `tok-basalt`, `tok-coral`, `tok-dune` (one each, in the oracle code system), subject `Patient/tok-pat-east`: rows that can serve as exclusive positives for both Observation `_id` (by id) and Observation `code` (by code); the certification takes the first witness set it finds in inventory order, so it need not pick these rows |
 | `Observation/tok-w-1` … `tok-w-4` | west | the same four codes on west, subject `Patient/tok-pat-west`; the same roles |
 
 Every other Observation carries `oracle-code`, so it matches none of the `tok-*` codes or ids and can serve as the
 excluded control for both the `_id` and the `code` list. The Python mirror of the token rule,
 `test_the_committed_corpora_meet_the_token_witness_rule_for_each_owner` in `test_start.py` (it mirrors `TokenListRule`,
 described in [Status](../../../docs/site/status.md)), finds a witness list for Patient `_id`, Observation `_id` and
-Observation `code` on each shard over these files. Its search, run over the corpora as they stood before commit
-`62ce561` added the token rows, finds none for Patient `_id` (four Patients, so no control row) or for Observation
+Observation `code` on each shard over these files. Its search, run over the corpora as they stood before the token rows
+were added (base `09b0dc3`), finds none for Patient `_id` (four Patients, so no control row) or for Observation
 `code` (one code on every Observation), and finds one for Observation `_id`.
 
 No Orchid is added: each shard's `Patient/dup` stays its only `name=Orchid` match, so the name walkthrough still has
@@ -162,8 +162,12 @@ owners behind the stock catalog host and checks that admission certifies the ref
 were added, token arity as well (token OR lists, `_include` and `_has`), with the scripted owners advertising the typed
 `Observation:subject:Patient` include; that proves the files meet the rules, not how a native engine answers them. The
 opt-in `NativePrototypeReferencePathTests` runs the same requests against these shards (`FED_NATIVE_EAST_BASE` and
-`FED_NATIVE_WEST_BASE` set to the printed bases). Observed on 2026-12-15 against the pinned natives (Ignixa
-`2f07ac88` east, Microsoft FHIR Server `2a67597a` west, started by this launcher) at commit `751f597`, that test
+`FED_NATIVE_WEST_BASE` set to the printed bases); among them is the distributed `_has`, sent as
+`Patient?_has:Observation:subject:_id=tok-e-1,obs-dup-xref`, the certification's own reverse-chain shape. East's
+`tok-e-1` names east's `Patient/tok-pat-east` and west's `obs-dup-xref` names east's `Patient/dup`, so the gateway
+resolves both subjects at east and answers with exactly those two Patients and nothing from west; a gateway that passed
+`_has` through to each shard would also return west's own `Patient/dup`, and the test fails it. Observed on 2026-12-15 against the pinned natives (Ignixa
+`2f07ac88` east, Microsoft FHIR Server `2a67597a` west, started by this launcher) on the pull request branch, that test
 fails: the stock catalog admitted only the reference view, with the message "not every shard advertises the
 `Observation:subject:Patient` include". The failure is on that precondition, not on the seeds. East's CapabilityStatement
 lists `Observation:subject` and `Observation:*` as `searchInclude`, west's lists `*` and `Observation:subject`; neither
