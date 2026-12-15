@@ -20,6 +20,7 @@ on:
       - 'Directory.Packages.props'
       - 'global.json'
       - 'nuget.config'
+      - 'tools/release_version*.py'
       - '.github/workflows/release-image.yml'
 
 permissions: {}
@@ -46,28 +47,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # The Dockerfile re-checks this against msbuild's own evaluation, so a misreading here fails the build.
+      # tools/release_version.py refuses anything but a SemVer 2.0.0 version; its tests run first. The Dockerfile then
+      # re-checks the version against the published host, so a misreading here fails the build.
+      - name: Test the version reader
+        run: python3 -B tools/release_version_test.py
+
       - name: Read the version Directory.Build.props builds
         id: props
-        run: |
-          python3 - <<'PY'
-          import os, re, xml.etree.ElementTree as ElementTree
-          root = ElementTree.parse('Directory.Build.props').getroot()
-          def single(name):
-              values = [element.text.strip() for element in root.iter(name) if element.text and element.text.strip()]
-              if len(values) > 1:
-                  raise SystemExit(f'::error::{name} is set {len(values)} times in Directory.Build.props')
-              return values[0] if values else ''
-          if single('Version'):
-              raise SystemExit('::error::Directory.Build.props sets Version; set VersionPrefix (and VersionSuffix) instead')
-          prefix, suffix = single('VersionPrefix'), single('VersionSuffix')
-          if not re.fullmatch(r'\d+\.\d+\.\d+', prefix) or not re.fullmatch(r'([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?', suffix):
-              raise SystemExit(f'::error::Directory.Build.props builds no semantic version (VersionPrefix {prefix!r}, VersionSuffix {suffix!r})')
-          version = f'{prefix}-{suffix}' if suffix else prefix
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              output.write(f'version={version}\nprerelease={str(bool(suffix)).lower()}\n')
-          print(f'Directory.Build.props builds {version}')
-          PY
+        run: python3 -B tools/release_version.py Directory.Build.props
 
   dry-run:
     if: github.event_name == 'pull_request'
