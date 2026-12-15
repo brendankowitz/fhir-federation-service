@@ -55,9 +55,12 @@ public sealed class PrototypeCatalogReferencePathTests
     /// <summary>Each broken witness behavior, the probe that refuses it, and the owners the refusal names.</summary>
     public static TheoryData<string, string, string, string> Mutations => Data(ReferenceWitnessWorld.Mutations);
 
-    /// <summary>The broken witness behaviors the full view's own probes refuse, and a budget exhausted during verification.</summary>
+    /// <summary>
+    /// The broken witness behaviors the token stage refuses: its own probes (token lists, include and reverse chain) and the
+    /// budget running out among them, after every witness is found.
+    /// </summary>
     public static TheoryData<string, string, string, string> FullViewMutations =>
-        Data(ReferenceWitnessWorld.Mutations.Where(m => m.Probe is "TokenAlternatives" or "ReverseChain" || m.Mutation == "budget exhausted during verification"));
+        Data(ReferenceWitnessWorld.Mutations.Where(m => RefusedInTheTokenStage(m.Mutation, m.Probe)));
 
     /// <summary>The reduced pinned captures advertise no Observation reference search: no candidates, today's Patient view.</summary>
     [Theory]
@@ -543,7 +546,8 @@ public sealed class PrototypeCatalogReferencePathTests
 
     /// <summary>
     /// Every broken witness behavior leaves the host cold (no partial federation), and the refusal is diagnosable from the
-    /// log alone: it names the step and the owners, and carries no id, query value, URL or credential.
+    /// log alone: it names the step and the owners, and carries no id, query value, URL or credential. The token stage's
+    /// refusals come after it has sent a token list; every other one before any is sent.
     /// </summary>
     [Theory]
     [MemberData(nameof(Mutations))]
@@ -552,8 +556,8 @@ public sealed class PrototypeCatalogReferencePathTests
 
     /// <summary>
     /// The full view's proofs are unchanged when the owners qualify by the pinned natives' untyped include declarations: a
-    /// dropped, ignored or extra token arm, a reverse chain that does not resolve exactly, or the budget running out during
-    /// verification still leaves the host cold, naming the same probe and owners.
+    /// dropped, ignored or extra token arm, an include or reverse chain that does not resolve exactly, or the budget running
+    /// out during token verification still leaves the host cold, naming the same probe and owners.
     /// </summary>
     [Theory]
     [MemberData(nameof(FullViewMutations))]
@@ -577,8 +581,16 @@ public sealed class PrototypeCatalogReferencePathTests
             refusal.Message.ShouldNotContain(secret);
         }
 
+        // Only the token stage sends a token list, so whether one was sent tells which stage refused: a Budget refusal names
+        // no stage of its own.
+        rig.Owners.East.Requests.Concat(rig.Owners.West.Requests).Any(r => SendsATokenList(r.Target))
+            .ShouldBe(RefusedInTheTokenStage(mutation, probe), "a token list is sent once the token stage starts");
         await ShouldStayColdAsync(host);
     }
+
+    // The token stage's own probes, and the budget running out among them; every other mutation is refused before it.
+    private static bool RefusedInTheTokenStage(string mutation, string probe) =>
+        probe is "TokenAlternatives" or "Include" or "ReverseChain" || mutation == "budget exhausted during token verification";
 
     /// <summary>
     /// A credential outage on the exchange after a witnessed Observation probe's request is a sanitized refusal of that probe,
