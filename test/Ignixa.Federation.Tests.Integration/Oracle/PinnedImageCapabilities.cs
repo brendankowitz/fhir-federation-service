@@ -25,12 +25,10 @@ internal static class PinnedImageCapabilities
     /// <summary>
     /// Gets whether the gateway product accepts the untyped <c>Observation:subject</c> include declaration, as well as the
     /// typed <c>Observation:subject:Patient</c>, when it certifies token arity. This switch encodes the gateway product's
-    /// declaration rule and nothing else: it says nothing about the images, the seeds or the probes. Today's product
-    /// accepts only the typed form, which neither pinned image declares. Linden's product PR
-    /// (personal/bkowitz/v1-typed-include-advert), which accepts either form on each owner and never a wildcard, flips it
-    /// to <see langword="true"/> in the same change.
+    /// declaration rule and nothing else: it says nothing about the images, the seeds or the probes. The gateway accepts
+    /// either form on each owner and never a wildcard, so the untyped form that both pinned images declare qualifies.
     /// </summary>
-    public static bool ProductAcceptsUntypedIncludeDeclaration => false;
+    public static bool ProductAcceptsUntypedIncludeDeclaration => true;
 
     /// <summary>Gets the snapshot of the pinned images' advertisements, east then west.</summary>
     public static IReadOnlyList<PinnedImage> Images { get; } = Load();

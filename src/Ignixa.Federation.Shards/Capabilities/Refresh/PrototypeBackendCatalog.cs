@@ -148,7 +148,8 @@ public static class PrototypeBackendCatalog
     /// <para>The reference certification emits only each owner's canonical absolute URL, own side and foreign alike, never
     /// a relative reference. It certifies the revinclude and the distributed forward chain on
     /// <c>Observation.subject:Patient</c> and OR alternatives on reference parameters up to
-    /// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms; then, when every shard advertises the typed include and
+    /// <see cref="ReferencePathTerms.MaxReferenceAlternatives"/> arms; then, when every shard declares the typed include or the
+    /// untyped one that covers it (<see cref="ReferencePathTerms.QualifiesForTypedInclude"/>; only the typed one is published) and
     /// every owner holds complete token witnesses, token OR lists up to <see cref="ReferencePathTerms.MaxTokenAlternatives"/>
     /// arms, include extraction and the distributed reverse chain. Without those token witnesses the reference view is
     /// admitted and the reason logged as information when an exact search of the complete inventories proves them absent, or

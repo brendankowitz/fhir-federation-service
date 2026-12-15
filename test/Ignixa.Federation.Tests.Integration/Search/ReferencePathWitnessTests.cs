@@ -6,7 +6,7 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// <summary>
 /// The rule the reference-path run applies to the raw gateway pages, checked offline against synthetic Bundles built from
 /// the committed seeds, so it cannot pass on a missing, extra, repeated or non-owner-qualified entry, a wrong search mode, or
-/// an entry whose body is omitted, swapped or not the seeded resource behind its URL.
+/// an entry whose body is omitted or names another resource than its URL (another resourceType, id or Patient owner).
 /// </summary>
 public sealed class ReferencePathWitnessTests
 {
@@ -231,7 +231,7 @@ public sealed class ReferencePathWitnessTests
     }
 
     [Fact]
-    public void AnEntryWhoseBodyIsOmittedSwappedOrNotTheSeededResource_Fails_OnEveryPathTheWitnessJudges()
+    public void AnEntryWhoseBodyIsOmittedOrNamesAnotherResource_Fails_OnEveryPathTheWitnessJudges()
     {
         // The URLs and modes stay as the seeds imply; only a body changes. Every match and every include is a defect site, on the
         // token lists, _include, _has, _revinclude and the forward chain alike.
@@ -453,7 +453,8 @@ public sealed class ReferencePathWitnessTests
 
     private static string Entry(string type, string fullUrl, string mode)
     {
-        // The body is what the owner stores: the id from the URL and, for a seeded Patient, its seeded given name (the owner marker).
+        // The body carries the identity the witness checks, and nothing else: the id from the URL and, for a seeded Patient, its
+        // seeded given name (the owner marker).
         string name = Seeds.TryGetValue(fullUrl, out SeededResource? seed) && seed.Given is { } given ? $",\"name\":[{{\"given\":[\"{given}\"]}}]" : string.Empty;
         return $$$"""{"fullUrl":"{{{fullUrl}}}","search":{"mode":"{{{mode}}}"},"resource":{"resourceType":"{{{type}}}","id":"{{{fullUrl[(fullUrl.LastIndexOf('/', StringComparison.Ordinal) + 1)..]}}}"{{{name}}}}}""";
     }
@@ -469,7 +470,8 @@ public sealed class ReferencePathWitnessTests
         [.. seeds.Where(r => r.Type == type && (parameter == "_id" ? arms.Contains(r.Id) : r.Codes.Any(arms.Contains))).Select(r => Entry(type, r.FullUrl, "match"))];
 
     // The same pages with one entry's body (the resource) changed, entries keeping their URL and mode: omitted, a different
-    // resourceType, a different id, or swapped with another entry's body.
+    // resourceType, a different id, or swapped with another entry's body of another identity. Bodies of the same identity
+    // (east's and west's Observation/ref-dup-own) are skipped: the witness compares identity only, so it cannot tell them apart.
     private static IEnumerable<(string Defect, string[] Pages)> BodyDefects(string[] pages)
     {
         static string[] Edit(string[] pages, Action<Func<(int Page, int Entry), JsonObject>> change)

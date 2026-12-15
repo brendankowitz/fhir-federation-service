@@ -69,7 +69,7 @@ internal sealed class ReferenceWitnessWorld
         ("an ambiguous stored spelling", "Inventory", "east", "none"),
         ("Observation strict probe answered 200", "StrictHandling", "east", "west"),
         ("Observation replay changes", "LastUpdatedReplay", "west", "east"),
-        ("budget exhausted during verification", "Budget", "west", "east"),
+        ("budget exhausted during reference verification", "Budget", "west", "east"),
         ("Patient inventory truncated around a complete witness set", "Budget", "west", "east"),
         ("Observation inventory cursor cycles", "Inventory", "west", "none"),
         ("Observation inventory cursor repeats at the row limit", "Inventory", "west", "none"),
@@ -84,6 +84,9 @@ internal sealed class ReferenceWitnessWorld
         ("token OR honours one arm", "TokenAlternatives", "west", "east"),
         ("token OR honours two arms", "TokenAlternatives", "west", "east"),
         ("reverse-chain sub-query floods its source rows", "ReverseChain", "east", "west"),
+        ("an include fetch after the token lists adds an unrequested Patient", "Include", "east", "west"),
+        ("an include fetch after the token lists changes the Patient", "Include", "east", "west"),
+        ("budget exhausted during token verification", "Budget", "west", "east"),
     ];
 
     /// <summary>The standard witness set on both owners.</summary>
@@ -102,6 +105,18 @@ internal sealed class ReferenceWitnessWorld
         West.AddPatient("wp5", "Ivy", "Jo");
         SeedObservations(East, West, "e");
         SeedObservations(West, East, "w");
+        return this;
+    }
+
+    /// <summary>
+    /// Both owners declare the Observation includes their pinned natives declare: east (Ignixa) <c>Observation:subject</c> and
+    /// <c>Observation:*</c>, west (Microsoft FHIR Server) <c>*</c> and <c>Observation:subject</c>. Neither names the typed
+    /// include; each declares the untyped one explicitly, beside a wildcard that is never evidence.
+    /// </summary>
+    public ReferenceWitnessWorld DeclareNativeIncludes()
+    {
+        East.ObservationIncludes = ["Observation:subject", "Observation:*"];
+        West.ObservationIncludes = ["*", "Observation:subject"];
         return this;
     }
 
@@ -168,7 +183,7 @@ internal sealed class ReferenceWitnessWorld
             case "Observation replay changes":
                 West.ReplayDiffers = true;
                 break;
-            case "budget exhausted during verification":
+            case "budget exhausted during reference verification":
                 West.EndlessReferenceLookups = true;
                 break;
             case "Patient inventory truncated around a complete witness set":
@@ -216,6 +231,15 @@ internal sealed class ReferenceWitnessWorld
             case "reverse-chain sub-query floods its source rows":
                 // East's reverse-chain terminal is e-for, within the bound; west's answer to it passes the source-row limit.
                 West.FloodsIdSearchFor = "e-for";
+                break;
+            case "an include fetch after the token lists adds an unrequested Patient":
+                West.AddsAPatientAfterTokenLists = true;
+                break;
+            case "an include fetch after the token lists changes the Patient":
+                West.ChangesThePatientAfterTokenLists = true;
+                break;
+            case "budget exhausted during token verification":
+                West.EndlessPatientIdLists = true;
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(mutation), mutation, "Unknown mutation.");
@@ -273,6 +297,7 @@ internal sealed class WitnessOwner
     private readonly Dictionary<string, Continuation> _continuations = [];
     private int _unfilteredObservationSearches;
     private int _projectedPatientSearches;
+    private int _tokenListsJustEnded;
     private int _sortedRedemptions;
     private int _nextToken;
     private int _clock;
@@ -416,6 +441,27 @@ internal sealed class WitnessOwner
     public string? FloodsIdSearchFor { get; set; }
 
     /// <summary>
+    /// Gets or sets whether the first single-value Patient <c>_id</c> search answered after this store has served a Patient
+    /// <c>_id</c> list of four alternatives also returns one Patient it was not asked for. The four-arm control is the token
+    /// stage's last Patient list and its single-value searches come before it; the include probe's fetch comes next, so it
+    /// alone sees the break. The reverse chain's later fetch is the same request byte for byte and is answered correctly.
+    /// </summary>
+    public bool AddsAPatientAfterTokenLists { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the first single-value Patient <c>_id</c> search answered after this store has served a Patient
+    /// <c>_id</c> list of four alternatives returns the right Patient at the same version with another given name; as with
+    /// <see cref="AddsAPatientAfterTokenLists"/>, only the include probe's fetch sees it.
+    /// </summary>
+    public bool ChangesThePatientAfterTokenLists { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a Patient <c>_id</c> search of two or more alternatives pages forever, one new Patient per page.
+    /// Only the token stage sends such a list, so the run's budget runs out there, after every witness is found.
+    /// </summary>
+    public bool EndlessPatientIdLists { get; set; }
+
+    /// <summary>
     /// Gets or sets whether an unfiltered, unsorted Patient search (the reference inventory) returns only the shared Patient,
     /// while the sorted search the replay probe sends still sees every Patient.
     /// </summary>
@@ -516,8 +562,11 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether metadata is the reduced Patient-only capture instead of the reference advertisement.</summary>
     public bool ReducedMetadata { get; set; }
 
-    /// <summary>Gets or sets whether the Observation include advertisement declares only the untyped <c>Observation:subject</c>.</summary>
-    public bool AdvertisesOnlyUntypedInclude { get; set; }
+    /// <summary>
+    /// Gets or sets the Observation <c>searchInclude</c> values the reference advertisement declares, in order, in place of the
+    /// fixture's; <see langword="null"/> keeps the fixture's (east both the untyped and typed subject, west only the typed).
+    /// </summary>
+    public IReadOnlyList<string>? ObservationIncludes { get; set; }
 
     public void AddPatient(string id, string family, string given) => Patients.Add(new StoredPatient(id, family, given, Tick()));
 
@@ -538,11 +587,9 @@ internal sealed class WitnessOwner
         if (resourcePath == "metadata")
         {
             string metadata = PrototypeOwners.Metadata(ReducedMetadata ? MetadataName : $"{MetadataName}-reference");
-            if (AdvertisesOnlyUntypedInclude)
+            if (ObservationIncludes is { } includes)
             {
-                metadata = metadata
-                    .Replace("\"searchInclude\": [\"Observation:subject\", \"Observation:subject:Patient\"]", "\"searchInclude\": [\"Observation:subject\"]", StringComparison.Ordinal)
-                    .Replace("\"searchInclude\": [\"Observation:subject:Patient\"]", "\"searchInclude\": [\"Observation:subject\"]", StringComparison.Ordinal);
+                metadata = DeclareObservationIncludes(metadata, includes);
             }
 
             return ScriptedResponse.Json(metadata, beforeHead);
@@ -560,6 +607,18 @@ internal sealed class WitnessOwner
 
     private static ScriptedResponse Read(string? json, Func<CancellationToken, Task>? beforeHead) =>
         json is null ? ScriptedResponse.Status(404) : ScriptedResponse.Json(json, beforeHead);
+
+    // Replaces the Observation searchInclude array of either reference fixture, failing loudly when neither is present (the
+    // reduced capture, or a fixture whose formatting changed) rather than serving the fixture's own declaration unnoticed.
+    private static string DeclareObservationIncludes(string metadata, IReadOnlyList<string> includes)
+    {
+        const string east = "\"searchInclude\": [\"Observation:subject\", \"Observation:subject:Patient\"]";
+        const string west = "\"searchInclude\": [\"Observation:subject:Patient\"]";
+        string fixture = metadata.Contains(east, StringComparison.Ordinal) ? east
+            : metadata.Contains(west, StringComparison.Ordinal) ? west
+            : throw new InvalidOperationException("The metadata fixture has no known Observation searchInclude array to replace.");
+        return metadata.Replace(fixture, $"\"searchInclude\": [{string.Join(", ", includes.Select(i => $"\"{i}\""))}]", StringComparison.Ordinal);
+    }
 
     private static List<(string Key, string Value)> Pairs(string query) =>
         [.. query.Split('&', StringSplitOptions.RemoveEmptyEntries).Select(pair =>
@@ -650,6 +709,14 @@ internal sealed class WitnessOwner
             && Alternatives(searched) is { Count: 3 } triple && triple.All(a => IdOf(a) == ReferenceWitnessWorld.SharedId);
         bool endless = type == "Observation" && subjectLookup && pageSize > 0
             && (EndlessReferenceLookups || EmptyEndlessReferenceLookups || (PagesForeverOnASharedTriple && sharedTriple));
+        List<string>? patientIds = type == "Patient" && filters.FirstOrDefault(f => f.Key == "_id").Value is { } idList ? Alternatives(idList) : null;
+        endless |= EndlessPatientIdLists && patientIds is { Count: >= 2 } && pageSize > 0;
+        bool firstAfterTokenLists = patientIds is { Count: 1 } && Interlocked.CompareExchange(ref _tokenListsJustEnded, 0, 1) == 1;
+        if (patientIds is { Count: >= 4 })
+        {
+            Volatile.Write(ref _tokenListsJustEnded, 1);
+        }
+
         bool reformat = ReformatsFilteredBodies && filters.Count > 0;
         if (type == "Patient")
         {
@@ -669,6 +736,16 @@ internal sealed class WitnessOwner
             if (projected && (ProjectedPatientSearchAddsAPatient || (FirstProjectedPatientSearchAddsAPatient && Interlocked.Increment(ref _projectedPatientSearches) == 1)))
             {
                 patients = patients.Concat(Patients.Where(p => !patients.Contains(p)).Take(1)).ToList();
+            }
+
+            if (firstAfterTokenLists && AddsAPatientAfterTokenLists)
+            {
+                patients = patients.Concat(Patients.Where(p => !patients.Contains(p)).Take(1)).ToList();
+            }
+
+            if (firstAfterTokenLists && ChangesThePatientAfterTokenLists)
+            {
+                patients = patients.Select(p => p with { Given = p.Given + "x" }).ToList();
             }
 
             rows = [.. (sorted ? patients.OrderBy(p => p.LastUpdated, StringComparer.Ordinal) : patients)
@@ -853,7 +930,10 @@ internal sealed class WitnessOwner
         }
         else if (continuation.Endless)
         {
-            page = [Searchsets.Entry(new StoredObservation($"endless-{continuation.Offset}", null, ["c-endless"], "2026-01-01T00:00:00Z").Json())];
+            string row = continuation.Type == "Patient"
+                ? new StoredPatient($"endless-{continuation.Offset}", "Zed", "Zoe", "2026-01-01T00:00:00Z").Json()
+                : new StoredObservation($"endless-{continuation.Offset}", null, ["c-endless"], "2026-01-01T00:00:00Z").Json();
+            page = [Searchsets.Entry(row)];
             more = true;
         }
         else

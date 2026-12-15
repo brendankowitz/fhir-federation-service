@@ -53,7 +53,7 @@ public sealed class PinnedImageCapabilitiesTests
 
     /// <summary>
     /// Staleness guard: the switch claims the product accepts the untyped form, so at least one pinned image must then qualify;
-    /// with the switch off, the typed-only rule rejects both images, which is why runs expect the reference view today.
+    /// with the switch off, the typed-only rule rejects both images, so a run would expect the reference view.
     /// </summary>
     [Fact]
     public void TheSwitch_AgreesWithTheSnapshot()
@@ -83,8 +83,9 @@ public sealed class PinnedImageCapabilitiesTests
         GatewayMetadata.Admission((HttpStatusCode)status, body is null ? null : JsonNode.Parse(body)).ShouldBe(Enum.Parse<OracleAdmission>(admitted));
 
     /// <summary>
-    /// Staleness guard on the container run: with the switch off the run expects the reference view, so a gateway that
-    /// certified (its metadata publishing the include) disagrees with the expectation the admission assertion compares.
+    /// Staleness guard on the container run: with the switch off a run expects the reference view, so a gateway that
+    /// certified (its metadata publishing the include) disagrees with that expectation. The switch is on now, so the guard
+    /// pins the expectation to the explicit off setting; with it on, the expectation is token certification.
     /// </summary>
     [Fact]
     public void AGatewayThatCertifiesWhileTheSwitchIsOff_DisagreesWithTheExpectedAdmission()

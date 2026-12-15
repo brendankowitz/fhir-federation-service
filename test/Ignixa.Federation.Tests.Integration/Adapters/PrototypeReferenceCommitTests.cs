@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
@@ -21,6 +22,8 @@ namespace Ignixa.Federation.Tests.Integration.Adapters;
 /// </summary>
 public sealed class PrototypeReferenceCommitTests
 {
+    private static readonly ResourceType Observation = ResourceType.Parse("Observation");
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     /// <summary>
@@ -165,23 +168,86 @@ public sealed class PrototypeReferenceCommitTests
     }
 
     /// <summary>
-    /// East declares only the untyped include and west only the typed one. The full view publishes the typed include, so it
-    /// is no candidate: the reference view is admitted, with token lists, <c>_include</c> and <c>_has</c> left out and the
-    /// reason logged as information.
+    /// Each owner qualifies for the full view by explicitly declaring the typed or the untyped subject include, whatever the
+    /// other declares and whatever wildcards sit beside it: token lists, <c>_include</c> and <c>_has</c> are certified, the
+    /// published Observation includes are only the typed one, and a client's untyped include still does not plan.
     /// </summary>
-    [Fact]
-    public async Task MixedIncludeDeclarations_KeepTheReferenceView_WithoutTokenLists()
+    [Theory]
+    [MemberData(nameof(QualifyingDeclarations))]
+    public async Task QualifyingIncludeDeclarations_CertifyTheFullView_AndPublishOnlyTheTypedInclude(string[] east, string[] west)
     {
-        await using var rig = await LoggedRig.StartAsync(world => world.East.AdvertisesOnlyUntypedInclude = true);
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.ObservationIncludes = east;
+            world.West.ObservationIncludes = west;
+        });
+
+        PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
+
+        string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
+        admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(2, logs);
+        PrototypeReferenceThreeOwnerTests.TokenListsAreCertified(admission.SearchCapabilities).ShouldBeTrue(logs);
+        admission.SearchCapabilities.Resources.Single(r => r.Type == Observation).SearchIncludes.ShouldBe(["Observation:subject:Patient"]);
+        var planner = new SearchPlanner(admission.SearchCapabilities, new ChainResolutionOptions(), new LimitOptions());
+        planner.Plan(Observation, SearchQuery.Parse("_include=Observation:subject").Query!).Plan.ShouldBeNull("a client's untyped include stays refused");
+        logs.ShouldNotContain("without token OR lists", customMessage: logs);
+        rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
+    }
+
+    /// <summary>
+    /// An owner whose Observation includes declare neither the typed nor the untyped subject include exactly (wildcards only,
+    /// nothing, another path, another target, or another case) is no candidate, whatever the other owner declares: the
+    /// reference view is admitted, with token lists, <c>_include</c> and <c>_has</c> left out and the reason logged as
+    /// information.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(NonQualifyingDeclarations))]
+    public async Task NonQualifyingIncludeDeclarations_KeepTheReferenceView_WithoutTokenLists(string[] east, string[] west)
+    {
+        await using var rig = await LoggedRig.StartAsync(world =>
+        {
+            world.East.ObservationIncludes = east;
+            world.West.ObservationIncludes = west;
+        });
 
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
 
         string logs = string.Join(Environment.NewLine, rig.Logs.Entries.Select(e => e.Message));
         admission.ShouldNotBeNull(logs).ReadableResourceTypes.Length.ShouldBe(2, logs);
         PrototypeReferenceThreeOwnerTests.TokenListsAreCertified(admission.SearchCapabilities).ShouldBeFalse(logs);
-        logs.ShouldContain("without token OR lists, _include or _has: not every shard advertises the Observation:subject:Patient include", customMessage: logs);
+        admission.SearchCapabilities.Resources.Single(r => r.Type == Observation).SearchIncludes.ShouldBeEmpty();
+        (string Category, LogLevel Level, string Message) narrowed = rig.Logs.Entries.Where(e => e.Message.Contains("without token OR lists", StringComparison.Ordinal)).ShouldHaveSingleItem(logs);
+        narrowed.Level.ShouldBe(LogLevel.Information);
+        narrowed.Message.ShouldContain(
+            "without token OR lists, _include or _has: not every shard declares the Observation:subject:Patient or Observation:subject include");
         rig.Logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning, logs);
     }
+
+    public static TheoryData<string[], string[]> QualifyingDeclarations => new()
+    {
+        { ["Observation:subject:Patient"], ["Observation:subject:Patient"] },
+        { ["Observation:subject"], ["Observation:subject"] },
+        { ["Observation:subject"], ["Observation:subject:Patient"] },
+        { ["Observation:subject:Patient"], ["Observation:subject"] },
+        // The pinned natives' own declarations: the untyped include beside a wildcard.
+        { ["Observation:subject", "Observation:*"], ["*", "Observation:subject"] },
+    };
+
+    // A lower-case first letter in a type name is not evidence at all (the reader refuses the statement), so case is varied
+    // where the reader accepts the value: the parameter, the whole source type and the whole target type.
+    public static TheoryData<string[], string[]> NonQualifyingDeclarations => new()
+    {
+        { ["*", "Observation:*", "Observation:subject:*"], ["Observation:subject:Patient"] },
+        { [], ["Observation:subject"] },
+        { ["Observation:performer"], ["Observation:subject:Patient"] },
+        { ["Observation:subject:Group"], ["Observation:subject"] },
+        { ["Observation:Subject"], ["Observation:subject:Patient"] },
+        { ["OBSERVATION:subject"], ["Observation:subject"] },
+        { ["Observation:subject:PATIENT"], ["Observation:subject:Patient"] },
+        { ["Observation:subject:Patient"], ["Observation:subject:*", "*"] },
+        { ["Observation:subject"], [] },
+    };
+
     /// <summary>
     /// Product-facing guard for the container oracle's <see cref="PinnedImageCapabilities.ProductAcceptsUntypedIncludeDeclaration"/>
     /// switch, kept apart from the oracle's fixture-derived expectations: complete token witnesses on scripted owners that
@@ -197,8 +263,9 @@ public sealed class PrototypeReferenceCommitTests
     {
         await using var rig = await LoggedRig.StartAsync(world =>
         {
-            world.East.AdvertisesOnlyUntypedInclude = untypedOnly;
-            world.West.AdvertisesOnlyUntypedInclude = untypedOnly;
+            string[] declaration = untypedOnly ? ["Observation:subject"] : ["Observation:subject:Patient"];
+            world.East.ObservationIncludes = declaration;
+            world.West.ObservationIncludes = declaration;
         });
 
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);

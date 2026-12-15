@@ -9,18 +9,21 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// <summary>
 /// One run of the certified reference paths over the committed seeds against a started catalog host: admission must
 /// certify (a Patient view, a token-narrowed view or a refusal fails with the catalog's own logged reason), the host's
-/// <c>/metadata</c> must publish the Observation reference view, <c>Patient?name=Orchid&amp;_revinclude=Observation:subject&amp;_count=3</c>
+/// <c>/metadata</c> must publish the Observation reference view with the include typed only (<c>Observation:subject:Patient</c>
+/// alone, never the untyped value or a wildcard; design spec §15, item 4), <c>Patient?name=Orchid&amp;_revinclude=Observation:subject&amp;_count=3</c>
 /// and <c>Observation?subject:Patient.name=Orchid</c> must return exactly the entries <see cref="ReferencePathWitness"/> expects,
 /// and, because the seeds witness token OR lists on every owner, one OR list of three alternatives per certified parameter
 /// (Patient <c>_id</c>, Observation <c>_id</c> and <c>code</c>), a narrow <c>_include=Observation:subject:Patient</c> (paged exactly
 /// one match per page, so each page's includes are checked against that page's matches, and once unpaged) and a narrow
-/// distributed <c>_has</c> (an <c>_id</c> list of two Observations on different owners, the certification's reverse-chain shape) must be admitted with 200 and exactly the owner-qualified entries the seeds imply. The opt-in native
+/// distributed <c>_has</c> (an <c>_id</c> list of two Observations on different owners, the certification's reverse-chain shape) must be admitted with 200 and exactly the owner-qualified entries the seeds imply,
+/// while a client's untyped <c>_include=Observation:subject</c> is refused with 400 not-supported. The opt-in native
 /// test runs it over native shards; <see cref="CommittedReferenceSeedTests"/> runs the identical procedure over scripted owners.
 /// </summary>
 internal static class ReferencePathRun
 {
     private const string RevInclude = "/Patient?name=Orchid&_revinclude=Observation:subject&_count=3";
     private const string ForwardChain = "/Observation?subject:Patient.name=Orchid";
+    private const string TypedInclude = "Observation:subject:Patient";
     private const int MaxPages = 20;
 
     // Observation codes only the supplement's token rows hold, one per row: the OR list at the certified bound (three
@@ -32,7 +35,7 @@ internal static class ReferencePathRun
 
     /// <summary>
     /// Waits for admission and requires it to certify, then runs both reference paths, the token OR lists, and the narrow
-    /// <c>_include</c> and <c>_has</c> requests, writing receipts when <paramref name="receipts"/> names a directory.
+    /// <c>_include</c> and <c>_has</c> requests, and checks the untyped include is refused, writing receipts when <paramref name="receipts"/> names a directory.
     /// </summary>
     /// <param name="host">A started catalog host whose logs <paramref name="logs"/> captures.</param>
     /// <param name="logs">The host's captured log entries.</param>
@@ -43,12 +46,14 @@ internal static class ReferencePathRun
     public static async Task RunAsync(SearchHost host, CapturedLogs logs, string eastBase, string westBase, string? receipts, CancellationToken cancellationToken)
     {
         // 1. Admission certifies: the host goes ready without a Patient-view or refusal line, and its /metadata publishes the
-        // Observation reference view. The catalog logs no line for a certified run, only the lookup forms it measured.
+        // Observation reference view with the include typed only (design spec §15, item 4): Observation:subject:Patient alone,
+        // whichever spelling the owners declared, never the untyped value or a wildcard. The catalog logs no line for a
+        // certified run, only the lookup forms it measured.
         await WaitForAdmissionAsync(host, logs, receipts, cancellationToken);
         SearchResult metadata = await host.GetAsync("/metadata", token: null);
         await WriteAsync(receipts, "metadata.json", Receipt("/metadata", metadata), cancellationToken);
         metadata.StatusCode.ShouldBe(HttpStatusCode.OK);
-        ShouldPublishTheReferenceView(metadata.Json);
+        ShouldPublishTheTypedOnlyReferenceView(metadata.Json);
 
         // 2. _revinclude: the two Orchids as matches, every Observation naming either as owner-qualified includes.
         IReadOnlyList<string> revInclude = await ReadPagesAsync(host, RevInclude, "revinclude", receipts, cancellationToken);
@@ -93,6 +98,14 @@ internal static class ReferencePathRun
         string[] hasIds = ["tok-e-1", "obs-dup-xref"];
         IReadOnlyList<string> has = await ReadPagesAsync(host, $"/Patient?_has:Observation:subject:_id={string.Join(',', hasIds)}", "has", receipts, cancellationToken);
         ReferencePathWitness.AssertHas(has, "_id", hasIds, eastBase, westBase);
+
+        // The untyped client include stays refused even though the owners may declare it: `subject` is polymorphic and Patient is
+        // its only certified target. The gateway refuses it as it does every uncertified include, 400 with the not-supported code.
+        const string untypedInclude = "/Observation?_id=tok-e-1&_include=Observation:subject";
+        SearchResult untyped = await host.GetAsync(untypedInclude, host.Token());
+        await WriteAsync(receipts, "untyped-include.json", Receipt(untypedInclude, untyped), cancellationToken);
+        untyped.StatusCode.ShouldBe(HttpStatusCode.BadRequest, untyped.Body);
+        untyped.IssueCode.ShouldBe("not-supported", untyped.Body);
     }
     // Waits for readiness, failing fast with the catalog's own reason when it keeps the Patient view or stays cold. Every
     // catalog line seen is written to admission.log either way.
@@ -136,11 +149,14 @@ internal static class ReferencePathRun
             || m.Contains("without token OR lists, _include or _has", StringComparison.Ordinal)
             || m.Contains("admission refused", StringComparison.Ordinal));
 
-    // The certified view: Observation is published, and Patient publishes the Observation:subject reverse include.
-    private static void ShouldPublishTheReferenceView(JsonElement statement)
+    // The certified view: Observation is published with exactly the typed include (never the untyped value or a wildcard), and
+    // Patient publishes the Observation:subject reverse include.
+    internal static void ShouldPublishTheTypedOnlyReferenceView(JsonElement statement)
     {
         JsonElement[] resources = [.. statement.GetProperty("rest")[0].GetProperty("resource").EnumerateArray()];
-        resources.Select(r => r.GetProperty("type").GetString()).ShouldContain("Observation");
+        JsonElement observation = resources.Single(r => r.GetProperty("type").GetString() == "Observation");
+        observation.TryGetProperty("searchInclude", out JsonElement includes).ShouldBeTrue(statement.GetRawText());
+        includes.EnumerateArray().Select(v => v.GetString()).ShouldBe([TypedInclude], ignoreOrder: false, statement.GetRawText());
         JsonElement patient = resources.Single(r => r.GetProperty("type").GetString() == "Patient");
         patient.TryGetProperty("searchRevInclude", out JsonElement revIncludes).ShouldBeTrue(statement.GetRawText());
         revIncludes.EnumerateArray().Select(v => v.GetString()).ShouldContain("Observation:subject");
