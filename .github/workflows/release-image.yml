@@ -201,8 +201,9 @@ jobs:
           sbom: true
           push: true
 
-      # Decided now, inside the serialized job and after :X.Y.Z exists (so a missing floating tag reads as absent, not
-      # as an unknown package): the repository's current v* tags and the registry's current :X.Y and :latest labels.
+      # Decided now, inside the serialized job and after :X.Y.Z exists (so the package exists): the repository's current
+      # v* tags and the registry's current :X.Y and :latest labels. A floating tag is absent only on a 404 for its own
+      # manifest; any other answer, or any failure reading an existing tag's label, keeps both where they are.
       - name: Decide whether :X.Y and :latest move
         id: floating
         env:

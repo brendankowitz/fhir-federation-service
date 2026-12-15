@@ -6,8 +6,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import json  # noqa: E402
+import subprocess  # noqa: E402
+
 from release_version import (  # noqa: E402
-    REPOSITORY, VersionError, floating_decision, moves_floating_tags, publish_refusal, release_version)
+    REPOSITORY, VersionError, floating_decision, moves_floating_tags, publish_refusal, registry_version, release_version)
 
 
 def props(prefix=None, suffix=None, version=None):
@@ -160,6 +163,76 @@ class FloatingDecisionTests(unittest.TestCase):
     def test_tags_are_accepted_with_or_without_the_refs_prefix(self):
         self.assertFalse(floating_decision('1.0.0', ['v1.1.0'], {'latest': ''})[0])
         self.assertFalse(floating_decision('1.0.0', ['refs/tags/v1.1.0'], {'latest': ''})[0])
+
+
+IMAGE = 'ghcr.io/brendankowitz/fhir-federation-service'
+TOKEN_URL = 'https://ghcr.io/token?service=ghcr.io&scope=repository:brendankowitz/fhir-federation-service:pull'
+MANIFEST_URL = 'https://ghcr.io/v2/brendankowitz/fhir-federation-service/manifests/latest'
+
+
+class RegistryVersionTests(unittest.TestCase):
+    """The inspection boundary: only a 404 for the named tag's own manifest proves it absent. Anything else, including a
+    "not found" while reading an existing image's child manifest or config, is unreadable and keeps the tags."""
+
+    def inspect(self, manifest_status, run_result=None, token_status=200):
+        calls = []
+
+        def http(method, url, headers):
+            calls.append((method, url))
+            if url == TOKEN_URL:
+                return token_status, json.dumps({'token': 'registry-token'}).encode()
+            self.assertEqual(url, MANIFEST_URL)
+            self.assertEqual(headers['Authorization'], 'Bearer registry-token')
+            if isinstance(manifest_status, Exception):
+                raise manifest_status
+            return manifest_status, b''
+
+        def run(arguments, **_):
+            calls.append(('run', ' '.join(arguments)))
+            return run_result
+
+        return registry_version(IMAGE, 'latest', http=http, run=run, credentials=('actor', 'job-token')), calls
+
+    @staticmethod
+    def inspected(returncode=0, stdout='', stderr=''):
+        return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+    @staticmethod
+    def image(labels):
+        return json.dumps({'architecture': 'amd64', 'os': 'linux', 'config': {'Labels': labels}})
+
+    def test_a_404_for_the_tag_manifest_is_absent_and_reads_nothing_else(self):
+        version, calls = self.inspect(404)
+        self.assertEqual(version, '')
+        self.assertFalse([call for call in calls if call[0] == 'run'])
+
+    def test_an_existing_tag_reports_its_version_label(self):
+        version, _ = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})))
+        self.assertEqual(version, '1.0.1')
+
+    def test_an_existing_tag_whose_label_read_says_not_found_is_unreadable(self):
+        # A missing child manifest or config blob of an existing tag: buildx says "not found", but the tag is there.
+        failed = self.inspected(1, stderr='ERROR: ghcr.io/brendankowitz/fhir-federation-service@sha256:abc: not found')
+        version, _ = self.inspect(200, failed)
+        self.assertIsNone(version)
+        self.assertFalse(floating_decision('1.0.0', ['v1.0.0'], {'latest': version, '1.0': ''})[0])
+
+    def test_an_existing_tag_without_a_readable_label_is_unreadable(self):
+        for stdout in (self.image({}), self.image(None), 'not json', json.dumps({'linux/arm64': {}}), '[]'):
+            with self.subTest(stdout=stdout):
+                self.assertIsNone(self.inspect(200, self.inspected(stdout=stdout))[0])
+
+    def test_any_other_manifest_answer_is_unreadable(self):
+        for status in (401, 403, 500, 502, 301, 204):
+            with self.subTest(status=status):
+                version, calls = self.inspect(status)
+                self.assertIsNone(version)
+                self.assertFalse([call for call in calls if call[0] == 'run'])
+
+    def test_a_failed_token_or_lookup_is_unreadable(self):
+        self.assertIsNone(self.inspect(404, token_status=401)[0])
+        self.assertIsNone(self.inspect(404, token_status=500)[0])
+        self.assertIsNone(self.inspect(OSError('connection reset'))[0])
 
 
 if __name__ == '__main__':

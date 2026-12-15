@@ -15,17 +15,22 @@
   release_version.py floating
       In the serialized publish job, after :X.Y.Z is pushed: re-reads the repository's v* tags (gh api) and the
       registry's current :latest and :X.Y version labels, and writes `floating` and `minor` to $GITHUB_OUTPUT. They move
-      only if the version is at least all of them; an unreadable registry label keeps them where they are.
+      only if the version is at least all of them. A floating tag counts as absent only on a 404 for its own manifest;
+      anything else that stops its label being read keeps both where they are.
 
 The gate reads GITHUB_REPOSITORY, GITHUB_REF, GITHUB_EVENT_NAME and REQUESTED_VERSION (the dispatch input) from the
-environment, and its refusal never repeats the requested value. RELEASE_VERSION and IMAGE name the version and image.
+environment, and its refusal never repeats the requested value. RELEASE_VERSION and IMAGE name the version and image;
+floating also reads GITHUB_ACTOR and GH_TOKEN (the job token) for the registry.
 """
 
+import base64
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ElementTree
 
 # The only repository that publishes; a fork's runs never do.
@@ -139,20 +144,63 @@ def _gate():
     return _refuse(refusal) if refusal else 0
 
 
-def _registry_version(reference):
-    """The OCI version label of the image `reference` names: '' if the tag does not exist, None if unreadable."""
-    inspected = subprocess.run(
-        ['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .Image}}'],
-        capture_output=True, text=True)
-    if inspected.returncode != 0:
-        return '' if 'not found' in inspected.stderr.lower() else None
+_MANIFEST_TYPES = ', '.join((
+    'application/vnd.oci.image.index.v1+json',
+    'application/vnd.oci.image.manifest.v1+json',
+    'application/vnd.docker.distribution.manifest.list.v2+json',
+    'application/vnd.docker.distribution.manifest.v2+json'))
+
+
+def _http(method, url, headers):
+    """(status, body) of one registry request; an HTTP error status is returned, a transport failure raises OSError."""
     try:
-        image = json.loads(inspected.stdout)
-    except json.JSONDecodeError:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method, headers=headers), timeout=30) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, b''
+
+
+def registry_version(image, tag, http=_http, run=subprocess.run, credentials=None):
+    """The OCI version label of image:tag in its registry: '' if the tag is absent, None if that cannot be established.
+
+    Absence is proved only by a 404 for the named tag's own manifest (the registry HTTP API, with a pull token for
+    `credentials`, a (user, token) pair). Any other answer, or a failed token or lookup, is unreadable. When the tag
+    exists, its label is read with buildx; any failure there, including a "not found" for a child manifest or config
+    blob of the existing tag, is unreadable too. `http` and `run` are the injectable network and process boundaries.
+    """
+    host, _, repository = image.partition('/')
+    try:
+        headers = {}
+        if credentials:
+            headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(credentials).encode()).decode()
+        status, body = http('GET', f'https://{host}/token?service={host}&scope=repository:{repository}:pull', headers)
+        if status != 200:
+            return None
+        token = json.loads(body)['token']
+        status, _ = http('HEAD', f'https://{host}/v2/{repository}/manifests/{tag}',
+                         {'Authorization': f'Bearer {token}', 'Accept': _MANIFEST_TYPES})
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if status == 404:
+        return ''
+    if status != 200:
+        return None
+
+    inspected = run(['docker', 'buildx', 'imagetools', 'inspect', f'{image}:{tag}', '--format', '{{json .Image}}'],
+                    capture_output=True, text=True)
+    if inspected.returncode != 0:
+        return None
+    try:
+        document = json.loads(inspected.stdout)
+    except ValueError:
         return None
     # A single-platform image is its config; a multi-platform one is a map from platform to config.
-    config = image if 'config' in image else image.get('linux/amd64', {})
-    return ((config.get('config') or {}).get('Labels') or {}).get('org.opencontainers.image.version') or None
+    config = document if isinstance(document, dict) and 'config' in document else (
+        document.get('linux/amd64') if isinstance(document, dict) else None)
+    inner = config.get('config') if isinstance(config, dict) else None
+    labels = inner.get('Labels') if isinstance(inner, dict) else None
+    label = labels.get('org.opencontainers.image.version') if isinstance(labels, dict) else None
+    return label if isinstance(label, str) and label else None
 
 
 def _floating():
@@ -161,7 +209,8 @@ def _floating():
         ['gh', 'api', '--paginate', f"repos/{os.environ['GITHUB_REPOSITORY']}/git/matching-refs/tags/v", '--jq', '.[].ref'],
         check=True, capture_output=True, text=True).stdout.split()
     minor = '.'.join(version.split('.')[:2])
-    registry = {tag: _registry_version(f'{image}:{tag}') for tag in ('latest', minor)}
+    credentials = (os.environ['GITHUB_ACTOR'], os.environ['GH_TOKEN'])
+    registry = {tag: registry_version(image, tag, credentials=credentials) for tag in ('latest', minor)}
     moves, reason = floating_decision(version, tags, registry)
     _output(floating=str(moves).lower(), minor=minor)
     message = f':{minor} and :latest ' + ('move' if moves else 'stay where they are') + f' because {reason}.'
