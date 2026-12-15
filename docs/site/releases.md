@@ -27,6 +27,11 @@ not. The
 workflow refuses to publish from a fork, from any other ref, or a version that `Directory.Build.props` does not
 build. Pull requests that change the image get a dry run, which builds the same image without pushing it.
 
+The workflow also refuses to publish if the `v<version>` tag no longer points at the commit the run started from. It
+checks right before each registry write, but a tag moved during the build itself is caught only afterwards. The
+repository owner protects `v*` tags with a tag ruleset that restricts updates and deletions, which makes a published
+tag immutable; see [deploy/README][deploy].
+
 Publishing is not atomic. Pushing `:<version>` and moving `:<major>.<minor>` and `:latest` are separate registry
 writes, so a failure part-way can leave `:<version>` published with neither alias moved, or only one of them. Rerun
 the release to reconcile them: it reuses `:<version>` and decides the aliases again.
@@ -35,6 +40,7 @@ To run a version that has no published image, build it yourself from the [Docker
 [run a local gateway](quickstart.md).
 
 [releases]: https://github.com/brendankowitz/fhir-federation-service/releases
+[deploy]: ../../deploy/README.md
 [changelog]: ../../CHANGELOG.md
 [props]: ../../Directory.Build.props
 [workflow]: ../../.github/workflows/release-image.yml

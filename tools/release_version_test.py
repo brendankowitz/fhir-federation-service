@@ -13,8 +13,8 @@ import subprocess  # noqa: E402
 import threading  # noqa: E402
 
 from release_version import (  # noqa: E402
-    REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_labels, image_version, manifest,
-    moves_floating_tags,
+    REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_labels, image_version,
+    live_tag_commit, manifest, moves_floating_tags, tag_refusal,
     publish_refusal, registry_version, release_request, release_version)
 
 
@@ -480,33 +480,129 @@ class CreatedLabelTests(unittest.TestCase):
         self.assertEqual(created_label(1765843200), '2025-12-16T00:00:00Z')
 
 
+TAG_OBJECT = '1111111111111111111111111111111111111111'
+TAG_OBJECT_2 = '2222222222222222222222222222222222222222'
+
+
+class LiveTagTests(unittest.TestCase):
+    """The canonical tag as the repository has it now, peeled to its commit, against the run's commit. Checked in the
+    serialized publish job before the build and again before the alias move, so a tag moved after the run started
+    cannot publish the old commit."""
+
+    @staticmethod
+    def api(answers):
+        """A gh runner answering each path from `answers`: a dict for JSON, an int for a gh failure exit."""
+        calls = []
+
+        def run(arguments, **_):
+            assert arguments[:2] == ['gh', 'api'], arguments
+            path = arguments[2]
+            calls.append(path)
+            answer = answers.get(path, 404)
+            if isinstance(answer, int):
+                return subprocess.CompletedProcess(arguments, 1, '', f'gh: Not Found (HTTP {answer})')
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), '')
+
+        return run, calls
+
+    REF = f'repos/{REPOSITORY}/git/ref/tags/v1.0.0'
+
+    def test_a_lightweight_tag_is_its_commit(self):
+        run, _ = self.api({self.REF: {'object': {'type': 'commit', 'sha': COMMIT}}})
+        self.assertEqual(live_tag_commit(REPOSITORY, '1.0.0', run=run), COMMIT)
+
+    def test_an_annotated_tag_chain_is_followed_to_its_commit(self):
+        run, calls = self.api({
+            self.REF: {'object': {'type': 'tag', 'sha': TAG_OBJECT}},
+            f'repos/{REPOSITORY}/git/tags/{TAG_OBJECT}': {'object': {'type': 'tag', 'sha': TAG_OBJECT_2}},
+            f'repos/{REPOSITORY}/git/tags/{TAG_OBJECT_2}': {'object': {'type': 'commit', 'sha': COMMIT}},
+        })
+        self.assertEqual(live_tag_commit(REPOSITORY, '1.0.0', run=run), COMMIT)
+        self.assertIsNone(tag_refusal(REPOSITORY, '1.0.0', COMMIT, run=run))
+        self.assertEqual(len(calls), 6)
+
+    def test_a_missing_ref_an_api_error_or_a_bad_answer_is_no_commit(self):
+        cases = {
+            'missing ref': {},
+            'API error': {self.REF: 500},
+            'not JSON': None,
+            'tree': {self.REF: {'object': {'type': 'tree', 'sha': COMMIT}}},
+            'blob': {self.REF: {'object': {'type': 'blob', 'sha': COMMIT}}},
+            'no object': {self.REF: {'ref': 'refs/tags/v1.0.0'}},
+            'short sha': {self.REF: {'object': {'type': 'commit', 'sha': COMMIT[:7]}}},
+            'a list (prefix match)': {self.REF: [{'object': {'type': 'commit', 'sha': COMMIT}}]},
+            'annotated tag to a tree': {
+                self.REF: {'object': {'type': 'tag', 'sha': TAG_OBJECT}},
+                f'repos/{REPOSITORY}/git/tags/{TAG_OBJECT}': {'object': {'type': 'tree', 'sha': COMMIT}}},
+            'annotated tag missing': {self.REF: {'object': {'type': 'tag', 'sha': TAG_OBJECT}}},
+            'annotated tag cycle': {
+                self.REF: {'object': {'type': 'tag', 'sha': TAG_OBJECT}},
+                f'repos/{REPOSITORY}/git/tags/{TAG_OBJECT}': {'object': {'type': 'tag', 'sha': TAG_OBJECT}}},
+        }
+        for name, answers in cases.items():
+            with self.subTest(name):
+                if answers is None:
+                    def run(arguments, **_):
+                        return subprocess.CompletedProcess(arguments, 0, 'not json', '')
+                else:
+                    run, _ = self.api(answers)
+                self.assertIsNone(live_tag_commit(REPOSITORY, '1.0.0', run=run))
+                self.assertIsNotNone(tag_refusal(REPOSITORY, '1.0.0', COMMIT, run=run))
+
+    def test_a_tag_moved_after_the_run_started_fails_before_any_write(self):
+        # The run started at A (GITHUB_SHA = HEAD = A), then v1.0.0 moved to B while the publish was queued, and
+        # :1.0.0 does not exist yet: without the live check, A would be built and pushed as 1.0.0.
+        run, _ = self.api({self.REF: {'object': {'type': 'commit', 'sha': OTHER_COMMIT}}})
+        self.assertEqual(exact_action(('absent', None), ('1.0.0', COMMIT), lambda digest: None), ('push', None))
+
+        refusal = tag_refusal(REPOSITORY, '1.0.0', COMMIT, run=run)
+
+        self.assertIsNotNone(refusal)
+        self.assertIn('v1.0.0', refusal)
+
+    def test_an_expected_commit_that_is_not_a_full_lowercase_sha_is_refused(self):
+        run, _ = self.api({self.REF: {'object': {'type': 'commit', 'sha': COMMIT}}})
+        for commit in ('', COMMIT[:7], COMMIT.upper()):
+            with self.subTest(commit=commit):
+                self.assertIsNotNone(tag_refusal(REPOSITORY, '1.0.0', commit, run=run))
+
+
 class PublishStepOrderTests(unittest.TestCase):
-    """Every registry read that uses buildx (the exact tag's labels by digest, the floating tags' labels) runs after
+    """The live tag is checked after the eligibility recheck, again in the step right before the build pushes, and
+    again in the same step as the alias move, right before it writes. Every registry read that uses buildx runs after
     Buildx is set up and GHCR is logged in, and every tag write after the exact-version lookup. Keyed on each step's id
     and what it runs, not its display name, so swapping two steps' commands fails it."""
 
-    def test_the_publish_job_logs_in_before_any_registry_read_and_looks_up_before_any_write(self):
+    def test_the_publish_job_checks_the_tag_and_logs_in_before_any_read_and_looks_up_before_any_write(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.github', 'workflows', 'release-image.yml')
         with open(path, encoding='utf-8') as workflow:
             text = workflow.read().replace('\r\n', '\n')
         publish = text[text.index('\n  publish:\n'):]
         steps = []
         for block in publish.split('\n      - name: ')[1:]:
-            fields = dict(re.findall(r'^        (id|uses|run): (.+)$', block, re.MULTILINE))
-            action = fields.get('uses', '').split('@')[0]
-            steps.append((fields.get('id'), action or fields.get('run')))
-        self.assertEqual(steps, [
+            fields = dict(re.findall(r'^        (id|uses): (.+)$', block, re.MULTILINE))
+            run = re.search(r'^        run: (.*)$((?:\n          .*)*)', block, re.MULTILINE)
+            command = None
+            if run:
+                lines = [run.group(1)] if run.group(1) != '|' else []
+                lines += [line.strip() for line in run.group(2).split('\n') if line.strip()]
+                command = tuple(lines)
+            steps.append((fields.get('id'), fields.get('uses', '').split('@')[0] or command))
+        self.assertEqual(steps[:-1], [
             ('checkout', 'actions/checkout'),
-            ('gate', 'python3 -B tools/release_version.py gate'),
+            ('gate', ('python3 -B tools/release_version.py gate',)),
+            ('tag', ('python3 -B tools/release_version.py verify-tag',)),
             ('buildx', 'docker/setup-buildx-action'),
             ('login', 'docker/login-action'),
-            ('exact', 'python3 -B tools/release_version.py exact'),
+            ('exact', ('python3 -B tools/release_version.py exact',)),
             ('meta', 'docker/metadata-action'),
+            ('tag-before-push', ('python3 -B tools/release_version.py verify-tag',)),
             ('build', 'docker/build-push-action'),
-            ('floating', 'python3 -B tools/release_version.py floating'),
-            ('move', 'docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"'),
-            ('summary', '|'),
+            ('floating', ('python3 -B tools/release_version.py floating',)),
+            ('move', ('python3 -B tools/release_version.py verify-tag',
+                      'docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"')),
         ])
+        self.assertEqual(steps[-1][0], 'summary')
 
 
 if __name__ == '__main__':

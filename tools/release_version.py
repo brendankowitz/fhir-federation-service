@@ -14,6 +14,11 @@
   release_version.py gate
       The publish job's in-step check: refuses (exit 1) unless publish_eligible would be true.
 
+  release_version.py verify-tag
+      In the serialized publish job: resolves the repository's tag v<version> now (gh api, peeling annotated tags) and
+      refuses unless it points at GITHUB_SHA. Run after the eligibility recheck, right before the build pushes, and
+      right before the alias move, so a tag moved after the run started cannot publish the old commit.
+
   release_version.py exact
       In the serialized publish job, before building: looks up the exact :X.Y.Z. Absent (a 404 for its own manifest)
       writes exists=false, so it is built and pushed. Present, with the image at its digest labelled exactly X.Y.Z and
@@ -143,6 +148,55 @@ def release_request(version, repository, ref, event, requested):
 def created_label(epoch):
     """The image's org.opencontainers.image.created for a commit time in seconds since the epoch, in UTC."""
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+
+_TAG_DEPTH = 4
+
+
+def live_tag_commit(repository, version, run=subprocess.run):
+    """The commit the repository's tag v<version> points at now, or None if that cannot be established.
+
+    Reads the exact ref with `gh api` (repos/<repository>/git/ref/tags/v<version>). A lightweight tag points at its
+    commit; an annotated tag points at a tag object, followed (git/tags/<sha>) to its commit, at most _TAG_DEPTH deep.
+    A missing ref, a gh or API failure, an unexpected answer or object type, or a deeper chain is None.
+    """
+    def get(path):
+        answered = run(['gh', 'api', path], capture_output=True, text=True)
+        if answered.returncode != 0:
+            return None
+        try:
+            document = json.loads(answered.stdout)
+        except ValueError:
+            return None
+        target = document.get('object') if isinstance(document, dict) else None
+        if not isinstance(target, dict) or not _COMMIT.fullmatch(str(target.get('sha', ''))):
+            return None
+        return target.get('type'), target['sha']
+
+    found = get(f'repos/{repository}/git/ref/tags/v{version}')
+    for _ in range(_TAG_DEPTH):
+        if found is None:
+            return None
+        kind, sha = found
+        if kind == 'commit':
+            return sha
+        if kind != 'tag':
+            return None
+        found = get(f'repos/{repository}/git/tags/{sha}')
+    return None
+
+
+def tag_refusal(repository, version, commit, run=subprocess.run):
+    """Why the tag v<version> does not, right now, point at the run's `commit`, or None if it does."""
+    if not _COMMIT.fullmatch(commit or ''):
+        return 'The run\'s commit is not a full lowercase SHA, so the tag cannot be checked against it.'
+    live = live_tag_commit(repository, version, run=run)
+    if live is None:
+        return f'The tag v{version} could not be resolved to a commit in {repository} (missing, or unreadable).'
+    if live != commit:
+        return (f'The tag v{version} now points at {live}, not at this run\'s commit {commit}; it was moved after the run '
+                'started, so this run does not publish.')
+    return None
 
 
 def _refuse(message):
@@ -355,6 +409,14 @@ def _exact():
     return 0
 
 
+def _verify_tag():
+    refusal = tag_refusal(os.environ['GITHUB_REPOSITORY'], os.environ['RELEASE_VERSION'], os.environ['GITHUB_SHA'])
+    if refusal:
+        return _refuse(refusal)
+    print(f"The tag v{os.environ['RELEASE_VERSION']} still points at this run's commit.")
+    return 0
+
+
 def _output(**values):
     if 'GITHUB_OUTPUT' in os.environ:
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
@@ -366,6 +428,8 @@ def main(argv):
         return _read(argv[2] if len(argv) > 2 else 'Directory.Build.props')
     if len(argv) == 2 and argv[1] == 'gate':
         return _gate()
+    if len(argv) == 2 and argv[1] == 'verify-tag':
+        return _verify_tag()
     if len(argv) == 2 and argv[1] == 'exact':
         return _exact()
     if len(argv) == 2 and argv[1] == 'floating':

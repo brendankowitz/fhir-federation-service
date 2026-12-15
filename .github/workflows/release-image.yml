@@ -198,6 +198,19 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: python3 -B tools/release_version.py gate
 
+      # GITHUB_SHA and the checkout are fixed when the run starts, but the tag can move while the release waits in the
+      # queue. So the repository's tag v<version> is resolved now (annotated tags peeled to their commit) and must still
+      # point at this run's commit; it is checked again right before the build pushes, and in the alias move's own step.
+      # Each check leaves a window before the write it guards (the build itself, for the push), which only a tag ruleset
+      # that forbids updating and deleting v* tags closes (deploy/README). A tag moved during the build leaves :X.Y.Z
+      # labelled with the old commit: the alias move refuses, and a rerun's reuse check fails on the revision label.
+      - name: Refuse a tag that no longer points at this run's commit
+        id: tag
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py verify-tag
+
       # Buildx (pinned, with the BuildKit image) and the GHCR login come before every registry read: the exact tag's
       # label is read by digest with buildx, and the floating tags' labels later, so a private package (as GHCR creates
       # it on the first publish) is readable. No tag is written until the exact-version lookup below decides.
@@ -240,6 +253,14 @@ jobs:
             type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
           labels: org.opencontainers.image.created=${{ needs.version.outputs.created }}
 
+      - name: Refuse a tag moved before the push
+        id: tag-before-push
+        if: steps.exact.outputs.exists == 'false'
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py verify-tag
+
       - name: Build and push
         id: build
         if: steps.exact.outputs.exists == 'false'
@@ -267,14 +288,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B tools/release_version.py floating
 
-      # Retags the :X.Y.Z index (image and attestations) by digest; nothing is rebuilt.
+      # Retags the :X.Y.Z index (image and attestations) by digest; nothing is rebuilt. The tag is re-checked in this
+      # same step, immediately before the write (bash stops at the first failing command).
       - name: Move :X.Y and :latest to this release
         id: move
         if: steps.floating.outputs.floating == 'true'
         env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
           MINOR: ${{ steps.floating.outputs.minor }}
           DIGEST: ${{ steps.exact.outputs.digest || steps.build.outputs.digest }}
-        run: docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+        run: |
+          python3 -B tools/release_version.py verify-tag
+          docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
 
       # Written whenever :X.Y.Z exists (pushed now or reused), even if promotion then failed.
       - name: Summarise
