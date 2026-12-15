@@ -38,16 +38,45 @@ internal static class ReferencePathWitness
     }
 
     /// <summary>
-    /// A token OR list on <paramref name="parameter"/> (<c>_id</c> or <c>code</c>) of <paramref name="type"/>: as matches, exactly
+    /// A token OR list on <paramref name="parameter"/> (<c>_id</c> or <c>code</c>) of <paramref name="type"/>: the arms must be
+    /// three distinct values the seeds witness (each with an exclusive positive), then as matches, exactly
     /// every committed resource of that type on either owner that holds any arm, each at its own owner's base, and nothing else.
     /// </summary>
-    public static void AssertTokenList(IEnumerable<string> rawPageBodies, string type, string parameter, IReadOnlyCollection<string> arms, string eastBase, string westBase) =>
+    public static void AssertTokenList(IEnumerable<string> rawPageBodies, string type, string parameter, IReadOnlyCollection<string> arms, string eastBase, string westBase)
+    {
+        IReadOnlyList<SeededResource> all = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'));
+        AssertArmsAreWitnessed(all, type, parameter, arms);
         AssertEntries(
             rawPageBodies,
-            ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'))
-                .Where(r => r.Type == type && (parameter == "_id" ? arms.Contains(r.Id) : r.Codes.Any(arms.Contains)))
-                .Select(r => ("match", r.FullUrl)),
+            all.Where(r => r.Type == type && Holds(r, parameter, arms)).Select(r => ("match", r.FullUrl)),
             $"{type}?{parameter}={string.Join(',', arms)}");
+    }
+
+    // The expectation is derived from the same seeds as the response, so a typo in an arm shrinks both and the comparison alone
+    // cannot see the arm dropped. Each arm must therefore be witnessed first: three distinct arms, and for each a resource that
+    // holds it and no other arm (an exclusive positive), on every owner for a code and on every owner holding the id (at least
+    // one) for an _id, since a code is seeded on both owners and an id may exist on one.
+    private static void AssertArmsAreWitnessed(IReadOnlyList<SeededResource> all, string type, string parameter, IReadOnlyCollection<string> arms)
+    {
+        const int Alternatives = 3;
+        arms.Distinct(StringComparer.Ordinal).Count().ShouldBe(Alternatives, $"{type}.{parameter} must be tested at {Alternatives} distinct arms.");
+        string[] owners = [.. all.Select(r => r.Owner).Distinct(StringComparer.Ordinal)];
+        foreach (string arm in arms)
+        {
+            string[] others = [.. arms.Where(a => a != arm)];
+            string[] holding = [.. owners.Where(o => all.Any(r => r.Owner == o && r.Type == type && Holds(r, parameter, [arm])))];
+            (parameter == "_id" ? holding.Length > 0 : holding.Length == owners.Length)
+                .ShouldBeTrue($"{type}.{parameter} arm '{arm}' is held on {holding.Length} of {owners.Length} owners in the committed seeds.");
+            foreach (string owner in holding)
+            {
+                all.Any(r => r.Owner == owner && r.Type == type && Holds(r, parameter, [arm]) && !Holds(r, parameter, others))
+                    .ShouldBeTrue($"{type}.{parameter} arm '{arm}' has no exclusive positive on {owner}.");
+            }
+        }
+    }
+
+    private static bool Holds(SeededResource resource, string parameter, IReadOnlyCollection<string> arms) =>
+        parameter == "_id" ? arms.Contains(resource.Id) : resource.Codes.Any(arms.Contains);
 
     /// <summary>
     /// <c>Observation?_id=…&amp;_include=Observation:subject:Patient</c>: as matches, exactly the committed Observations with
