@@ -43,9 +43,10 @@ The shipped `PrototypeCatalog` profile admits Patient `_id`, `given` and `name` 
 read. When the reference witness rows are loaded, it also admits two Observation-to-Patient reference paths:
 `_revinclude=Observation:subject` and the distributed forward chain `Observation?subject:Patient.name=…`. See
 [Follow included and chained results](#follow-included-and-chained-results). It admits `_include`, `_has` and token OR
-lists such as `_id=a,b` only when every owner also certifies token-list arity. This guide's corpus does not hold the
-witnesses for that: they were refused on the deployment it ran against, before token arity could be certified, and an
-offline test predicts they still are (see [Limits](#limits)).
+lists such as `_id=a,b` only when every owner also certifies token-list arity. The committed corpus now holds the token
+witness rows for that, but in the one native run made with them the stock host kept the reference view: neither pinned
+owner advertised the typed `Observation:subject:Patient` include that certification requires. So none of the three was
+admitted natively, and the refusals this guide records were observed in earlier runs (see [Limits](#limits)).
 
 So the shipped client can run the oracle's `name=Orchid` query, which returns both patients; search by id, which also
 returns both; or add `given`, which selects one. For the mode and its registration, see
@@ -343,7 +344,7 @@ Three of these limits were observed: the `_revinclude` cap at `_count=4` (with t
 400 and the `_has` 400. The rest come from [Search support](../site/status.md) and the
 [sample README](../../samples/Ignixa.Federation.SampleClient/README.md), and were not observed here: the chain cap of
 3 witnesses, that the `_include` and `_has` refusals come before any owner is searched, the refusal of token OR lists
-such as `_id=a,b` on this corpus, what a token-certified deployment does instead, and the combination limits.
+such as `_id=a,b`, what a token-certified deployment does instead, and the combination limits.
 
 - **At most 3 matches or witnesses.** Each owner is sent one list that holds the page's matches (for `_revinclude`) or
   the witnesses (for the chain) from all owners, at most 3. A `_revinclude` page with more than 3 matches in total, or
@@ -365,18 +366,32 @@ such as `_id=a,b` on this corpus, what a token-certified deployment does instead
   outcomes=0`, a `stopped after 1 page(s): more pages are available (not fetched).` line, and
   `summary: pages=1 matches=3 includes=6 outcomes=0`. That unfiltered page includes control Patients, which is fine
   here because it is not the Orchid walkthrough.
-- **`_include`, `_has` and token OR lists are refused on this corpus.** Include fetches and the `_has` reverse step
-  send generated `_id` OR lists, so the stock prototype admits `_include=Observation:subject:Patient`, the distributed
-  `_has` and token OR lists of up to 3 values only when every owner also certifies token-list arity, from witness rows
-  [Search support](../site/status.md) lists. The committed seeds this guide's native run used do not hold them (four
-  Patients per owner, and one code on every Observation). The observed refusals below predate that certification; an
-  offline test of the same seeds predicts they stay refused, with 400 `not-supported` before any owner is searched, as
-  do token OR lists such as `_id=a,b`, but that is a prediction, not a native observation. On a deployment whose owners certify token arity, a token list
+- **`_include`, `_has` and token OR lists need token-arity certification, which the pinned natives did not reach.**
+  Include fetches and the `_has` reverse step send generated `_id` OR lists, so the stock prototype admits
+  `_include=Observation:subject:Patient`, the distributed `_has` and token OR lists of up to 3 values only when every
+  owner also certifies token-list arity, from witness rows [Search support](../site/status.md) lists, and every owner
+  advertises the typed include. The committed reference seeds now hold those rows: with the collision corpus each owner
+  holds 5 Patients and 13 Observations, and the token rows are `Patient/tok-pat-east` with `Observation/tok-e-1` to
+  `tok-e-4` on east, and `Patient/tok-pat-west` with `Observation/tok-w-1` to `tok-w-4` on west (codes `tok-amber`,
+  `tok-basalt`, `tok-coral`, `tok-dune`). Offline, `CommittedReferenceSeedTests` certifies token arity over the seeds
+  against scripted owners that advertise the typed include. Natively, one run on 2026-12-15 (head `751f597`; Ignixa
+  `2f07ac88` as east, Microsoft FHIR Server `2a67597a` as west, started by the prototype shards script) failed the
+  opt-in `NativePrototypeReferencePathTests`: the stock catalog admitted only the reference view, with the message "not
+  every shard advertises the Observation:subject:Patient include". East's CapabilityStatement lists
+  `Observation:subject` and `Observation:*` as `searchInclude`, and west's lists `*` and `Observation:subject`; neither
+  lists the typed include. Token OR lists, `_include` and `_has` were therefore not admitted natively in that run.
+  Queried directly, not through the gateway, both owners returned the expected rows for token OR lists of 3 and 4 codes
+  or ids (in both the `,` and `%2C` spellings), for `_include=Observation:subject:Patient` typed and untyped, and for
+  `_has:Observation:subject:code=` with one and two values; that is the owners' behaviour, not a gateway certification.
+  A product change related to this is pending. That run did not rerun this
+  guide's CLI commands, so the refusals below stay attributed to their earlier runs, made before the token rows were
+  committed; the refusal of token OR lists such as `_id=a,b` was not observed through the CLI at all. On a deployment
+  whose owners certify token arity, a token list
   of more than 3 values gets 400 `too-costly` before any owner call, an include fetch for more than 3 targets on one
   owner is sent as consecutive lists of at most 3, and a `_has` whose generated id list for some owner would hold more
   than 3 ids gets 400 `too-costly` after its source-side sub-queries have run (they are charged to the request's
   existing call, byte and time budget) and before any primary request. None of that certified behaviour was observed
-  here. Observed on this corpus, each with exit 4:
+  here. Observed in those earlier runs, each with exit 4:
 
   ```powershell
   dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Observation --param _include=Observation:subject:Patient --read none
@@ -566,7 +581,7 @@ For each of the five runs:
   line does mean `search.mode` `include`.
 - The `Observation.subject` references of the includes and matches. The sample prints none.
 - Reads of includes. The CLI never reads one.
-- The `_include`, `_has` and token-list refusals of this corpus, what a token-certified deployment admits instead,
+- The `_include`, `_has` and token-list refusals, what a token-certified deployment admits instead,
   and the `too-costly` caps.
 - The other oracle cases.
 - HTTP details beyond what the sample reports.
