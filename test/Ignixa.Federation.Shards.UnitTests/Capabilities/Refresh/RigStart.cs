@@ -74,8 +74,10 @@ internal static class RigStart
                     case null:
                         break;
                     case IAsyncDisposable disposable:
-                        // A constructor cannot await. What the rigs acquire disposes without a synchronization context.
-                        disposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                        // A constructor cannot await, so this thread blocks until the disposal completes. The disposal runs on
+                        // the thread pool, where no synchronization context is current, so a disposal that suspends never needs
+                        // this blocked thread to resume, whatever context the caller has.
+                        Task.Run(() => disposable.DisposeAsync().AsTask()).GetAwaiter().GetResult();
                         break;
                     case IDisposable disposable:
                         disposable.Dispose();

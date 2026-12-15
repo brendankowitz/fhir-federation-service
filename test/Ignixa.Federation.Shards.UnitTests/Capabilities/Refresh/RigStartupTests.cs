@@ -141,6 +141,33 @@ public sealed class RigStartupTests
         released.IsReleased.ShouldBeTrue();
     }
 
+    /// <summary>
+    /// A constructor releases on its own thread, which blocks until the release completes. A disposal that suspends must not
+    /// need that thread to resume, even under a synchronization context that runs posted work only on it: the release
+    /// completes rather than deadlocking.
+    /// </summary>
+    [Fact]
+    public async Task ASetupReleasedUnderAContextThatNeedsTheBlockedThread_StillReleases()
+    {
+        await using var released = new SuspendsToRelease();
+        var setup = new InvalidOperationException("the setup failed");
+
+        // A long-running task gets a thread of its own, standing in for the constructor's.
+        Task constructor = Task.Factory.StartNew(
+            () =>
+            {
+                SynchronizationContext.SetSynchronizationContext(new OwnThreadOnlyContext());
+                RigStart.ReleaseAfterFailedSetup(setup, released);
+            },
+            Ct,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+
+        // A deadlocked release never completes: the bound fails the test instead of hanging it.
+        await constructor.WaitAsync(Prompt, Ct);
+        released.IsReleased.ShouldBeTrue();
+    }
+
     // A fetch with a programming error, which the refresher rethrows: its loop ends, faulted, before anything is published.
     private static ShardCapabilityFetch Broken => (_, _) => throw new InvalidOperationException("a broken fetch");
 
@@ -149,6 +176,31 @@ public sealed class RigStartupTests
         public const string Failure = "the release failed";
 
         public void Dispose() => throw new InvalidOperationException(Failure);
+    }
+
+    // Suspends before it releases, as a disposal that awaits I/O does; its continuation goes to the current context.
+    private sealed class SuspendsToRelease : IAsyncDisposable
+    {
+        private volatile bool _released;
+
+        public bool IsReleased => _released;
+
+        public async ValueTask DisposeAsync()
+        {
+            await Task.Yield();
+            _released = true;
+        }
+    }
+
+    // A single-threaded context, like a UI or legacy request context: posted work runs only when its own thread pumps it,
+    // which a thread blocked inside a release never does.
+    private sealed class OwnThreadOnlyContext : SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(SendOrPostCallback Callback, object? State)> _posted = new();
+
+        public override void Post(SendOrPostCallback d, object? state) => _posted.Enqueue((d, state));
+
+        public override SynchronizationContext CreateCopy() => this;
     }
 
     private sealed class Released : IAsyncDisposable
