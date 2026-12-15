@@ -17,7 +17,8 @@ limits in detail, see [search support](status.md), [limits and budgets](limits.m
 The version is set once, in [Directory.Build.props][props], and every assembly reports it. Pushing the tag
 `v<version>` runs the [release image workflow][workflow], which publishes
 `ghcr.io/brendankowitz/fhir-federation-service` as `:<version>`, with build provenance and an SBOM. Releases publish
-one at a time. After pushing `:<version>`, a release re-reads the repository's `v*` tags and the registry's current
+one at a time. A published `:<version>` is never rebuilt or overwritten: a rerun reuses it. After pushing (or reusing)
+`:<version>`, a release re-reads the repository's `v*` tags and the registry's current
 `:<major>.<minor>` and `:latest`, and moves those two only if its version is at least all of them; an unreadable
 version label leaves them unchanged. A re-run or slow older release therefore does not move them backwards, though a
 push to the registry from outside the workflow can still race it. Only stable versions are published; prereleases are

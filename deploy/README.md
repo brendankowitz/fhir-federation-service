@@ -19,12 +19,20 @@ docker build -f deploy/Dockerfile --build-arg RELEASE_VERSION=1.0.0 -t ignixa-fe
 ```
 
 The [release image workflow](../.github/workflows/release-image.yml) builds this way on pull requests (without pushing)
-and publishes `ghcr.io/brendankowitz/fhir-federation-service` only from a `v<version>` tag.
+and publishes `ghcr.io/brendankowitz/fhir-federation-service` only from a `v<version>` tag. A rerun never overwrites a
+published `:X.Y.Z`: if it already exists, the workflow reuses its digest and only re-evaluates `:X.Y` and `:latest`.
 
-A release tag fixes the image's build inputs. Both .NET base images are pinned by digest, and the shipped projects
-restore in locked mode from their committed `packages.lock.json`, so the build fails (NU1004, NU1403) if a package or
-its content changes without the lock files. Byte-for-byte identical image digests across rebuilds are not verified; the
-release also attaches provenance and an SBOM. After changing a package version, run `dotnet restore` and commit the updated lock
+GHCR creates the package as **private** on its first publish. After the first release, the owner makes it public once:
+on GitHub, open the package (the repository's **Packages** list, or your profile's **Packages** tab), then
+**Package settings**, **Danger Zone**, **Change visibility**, **Public**. Until then, anonymous `docker pull` fails
+with an authorization error. Later releases keep the package's visibility.
+
+A release tag fixes the image's build inputs. Both .NET base images are pinned by digest, the workflow pins Buildx and
+the BuildKit image, and the shipped projects restore in locked mode from their committed `packages.lock.json`, so the
+build fails (NU1004, NU1403) if a package or its content changes without the lock files. The image's created label and
+timestamps come from the tagged commit (`SOURCE_DATE_EPOCH`), not the build time. Byte-for-byte identical image digests
+across rebuilds are still not verified (the provenance attestation records the build itself), which is why a published
+`:X.Y.Z` is reused rather than rebuilt. After changing a package version, run `dotnet restore` and commit the updated lock
 files. To move to a newer base image, resolve its tag's current digest with `docker buildx imagetools inspect` and
 update the `FROM` lines.
 

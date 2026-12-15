@@ -2,12 +2,17 @@
 # provenance and SBOM as a release, written to a local OCI archive, never pushed. Publishing happens only from a v*
 # tag, pushed or re-run by manual dispatch, whose version equals the one Directory.Build.props builds.
 #
-# Stable versions only: tools/release_version.py refuses a VersionSuffix, so prereleases are not published here.
-# Publishing is serialized across all release tags (one queue, nothing cancelled). Each release pushes :X.Y.Z first;
-# then, still inside that queue, it re-reads the repository's v* tags and the registry's current :X.Y and :latest (their
-# OCI version labels), and points both at the new digest only if X.Y.Z is at least all of them. An unreadable label keeps
-# them where they are. This holds on a tag push and a dispatch alike; only a push to the registry from outside this
-# workflow can still race it.
+# Stable versions only: tools/release_version.py refuses a VersionSuffix, so prereleases are not published here. In this
+# repository, a tag push or dispatch that may not publish (a mistyped tag, a mismatched version) fails the run; a pull
+# request or a fork is simply not a release.
+#
+# Publishing is serialized across all release tags (one queue, nothing cancelled). Each release first looks up its exact
+# :X.Y.Z. If it already exists, it is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates
+# promotion. If the registry cannot confirm either way, the job fails. Otherwise :X.Y.Z is built and pushed, with its
+# created label and timestamps taken from the tagged commit (SOURCE_DATE_EPOCH). Then, still inside that queue, it
+# re-reads the repository's v* tags and the registry's current :X.Y and :latest (their OCI version labels), and points
+# both at the :X.Y.Z digest only if X.Y.Z is at least all of them. An unreadable label keeps them where they are. Only a
+# push to the registry from outside this workflow can still race it.
 name: Release image
 
 on:
@@ -19,6 +24,8 @@ on:
         description: Version to publish, without the v (for example 1.0.0). Run from the tag v<version>.
         required: true
         type: string
+  # Everything the image build reads: deploy/Dockerfile's COPY inputs (the root build files, src/ and LICENSE), the
+  # build context filter, the version reader and this workflow.
   pull_request:
     paths:
       - 'deploy/**'
@@ -27,13 +34,19 @@ on:
       - 'Directory.Packages.props'
       - 'global.json'
       - 'nuget.config'
+      - '.editorconfig'
+      - 'Ignixa.Federation.slnx'
+      - 'LICENSE'
+      - '.dockerignore'
       - 'tools/release_version*.py'
       - '.github/workflows/release-image.yml'
 
 permissions: {}
 
+# Pull requests share a group per ref, so a new push cancels the old dry run. Every other run has a group of its own,
+# so no run evicts another pending one; releases are serialized by the publish job's own queue.
 concurrency:
-  group: release-image-${{ github.ref }}
+  group: release-image-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -49,6 +62,8 @@ jobs:
       version: ${{ steps.props.outputs.version }}
       floating: ${{ steps.props.outputs.floating }}
       publish_eligible: ${{ steps.props.outputs.publish_eligible }}
+      created: ${{ steps.props.outputs.created }}
+      epoch: ${{ steps.props.outputs.epoch }}
     steps:
       # Full history, so the dry run's preview sees every v* tag.
       - name: Checkout
@@ -63,7 +78,8 @@ jobs:
         run: python3 -B tools/release_version_test.py
 
       # publish_eligible is this run's case-sensitive gate decision (GitHub's expression comparisons ignore case). The
-      # dispatch input reaches it only through the environment.
+      # dispatch input reaches it only through the environment. In this repository, a tag push or dispatch that may not
+      # publish fails here, with a fixed message, so it never goes green without an image.
       - name: Read the version Directory.Build.props builds, and whether this run may publish it
         id: props
         env:
@@ -94,12 +110,19 @@ jobs:
             type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
             type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.floating == 'true' }}
             type=raw,value=latest,enable=${{ needs.version.outputs.floating == 'true' }}
+          labels: org.opencontainers.image.created=${{ needs.version.outputs.created }}
 
+      # Buildx and the BuildKit image are pinned, so a release tag fixes the builder too.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Build without pushing
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
         with:
           context: .
           file: deploy/Dockerfile
@@ -167,18 +190,34 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: python3 -B tools/release_version.py gate
 
-      # Only the exact version here; :X.Y and :latest are decided after the push.
+      # An existing :X.Y.Z is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates promotion.
+      # Absent only on a 404 for its own manifest; if the registry cannot confirm either way, the job fails here.
+      - name: Look up the exact version in the registry
+        id: exact
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py exact
+
+      # Only the exact version here; :X.Y and :latest are decided after the push. The created label is the tagged
+      # commit's time, not the build's.
       - name: Image tag and labels
         id: meta
+        if: steps.exact.outputs.exists == 'false'
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
+          labels: org.opencontainers.image.created=${{ needs.version.outputs.created }}
 
+      # Buildx and the BuildKit image are pinned, so a release tag fixes the builder too.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -189,7 +228,10 @@ jobs:
 
       - name: Build and push
         id: build
+        if: steps.exact.outputs.exists == 'false'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
         with:
           context: .
           file: deploy/Dockerfile
@@ -211,30 +253,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B tools/release_version.py floating
 
-      # Retags the pushed index (image and attestations) by digest; nothing is rebuilt.
+      # Retags the :X.Y.Z index (image and attestations) by digest; nothing is rebuilt.
       - name: Move :X.Y and :latest to this release
+        id: move
         if: steps.floating.outputs.floating == 'true'
         env:
           MINOR: ${{ steps.floating.outputs.minor }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.exact.outputs.digest || steps.build.outputs.digest }}
         run: docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
 
+      # Written whenever :X.Y.Z exists (pushed now or reused), even if promotion then failed.
       - name: Summarise
+        if: always() && (steps.build.outcome == 'success' || steps.exact.outputs.exists == 'true')
         env:
           VERSION: ${{ needs.version.outputs.version }}
-          TAGS: ${{ steps.meta.outputs.tags }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.exact.outputs.digest || steps.build.outputs.digest }}
+          REUSED: ${{ steps.exact.outputs.exists }}
+          DECIDED: ${{ steps.floating.outcome }}
           FLOATING: ${{ steps.floating.outputs.floating }}
+          MOVED: ${{ steps.move.outcome }}
           MINOR: ${{ steps.floating.outputs.minor }}
         run: |
           {
-            echo "### Published ${IMAGE}@${DIGEST}"
-            echo "Version: \`$VERSION\`"
-            echo "$TAGS" | sed 's/^/- `/; s/$/`/'
-            if [ "$FLOATING" = true ]; then
+            if [ "$REUSED" = true ]; then
+              echo "### ${IMAGE}:${VERSION} already existed at ${DIGEST} (not rebuilt)"
+            else
+              echo "### Published ${IMAGE}:${VERSION} at ${DIGEST}"
+            fi
+            if [ "$DECIDED" != success ]; then
+              echo "The promotion decision did not complete (${DECIDED}); :X.Y and :latest were not moved."
+            elif [ "$FLOATING" != true ]; then
+              echo "\`:${MINOR}\` and \`:latest\` were left where they were (see the decision step)."
+            elif [ "$MOVED" = success ]; then
               echo "- \`${IMAGE}:${MINOR}\`"
               echo "- \`${IMAGE}:latest\`"
             else
-              echo "\`:${MINOR}\` and \`:latest\` were left where they were (see the decision step)."
+              echo "Moving \`:${MINOR}\` and \`:latest\` failed (${MOVED}); re-run to retry."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

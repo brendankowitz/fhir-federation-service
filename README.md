@@ -153,7 +153,8 @@ Each version's changes and known limitations are in [CHANGELOG.md](CHANGELOG.md)
 [release image workflow](.github/workflows/release-image.yml), which publishes
 `ghcr.io/brendankowitz/fhir-federation-service` with provenance and an SBOM. It publishes stable versions only;
 prereleases are not published by this workflow. Releases publish one at a time, in a single queue. Each pushes
-`:X.Y.Z`, then re-reads the repository's `v*` tags and the registry's current `:X.Y` and `:latest`, and moves those two
+`:X.Y.Z` unless it already exists (a rerun never rebuilds or overwrites it; if the registry can't confirm either way,
+the run fails), then re-reads the repository's `v*` tags and the registry's current `:X.Y` and `:latest`, and moves those two
 only if `X.Y.Z` is at least all of them (if a current version label can't be read, they stay where they are). So a
 re-run or slow older release does not move them backwards; only a push to the registry from outside this workflow can
 still race it. Only the tag `v<version>` in this repository can publish, and a manual dispatch must name the same

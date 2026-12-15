@@ -6,11 +6,18 @@
                            MAJOR.MINOR.PATCH, and set neither VersionSuffix nor Version);
         floating           whether it is at least every stable v* tag in this checkout (the dry run's preview only);
         publish_eligible   whether this run may publish it (see gate), compared case-sensitively, unlike GitHub's
-                           expressions; the publish job's if: requires it.
-      Exits non-zero only when the props build no publishable version.
+                           expressions; the publish job's if: requires it;
+        created, epoch     the checked-out commit's committer time, as the image's created label and SOURCE_DATE_EPOCH.
+      Exits non-zero when the props build no publishable version, or when this repository's tag push or dispatch asks
+      to publish but may not (a mistyped tag, a mismatched dispatch). A pull request or a fork is simply not a release.
 
   release_version.py gate
       The publish job's in-step check: refuses (exit 1) unless publish_eligible would be true.
+
+  release_version.py exact
+      In the serialized publish job, before building: looks up the exact :X.Y.Z. Absent (a 404 for its own manifest)
+      writes exists=false, so it is built and pushed. Present writes exists=true and its digest, so a rerun reuses it and
+      only re-evaluates promotion. Anything else fails the job rather than overwrite it.
 
   release_version.py floating
       In the serialized publish job, after :X.Y.Z is pushed: re-reads the repository's v* tags (gh api) and the
@@ -29,6 +36,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ElementTree
@@ -110,6 +118,27 @@ def publish_refusal(version, repository, ref, event, requested):
     return None
 
 
+def release_request(version, repository, ref, event, requested):
+    """('publish', None), ('skip', None), or ('fail', message) for this run.
+
+    'fail' is this repository's tag push or dispatch that may not publish, so a mistyped tag or a mismatched dispatch
+    fails the run instead of going green with no image; the message never repeats the dispatch input. A pull request,
+    or any run in another repository, is not a release request: 'skip'.
+    """
+    refusal = publish_refusal(version, repository, ref, event, requested)
+    if refusal is None:
+        return 'publish', None
+    asks_to_publish = event == 'workflow_dispatch' or (event == 'push' and ref.startswith('refs/tags/'))
+    if repository == REPOSITORY and asks_to_publish:
+        return 'fail', f'This run asks to publish but may not: {refusal}'
+    return 'skip', None
+
+
+def created_label(epoch):
+    """The image's org.opencontainers.image.created for a commit time in seconds since the epoch, in UTC."""
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+
 def _refuse(message):
     # The message is one line, and never carries dispatcher input, so it cannot forge another workflow command.
     print('::error::' + message.replace('\r', ' ').replace('\n', ' '), file=sys.stderr)
@@ -125,18 +154,25 @@ def _read(path):
         return _refuse(str(error))
     tags = subprocess.run(['git', 'tag', '--list', 'v*'], check=True, capture_output=True, text=True).stdout.split()
     floating = moves_floating_tags(version, tags)
-    refusal = _run_refusal(version)
-    _output(version=version, floating=str(floating).lower(), publish_eligible=str(refusal is None).lower())
+    epoch = int(subprocess.run(['git', 'log', '-1', '--format=%ct'], check=True, capture_output=True, text=True).stdout)
+    action, message = release_request(version, *_run_context())
+    _output(version=version, floating=str(floating).lower(), publish_eligible=str(action == 'publish').lower(),
+            created=created_label(epoch), epoch=epoch)
     print(f'Directory.Build.props builds {version}; '
           + ('it would move :latest and :X.Y.' if floating else 'a higher release exists, so it moves only its own tag.'))
-    print('This run may publish it.' if refusal is None else f'This run does not publish: {refusal}')
+    if action == 'fail':
+        return _refuse(message)
+    print('This run may publish it.' if action == 'publish' else 'This run is not a release.')
     return 0
 
 
+def _run_context():
+    return (os.environ.get('GITHUB_REPOSITORY', ''), os.environ.get('GITHUB_REF', ''),
+            os.environ.get('GITHUB_EVENT_NAME', ''), os.environ.get('REQUESTED_VERSION', ''))
+
+
 def _run_refusal(version):
-    return publish_refusal(
-        version, os.environ.get('GITHUB_REPOSITORY', ''), os.environ.get('GITHUB_REF', ''),
-        os.environ.get('GITHUB_EVENT_NAME', ''), os.environ.get('REQUESTED_VERSION', ''))
+    return publish_refusal(version, *_run_context())
 
 
 def _gate():
@@ -163,13 +199,55 @@ _OPENER = urllib.request.build_opener(_RefuseRedirects)
 
 
 def _http(method, url, headers):
-    """(status, body) of one registry request, never following a redirect; an HTTP error or redirect status is
-    returned, and a transport failure raises OSError."""
+    """(status, body, headers) of one registry request, never following a redirect; an HTTP error or redirect status
+    is returned, and a transport failure raises OSError."""
     try:
         with _OPENER.open(urllib.request.Request(url, method=method, headers=headers), timeout=30) as response:
-            return response.status, response.read()
+            return response.status, response.read(), dict(response.headers)
     except urllib.error.HTTPError as error:
-        return error.code, b''
+        return error.code, b'', dict(error.headers or {})
+
+
+_DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+
+
+def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pull'):
+    """('absent', None), ('present', digest or None) or ('unreadable', None) for image:tag.
+
+    Absent only on a 404 for the named tag's own manifest (the registry HTTP API, with a token for `credentials`, a
+    (user, token) pair, and `scope`). Any other answer, or a failed token request or lookup, is unreadable. The digest
+    is the manifest's Docker-Content-Digest, when the registry sends a well-formed one.
+    """
+    host, _, repository = image.partition('/')
+    registry = registry or f'https://{host}'
+    try:
+        headers = {}
+        if credentials:
+            headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(credentials).encode()).decode()
+        status, body, _ = http('GET', f'{registry}/token?service={host}&scope=repository:{repository}:{scope}', headers)
+        if status != 200:
+            return 'unreadable', None
+        token = json.loads(body)['token']
+        status, _, answer = http('HEAD', f'{registry}/v2/{repository}/manifests/{tag}',
+                                 {'Authorization': f'Bearer {token}', 'Accept': _MANIFEST_TYPES})
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'unreadable', None
+    if status == 404:
+        return 'absent', None
+    if status != 200:
+        return 'unreadable', None
+    digest = next((value for name, value in answer.items() if name.lower() == 'docker-content-digest'), None)
+    return 'present', digest if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
+
+
+def exact_action(state):
+    """('push', None), ('reuse', digest) or ('fail', message) for the exact tag's manifest state."""
+    found, digest = state
+    if found == 'absent':
+        return 'push', None
+    if found == 'present' and digest and _DIGEST.fullmatch(digest):
+        return 'reuse', digest
+    return 'fail', 'The registry did not confirm whether this exact version exists, so it is not pushed over.'
 
 
 def registry_version(image, tag, http=_http, run=subprocess.run, credentials=None, registry=None):
@@ -181,23 +259,10 @@ def registry_version(image, tag, http=_http, run=subprocess.run, credentials=Non
     blob of the existing tag, is unreadable too. `http` and `run` are the injectable network and process boundaries, and
     `registry` the registry's base URL (https://<the image's host> by default).
     """
-    host, _, repository = image.partition('/')
-    registry = registry or f'https://{host}'
-    try:
-        headers = {}
-        if credentials:
-            headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(credentials).encode()).decode()
-        status, body = http('GET', f'{registry}/token?service={host}&scope=repository:{repository}:pull', headers)
-        if status != 200:
-            return None
-        token = json.loads(body)['token']
-        status, _ = http('HEAD', f'{registry}/v2/{repository}/manifests/{tag}',
-                         {'Authorization': f'Bearer {token}', 'Accept': _MANIFEST_TYPES})
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if status == 404:
+    found, _ = manifest(image, tag, http=http, credentials=credentials, registry=registry)
+    if found == 'absent':
         return ''
-    if status != 200:
+    if found != 'present':
         return None
 
     inspected = run(['docker', 'buildx', 'imagetools', 'inspect', f'{image}:{tag}', '--format', '{{json .Image}}'],
@@ -232,6 +297,19 @@ def _floating():
     return 0
 
 
+def _exact():
+    version, image = os.environ['RELEASE_VERSION'], os.environ['IMAGE']
+    # pull,push, as docker push asks: the package may not exist yet, and the job may create it.
+    state = manifest(image, version, credentials=(os.environ['GITHUB_ACTOR'], os.environ['GH_TOKEN']), scope='pull,push')
+    action, detail = exact_action(state)
+    if action == 'fail':
+        return _refuse(detail)
+    _output(exists=str(action == 'reuse').lower(), digest=detail or '')
+    print(f':{version} exists as {detail}; it is not rebuilt, and only promotion is re-evaluated.' if action == 'reuse'
+          else f':{version} does not exist yet; it is built and pushed.')
+    return 0
+
+
 def _output(**values):
     if 'GITHUB_OUTPUT' in os.environ:
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
@@ -243,6 +321,8 @@ def main(argv):
         return _read(argv[2] if len(argv) > 2 else 'Directory.Build.props')
     if len(argv) == 2 and argv[1] == 'gate':
         return _gate()
+    if len(argv) == 2 and argv[1] == 'exact':
+        return _exact()
     if len(argv) == 2 and argv[1] == 'floating':
         return _floating()
     print(__doc__, file=sys.stderr)

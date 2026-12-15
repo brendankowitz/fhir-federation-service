@@ -12,7 +12,8 @@ import subprocess  # noqa: E402
 import threading  # noqa: E402
 
 from release_version import (  # noqa: E402
-    REPOSITORY, VersionError, floating_decision, moves_floating_tags, publish_refusal, registry_version, release_version)
+    REPOSITORY, VersionError, created_label, exact_action, floating_decision, manifest, moves_floating_tags,
+    publish_refusal, registry_version, release_request, release_version)
 
 
 def props(prefix=None, suffix=None, version=None):
@@ -182,12 +183,12 @@ class RegistryVersionTests(unittest.TestCase):
         def http(method, url, headers):
             calls.append((method, url))
             if url == TOKEN_URL:
-                return token_status, json.dumps({'token': 'registry-token'}).encode()
+                return token_status, json.dumps({'token': 'registry-token'}).encode(), {}
             self.assertEqual(url, MANIFEST_URL)
             self.assertEqual(headers['Authorization'], 'Bearer registry-token')
             if isinstance(manifest_status, Exception):
                 raise manifest_status
-            return manifest_status, b''
+            return manifest_status, b'', {}
 
         def run(arguments, **_):
             calls.append(('run', ' '.join(arguments)))
@@ -314,6 +315,94 @@ class RegistryRedirectTests(unittest.TestCase):
         self.assertEqual([request[0] for request in registry.requests], ['GET', 'HEAD'])
         self.assertEqual(registry.requests[1][2], 'Bearer registry-token')
         self.assertEqual(self.elsewhere.requests, [], 'the redirect was followed, carrying the registry token')
+
+
+DIGEST = 'sha256:' + '0123456789abcdef' * 4
+
+
+class ReleaseRequestTests(unittest.TestCase):
+    """The version job's classification. In this repository, a tag push or a dispatch that may not publish fails the run
+    with a fixed message; a pull request or a fork is simply not a release."""
+
+    def request(self, ref='refs/tags/v1.0.0', event='push', requested='', repository=REPOSITORY):
+        return release_request('1.0.0', repository, ref, event, requested)
+
+    def test_an_eligible_release_publishes(self):
+        self.assertEqual(self.request(), ('publish', None))
+        self.assertEqual(self.request(event='workflow_dispatch', requested='1.0.0'), ('publish', None))
+
+    def test_an_invalid_release_request_here_fails(self):
+        for ref, event, requested in (
+                ('refs/tags/V1.0.0', 'push', ''),
+                ('refs/tags/v1.0.1', 'push', ''),
+                ('refs/tags/v1.0', 'push', ''),
+                ('refs/tags/v1.0.0', 'workflow_dispatch', '1.0.1'),
+                ('refs/tags/v1.0.0', 'workflow_dispatch', '1.0.0\n::error::forged'),
+                ('refs/heads/main', 'workflow_dispatch', '1.0.0')):
+            with self.subTest(ref=ref, event=event, requested=requested):
+                action, message = self.request(ref=ref, event=event, requested=requested)
+                self.assertEqual(action, 'fail')
+                self.assertTrue(message.startswith('This run asks to publish but may not: '))
+                if requested.strip() and requested != '1.0.0':
+                    self.assertNotIn(requested, message)
+
+    def test_a_pull_request_or_a_fork_is_not_a_release(self):
+        for case in (
+                {'ref': 'refs/pull/7/merge', 'event': 'pull_request'},
+                {'repository': 'someone/fhir-federation-service'},
+                {'repository': 'someone/fhir-federation-service', 'event': 'workflow_dispatch', 'requested': '1.0.0'},
+                {'repository': 'someone/fhir-federation-service', 'ref': 'refs/tags/V9.9.9'}):
+            with self.subTest(**case):
+                self.assertEqual(self.request(**case), ('skip', None))
+
+
+class ExactTagTests(unittest.TestCase):
+    """Whether the exact :X.Y.Z is built and pushed: only when the registry confirms it absent. An existing one is
+    reused (a rerun only re-evaluates promotion); an unreadable answer fails the job rather than overwrite."""
+
+    def test_absent_is_pushed(self):
+        self.assertEqual(exact_action(('absent', None)), ('push', None))
+
+    def test_present_is_reused_by_its_digest(self):
+        self.assertEqual(exact_action(('present', DIGEST)), ('reuse', DIGEST))
+
+    def test_unreadable_or_present_without_a_digest_fails(self):
+        for state in (('unreadable', None), ('present', None), ('present', 'sha256:short'), ('present', 'md5:' + '0' * 64)):
+            with self.subTest(state=state):
+                self.assertEqual(exact_action(state)[0], 'fail')
+
+
+class ManifestTests(unittest.TestCase):
+    """The manifest lookup behind both registry decisions."""
+
+    def lookup(self, status, headers=None, scope='pull'):
+        seen = {}
+
+        def http(method, url, request_headers):
+            if '/token?' in url:
+                seen['scope'] = url.rsplit(':', 1)[1]
+                return 200, json.dumps({'token': 'registry-token'}).encode(), {}
+            return status, b'', headers or {}
+
+        return manifest(IMAGE, '1.0.0', http=http, credentials=('actor', 'job-token'), scope=scope), seen
+
+    def test_states_and_digest(self):
+        self.assertEqual(self.lookup(404)[0], ('absent', None))
+        self.assertEqual(self.lookup(200, {'Docker-Content-Digest': DIGEST})[0], ('present', DIGEST))
+        self.assertEqual(self.lookup(200, {'docker-content-digest': DIGEST})[0], ('present', DIGEST))
+        self.assertEqual(self.lookup(200)[0], ('present', None))
+        for status in (401, 403, 500, 302):
+            with self.subTest(status=status):
+                self.assertEqual(self.lookup(status)[0], ('unreadable', None))
+
+    def test_the_scope_is_requested_as_given(self):
+        self.assertEqual(self.lookup(404, scope='pull,push')[1]['scope'], 'pull,push')
+
+
+class CreatedLabelTests(unittest.TestCase):
+    def test_the_created_label_is_the_commit_time_in_utc(self):
+        self.assertEqual(created_label(0), '1970-01-01T00:00:00Z')
+        self.assertEqual(created_label(1765843200), '2025-12-16T00:00:00Z')
 
 
 if __name__ == '__main__':
