@@ -14,7 +14,7 @@ import threading  # noqa: E402
 
 from release_version import (  # noqa: E402
     REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_labels, image_version,
-    live_tag_commit, manifest, moves_floating_tags, tag_refusal,
+    live_tag_commit, manifest, moves_floating_tags, release_labels, tag_refusal,
     publish_refusal, registry_version, release_request, release_version)
 
 
@@ -250,6 +250,11 @@ class RegistryVersionTests(unittest.TestCase):
                 self.assertIsNone(version)
                 self.assertFalse([call for call in calls if call[0] == 'run'])
 
+    def test_floating_label_reads_check_structure_but_not_attestations(self):
+        # The aliases only ever move to a digest just pushed or validated for reuse; these reads only compare versions.
+        standalone_image = json.dumps(standalone(config_with({'org.opencontainers.image.version': '1.0.1'})))
+        self.assertEqual(self.inspect(200, self.inspected(stdout=standalone_image))[0], '1.0.1')
+
     def test_an_existing_tag_reports_its_version_label(self):
         version, _ = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})))
         self.assertEqual(version, '1.0.1')
@@ -412,19 +417,15 @@ class ExactTagTests(unittest.TestCase):
 
     @classmethod
     def labelled(cls, version, revision=COMMIT):
-        """A labels reader backed by the real image_labels, over an injected buildx answer for the digest."""
-        def run(arguments, **_):
-            assert arguments[-3] == f'{IMAGE}@{DIGEST}', arguments  # inspected by digest, never by tag
-            if version is cls.UNREADABLE:  # buildx fails
-                return subprocess.CompletedProcess(arguments, 1, '', 'ERROR: not found')
-            labels = {}
-            if version is not None:
-                labels['org.opencontainers.image.version'] = version
-            if revision is not None:
-                labels['org.opencontainers.image.revision'] = revision
-            return subprocess.CompletedProcess(arguments, 0, RegistryVersionTests.image(labels), '')
-
-        return lambda digest: image_labels(f'{IMAGE}@{digest}', run=run)
+        """A release-labels reader backed by the real release_labels, over injected buildx answers for the digest."""
+        if version is cls.UNREADABLE:
+            return lambda digest: release_labels(IMAGE, digest, run=release_run(None))
+        labels = {}
+        if version is not None:
+            labels['org.opencontainers.image.version'] = version
+        if revision is not None:
+            labels['org.opencontainers.image.revision'] = revision
+        return lambda digest: release_labels(IMAGE, digest, run=release_run(buildx_index(config_with(labels))))
 
     def test_absent_is_pushed(self):
         self.assertEqual(exact_action(('absent', None), EXPECTED, self.labelled('2.0.0')), ('push', None))
@@ -470,21 +471,54 @@ class ExactTagTests(unittest.TestCase):
                 self.assertEqual(exact_action(state, EXPECTED, self.labelled('2.0.0'))[0], 'fail')
 
     @staticmethod
-    def inspected_as(document):
-        """A labels reader backed by the real image_labels, over a raw buildx `{{json .}}` document for the digest."""
-        def run(arguments, **_):
-            return subprocess.CompletedProcess(arguments, 0, json.dumps(document), '')
+    def inspected_as(document, attestation=None):
+        """A release-labels reader backed by the real release_labels, over a buildx `{{json .}}` document for the digest
+        and the raw attestation manifest (a complete SBOM and provenance attestation unless given)."""
+        return lambda digest: release_labels(IMAGE, digest, run=release_run(document, attestation))
 
-        return lambda digest: image_labels(f'{IMAGE}@{digest}', run=run)
-
-    def reuse(self, document):
-        return exact_action(('present', DIGEST), EXPECTED, self.inspected_as(document))[0]
+    def reuse(self, document, attestation=None):
+        return exact_action(('present', DIGEST), EXPECTED, self.inspected_as(document, attestation))[0]
 
     def test_a_buildx_index_of_one_linux_amd64_image_and_its_attestation_is_reused(self):
         self.assertEqual(self.reuse(buildx_index(release_config())), 'reuse')
+        self.assertEqual(self.reuse(buildx_index(release_config()), attestation_manifest(SBOM, PROVENANCE_V02)), 'reuse')
 
-    def test_a_standalone_linux_amd64_manifest_is_reused(self):
-        self.assertEqual(self.reuse(standalone(release_config())), 'reuse')
+    def test_a_standalone_linux_amd64_manifest_is_refused(self):
+        # The release index's runnable child: right labels and platform, but promoting it would drop the attestations.
+        self.assertEqual(self.reuse(standalone(release_config())), 'fail')
+
+    def test_an_index_of_only_the_runnable_image_is_refused(self):
+        child_only = buildx_index(release_config())
+        child_only['manifest']['manifests'] = child_only['manifest']['manifests'][:1]
+        self.assertEqual(self.reuse(child_only), 'fail')
+
+    def test_two_attestations_are_refused(self):
+        twice = buildx_index(release_config(), extra=[attestation(AMD64_DIGEST)])
+        self.assertEqual(self.reuse(twice), 'fail')
+
+    def test_an_attestation_without_an_sbom_is_refused(self):
+        # ignixa-fhir:main-2f07ac8's attestation is exactly this: SLSA provenance v1 and no SBOM.
+        self.assertEqual(self.reuse(buildx_index(release_config()), attestation_manifest(PROVENANCE_V1)), 'fail')
+
+    def test_an_attestation_without_provenance_is_refused(self):
+        self.assertEqual(self.reuse(buildx_index(release_config()), attestation_manifest(SBOM)), 'fail')
+
+    def test_an_empty_or_unreadable_attestation_is_refused(self):
+        not_in_toto = attestation_manifest(SBOM, PROVENANCE_V1)
+        for layer in not_in_toto['layers']:
+            layer['mediaType'] = 'application/octet-stream'
+        cases = {
+            'no layers': attestation_manifest(),
+            'other predicates': attestation_manifest('https://example.org/predicate', 'https://slsa.dev/provenance/v9'),
+            'not in-toto layers': not_in_toto,
+            'an index': {**attestation_manifest(SBOM, PROVENANCE_V1), 'mediaType': INDEX_TYPE},
+            'layers not a list': {**attestation_manifest(), 'layers': {}},
+            'not JSON': 'not json',
+            'buildx fails': RAW_FAILS,
+        }
+        for name, attestation_answer in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.reuse(buildx_index(release_config()), attestation_answer), 'fail')
 
     def test_an_image_for_another_platform_is_refused_even_with_matching_labels(self):
         for os_name, architecture in (('linux', 'arm64'), ('linux', 'arm'), ('windows', 'amd64'), ('linux', 'AMD64')):
@@ -574,6 +608,42 @@ def buildx_index(image, platform=None, extra=()):
              'platform': platform or {'architecture': 'amd64', 'os': 'linux'}}
     return {'name': IMAGE, 'manifest': {'mediaType': INDEX_TYPE, 'manifests': [first, attestation(AMD64_DIGEST), *extra]},
             'image': image}
+
+
+SBOM = 'https://spdx.dev/Document'
+PROVENANCE_V1 = 'https://slsa.dev/provenance/v1'
+PROVENANCE_V02 = 'https://slsa.dev/provenance/v0.2'
+RAW_FAILS = object()
+
+
+def attestation_manifest(*predicates):
+    """The raw attestation manifest buildx pushes, with one in-toto layer per predicate type."""
+    return {'schemaVersion': 2, 'mediaType': MANIFEST_TYPE,
+            'artifactType': 'application/vnd.docker.attestation.manifest.v1+json',
+            'config': {'mediaType': 'application/vnd.oci.empty.v1+json', 'digest': 'sha256:' + 'e' * 64, 'size': 2},
+            'layers': [{'mediaType': 'application/vnd.in-toto+json', 'digest': f'sha256:{index:064x}', 'size': 1,
+                        'annotations': {'in-toto.io/predicate-type': predicate}}
+                       for index, predicate in enumerate(predicates, start=1)]}
+
+
+def release_run(document, attestation=None):
+    """A buildx runner: the index document for `{{json .}}` on IMAGE@DIGEST, and the raw attestation manifest for
+    `--raw` on IMAGE@ATTESTATION_DIGEST (complete unless given; RAW_FAILS fails). Anything else is a test error."""
+    attestation = attestation_manifest(SBOM, PROVENANCE_V1) if attestation is None else attestation
+
+    def run(arguments, **_):
+        if arguments[-1] == '--raw':
+            assert arguments[-2] == f'{IMAGE}@{ATTESTATION_DIGEST}', arguments
+            if attestation is RAW_FAILS:
+                return subprocess.CompletedProcess(arguments, 1, '', 'ERROR: not found')
+            body = attestation if isinstance(attestation, str) else json.dumps(attestation)
+            return subprocess.CompletedProcess(arguments, 0, body, '')
+        assert arguments[-3:] == [f'{IMAGE}@{DIGEST}', '--format', '{{json .}}'], arguments
+        if document is None:
+            return subprocess.CompletedProcess(arguments, 1, '', 'ERROR: not found')
+        return subprocess.CompletedProcess(arguments, 0, json.dumps(document), '')
+
+    return run
 
 
 def standalone(image):

@@ -20,8 +20,11 @@ docker build -f deploy/Dockerfile --build-arg RELEASE_VERSION=1.0.0 -t ignixa-fe
 
 The [release image workflow](../.github/workflows/release-image.yml) builds this way on pull requests (without pushing)
 and publishes `ghcr.io/brendankowitz/fhir-federation-service` only from a `v<version>` tag. A rerun never overwrites a
-published `:X.Y.Z`: if it already exists, the workflow reuses its digest (only if the image there is labelled exactly
-`X.Y.Z`; otherwise it fails before writing any tag) and only re-evaluates `:X.Y` and `:latest`. These are separate
+published `:X.Y.Z`: if it already exists, the workflow reuses its digest and only re-evaluates `:X.Y` and `:latest`.
+It reuses it only if it is exactly what a release publishes: an OCI index of one `linux/amd64` image and that image's
+one buildx attestation, which must carry an SPDX SBOM and SLSA provenance, with the image labelled `X.Y.Z` and the
+tag's commit. A standalone image (such as the index's own child), a missing or incomplete attestation, or any other
+label fails the run before it writes any tag. These are separate
 registry writes, not one atomic update: a failure part-way can leave `:X.Y.Z` published with neither alias moved, or
 only one of them. Rerunning the release reconciles them.
 

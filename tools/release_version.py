@@ -399,6 +399,8 @@ def _single_linux_amd64(whole):
 
 def image_labels(reference, run=subprocess.run):
     """The OCI labels of the one linux/amd64 image `reference` names (a tag or a digest), or None if they cannot be read.
+    The floating tags' label reads use this structure check alone; reuse uses release_labels, which adds the release
+    shape and its attestations.
 
     Read from one `buildx imagetools inspect --format '{{json .}}'`, so the structure and the labels are the same
     snapshot. Promotion moves the whole manifest, so it must hold exactly one runnable image, linux/amd64 (no variant):
@@ -407,20 +409,70 @@ def image_labels(reference, run=subprocess.run):
     image of any platform or version, an unknown manifest type, a config that is not linux/amd64, or buildx failing
     (including a "not found" for a child manifest or config blob) is None.
     """
+    return _labels(_single_linux_amd64(_inspect(reference, run)))
+
+
+def _inspect(reference, run):
+    """buildx's `{{json .}}` for `reference`, or None if buildx fails or answers something other than JSON."""
     inspected = run(['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .}}'],
                     capture_output=True, text=True)
     if inspected.returncode != 0:
         return None
     try:
-        whole = json.loads(inspected.stdout)
+        return json.loads(inspected.stdout)
     except ValueError:
         return None
-    config = _single_linux_amd64(whole)
-    if config is None:
-        return None
-    inner = config.get('config')
+
+
+def _labels(config):
+    """The string labels of an image config, or None."""
+    inner = config.get('config') if isinstance(config, dict) else None
     labels = inner.get('Labels') if isinstance(inner, dict) else None
     return {name: value for name, value in labels.items() if isinstance(value, str)} if isinstance(labels, dict) else None
+
+
+_SBOM = 'https://spdx.dev/Document'
+_PROVENANCE = ('https://slsa.dev/provenance/v0.2', 'https://slsa.dev/provenance/v1')
+
+
+def release_labels(image, digest, run=subprocess.run):
+    """The OCI labels of the release image@digest, or None unless it is a release exactly as this workflow publishes it.
+
+    image_labels' checks, and more, because reuse promotes this digest: it must be an OCI index (never a standalone
+    image manifest, such as the index's runnable child) of exactly one runnable linux/amd64 image and exactly one buildx
+    attestation manifest for that image, and that attestation (read raw, by its digest) must carry an in-toto layer with
+    an SPDX SBOM and one with SLSA provenance (v0.2 or v1). Anything missing or unreadable is None.
+    """
+    whole = _inspect(f'{image}@{digest}', run)
+    if not isinstance(whole, dict) or not isinstance(whole.get('manifest'), dict):
+        return None
+    if whole['manifest'].get('mediaType') not in _INDEX_TYPES or _single_linux_amd64(whole) is None:
+        return None
+    entries = whole['manifest']['manifests']
+    attestations = [entry for entry in entries if entry.get('platform') == {'architecture': 'unknown', 'os': 'unknown'}]
+    if len(entries) != 2 or len(attestations) != 1 or not _DIGEST.fullmatch(str(attestations[0].get('digest', ''))):
+        return None
+    raw = run(['docker', 'buildx', 'imagetools', 'inspect', f"{image}@{attestations[0]['digest']}", '--raw'],
+              capture_output=True, text=True)
+    if raw.returncode != 0:
+        return None
+    try:
+        attestation = json.loads(raw.stdout)
+    except ValueError:
+        return None
+    if not isinstance(attestation, dict) or attestation.get('mediaType') not in _IMAGE_TYPES:
+        return None
+    layers = attestation.get('layers')
+    if not isinstance(layers, list):
+        return None
+    predicates = {
+        (layer.get('annotations') or {}).get('in-toto.io/predicate-type')
+        for layer in layers
+        if isinstance(layer, dict) and layer.get('mediaType') == 'application/vnd.in-toto+json'
+        and isinstance(layer.get('annotations'), dict)}
+    if _SBOM not in predicates or not predicates.intersection(_PROVENANCE):
+        return None
+    return _labels(_single_linux_amd64(whole))
 
 
 def _floating():
@@ -448,7 +500,7 @@ def _exact():
     checked_out = subprocess.run(['git', 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
     if checked_out != commit:
         return _refuse('The checked-out commit is not the run\'s commit, so an existing image cannot be checked against it.')
-    action, detail = exact_action(state, (version, commit), lambda digest: image_labels(f'{image}@{digest}'))
+    action, detail = exact_action(state, (version, commit), lambda digest: release_labels(image, digest))
     if action == 'fail':
         return _refuse(detail)
     _output(exists=str(action == 'reuse').lower(), digest=detail or '')

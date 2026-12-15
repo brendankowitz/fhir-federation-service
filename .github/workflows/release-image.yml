@@ -7,8 +7,10 @@
 # request or a fork is simply not a release.
 #
 # Publishing is serialized across all release tags (one queue, nothing cancelled). Each release first looks up its exact
-# :X.Y.Z. If it already exists, it is never rebuilt or overwritten: a rerun reuses its digest, but only if the image at
-# that digest is labelled exactly X.Y.Z and with the tag's commit, and only re-evaluates promotion. If the registry cannot confirm either way, or
+# :X.Y.Z. If it already exists, it is never rebuilt or overwritten: a rerun reuses its digest, but only if that digest is
+# a release exactly as this workflow publishes it (an OCI index of one linux/amd64 image and its one buildx attestation,
+# carrying an SPDX SBOM and SLSA provenance) and the image is labelled exactly X.Y.Z and with the tag's commit, and only
+# re-evaluates promotion. If the registry cannot confirm either way, or
 # the label is missing, unreadable or different, the job fails before any tag is written. Otherwise :X.Y.Z is built and pushed, with its
 # created label and timestamps taken from the tagged commit (SOURCE_DATE_EPOCH). Then, still inside that queue, it
 # re-reads the repository's v* tags and the registry's current :X.Y and :latest (their OCI version labels), and points
@@ -231,9 +233,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # An existing :X.Y.Z is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates promotion,
-      # after checking, by digest, that the image there is labelled exactly X.Y.Z and with this tag's commit (GITHUB_SHA,
-      # which metadata-action writes as org.opencontainers.image.revision when it builds). Absent only on a 404 for its own
-      # manifest; an unreadable lookup or a missing, unreadable or different label fails the job here, before any write.
+      # after checking, by digest, that it is an OCI index of one linux/amd64 image and that image's one buildx
+      # attestation (read raw, it must carry an SPDX SBOM and SLSA provenance; a standalone image, such as the index's
+      # child, is refused), and that the image is labelled exactly X.Y.Z and with this tag's commit (GITHUB_SHA, which
+      # metadata-action writes as org.opencontainers.image.revision when it builds). Absent only on a 404 for its own
+      # manifest; an unreadable lookup, a different shape, a missing attestation, or a missing, unreadable or different
+      # label fails the job here, before any write.
       - name: Look up the exact version in the registry
         id: exact
         env:
