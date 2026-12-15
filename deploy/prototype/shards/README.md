@@ -166,7 +166,7 @@ opt-in `NativePrototypeReferencePathTests` runs the same requests against these 
 `Patient?_has:Observation:subject:_id=tok-e-1,obs-dup-xref`, the certification's own reverse-chain shape. East's
 `tok-e-1` names east's `Patient/tok-pat-east` and west's `obs-dup-xref` names east's `Patient/dup`, so the gateway
 resolves both subjects at east and answers with exactly those two Patients and nothing from west; a gateway that passed
-`_has` through to each shard would also return west's own `Patient/dup`, and the test fails it. Observed on 2026-12-15 against the pinned natives (Ignixa
+`_has` through to each shard would return west's own `Patient/dup` in place of east's, and the test fails it. Observed on 2026-12-15 against the pinned natives (Ignixa
 `2f07ac88` east, Microsoft FHIR Server `2a67597a` west, started by this launcher) on the pull request branch, that test
 fails: the stock catalog admitted only the reference view, with the message "not every shard advertises the
 `Observation:subject:Patient` include". The failure is on that precondition, not on the seeds. East's CapabilityStatement

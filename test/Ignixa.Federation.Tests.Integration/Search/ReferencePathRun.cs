@@ -81,7 +81,7 @@ internal static class ReferencePathRun
         // _count=1 pages the three matches one per page; AssertInclude requires exactly that split.
         ReferencePathWitness.AssertInclude(include, includedIds, 1, eastBase, westBase);
 
-        // The same _include unpaged (three matches on one page), so east's include fetch is the two-id list _id=dup,tok-pat-east.
+        // The same _include unpaged (three matches on one page), so east's include fetch is _id=tok-pat-east,dup.
         IReadOnlyList<string> includeUnpaged = await ReadPagesAsync(
             host, $"/Observation?_id={string.Join(',', includedIds)}&_include=Observation:subject:Patient&_count=3", "include-unpaged", receipts, cancellationToken);
         ReferencePathWitness.AssertInclude(includeUnpaged, includedIds, 3, eastBase, westBase);
