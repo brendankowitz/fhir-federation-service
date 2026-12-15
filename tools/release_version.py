@@ -16,9 +16,10 @@
 
   release_version.py exact
       In the serialized publish job, before building: looks up the exact :X.Y.Z. Absent (a 404 for its own manifest)
-      writes exists=false, so it is built and pushed. Present, with the image at its digest labelled exactly X.Y.Z,
-      writes exists=true and that digest, so a rerun reuses it and only re-evaluates promotion. Anything else (an
-      unreadable lookup, or a missing, unreadable or different label) fails the job before any tag is written.
+      writes exists=false, so it is built and pushed. Present, with the image at its digest labelled exactly X.Y.Z and
+      exactly the tag's commit (GITHUB_SHA, checked against the checkout), writes exists=true and that digest, so a rerun
+      reuses it and only re-evaluates promotion. Anything else (an unreadable lookup, a missing, unreadable or different
+      label, or a moved tag) fails the job before any tag is written.
 
   release_version.py floating
       In the serialized publish job, after :X.Y.Z is pushed: re-reads the repository's v* tags (gh api) and the
@@ -58,17 +59,21 @@ def release_version(props_xml):
     """Returns the stable version the given Directory.Build.props text builds, or raises VersionError."""
     root = ElementTree.fromstring(props_xml)
 
-    def single(name):
-        values = [element.text.strip() for element in root.iter(name) if element.text and element.text.strip()]
-        if len(values) > 1:
-            raise VersionError(f'{name} is set {len(values)} times in Directory.Build.props')
-        return values[0] if values else ''
+    def assigned(name):
+        """Every assignment of `name`, empty ones included: MSBuild applies the last, so a second or an empty one (which
+        clears the property) is never ignored here."""
+        return [(element.text or '').strip() for element in root.iter(name)]
 
-    if single('Version'):
+    if assigned('Version'):
         raise VersionError('Directory.Build.props sets Version; set VersionPrefix instead')
-    if single('VersionSuffix'):
-        raise VersionError('Directory.Build.props sets VersionSuffix; this workflow publishes stable versions only')
-    prefix = single('VersionPrefix')
+    if assigned('VersionSuffix'):
+        raise VersionError('Directory.Build.props sets VersionSuffix (even empty); this workflow publishes stable versions '
+                           'only, so leave it unset')
+    prefixes = assigned('VersionPrefix')
+    if len(prefixes) != 1 or not prefixes[0]:
+        raise VersionError(f'Directory.Build.props must assign VersionPrefix exactly once, non-empty; it assigns it '
+                           f'{len(prefixes)} time(s)' + (', empty' if prefixes and not all(prefixes) else ''))
+    prefix = prefixes[0]
     if not STABLE.fullmatch(prefix):
         raise VersionError(f'Directory.Build.props builds no stable SemVer version (VersionPrefix {prefix!r})')
     return prefix
@@ -210,6 +215,9 @@ def _http(method, url, headers):
 
 
 _DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+_COMMIT = re.compile(r'[0-9a-f]{40}')
+_VERSION_LABEL = 'org.opencontainers.image.version'
+_REVISION_LABEL = 'org.opencontainers.image.revision'
 
 
 def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pull'):
@@ -241,21 +249,31 @@ def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pul
     return 'present', digest if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
 
 
-def exact_action(state, version, label_of):
+def exact_action(state, expected, labels_of):
     """('push', None), ('reuse', digest) or ('fail', message) for the exact tag's manifest state.
 
-    An existing tag is reused only if the image at its digest, read by `label_of(digest)`, is labelled exactly
-    `version`: the digest checked is the one promotion then moves :X.Y and :latest to. A missing, unreadable or
-    different label fails, before any tag is written.
+    `expected` is (version, commit): the release version and the full 40-character lowercase SHA of the tag's commit.
+    An existing tag is reused only if the image at its digest, read by `labels_of(digest)`, is labelled with exactly
+    that version (org.opencontainers.image.version) and that commit (org.opencontainers.image.revision): the digest
+    checked is the one promotion then moves :X.Y and :latest to. A missing, unreadable or different label, or a moved
+    tag, fails before any tag is written.
     """
+    version, commit = expected
     found, digest = state
     if found == 'absent':
         return 'push', None
     if found != 'present' or not digest or not _DIGEST.fullmatch(digest):
         return 'fail', 'The registry did not confirm whether this exact version exists, so it is not pushed over.'
-    if label_of(digest) != version:
-        return 'fail', (f'The image the :{version} tag points at is not labelled {version} (or its label could not be '
+    if not _COMMIT.fullmatch(commit or ''):
+        return 'fail', 'The tag\'s commit is not a full lowercase SHA, so an existing image cannot be checked against it.'
+    labels = labels_of(digest)
+    if labels is None or labels.get(_VERSION_LABEL) != version:
+        return 'fail', (f'The image the :{version} tag points at is not labelled {version} (or its labels could not be '
                         'read), so it is neither reused nor overwritten; nothing was promoted.')
+    if labels.get(_REVISION_LABEL) != commit:
+        return 'fail', (f'The image the :{version} tag points at was built from another commit than this tag (the tag was '
+                        'moved, or its revision label is missing), so it is neither reused nor overwritten; nothing was '
+                        'promoted.')
     return 'reuse', digest
 
 
@@ -279,6 +297,14 @@ def registry_version(image, tag, http=_http, run=subprocess.run, credentials=Non
 def image_version(reference, run=subprocess.run):
     """The OCI version label of the image `reference` names (a tag or a digest), or None if it cannot be read: buildx
     failing for any reason, including a "not found" for a child manifest or config blob, or a missing label."""
+    labels = image_labels(reference, run=run)
+    label = labels.get(_VERSION_LABEL) if labels else None
+    return label if isinstance(label, str) and label else None
+
+
+def image_labels(reference, run=subprocess.run):
+    """The OCI labels of the image `reference` names (a tag or a digest), or None if they cannot be read: buildx
+    failing for any reason, including a "not found" for a child manifest or config blob."""
     inspected = run(['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .Image}}'],
                     capture_output=True, text=True)
     if inspected.returncode != 0:
@@ -292,8 +318,7 @@ def image_version(reference, run=subprocess.run):
         document.get('linux/amd64') if isinstance(document, dict) else None)
     inner = config.get('config') if isinstance(config, dict) else None
     labels = inner.get('Labels') if isinstance(inner, dict) else None
-    label = labels.get('org.opencontainers.image.version') if isinstance(labels, dict) else None
-    return label if isinstance(label, str) and label else None
+    return {name: value for name, value in labels.items() if isinstance(value, str)} if isinstance(labels, dict) else None
 
 
 def _floating():
@@ -315,8 +340,13 @@ def _exact():
     version, image = os.environ['RELEASE_VERSION'], os.environ['IMAGE']
     # pull,push, as docker push asks: the package may not exist yet, and the job may create it.
     state = manifest(image, version, credentials=(os.environ['GITHUB_ACTOR'], os.environ['GH_TOKEN']), scope='pull,push')
-    # By digest, so the image checked is exactly the one promotion would move the aliases to.
-    action, detail = exact_action(state, version, lambda digest: image_version(f'{image}@{digest}'))
+    # By digest, so the image checked is exactly the one promotion would move the aliases to; against the tag's commit,
+    # which metadata-action writes as the revision label on the build path (GITHUB_SHA).
+    commit = os.environ['GITHUB_SHA']
+    checked_out = subprocess.run(['git', 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+    if checked_out != commit:
+        return _refuse('The checked-out commit is not the run\'s commit, so an existing image cannot be checked against it.')
+    action, detail = exact_action(state, (version, commit), lambda digest: image_labels(f'{image}@{digest}'))
     if action == 'fail':
         return _refuse(detail)
     _output(exists=str(action == 'reuse').lower(), digest=detail or '')

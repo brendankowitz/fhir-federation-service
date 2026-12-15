@@ -8,7 +8,7 @@
 #
 # Publishing is serialized across all release tags (one queue, nothing cancelled). Each release first looks up its exact
 # :X.Y.Z. If it already exists, it is never rebuilt or overwritten: a rerun reuses its digest, but only if the image at
-# that digest is labelled exactly X.Y.Z, and only re-evaluates promotion. If the registry cannot confirm either way, or
+# that digest is labelled exactly X.Y.Z and with the tag's commit, and only re-evaluates promotion. If the registry cannot confirm either way, or
 # the label is missing, unreadable or different, the job fails before any tag is written. Otherwise :X.Y.Z is built and pushed, with its
 # created label and timestamps taken from the tagged commit (SOURCE_DATE_EPOCH). Then, still inside that queue, it
 # re-reads the repository's v* tags and the registry's current :X.Y and :latest (their OCI version labels), and points
@@ -118,7 +118,7 @@ jobs:
             type=raw,value=latest,enable=${{ needs.version.outputs.floating == 'true' }}
           labels: org.opencontainers.image.created=${{ needs.version.outputs.created }}
 
-      # Buildx and the BuildKit image are pinned, so a release tag fixes the builder too.
+      # Buildx, the BuildKit image and (below) the SBOM scanner are pinned, so a release tag fixes the builder too.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
@@ -137,7 +137,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
-          sbom: true
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           push: false
           outputs: type=oci,dest=${{ runner.temp }}/image.oci.tar
 
@@ -184,6 +184,7 @@ jobs:
       packages: write
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -191,6 +192,7 @@ jobs:
       # A release is always a tag's commit: a dispatch re-runs a tag, it never publishes a branch. The dispatch input
       # reaches the check only through the environment, and its refusal never repeats it.
       - name: Refuse a ref or version that does not match Directory.Build.props
+        id: gate
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           REQUESTED_VERSION: ${{ inputs.version }}
@@ -200,12 +202,14 @@ jobs:
       # label is read by digest with buildx, and the floating tags' labels later, so a private package (as GHCR creates
       # it on the first publish) is readable. No tag is written until the exact-version lookup below decides.
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.39.1
           driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Log in to GHCR
+        id: login
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -213,7 +217,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # An existing :X.Y.Z is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates promotion,
-      # after checking, by digest, that the image there is labelled exactly X.Y.Z. Absent only on a 404 for its own
+      # after checking, by digest, that the image there is labelled exactly X.Y.Z and with this tag's commit (GITHUB_SHA,
+      # which metadata-action writes as org.opencontainers.image.revision when it builds). Absent only on a 404 for its own
       # manifest; an unreadable lookup or a missing, unreadable or different label fails the job here, before any write.
       - name: Look up the exact version in the registry
         id: exact
@@ -249,7 +254,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
-          sbom: true
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           push: true
 
       # Decided now, inside the serialized job and after :X.Y.Z exists (so the package exists): the repository's current
@@ -273,6 +278,7 @@ jobs:
 
       # Written whenever :X.Y.Z exists (pushed now or reused), even if promotion then failed.
       - name: Summarise
+        id: summary
         if: always() && (steps.build.outcome == 'success' || steps.exact.outputs.exists == 'true')
         env:
           VERSION: ${{ needs.version.outputs.version }}

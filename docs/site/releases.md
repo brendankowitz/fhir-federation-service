@@ -6,8 +6,8 @@ sidebar_position: 20
 
 # Releases
 
-**1.0.0** is the first release: one read-only FHIR R4 search endpoint in front of several FHIR servers, with each
-result keeping its owning shard. It is not tagged yet; the owner dates and publishes it.
+Ignixa Federation is one read-only FHIR R4 search endpoint in front of several FHIR servers, with each result keeping
+its owning shard. Which versions are published, and when, is on the repository's [GitHub Releases][releases] page.
 
 The [CHANGELOG][changelog] lists what each version adds, its security changes and its known limitations. For the
 limits in detail, see [search support](status.md), [limits and budgets](limits.md) and [security](security.md).
@@ -31,8 +31,10 @@ Publishing is not atomic. Pushing `:<version>` and moving `:<major>.<minor>` and
 writes, so a failure part-way can leave `:<version>` published with neither alias moved, or only one of them. Rerun
 the release to reconcile them: it reuses `:<version>` and decides the aliases again.
 
-Until a version is tagged, build the image yourself from the [Dockerfile][dockerfile]; see [run a local gateway](quickstart.md).
+To run a version that has no published image, build it yourself from the [Dockerfile][dockerfile]; see
+[run a local gateway](quickstart.md).
 
+[releases]: https://github.com/brendankowitz/fhir-federation-service/releases
 [changelog]: ../../CHANGELOG.md
 [props]: ../../Directory.Build.props
 [workflow]: ../../.github/workflows/release-image.yml

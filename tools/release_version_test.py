@@ -8,11 +8,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import http.server  # noqa: E402
 import json  # noqa: E402
+import re  # noqa: E402
 import subprocess  # noqa: E402
 import threading  # noqa: E402
 
 from release_version import (  # noqa: E402
-    REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_version, manifest, moves_floating_tags,
+    REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_labels, image_version, manifest,
+    moves_floating_tags,
     publish_refusal, registry_version, release_request, release_version)
 
 
@@ -61,6 +63,22 @@ class ReleaseVersionTests(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaises(VersionError):
                     release_version(text)
+
+    def test_an_empty_or_repeated_assignment_is_refused(self):
+        cases = {
+            'empty VersionPrefix': '<VersionPrefix></VersionPrefix>',
+            'blank VersionPrefix': '<VersionPrefix>  </VersionPrefix>',
+            'self-closing VersionPrefix': '<VersionPrefix />',
+            'empty then real VersionPrefix': '<VersionPrefix /><VersionPrefix>1.0.0</VersionPrefix>',
+            'real then empty VersionPrefix': '<VersionPrefix>1.0.0</VersionPrefix><VersionPrefix></VersionPrefix>',
+            'empty Version': '<VersionPrefix>1.0.0</VersionPrefix><Version></Version>',
+            'empty VersionSuffix': '<VersionPrefix>1.0.0</VersionPrefix><VersionSuffix />',
+            'two empty VersionSuffix': '<VersionPrefix>1.0.0</VersionPrefix><VersionSuffix /><VersionSuffix />',
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(VersionError):
+                    release_version(f'<Project><PropertyGroup>{fields}</PropertyGroup></Project>')
 
     def test_a_repeated_property_is_refused(self):
         text = '<Project><PropertyGroup><VersionPrefix>1.0.0</VersionPrefix></PropertyGroup>' \
@@ -356,48 +374,77 @@ class ReleaseRequestTests(unittest.TestCase):
                 self.assertEqual(self.request(**case), ('skip', None))
 
 
+COMMIT = '0123456789abcdef0123456789abcdef01234567'
+OTHER_COMMIT = 'fedcba9876543210fedcba9876543210fedcba98'
+EXPECTED = ('2.0.0', COMMIT)
+
+
 class ExactTagTests(unittest.TestCase):
     """Whether the exact :X.Y.Z is built and pushed: only when the registry confirms it absent. An existing one is
-    reused (a rerun only re-evaluates promotion), but only if the image at its digest is labelled exactly X.Y.Z; any
-    other, missing or unreadable label, or an unreadable lookup, fails the job before any tag is written."""
+    reused (a rerun only re-evaluates promotion), but only if the image at its digest is labelled exactly X.Y.Z and
+    with exactly the tag's commit; any other, missing or unreadable label, or an unreadable lookup, fails the job before
+    any tag is written."""
 
-    @staticmethod
-    def labelled(version):
-        """A label reader backed by the real image_version, over an injected buildx answer for the digest."""
+    UNREADABLE = object()
+
+    @classmethod
+    def labelled(cls, version, revision=COMMIT):
+        """A labels reader backed by the real image_labels, over an injected buildx answer for the digest."""
         def run(arguments, **_):
             assert arguments[-3] == f'{IMAGE}@{DIGEST}', arguments  # inspected by digest, never by tag
-            if version is RegistryVersionTests:  # unreadable: buildx fails
+            if version is cls.UNREADABLE:  # buildx fails
                 return subprocess.CompletedProcess(arguments, 1, '', 'ERROR: not found')
-            labels = {} if version is None else {'org.opencontainers.image.version': version}
+            labels = {}
+            if version is not None:
+                labels['org.opencontainers.image.version'] = version
+            if revision is not None:
+                labels['org.opencontainers.image.revision'] = revision
             return subprocess.CompletedProcess(arguments, 0, RegistryVersionTests.image(labels), '')
 
-        return lambda digest: image_version(f'{IMAGE}@{digest}', run=run)
+        return lambda digest: image_labels(f'{IMAGE}@{digest}', run=run)
 
     def test_absent_is_pushed(self):
-        self.assertEqual(exact_action(('absent', None), '2.0.0', self.labelled('2.0.0')), ('push', None))
+        self.assertEqual(exact_action(('absent', None), EXPECTED, self.labelled('2.0.0')), ('push', None))
 
-    def test_present_and_labelled_with_the_version_is_reused_by_its_digest(self):
-        self.assertEqual(exact_action(('present', DIGEST), '2.0.0', self.labelled('2.0.0')), ('reuse', DIGEST))
+    def test_present_with_the_version_and_commit_is_reused_by_its_digest(self):
+        self.assertEqual(exact_action(('present', DIGEST), EXPECTED, self.labelled('2.0.0')), ('reuse', DIGEST))
 
     def test_an_existing_tag_labelled_with_another_version_fails_and_nothing_is_promoted(self):
         # :2.0.0 points at an image labelled 1.8.0, while :latest is labelled 1.9.0. Promotion would compare 2.0.0 with
         # 1.9.0 and move :latest to the 1.8.0 digest; the reuse check stops that before any tag write.
         self.assertTrue(floating_decision('2.0.0', ['v2.0.0'], {'latest': '1.9.0', '2.0': ''})[0])
 
-        action, detail = exact_action(('present', DIGEST), '2.0.0', self.labelled('1.8.0'))
+        action, detail = exact_action(('present', DIGEST), EXPECTED, self.labelled('1.8.0'))
 
         self.assertEqual(action, 'fail')
         self.assertNotIn(DIGEST, detail, 'a failed reuse hands no digest on to promotion')
 
-    def test_an_existing_tag_with_a_missing_or_unreadable_label_fails(self):
-        for label in (None, '', RegistryVersionTests, '2.0.0 ', 'v2.0.0'):
+    def test_a_tag_moved_to_another_commit_fails_before_any_write(self):
+        # v2.0.0 was moved: the image the :2.0.0 tag points at was built from the earlier commit, under the same version.
+        action, detail = exact_action(('present', DIGEST), EXPECTED, self.labelled('2.0.0', OTHER_COMMIT))
+
+        self.assertEqual(action, 'fail')
+        self.assertNotIn(DIGEST, detail)
+
+    def test_an_existing_tag_with_a_missing_or_unreadable_revision_fails(self):
+        for revision in (None, '', COMMIT.upper(), COMMIT[:7], COMMIT + '\n', ' ' + COMMIT):
+            with self.subTest(revision=revision):
+                self.assertEqual(exact_action(('present', DIGEST), EXPECTED, self.labelled('2.0.0', revision))[0], 'fail')
+
+    def test_an_existing_tag_with_a_missing_or_unreadable_version_fails(self):
+        for label in (None, '', self.UNREADABLE, '2.0.0 ', 'v2.0.0'):
             with self.subTest(label=label):
-                self.assertEqual(exact_action(('present', DIGEST), '2.0.0', self.labelled(label))[0], 'fail')
+                self.assertEqual(exact_action(('present', DIGEST), EXPECTED, self.labelled(label))[0], 'fail')
+
+    def test_an_expected_commit_that_is_not_a_full_lowercase_sha_fails(self):
+        for commit in ('', COMMIT[:7], COMMIT.upper(), 'not-a-sha'):
+            with self.subTest(commit=commit):
+                self.assertEqual(exact_action(('present', DIGEST), ('2.0.0', commit), self.labelled('2.0.0', commit))[0], 'fail')
 
     def test_unreadable_or_present_without_a_digest_fails(self):
         for state in (('unreadable', None), ('present', None), ('present', 'sha256:short'), ('present', 'md5:' + '0' * 64)):
             with self.subTest(state=state):
-                self.assertEqual(exact_action(state, '2.0.0', self.labelled('2.0.0'))[0], 'fail')
+                self.assertEqual(exact_action(state, EXPECTED, self.labelled('2.0.0'))[0], 'fail')
 
 
 class ManifestTests(unittest.TestCase):
@@ -434,26 +481,31 @@ class CreatedLabelTests(unittest.TestCase):
 
 
 class PublishStepOrderTests(unittest.TestCase):
-    """Every registry read that uses buildx (the exact tag's label by digest, the floating tags' labels) runs after
-    Buildx is set up and GHCR is logged in, and every tag write after the exact-version lookup."""
+    """Every registry read that uses buildx (the exact tag's labels by digest, the floating tags' labels) runs after
+    Buildx is set up and GHCR is logged in, and every tag write after the exact-version lookup. Keyed on each step's id
+    and what it runs, not its display name, so swapping two steps' commands fails it."""
 
     def test_the_publish_job_logs_in_before_any_registry_read_and_looks_up_before_any_write(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.github', 'workflows', 'release-image.yml')
         with open(path, encoding='utf-8') as workflow:
-            text = workflow.read()
+            text = workflow.read().replace('\r\n', '\n')
         publish = text[text.index('\n  publish:\n'):]
-        steps = [line.strip()[len('- name: '):] for line in publish.splitlines() if line.startswith('      - name: ')]
+        steps = []
+        for block in publish.split('\n      - name: ')[1:]:
+            fields = dict(re.findall(r'^        (id|uses|run): (.+)$', block, re.MULTILINE))
+            action = fields.get('uses', '').split('@')[0]
+            steps.append((fields.get('id'), action or fields.get('run')))
         self.assertEqual(steps, [
-            'Checkout',
-            'Refuse a ref or version that does not match Directory.Build.props',
-            'Set up Docker Buildx',
-            'Log in to GHCR',
-            'Look up the exact version in the registry',
-            'Image tag and labels',
-            'Build and push',
-            'Decide whether :X.Y and :latest move',
-            'Move :X.Y and :latest to this release',
-            'Summarise',
+            ('checkout', 'actions/checkout'),
+            ('gate', 'python3 -B tools/release_version.py gate'),
+            ('buildx', 'docker/setup-buildx-action'),
+            ('login', 'docker/login-action'),
+            ('exact', 'python3 -B tools/release_version.py exact'),
+            ('meta', 'docker/metadata-action'),
+            ('build', 'docker/build-push-action'),
+            ('floating', 'python3 -B tools/release_version.py floating'),
+            ('move', 'docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"'),
+            ('summary', '|'),
         ])
 
 
