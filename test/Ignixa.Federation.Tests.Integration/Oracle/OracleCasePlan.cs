@@ -15,6 +15,12 @@ internal enum OracleCaseKind
 
     /// <summary>The merged native result must fail the expectation with exactly <see cref="OracleCase.ExpectedFailures"/>.</summary>
     NegativeControl,
+
+    /// <summary>
+    /// Sent through the gateway and compared like <see cref="Compared"/>, for a value no seed holds: the expectation is
+    /// empty by design, so the case guards against false positives and is not counted as positive coverage.
+    /// </summary>
+    AbsentValue,
 }
 
 /// <param name="PassthroughHost">Sent to the host that lists <c>Observation.subject:Patient</c> as a Passthrough path.</param>
@@ -111,7 +117,8 @@ internal static class OracleCasePlan
 
     private static List<OracleCase> NativeCases(Context context)
     {
-        // The token values are the seeded tok- codes, so a token supplement turns these into positive cases unchanged.
+        // The token lists use the seeded tok- codes, so a token supplement turns them into positive cases unchanged. The
+        // single-value case uses oracle-code, which every native Observation holds, so it always has matches to compare.
         string[] tokens =
         [
             .. context.Seeds.Owners.Values.SelectMany(resources => resources)
@@ -135,7 +142,7 @@ internal static class OracleCasePlan
             ("ref.revinclude", "Patient?name=Orchid&_revinclude=Observation:subject:Patient&_count=1", false),
             ("ref.revinclude.paged", "Patient?name=Maple&_revinclude=Observation:subject:Patient&_count=2", false),
             ("ref.include", "Observation?_include=Observation:subject:Patient&_count=3", false),
-            ("ref.token.1", $"Observation?code={Codes(1)}", false),
+            ("ref.token.1", "Observation?code=oracle-code&_count=5", false),
             ("ref.token.2", $"Observation?code={Codes(2)}", false),
             ("ref.token.3", $"Observation?code={Codes(3)}", false),
             ("ref.token.4", $"Observation?code={Codes(4)}", false),
@@ -144,7 +151,13 @@ internal static class OracleCasePlan
             ("ref.chain.passthrough", "Observation?subject:Patient.name=Orchid", true),
         ];
 
-        return [.. searches.Select(search => context.Gateway(search.Id, search.Query, search.Passthrough, context.Derived(search.Id, search.Query)))];
+        return
+        [
+            .. searches.Select(search => context.Gateway(search.Id, search.Query, search.Passthrough, context.Derived(search.Id, search.Query))),
+
+            // A code no seed holds: guards against false matches, and is labelled so it is never counted as coverage.
+            context.Gateway("ref.token.absent", "Observation?code=tok-absent", false, context.Derived("ref.token.absent", "Observation?code=tok-absent"), absent: true),
+        ];
     }
 
     // The refusal a search gets on the stock catalog in the given admission, or null when it is admitted.
@@ -196,7 +209,12 @@ internal static class OracleCasePlan
         private IReadOnlyList<SeededBase> ShardBases =>
             [.. seeds.Owners.Select(owner => new SeededBase(owner.Key, bases.Shards[owner.Key], owner.Value.Select(r => r.Key).ToHashSet(StringComparer.Ordinal)))];
 
-        public OracleCase Gateway(string id, string query, bool passthroughHost, BoundCase bound)
+        /// <param name="absent">The case searches for a value no seed holds; its expectation must then be empty.</param>
+        /// <exception cref="InvalidOperationException">
+        /// An admitted case expects nothing without being labelled absent, or an absent case expects something: a comparison
+        /// that expects nothing passes against a gateway that returns nothing, so it is never counted as coverage.
+        /// </exception>
+        public OracleCase Gateway(string id, string query, bool passthroughHost, BoundCase bound, bool absent = false)
         {
             SeedQuery parsed = SeedQuery.Parse(query);
             if (Refusal(parsed, state, passthroughHost) is { } code)
@@ -205,7 +223,14 @@ internal static class OracleCasePlan
             }
 
             KeepWithinWitnessBound(id, parsed);
-            return new OracleCase(id, query, OracleCaseKind.Compared, passthroughHost, null, 200, bound, []);
+            if ((bound.ExpectedFederationMatches.Count == 0) != absent)
+            {
+                throw new InvalidOperationException(absent
+                    ? $"Case '{id}' is labelled absent but expects {bound.ExpectedFederationMatches.Count} match(es)."
+                    : $"Case '{id}' is compared but expects no match; search a present value, or label it absent.");
+            }
+
+            return new OracleCase(id, query, absent ? OracleCaseKind.AbsentValue : OracleCaseKind.Compared, passthroughHost, null, 200, bound, []);
         }
 
         /// <summary>An expectation over owning fullUrls, worked out by the resolver from the seeds.</summary>

@@ -37,6 +37,7 @@ public abstract class ContainerOracleTests
         switch (c.Kind)
         {
             case OracleCaseKind.Compared:
+            case OracleCaseKind.AbsentValue:
                 OracleGateway gateway = c.PassthroughHost ? _fixture.PassthroughGateway : _fixture.Gateway;
                 IReadOnlyList<JsonNode> pages = await gateway.SearchAllAsync(c.Query, Ct, c.Id);
 

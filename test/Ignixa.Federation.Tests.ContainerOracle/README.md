@@ -6,7 +6,7 @@ uses no Azure. Like the backend contracts, it is not in `Ignixa.Federation.slnx`
 one job per scenario, `--fail-skips on` and each scenario's test count as `--minimum-expected-tests`.
 
 ```
-dotnet run --project test/Ignixa.Federation.Tests.ContainerOracle -c Release -- --fail-skips on --filter-class '*ReferenceOracleTests' --minimum-expected-tests 15
+dotnet run --project test/Ignixa.Federation.Tests.ContainerOracle -c Release -- --fail-skips on --filter-class '*ReferenceOracleTests' --minimum-expected-tests 16
 ```
 
 ## What one scenario does
@@ -23,7 +23,11 @@ dotnet run --project test/Ignixa.Federation.Tests.ContainerOracle -c Release -- 
    that lists `Observation.subject:Patient` as Passthrough. Both must admit the derived view (`/metadata`), or stay cold
    when nothing is admissible.
 5. **Runs the planned cases** (`OracleCasePlan`):
-   - *Compared*: every gateway page must meet the expectation (`OraclePageComparator`).
+   - *Compared*: every gateway page must meet the expectation (`OraclePageComparator`), and the request must have caused
+     at least one shard send. The plan refuses a compared case whose expectation is empty, so an always-empty gateway
+     can't pass one.
+   - *Absent value*: compared the same way, but it searches a value no seed holds and expects nothing. It is labelled
+     and counted separately, never as positive coverage.
    - *Refused*: the exact status and issue code, with no shard send caused by the request. `CaseSends` counts sends
      through .NET's HTTP tracing, so background admission traffic is excluded.
    - *Passthrough equivalence*: the shards run the chain natively and the merged result must meet the manifest's
@@ -41,15 +45,18 @@ fetched from, and the job log records it.
 | `UniqueIdColocatedOracleTests` | `unique-id-colocated` | 10 | Patient view; 3 compared with the oracle server, 5 × `400 not-supported`; Passthrough equivalence |
 | `UniqueIdCrossShardOracleTests` | `unique-id-cross-shard` | 11 | Patient view; 3 compared, 5 × `400 not-supported`; Passthrough equivalence; negative control |
 | `CollisionOracleTests` | `collision` | 7 | Patient view; 1 compared, 5 × `400 not-supported` |
-| `ReferenceOracleTests` | `reference` (start.py's corpora) | 15 | reference view; 7 compared, 7 × `400 not-supported` |
+| `ReferenceOracleTests` | `reference` (start.py's corpora) | 16 | reference view; 7 compared, 1 absent value, 7 × `400 not-supported` |
 
 Each minimum (`--minimum-expected-tests`) is one admission check plus the scenario's planned cases; the run has exactly
 that many. Case ids never depend on the derived admission, so the counts stay fixed when the expectations change.
 
 ## Token arity
 
-The reference scenario's token-OR (arities 1 to 3, and 4 as the over-cap refusal), `_include` and `_has` cases become
-positive comparisons with no edit once both of the following hold. Until then they are exact refusals.
+Arity 1 (`ref.token.1`) searches the present code `oracle-code`; it is a plain token search, compared in every view.
+The absent code (`ref.token.absent`) is its own labelled absent-value case.
+
+The token-OR cases (arities 2 and 3), `_include` and `_has` become positive comparisons with no edit once both of the
+following hold, and arity 4 becomes the exact over-cap refusal. Until then all of them are exact `not-supported` refusals.
 
 - **Seeds.** The seeds witness token arity (`ExpectedAdmission`). The v1-B supplement to `seeds/reference` supplies this.
 - **Include declaration.** Every owner's include declaration qualifies (`PinnedImageCapabilities`). Both images declare

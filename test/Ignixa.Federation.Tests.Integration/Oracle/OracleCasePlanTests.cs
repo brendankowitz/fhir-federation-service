@@ -116,11 +116,45 @@ public sealed class OracleCasePlanTests
             ["ref.token.4"] = "too-costly",
             ["ref.chain.passthrough"] = "not-supported",
         });
-        Case(plan, "ref.token.1").Query.ShouldBe("Observation?code=tok-1");
+        Case(plan, "ref.token.1").Query.ShouldBe("Observation?code=oracle-code&_count=5");
+        Case(plan, "ref.token.2").Query.ShouldBe("Observation?code=tok-1,tok-2");
         Case(plan, "ref.token.3").Bound!.ExpectedFederationMatches.Count.ShouldBe(6, "three tok codes on each owner");
         Case(plan, "ref.has").Bound!.ExpectedFederationMatches.ShouldBe(
             [Bases.Shards["east"] + "Patient/tok-east", Bases.Shards["west"] + "Patient/tok-west"], ignoreOrder: true);
         Case(plan, "ref.include").Bound!.IncludeRelations.Count.ShouldBeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// A comparison that expects nothing passes against a gateway that returns nothing, so every case counted as compared
+    /// (or as a Passthrough equivalence) must expect a match; only a case labelled as an absent value may expect none.
+    /// </summary>
+    [Fact]
+    public void EveryComparedCase_ExpectsAMatch_AndOnlyAbsentValueCasesExpectNone()
+    {
+        OracleSeedSet supplemented = ExpectedAdmissionTests.WithSupplement(ExpectedAdmissionTests.TokenSupplement("east"), ExpectedAdmissionTests.TokenSupplement("west"));
+        IEnumerable<OracleCase> plans = OracleScenario.All.SelectMany(Plan)
+            .Concat(OracleCasePlan.For(OracleScenario.Reference, supplemented, ExpectedAdmission.ForDeployment(supplemented, includeDeclarationsQualify: true), Bases))
+            .Concat(OracleCasePlan.For(OracleScenario.Reference, supplemented, ExpectedAdmission.ForDeployment(supplemented, includeDeclarationsQualify: false), Bases));
+
+        OracleCase[] list = [.. plans];
+        list.Where(c => c.Kind is OracleCaseKind.Compared or OracleCaseKind.PassthroughEquivalence && c.Bound!.ExpectedFederationMatches.Count == 0)
+            .Select(c => c.Id).ShouldBeEmpty("compared cases that expect no match");
+        list.Where(c => c.Kind == OracleCaseKind.AbsentValue && c.Bound!.ExpectedFederationMatches.Count > 0)
+            .Select(c => c.Id).ShouldBeEmpty("absent-value cases that expect a match");
+    }
+
+    [Fact]
+    public void TheArityOneTokenCase_SearchesAPresentCode_AndTheAbsentCodeIsItsOwnLabelledCase()
+    {
+        IReadOnlyList<OracleCase> plan = Plan(OracleScenario.Reference);
+
+        OracleCase present = Case(plan, "ref.token.1");
+        present.Query.ShouldBe("Observation?code=oracle-code&_count=5");
+        present.Kind.ShouldBe(OracleCaseKind.Compared);
+        present.Bound!.ExpectedFederationMatches.Count.ShouldBe(18, "every committed native Observation carries oracle-code");
+        OracleCase absent = Case(plan, "ref.token.absent");
+        absent.Kind.ShouldBe(OracleCaseKind.AbsentValue);
+        absent.Query.ShouldBe("Observation?code=tok-absent");
     }
 
     [Fact]
