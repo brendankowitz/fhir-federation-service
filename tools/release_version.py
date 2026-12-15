@@ -338,16 +338,18 @@ def registry_version(image, tag, http=_http, run=subprocess.run, credentials=Non
 
     Absence is proved only by a 404 for the named tag's own manifest (the registry HTTP API, with a pull token for
     `credentials`, a (user, token) pair). Any other answer, or a failed token or lookup, is unreadable. When the tag
-    exists, its label is read with buildx; any failure there, including a "not found" for a child manifest or config
-    blob of the existing tag, is unreadable too. `http` and `run` are the injectable network and process boundaries, and
-    `registry` the registry's base URL (https://<the image's host> by default).
+    exists, its label is read with buildx by the digest that lookup returned (Docker-Content-Digest, sha256 and 64
+    lowercase hex), never by the mutable tag, so the labels compared are those of the manifest found; a missing or
+    invalid digest is unreadable. Any failure reading the labels, including a "not found" for a child manifest or
+    config blob, is unreadable too. `http` and `run` are the injectable network and process boundaries, and `registry`
+    the registry's base URL (https://<the image's host> by default).
     """
-    found, _ = manifest(image, tag, http=http, credentials=credentials, registry=registry)
+    found, digest = manifest(image, tag, http=http, credentials=credentials, registry=registry)
     if found == 'absent':
         return ''
-    if found != 'present':
+    if found != 'present' or not digest or not _DIGEST.fullmatch(digest):
         return None
-    return image_version(f'{image}:{tag}', run=run)
+    return image_version(f'{image}@{digest}', run=run)
 
 
 def image_version(reference, run=subprocess.run):

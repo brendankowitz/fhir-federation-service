@@ -195,8 +195,11 @@ class RegistryVersionTests(unittest.TestCase):
     """The inspection boundary: only a 404 for the named tag's own manifest proves it absent. Anything else, including a
     "not found" while reading an existing image's child manifest or config, is unreadable and keeps the tags."""
 
-    def inspect(self, manifest_status, run_result=None, token_status=200):
+    VALID = object()
+
+    def inspect(self, manifest_status, run_result=None, token_status=200, digest=VALID):
         calls = []
+        digest = DIGEST if digest is self.VALID else digest
 
         def http(method, url, headers):
             calls.append((method, url))
@@ -206,7 +209,7 @@ class RegistryVersionTests(unittest.TestCase):
             self.assertEqual(headers['Authorization'], 'Bearer registry-token')
             if isinstance(manifest_status, Exception):
                 raise manifest_status
-            return manifest_status, b'', {}
+            return manifest_status, b'', {} if digest is None else {'Docker-Content-Digest': digest}
 
         def run(arguments, **_):
             calls.append(('run', ' '.join(arguments)))
@@ -227,6 +230,25 @@ class RegistryVersionTests(unittest.TestCase):
         version, calls = self.inspect(404)
         self.assertEqual(version, '')
         self.assertFalse([call for call in calls if call[0] == 'run'])
+
+    def test_an_existing_tag_is_inspected_by_the_digest_its_manifest_lookup_returned(self):
+        # The tag is mutable: inspecting it by name could read another index than the one the lookup saw.
+        version, calls = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})))
+
+        self.assertEqual(version, '1.0.1')
+        inspections = [call[1] for call in calls if call[0] == 'run']
+        self.assertEqual(len(inspections), 1)
+        self.assertIn(f'{IMAGE}@{DIGEST}', inspections[0].split())
+        self.assertNotIn(f'{IMAGE}:latest', inspections[0])
+
+    def test_an_existing_tag_without_a_valid_digest_is_unreadable_and_not_inspected(self):
+        for digest in (None, '', 'sha256:' + 'A' * 64, 'sha256:' + 'a' * 63, 'sha512:' + 'a' * 128, 'sha256:' + 'g' * 64,
+                       DIGEST + '\n', ' ' + DIGEST):
+            with self.subTest(digest=digest):
+                version, calls = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})),
+                                              digest=digest)
+                self.assertIsNone(version)
+                self.assertFalse([call for call in calls if call[0] == 'run'])
 
     def test_an_existing_tag_reports_its_version_label(self):
         version, _ = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})))
