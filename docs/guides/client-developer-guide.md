@@ -170,8 +170,10 @@ harness in `PrototypeCatalog` mode and listening on loopback HTTPS with the trus
 with both owners registered and proxy reads on. Every hop used real TLS. The sample outputs in
 [Follow included and chained results](#follow-included-and-chained-results) were recorded at head `3534884` on
 2026-12-16 with the unmodified sample CLI. Only the two acceptance-driver PASS runs (`--read alternate` and
-`--read direct`) share that head and day; the other driver results came from earlier runs, which
-[Check the collision with the acceptance driver](#check-the-collision-with-the-acceptance-driver) describes. The
+`--read direct`) share that head and day. The one earlier observed driver FAIL is the swapped-base run (exit 1,
+`agent-working/issue-2-linden-task-p11c/native/runs/final-driver-7923ae1-swapped.txt` lines 41–54); the
+other driver results are source-backed expectations that the supplied runs did not observe. See
+[Check the collision with the acceptance driver](#check-the-collision-with-the-acceptance-driver). The
 name-search and direct-read outputs above,
 and the wire checks that this guide describes, were recorded in earlier runs of the same setup. Two parts were
 synthetic:
@@ -528,13 +530,10 @@ generated id list would exceed 3, and the combination limits.
   error: The request failed with HTTP 400 (BadRequest).
     issue error/not-supported: Search parameter 1 is not supported: the include is not supported on every shard.
   ```
-- **Certification depends on the data and the declarations.** The prerequisite is the one under "What you need":
-  complete inventories of each owner's Patients and Observations (at most 64 of each in practice, not just witness rows
-  in the first 64), the supplement's witness rows in them, every owner declaring `Observation:subject` (typed or
-  untyped; wildcards do not count), and successful admission probes. When it is not met, the documented fallback is
-  the narrower view with 400 `not-supported`, and a failed proof after complete discovery leaves the host cold. Two
-  earlier observations of that fallback exist, each from its own local receipt (kept under `agent-working/`,
-  git-ignored, not published):
+- **Certification depends on the data and the declarations.** The prerequisites are the ones under
+  [What you need](#what-you-need); they are not repeated here. When they are not met, the documented fallback is the
+  narrower view with 400 `not-supported`. Two earlier observations of that fallback exist, each from its own local
+  receipt (kept under `agent-working/`, git-ignored, not published):
   - Client searches: an archived CLI probe, `agent-working/issue-2-linden-task-p11c/native/runs/explore-limits.txt`
     lines 19–26, got 400 `not-supported` for the typed `_include=Observation:subject:Patient` ("the include is not
     supported on every shard") and for a `_has` with a code terminal ("the chain is not supported; one certified
@@ -596,14 +595,20 @@ credentials.
   unexpected match URLs of the `given=Eli` and `given=Gus` runs. For `revinclude` and `chain`, it also listed the
   owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner. This was observed in an earlier
   run of the same setup (receipt `agent-working/issue-2-linden-task-p11c/native/runs/final-driver-7923ae1-swapped.txt`
-  lines 41–54, git-ignored and not published), not on 2026-12-16.
-- Expected behaviour, not observed in the 2026-12-16 runs: against a host with no search configured, the host returns
-  HTTP 503 with the message "Search is not configured on this host." (from the host's source), so the sample exits 4,
-  and the driver prints `verdict: FAIL` and exits 1.
-- Expected behaviour, not observed (no receipt exists): against a gateway whose owners are not admitted for `name`, the
-  search is refused with HTTP 400 `not-supported` before any owner is searched or read. From the source and the
-  driver's behaviour, the sample then prints no matches and no summary and exits 4, and the driver prints
-  `verdict: FAIL` and exits 1.
+  lines 41–54, git-ignored and not published), not on 2026-12-16. It is the one earlier observed driver FAIL.
+
+### Expected (not observed in the supplied runs)
+
+These two outcomes come from the source and the driver's behaviour. None of the supplied runs observed either.
+
+- Against a host with no search configured, the host returns HTTP 503 with the message "Search is not configured on
+  this host." (from the host's source), so the sample exits 4, and the driver prints `verdict: FAIL` and exits 1.
+- Against a **ready** gateway whose capability view lacks `name`, the search is refused with HTTP 400 `not-supported`
+  before any owner is searched or read. This applies only to such a ready gateway: the stock catalog requires `name`
+  for admission (`RequiredCodes` and the capability projection in
+  `src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeBackendCatalog.cs`, lines 96 and 160–164), so a stock
+  gateway over owners that lack `name` is not admitted at all. For the ready gateway, the sample then prints no
+  matches and no summary and exits 4, and the driver prints `verdict: FAIL` and exits 1.
 
 A PASS is evidence about the federation you ran it against, not a certification of a deployment.
 
