@@ -61,7 +61,8 @@ has proved it can answer it.
     (#61).
 - **Release.** A release image workflow that builds `ghcr.io/brendankowitz/fhir-federation-service` on pull requests
   and publishes it, with provenance and an SBOM, only from a `v*` tag or a manual dispatch whose version matches
-  `Directory.Build.props`.
+  `Directory.Build.props`. The image is reproducible from its tag: both .NET base images are pinned by digest, and the
+  shipped projects restore in locked mode from committed `packages.lock.json` files.
 - TODO(#67): Linden's include-declaration change (owners may advertise the typed `Observation:subject:Patient` or the
   untyped `Observation:subject` include) — replace this line with its entry, or remove it, before tagging.
 
@@ -110,9 +111,10 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
 - **Token lists, `_include` and `_has` are not admitted on the pinned real images.** Both images declare only the
   untyped `Observation:subject` include, which this release's catalog does not accept, so it keeps the reference view
   and answers those searches with 400 `not-supported`. #67 is expected to change this.
-- **Deployment.** The container serves plain HTTP on port 8080, so terminate TLS at ingress. Base images are pinned by
-  tag, not digest. The stock host does not configure Data Protection key persistence; operators must persist and
-  protect the key ring shared by replicas.
+- **Deployment.** The container serves plain HTTP on port 8080, so terminate TLS at ingress. Only the release image is
+  pinned: the Compose placeholder shards use the `busybox:stable` tag, and the test projects have no lock files. The
+  stock host does not configure Data Protection key persistence; operators must persist and protect the key ring
+  shared by replicas.
 - **Credentials.** The container runs use synthetic shard credentials with shard authorization disabled, so stock Azure
   credential acquisition (managed identity or client credentials) is not verified against a live identity provider.
 - **Capacity.** The 16- and 50-shard measurements use synthetic loopback owners. They are not capacity targets and do

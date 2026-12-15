@@ -42,9 +42,12 @@
     <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
 
-  <!-- Production code under src/: public API must be documented (CS1591 stays an error via TreatWarningsAsErrors). -->
+  <!-- Production code under src/: public API must be documented (CS1591 stays an error via TreatWarningsAsErrors). The
+       shipped projects commit packages.lock.json, and the image restores them in locked mode, so a release tag fixes
+       every package and its content hash. A package change must update the lock files (dotnet restore does). -->
   <PropertyGroup Condition="$(MSBuildProjectDirectory.StartsWith('$(MSBuildThisFileDirectory)src'))">
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
 
   <!-- Test projects under test/. -->

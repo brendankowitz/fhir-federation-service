@@ -21,6 +21,12 @@ docker build -f deploy/Dockerfile --build-arg RELEASE_VERSION=1.0.0 -t ignixa-fe
 The [release image workflow](../.github/workflows/release-image.yml) builds this way on pull requests (without pushing)
 and publishes `ghcr.io/brendankowitz/fhir-federation-service` only from a `v<version>` tag.
 
+The image is reproducible from its tag. Both .NET base images are pinned by digest, and the shipped projects restore in
+locked mode from their committed `packages.lock.json`, so the build fails (NU1004, NU1403) if a package or its content
+changes without the lock files. After changing a package version, run `dotnet restore` and commit the updated lock
+files. To move to a newer base image, resolve its tag's current digest with `docker buildx imagetools inspect` and
+update the `FROM` lines.
+
 Run the compose stack:
 
 ```sh
