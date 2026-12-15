@@ -38,11 +38,13 @@ public abstract class ContainerOracleTests
         {
             case OracleCaseKind.Compared:
             case OracleCaseKind.AbsentValue:
+                // Every page of this execution, and only those, carries its key: another scenario's run of the same id can't count.
+                string execution = CaseSends.NewExecution(c.Id);
                 OracleGateway gateway = c.PassthroughHost ? _fixture.PassthroughGateway : _fixture.Gateway;
-                IReadOnlyList<JsonNode> pages = await gateway.SearchAllAsync(c.Query, Ct, c.Id);
+                IReadOnlyList<JsonNode> pages = await gateway.SearchAllAsync(c.Query, Ct, execution);
 
                 // A compared search reaches the shards, so its sends are counted: refusals' zero counts are not vacuous.
-                CaseSends.For(c.Id).ShouldBeGreaterThan(0, "an admitted search's own shard sends must be counted for it");
+                CaseSends.For(execution).ShouldBeGreaterThan(0, "an admitted search's own shard sends must be counted for it");
                 Report(c, OraclePageComparator.Compare(c.Bound!, pages, await OraclePagesAsync(c.Bound!))).ShouldBeEmpty();
                 break;
             case OracleCaseKind.Refused:
@@ -65,9 +67,10 @@ public abstract class ContainerOracleTests
     private async Task RefusedAsync(OracleCase c)
     {
         OracleGateway gateway = c.PassthroughHost ? _fixture.PassthroughGateway : _fixture.Gateway;
-        (HttpStatusCode status, JsonNode? body) = await gateway.GetAsync("/" + c.Query, Ct, c.Id);
+        string execution = CaseSends.NewExecution(c.Id);
+        (HttpStatusCode status, JsonNode? body) = await gateway.GetAsync("/" + c.Query, Ct, execution);
 
-        int sent = CaseSends.For(c.Id);
+        int sent = CaseSends.For(execution);
         ((int)status).ShouldBe(c.Status, body?.ToJsonString());
         ((string?)body?["issue"]?[0]?["code"]).ShouldBe(c.IssueCode, body?.ToJsonString());
         sent.ShouldBe(0, "a refusal sends no shard anything");

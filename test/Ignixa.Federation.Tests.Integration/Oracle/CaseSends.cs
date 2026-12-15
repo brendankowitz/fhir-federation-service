@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 
-namespace Ignixa.Federation.Tests.ContainerOracle;
+namespace Ignixa.Federation.Tests.Integration.Oracle;
 
 /// <summary>
 /// Counts the shard sends a gateway request causes, using only .NET's own tracing. A tagged request carries a trace
@@ -19,18 +19,24 @@ internal static class CaseSends
 
     private static readonly ActivityListener Listener = Listen();
 
-    /// <summary>Marks <paramref name="request"/> as the case's, so the sends handling it causes are counted.</summary>
-    public static void Tag(HttpRequestMessage request, string caseId)
+    /// <summary>
+    /// Starts one execution of a case and returns its correlation key: unique to this execution, shared only by the pages
+    /// it requests, so another execution of the same case (another scenario, or a rerun) can never add to its count.
+    /// </summary>
+    public static string NewExecution(string caseId) => $"{caseId}#{Guid.NewGuid():N}";
+
+    /// <summary>Marks <paramref name="request"/> as the execution's, so the sends handling it causes are counted for it.</summary>
+    public static void Tag(HttpRequestMessage request, string execution)
     {
         _ = Listener;
         string traceParent = $"00-{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}-{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8))}-01";
         request.Headers.Add("traceparent", traceParent);
-        request.Headers.Add("baggage", $"{BaggageKey}={Uri.EscapeDataString(caseId)}");
-        request.Headers.Add("Correlation-Context", $"{BaggageKey}={Uri.EscapeDataString(caseId)}");
+        request.Headers.Add("baggage", $"{BaggageKey}={Uri.EscapeDataString(execution)}");
+        request.Headers.Add("Correlation-Context", $"{BaggageKey}={Uri.EscapeDataString(execution)}");
     }
 
-    /// <summary>Gets the outgoing HTTP sends counted for <paramref name="caseId"/>.</summary>
-    public static int For(string caseId) => Counts.GetValueOrDefault(caseId);
+    /// <summary>Gets the outgoing HTTP sends counted for <paramref name="execution"/>.</summary>
+    public static int For(string execution) => Counts.GetValueOrDefault(execution);
 
     private static ActivityListener Listen()
     {
@@ -41,9 +47,9 @@ internal static class CaseSends
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStarted = activity =>
             {
-                if (activity.OperationName == "System.Net.Http.HttpRequestOut" && activity.GetBaggageItem(BaggageKey) is { } caseId)
+                if (activity.OperationName == "System.Net.Http.HttpRequestOut" && activity.GetBaggageItem(BaggageKey) is { } execution)
                 {
-                    Counts.AddOrUpdate(Uri.UnescapeDataString(caseId), 1, (_, count) => count + 1);
+                    Counts.AddOrUpdate(Uri.UnescapeDataString(execution), 1, (_, count) => count + 1);
                 }
             },
         };

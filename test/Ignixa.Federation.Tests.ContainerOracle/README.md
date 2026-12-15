@@ -29,7 +29,8 @@ dotnet run --project test/Ignixa.Federation.Tests.ContainerOracle -c Release -- 
    - *Absent value*: compared the same way, but it searches a value no seed holds and expects nothing. It is labelled
      and counted separately, never as positive coverage.
    - *Refused*: the exact status and issue code, with no shard send caused by the request. `CaseSends` counts sends
-     through .NET's HTTP tracing, so background admission traffic is excluded.
+     through .NET's HTTP tracing, under a key unique to each case execution, so background admission traffic and
+     other runs of the same case id (another scenario, or a rerun) are excluded.
    - *Passthrough equivalence*: the shards run the chain natively and the merged result must meet the manifest's
      Passthrough answer.
    - *Negative control*: the merged cross-shard result must fail the distributed expectation with exactly

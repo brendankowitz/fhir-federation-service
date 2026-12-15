@@ -149,13 +149,16 @@ internal sealed class OracleGateway : IDisposable
         }
     }
 
-    /// <summary>Sends one request as the reader role; with <paramref name="caseId"/>, every shard send it causes is counted for the case.</summary>
-    public async Task<(HttpStatusCode Status, JsonNode? Body)> GetAsync(string pathAndQuery, CancellationToken cancellationToken, string? caseId = null)
+    /// <summary>
+    /// Sends one request as the reader role; with <paramref name="execution"/> (from <see cref="CaseSends.NewExecution"/>),
+    /// every shard send it causes is counted for that execution.
+    /// </summary>
+    public async Task<(HttpStatusCode Status, JsonNode? Body)> GetAsync(string pathAndQuery, CancellationToken cancellationToken, string? execution = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(ToLocal(pathAndQuery), UriKind.Relative));
-        if (caseId is not null)
+        if (execution is not null)
         {
-            CaseSends.Tag(request, caseId);
+            CaseSends.Tag(request, execution);
         }
 
         request.Headers.Authorization = new AuthenticationHeaderValue(
@@ -168,7 +171,7 @@ internal sealed class OracleGateway : IDisposable
 
     /// <summary>Runs a search through the gateway and follows every <c>next</c> link; each page must be a 200.</summary>
     /// <exception cref="InvalidOperationException">A page failed, or the search did not end within the page bound.</exception>
-    public async Task<IReadOnlyList<JsonNode>> SearchAllAsync(string query, CancellationToken cancellationToken, string? caseId = null)
+    public async Task<IReadOnlyList<JsonNode>> SearchAllAsync(string query, CancellationToken cancellationToken, string? execution = null)
     {
         var pages = new List<JsonNode>();
         string? next = "/" + query;
@@ -179,7 +182,7 @@ internal sealed class OracleGateway : IDisposable
                 throw new InvalidOperationException($"{query} did not end within {MaxPages} gateway pages.");
             }
 
-            (HttpStatusCode status, JsonNode? body) = await GetAsync(next, cancellationToken, caseId);
+            (HttpStatusCode status, JsonNode? body) = await GetAsync(next, cancellationToken, execution);
             if (status != HttpStatusCode.OK || body is null)
             {
                 throw new InvalidOperationException($"{query} answered HTTP {(int)status} on gateway page {pages.Count + 1}: {body?.ToJsonString()}");
