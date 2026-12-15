@@ -1443,17 +1443,32 @@ class SeedingTests(unittest.TestCase):
         return [item["code"] for item in coding if "code" in item]
 
     @staticmethod
-    def witnessed_token_list(rows, arms=4, max_values=16_384, max_values_per_row=16):
+    def ordinal_ignore_case(value):
+        """The key under which .NET's StringComparer.OrdinalIgnoreCase treats two strings as equal: each code point's
+        simple upper-case mapping (Python's upper(), or title() where upper() expands to several characters), except
+        that .NET leaves the dotless i (U+0131) and the long s (U+017F) alone. Python's lower() is not this: it maps
+        the Kelvin sign to k."""
+        def simple_upper(char):
+            if char in "\u0131\u017f":
+                return char
+            for mapped in (char.upper(), char.title()):
+                if len(mapped) == 1:
+                    return mapped
+            return char
+        return "".join(simple_upper(char) for char in value)
+
+    @classmethod
+    def witnessed_token_list(cls, rows, arms=4, max_values=16_384, max_values_per_row=16):
         """The first list of `arms` values (rows are each row's values, in inventory order) that TokenListRule witnesses,
         or None: some `arms` rows each hold a plain value no other chosen row holds and some other row holds none of the
-        chosen values, with no value on any row spelled in another case."""
+        chosen values, with no value on any row spelled in another case (ordinal-ignore-case, as the rule's index does)."""
         if sum(len(row) for row in rows) > max_values:
             return None
         spellings = {}
         for value in (v for row in rows for v in row):
-            spellings.setdefault(value.lower(), set()).add(value)
+            spellings.setdefault(cls.ordinal_ignore_case(value), set()).add(value)
         plain = re.compile(r"[A-Za-z0-9.-]{1,64}\Z")
-        usable = [[v for v in dict.fromkeys(row) if plain.match(v) and len(spellings[v.lower()]) == 1]
+        usable = [[v for v in dict.fromkeys(row) if plain.match(v) and len(spellings[cls.ordinal_ignore_case(v)]) == 1]
                   if len(row) <= max_values_per_row else [] for row in rows]
         for chosen in itertools.combinations([i for i, values in enumerate(usable) if values], arms):
             candidates = [[v for v in usable[i] if all(v not in rows[j] for j in chosen if j != i)] for i in chosen]
@@ -1475,6 +1490,22 @@ class SeedingTests(unittest.TestCase):
         self.assertIsNone(witnessed([["a", "b"], ["b"], ["c"], ["d"]]), "an arm held by two rows is not exclusive")
         self.assertIsNone(witnessed(four + [["A"]]), "a case variant of an arm")
         self.assertIsNone(witnessed([["a b"], ["b"], ["c"], ["d"]]), "a value that is not plain")
+
+    def test_the_rule_mirror_folds_case_the_way_ordinal_ignore_case_does(self):
+        """TokenListRule indexes case variants under StringComparer.OrdinalIgnoreCase, which is not Python's lower():
+        the Kelvin sign (U+212A) and the dotless i and long s are not variants of k, i and s, while a pair that the
+        simple Unicode upper-case mapping joins (U+1F80 and U+1F88) is one although Python's full mapping splits it."""
+        witnessed = self.witnessed_token_list
+        for control, arm in (("\u212a", "k"), ("\u0131", "i"), ("\u017f", "s")):
+            with self.subTest(control=control, arm=arm):
+                self.assertEqual([arm, "b", "c", "d"], witnessed([[arm], ["b"], ["c"], ["d"], [control]]), "a distinct value, not a case variant")
+        self.assertIsNone(witnessed([["k"], ["b"], ["c"], ["d"], ["K"]]), "ASCII case variants are the same value")
+        fold = self.ordinal_ignore_case
+        self.assertEqual(fold("\u1f80"), fold("\u1f88"))
+        self.assertEqual(fold("\u01c5"), fold("\u01c6"))
+        self.assertNotEqual(fold("\u00df"), fold("SS"))
+        self.assertNotEqual(fold("\u212a"), fold("K"))
+        self.assertEqual(fold("Abc-1.x"), fold("aBC-1.X"))
 
     def corpora(self, folder, **sides):
         """Writes a collision and a reference corpus per side into folder, defaulting to an empty corpus."""
