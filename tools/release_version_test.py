@@ -724,8 +724,9 @@ class LiveTagTests(unittest.TestCase):
 
 
 class PublishStepOrderTests(unittest.TestCase):
-    """The live tag is checked after the eligibility recheck, again in the step right before the build pushes, and
-    again in the same step as the alias move, right before it writes. Every registry read that uses buildx runs after
+    """The live tag is checked after the eligibility recheck, again in the step right before the build pushes, again
+    after :X.Y.Z is pushed or reused (whether or not promotion follows, so a tag moved during the build fails the run),
+    and in the same step as the alias move, right before it writes. Every registry read that uses buildx runs after
     Buildx is set up and GHCR is logged in, and every tag write after the exact-version lookup. Keyed on each step's id
     and what it runs, not its display name, so swapping two steps' commands fails it."""
 
@@ -754,6 +755,7 @@ class PublishStepOrderTests(unittest.TestCase):
             ('meta', 'docker/metadata-action'),
             ('tag-before-push', ('python3 -B tools/release_version.py verify-tag',)),
             ('build', 'docker/build-push-action'),
+            ('tag-after-push', ('python3 -B tools/release_version.py verify-tag',)),
             ('floating', ('python3 -B tools/release_version.py floating',)),
             ('move', ('python3 -B tools/release_version.py verify-tag',
                       'docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"')),

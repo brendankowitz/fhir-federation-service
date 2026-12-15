@@ -200,7 +200,8 @@ jobs:
 
       # GITHUB_SHA and the checkout are fixed when the run starts, but the tag can move while the release waits in the
       # queue. So the repository's tag v<version> is resolved now (annotated tags peeled to their commit) and must still
-      # point at this run's commit; it is checked again right before the build pushes, and in the alias move's own step.
+      # point at this run's commit; it is checked again right before the build pushes, after :X.Y.Z is pushed or reused
+      # (so a tag moved during the build fails the run even when the aliases do not move), and in the alias move's step.
       # Each check leaves a window before the write it guards (the build itself, for the push), which only a tag ruleset
       # that forbids updating and deleting v* tags closes (deploy/README). A tag moved during the build leaves :X.Y.Z
       # labelled with the old commit: the alias move refuses, and a rerun's reuse check fails on the revision label.
@@ -277,6 +278,15 @@ jobs:
           provenance: mode=max
           sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           push: true
+
+      # After :X.Y.Z is pushed (or reused), and whether or not the aliases then move: a tag moved during the build means
+      # :X.Y.Z may hold the old commit, so the run fails here instead of reporting success.
+      - name: Refuse a tag moved during the build
+        id: tag-after-push
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py verify-tag
 
       # Decided now, inside the serialized job and after :X.Y.Z exists (so the package exists): the repository's current
       # v* tags and the registry's current :X.Y and :latest labels. A floating tag is absent only on a 404 for its own

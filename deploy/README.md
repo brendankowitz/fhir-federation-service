@@ -31,9 +31,10 @@ target tags matching `v*`. A bypass list belongs to a whole ruleset, so the two 
 
 - **Immutable release tags:** enable **Restrict updates** and **Restrict deletions**, with an empty bypass list, so
   nobody can move or delete a `v*` tag once it exists.
-- **Release maintainers create release tags:** enable **Restrict creations**, and add only the release maintainers (the
-  people or team who cut releases) to the bypass list, so nobody else can create a `v*` tag, and so trigger a
-  publish.
+- **Only administrators create release tags:** enable **Restrict creations**, and add only the **Repository admin**
+  role to the bypass list. The bypass picker accepts roles, teams and apps, not individual collaborators; on this
+  personal repository the owner holds the admin role, so only the owner can create a `v*` tag, and so trigger a
+  publish. Without an eligible bypass entry, the active rule would block the first release tag too.
 
 The workflow checks, right before each registry write, that the tag still points at the run's commit, and refuses if
 it moved. A check can't run during the build-and-push itself, so only the immutable-tag ruleset makes a published
