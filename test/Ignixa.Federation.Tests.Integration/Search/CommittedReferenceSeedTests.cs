@@ -9,10 +9,10 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// <summary>
 /// The committed native seeds (<c>seeds/collision</c> and the reference supplement <c>seeds/reference</c>), loaded as
 /// <c>deploy/prototype/shards/start.py</c> loads them, into scripted owners behind the stock catalog <c>Program</c>: they meet
-/// the reference-path witness rule, so admission certifies <c>_revinclude</c> and the distributed forward chain, and the
-/// exact requests the opt-in native run makes return exactly the entries it expects. They hold no token witness set, so
-/// token lists, <c>_include</c> and <c>_has</c> stay refused. The scripted owners are not native
-/// engines: this proves the seeds meet the rule, not how a native engine answers them.
+/// the reference-path and token witness rules, so admission certifies <c>_revinclude</c>, the distributed forward chain, token
+/// OR lists, <c>_include</c> and the distributed <c>_has</c>, and the exact requests the opt-in native run makes return exactly
+/// the entries it expects. The scripted owners are not native
+/// engines: this proves the seeds meet the rules, not how a native engine answers them.
 /// </summary>
 public sealed class CommittedReferenceSeedTests
 {
@@ -33,11 +33,9 @@ public sealed class CommittedReferenceSeedTests
         logs.Entries.ShouldNotContain(e => e.Level >= LogLevel.Warning && e.Category.Contains("PrototypeBackendCatalog", StringComparison.Ordinal));
         NameWalkthroughWitness.AssertExactlyTheTwoDups(await ReadPagesAsync(host, "/Patient?name=Orchid&_count=1"), east, west);
 
-        // The seeds hold four Patients per owner and one code on every Observation, so they witness no token list: the
-        // reference view is kept, and token lists, _include and _has stay refused (a seed follow-up would certify them).
-        logs.Entries.ShouldContain(e => e.Level == LogLevel.Information
-            && e.Message.Contains("without token OR lists, _include or _has", StringComparison.Ordinal)
-            && e.Message.Contains("missing token-list Patient._id", StringComparison.Ordinal));
+        // The seeds witness token lists on every owner, so the host keeps the full view: no line narrows it to the reference
+        // view without token OR lists, _include or _has (RunAsync also fails fast on one).
+        logs.Entries.ShouldNotContain(e => e.Message.Contains("without token OR lists", StringComparison.Ordinal));
     }
 
     /// <summary>

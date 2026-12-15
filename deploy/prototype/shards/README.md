@@ -118,7 +118,8 @@ non-ASCII character or `xn--` label); the one exception is the oracle code syste
 
 The supplement exists so that the stock prototype catalog (`Federation:Backend:Mode=PrototypeCatalog`) can certify the
 `Observation.subject:Patient` reference paths it serves, `_revinclude=Observation:subject` and the distributed forward
-chain (`Observation?subject:Patient.name=…`), against these two shards. The collision corpus alone stores only a relative
+chain (`Observation?subject:Patient.name=…`), against these two shards; its token witness rows are there for the later
+token-arity stage (below). The collision corpus alone stores only a relative
 reference to `Patient/dup` on each shard and west's absolute one to east's, so the catalog keeps the Patient view and logs
 the witness set as missing `own-absolute`. The rule is described in [Status](../../../docs/site/status.md).
 
@@ -137,15 +138,61 @@ names are clearly unrelated to Orchid (ASCII, sharing no prefix with it either w
 | `Observation/ref-a-rel`, `ref-a-own`, `ref-b-rel`, `ref-b-own` | both | `ref-a` and `ref-b` by relative and own absolute reference |
 | `Observation/ref-a-west`, `ref-b-west` | east | `ref-a` and `ref-b` under west's base |
 | `Observation/ref-a-east`, `ref-b-east` | west | `ref-a` and `ref-b` under east's base |
+| `Patient/tok-pat-east` (Quince; Zane) | east | a fifth Patient on the shard: with it, each owner can pick four exclusive Patient `_id` positives and still keep a Patient that matches none of them as the excluded control; the subject of `tok-e-1` … `tok-e-4` |
+| `Patient/tok-pat-west` (Quince; Yuri) | west | as `tok-pat-east`, on west; the subject of `tok-w-1` … `tok-w-4` |
+| `Observation/tok-e-1` … `tok-e-4` | east | codes `tok-amber`, `tok-basalt`, `tok-coral`, `tok-dune` (one each, in the oracle code system), subject `Patient/tok-pat-east`: rows that can serve as exclusive positives for both Observation `_id` (by id) and Observation `code` (by code); the certification takes the first witness set it finds in inventory order, so it need not pick these rows |
+| `Observation/tok-w-1` … `tok-w-4` | west | the same four codes on west, subject `Patient/tok-pat-west`; the same roles |
+
+Every other Observation carries `oracle-code`, so it matches none of the `tok-*` codes or ids and can serve as the
+excluded control for both the `_id` and the `code` list. The Python mirror of the token rule,
+`test_the_committed_corpora_meet_the_token_witness_rule_for_each_owner` in `test_start.py` (it mirrors `TokenListRule`,
+described in [Status](../../../docs/site/status.md)), finds a witness list for Patient `_id`, Observation `_id` and
+Observation `code` on each shard over these files. Its search, run over the corpora as they stood before the token rows
+were added (base `09b0dc3`), finds none for Patient `_id` (four Patients, so no control row) or for Observation
+`code` (one code on every Observation), and finds one for Observation `_id`.
 
 No Orchid is added: each shard's `Patient/dup` stays its only `name=Orchid` match, so the name walkthrough still has
-exactly two matches. Each shard holds 4 Patients and 9 Observations, far within the 64-row inventories the certification
-reads. Every Observation has `status` and the oracle `code`, like the collision corpus.
+exactly two matches. With the collision corpus, each shard holds 5 Patients and 13 Observations (east: 2 + 3 Patients,
+1 + 12 Observations; west: 2 + 3 Patients, 2 + 11 Observations), far within the 64-row inventories the certification
+reads. Every Observation has `status` and a code in the oracle code system: `oracle-code`, or one of the four `tok-*`
+codes on the token rows.
 
 The integration test `CommittedReferenceSeedTests` loads both committed corpora, rewritten the same way, into scripted
-owners behind the stock catalog host and checks that admission certifies the reference paths; that proves the files meet
-the rule, not how a native engine answers them. The opt-in `NativePrototypeReferencePathTests` runs the same requests
-against these shards (`FED_NATIVE_EAST_BASE` and `FED_NATIVE_WEST_BASE` set to the printed bases).
+owners behind the stock catalog host and checks that admission certifies the reference paths and, since the token rows
+were added, token arity as well (token OR lists, `_include` and `_has`), with the scripted owners advertising the typed
+`Observation:subject:Patient` include; that proves the files meet the rules, not how a native engine answers them. The
+opt-in `NativePrototypeReferencePathTests` runs the same requests against these shards (`FED_NATIVE_EAST_BASE` and
+`FED_NATIVE_WEST_BASE` set to the printed bases); among them is the distributed `_has`, sent as
+`Patient?_has:Observation:subject:_id=tok-e-1,obs-dup-xref`, the certification's own reverse-chain shape. East's
+`tok-e-1` names east's `Patient/tok-pat-east` and west's `obs-dup-xref` names east's `Patient/dup`, so the gateway
+resolves both subjects at east and answers with exactly those two Patients and nothing from west; passing `_has` through
+to each shard cannot produce that owner-qualified result, and the test fails it. Observed on 2026-12-15 against the pinned natives (Ignixa
+`2f07ac88` east, Microsoft FHIR Server `2a67597a` west, started by this launcher) on the pull request branch, that test
+fails: the stock catalog admitted only the reference view, with the message "not every shard advertises the
+`Observation:subject:Patient` include". The failure is on that precondition, not on the seeds. East's CapabilityStatement
+lists `Observation:subject` and `Observation:*` as `searchInclude`, west's lists `*` and `Observation:subject`; neither
+lists the typed include that the host's token-arity stage requires. A change in the product that bears on this is
+pending; this README does not describe it as done.
+
+In the same session both shards were also queried directly with curl, not through the gateway. Each returned its own
+matching rows for these requests, each case tried as written:
+
+- Observation `code=tok-amber,tok-basalt,tok-coral` with `,` and again with `%2C` between the values.
+- Observation `code` with the four values `tok-amber,tok-basalt,tok-coral,tok-dune`, with `,` only.
+- Patient `_id=dup,ref-a,ref-b` and Observation `_id=obs-dup,ref-a-rel,ref-b-rel`, three values each, with `,` only.
+- Patient `_id` with five values, `dup,ref-a,ref-b,tok-pat-east,tok-pat-west`, with `,` only; each shard returned the
+  four of them it stores.
+- `Observation?_id=tok-e-1,tok-w-1,obs-dup-xref&_include=Observation:subject:Patient` (typed) and the same `_id` with
+  `_include=Observation:subject` (untyped), two separate probes with identical results on each shard. East returned
+  `Observation/tok-e-1` and `Patient/tok-pat-east`. West returned `Observation/obs-dup-xref`, `Observation/tok-w-1`,
+  `Patient/dup` and `Patient/tok-pat-west`. West's `obs-dup-xref` is the cross-owner row: its committed seed
+  (`collision/west.json`) names east's `Patient/dup`, yet the `Patient/dup` west returned is its own. A third typed probe,
+  `_id=obs-dup-xref,ref-dup-west`, returned `Observation/obs-dup-xref` and west's `Patient/dup` from west, and only
+  `Observation/ref-dup-west`, with no Patient include, from east.
+- `Patient?_has:Observation:subject:code=` with `tok-amber`, and with `tok-amber,tok-basalt`.
+
+These are shard-local results. They show that the engines answer those requests, not that the gateway resolves
+owner-qualified references or certifies token arity; the gateway never reached that stage.
 
 ## Intentional constraints
 

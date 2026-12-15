@@ -7,12 +7,15 @@ using static Ignixa.Federation.Tests.Integration.Search.NativePrototypeHost;
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// One run of the two certified reference paths over the committed seeds against a started catalog host: admission must
-/// certify (a Patient view or a refusal fails with the catalog's own logged reason), the host's <c>/metadata</c> must publish
-/// the Observation reference view, <c>Patient?name=Orchid&amp;_revinclude=Observation:subject&amp;_count=3</c> and
-/// <c>Observation?subject:Patient.name=Orchid</c> must return exactly the entries <see cref="ReferencePathWitness"/> expects,
-/// and <c>_include=Observation:subject:Patient</c> and the distributed <c>_has</c> must be refused with 400 not-supported. The opt-in native test runs it over native
-/// shards; <see cref="CommittedReferenceSeedTests"/> runs the identical procedure over scripted owners.
+/// One run of the certified reference paths over the committed seeds against a started catalog host: admission must
+/// certify (a Patient view, a token-narrowed view or a refusal fails with the catalog's own logged reason), the host's
+/// <c>/metadata</c> must publish the Observation reference view, <c>Patient?name=Orchid&amp;_revinclude=Observation:subject&amp;_count=3</c>
+/// and <c>Observation?subject:Patient.name=Orchid</c> must return exactly the entries <see cref="ReferencePathWitness"/> expects,
+/// and, because the seeds witness token OR lists on every owner, one OR list of three alternatives per certified parameter
+/// (Patient <c>_id</c>, Observation <c>_id</c> and <c>code</c>), a narrow <c>_include=Observation:subject:Patient</c> (paged exactly
+/// one match per page, so each page's includes are checked against that page's matches, and once unpaged) and a narrow
+/// distributed <c>_has</c> (an <c>_id</c> list of two Observations on different owners, the certification's reverse-chain shape) must be admitted with 200 and exactly the owner-qualified entries the seeds imply. The opt-in native
+/// test runs it over native shards; <see cref="CommittedReferenceSeedTests"/> runs the identical procedure over scripted owners.
 /// </summary>
 internal static class ReferencePathRun
 {
@@ -20,12 +23,16 @@ internal static class ReferencePathRun
     private const string ForwardChain = "/Observation?subject:Patient.name=Orchid";
     private const int MaxPages = 20;
 
+    // Observation codes only the supplement's token rows hold, one per row: the OR list at the certified bound (three
+    // alternatives).
+    private static readonly string[] TokenCodes = ["tok-amber", "tok-basalt", "tok-coral"];
+
     // The certification run's own deadline is four minutes; readiness is waited for a little longer.
     private static readonly TimeSpan AdmissionWait = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Waits for admission and requires it to certify, then runs both reference paths and the two refusals, writing receipts
-    /// when <paramref name="receipts"/> names a directory.
+    /// Waits for admission and requires it to certify, then runs both reference paths, the token OR lists, and the narrow
+    /// <c>_include</c> and <c>_has</c> requests, writing receipts when <paramref name="receipts"/> names a directory.
     /// </summary>
     /// <param name="host">A started catalog host whose logs <paramref name="logs"/> captures.</param>
     /// <param name="logs">The host's captured log entries.</param>
@@ -51,22 +58,41 @@ internal static class ReferencePathRun
         IReadOnlyList<string> chain = await ReadPagesAsync(host, ForwardChain, "forward-chain", receipts, cancellationToken);
         ReferencePathWitness.AssertForwardChain(chain, eastBase, westBase);
 
-        // 4. Neither _include nor the distributed _has is certified (they send token OR lists): both are refused as
-        // capabilities the host does not have (not-supported), never as a malformed request (invalid). The include is typed,
-        // so the refusal is not Core's separate rule against an untyped polymorphic include; _has is typed by the Patient
-        // it is searched on.
-        foreach ((string file, string search, string reason) in new[]
+        // 4. The seeds witness token OR lists on every owner, so the lists, _include and the distributed _has are admitted. Each
+        // request is narrow and deterministic: the receipts write every page, and a bare _include would return every Observation.
+        // Token OR at the certified bound (three alternatives), one search per certified parameter.
+        foreach ((string name, string search, string type, string parameter, string[] arms) in new[]
         {
-            ("include.json", "/Observation?_include=Observation:subject:Patient", "the include is not supported on every shard"),
-            ("has.json", "/Patient?_has:Observation:subject:code=oracle-code", "the chain is not supported"),
+            ("token-patient-id", "/Patient?_id=dup,ref-a,ref-b", "Patient", "_id", new[] { "dup", "ref-a", "ref-b" }),
+            ("token-observation-id", "/Observation?_id=obs-dup,ref-a-rel,ref-b-rel", "Observation", "_id", new[] { "obs-dup", "ref-a-rel", "ref-b-rel" }),
+            ("token-observation-code", $"/Observation?code={string.Join(',', TokenCodes)}", "Observation", "code", TokenCodes),
         })
         {
-            SearchResult refused = await host.GetAsync(search, host.Token());
-            await WriteAsync(receipts, file, Receipt(search, refused), cancellationToken);
-            refused.StatusCode.ShouldBe(HttpStatusCode.BadRequest, search);
-            refused.IssueCode.ShouldBe("not-supported", refused.Body);
-            refused.Json.GetProperty("issue")[0].GetProperty("diagnostics").GetString().ShouldNotBeNull().ShouldContain(reason, Case.Sensitive, refused.Body);
+            ReferencePathWitness.AssertTokenList(await ReadPagesAsync(host, search, name, receipts, cancellationToken), type, parameter, arms, eastBase, westBase);
         }
+
+        // _include, paged one match per page so the includes are judged per page. The three ids select three Observations: east's
+        // tok-e-1 (a relative subject: east's tok-pat-east), west's tok-w-1 (relative: west's tok-pat-west) and west's
+        // obs-dup-xref, whose absolute subject names east's Patient/dup. A server that ignores absolute references would
+        // resolve that subject on west, so the cross-owner target is distinguishable from the two relative ones.
+        string[] includedIds = ["tok-e-1", "tok-w-1", "obs-dup-xref"];
+        IReadOnlyList<string> include = await ReadPagesAsync(
+            host, $"/Observation?_id={string.Join(',', includedIds)}&_include=Observation:subject:Patient&_count=1", "include", receipts, cancellationToken);
+        // _count=1 pages the three matches one per page; AssertInclude requires exactly that split.
+        ReferencePathWitness.AssertInclude(include, includedIds, 1, eastBase, westBase);
+
+        // The same _include unpaged (three matches on one page), so east's include fetch is _id=tok-pat-east,dup.
+        IReadOnlyList<string> includeUnpaged = await ReadPagesAsync(
+            host, $"/Observation?_id={string.Join(',', includedIds)}&_include=Observation:subject:Patient&_count=3", "include-unpaged", receipts, cancellationToken);
+        ReferencePathWitness.AssertInclude(includeUnpaged, includedIds, 3, eastBase, westBase);
+
+        // The distributed _has on the certification's reverse-chain shape: an _id list of two Observations on different owners.
+        // east's tok-e-1 names east's tok-pat-east; west's obs-dup-xref names east's Patient/dup by absolute reference. The gateway
+        // resolves both subjects at east and sends west nothing, so the answer is exactly east's two Patients. Per-shard
+        // passthrough of _has cannot produce this owner-qualified result, and the witness fails it.
+        string[] hasIds = ["tok-e-1", "obs-dup-xref"];
+        IReadOnlyList<string> has = await ReadPagesAsync(host, $"/Patient?_has:Observation:subject:_id={string.Join(',', hasIds)}", "has", receipts, cancellationToken);
+        ReferencePathWitness.AssertHas(has, "_id", hasIds, eastBase, westBase);
     }
     // Waits for readiness, failing fast with the catalog's own reason when it keeps the Patient view or stays cold. Every
     // catalog line seen is written to admission.log either way.
@@ -103,10 +129,12 @@ internal static class ReferencePathRun
         catalog.Count(line => line.Contains("lookup forms measured", StringComparison.Ordinal)).ShouldBe(2, string.Join('\n', catalog));
     }
 
-    // The catalog's Patient-view or refusal line, if it logged one.
+    // The catalog's Patient-view, token-narrowing or refusal line, if it logged one.
     private static string? FirstUncertified(CapturedLogs logs) =>
         logs.Entries.Select(e => e.Message).FirstOrDefault(m =>
-            m.Contains("without Observation reference paths", StringComparison.Ordinal) || m.Contains("admission refused", StringComparison.Ordinal));
+            m.Contains("without Observation reference paths", StringComparison.Ordinal)
+            || m.Contains("without token OR lists, _include or _has", StringComparison.Ordinal)
+            || m.Contains("admission refused", StringComparison.Ordinal));
 
     // The certified view: Observation is published, and Patient publishes the Observation:subject reverse include.
     private static void ShouldPublishTheReferenceView(JsonElement statement)
