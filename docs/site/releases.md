@@ -16,9 +16,11 @@ limits in detail, see [search support](status.md), [limits and budgets](limits.m
 
 The version is set once, in [Directory.Build.props][props], and every assembly reports it. Pushing the tag
 `v<version>` runs the [release image workflow][workflow], which publishes
-`ghcr.io/brendankowitz/fhir-federation-service` as `:<version>`, `:<major>.<minor>` and `:latest`, with build
-provenance and an SBOM. The workflow refuses to publish from any other ref, or a version that `Directory.Build.props`
-does not build. Pull requests that change the image get a dry run, which builds the same image without pushing it.
+`ghcr.io/brendankowitz/fhir-federation-service` as `:<version>`, with build provenance and an SBOM. It also moves
+`:<major>.<minor>` and `:latest`, but only when the version is the highest stable `v*` tag in the repository, so
+re-running an older tag never moves them backwards. Only stable versions are published; prereleases are not. The
+workflow refuses to publish from a fork, from any other ref, or a version that `Directory.Build.props` does not
+build. Pull requests that change the image get a dry run, which builds the same image without pushing it.
 
 Until a version is tagged, build the image yourself from the [Dockerfile][dockerfile]; see [run a local gateway](quickstart.md).
 

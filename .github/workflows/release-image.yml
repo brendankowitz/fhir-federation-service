@@ -1,6 +1,10 @@
 # Builds the gateway image from deploy/Dockerfile. Pull requests get a dry run: the same version, tags, labels,
 # provenance and SBOM as a release, written to a local OCI archive, never pushed. Publishing happens only from a v*
 # tag, pushed or re-run by manual dispatch, whose version equals the one Directory.Build.props builds.
+#
+# Stable versions only: tools/release_version.py refuses a VersionSuffix, so prereleases are not published here.
+# Every release pushes :X.Y.Z. It also moves :X.Y and :latest only when X.Y.Z is the highest stable v* tag in the
+# repository, on a tag push and a dispatch alike, so re-running an older tag never moves them backwards.
 name: Release image
 
 on:
@@ -40,21 +44,23 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.props.outputs.version }}
-      prerelease: ${{ steps.props.outputs.prerelease }}
+      floating: ${{ steps.props.outputs.floating }}
     steps:
+      # Full history, so every v* tag is present to compare against.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
-      # tools/release_version.py refuses anything but a SemVer 2.0.0 version; its tests run first. The Dockerfile then
-      # re-checks the version against the published host, so a misreading here fails the build.
+      # tools/release_version.py refuses anything but a stable SemVer 2.0.0 version; its tests run first. The Dockerfile
+      # then re-checks the version against the published host, so a misreading here fails the build.
       - name: Test the version reader
         run: python3 -B tools/release_version_test.py
 
-      - name: Read the version Directory.Build.props builds
+      - name: Read the version Directory.Build.props builds, and whether it is the highest release
         id: props
-        run: python3 -B tools/release_version.py Directory.Build.props
+        run: python3 -B tools/release_version.py read Directory.Build.props
 
   dry-run:
     if: github.event_name == 'pull_request'
@@ -77,8 +83,8 @@ jobs:
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }}
-            type=raw,value=latest,enable=${{ needs.version.outputs.prerelease == 'false' }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.floating == 'true' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.floating == 'true' }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -110,7 +116,17 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    # The job, its release environment and packages: write are reached only when ALL of these hold:
+    #   1. the run is in brendankowitz/fhir-federation-service (never a fork);
+    #   2. the event is a push of a v* tag, or a manual dispatch;
+    #   3. the ref is exactly refs/tags/v<version>, the version Directory.Build.props builds at that ref;
+    #   4. a dispatch requested exactly that version.
+    # The first step re-checks 2-4 (tools/release_version.py gate, unit-tested) as a second line of defence.
+    if: >-
+      github.repository == 'brendankowitz/fhir-federation-service'
+      && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch')
+      && github.ref == format('refs/tags/v{0}', needs.version.outputs.version)
+      && (github.event_name != 'workflow_dispatch' || inputs.version == needs.version.outputs.version)
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -119,27 +135,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      # A release is always a tag's commit: a dispatch re-runs a tag, it never publishes a branch.
-      - name: Refuse a ref or version that does not match Directory.Build.props
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          REQUESTED: ${{ inputs.version }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          set -eu
-          if [ "$GITHUB_REF" != "refs/tags/v$VERSION" ]; then
-            echo "::error::Directory.Build.props builds $VERSION, so only the tag v$VERSION may publish it; this run is on $GITHUB_REF."
-            exit 1
-          fi
-          if [ "$EVENT" = workflow_dispatch ] && [ "$REQUESTED" != "$VERSION" ]; then
-            echo "::error::Requested version '$REQUESTED' is not the $VERSION that Directory.Build.props builds at v$VERSION."
-            exit 1
-          fi
-
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # A release is always a tag's commit: a dispatch re-runs a tag, it never publishes a branch. The dispatch input
+      # reaches the check only through the environment, and its refusal never repeats it.
+      - name: Refuse a ref or version that does not match Directory.Build.props
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python3 -B tools/release_version.py gate
 
       - name: Image tags and labels
         id: meta
@@ -149,8 +156,8 @@ jobs:
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }}
-            type=raw,value=latest,enable=${{ needs.version.outputs.prerelease == 'false' }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.floating == 'true' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.floating == 'true' }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

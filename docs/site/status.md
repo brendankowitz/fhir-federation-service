@@ -103,12 +103,13 @@ The [container oracle][container-oracle] runs the stock host (`PrototypeCatalog`
 | `collision` | the collision corpus | Patient view | `Patient?name=` compared; chains and includes `400 not-supported` |
 | `reference` | the native corpora (collision, then reference) | full view (observed in a local run; see below) | chains, `_revinclude`, token lists of two and three, `_include` and `_has` compared; a four-value token list `400 too-costly` and a Passthrough chain `400 not-supported` |
 
-The gateway now accepts the untyped `Observation:subject` declaration that both pinned images make, so the real-container oracle expects token-OR arities 2–3, `_include` and `_has` to be positive comparisons and arity 4 to be the over-cap refusal. Two runs of the `reference` scenario are on record, on different gateway builds:
+The gateway now accepts the untyped `Observation:subject` declaration that both pinned images make, so the real-container oracle expects token-OR arities 2–3, `_include` and `_has` to be positive comparisons and arity 4 to be the over-cap refusal. Three runs of the `reference` scenario are on record, on different gateway builds:
 
 - **Reference view, before the gateway accepted the untyped declaration.** The container oracle [GitHub Actions run on PR #65][oracle-run-65] passed 15/15 with the reference view (10, 11, 7 and 15 passed across the four classes, 0 skipped). It is evidence of that earlier build only; it is not evidence of the full view.
 - **Full view, this change.** A local Docker run on 16 December 2026, with `ProductAcceptsUntypedIncludeDeclaration` set to `true`, passed: 16 tests, 16 succeeded, 0 failed, 0 skipped. It compared 12 searches (`ref.patient.name`, `ref.chain.given`, `ref.chain.name`, `ref.chain.name.paged`, `ref.revinclude`, `ref.revinclude.paged`, `ref.include`, `ref.token.1` to `ref.token.3`, `ref.patient.ids.3`, `ref.has`), checked one absent value (`ref.token.absent`), saw two refusals (`ref.token.4` as `400 too-costly`, `ref.chain.passthrough` as `400 not-supported`) and passed the admission check.
+- **Full view, in CI.** The container oracle [GitHub Actions run on main at `2069fc0`][oracle-run-67], the merge of #67, passed every scenario. In `reference` the gateway admitted the certified view and passed 16 of 16: it compared `ref.token.1` to `ref.token.3`, `ref.include` and `ref.has`, and refused `ref.token.4`.
 
-The full-view run is a local observation, not a CI result. The container-oracle workflow runs every scenario, including `reference`, on each pull request to main. The switch `ProductAcceptsUntypedIncludeDeclaration` in the oracle's [pinned-image snapshot][pinned-images] encodes the gateway's declaration rule and is `true`.
+The CI run confirms the local full-view observation. The container-oracle workflow runs every scenario, including `reference`, on each pull request to main. The switch `ProductAcceptsUntypedIncludeDeclaration` in the oracle's [pinned-image snapshot][pinned-images] encodes the gateway's declaration rule and is `true`.
 
 ## Discovery, reads and identity
 
@@ -117,6 +118,7 @@ The full-view run is a local observation, not a CI result. The container-oracle 
 Two shards' `Patient/42` entries are distinct: `entry.fullUrl` points to the actual owner, and the resource JSON and its relative references stay unchanged. Where `ProxyReads`, the read binding, and type eligibility allow it, an alternate link uses `/shards/{alias}/{type}/{id}`. The unqualified `/{type}/{id}` is ambiguous, not a lookup across all shards. [Response tests][responses], [read route tests][reads].
 
 [oracle-run-65]: https://github.com/brendankowitz/fhir-federation-service/actions/runs/49527076649
+[oracle-run-67]: https://github.com/brendankowitz/fhir-federation-service/actions/runs/49583292872
 [container-oracle]: ../../test/Ignixa.Federation.Tests.ContainerOracle/README.md
 [pinned-images]: ../../test/Ignixa.Federation.Tests.Integration/Oracle/PinnedImageCapabilities.cs
 [planner]: ../../src/Ignixa.Federation.Core/Search/SearchPlanner.cs
