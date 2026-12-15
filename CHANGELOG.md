@@ -102,8 +102,15 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
   count or paged total. `_has` is depth one. Deeper chains are not supported.
 - **Read-only.** Recognized writes return 405 with `Allow`. A batch or transaction posted to the base, system-level
   search, shard-scoped search, history, vread and `$` operations return 501. No shard is contacted for any of them.
-- **FHIR R4 and JSON only.** A non-JSON representation or POST media type gets 415. Wildcard and `:iterate` includes, `_elements` and
-  non-count `_summary` are not supported, and unsupported parameters are never forwarded as best effort.
+- **FHIR R4 and JSON only.**
+  - *Response format:* responses are always `application/fhir+json`, chosen only by `_format`; the `Accept` header is not
+    consulted. On search, read and `/metadata`, `_format` must be `json`, `application/json` or `application/fhir+json`,
+    and any other value (such as `xml`) gets 415.
+  - *Search form body:* `POST /[type]/_search` must send `Content-Type: application/x-www-form-urlencoded`, with no
+    parameter other than `charset=utf-8`, or it gets 415. The body must also be valid UTF-8 (otherwise 400) and at most
+    32 KiB (otherwise 413).
+  - Wildcard and `:iterate` includes, `_elements` and non-count `_summary` are not supported, and unsupported parameters
+    are never forwarded as best effort.
 - **Sorting and totals.** Only `_lastUpdated` sorts, and only when every shard profile certifies stable order. A paged
   total is served only on an ordinary unsorted search and is not a snapshot. The pinned prototype profiles certify
   neither, so the stock catalog host refuses both with 400.

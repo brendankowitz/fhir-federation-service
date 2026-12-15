@@ -84,6 +84,21 @@ class ReleaseVersionTests(unittest.TestCase):
                 with self.assertRaises(VersionError):
                     release_version(f'<Project><PropertyGroup>{fields}</PropertyGroup></Project>')
 
+    def test_property_names_match_case_insensitively_as_msbuild_does(self):
+        cases = {
+            'a later versionPrefix repeats VersionPrefix':
+                '<VersionPrefix>1.0.0</VersionPrefix><versionPrefix>2.0.0</versionPrefix>',
+            'a lone VERSION': '<VersionPrefix>1.0.0</VersionPrefix><VERSION>1.0.0</VERSION>',
+            'a lone versionsuffix': '<VersionPrefix>1.0.0</VersionPrefix><versionsuffix>rc.1</versionsuffix>',
+            'only a VERSIONPREFIX in another case, then an empty one':
+                '<VERSIONPREFIX>1.0.0</VERSIONPREFIX><VersionPrefix />',
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(VersionError):
+                    release_version(f'<Project><PropertyGroup>{fields}</PropertyGroup></Project>')
+        self.assertEqual(release_version('<Project><PropertyGroup><versionprefix>1.2.3</versionprefix></PropertyGroup></Project>'), '1.2.3')
+
     def test_a_repeated_property_is_refused(self):
         text = '<Project><PropertyGroup><VersionPrefix>1.0.0</VersionPrefix></PropertyGroup>' \
                '<PropertyGroup><VersionPrefix>1.1.0</VersionPrefix></PropertyGroup></Project>'

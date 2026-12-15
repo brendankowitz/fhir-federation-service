@@ -67,9 +67,11 @@ def release_version(props_xml):
     root = ElementTree.fromstring(props_xml)
 
     def assigned(name):
-        """Every assignment of `name`, empty ones included: MSBuild applies the last, so a second or an empty one (which
-        clears the property) is never ignored here."""
-        return [(element.text or '').strip() for element in root.iter(name)]
+        """Every assignment of `name`, empty ones included, matched as MSBuild matches property names: case-insensitively
+        (and whatever XML namespace the element is in). MSBuild applies the last, so a second, an empty one (which clears
+        the property) or one spelled in another case is never ignored here."""
+        return [(element.text or '').strip() for element in root.iter()
+                if isinstance(element.tag, str) and element.tag.rsplit('}', 1)[-1].lower() == name.lower()]
 
     if assigned('Version'):
         raise VersionError('Directory.Build.props sets Version; set VersionPrefix instead')
