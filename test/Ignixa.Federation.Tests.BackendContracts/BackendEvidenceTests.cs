@@ -64,7 +64,7 @@ public sealed class BackendEvidenceTests
         string input = $"earlier message\n{new string('x', 30 * 1024)}{Password}\nfatal schema error: {Password}\r\n";
         using var logs = new MultiplexedStream(new MemoryStream(Encoding.UTF8.GetBytes(input)), false);
 
-        string diagnostic = await MicrosoftFhirSqlBackend.ReadContainerLogTailAsync(
+        string diagnostic = await FhirSqlContainers.ReadContainerLogTailAsync(
             logs, "SQL", Password, TestContext.Current.CancellationToken);
 
         Assert.Equal("[SQL startup log tail, truncated]\n[SQL] fatal schema error: [redacted]", diagnostic);
@@ -78,7 +78,7 @@ public sealed class BackendEvidenceTests
         string input = $"discarded\n{firstRetainedLine}\n{LastLine}\n";
         using var logs = new MultiplexedStream(new MemoryStream(Encoding.UTF8.GetBytes(input)), false);
 
-        string diagnostic = await MicrosoftFhirSqlBackend.ReadContainerLogTailAsync(
+        string diagnostic = await FhirSqlContainers.ReadContainerLogTailAsync(
             logs, "SQL", "synthetic-sql-password", TestContext.Current.CancellationToken);
 
         Assert.Equal($"[SQL startup log tail, truncated]\n[SQL] {firstRetainedLine}\n[SQL] {LastLine}", diagnostic);
@@ -90,7 +90,7 @@ public sealed class BackendEvidenceTests
         const string Input = "complete message\npassword=synthetic-sql-pass";
         using var logs = new MultiplexedStream(new MemoryStream(Encoding.UTF8.GetBytes(Input)), false);
 
-        string diagnostic = await MicrosoftFhirSqlBackend.ReadContainerLogTailAsync(
+        string diagnostic = await FhirSqlContainers.ReadContainerLogTailAsync(
             logs, "SQL", "synthetic-sql-password", TestContext.Current.CancellationToken);
 
         Assert.Equal("[SQL startup log tail, truncated]\n[SQL] complete message", diagnostic);
