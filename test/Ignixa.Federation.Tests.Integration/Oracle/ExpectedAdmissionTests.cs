@@ -11,15 +11,24 @@ namespace Ignixa.Federation.Tests.Integration.Oracle;
 public sealed class ExpectedAdmissionTests
 {
     /// <summary>
-    /// Every owner of the unique-id placements holds one Patient, so the replay probe's sorted first page carries no cursor
-    /// to redeem: the catalog admits nothing and the host stays cold.
+    /// Every owner of the unique-id placements holds two Patients, so the replay probe can redeem a cursor; their ids are
+    /// unique across owners, so no reference witness exists and only the Patient view is admitted.
     /// </summary>
     [Fact]
-    public void TheUniqueIdPlacements_HoldOnePatientPerOwner_SoTheHostStaysCold()
+    public void TheUniqueIdPlacements_ShareNoPatientId_SoOnlyThePatientViewIsAdmitted()
     {
-        ExpectedAdmission.Derive(OracleScenario.UniqueIdColocated.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.Cold, "patient-replay", null));
-        ExpectedAdmission.Derive(OracleScenario.UniqueIdCrossShard.LoadSeeds()).State.ShouldBe(OracleAdmission.Cold);
+        ExpectedAdmission.Derive(OracleScenario.UniqueIdColocated.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "shared-patient", null));
+        ExpectedAdmission.Derive(OracleScenario.UniqueIdCrossShard.LoadSeeds()).State.ShouldBe(OracleAdmission.PatientOnly);
     }
+
+    /// <summary>An owner with one Patient gives the replay probe's sorted first page no cursor to redeem: the host stays cold.</summary>
+    [Fact]
+    public void AnOwnerWithOnePatient_LeavesTheHostCold() =>
+        ExpectedAdmission.Derive(OracleSeedSet.FromJson(new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["east"] = ["""[{"resourceType": "Patient", "id": "a", "name": [{"family": "Ash"}]}, {"resourceType": "Patient", "id": "b", "name": [{"family": "Box"}]}]"""],
+            ["west"] = ["""[{"resourceType": "Patient", "id": "c", "name": [{"family": "Cox"}]}]"""],
+        })).ShouldBe(new AdmissionVerdict(OracleAdmission.Cold, "patient-replay", null));
 
     [Fact]
     public void TwoOwnersWithTwoPatientsAndNoSharedId_AdmitThePatientView() =>

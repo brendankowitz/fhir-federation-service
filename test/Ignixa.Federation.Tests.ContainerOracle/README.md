@@ -3,7 +3,7 @@
 `Ignixa.Federation.Tests.ContainerOracle` runs the federation differential oracle against real shard containers. It
 uses no Azure. Like the backend contracts, it is not in `Ignixa.Federation.slnx`: it needs Docker.
 [`container-oracle.yml`](../../.github/workflows/container-oracle.yml) runs it on every pull request to `main`, with
-one job per scenario, `--fail-skips on` and each job's exact test count.
+one job per scenario, `--fail-skips on` and each scenario's test count as `--minimum-expected-tests`.
 
 ```
 dotnet run --project test/Ignixa.Federation.Tests.ContainerOracle -c Release -- --fail-skips on --filter-class '*ReferenceOracleTests' --minimum-expected-tests 15
@@ -36,15 +36,15 @@ fetched from, and the job log records it.
 
 ## Scenarios and test counts
 
-| Class | Scenario | Tests | Today |
+| Class | Scenario | Minimum tests | Today |
 |---|---|---|---|
-| `UniqueIdColocatedOracleTests` | `unique-id-colocated` | 8 | cold host (one Patient per owner); 6 × `503 transient`; Passthrough equivalence |
-| `UniqueIdCrossShardOracleTests` | `unique-id-cross-shard` | 9 | cold host; 6 × `503 transient`; Passthrough equivalence; negative control |
+| `UniqueIdColocatedOracleTests` | `unique-id-colocated` | 10 | Patient view; 3 compared with the oracle server, 5 × `400 not-supported`; Passthrough equivalence |
+| `UniqueIdCrossShardOracleTests` | `unique-id-cross-shard` | 11 | Patient view; 3 compared, 5 × `400 not-supported`; Passthrough equivalence; negative control |
 | `CollisionOracleTests` | `collision` | 7 | Patient view; 1 compared, 5 × `400 not-supported` |
 | `ReferenceOracleTests` | `reference` (start.py's corpora) | 15 | reference view; 7 compared, 7 × `400 not-supported` |
 
-Each count is one admission check plus the scenario's planned cases. Case ids never depend on the derived admission, so
-the counts stay fixed when the expectations change.
+Each minimum (`--minimum-expected-tests`) is one admission check plus the scenario's planned cases; the run has exactly
+that many. Case ids never depend on the derived admission, so the counts stay fixed when the expectations change.
 
 ## Token arity
 

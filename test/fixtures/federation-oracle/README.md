@@ -9,8 +9,8 @@ python -B test/fixtures/federation-oracle/check_fixtures.py   # exit 0 = OK, 1 =
 ## Files
 
 - `manifest.json`: shards, file map, and the thirteen cases with their expected answers.
-- `seeds/unique-id/oracle.json`: all five resources, relative references. Load only into the oracle server.
-- `seeds/unique-id/{colocated,cross-shard}/{east,west}.json`: two placements of the oracle. Cross-shard moves only `Observation/obs-orchid-2` to `west`, changing only its subject to `https://fhir-east.example.org/Patient/p-orchid`.
+- `seeds/unique-id/oracle.json`: all seven resources, relative references. Load only into the oracle server.
+- `seeds/unique-id/{colocated,cross-shard}/{east,west}.json`: two placements of the oracle. Cross-shard moves only `Observation/obs-orchid-2` to `west`, changing only its subject to `https://fhir-east.example.org/Patient/p-orchid`. Each owner also holds one unrelated Patient (`p-spruce` east, `p-willow` west), so every owner has two Patients: a gateway's sorted one-row paging probe then sees a `next` link. They match no name in any case and no Observation refers to them.
 - `seeds/collision/{east,west}.json`: separate corpus where `Patient/dup` and `Observation/obs-dup` exist on both shards (different given names, `Eli` east and `Gus` west). `west` also has `Observation/obs-dup-xref`, whose absolute subject is `https://fhir-east.example.org/Patient/dup`.
 
 ## Reference resolution (collision corpus)
@@ -34,7 +34,7 @@ Answers are oracle identities `Type/id` in the unique-id corpus and owning `full
 | `collision.revinclude.paged` | `Patient?name=Orchid&_revinclude=Observation:subject:Patient&_count=1`: east `dup` gets east `obs-dup` and west `obs-dup-xref`; west `dup` gets west `obs-dup`. |
 | `include.forward` | `_include=Observation:subject:Patient&_count=1`: two matches share `p-orchid`; `p-cedar` differs. |
 | `include.forward.unpaged` | Same query without `_count`; witnesses `obs-orchid-1` and `obs-orchid-2` share one included `Patient/p-orchid`. |
-| `include.reverse` | `_revinclude=Observation:subject:Patient&_count=1`: `p-orchid` has two includes, above `_count`. |
+| `include.reverse` | `_revinclude=Observation:subject:Patient&_count=1`: `p-orchid` has two includes, above `_count`; `p-spruce` and `p-willow` match with none. |
 
 ## Harness contract
 

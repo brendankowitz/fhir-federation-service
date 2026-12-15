@@ -18,8 +18,8 @@ public sealed class OracleCasePlanTests
     public static TheoryData<string, int, int, int, int> TodaysCounts => new()
     {
         // scenario, compared, refused, passthrough equivalences, negative controls
-        { "unique-id-colocated", 0, 6, 1, 0 },
-        { "unique-id-cross-shard", 0, 6, 1, 1 },
+        { "unique-id-colocated", 3, 5, 1, 0 },
+        { "unique-id-cross-shard", 3, 5, 1, 1 },
         { "collision", 1, 5, 0, 0 },
         { "reference", 7, 7, 0, 0 },
     };
@@ -60,9 +60,25 @@ public sealed class OracleCasePlanTests
     }
 
     [Fact]
-    public void AColdHost_RefusesEveryGatewayCaseAsTransient_ButStillRunsTheNativeControls()
+    public void TheUniqueIdPlacements_CompareThePatientSearches_AndRefuseEveryChainAndInclude()
     {
         IReadOnlyList<OracleCase> plan = Plan(OracleScenario.UniqueIdCrossShard);
+
+        Ids(plan, OracleCaseKind.Compared).ShouldBe(["uid.patient.name", "uid.patient.given", "uid.patient.id"]);
+        plan.Where(c => c.Kind == OracleCaseKind.Refused).ShouldAllBe(c => c.Status == 400 && c.IssueCode == "not-supported");
+        Ids(plan, OracleCaseKind.Refused).ShouldBe(
+            ["chain.cross-shard.passthrough-control", "chain.cross-shard.distributed", "include.forward", "include.forward.unpaged", "include.reverse"],
+            ignoreOrder: true);
+        Case(plan, "uid.patient.id").Bound!.ExpectedFederationMatches.ShouldBe(["Patient/p-willow"]);
+        Case(plan, "uid.patient.id").Bound!.ExpectedOracleMatches.ShouldBe(["Patient/p-willow"]);
+    }
+
+    [Fact]
+    public void AColdHost_RefusesEveryGatewayCaseAsTransient_ButStillRunsTheNativeControls()
+    {
+        OracleSeedSet seeds = OracleScenario.UniqueIdCrossShard.LoadSeeds();
+        IReadOnlyList<OracleCase> plan = OracleCasePlan.For(
+            OracleScenario.UniqueIdCrossShard, seeds, new AdmissionVerdict(OracleAdmission.Cold, "patient-replay", null), Bases);
 
         plan.Where(c => c.Kind == OracleCaseKind.Refused).ShouldAllBe(c => c.Status == 503 && c.IssueCode == "transient");
         plan.Where(c => c.Kind != OracleCaseKind.Refused).Select(c => c.Id).ShouldBe(

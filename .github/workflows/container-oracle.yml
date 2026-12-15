@@ -2,7 +2,7 @@ name: Container oracle
 
 # The differential oracle against real shard containers: Ignixa (ghcr.io/brendankowitz/ignixa-fhir, pinned by digest)
 # and Microsoft FHIR Server R4 (pinned by digest) on SQL Server, behind the stock gateway host. One job per scenario, each
-# with fresh containers; no Azure. Skips fail the job and every job must run its exact number of tests.
+# with fresh containers; no Azure. Skips fail the job, and each job must run at least its scenario's test count.
 
 on:
   push:
@@ -35,10 +35,10 @@ jobs:
           # tests = 1 admission check + the scenario's planned cases (OracleCasePlan).
           - scenario: unique-id-colocated
             class: UniqueIdColocatedOracleTests
-            tests: 8
+            tests: 10
           - scenario: unique-id-cross-shard
             class: UniqueIdCrossShardOracleTests
-            tests: 9
+            tests: 11
           - scenario: collision
             class: CollisionOracleTests
             tests: 7

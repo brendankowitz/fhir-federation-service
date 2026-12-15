@@ -93,7 +93,7 @@ The [container oracle][container-oracle] runs the stock host (`PrototypeCatalog`
 
 | Scenario | Seeds | Admission | Gateway cases |
 |---|---|---|---|
-| `unique-id-colocated`, `unique-id-cross-shard` | the oracle placements | none: each owner holds one Patient, so the sorted replay probe has no cursor to redeem and the host stays cold | every search `503 transient`; the shards' own chain searches, merged as a Passthrough federation, still meet the manifest, and the cross-shard one misses exactly `obs-orchid-2` |
+| `unique-id-colocated`, `unique-id-cross-shard` | the oracle placements | Patient view: ids are unique across owners, so nothing witnesses a reference path | Patient `name`, `given` and `_id` compared with the oracle server; chains and includes `400 not-supported`; the shards' own chain searches, merged as a Passthrough federation, still meet the manifest, and the cross-shard one misses exactly `obs-orchid-2` |
 | `collision` | the collision corpus | Patient view | `Patient?name=` compared; chains and includes `400 not-supported` |
 | `reference` | the native corpora (collision, then reference) | reference view | chains and `_revinclude` compared; token lists, `_include`, `_has` and a Passthrough chain `400 not-supported` |
 

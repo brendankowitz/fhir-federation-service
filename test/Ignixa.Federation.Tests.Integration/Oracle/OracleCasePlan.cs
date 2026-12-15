@@ -94,7 +94,16 @@ internal static class OracleCasePlan
 
         if (scenario.LoadOracleSeeds() is { } oracleSeeds)
         {
-            cases.Add(context.Gateway("uid.patient.name", "Patient?name=Orchid&_count=1", false, context.UniqueId("uid.patient.name", "Patient?name=Orchid&_count=1", oracleSeeds)));
+            // The Patient view's own searches, compared with the oracle server: a name prefix, a given prefix and an id.
+            foreach ((string id, string query) in new[]
+            {
+                ("uid.patient.name", "Patient?name=Orchid&_count=1"),
+                ("uid.patient.given", "Patient?given=Ada"),
+                ("uid.patient.id", "Patient?_id=p-willow"),
+            })
+            {
+                cases.Add(context.Gateway(id, query, false, context.UniqueId(id, query, oracleSeeds)));
+            }
         }
 
         return cases;

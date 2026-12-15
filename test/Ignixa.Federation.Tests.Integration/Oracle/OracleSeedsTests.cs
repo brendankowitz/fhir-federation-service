@@ -186,7 +186,7 @@ public sealed class OracleSeedsTests
             scenario.LoadSeeds().Owners.Keys.ShouldBe(["east", "west"], scenario.Name);
         }
 
-        OracleScenario.UniqueIdColocated.LoadOracleSeeds().ShouldNotBeNull().Owners["oracle"].Count.ShouldBe(5);
+        OracleScenario.UniqueIdColocated.LoadOracleSeeds().ShouldNotBeNull().Owners["oracle"].Count.ShouldBe(7);
     }
 
     private static string? Subject(IReadOnlyList<(string Owner, JsonObject Resource)> plan, string owner, string id) =>
