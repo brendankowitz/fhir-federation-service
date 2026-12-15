@@ -268,6 +268,8 @@ Live, not estimated: a per-request counter decremented on every backend call (in
 
 Deadlines: request 30 s; backend call 10 s; chain sub-query 15 s — all within the request deadline. Cancellation propagates. Resilience via `Microsoft.Extensions.Http.Resilience`: per-shard circuit breaker, one retry on idempotent GET within budget, no hedging, no redirect following. Partial results are not offered in v1.
 
+**Shared breaker (accepted v1 risk).** Each shard's breaker is shared by every caller. A timed-out call, or a 408, 429 or 5xx response, counts against it whoever caused it. One authorised caller can therefore trip a shard's circuit, so other callers get 503 for that shard. That needs admitted searches that outlast the backend-call deadline, or enough volume that the shard throttles the federation's credential. The first attempt after the break, from any caller, is the single recovery probe. Only a probe failure that counts against the backend extends the break. A probe that proves nothing, because its caller cancelled or the request's meter or credential refused it, makes the next attempt the probe. Results stay fail-closed, and no data is exposed. v1 keeps timeout and 429 counting for fast-fail, and requires per-principal rate and concurrency limits at ingress (docs/site/security.md). Built-in per-caller limits are v2 work. See the security audit, [docs/security/v1-audit.md](../../security/v1-audit.md), finding M-1.
+
 ## 9. Capabilities
 
 ### 9.1 Federated CapabilityStatement
