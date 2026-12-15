@@ -1,0 +1,64 @@
+# Container differential oracle
+
+`Ignixa.Federation.Tests.ContainerOracle` runs the federation differential oracle against real shard containers. It
+uses no Azure. Like the backend contracts, it is not in `Ignixa.Federation.slnx`: it needs Docker.
+[`container-oracle.yml`](../../.github/workflows/container-oracle.yml) runs it on every pull request to `main`, with
+one job per scenario, `--fail-skips on` and each job's exact test count.
+
+```
+dotnet run --project test/Ignixa.Federation.Tests.ContainerOracle -c Release -- --fail-skips on --filter-class '*ReferenceOracleTests' --minimum-expected-tests 15
+```
+
+## What one scenario does
+
+1. **Derives** the admission the stock catalog must reach, from the scenario's seeds and the
+   [pinned-image snapshot](../Ignixa.Federation.Tests.Integration/Oracle/pinned-image-capabilities.json) alone
+   (`ExpectedAdmission`, `PinnedImageCapabilities`). It never reads the gateway or calls product code.
+2. **Starts the containers.** They run on one private SQL Server: Microsoft FHIR Server R4 (`west`), Ignixa tenant 1
+   (`east`) and, for the unique-id corpus, a second Ignixa as the oracle server. All are pinned by digest and serve
+   HTTPS with a certificate generated for the run. The job log shows each container's `/metadata` software block.
+3. **Seeds** under the start.py grammar (`OracleSeedSet`), Patients first, rewriting placeholder subjects. It then reads
+   every resource back and waits until the seeds are searchable.
+4. **Starts two gateway hosts**, the real `Program` in `PrototypeCatalog` mode under the image pins: a plain one, and one
+   that lists `Observation.subject:Patient` as Passthrough. Both must admit the derived view (`/metadata`), or stay cold
+   when nothing is admissible.
+5. **Runs the planned cases** (`OracleCasePlan`):
+   - *Compared*: every gateway page must meet the expectation (`OraclePageComparator`).
+   - *Refused*: the exact status and issue code, with no shard send caused by the request. `CaseSends` counts sends
+     through .NET's HTTP tracing, so background admission traffic is excluded.
+   - *Passthrough equivalence*: the shards run the chain natively and the merged result must meet the manifest's
+     Passthrough answer.
+   - *Negative control*: the merged cross-shard result must fail the distributed expectation with exactly
+     `missing match Observation/obs-orchid-2`.
+
+Native and oracle pages from Ignixa sometimes carry relative `fullUrl`s. These are resolved against the base the page was
+fetched from, and the job log records it.
+
+## Scenarios and test counts
+
+| Class | Scenario | Tests | Today |
+|---|---|---|---|
+| `UniqueIdColocatedOracleTests` | `unique-id-colocated` | 8 | cold host (one Patient per owner); 6 × `503 transient`; Passthrough equivalence |
+| `UniqueIdCrossShardOracleTests` | `unique-id-cross-shard` | 9 | cold host; 6 × `503 transient`; Passthrough equivalence; negative control |
+| `CollisionOracleTests` | `collision` | 7 | Patient view; 1 compared, 5 × `400 not-supported` |
+| `ReferenceOracleTests` | `reference` (start.py's corpora) | 15 | reference view; 7 compared, 7 × `400 not-supported` |
+
+Each count is one admission check plus the scenario's planned cases. Case ids never depend on the derived admission, so
+the counts stay fixed when the expectations change.
+
+## Token arity
+
+The reference scenario's token-OR (arities 1 to 3, and 4 as the over-cap refusal), `_include` and `_has` cases become
+positive comparisons with no edit once both of the following hold. Until then they are exact refusals.
+
+- **Seeds.** The seeds witness token arity (`ExpectedAdmission`). The v1-B supplement to `seeds/reference` supplies this.
+- **Include declaration.** Every owner's include declaration qualifies (`PinnedImageCapabilities`). Both images declare
+  only the untyped `Observation:subject`. The switch `ProductAcceptsUntypedIncludeDeclaration` encodes the gateway
+  product's declaration rule and nothing else. It is `false` today. Linden's product PR flips it when the gateway
+  accepts the untyped form.
+
+Two guards catch a stale switch:
+
+- **Offline:** a switch that is on while no pinned image qualifies fails.
+- **On containers:** a gateway that certifies while the switch is off fails the admission check, because the
+  expectation is the reference view.
