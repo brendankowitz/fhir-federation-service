@@ -169,9 +169,9 @@ as west (`https://localhost:<west-port>/`). The gateway was the stock API host, 
 harness in `PrototypeCatalog` mode and listening on loopback HTTPS with the trusted local development certificate,
 with both owners registered and proxy reads on. Every hop used real TLS. The sample outputs in
 [Follow included and chained results](#follow-included-and-chained-results) were recorded on 2026-12-16 with the unmodified sample CLI, after the product change that lets an untyped include declaration qualify.
-Only the two acceptance-driver PASS runs (`--read alternate` and
-`--read direct`) share that day. The earlier driver failure reported here is a swapped-base run (exit 1); the
-other driver results are source-backed expectations that the supplied runs did not observe. See
+Two acceptance-driver runs, `--read alternate` and
+`--read direct`, printed PASS on 16 December 2026. The earlier driver failure reported here is a swapped-base run (exit 1);
+the other driver results are source-backed expectations that the supplied runs did not observe. See
 [Check the collision with the acceptance driver](#check-the-collision-with-the-acceptance-driver). The
 name-search and direct-read outputs above,
 and the wire checks that this guide describes, were recorded in earlier runs of the same setup. Two parts were
@@ -533,10 +533,10 @@ generated id list would exceed 3, and the combination limits.
 - **Certification depends on the data and the declarations.** The prerequisites, and what the host does when they are
   not met, are under [What you need](#what-you-need); they are not repeated here. Two earlier observations of a
   narrower view exist, each from a local note that is not published:
-  - Client searches: an archived CLI probe got 400 `not-supported` for the typed `_include=Observation:subject:Patient`
+  - Client searches: an archived CLI probe on 15 December 2026 got 400 `not-supported` for the typed `_include=Observation:subject:Patient`
     ("the include is not supported on every shard") and for a `_has` with a code terminal ("the chain is not supported;
     one certified reference hop is the limit"). That probe records no token OR list refused for a client.
-  - Admission: a later native test, run on a build that already contained the token seed rows, on the product that
+  - Admission: a later native test on 15 December 2026, run on a build that already contained the token seed rows, on the product that
     required the typed include in each shard's own declaration. It recorded admission
     narrowing to the reference view, not a client request: "not every shard advertises the Observation:subject:Patient
     include". That test records no client token-OR refusal either.
@@ -587,11 +587,10 @@ credentials.
   In both modes the `revinclude` run printed `summary: pages=1 matches=2 includes=6 outcomes=0` and read the first
   `Patient/dup`. The `chain` run printed `summary: pages=1 matches=6 includes=0 outcomes=0` and read
   `Observation/obs-dup` from the first owner, through the federation's alternate route or directly from its `fullUrl`.
-  These two PASS runs are the only driver results dated 2026-12-16.
 - With the two `--shard-base` values swapped, it printed `verdict: FAIL` and exited 1, listing the missing and
   unexpected match URLs of the `given=Eli` and `given=Gus` runs. For `revinclude` and `chain`, it also listed the
-  owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner. This was observed in an earlier
-  run of the same setup (its output is kept locally and not published), not on 2026-12-16. It is the earlier driver failure reported here.
+  owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner. This was observed on 15 December
+  2026, in an earlier run of the same setup (its output is kept locally and not published), not in the two PASS runs. It is the earlier driver failure reported here.
 
 ### Expected (not observed in the supplied runs)
 

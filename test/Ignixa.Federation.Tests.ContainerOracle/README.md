@@ -46,7 +46,7 @@ fetched from, and the job log records it.
 | `UniqueIdColocatedOracleTests` | `unique-id-colocated` | 10 | Patient view; 3 compared with the oracle server, 5 × `400 not-supported`; Passthrough equivalence |
 | `UniqueIdCrossShardOracleTests` | `unique-id-cross-shard` | 11 | Patient view; 3 compared, 5 × `400 not-supported`; Passthrough equivalence; negative control |
 | `CollisionOracleTests` | `collision` | 7 | Patient view; 1 compared, 5 × `400 not-supported` |
-| `ReferenceOracleTests` | `reference` (start.py's corpora) | 16 | full view (expected until a container run confirms it); 12 compared, 1 absent value, 2 refused: `ref.token.4` as `400 too-costly` and the Passthrough chain as `400 not-supported` |
+| `ReferenceOracleTests` | `reference` (start.py's corpora) | 16 | full view (observed in a local Docker run on 16 December 2026; CI evidence still to be recorded); 12 compared, 1 absent value, 2 refused: `ref.token.4` as `400 too-costly` and the Passthrough chain as `400 not-supported` |
 
 Each minimum (`--minimum-expected-tests`) is one admission check plus the scenario's planned cases; the run has exactly
 that many. Case ids never depend on the derived admission, so the counts stay fixed when the expectations change.
@@ -71,8 +71,9 @@ Of the reference scenario's 15 planned cases, 12 are compared (`ref.patient.name
 `ref.token.3`, `ref.patient.ids.3`, `ref.has`), one is the absent value (`ref.token.absent`) and two are refused:
 `ref.token.4` with `400 too-costly`, and `ref.chain.passthrough` with `400 not-supported`, because the host that lists
 `Observation.subject:Patient` as Passthrough refuses chains. The breakdown is derived from `OracleCasePlan` and
-`ExpectedAdmission`, and `OracleCasePlanTests` pins it offline. It is an expectation: the container run has yet to confirm
-it.
+`ExpectedAdmission`, and `OracleCasePlanTests` pins it offline. A local Docker run on 16 December 2026 observed it: 16
+tests, 16 succeeded, 0 failed, 0 skipped, with the full view admitted. The pull request's CI run is the release
+evidence and is still to be recorded.
 
 Two guards catch a stale switch:
 

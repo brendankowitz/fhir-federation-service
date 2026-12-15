@@ -95,15 +95,20 @@ For an authenticated type search on a warm host, **400 `not-supported`** can mea
 
 ## Real-container evidence
 
-The [container oracle][container-oracle] runs the stock host (`PrototypeCatalog`) over the published Ignixa and Microsoft FHIR Server images, pinned by digest, on SQL Server in GitHub Actions, one job per scenario. It derives each scenario's admission from the seeds alone and checks that `/metadata` publishes it, compares every admitted search's pages with answers derived from the seeds or the hand-authored manifest, and requires each inadmissible search to be refused with its exact status and code before the gateway sends any shard anything. Its results, one of them an expectation not yet confirmed by a run:
+The [container oracle][container-oracle] runs the stock host (`PrototypeCatalog`) over the published Ignixa and Microsoft FHIR Server images, pinned by digest, on SQL Server in GitHub Actions, one job per scenario. It derives each scenario's admission from the seeds and the pinned-image declarations and checks that `/metadata` publishes it, compares every admitted search's pages with answers derived from the seeds or the hand-authored manifest, and requires each inadmissible search to be refused with its exact status and code before the gateway sends any shard anything. Its results:
 
 | Scenario | Seeds | Admission | Gateway cases |
 |---|---|---|---|
 | `unique-id-colocated`, `unique-id-cross-shard` | the oracle placements | Patient view: ids are unique across owners, so nothing witnesses a reference path | Patient `name`, `given` and `_id` compared with the oracle server; chains and includes `400 not-supported`; the shards' own chain searches, merged as a Passthrough federation, still meet the manifest, and the cross-shard one misses exactly `obs-orchid-2` |
 | `collision` | the collision corpus | Patient view | `Patient?name=` compared; chains and includes `400 not-supported` |
-| `reference` | the native corpora (collision, then reference) | full view (expected; see below) | chains, `_revinclude`, token lists of two and three, `_include` and `_has` compared; a four-value token list `400 too-costly` and a Passthrough chain `400 not-supported` |
+| `reference` | the native corpora (collision, then reference) | full view (observed in a local run; see below) | chains, `_revinclude`, token lists of two and three, `_include` and `_has` compared; a four-value token list `400 too-costly` and a Passthrough chain `400 not-supported` |
 
-The gateway now accepts the untyped `Observation:subject` declaration that both pinned images make, so the real-container oracle expects token-OR arities 2–3, `_include` and `_has` to be positive comparisons and arity 4 to be the over-cap refusal. That `reference` row is that expectation, derived offline from the seeds and the pinned-image snapshot (12 compared searches, one absent value and two refusals); a container run has yet to confirm it. The switch `ProductAcceptsUntypedIncludeDeclaration` in the oracle's [pinned-image snapshot][pinned-images] encodes the gateway's declaration rule and is `true`.
+The gateway now accepts the untyped `Observation:subject` declaration that both pinned images make, so the real-container oracle expects token-OR arities 2–3, `_include` and `_has` to be positive comparisons and arity 4 to be the over-cap refusal. Two local Docker runs of the `reference` scenario are on record, on different gateway builds:
+
+- **Reference view, before the gateway accepted the untyped declaration.** An earlier local Docker run passed 15/15 with the reference view. It is historical evidence of that build only; it is not evidence of the full view.
+- **Full view, this change.** A local Docker run on 16 December 2026, with `ProductAcceptsUntypedIncludeDeclaration` set to `true`, passed: 16 tests, 16 succeeded, 0 failed, 0 skipped. It compared 12 searches (`ref.patient.name`, `ref.chain.given`, `ref.chain.name`, `ref.chain.name.paged`, `ref.revinclude`, `ref.revinclude.paged`, `ref.include`, `ref.token.1` to `ref.token.3`, `ref.patient.ids.3`, `ref.has`), checked one absent value (`ref.token.absent`), saw two refusals (`ref.token.4` as `400 too-costly`, `ref.chain.passthrough` as `400 not-supported`) and passed the admission check.
+
+That is a local observation, not release evidence. The pull request's CI run is the release evidence and is still to be recorded. The switch `ProductAcceptsUntypedIncludeDeclaration` in the oracle's [pinned-image snapshot][pinned-images] encodes the gateway's declaration rule and is `true`.
 
 ## Discovery, reads and identity
 
