@@ -3,10 +3,11 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.Integration.Search;
 
 /// <summary>
-/// What counts as a correct run of the two certified reference paths over the committed seeds, read from the raw gateway
+/// What counts as a correct run of the certified reference paths over the committed seeds, read from the raw gateway
 /// Bundle pages (<see cref="NameWalkthroughWitness.Read"/>): the same rule for the scripted owners offline and for the opt-in
-/// native run. Full URLs compare as strings, so a relative, versioned or other-owner URL fails, as does a missing, extra or
-/// repeated entry, or an entry in the wrong search mode.
+/// native run. The two reference paths, the token OR lists and the narrow <c>_include</c> and <c>_has</c> requests all compare
+/// to entries derived from the committed seeds. Full URLs compare as strings, so a relative, versioned or other-owner URL
+/// fails, as does a missing, extra or repeated entry, or an entry in the wrong search mode.
 /// </summary>
 internal static class ReferencePathWitness
 {
@@ -34,6 +35,52 @@ internal static class ReferencePathWitness
         IReadOnlyList<NameWalkthroughWitness.Entry> entries = NameWalkthroughWitness.Read(rawPageBodies);
         entries.ShouldAllBe(e => e.Mode == "match", "Every entry must be a match.");
         ShouldBeTheObservationsOfTheSharedPatients(entries, eastBase, westBase, "match");
+    }
+
+    /// <summary>
+    /// A token OR list on <paramref name="parameter"/> (<c>_id</c> or <c>code</c>) of <paramref name="type"/>: as matches, exactly
+    /// every committed resource of that type on either owner that holds any arm, each at its own owner's base, and nothing else.
+    /// </summary>
+    public static void AssertTokenList(IEnumerable<string> rawPageBodies, string type, string parameter, IReadOnlyCollection<string> arms, string eastBase, string westBase) =>
+        AssertEntries(
+            rawPageBodies,
+            ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'))
+                .Where(r => r.Type == type && (parameter == "_id" ? arms.Contains(r.Id) : r.Codes.Any(arms.Contains)))
+                .Select(r => ("match", r.FullUrl)),
+            $"{type}?{parameter}={string.Join(',', arms)}");
+
+    /// <summary>
+    /// <c>Observation?_id=…&amp;_include=Observation:subject:Patient</c>: as matches, exactly the committed Observations with
+    /// those ids on either owner, and as includes exactly the Patients their subjects resolve to (a relative subject on its own
+    /// owner, an absolute one on the owner it names), each once, at its owner's base.
+    /// </summary>
+    public static void AssertInclude(IEnumerable<string> rawPageBodies, IReadOnlyCollection<string> ids, string eastBase, string westBase)
+    {
+        SeededResource[] matched = [.. ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/')).Where(r => r.Type == "Observation" && ids.Contains(r.Id))];
+        AssertEntries(
+            rawPageBodies,
+            [.. matched.Select(r => ("match", r.FullUrl)), .. matched.Select(r => r.SubjectUrl!).Distinct(StringComparer.Ordinal).Select(url => ("include", url))],
+            $"Observation?_id={string.Join(',', ids)}&_include=Observation:subject:Patient");
+    }
+
+    /// <summary>
+    /// <c>Patient?_has:Observation:subject:code=…</c>: as matches, exactly the committed Patients, on either owner, that some
+    /// committed Observation with <paramref name="code"/> names, resolving each subject as the owner storing it does.
+    /// </summary>
+    public static void AssertHas(IEnumerable<string> rawPageBodies, string code, string eastBase, string westBase)
+    {
+        IReadOnlyList<SeededResource> all = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'));
+        HashSet<string> named = [.. all.Where(r => r.Type == "Observation" && r.Codes.Contains(code)).Select(r => r.SubjectUrl!)];
+        AssertEntries(rawPageBodies, all.Where(r => r.Type == "Patient" && named.Contains(r.FullUrl)).Select(r => ("match", r.FullUrl)), $"Patient?_has:Observation:subject:code={code}");
+    }
+
+    // Exactly the expected (mode, fullUrl) pairs, each once; a non-empty expectation, so a search whose seeds went missing cannot pass vacuously.
+    private static void AssertEntries(IEnumerable<string> rawPageBodies, IEnumerable<(string Mode, string FullUrl)> expected, string search)
+    {
+        string[] want = [.. expected.Select(e => $"{e.Mode} {e.FullUrl}").Order(StringComparer.Ordinal)];
+        want.ShouldNotBeEmpty($"The committed seeds must hold matches for {search}.");
+        NameWalkthroughWitness.Read(rawPageBodies).Select(e => $"{e.Mode} {e.FullUrl}").Order(StringComparer.Ordinal)
+            .ShouldBe(want, Case.Sensitive, $"{search} must return exactly the committed entries, each once, at its owner's base.");
     }
 
     // Owner-qualified: each full URL is its owner's base, /Observation/, and the resource's own id.
