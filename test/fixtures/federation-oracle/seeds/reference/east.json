@@ -24,5 +24,18 @@
    "subject": {"reference": "https://fhir-east.example.org/Patient/ref-b"}},
   {"resourceType": "Observation", "id": "ref-b-west", "status": "final",
      "code": {"coding": [{"system": "https://example.org/fhir/CodeSystem/oracle", "code": "oracle-code"}]},
-   "subject": {"reference": "https://fhir-west.example.org/Patient/ref-b"}}
+   "subject": {"reference": "https://fhir-west.example.org/Patient/ref-b"}},
+  {"resourceType": "Patient", "id": "tok-pat-east", "active": true, "name": [{"family": "Quince", "given": ["Zane"]}]},
+  {"resourceType": "Observation", "id": "tok-e-1", "status": "final",
+     "code": {"coding": [{"system": "https://example.org/fhir/CodeSystem/oracle", "code": "tok-amber"}]},
+   "subject": {"reference": "Patient/tok-pat-east"}},
+  {"resourceType": "Observation", "id": "tok-e-2", "status": "final",
+     "code": {"coding": [{"system": "https://example.org/fhir/CodeSystem/oracle", "code": "tok-basalt"}]},
+   "subject": {"reference": "Patient/tok-pat-east"}},
+  {"resourceType": "Observation", "id": "tok-e-3", "status": "final",
+     "code": {"coding": [{"system": "https://example.org/fhir/CodeSystem/oracle", "code": "tok-coral"}]},
+   "subject": {"reference": "Patient/tok-pat-east"}},
+  {"resourceType": "Observation", "id": "tok-e-4", "status": "final",
+     "code": {"coding": [{"system": "https://example.org/fhir/CodeSystem/oracle", "code": "tok-dune"}]},
+   "subject": {"reference": "Patient/tok-pat-east"}}
 ]

@@ -22,6 +22,7 @@ and read the shards with their own HTTP client, never through the launcher's.
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -1411,6 +1412,69 @@ class SeedingTests(unittest.TestCase):
                     self.assertIn(f"{bases[side]}/Patient/{id_}", subjects)
                     self.assertIn(f"{bases[other]}/Patient/{id_}", subjects)
                     self.assertIn(id_, [p["id"] for p in patients])
+
+    def test_the_committed_corpora_meet_the_token_witness_rule_for_each_owner(self):
+        """Per shard, as loaded, Patient _id, Observation _id and Observation code each witness a token OR list: four
+        plain values (letters, digits, '-' and '.', at most 64), each in a row of at most 16 values that holds no other
+        arm, none with a case variant on the shard, and a control row holding none of them (an Observation without a
+        code is one); no irregular code element. This mirrors TokenListRule in Ignixa.Federation.Shards, whose
+        certification keeps the narrower view unless every owner proves it, so removing a token seed row fails this."""
+        planned = self.planned()
+        for side in ("east", "west"):
+            patients = [r for r in planned[side] if r["resourceType"] == "Patient"]
+            observations = [r for r in planned[side] if r["resourceType"] == "Observation"]
+            self.assertLessEqual(len(patients), 64)
+            self.assertLessEqual(len(observations), 64)
+            for label, rows in (("Patient._id", [[r["id"]] for r in patients]),
+                                ("Observation._id", [[r["id"]] for r in observations]),
+                                ("Observation.code", [self.codes_of(r) for r in observations])):
+                with self.subTest(shard=side, parameter=label):
+                    self.assertIsNotNone(self.witnessed_token_list(rows), f"{side} {label} holds no token-list witness")
+
+    def codes_of(self, observation):
+        """Every code.coding[*].code of an Observation, in order; a code element of any other shape is irregular."""
+        if "code" not in observation:
+            return []
+        coding = observation["code"].get("coding", []) if isinstance(observation["code"], dict) else None
+        self.assertIsInstance(coding, list, f"Observation/{observation['id']} has an irregular code element")
+        for item in coding:
+            self.assertIsInstance(item, dict, f"Observation/{observation['id']} has an irregular coding")
+            self.assertIsInstance(item.get("code", ""), str, f"Observation/{observation['id']} has an irregular code")
+        return [item["code"] for item in coding if "code" in item]
+
+    @staticmethod
+    def witnessed_token_list(rows, arms=4, max_values=16_384, max_values_per_row=16):
+        """The first list of `arms` values (rows are each row's values, in inventory order) that TokenListRule witnesses,
+        or None: some `arms` rows each hold a plain value no other chosen row holds and some other row holds none of the
+        chosen values, with no value on any row spelled in another case."""
+        if sum(len(row) for row in rows) > max_values:
+            return None
+        spellings = {}
+        for value in (v for row in rows for v in row):
+            spellings.setdefault(value.lower(), set()).add(value)
+        plain = re.compile(r"[A-Za-z0-9.-]{1,64}\Z")
+        usable = [[v for v in dict.fromkeys(row) if plain.match(v) and len(spellings[v.lower()]) == 1]
+                  if len(row) <= max_values_per_row else [] for row in rows]
+        for chosen in itertools.combinations([i for i, values in enumerate(usable) if values], arms):
+            candidates = [[v for v in usable[i] if all(v not in rows[j] for j in chosen if j != i)] for i in chosen]
+            if not all(candidates):
+                continue
+            for control in (k for k in range(len(rows)) if k not in chosen):
+                found = [next((v for v in values if v not in rows[control]), None) for values in candidates]
+                if None not in found:
+                    return found
+        return None
+
+    def test_the_token_witness_rule_mirror_rejects_the_inventories_it_must(self):
+        witnessed = self.witnessed_token_list
+        four = [["a"], ["b"], ["c"], ["d"]]
+        self.assertIsNone(witnessed(four), "no control row")
+        self.assertEqual(["a", "b", "c", "d"], witnessed(four + [["x"]]))
+        self.assertEqual(["a", "b", "c", "d"], witnessed(four + [[]]), "a row without values is a control")
+        self.assertIsNone(witnessed([["a"], ["b"], ["c"], ["x"], ["x"]]), "three arms and a control are not four arms")
+        self.assertIsNone(witnessed([["a", "b"], ["b"], ["c"], ["d"]]), "an arm held by two rows is not exclusive")
+        self.assertIsNone(witnessed(four + [["A"]]), "a case variant of an arm")
+        self.assertIsNone(witnessed([["a b"], ["b"], ["c"], ["d"]]), "a value that is not plain")
 
     def corpora(self, folder, **sides):
         """Writes a collision and a reference corpus per side into folder, defaulting to an empty corpus."""
