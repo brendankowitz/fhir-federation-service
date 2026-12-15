@@ -85,10 +85,12 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
   authorized caller can trip it with timeouts or 429s, and other callers then get 503 for that shard until a recovery
   probe succeeds. The gateway has no per-principal rate or concurrency limit and no process-wide concurrency gate, so
   put per-principal limits at ingress.
-- **Token OR lists are capped at three alternatives.** A token list of four or more alternatives (a client predicate,
-  a chain terminal or a `_has` terminal) gets 400 `too-costly` with no owner call. Reference lookups have the same
-  bound: a `_revinclude` page with more than 3 matches, or a distributed forward chain with more than 3 witnesses, gets
-  400 `too-costly`, so use `_count` of 3 or less with `_revinclude`.
+- **Token OR lists are capped at three alternatives.** Where the catalog certifies token OR lists, a list of four or
+  more alternatives (a client predicate, a chain terminal or a `_has` terminal) gets 400 `too-costly` with no owner call.
+  Where it does not (as on the pinned real images, below), every token list of two or more values gets 400
+  `not-supported`; a single value is always sent. Where the reference paths are certified, reference lookups have the
+  same bound: a `_revinclude` page with more than 3 matches, or a distributed forward chain with more than 3 witnesses,
+  gets 400 `too-costly`, so use `_count` of 3 or less with `_revinclude`.
 - **Chains are depth one.** One distributed forward hop, which cannot be combined with another chain, include, sort,
   count or paged total. `_has` is depth one. Deeper chains are not supported.
 - **Read-only.** Recognized writes return 405 with `Allow`. A batch or transaction posted to the base, system-level
@@ -111,6 +113,8 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
 - **Deployment.** The container serves plain HTTP on port 8080, so terminate TLS at ingress. Base images are pinned by
   tag, not digest. The stock host does not configure Data Protection key persistence; operators must persist and
   protect the key ring shared by replicas.
+- **Credentials.** The container runs use synthetic shard credentials with shard authorization disabled, so stock Azure
+  credential acquisition (managed identity or client credentials) is not verified against a live identity provider.
 - **Capacity.** The 16- and 50-shard measurements use synthetic loopback owners. They are not capacity targets and do
   not cover native backends, cold starts, large-result paging, chains or includes.
 
