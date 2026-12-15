@@ -12,8 +12,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// <c>/metadata</c> must publish the Observation reference view, <c>Patient?name=Orchid&amp;_revinclude=Observation:subject&amp;_count=3</c>
 /// and <c>Observation?subject:Patient.name=Orchid</c> must return exactly the entries <see cref="ReferencePathWitness"/> expects,
 /// and, because the seeds witness token OR lists on every owner, one OR list of three alternatives per certified parameter
-/// (Patient <c>_id</c>, Observation <c>_id</c> and <c>code</c>), a narrow <c>_include=Observation:subject:Patient</c> (paged one
-/// match at a time, so each page's includes are checked against that page's matches) and a narrow
+/// (Patient <c>_id</c>, Observation <c>_id</c> and <c>code</c>), a narrow <c>_include=Observation:subject:Patient</c> (paged exactly
+/// one match per page, so each page's includes are checked against that page's matches) and a narrow
 /// distributed <c>_has</c> must be admitted with 200 and exactly the owner-qualified entries the seeds imply. The opt-in native
 /// test runs it over native shards; <see cref="CommittedReferenceSeedTests"/> runs the identical procedure over scripted owners.
 /// </summary>
@@ -78,8 +78,8 @@ internal static class ReferencePathRun
         string[] includedIds = ["tok-e-1", "tok-w-1", "obs-dup-xref"];
         IReadOnlyList<string> include = await ReadPagesAsync(
             host, $"/Observation?_id={string.Join(',', includedIds)}&_include=Observation:subject:Patient&_count=1", "include", receipts, cancellationToken);
-        include.Count.ShouldBeGreaterThan(1, "_count=1 must page the three matches, or the per-page include rule is not exercised.");
-        ReferencePathWitness.AssertInclude(include, includedIds, eastBase, westBase);
+        // _count=1 pages the three matches one per page; AssertInclude requires exactly that split.
+        ReferencePathWitness.AssertInclude(include, includedIds, 1, eastBase, westBase);
 
         // The distributed _has: the Patients named by Observations with one token code, which each owner holds once.
         IReadOnlyList<string> has = await ReadPagesAsync(host, $"/Patient?_has:Observation:subject:code={TokenCodes[0]}", "has", receipts, cancellationToken);

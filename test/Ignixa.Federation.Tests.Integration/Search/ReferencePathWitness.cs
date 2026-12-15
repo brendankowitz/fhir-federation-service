@@ -44,29 +44,40 @@ internal static class ReferencePathWitness
     /// </summary>
     public static void AssertTokenList(IEnumerable<string> rawPageBodies, string type, string parameter, IReadOnlyCollection<string> arms, string eastBase, string westBase)
     {
-        IReadOnlyList<SeededResource> all = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'));
-        AssertArmsAreWitnessed(all, type, parameter, arms);
+        string[] owners = [eastBase.TrimEnd('/'), westBase.TrimEnd('/')];
+        AssertTokenList(rawPageBodies, type, parameter, arms, ReferenceSeedCorpus.All(owners[0], owners[1]), owners);
+    }
+
+    /// <summary>
+    /// <see cref="AssertTokenList(IEnumerable{string}, string, string, IReadOnlyCollection{string}, string, string)"/> over the
+    /// given <paramref name="seeds"/> and the configured <paramref name="owners"/> (real bases), which the arms are checked against.
+    /// </summary>
+    internal static void AssertTokenList(
+        IEnumerable<string> rawPageBodies, string type, string parameter, IReadOnlyCollection<string> arms, IReadOnlyList<SeededResource> seeds, IReadOnlyList<string> owners)
+    {
+        AssertArmsAreWitnessed(seeds, owners, type, parameter, arms);
         AssertEntries(
             rawPageBodies,
-            all.Where(r => r.Type == type && Holds(r, parameter, arms)).Select(r => ("match", r.FullUrl)),
+            seeds.Where(r => r.Type == type && Holds(r, parameter, arms)).Select(r => ("match", r.FullUrl)),
             $"{type}?{parameter}={string.Join(',', arms)}");
     }
 
     // The expectation is derived from the same seeds as the response, so a typo in an arm shrinks both and the comparison alone
-    // cannot see the arm dropped. Each arm must therefore be witnessed first: three distinct arms, and for each a resource that
-    // holds it and no other arm (an exclusive positive), on every owner for a code and on every owner holding the id (at least
-    // one) for an _id, since a code is seeded on both owners and an id may exist on one.
-    private static void AssertArmsAreWitnessed(IReadOnlyList<SeededResource> all, string type, string parameter, IReadOnlyCollection<string> arms)
+    // cannot see the arm dropped. Each arm must therefore be witnessed first: three alternatives as written (spec section 7.5),
+    // all distinct, and for each a resource that holds it and no other arm (an exclusive positive), on every configured owner
+    // for a code and on every owner holding the id (at least one) for an _id, since a code is seeded on both owners and an id
+    // may exist on one. The owners are the configured ones, not those the rows happen to name, so an owner with no rows fails.
+    private static void AssertArmsAreWitnessed(IReadOnlyList<SeededResource> all, IReadOnlyList<string> owners, string type, string parameter, IReadOnlyCollection<string> arms)
     {
         const int Alternatives = 3;
+        arms.Count.ShouldBe(Alternatives, $"{type}.{parameter} must be tested with {Alternatives} alternatives as written.");
         arms.Distinct(StringComparer.Ordinal).Count().ShouldBe(Alternatives, $"{type}.{parameter} must be tested at {Alternatives} distinct arms.");
-        string[] owners = [.. all.Select(r => r.Owner).Distinct(StringComparer.Ordinal)];
         foreach (string arm in arms)
         {
             string[] others = [.. arms.Where(a => a != arm)];
             string[] holding = [.. owners.Where(o => all.Any(r => r.Owner == o && r.Type == type && Holds(r, parameter, [arm])))];
-            (parameter == "_id" ? holding.Length > 0 : holding.Length == owners.Length)
-                .ShouldBeTrue($"{type}.{parameter} arm '{arm}' is held on {holding.Length} of {owners.Length} owners in the committed seeds.");
+            (parameter == "_id" ? holding.Length > 0 : holding.Length == owners.Count)
+                .ShouldBeTrue($"{type}.{parameter} arm '{arm}' is held on {holding.Length} of {owners.Count} owners in the committed seeds.");
             foreach (string owner in holding)
             {
                 all.Any(r => r.Owner == owner && r.Type == type && Holds(r, parameter, [arm]) && !Holds(r, parameter, others))
@@ -83,9 +94,10 @@ internal static class ReferencePathWitness
     /// Observations with those ids on either owner, each once; and on every page, as includes, exactly the Patients that page's
     /// own matches' subjects resolve to (a relative subject on its own owner, an absolute one on the owner it names), each once
     /// on the page, at its owner's base. Includes are judged per page (spec section 7.6), so a Patient on a page whose matches do
-    /// not name it fails, and one correctly included on two pages passes.
+    /// not name it fails, and one correctly included on two pages passes. No page may hold more than
+    /// <paramref name="matchesPerPage"/> matches, and the matches must fill exactly the pages that size implies.
     /// </summary>
-    public static void AssertInclude(IEnumerable<string> rawPageBodies, IReadOnlyCollection<string> ids, string eastBase, string westBase)
+    public static void AssertInclude(IEnumerable<string> rawPageBodies, IReadOnlyCollection<string> ids, int matchesPerPage, string eastBase, string westBase)
     {
         string search = $"Observation?_id={string.Join(',', ids)}&_include=Observation:subject:Patient";
         Dictionary<string, SeededResource> observations = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'))
@@ -96,6 +108,15 @@ internal static class ReferencePathWitness
         string[] expected = [.. observations.Keys.Order(StringComparer.Ordinal)];
         expected.ShouldNotBeEmpty($"The committed seeds must hold matches for {search}.");
         matches.ShouldBe(expected, Case.Sensitive, $"{search} must match exactly the committed Observations, each once, at its owner's base.");
+
+        // The page size is part of the request: a page holding more matches than asked for, or fewer pages with matches than the
+        // size implies, means the split the per-page rule needs never happened (a trailing page without matches is allowed).
+        int matchPages = pages.Count(page => page.Any(e => e.Mode == "match"));
+        matchPages.ShouldBe((expected.Length + matchesPerPage - 1) / matchesPerPage, $"{search} with at most {matchesPerPage} match(es) per page must put its {expected.Length} matches on exactly that many pages.");
+        for (int i = 0; i < pages.Length; i++)
+        {
+            pages[i].Count(e => e.Mode == "match").ShouldBeLessThanOrEqualTo(matchesPerPage, $"Page {i + 1} of {search} holds more than {matchesPerPage} match(es).");
+        }
 
         for (int i = 0; i < pages.Length; i++)
         {
