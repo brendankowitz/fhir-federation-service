@@ -217,7 +217,7 @@ Examples, with Sarah as `Patient/p1` on shard A and `Patient/p2` on shard B:
 - Terminal modifiers preserved intact. `:missing` on a chain terminal and `:not` across a chain → 400.
 - Only on a **certified chain-path allowlist** (known reference forms, witnesses cannot be contained resources).
 - Canonical-reference chains and nested `_has` → 400.
-- A distributed `_has` needs no native `_has` advertisement: the federation sends only the source sub-query, the targeted `_id` primary and, when asked, its count. The stock prototype catalog admits it only in its certified full view (§9.2).
+- A distributed `_has` needs no native `_has` advertisement: the federation sends the source sub-query and the targeted `_id` primary, its count, or both (see Transport in §7.5). The stock prototype catalog admits it only in its certified full view (§9.2).
 
 **Distributed forward chain** — `Observation?subject:Patient.name=Sarah`:
 1. Sub-query `Patient?name=Sarah&_elements=id` on all shards in parallel, paging to exhaustion → set of `(shard, Patient, id)`.

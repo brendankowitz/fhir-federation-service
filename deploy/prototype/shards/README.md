@@ -166,15 +166,28 @@ opt-in `NativePrototypeReferencePathTests` runs the same requests against these 
 `Patient?_has:Observation:subject:_id=tok-e-1,obs-dup-xref`, the certification's own reverse-chain shape. East's
 `tok-e-1` names east's `Patient/tok-pat-east` and west's `obs-dup-xref` names east's `Patient/dup`, so the gateway
 resolves both subjects at east and answers with exactly those two Patients and nothing from west; passing `_has` through
-to each shard cannot produce that owner-qualified result, and the test fails it. Observed on 2026-12-15 against the pinned natives (Ignixa
-`2f07ac88` east, Microsoft FHIR Server `2a67597a` west, started by this launcher) on the pull request branch, that test
-fails: the stock catalog admitted only the reference view, with the message "not every shard advertises the
-`Observation:subject:Patient` include". The failure is on that precondition, not on the seeds. East's CapabilityStatement
-lists `Observation:subject` and `Observation:*` as `searchInclude`, west's lists `*` and `Observation:subject`; neither
-lists the typed include that the host's token-arity stage requires. A change in the product that bears on this is
-pending; this README does not describe it as done.
+to each shard cannot produce that owner-qualified result, and the test fails it.
 
-In the same session both shards were also queried directly with curl, not through the gateway. Each returned its own
+With the product change on this branch, the stock host certifies token arity on the pinned natives. The change lets a
+shard that declares the untyped `Observation:subject` include qualify for the typed `Observation:subject:Patient`
+(wildcards never count) and publishes only the typed value in the gateway's `/metadata`. Both pinned natives declare the
+untyped `Observation:subject`: east's CapabilityStatement lists `Observation:subject` and `Observation:*` as
+`searchInclude`, west's lists `*` and `Observation:subject` (as read on 2026-12-15). Observed on 2026-12-16 at head
+`3534884`, with both natives started by this launcher, `NativePrototypeReferencePathTests` passed (1 of 1). The
+admission log held only the two "lookup forms measured" lines, with no refusal or Patient-view line, and the gateway's
+`/metadata` advertised `Observation` `searchInclude` `Observation:subject:Patient` and `Patient` `searchRevInclude`
+`Observation:subject`. The gateway there was a scratch harness with a synthetic identity provider and synthetic shard
+credentials, so stock Azure credential acquisition was not exercised. The
+[client developer guide](../../../docs/guides/client-developer-guide.md#follow-included-and-chained-results) shows the
+sample CLI's output for the same searches.
+
+On 2026-12-15, against the earlier product on the pull request branch (Ignixa `2f07ac88` east, Microsoft FHIR Server
+`2a67597a` west, started by this launcher), that same test failed: the stock catalog admitted only the reference view,
+with the message "not every shard advertises the `Observation:subject:Patient` include". Token lists, `_include` and `_has`
+were therefore not admitted natively. That earlier product required the typed include in the shard's own
+declaration, which neither native had. The failure was on that precondition, not on the seeds.
+
+Both shards were also queried directly with curl in that earlier session, not through the gateway. Each returned its own
 matching rows for these requests, each case tried as written:
 
 - Observation `code=tok-amber,tok-basalt,tok-coral` with `,` and again with `%2C` between the values.
@@ -192,7 +205,8 @@ matching rows for these requests, each case tried as written:
 - `Patient?_has:Observation:subject:code=` with `tok-amber`, and with `tok-amber,tok-basalt`.
 
 These are shard-local results. They show that the engines answer those requests, not that the gateway resolves
-owner-qualified references or certifies token arity; the gateway never reached that stage.
+owner-qualified references or certifies token arity; the earlier product had not reached that stage. The gateway's own
+results are the 2026-12-16 ones above.
 
 ## Intentional constraints
 
