@@ -25,11 +25,19 @@ published `:X.Y.Z`: if it already exists, the workflow reuses its digest (only i
 registry writes, not one atomic update: a failure part-way can leave `:X.Y.Z` published with neither alias moved, or
 only one of them. Rerunning the release reconciles them.
 
-Before the first release, the owner protects release tags with a tag ruleset, once: in the repository's **Settings**,
-**Rules**, **Rulesets**, **New ruleset**, **New tag ruleset**, set enforcement to **Active**, target tags matching
-`v*`, and enable **Restrict updates** and **Restrict deletions**, with no bypass list. The workflow checks, right before
-each registry write, that the tag still points at the run's commit, and refuses if it moved. A check can't run during
-the build-and-push itself, so only the ruleset makes a published `v<version>` immutable and closes that window.
+Before the first release, the owner protects release tags with two tag rulesets, once. Each is created in the
+repository's **Settings**, **Rules**, **Rulesets**, **New ruleset**, **New tag ruleset**, with enforcement **Active** and
+target tags matching `v*`. A bypass list belongs to a whole ruleset, so the two rules need separate rulesets:
+
+- **Immutable release tags:** enable **Restrict updates** and **Restrict deletions**, with an empty bypass list, so
+  nobody can move or delete a `v*` tag once it exists.
+- **Release maintainers create release tags:** enable **Restrict creations**, and add only the release maintainers (the
+  people or team who cut releases) to the bypass list, so nobody else can create a `v*` tag, and so trigger a
+  publish.
+
+The workflow checks, right before each registry write, that the tag still points at the run's commit, and refuses if
+it moved. A check can't run during the build-and-push itself, so only the immutable-tag ruleset makes a published
+`v<version>` immutable and closes that window.
 
 GHCR creates the package as **private** on its first publish. After the first release, the owner makes it public once:
 on GitHub, open the package (the repository's **Packages** list, or your profile's **Packages** tab), then

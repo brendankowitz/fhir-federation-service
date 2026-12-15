@@ -359,8 +359,11 @@ def image_version(reference, run=subprocess.run):
 
 
 def image_labels(reference, run=subprocess.run):
-    """The OCI labels of the image `reference` names (a tag or a digest), or None if they cannot be read: buildx
-    failing for any reason, including a "not found" for a child manifest or config blob."""
+    """The OCI labels of the linux/amd64 image `reference` names (a tag or a digest), or None if they cannot be read:
+    buildx failing for any reason (including a "not found" for a child manifest or config blob), or no linux/amd64
+    image. A single-platform image (a standalone manifest, or an index with one image) must have a config with
+    os=linux and architecture=amd64; a multi-platform index must have a linux/amd64 entry, whose config says the same,
+    and the labels are that image's."""
     inspected = run(['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .Image}}'],
                     capture_output=True, text=True)
     if inspected.returncode != 0:
@@ -372,7 +375,9 @@ def image_labels(reference, run=subprocess.run):
     # A single-platform image is its config; a multi-platform one is a map from platform to config.
     config = document if isinstance(document, dict) and 'config' in document else (
         document.get('linux/amd64') if isinstance(document, dict) else None)
-    inner = config.get('config') if isinstance(config, dict) else None
+    if not isinstance(config, dict) or config.get('os') != 'linux' or config.get('architecture') != 'amd64':
+        return None
+    inner = config.get('config')
     labels = inner.get('Labels') if isinstance(inner, dict) else None
     return {name: value for name, value in labels.items() if isinstance(value, str)} if isinstance(labels, dict) else None
 

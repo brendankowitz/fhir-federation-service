@@ -446,6 +446,54 @@ class ExactTagTests(unittest.TestCase):
             with self.subTest(state=state):
                 self.assertEqual(exact_action(state, EXPECTED, self.labelled('2.0.0'))[0], 'fail')
 
+    @staticmethod
+    def inspected_as(document):
+        """A labels reader backed by the real image_labels, over a raw buildx `.Image` document for the digest."""
+        def run(arguments, **_):
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(document), '')
+
+        return lambda digest: image_labels(f'{IMAGE}@{digest}', run=run)
+
+    @staticmethod
+    def config(os_name='linux', architecture='amd64', version='2.0.0', revision=COMMIT):
+        config = {'config': {'Labels': {'org.opencontainers.image.version': version,
+                                        'org.opencontainers.image.revision': revision}}}
+        if os_name is not None:
+            config['os'] = os_name
+        if architecture is not None:
+            config['architecture'] = architecture
+        return config
+
+    def reuse(self, document):
+        return exact_action(('present', DIGEST), EXPECTED, self.inspected_as(document))[0]
+
+    def test_a_single_platform_image_for_linux_amd64_is_reused(self):
+        self.assertEqual(self.reuse(self.config()), 'reuse')
+
+    def test_a_single_platform_image_for_another_platform_is_refused_even_with_matching_labels(self):
+        for os_name, architecture in (('linux', 'arm64'), ('linux', 'arm'), ('windows', 'amd64'), ('linux', 'AMD64')):
+            with self.subTest(platform=f'{os_name}/{architecture}'):
+                self.assertEqual(self.reuse(self.config(os_name, architecture)), 'fail')
+
+    def test_a_single_platform_image_whose_platform_cannot_be_read_is_refused(self):
+        for os_name, architecture in ((None, 'amd64'), ('linux', None), (None, None), ('linux', 7)):
+            with self.subTest(platform=f'{os_name}/{architecture}'):
+                self.assertEqual(self.reuse(self.config(os_name, architecture)), 'fail')
+
+    def test_an_index_without_linux_amd64_is_refused(self):
+        self.assertEqual(self.reuse({'linux/arm64': self.config('linux', 'arm64'), 'linux/arm/v7': self.config('linux', 'arm')}), 'fail')
+
+    def test_an_index_with_linux_amd64_is_reused_on_that_image_s_labels(self):
+        index = {'linux/arm64': self.config('linux', 'arm64', version='1.8.0', revision=OTHER_COMMIT), 'linux/amd64': self.config()}
+        self.assertEqual(self.reuse(index), 'reuse')
+
+        # The labels checked are the amd64 image's, not another platform's.
+        mislabelled = {'linux/arm64': self.config('linux', 'arm64'), 'linux/amd64': self.config(version='1.8.0')}
+        self.assertEqual(self.reuse(mislabelled), 'fail')
+
+    def test_an_index_whose_linux_amd64_entry_is_another_platform_is_refused(self):
+        self.assertEqual(self.reuse({'linux/amd64': self.config('linux', 'arm64')}), 'fail')
+
 
 class ManifestTests(unittest.TestCase):
     """The manifest lookup behind both registry decisions."""
