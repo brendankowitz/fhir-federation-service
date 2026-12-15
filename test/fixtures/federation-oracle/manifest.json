@@ -211,10 +211,12 @@
       "placements": ["colocated", "cross-shard"],
       "query": "Patient?_revinclude=Observation:subject:Patient&_count=1",
       "count": 1,
-      "expectedMatches": ["Patient/p-cedar", "Patient/p-orchid"],
+      "expectedMatches": ["Patient/p-cedar", "Patient/p-orchid", "Patient/p-spruce", "Patient/p-willow"],
       "includeRelations": {
         "Patient/p-cedar": ["Observation/obs-cedar-1"],
-        "Patient/p-orchid": ["Observation/obs-orchid-1", "Observation/obs-orchid-2"]
+        "Patient/p-orchid": ["Observation/obs-orchid-1", "Observation/obs-orchid-2"],
+        "Patient/p-spruce": [],
+        "Patient/p-willow": []
       }
     }
   ]
