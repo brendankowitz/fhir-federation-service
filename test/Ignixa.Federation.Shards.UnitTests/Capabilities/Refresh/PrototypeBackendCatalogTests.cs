@@ -482,10 +482,16 @@ public sealed class PrototypeBackendCatalogTests
         Should.Throw<ArgumentNullException>(() => admission.TryCommitIfCurrent(null!));
     }
 
+    /// <summary>
+    /// A refresh that has fetched waits for an install to end before it publishes. Every wait the test makes is bounded by
+    /// <c>bound</c>; the install releases itself only after four times that, so on a starved runner the first fetch's wait
+    /// gives up (a red, not a false green) long before the install could release on its own and let the refresh publish.
+    /// </summary>
     [Fact]
     public async Task ARefreshThatHasFetched_CannotPublishWhileAnInstallRuns_ButPublishesAfterItsRelease()
     {
-        TimeSpan bound = TimeSpan.FromSeconds(15);
+        TimeSpan bound = TimeSpan.FromSeconds(30);
+        TimeSpan installSelfRelease = 4 * bound;
         var armed = 0;
         var fetchesStarted = 0;
         var firstFetched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -521,7 +527,7 @@ public sealed class PrototypeBackendCatalogTests
                 () => admission.TryCommitIfCurrent(() =>
                 {
                     entered.SetResult();
-                    release.Task.Wait(bound).ShouldBeTrue("the test releases the install");
+                    release.Task.Wait(installSelfRelease).ShouldBeTrue("the test releases the install");
                 }),
                 Ct);
             await entered.Task.WaitAsync(bound, Ct);
