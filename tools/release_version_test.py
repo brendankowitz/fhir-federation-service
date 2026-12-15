@@ -6,8 +6,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import http.server  # noqa: E402
 import json  # noqa: E402
 import subprocess  # noqa: E402
+import threading  # noqa: E402
 
 from release_version import (  # noqa: E402
     REPOSITORY, VersionError, floating_decision, moves_floating_tags, publish_refusal, registry_version, release_version)
@@ -233,6 +235,85 @@ class RegistryVersionTests(unittest.TestCase):
         self.assertIsNone(self.inspect(404, token_status=401)[0])
         self.assertIsNone(self.inspect(404, token_status=500)[0])
         self.assertIsNone(self.inspect(OSError('connection reset'))[0])
+
+
+class _Registry:
+    """A local HTTP endpoint for registry_version's real HTTP layer. `answer(handler)` decides each response; every
+    request is recorded with its method, path and Authorization header."""
+
+    def __init__(self, answer):
+        self.requests = []
+        registry = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def handle_one(self):
+                registry.requests.append((self.command, self.path, self.headers.get('Authorization')))
+                answer(self)
+
+            do_GET = do_HEAD = handle_one
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _respond(handler, status, body=b'', location=None):
+    handler.send_response(status)
+    if location:
+        handler.send_header('Location', location)
+    handler.send_header('Content-Length', str(len(body)))
+    handler.end_headers()
+    if handler.command != 'HEAD':
+        handler.wfile.write(body)
+
+
+class RegistryRedirectTests(unittest.TestCase):
+    """Neither registry request follows a redirect: a 3xx is unreadable, so a 404 somewhere else can never pass for the
+    tag's absence, and the credentials never leave the registry."""
+
+    def setUp(self):
+        # Where a followed redirect would land: it answers 404 to everything, which would read as "absent".
+        self.elsewhere = _Registry(lambda handler: _respond(handler, 404))
+        self.addCleanup(self.elsewhere.close)
+
+    def registry(self, redirect_token):
+        def answer(handler):
+            if handler.path.startswith('/token') and not redirect_token:
+                _respond(handler, 200, json.dumps({'token': 'registry-token'}).encode())
+            else:
+                _respond(handler, 302, location=self.elsewhere.url + handler.path)
+
+        registry = _Registry(answer)
+        self.addCleanup(registry.close)
+        return registry
+
+    def inspect(self, registry):
+        def run(*_, **__):
+            raise AssertionError('a redirected lookup must not go on to read a label')
+
+        return registry_version(IMAGE, 'latest', run=run, credentials=('actor', 'job-token'), registry=registry.url)
+
+    def test_a_redirected_token_request_is_unreadable_and_not_followed(self):
+        registry = self.registry(redirect_token=True)
+
+        self.assertIsNone(self.inspect(registry))
+        self.assertEqual([request[0] for request in registry.requests], ['GET'])
+        self.assertEqual(self.elsewhere.requests, [], 'the redirect was followed, carrying the credentials')
+
+    def test_a_redirected_manifest_request_is_unreadable_and_not_followed(self):
+        registry = self.registry(redirect_token=False)
+
+        self.assertIsNone(self.inspect(registry))
+        self.assertEqual([request[0] for request in registry.requests], ['GET', 'HEAD'])
+        self.assertEqual(registry.requests[1][2], 'Bearer registry-token')
+        self.assertEqual(self.elsewhere.requests, [], 'the redirect was followed, carrying the registry token')
 
 
 if __name__ == '__main__':

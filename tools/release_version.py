@@ -151,33 +151,47 @@ _MANIFEST_TYPES = ', '.join((
     'application/vnd.docker.distribution.manifest.v2+json'))
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follows a redirect: urllib would carry the Authorization header to the new location, and a 404 there could
+    pass for the tag's absence. The 3xx itself is returned instead, and reads as unreadable."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
 def _http(method, url, headers):
-    """(status, body) of one registry request; an HTTP error status is returned, a transport failure raises OSError."""
+    """(status, body) of one registry request, never following a redirect; an HTTP error or redirect status is
+    returned, and a transport failure raises OSError."""
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, method=method, headers=headers), timeout=30) as response:
+        with _OPENER.open(urllib.request.Request(url, method=method, headers=headers), timeout=30) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, b''
 
 
-def registry_version(image, tag, http=_http, run=subprocess.run, credentials=None):
+def registry_version(image, tag, http=_http, run=subprocess.run, credentials=None, registry=None):
     """The OCI version label of image:tag in its registry: '' if the tag is absent, None if that cannot be established.
 
     Absence is proved only by a 404 for the named tag's own manifest (the registry HTTP API, with a pull token for
     `credentials`, a (user, token) pair). Any other answer, or a failed token or lookup, is unreadable. When the tag
     exists, its label is read with buildx; any failure there, including a "not found" for a child manifest or config
-    blob of the existing tag, is unreadable too. `http` and `run` are the injectable network and process boundaries.
+    blob of the existing tag, is unreadable too. `http` and `run` are the injectable network and process boundaries, and
+    `registry` the registry's base URL (https://<the image's host> by default).
     """
     host, _, repository = image.partition('/')
+    registry = registry or f'https://{host}'
     try:
         headers = {}
         if credentials:
             headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(credentials).encode()).decode()
-        status, body = http('GET', f'https://{host}/token?service={host}&scope=repository:{repository}:pull', headers)
+        status, body = http('GET', f'{registry}/token?service={host}&scope=repository:{repository}:pull', headers)
         if status != 200:
             return None
         token = json.loads(body)['token']
-        status, _ = http('HEAD', f'https://{host}/v2/{repository}/manifests/{tag}',
+        status, _ = http('HEAD', f'{registry}/v2/{repository}/manifests/{tag}',
                          {'Authorization': f'Bearer {token}', 'Accept': _MANIFEST_TYPES})
     except (OSError, ValueError, KeyError, TypeError):
         return None
