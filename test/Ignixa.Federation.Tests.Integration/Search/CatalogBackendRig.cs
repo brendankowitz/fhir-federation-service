@@ -1,8 +1,10 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Ignixa.Federation.Tests.Integration.Adapters;
 using Microsoft.AspNetCore.Hosting;
@@ -32,9 +34,24 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     /// <summary>Both wire limits every configured shard gets.</summary>
     public const int WireLimit = 8192;
 
-    private readonly DirectoryInfo _contentRoot = Directory.CreateTempSubdirectory("federation-catalog-");
+    private readonly DirectoryInfo _contentRoot;
 
-    public PrototypeOwners Owners { get; } = new();
+    public CatalogBackendRig()
+    {
+        _contentRoot = Directory.CreateTempSubdirectory("federation-catalog-");
+        try
+        {
+            Owners = new PrototypeOwners();
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, _contentRoot);
+            throw;
+        }
+    }
+
+    public PrototypeOwners Owners { get; }
 
     public SyntheticCredentials Credentials { get; } = new();
 
@@ -70,9 +87,11 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     /// readiness only.
     /// </summary>
     /// <param name="logs">When given, captures the host's log entries.</param>
+    [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope",
+        Justification = "The caller owns the returned host; a failed wait releases it and reports both failures.")]
     public async Task<SearchHost> StartAdmittedAsync(CapturedLogs? logs = null)
     {
-        SearchHost? host = Start(setup =>
+        SearchHost host = Start(setup =>
         {
             if (logs is not null)
             {
@@ -88,17 +107,17 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
                 using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), guard.Token);
                 if (ready.IsSuccessStatusCode)
                 {
-                    SearchHost admitted = host;
-                    host = null;
-                    return admitted;
+                    return host;
                 }
 
                 await Task.Delay(TimeSpan.FromMilliseconds(20), guard.Token);
             }
         }
-        finally
+        catch (Exception readiness)
         {
-            host?.Dispose();
+            // The caller gets the host only once it is ready; a disposal that fails is reported with the wait's failure.
+            RigStart.ReleaseAfterFailedSetup(readiness, host);
+            throw;
         }
     }
 

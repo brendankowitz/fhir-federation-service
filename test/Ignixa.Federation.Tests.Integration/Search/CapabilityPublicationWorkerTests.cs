@@ -5,6 +5,7 @@ using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Tests.Integration.Reads;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -407,7 +408,16 @@ public sealed class CapabilityPublicationWorkerTests
                 setup.Time = time;
                 configure?.Invoke(setup);
             });
-            return new Harness(host, time);
+            try
+            {
+                return new Harness(host, time);
+            }
+            catch (Exception setup)
+            {
+                // The caller gets the host only inside a harness, so a harness that cannot be built disposes it.
+                RigStart.ReleaseAfterFailedSetup(setup, host);
+                throw;
+            }
         }
 
         public async ValueTask DisposeAsync()

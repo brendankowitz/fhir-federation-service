@@ -121,7 +121,17 @@ public sealed class PrimarySearchColdHostTests
 
         public LoopbackShard()
         {
-            _listener.Start();
+            try
+            {
+                _listener.Start();
+            }
+            catch
+            {
+                // The listener's socket exists before Start binds it; no caller holds a shard whose constructor threw.
+                _listener.Dispose();
+                throw;
+            }
+
             _accepting = AcceptAsync();
         }
 

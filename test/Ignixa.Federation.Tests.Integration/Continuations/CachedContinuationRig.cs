@@ -1,5 +1,6 @@
 using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Microsoft.AspNetCore.DataProtection;
 using static Ignixa.Federation.Tests.Integration.Continuations.ContinuationTestKit;
 
@@ -15,8 +16,19 @@ internal sealed class CachedContinuationRig : IDisposable
     /// <summary>A snapshot that never fits inline at the default limit, yet fits the smallest cached limit used here.</summary>
     public const int CachedSnapshotLength = 3000;
 
-    public CachedContinuationRig(TimeProvider? backendClock = null, int maxValueBytes = 1 << 20) =>
-        Store = new ContractContinuationCache(backendClock ?? Clock, maxValueBytes);
+    public CachedContinuationRig(TimeProvider? backendClock = null, int maxValueBytes = 1 << 20)
+    {
+        try
+        {
+            Store = new ContractContinuationCache(backendClock ?? Clock, maxValueBytes);
+        }
+        catch (Exception setup)
+        {
+            // The key ring is created by its initializer; no caller holds a rig whose constructor threw.
+            RigStart.ReleaseAfterFailedSetup(setup, Ring);
+            throw;
+        }
+    }
 
     public IsolatedKeyRing Ring { get; } = new();
 

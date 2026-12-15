@@ -42,8 +42,11 @@ internal static class ReferencePathTerms
     public static ResourceKey Key(ShardDescriptor shard, ResourceType type, ResourceId id) => new(shard.Id, type, id);
 
     /// <summary>
-    /// The owners in ordinal shard-id order: the one order a certification run reads, pairs, probes and names owners in, so
-    /// neither its outcome nor its log depends on how the registry lists them.
+    /// The owners in ordinal shard-id order: the one order a certification run reads, pairs, probes and names owners in, so the
+    /// run's own choices (which owner it probes next, which pair and probe a diagnostic names) do not depend on how the registry
+    /// lists them. Outcomes and logs are not promised to be identical under a reordered registry: the requests the gateway
+    /// serves keep their served order (OR alternatives in registry order, and the Core forward-chain resolver's own witness
+    /// reads), so a backend whose answers depend on arm or request order may certify or fail differently.
     /// </summary>
     public static IReadOnlyList<ShardDescriptor> InShardIdOrder(IEnumerable<ShardDescriptor> shards) =>
         [.. shards.OrderBy(shard => shard.Id.Value, StringComparer.Ordinal)];

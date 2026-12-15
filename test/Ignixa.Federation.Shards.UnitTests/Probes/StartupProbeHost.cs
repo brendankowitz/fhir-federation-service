@@ -30,12 +30,21 @@ internal sealed class StartupProbeHost : IAsyncDisposable
     public StartupProbeHost(BackendProfile eastProfile, BackendProfile westProfile)
     {
         East = new LoopbackFhirServer();
-        West = new LoopbackFhirServer();
-        EastRoutes = new ProbeRoutes(East);
-        WestRoutes = new ProbeRoutes(West);
-        Registry = ShardRegistry.Create(
-            [Options("east", East, eastProfile), Options("west", West, westProfile)],
-            [ShardHarness.Repost, ShardHarness.Follow, ShardHarness.GetOnly]);
+        try
+        {
+            West = new LoopbackFhirServer();
+            EastRoutes = new ProbeRoutes(East);
+            WestRoutes = new ProbeRoutes(West);
+            Registry = ShardRegistry.Create(
+                [Options("east", East, eastProfile), Options("west", West, westProfile)],
+                [ShardHarness.Repost, ShardHarness.Follow, ShardHarness.GetOnly]);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a host whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, West, East);
+            throw;
+        }
     }
 
     public LoopbackFhirServer East { get; }

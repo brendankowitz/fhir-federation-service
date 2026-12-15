@@ -3,6 +3,7 @@ using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 
 namespace Ignixa.Federation.Shards.UnitTests.Http;
 
@@ -29,9 +30,18 @@ internal sealed class MultiShardRig : IAsyncDisposable
         _maxResponseBytes = maxResponseBytes;
         _limits = new() { [EastId] = eastLimits, [WestId] = westLimits };
         East = new LoopbackFhirServer();
-        West = new LoopbackFhirServer();
-        Registry = CreateRegistry();
-        Router = CreateRouter(Registry);
+        try
+        {
+            West = new LoopbackFhirServer();
+            Registry = CreateRegistry();
+            Router = CreateRouter(Registry);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, Router, West, East);
+            throw;
+        }
     }
 
     public LoopbackFhirServer East { get; }

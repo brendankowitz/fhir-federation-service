@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Ignixa.Federation.Api.Continuations;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Tests.Integration.Search;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.DependencyInjection;
@@ -145,21 +146,30 @@ public sealed class StockRedisInteropTests
             Assert.SkipWhen(binary is null, "No private Redis executable supplied; no live stock Redis behaviour validated.");
             _binary = Path.GetFullPath(binary!);
             _directory = Directory.CreateTempSubdirectory("stock-redis-");
-            using var reservation = new TcpListener(IPAddress.Loopback, 0);
-            reservation.Start();
-            _port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            try
+            {
+                using var reservation = new TcpListener(IPAddress.Loopback, 0);
+                reservation.Start();
+                _port = ((IPEndPoint)reservation.LocalEndpoint).Port;
 
-            // Trust this single self-signed peer. No issuer or private CRL service is needed.
-            using RSA key = RSA.Create(2048);
-            var leaf = new CertificateRequest("CN=Private server", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-            var names = new SubjectAlternativeNameBuilder();
-            names.AddIpAddress(correctName ? IPAddress.Loopback : IPAddress.IPv6Loopback);
-            leaf.CertificateExtensions.Add(names.Build());
-            using X509Certificate2 certificate = leaf.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-            _root = X509CertificateLoader.LoadCertificate(certificate.RawData);
-            File.WriteAllText(Path.Combine(_directory.FullName, "ca.pem"), _root.ExportCertificatePem());
-            File.WriteAllText(Path.Combine(_directory.FullName, "server.pem"), certificate.ExportCertificatePem());
-            File.WriteAllText(Path.Combine(_directory.FullName, "key.pem"), key.ExportPkcs8PrivateKeyPem());
+                // Trust this single self-signed peer. No issuer or private CRL service is needed.
+                using RSA key = RSA.Create(2048);
+                var leaf = new CertificateRequest("CN=Private server", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                var names = new SubjectAlternativeNameBuilder();
+                names.AddIpAddress(correctName ? IPAddress.Loopback : IPAddress.IPv6Loopback);
+                leaf.CertificateExtensions.Add(names.Build());
+                using X509Certificate2 certificate = leaf.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+                _root = X509CertificateLoader.LoadCertificate(certificate.RawData);
+                File.WriteAllText(Path.Combine(_directory.FullName, "ca.pem"), _root.ExportCertificatePem());
+                File.WriteAllText(Path.Combine(_directory.FullName, "server.pem"), certificate.ExportCertificatePem());
+                File.WriteAllText(Path.Combine(_directory.FullName, "key.pem"), key.ExportPkcs8PrivateKeyPem());
+            }
+            catch (Exception setup)
+            {
+                // No caller holds a server whose constructor threw, so it removes what it had created.
+                RigStart.ReleaseAfterFailedSetup(setup, _root, _directory);
+                throw;
+            }
         }
 
         public async Task StartAsync(bool disableInfo = false, bool requiresPassword = true)

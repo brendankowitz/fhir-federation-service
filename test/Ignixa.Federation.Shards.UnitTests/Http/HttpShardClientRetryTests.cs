@@ -17,6 +17,9 @@ public sealed class HttpShardClientRetryTests
 
     private const string NextQuery = "?name=Sarah&_count=10&ct=Y3Vyc29y";
 
+    // The deadline of a call whose every exchange is a loopback hangup: far above any runner's worst case for two of them.
+    private static readonly TimeSpan HangupCallTimeout = TimeSpan.FromMinutes(2);
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
@@ -244,18 +247,24 @@ public sealed class HttpShardClientRetryTests
         shard.Credentials.Calls.ShouldBe(1);
     }
 
+    /// <summary>
+    /// Two hangups exhaust the one retry. The call's deadline is generous (two minutes, against two loopback exchanges and a
+    /// 200 ms retry delay), so a starved runner cannot turn the second hangup into a deadline timeout; and the send counts are
+    /// asserted before the classification, so a run that times out anyway names the missing send instead of a wrong failure.
+    /// </summary>
     [Fact]
     public async Task GetConnectionClosedTwice_FailsAsTransportAfterExactlyTwoSendsWhateverIsQueued()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: HangupCallTimeout);
         shard.Server.Respond(ScriptedResponse.Hangup(), ScriptedResponse.Hangup(), ScriptedResponse.Json(shard.SarahPage()));
 
-        ShardCallException failure = await Should.ThrowAsync<ShardCallException>(() => Guard(shard.Client.SearchAsync(shard.SarahRequest(), Ct)));
+        ShardCallException failure = await Should.ThrowAsync<ShardCallException>(
+            () => shard.Client.SearchAsync(shard.SarahRequest(), Ct).WaitAsync(HangupCallTimeout + TimeSpan.FromSeconds(30), Ct));
 
-        failure.Failure.ShouldBe(ShardCallFailure.Transport);
-        failure.InnerException.ShouldBeNull();
         shard.Server.Requests.Count.ShouldBe(2);
         shard.Meter.Sends.Count.ShouldBe(2);
+        failure.Failure.ShouldBe(ShardCallFailure.Transport);
+        failure.InnerException.ShouldBeNull();
     }
 
     [Fact]

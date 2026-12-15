@@ -4,6 +4,7 @@ using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
 
 namespace Ignixa.Federation.Tests.Integration.Adapters;
@@ -17,13 +18,24 @@ internal sealed class PrototypeOwners : IAsyncDisposable
 {
     public PrototypeOwners()
     {
-        East.Router = request => Answer(East, "east", request);
-        West.Router = request => Answer(West, "west", request);
+        East = new LoopbackFhirServer();
+        try
+        {
+            West = new LoopbackFhirServer();
+            East.Router = request => Answer(East, "east", request);
+            West.Router = request => Answer(West, "west", request);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a pair whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, West, East);
+            throw;
+        }
     }
 
-    public LoopbackFhirServer East { get; } = new();
+    public LoopbackFhirServer East { get; }
 
-    public LoopbackFhirServer West { get; } = new();
+    public LoopbackFhirServer West { get; }
 
     /// <summary>Gets or sets an answer that takes precedence over the default script; <see langword="null"/> falls back to it.</summary>
     public Func<LoopbackFhirServer, RecordedRequest, ScriptedResponse?>? Override { get; set; }

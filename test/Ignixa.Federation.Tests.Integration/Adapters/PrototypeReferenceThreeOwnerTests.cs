@@ -53,7 +53,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         };
         ShardOptions[] options = northFirst ? [northOptions, .. eastWest] : [.. eastWest, northOptions];
         ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
-        using MultiShardHttpClient router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
+        using MultiShardHttpClient router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), AdapterRig.Patience, 1L << 20, new ShardRequestLimits(8192, 8192));
         using var logs = new CapturedLogs();
         await using ServiceProvider services = new ServiceCollection()
             .AddSingleton(registry)
@@ -67,7 +67,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         Task run = refresher.RunAsync(stop.Token);
         try
         {
-            await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(e => e.Evidence is not null));
+            await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(e => e.Evidence is not null), TestContext.Current.CancellationToken);
 
             PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(router, refresher, TestContext.Current.CancellationToken)).ShouldNotBeNull();
 
@@ -81,7 +81,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         finally
         {
             await stop.CancelAsync();
-            await run.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            await run.WaitAsync(AdapterRig.Patience, TestContext.Current.CancellationToken);
         }
     }
 
@@ -420,6 +420,69 @@ public sealed class PrototypeReferenceThreeOwnerTests
     public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff", "forward primaries" };
 
     /// <summary>
+    /// North answers its metadata with a server error, so it publishes a failure instead of evidence: the rig's startup fails at
+    /// once, not at the end of its patience, and disposes what it started (refresh loop, router, listeners) before it throws.
+    /// </summary>
+    [Fact]
+    public async Task AStartupWhoseOwnerPublishesAFailure_FailsFast_AndDisposesTheRig()
+    {
+        ThreeOwnerRig? started = null;
+
+        InvalidOperationException failed = await Should.ThrowAsync<InvalidOperationException>(() => ThreeOwnerRig.StartAsync(
+                r =>
+                {
+                    started = r;
+                    r.North.Server.Router = _ => ScriptedResponse.Status(500);
+                },
+                CancellationToken.None,
+                "north")
+            .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        failed.Message.ShouldContain("north");
+        started.ShouldNotBeNull().IsDisposed.ShouldBeTrue();
+        started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
+    }
+
+    /// <summary>A startup cancelled while it waits for the owners disposes what it started before the cancellation propagates.</summary>
+    [Fact]
+    public async Task ACancelledStartup_DisposesTheRig()
+    {
+        ThreeOwnerRig? started = null;
+        using var cancel = new CancellationTokenSource();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => ThreeOwnerRig.StartAsync(
+                r =>
+                {
+                    started = r;
+                    cancel.Cancel();
+                },
+                cancel.Token,
+                "north")
+            .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        started.ShouldNotBeNull().IsDisposed.ShouldBeTrue();
+        started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// An extra owner named twice is refused before the rig exists, so before any owner's listener opens: no live server is
+    /// overwritten by its namesake and leaked.
+    /// </summary>
+    [Fact]
+    public async Task AnExtraOwnerNamedTwice_IsRefusedBeforeAnyListenerOpens()
+    {
+        ThreeOwnerRig? created = null;
+
+        ArgumentException refused = await Should.ThrowAsync<ArgumentException>(() => ThreeOwnerRig.StartAsync(
+                r => created = r,
+                CancellationToken.None,
+                "north",
+                "north")
+            .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+
+        refused.ParamName.ShouldBe("extras");
+        created.ShouldBeNull();
+    }
+
+    /// <summary>
     /// The same three owners under every registry order give the same admission outcome and the same admission log, line for
     /// line: which owner pair is named for a proven absence or a truncation warning, and which owner and probe for a failure or
     /// budget cutoff, never
@@ -576,59 +639,68 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         private ThreeOwnerRig(string[] extras)
         {
-            World = new ReferenceWitnessWorld(Owners.East, Owners.West);
-            Owners.Override = World.Answer;
-            foreach (string name in extras)
+            try
             {
-                var server = new LoopbackFhirServer();
-                var owner = new WitnessOwner(name, server, countWithSummary: true) { MetadataFixture = "east" };
-                server.Router = request => owner.Answer(request, beforeHead: null)?.KeepingAlive();
-                _extraServers[name] = server;
-                Extras[name] = owner;
-            }
-
-            WitnessOwner[] all = [World.East, World.West, .. extras.Select(name => Extras[name])];
-            All = all;
-            foreach (WitnessOwner owner in all)
-            {
-                owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
-                owner.AddPatient($"{owner.Name}-p2", "Birch", "Cy");
-                owner.AddPatient($"{owner.Name}-p3", "Cedar", "Di");
-
-                // Two more, so every owner can witness a four-arm Patient _id list and still hold a Patient it leaves out.
-                owner.AddPatient($"{owner.Name}-p4", "Fir", "Gil");
-                owner.AddPatient($"{owner.Name}-p5", "Gum", "Hal");
-                owner.AddObservation($"{owner.Name}-rel", $"Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-rel");
-                owner.AddObservation($"{owner.Name}-own", $"{owner.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-own");
-                foreach (WitnessOwner other in all.Where(other => other != owner))
+                World = new ReferenceWitnessWorld(Owners.East, Owners.West);
+                Owners.Override = World.Answer;
+                foreach (string name in extras)
                 {
-                    owner.AddObservation($"{owner.Name}-for-{other.Name}", $"{other.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-for-{other.Name}");
+                    var server = new LoopbackFhirServer();
+                    _extraServers[name] = server;
+                    var owner = new WitnessOwner(name, server, countWithSummary: true) { MetadataFixture = "east" };
+                    server.Router = request => owner.Answer(request, beforeHead: null)?.KeepingAlive();
+                    Extras[name] = owner;
                 }
 
-                owner.AddObservation($"{owner.Name}-ctl", $"Patient/{owner.Name}-p2", $"c-{owner.Name}-ctl");
-
-                // A third own Patient and another Patient of each other owner, so every source has lists of three to verify.
-                owner.AddObservation($"{owner.Name}-own3", $"Patient/{owner.Name}-p3", $"c-{owner.Name}-own3");
-                foreach (WitnessOwner other in all.Where(other => other != owner))
+                WitnessOwner[] all = [World.East, World.West, .. extras.Select(name => Extras[name])];
+                All = all;
+                foreach (WitnessOwner owner in all)
                 {
-                    owner.AddObservation($"{owner.Name}-for-{other.Name}-p2", $"{other.BaseUrl}/Patient/{other.Name}-p2", $"c-{owner.Name}-for-{other.Name}-p2");
-                }
+                    owner.AddPatient(ReferenceWitnessWorld.SharedId, ReferenceWitnessWorld.SharedFamily, "Ana");
+                    owner.AddPatient($"{owner.Name}-p2", "Birch", "Cy");
+                    owner.AddPatient($"{owner.Name}-p3", "Cedar", "Di");
 
-                // Three of one other owner's Patients, so a list of three from a single other owner can be verified too.
-                WitnessOwner first = all.First(other => other != owner);
-                owner.AddObservation($"{owner.Name}-for-{first.Name}-p3", $"{first.BaseUrl}/Patient/{first.Name}-p3", $"c-{owner.Name}-for-{first.Name}-p3");
-
-                // Two more ids referenced under every owner's base, like the shared one, so every arm of every list can have
-                // a row naming the same id under another base that the list leaves out.
-                foreach (string id in new[] { "x2", "x3" })
-                {
-                    owner.AddObservation($"{owner.Name}-{id}", $"Patient/{id}", $"c-{owner.Name}-{id}");
-                    owner.AddObservation($"{owner.Name}-own-{id}", $"{owner.BaseUrl}/Patient/{id}", $"c-{owner.Name}-own-{id}");
+                    // Two more, so every owner can witness a four-arm Patient _id list and still hold a Patient it leaves out.
+                    owner.AddPatient($"{owner.Name}-p4", "Fir", "Gil");
+                    owner.AddPatient($"{owner.Name}-p5", "Gum", "Hal");
+                    owner.AddObservation($"{owner.Name}-rel", $"Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-rel");
+                    owner.AddObservation($"{owner.Name}-own", $"{owner.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-own");
                     foreach (WitnessOwner other in all.Where(other => other != owner))
                     {
-                        owner.AddObservation($"{owner.Name}-{other.Name}-{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{other.Name}-{id}");
+                        owner.AddObservation($"{owner.Name}-for-{other.Name}", $"{other.BaseUrl}/Patient/{ReferenceWitnessWorld.SharedId}", $"c-{owner.Name}-for-{other.Name}");
+                    }
+
+                    owner.AddObservation($"{owner.Name}-ctl", $"Patient/{owner.Name}-p2", $"c-{owner.Name}-ctl");
+
+                    // A third own Patient and another Patient of each other owner, so every source has lists of three to verify.
+                    owner.AddObservation($"{owner.Name}-own3", $"Patient/{owner.Name}-p3", $"c-{owner.Name}-own3");
+                    foreach (WitnessOwner other in all.Where(other => other != owner))
+                    {
+                        owner.AddObservation($"{owner.Name}-for-{other.Name}-p2", $"{other.BaseUrl}/Patient/{other.Name}-p2", $"c-{owner.Name}-for-{other.Name}-p2");
+                    }
+
+                    // Three of one other owner's Patients, so a list of three from a single other owner can be verified too.
+                    WitnessOwner first = all.First(other => other != owner);
+                    owner.AddObservation($"{owner.Name}-for-{first.Name}-p3", $"{first.BaseUrl}/Patient/{first.Name}-p3", $"c-{owner.Name}-for-{first.Name}-p3");
+
+                    // Two more ids referenced under every owner's base, like the shared one, so every arm of every list can have
+                    // a row naming the same id under another base that the list leaves out.
+                    foreach (string id in new[] { "x2", "x3" })
+                    {
+                        owner.AddObservation($"{owner.Name}-{id}", $"Patient/{id}", $"c-{owner.Name}-{id}");
+                        owner.AddObservation($"{owner.Name}-own-{id}", $"{owner.BaseUrl}/Patient/{id}", $"c-{owner.Name}-own-{id}");
+                        foreach (WitnessOwner other in all.Where(other => other != owner))
+                        {
+                            owner.AddObservation($"{owner.Name}-{other.Name}-{id}", $"{other.BaseUrl}/Patient/{id}", $"c-{owner.Name}-{other.Name}-{id}");
+                        }
                     }
                 }
+            }
+            catch (Exception setup)
+            {
+                // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+                RigStart.ReleaseAfterFailedSetup(setup, [.. _extraServers.Values.Reverse(), Logs, Owners, _stop]);
+                throw;
             }
         }
 
@@ -654,43 +726,72 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         public ShardCapabilityRefresher Refresher { get; private set; } = null!;
 
+        /// <summary>Gets whether <see cref="DisposeAsync"/> has completed: the refresh loop stopped and every server closed.</summary>
+        public bool IsDisposed { get; private set; }
+
+        /// <summary>Gets the refresh loop, once started.</summary>
+        public Task? Run => _run;
+
         public static Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange = null) => StartAsync(arrange, "north");
 
         /// <summary>Starts the rig with <paramref name="extras"/> (any of <c>north</c> and <c>south</c>) after east and west.</summary>
-        public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, params string[] extras)
+        public static Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, params string[] extras) =>
+            StartAsync(arrange, CancellationToken.None, extras);
+
+        /// <summary>
+        /// Starts the rig with <paramref name="extras"/> after east and west, and returns it once every owner's first fetch
+        /// published evidence. <paramref name="arrange"/> sees the rig before its refresh loop starts.
+        /// </summary>
+        public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, CancellationToken cancellationToken, params string[] extras)
         {
-            var rig = new ThreeOwnerRig(extras);
-            arrange?.Invoke(rig);
-            ShardOptions[] extraOptions =
-            [
-                .. extras.Select(name => new ShardOptions
-                {
-                    Id = name,
-                    Alias = Aliases[name],
-                    BaseUrl = rig._extraServers[name].BaseUrl,
-                    Profile = PrototypeBackendCatalog.Profiles[0].Name,
-                    Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
-                }),
-            ];
-            ShardOptions[] options = [.. rig.Owners.ShardOptions(), .. extraOptions];
-            if (rig.RegistryOrder is { } order)
+            // Checked before the rig exists, since its owners' listeners open as it is built: a name given twice would
+            // replace a live server with its namesake.
+            if (extras.Distinct(StringComparer.Ordinal).Count() != extras.Length)
             {
-                options = [.. order.Select(id => options.Single(o => o.Id == id))];
+                throw new ArgumentException("Each extra owner can be named only once.", nameof(extras));
             }
 
-            ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
-            rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), TimeSpan.FromSeconds(10), 1L << 20, new ShardRequestLimits(8192, 8192));
-            rig._services = new ServiceCollection()
-                .AddSingleton(registry)
-                .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
-                .AddSingleton<TimeProvider>(new ManualTimeProvider())
-                .AddLogging(logging => logging.AddProvider(rig.Logs))
-                .AddShardCapabilityRefresh((_, shard) => rig.Router.GetClient(shard))
-                .BuildServiceProvider();
-            rig.Refresher = rig._services.GetRequiredService<ShardCapabilityRefresher>();
-            rig._run = rig.Refresher.RunAsync(rig._stop.Token);
-            await AdapterRig.UntilAsync(() => rig.Refresher.Current.Shards.Values.All(e => e.Evidence is not null));
-            return rig;
+            var rig = new ThreeOwnerRig(extras);
+            try
+            {
+                arrange?.Invoke(rig);
+                ShardOptions[] extraOptions =
+                [
+                    .. extras.Select(name => new ShardOptions
+                    {
+                        Id = name,
+                        Alias = Aliases[name],
+                        BaseUrl = rig._extraServers[name].BaseUrl,
+                        Profile = PrototypeBackendCatalog.Profiles[0].Name,
+                        Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
+                    }),
+                ];
+                ShardOptions[] options = [.. rig.Owners.ShardOptions(), .. extraOptions];
+                if (rig.RegistryOrder is { } order)
+                {
+                    options = [.. order.Select(id => options.Single(o => o.Id == id))];
+                }
+
+                ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
+                rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), AdapterRig.Patience, 1L << 20, new ShardRequestLimits(8192, 8192));
+                rig._services = new ServiceCollection()
+                    .AddSingleton(registry)
+                    .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
+                    .AddSingleton<TimeProvider>(new ManualTimeProvider())
+                    .AddLogging(logging => logging.AddProvider(rig.Logs))
+                    .AddShardCapabilityRefresh((_, shard) => rig.Router.GetClient(shard))
+                    .BuildServiceProvider();
+                rig.Refresher = rig._services.GetRequiredService<ShardCapabilityRefresher>();
+                rig._run = rig.Refresher.RunAsync(rig._stop.Token);
+                await AdapterRig.UntilAsync(() => RigStart.Published(rig.Refresher, rig._run, failuresCount: false), cancellationToken);
+                return rig;
+            }
+            catch (Exception startup)
+            {
+                // The caller gets the rig only from a start that succeeded, so a failed start gives back what it started.
+                await RigStart.DisposeAfterFailedStartAsync(rig, startup);
+                throw;
+            }
         }
 
         public string AllLogs() => string.Join(Environment.NewLine, Logs.Entries.Select(e => e.Message));
@@ -704,7 +805,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 await _stop.CancelAsync();
                 if (_run is not null)
                 {
-                    await _run.WaitAsync(TimeSpan.FromSeconds(10));
+                    await _run.WaitAsync(AdapterRig.Patience);
                 }
             }
             finally
@@ -721,7 +822,9 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 {
                     await server.DisposeAsync();
                 }
+
                 await Owners.DisposeAsync();
+                IsDisposed = true;
             }
         }
     }

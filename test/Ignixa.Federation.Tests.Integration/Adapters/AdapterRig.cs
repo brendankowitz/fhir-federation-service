@@ -20,23 +20,32 @@ internal sealed class AdapterRig : IAsyncDisposable
 
     public AdapterRig(ShardRequestLimits? limits = null, TimeSpan? callTimeout = null, ShardRegistry? registry = null)
     {
-        Registry = registry ?? CreateRegistry();
-        Router = PrototypeOwners.CreateRouter(
-            Registry, Credentials, callTimeout ?? TimeSpan.FromSeconds(10), 1L << 20, limits ?? new ShardRequestLimits(8192, 8192));
-        Refresher = new ShardCapabilityRefresher(
-            Registry,
-            async (shard, token) =>
-            {
-                var evidence = await Router.GetClient(shard).GetCapabilitiesAsync(token);
-                if (AfterFetch is { } afterFetch)
+        try
+        {
+            Registry = registry ?? CreateRegistry();
+            Router = PrototypeOwners.CreateRouter(
+                Registry, Credentials, callTimeout ?? TimeSpan.FromSeconds(10), 1L << 20, limits ?? new ShardRequestLimits(8192, 8192));
+            Refresher = new ShardCapabilityRefresher(
+                Registry,
+                async (shard, token) =>
                 {
-                    await afterFetch(shard, token);
-                }
+                    var evidence = await Router.GetClient(shard).GetCapabilitiesAsync(token);
+                    if (AfterFetch is { } afterFetch)
+                    {
+                        await afterFetch(shard, token);
+                    }
 
-                return evidence;
-            },
-            Clock,
-            TestSpecifications.R4);
+                    return evidence;
+                },
+                Clock,
+                TestSpecifications.R4);
+        }
+        catch (Exception setup)
+        {
+            // No caller holds a rig whose constructor threw, so it releases what it had acquired.
+            RigStart.ReleaseAfterFailedSetup(setup, Router, _owners, _stop);
+            throw;
+        }
     }
 
     public static ResourceType Patient { get; } = ResourceType.Parse("Patient");
@@ -61,14 +70,14 @@ internal sealed class AdapterRig : IAsyncDisposable
     {
         _started = Clock.GetUtcNow();
         _refresh = Refresher.RunAsync(_stop.Token);
-        await UntilAsync(() => Refresher.Current.Shards.Values.All(e => e.Evidence is not null || e.Failure is not null));
+        await UntilAsync(() => Refresher.Current.Shards.Values.All(e => e.Evidence is not null || e.Failure is not null), TestContext.Current.CancellationToken);
     }
 
     public async Task RefreshAsync()
     {
         var before = Refresher.Current;
         Clock.Advance(UntilTheNextSweep(Clock, _started));
-        await UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])));
+        await UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])), TestContext.Current.CancellationToken);
     }
 
     /// <summary>
@@ -90,13 +99,41 @@ internal sealed class AdapterRig : IAsyncDisposable
     public ShardSearchRequest Search(int owner = 0) =>
         new(Registry.Shards[owner].Id, Patient, [], 1, ShardSearchMethod.Get);
 
-    public static async Task UntilAsync(Func<bool> ready)
+    /// <summary>
+    /// How long a rig waits, on the real clock, for something that a healthy run reaches in well under a second over loopback:
+    /// a condition, the refresher loop's shutdown, or one owner exchange. It bounds only a run that is already failing, so it
+    /// is set far above any loaded runner's worst case; a passing run never waits for it.
+    /// </summary>
+    public static readonly TimeSpan Patience = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// Polls <paramref name="ready"/> until it holds, failing with a <see cref="TimeoutException"/> after <see cref="Patience"/>.
+    /// The test's cancellation and <paramref name="cancellationToken"/> are observed before every poll; an exception
+    /// <paramref name="ready"/> throws propagates at once.
+    /// </summary>
+    /// <exception cref="TimeoutException">The condition did not hold within <see cref="Patience"/>.</exception>
+    /// <exception cref="OperationCanceledException">The test or <paramref name="cancellationToken"/> was cancelled.</exception>
+    public static async Task UntilAsync(Func<bool> ready, CancellationToken cancellationToken = default)
     {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(10));
-        while (!ready())
+        using var callers = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken, cancellationToken);
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(callers.Token);
+        guard.CancelAfter(Patience);
+        try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(10), guard.Token);
+            while (true)
+            {
+                callers.Token.ThrowIfCancellationRequested();
+                if (ready())
+                {
+                    return;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(10), guard.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!callers.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The rig's condition did not hold within {Patience}.");
         }
     }
 
@@ -107,7 +144,7 @@ internal sealed class AdapterRig : IAsyncDisposable
             await _stop.CancelAsync();
             if (_refresh is not null)
             {
-                await _refresh.WaitAsync(TimeSpan.FromSeconds(10));
+                await _refresh.WaitAsync(Patience);
             }
         }
         finally

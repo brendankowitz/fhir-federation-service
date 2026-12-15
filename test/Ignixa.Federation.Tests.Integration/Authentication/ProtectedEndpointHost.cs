@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 using Ignixa.Federation.Api.Authentication;
+using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
@@ -36,7 +37,8 @@ internal sealed class ProtectedEndpointHost : IAsyncDisposable
 
     public static async Task<ProtectedEndpointHost> StartAsync(
         SyntheticIdentityProvider provider,
-        string audience = SyntheticIdentityProvider.TrustedAudience)
+        string audience = SyntheticIdentityProvider.TrustedAudience,
+        Action<IServiceCollection>? configureServices = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -49,15 +51,24 @@ internal sealed class ProtectedEndpointHost : IAsyncDisposable
             FederationCallerAuthentication.SchemeName,
             options => options.BackchannelHttpHandler = provider);
 
+        configureServices?.Invoke(builder.Services);
         WebApplication app = builder.Build();
-        app.UseAuthentication();
-        app.UseAuthorization();
-        app.MapGet(ProtectedPath, DescribeCallerAsync)
-            .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = FederationCallerAuthentication.SchemeName });
+        try
+        {
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.MapGet(ProtectedPath, DescribeCallerAsync)
+                .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = FederationCallerAuthentication.SchemeName });
 
-        await app.StartAsync();
-
-        return new ProtectedEndpointHost(app, app.GetTestClient());
+            await app.StartAsync();
+            return new ProtectedEndpointHost(app, app.GetTestClient());
+        }
+        catch (Exception startup)
+        {
+            // The caller gets the host only from a start that succeeded, so a failed start disposes the application.
+            await RigStart.DisposeAfterFailedStartAsync(app, startup);
+            throw;
+        }
     }
 
     public async Task<ProtectedResponse> GetAsync(string? token)
