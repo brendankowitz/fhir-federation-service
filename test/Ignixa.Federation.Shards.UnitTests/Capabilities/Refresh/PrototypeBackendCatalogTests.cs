@@ -483,9 +483,13 @@ public sealed class PrototypeBackendCatalogTests
     }
 
     /// <summary>
-    /// A refresh that has fetched waits for an install to end before it publishes. Every wait the test makes is bounded by
-    /// <c>bound</c>; the install releases itself only after four times that, so on a starved runner the first fetch's wait
-    /// gives up (a red, not a false green) long before the install could release on its own and let the refresh publish.
+    /// A refresh that has fetched waits for an install to end before it publishes. The test holds east's fetched result and
+    /// hands it back on a thread of its own, with synchronous continuations, so the refresher's code after the fetch (classify,
+    /// then publish under the publication gate) runs on that thread. While the install is held, that thread must be seen
+    /// waiting, with the runtime counting lock contention since the hand-over and nothing published: a positive observation
+    /// that the refresh reached the gate, not silence for a while. A refresher that publishes without the gate publishes
+    /// before that thread can wait or return, whenever it is scheduled. Every wait is bounded by <c>bound</c>; the install
+    /// releases itself only after four times that, and the test releases it in its <c>finally</c>.
     /// </summary>
     [Fact]
     public async Task ARefreshThatHasFetched_CannotPublishWhileAnInstallRuns_ButPublishesAfterItsRelease()
@@ -496,6 +500,10 @@ public sealed class PrototypeBackendCatalogTests
         var fetchesStarted = 0;
         var firstFetched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Completed by the hand-over thread; without RunContinuationsAsynchronously, the fetch's continuation and the refresher's
+        // after it run on that thread.
+        var handOver = new TaskCompletionSource();
         await using PrototypeRig rig = await PrototypeRig.StartAsync(fetch: router => async (shard, cancellationToken) =>
         {
             // Once armed, the sweep's first fetch is east's and its second is west's, which only starts after east publishes.
@@ -509,6 +517,7 @@ public sealed class PrototypeBackendCatalogTests
             if (ordinal == 1)
             {
                 firstFetched.TrySetResult();
+                await handOver.Task.ConfigureAwait(false);
             }
 
             return evidence;
@@ -518,6 +527,7 @@ public sealed class PrototypeBackendCatalogTests
         ShardCapabilitySnapshot before = rig.Refresher.Current;
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handing = new Thread(() => handOver.SetResult()) { IsBackground = true, Name = "fetch hand-over" };
         Volatile.Write(ref armed, 1);
 
         Task<bool> commit;
@@ -533,10 +543,16 @@ public sealed class PrototypeBackendCatalogTests
             await entered.Task.WaitAsync(bound, Ct);
             rig.Time.Advance(TimeSpan.FromMinutes(10));
             await firstFetched.Task.WaitAsync(bound, Ct);
-            Task winner = await Task.WhenAny(secondStarted.Task, Task.Delay(TimeSpan.FromMilliseconds(250), Ct));
 
-            winner.ShouldNotBeSameAs(secondStarted.Task, "east's fetched result must wait for the install before it is published");
+            long contended = Monitor.LockContentionCount;
+            handing.Start();
+            await Watchdog.EventuallyAsync(
+                () => !handing.IsAlive || (handing.ThreadState.HasFlag(ThreadState.WaitSleepJoin) && Monitor.LockContentionCount > contended),
+                "the hand-over thread to wait on a contended lock or finish");
+
+            handing.IsAlive.ShouldBeTrue("east's fetched result must wait for the install at the publication gate, not publish and return");
             rig.Refresher.Current.ShouldBeSameAs(before);
+            secondStarted.Task.IsCompleted.ShouldBeFalse("west's fetch starts only after east publishes");
             admission.IsCurrent().ShouldBeTrue("nothing was published while the install ran");
         }
         finally
@@ -545,6 +561,7 @@ public sealed class PrototypeBackendCatalogTests
         }
 
         (await commit.WaitAsync(bound, Ct)).ShouldBeTrue();
+        handing.Join(bound).ShouldBeTrue("the held refresh publishes once the install ends");
         await secondStarted.Task.WaitAsync(bound, Ct);
         await Watchdog.EventuallyAsync(() => !admission.IsCurrent(), "the waiting publication to land once the install ended");
         admission.TryCommitIfCurrent(() => throw new InvalidOperationException("stale")).ShouldBeFalse();
