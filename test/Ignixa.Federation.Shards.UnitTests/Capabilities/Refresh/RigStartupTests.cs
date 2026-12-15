@@ -152,20 +152,57 @@ public sealed class RigStartupTests
         await using var released = new SuspendsToRelease();
         var setup = new InvalidOperationException("the setup failed");
 
-        // A long-running task gets a thread of its own, standing in for the constructor's.
-        Task constructor = Task.Factory.StartNew(
+        await OnOwnThreadOnlyContextAsync(() => RigStart.ReleaseAfterFailedSetup(setup, released));
+
+        released.IsReleased.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// A rig built on a single-threaded context whose setup fails after its listeners opened: closing them must not need that
+    /// blocked thread, so it neither deadlocks nor leaves them open.
+    /// </summary>
+    [Fact]
+    public async Task APrototypeRigWhoseSetupFailsUnderAContextThatNeedsTheBlockedThread_ClosesItsListeners()
+    {
+        var opened = new List<LoopbackFhirServer>();
+        Exception? failed = null;
+
+        await OnOwnThreadOnlyContextAsync(() => failed = PrototypeRig.StartAsync(
+                null, Ct, _ => throw new InvalidOperationException("a broken fetch factory"), opened.Add)
+            .Exception?.GetBaseException());
+
+        failed.ShouldBeOfType<InvalidOperationException>();
+        opened.Count.ShouldBe(2);
+        opened.ShouldAllBe(server => server.IsDisposed);
+    }
+
+    // Runs action on a thread of its own under OwnThreadOnlyContext, as a constructor on a single-threaded context would.
+    // A deadlock fails the bound; the posted work is then run here, so the blocked thread is released, not left stuck.
+    private static async Task OnOwnThreadOnlyContextAsync(Action action)
+    {
+        var context = new OwnThreadOnlyContext();
+        Task thread = Task.Factory.StartNew(
             () =>
             {
-                SynchronizationContext.SetSynchronizationContext(new OwnThreadOnlyContext());
-                RigStart.ReleaseAfterFailedSetup(setup, released);
+                SynchronizationContext.SetSynchronizationContext(context);
+                action();
             },
             Ct,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
-
-        // A deadlocked release never completes: the bound fails the test instead of hanging it.
-        await constructor.WaitAsync(Prompt, Ct);
-        released.IsReleased.ShouldBeTrue();
+        try
+        {
+            await thread.WaitAsync(Prompt, Ct);
+        }
+        finally
+        {
+            DateTimeOffset giveUp = DateTimeOffset.UtcNow + Prompt;
+            while (!thread.IsCompleted && DateTimeOffset.UtcNow < giveUp)
+            {
+                context.RunPosted();
+                await Task.Delay(TimeSpan.FromMilliseconds(10), CancellationToken.None);
+            }
+        }
     }
 
     // A fetch with a programming error, which the refresher rethrows: its loop ends, faulted, before anything is published.
@@ -199,6 +236,15 @@ public sealed class RigStartupTests
         private readonly System.Collections.Concurrent.ConcurrentQueue<(SendOrPostCallback Callback, object? State)> _posted = new();
 
         public override void Post(SendOrPostCallback d, object? state) => _posted.Enqueue((d, state));
+
+        // Recovery only: runs the posted work on the caller's thread, which the context's own thread cannot while blocked.
+        public void RunPosted()
+        {
+            while (_posted.TryDequeue(out (SendOrPostCallback Callback, object? State) work))
+            {
+                work.Callback(work.State);
+            }
+        }
 
         public override SynchronizationContext CreateCopy() => this;
     }

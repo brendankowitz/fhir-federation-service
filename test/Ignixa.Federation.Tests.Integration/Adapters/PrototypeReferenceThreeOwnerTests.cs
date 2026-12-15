@@ -463,6 +463,26 @@ public sealed class PrototypeReferenceThreeOwnerTests
     }
 
     /// <summary>
+    /// An extra owner named twice is refused before the rig exists, so before any owner's listener opens: no live server is
+    /// overwritten by its namesake and leaked.
+    /// </summary>
+    [Fact]
+    public async Task AnExtraOwnerNamedTwice_IsRefusedBeforeAnyListenerOpens()
+    {
+        ThreeOwnerRig? created = null;
+
+        ArgumentException refused = await Should.ThrowAsync<ArgumentException>(() => ThreeOwnerRig.StartAsync(
+                r => created = r,
+                CancellationToken.None,
+                "north",
+                "north")
+            .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+
+        refused.ParamName.ShouldBe("extras");
+        created.ShouldBeNull();
+    }
+
+    /// <summary>
     /// The same three owners under every registry order give the same admission outcome and the same admission log, line for
     /// line: which owner pair is named for a proven absence or a truncation warning, and which owner and probe for a failure or
     /// budget cutoff, never
@@ -724,6 +744,13 @@ public sealed class PrototypeReferenceThreeOwnerTests
         /// </summary>
         public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, CancellationToken cancellationToken, params string[] extras)
         {
+            // Checked before the rig exists, since its owners' listeners open as it is built: a name given twice would
+            // replace a live server with its namesake.
+            if (extras.Distinct(StringComparer.Ordinal).Count() != extras.Length)
+            {
+                throw new ArgumentException("Each extra owner can be named only once.", nameof(extras));
+            }
+
             var rig = new ThreeOwnerRig(extras);
             try
             {

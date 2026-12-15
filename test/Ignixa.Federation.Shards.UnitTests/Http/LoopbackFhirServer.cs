@@ -39,7 +39,8 @@ internal sealed class LoopbackFhirServer : IAsyncDisposable
         }
 
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-        _acceptLoop = AcceptAsync();
+        // Started on the pool, not the caller's context, so disposal never waits on a context whose thread is blocked.
+        _acceptLoop = Task.Run(AcceptAsync);
     }
 
     public int Port { get; }
