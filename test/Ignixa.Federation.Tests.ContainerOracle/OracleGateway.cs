@@ -10,6 +10,7 @@ using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Ignixa.Federation.Tests.Integration.Authentication;
+using Ignixa.Federation.Tests.Integration.Oracle;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
@@ -42,9 +43,16 @@ internal sealed class OracleGateway : IDisposable
     private readonly DirectoryInfo _contentRoot;
     private readonly SyntheticIdentityProvider _identity = new();
     private readonly HttpClient _client;
+    private readonly IReadOnlyDictionary<string, string> _shardBases;
+
+    // This host's own shard credential, so OutgoingRequests can tell its sends from the other host's.
+    private readonly string _credential = $"oracle-gateway-{Guid.NewGuid():N}";
 
     private OracleGateway(IReadOnlyDictionary<string, string> shardBases, X509Certificate2 trust, bool passthrough)
     {
+        // Subscribed before the host starts, so the admission's first probe is already recorded.
+        _ = OutgoingRequests.Instance;
+        _shardBases = shardBases;
         _contentRoot = Directory.CreateTempSubdirectory("federation-container-oracle-");
         try
         {
@@ -64,7 +72,7 @@ internal sealed class OracleGateway : IDisposable
                     {
                         var options = new FederationOptions();
                         provider.GetRequiredService<IConfiguration>().GetSection(FederationOptions.SectionName).Bind(options);
-                        return CreateRouter(provider.GetRequiredService<ShardRegistry>(), options.Timeouts.BackendCall, options.Limits.MaxResponseBytes, trust, Sends);
+                        return CreateRouter(provider.GetRequiredService<ShardRegistry>(), options.Timeouts.BackendCall, options.Limits.MaxResponseBytes, trust, Sends, _credential);
                     });
                 });
             });
@@ -118,10 +126,12 @@ internal sealed class OracleGateway : IDisposable
 
     /// <summary>
     /// Observes a host expected to admit nothing: readiness must fail throughout <paramref name="observation"/>, and by its
-    /// end the router must have sent the shards something, so admission was attempted rather than not yet started.
+    /// end this host's own credential must have sent <paramref name="deficientOwner"/> the Patient replay probe, so admission
+    /// actually probed the owner whose seeds refuse it, rather than never getting past the metadata fetch. Admission stops at
+    /// the first refusing owner, so later owners need not have been probed.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The host became ready, or never contacted a shard.</exception>
-    public async Task StayColdAsync(TimeSpan observation, CancellationToken cancellationToken)
+    /// <exception cref="InvalidOperationException">The host became ready, or never sent that owner the replay probe.</exception>
+    public async Task StayColdAsync(TimeSpan observation, string deficientOwner, CancellationToken cancellationToken)
     {
         long start = TimeProvider.System.GetTimestamp();
         while (TimeProvider.System.GetElapsedTime(start) < observation)
@@ -135,9 +145,9 @@ internal sealed class OracleGateway : IDisposable
             await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
         }
 
-        if (Sends.Total == 0)
+        if (!OutgoingRequests.Instance.SentReplayProbe(_credential, new Uri(_shardBases[deficientOwner]).Authority))
         {
-            throw new InvalidOperationException($"The gateway contacted no shard within {observation.TotalSeconds:0} seconds.");
+            throw new InvalidOperationException($"The gateway never sent {deficientOwner} the Patient replay probe within {observation.TotalSeconds:0} seconds.");
         }
     }
 
@@ -237,7 +247,8 @@ internal sealed class OracleGateway : IDisposable
     };
 
     // The transport's existing test constructor: the production router, trusting only the given leaf and metering sends.
-    private static MultiShardHttpClient CreateRouter(ShardRegistry registry, TimeSpan callTimeout, long maxResponseBytes, X509Certificate2 trust, IShardTransferMeter meter)
+    private static MultiShardHttpClient CreateRouter(
+        ShardRegistry registry, TimeSpan callTimeout, long maxResponseBytes, X509Certificate2 trust, IShardTransferMeter meter, string credential)
     {
         ConstructorInfo constructor = typeof(MultiShardHttpClient).GetConstructor(
             BindingFlags.Instance | BindingFlags.NonPublic,
@@ -245,7 +256,7 @@ internal sealed class OracleGateway : IDisposable
                 typeof(IReadOnlyDictionary<ShardId, ShardRequestLimits>), typeof(IShardTransferMeter), typeof(X509Certificate2)])
             ?? throw new InvalidOperationException("The transport's test constructor is missing.");
         return (MultiShardHttpClient)constructor.Invoke(
-            [registry, new SyntheticCredentials(), callTimeout, maxResponseBytes,
+            [registry, new SyntheticCredentials { Acquire = _ => ValueTask.FromResult(credential) }, callTimeout, maxResponseBytes,
                 registry.Shards.ToDictionary(shard => shard.Id, _ => new ShardRequestLimits(WireLimit, WireLimit)), meter, trust]);
     }
 

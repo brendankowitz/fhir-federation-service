@@ -100,10 +100,14 @@ public abstract class ScenarioFixture : IAsyncLifetime
 
     internal OracleCase Case(string id) => Plan.Single(c => c.Id == id);
 
-    // A host expected to admit something must become ready; one expected to admit nothing must try and stay cold.
+    // A host expected to admit something must become ready; one expected to admit nothing must probe the first owner whose
+    // seeds refuse it (fewer than two Patients, in shard order) and stay cold.
     private Task Settle(OracleGateway gateway, CancellationToken cancellationToken) =>
         Verdict.State == OracleAdmission.Cold
-            ? gateway.StayColdAsync(ColdObservation, cancellationToken)
+            ? gateway.StayColdAsync(
+                ColdObservation,
+                Shards.Bases.Keys.Order(StringComparer.Ordinal).First(owner => Seeds.Owners[owner].Count(r => r.Type == "Patient") < 2),
+                cancellationToken)
             : gateway.WaitReadyAsync(GatewayReadyBudget, cancellationToken);
 
     /// <summary>A Passthrough federation's answer: each shard runs the search natively, every page, and the matches are merged.</summary>

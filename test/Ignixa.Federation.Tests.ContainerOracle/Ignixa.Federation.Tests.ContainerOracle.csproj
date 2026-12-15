@@ -31,6 +31,7 @@
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleFixtures.cs" Link="Oracle\OracleFixtures.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OraclePageComparator.cs" Link="Oracle\OraclePageComparator.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleSeeds.cs" Link="Oracle\OracleSeeds.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OutgoingRequests.cs" Link="Oracle\OutgoingRequests.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\PinnedImageCapabilities.cs" Link="Oracle\PinnedImageCapabilities.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\SeedResolver.cs" Link="Oracle\SeedResolver.cs" />
     <Compile Include="..\Ignixa.Federation.Tests.Integration\Authentication\SyntheticIdentityProvider.cs" Link="Gateway\SyntheticIdentityProvider.cs" />
