@@ -521,6 +521,27 @@ class LiveTagTests(unittest.TestCase):
         self.assertIsNone(tag_refusal(REPOSITORY, '1.0.0', COMMIT, run=run))
         self.assertEqual(len(calls), 6)
 
+    def chain(self, objects):
+        """A ref whose annotated tag object leads, through `objects` tag objects in all, to COMMIT."""
+        shas = [f'{index + 1:040x}' for index in range(objects)]
+        answers = {self.REF: {'object': {'type': 'tag', 'sha': shas[0]}}}
+        for index, sha in enumerate(shas):
+            target = {'type': 'tag', 'sha': shas[index + 1]} if index + 1 < objects else {'type': 'commit', 'sha': COMMIT}
+            answers[f'repos/{REPOSITORY}/git/tags/{sha}'] = {'object': target}
+        return self.api(answers)
+
+    def test_four_annotated_tag_objects_resolve_to_their_commit(self):
+        run, calls = self.chain(4)
+
+        self.assertEqual(live_tag_commit(REPOSITORY, '1.0.0', run=run), COMMIT)
+        self.assertEqual(len(calls), 5, 'the ref and four tag objects')
+
+    def test_five_annotated_tag_objects_are_refused_without_a_fifth_tag_lookup(self):
+        run, calls = self.chain(5)
+
+        self.assertIsNone(live_tag_commit(REPOSITORY, '1.0.0', run=run))
+        self.assertEqual(len(calls), 5, 'the ref and four tag objects; never the fifth')
+
     def test_a_missing_ref_an_api_error_or_a_bad_answer_is_no_commit(self):
         cases = {
             'missing ref': {},

@@ -157,7 +157,8 @@ def live_tag_commit(repository, version, run=subprocess.run):
     """The commit the repository's tag v<version> points at now, or None if that cannot be established.
 
     Reads the exact ref with `gh api` (repos/<repository>/git/ref/tags/v<version>). A lightweight tag points at its
-    commit; an annotated tag points at a tag object, followed (git/tags/<sha>) to its commit, at most _TAG_DEPTH deep.
+    commit; an annotated tag points at a tag object, followed (git/tags/<sha>) to its commit through at most
+    _TAG_DEPTH tag objects.
     A missing ref, a gh or API failure, an unexpected answer or object type, or a deeper chain is None.
     """
     def get(path):
@@ -173,14 +174,15 @@ def live_tag_commit(repository, version, run=subprocess.run):
             return None
         return target.get('type'), target['sha']
 
+    # The ref, then up to _TAG_DEPTH tag objects; the last one's target is checked, but never looked up further.
     found = get(f'repos/{repository}/git/ref/tags/v{version}')
-    for _ in range(_TAG_DEPTH):
+    for followed in range(_TAG_DEPTH + 1):
         if found is None:
             return None
         kind, sha = found
         if kind == 'commit':
             return sha
-        if kind != 'tag':
+        if kind != 'tag' or followed == _TAG_DEPTH:
             return None
         found = get(f'repos/{repository}/git/tags/{sha}')
     return None
