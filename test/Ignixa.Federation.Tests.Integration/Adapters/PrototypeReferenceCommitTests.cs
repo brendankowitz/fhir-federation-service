@@ -263,8 +263,9 @@ public sealed class PrototypeReferenceCommitTests
     {
         await using var rig = await LoggedRig.StartAsync(world =>
         {
-            world.East.AdvertisesOnlyUntypedInclude = untypedOnly;
-            world.West.AdvertisesOnlyUntypedInclude = untypedOnly;
+            string[] declaration = untypedOnly ? ["Observation:subject"] : ["Observation:subject:Patient"];
+            world.East.ObservationIncludes = declaration;
+            world.West.ObservationIncludes = declaration;
         });
 
         PrototypeBackendAdmission? admission = await PrototypeBackendCatalog.TryAdmitAsync(rig.Router, rig.Refresher, Ct);
