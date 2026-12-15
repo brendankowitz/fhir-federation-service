@@ -13,8 +13,6 @@ namespace Ignixa.Federation.Tests.ContainerOracle;
 /// </summary>
 public abstract class ContainerOracleTests
 {
-    // The refresher re-sweeps every ten minutes; a send count read later could include its probes.
-    private static readonly TimeSpan SendAttributionWindow = TimeSpan.FromMinutes(9);
     private static readonly TimeSpan MetadataBudget = TimeSpan.FromMinutes(2);
 
     private readonly ScenarioFixture _fixture;
@@ -40,8 +38,11 @@ public abstract class ContainerOracleTests
         {
             case OracleCaseKind.Compared:
                 OracleGateway gateway = c.PassthroughHost ? _fixture.PassthroughGateway : _fixture.Gateway;
-                Report(c, OraclePageComparator.Compare(c.Bound!, await gateway.SearchAllAsync(c.Query, Ct), await OraclePagesAsync(c.Bound!)))
-                    .ShouldBeEmpty();
+                IReadOnlyList<JsonNode> pages = await gateway.SearchAllAsync(c.Query, Ct, c.Id);
+
+                // A compared search reaches the shards, so its sends are counted: refusals' zero counts are not vacuous.
+                CaseSends.For(c.Id).ShouldBeGreaterThan(0, "an admitted search's own shard sends must be counted for it");
+                Report(c, OraclePageComparator.Compare(c.Bound!, pages, await OraclePagesAsync(c.Bound!))).ShouldBeEmpty();
                 break;
             case OracleCaseKind.Refused:
                 await RefusedAsync(c);
@@ -63,22 +64,18 @@ public abstract class ContainerOracleTests
     private async Task RefusedAsync(OracleCase c)
     {
         OracleGateway gateway = c.PassthroughHost ? _fixture.PassthroughGateway : _fixture.Gateway;
-        TimeProvider.System.GetElapsedTime(gateway.Started).ShouldBeLessThan(
-            SendAttributionWindow, "a refusal's send count is only attributable before the refresher's next sweep");
-        int before = gateway.Sends.Total;
+        (HttpStatusCode status, JsonNode? body) = await gateway.GetAsync("/" + c.Query, Ct, c.Id);
 
-        (HttpStatusCode status, JsonNode? body) = await gateway.GetAsync("/" + c.Query, Ct);
-
-        int sent = gateway.Sends.Total - before;
-        status.ShouldBe(HttpStatusCode.BadRequest, body?.ToJsonString());
+        int sent = CaseSends.For(c.Id);
+        ((int)status).ShouldBe(c.Status, body?.ToJsonString());
         ((string?)body?["issue"]?[0]?["code"]).ShouldBe(c.IssueCode, body?.ToJsonString());
         sent.ShouldBe(0, "a refusal sends no shard anything");
     }
 
     private async Task<IReadOnlyList<JsonNode>?> OraclePagesAsync(BoundCase bound) =>
-        bound.OracleBase is null ? null : await _fixture.Shards.Http.SearchAllAsync(_fixture.Shards.OracleBase!, bound.Query, Ct);
+        bound.OracleBase is null ? null : await _fixture.OracleSearchAsync(bound.Query, Ct);
 
-    // The view /metadata publishes: Patient only; Observation and the reverse include; or also the typed forward include.
+    // The view /metadata publishes, read by GatewayMetadata; polled until it is the expected one or the budget ends.
     private static async Task<OracleAdmission?> ObservedAdmissionAsync(OracleGateway gateway, OracleAdmission expected)
     {
         using var phase = CancellationTokenSource.CreateLinkedTokenSource(Ct);
@@ -89,7 +86,7 @@ public abstract class ContainerOracleTests
             while (true)
             {
                 (HttpStatusCode status, JsonNode? body) = await gateway.GetAsync("/metadata", phase.Token);
-                observed = status == HttpStatusCode.OK ? Admission(body) : null;
+                observed = GatewayMetadata.Admission(status, body);
                 if (observed == expected)
                 {
                     return observed;
@@ -103,24 +100,6 @@ public abstract class ContainerOracleTests
             return observed;
         }
     }
-
-    private static OracleAdmission? Admission(JsonNode? capabilities)
-    {
-        JsonObject[] resources = [.. (capabilities?["rest"]?[0]?["resource"] as JsonArray ?? []).OfType<JsonObject>()];
-        JsonObject? patient = resources.FirstOrDefault(r => (string?)r["type"] == "Patient");
-        JsonObject? observation = resources.FirstOrDefault(r => (string?)r["type"] == "Observation");
-        bool revInclude = Strings(patient?["searchRevInclude"]).Contains("Observation:subject");
-        return (patient, observation) switch
-        {
-            (null, _) => null,
-            (_, null) => OracleAdmission.PatientOnly,
-            _ when !revInclude => null,
-            _ when Strings(observation["searchInclude"]).Contains("Observation:subject:Patient") => OracleAdmission.TokenCertified,
-            _ => OracleAdmission.Reference,
-        };
-    }
-
-    private static string[] Strings(JsonNode? node) => [.. (node as JsonArray ?? []).Select(item => (string?)item).OfType<string>()];
 
     private static IReadOnlyList<string> Report(OracleCase c, IReadOnlyList<string> failures)
     {

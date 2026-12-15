@@ -45,7 +45,6 @@ internal sealed class OracleGateway : IDisposable
 
     private OracleGateway(IReadOnlyDictionary<string, string> shardBases, X509Certificate2 trust, bool passthrough)
     {
-        Started = TimeProvider.System.GetTimestamp();
         _contentRoot = Directory.CreateTempSubdirectory("federation-container-oracle-");
         try
         {
@@ -82,11 +81,11 @@ internal sealed class OracleGateway : IDisposable
         }
     }
 
-    /// <summary>Gets every send the gateway's router made to a shard owner.</summary>
+    /// <summary>
+    /// Gets every send the router made under its own meter: the refresher's and the admission's. A search request meters
+    /// its sends against its own budget instead, so those are counted by <see cref="CaseSends"/>.
+    /// </summary>
     public SendCounter Sends { get; } = new();
-
-    /// <summary>Gets when the host was built, as a <see cref="TimeProvider.System"/> timestamp.</summary>
-    public long Started { get; }
 
     /// <param name="passthrough">Lists <c>Observation.subject:Patient</c> as a Passthrough chain path.</param>
     public static OracleGateway Start(IReadOnlyDictionary<string, string> shardBases, X509Certificate2 trust, bool passthrough) =>
@@ -117,10 +116,40 @@ internal sealed class OracleGateway : IDisposable
         }
     }
 
-    /// <summary>Sends one request as the reader role.</summary>
-    public async Task<(HttpStatusCode Status, JsonNode? Body)> GetAsync(string pathAndQuery, CancellationToken cancellationToken)
+    /// <summary>
+    /// Observes a host expected to admit nothing: readiness must fail throughout <paramref name="observation"/>, and by its
+    /// end the router must have sent the shards something, so admission was attempted rather than not yet started.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The host became ready, or never contacted a shard.</exception>
+    public async Task StayColdAsync(TimeSpan observation, CancellationToken cancellationToken)
+    {
+        long start = TimeProvider.System.GetTimestamp();
+        while (TimeProvider.System.GetElapsedTime(start) < observation)
+        {
+            using HttpResponseMessage ready = await _client.GetAsync(new Uri("/health/ready", UriKind.Relative), cancellationToken);
+            if (ready.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException("The gateway became ready, but the seeds admit nothing.");
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+        }
+
+        if (Sends.Total == 0)
+        {
+            throw new InvalidOperationException($"The gateway contacted no shard within {observation.TotalSeconds:0} seconds.");
+        }
+    }
+
+    /// <summary>Sends one request as the reader role; with <paramref name="caseId"/>, every shard send it causes is counted for the case.</summary>
+    public async Task<(HttpStatusCode Status, JsonNode? Body)> GetAsync(string pathAndQuery, CancellationToken cancellationToken, string? caseId = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(ToLocal(pathAndQuery), UriKind.Relative));
+        if (caseId is not null)
+        {
+            CaseSends.Tag(request, caseId);
+        }
+
         request.Headers.Authorization = new AuthenticationHeaderValue(
             "Bearer", _identity.IssueToken(new SyntheticTokenRequest { Roles = [ReaderRole], ObjectId = "container-oracle" }));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/fhir+json"));
@@ -131,7 +160,7 @@ internal sealed class OracleGateway : IDisposable
 
     /// <summary>Runs a search through the gateway and follows every <c>next</c> link; each page must be a 200.</summary>
     /// <exception cref="InvalidOperationException">A page failed, or the search did not end within the page bound.</exception>
-    public async Task<IReadOnlyList<JsonNode>> SearchAllAsync(string query, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<JsonNode>> SearchAllAsync(string query, CancellationToken cancellationToken, string? caseId = null)
     {
         var pages = new List<JsonNode>();
         string? next = "/" + query;
@@ -142,7 +171,7 @@ internal sealed class OracleGateway : IDisposable
                 throw new InvalidOperationException($"{query} did not end within {MaxPages} gateway pages.");
             }
 
-            (HttpStatusCode status, JsonNode? body) = await GetAsync(next, cancellationToken);
+            (HttpStatusCode status, JsonNode? body) = await GetAsync(next, cancellationToken, caseId);
             if (status != HttpStatusCode.OK || body is null)
             {
                 throw new InvalidOperationException($"{query} answered HTTP {(int)status} on gateway page {pages.Count + 1}: {body?.ToJsonString()}");
@@ -220,7 +249,7 @@ internal sealed class OracleGateway : IDisposable
                 registry.Shards.ToDictionary(shard => shard.Id, _ => new ShardRequestLimits(WireLimit, WireLimit)), meter, trust]);
     }
 
-    /// <summary>Counts every send per shard.</summary>
+    /// <summary>Counts every send the router meters itself, per shard.</summary>
     internal sealed class SendCounter : IShardTransferMeter
     {
         private readonly ConcurrentDictionary<ShardId, int> _sends = new();
