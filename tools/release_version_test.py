@@ -433,5 +433,29 @@ class CreatedLabelTests(unittest.TestCase):
         self.assertEqual(created_label(1765843200), '2025-12-16T00:00:00Z')
 
 
+class PublishStepOrderTests(unittest.TestCase):
+    """Every registry read that uses buildx (the exact tag's label by digest, the floating tags' labels) runs after
+    Buildx is set up and GHCR is logged in, and every tag write after the exact-version lookup."""
+
+    def test_the_publish_job_logs_in_before_any_registry_read_and_looks_up_before_any_write(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.github', 'workflows', 'release-image.yml')
+        with open(path, encoding='utf-8') as workflow:
+            text = workflow.read()
+        publish = text[text.index('\n  publish:\n'):]
+        steps = [line.strip()[len('- name: '):] for line in publish.splitlines() if line.startswith('      - name: ')]
+        self.assertEqual(steps, [
+            'Checkout',
+            'Refuse a ref or version that does not match Directory.Build.props',
+            'Set up Docker Buildx',
+            'Log in to GHCR',
+            'Look up the exact version in the registry',
+            'Image tag and labels',
+            'Build and push',
+            'Decide whether :X.Y and :latest move',
+            'Move :X.Y and :latest to this release',
+            'Summarise',
+        ])
+
+
 if __name__ == '__main__':
     unittest.main()
