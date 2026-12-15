@@ -70,6 +70,32 @@ public static class LastUpdatedReplayProbe
 
         cancellationToken.ThrowIfCancellationRequested();
 
+        return await ProbeCoreAsync(client, shard, type, method, context: default, observePage: null, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The same probe with every exchange charged to meter instead of the client's own meter, so a caller can bound it within
+    // its own budget. observePage, when given, sees each page the probe reads, with the most entries that exchange may return
+    // (the requested count for the first page, the backend's maximum for a redemption); an exception it throws propagates
+    // from the probe. A credential outage is still a failed read at its stage.
+    internal static Task<LastUpdatedReplayProbeResult> ProbeMeteredAsync(
+        HttpShardClient client,
+        ShardDescriptor shard,
+        ResourceType type,
+        ShardSearchMethod method,
+        IShardTransferMeter meter,
+        Action<ShardPage, int>? observePage,
+        CancellationToken cancellationToken) =>
+        ProbeCoreAsync(client, shard, type, method, new ShardRequestContext(meter, callerId: null), observePage, cancellationToken);
+
+    private static async Task<LastUpdatedReplayProbeResult> ProbeCoreAsync(
+        HttpShardClient client,
+        ShardDescriptor shard,
+        ResourceType type,
+        ShardSearchMethod method,
+        ShardRequestContext context,
+        Action<ShardPage, int>? observePage,
+        CancellationToken cancellationToken)
+    {
         NextLinkRedemption? redemption = null;
 
         LastUpdatedReplayProbeResult Result(LastUpdatedReplayProbeOutcome outcome)
@@ -85,12 +111,13 @@ public static class LastUpdatedReplayProbe
 
         // Every sample is one atomic read: a refused or malformed exchange shows nothing, so there is no partial proof.
         ShardPage? start = await ReadAsync(
-            () => client.SearchForProbeAsync(new ShardSearchRequest(shard.Id, type, SortParameter, pageSize: 1, method), witness: null, cancellationToken)).ConfigureAwait(false);
+            () => client.SearchForProbeAsync(new ShardSearchRequest(shard.Id, type, SortParameter, pageSize: 1, method), context, witness: null, cancellationToken)).ConfigureAwait(false);
         if (start is null)
         {
             return Result(LastUpdatedReplayProbeOutcome.ReadFailed);
         }
 
+        observePage?.Invoke(start, 1);
         redemption = start.Next?.Redemption;
         if (start.Entries.Count != 1 || start.Next is not { } cursor)
         {
@@ -103,12 +130,13 @@ public static class LastUpdatedReplayProbe
             return Result(LastUpdatedReplayProbeOutcome.InstantMissing);
         }
 
-        ShardPage? redeemed = await ReadAsync(() => client.ContinueForProbeAsync(cursor, cancellationToken)).ConfigureAwait(false);
+        ShardPage? redeemed = await ReadAsync(() => client.ContinueForProbeAsync(cursor, context, cancellationToken)).ConfigureAwait(false);
         if (redeemed is null)
         {
             return Result(LastUpdatedReplayProbeOutcome.ReadFailed);
         }
 
+        observePage?.Invoke(redeemed, shard.Profile.MaxCount);
         if (redeemed.Entries.Count != 1)
         {
             return Result(LastUpdatedReplayProbeOutcome.InsufficientRows);
@@ -130,12 +158,13 @@ public static class LastUpdatedReplayProbe
             return Result(LastUpdatedReplayProbeOutcome.OrderNotMonotone);
         }
 
-        ShardPage? replayed = await ReadAsync(() => client.ContinueForProbeAsync(cursor, cancellationToken)).ConfigureAwait(false);
+        ShardPage? replayed = await ReadAsync(() => client.ContinueForProbeAsync(cursor, context, cancellationToken)).ConfigureAwait(false);
         if (replayed is null)
         {
             return Result(LastUpdatedReplayProbeOutcome.ReadFailed);
         }
 
+        observePage?.Invoke(replayed, shard.Profile.MaxCount);
         if (replayed.Entries.Count != 1)
         {
             return Result(LastUpdatedReplayProbeOutcome.InsufficientRows);

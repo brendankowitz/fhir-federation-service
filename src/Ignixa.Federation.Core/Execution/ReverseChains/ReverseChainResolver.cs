@@ -17,7 +17,12 @@ namespace Ignixa.Federation.Core.Execution.ReverseChains;
 /// The sub-query requests full resources because a hop's FHIRPath need not depend on a single element.
 /// Once every clause is witnessed, each generated primary and count request is measured with the host's transport
 /// predicate in its selected method on every owning shard, before any of them is sent. One that does not fit refuses
-/// the search as too costly; requests are never split, re-encoded, deduplicated or retried.
+/// the search as too costly; requests are never split, re-encoded, deduplicated or retried. Each owner's <c>_id</c> list
+/// is a token OR list, so one longer than that owner's <see cref="SearchCertification.MaxTokenAlternatives"/> refuses the
+/// search as too costly too, once the source-side sub-queries have run and before any primary or count request is
+/// measured or sent: its length is known only then. Those sub-queries are the ones every distributed clause runs, charged
+/// to the same fetch budget and deadlines. The plan's own token lists, each clause's terminal and the kept predicates, are
+/// known before any call, so they are held to every registered shard's current bound before the first sub-query.
 /// </remarks>
 public sealed class ReverseChainResolver
 {
@@ -91,9 +96,13 @@ public sealed class ReverseChainResolver
     /// <exception cref="ArgumentException"><paramref name="plan"/> requires a distributed forward-chain replacement.</exception>
     /// <exception cref="ReverseChainRefusedException">
     /// <see cref="ReverseChainRefusal.UnauthorizedType"/>: the caller cannot read a source or target type;
-    /// <see cref="ReverseChainRefusal.NotCertified"/>: the operation is no longer certified on exactly the planned shards;
-    /// <see cref="ReverseChainRefusal.TooCostly"/>: a distributed clause exceeded its source-row or distinct-key limit, or
-    /// a generated primary or count request does not fit an owning shard in its selected method.
+    /// <see cref="ReverseChainRefusal.NotCertified"/>: the operation is no longer certified on exactly the planned shards, or a token list of two or more values would go to a shard that no longer proves token alternatives (a terminal or kept list before any call, a generated id list after the source-side sub-queries);
+    /// <see cref="ReverseChainRefusal.TooCostly"/>: a token list the plan sends, a distributed clause's terminal or a kept
+    /// predicate or chain, has more alternatives than a registered shard's current token bound, refused before any call; or a
+    /// distributed clause exceeded its source-row or distinct-key limit, an
+    /// owner's generated <c>_id</c> list has more alternatives than its token bound, or a generated primary or count request
+    /// does not fit an owning shard in its selected method. Every source-side sub-query has been sent by then; no primary or
+    /// count request has.
     /// </exception>
     /// <exception cref="FetchBudgetExhaustedException">Another sub-query call would exceed <paramref name="fetchBudget"/>.</exception>
     /// <exception cref="ShardFailureException">A participating shard failed, timed out, or broke its search contract.</exception>
@@ -111,6 +120,7 @@ public sealed class ReverseChainResolver
         ArgumentOutOfRangeException.ThrowIfNegative(fetchBudget);
         cancellationToken.ThrowIfCancellationRequested();
         Admit(plan, authorizedTypes);
+        AdmitTokenLists(plan);
         var budget = new CallBudget(fetchBudget);
         var distributed = plan.Occurrences.Where(o => o.Action == OccurrenceAction.Replace).ToArray();
         List<ResourceKey>? candidates = null;
@@ -132,11 +142,20 @@ public sealed class ReverseChainResolver
             IReadOnlyDictionary<int, string> replacements = FrozenDictionary<int, string>.Empty;
             if (candidates is not null)
             {
-                string ids = string.Join(',', candidates.Where(k => k.Shard == shard.Id).Select(k => k.Id));
-                if (ids.Length == 0)
+                ResourceKey[] owned = [.. candidates.Where(k => k.Shard == shard.Id)];
+                if (owned.Length == 0)
                 {
                     continue;
                 }
+
+                // The same list replaces every distributed clause on this owner; it is never split or truncated. Only an owner
+                // that still proves token alternatives, within its bound, is sent a list of two or more ids.
+                if (!_capabilities.AdmitsTokenList(shard.Id, owned.Length))
+                {
+                    throw new ReverseChainRefusedException(distributed[0].Hop!.Path, TokenListRefusal(shard.Id));
+                }
+
+                string ids = string.Join(',', owned.Select(k => k.Id));
 
                 replacements = distributed.ToFrozenDictionary(o => o.Occurrence.Ordinal, _ => ids);
             }
@@ -289,6 +308,40 @@ public sealed class ReverseChainResolver
             }
         }
     }
+
+    /// <summary>
+    /// Refuses, before any call, a plan that would send a token list a shard does not admit (<see cref="SearchCapabilities.AdmitsTokenList"/>):
+    /// over its current bound, or to a shard that no longer proves token alternatives. The plan may have been made under
+    /// another view, so its token lists are rechecked here rather than trusted: a distributed clause's terminal goes to every
+    /// source shard, and the kept predicates go to owners not yet known, so every registered shard must admit both.
+    /// </summary>
+    /// <exception cref="ReverseChainRefusedException">
+    /// <see cref="ReverseChainRefusal.NotCertified"/> when a shard no longer proves token alternatives;
+    /// <see cref="ReverseChainRefusal.TooCostly"/> when a list is over a shard's bound.
+    /// </exception>
+    /// <exception cref="ArgumentException">A token list is not admitted in a plan without a reverse chain, which no planner of this view makes.</exception>
+    private void AdmitTokenLists(QueryPlan plan)
+    {
+        foreach (PlannedOccurrence occurrence in plan.Occurrences)
+        {
+            if (occurrence.TokenAlternatives == 0
+                || occurrence.Action == OccurrenceAction.Remove
+                || _capabilities.Registry.Shards.FirstOrDefault(shard => !_capabilities.AdmitsTokenList(shard.Id, occurrence.TokenAlternatives)) is not { } refusing)
+            {
+                continue;
+            }
+
+            ReferencePath path = occurrence is { Kind: OccurrenceKind.ReverseChain, Hop: { } hop }
+                ? hop.Path
+                : plan.Occurrences.FirstOrDefault(o => o.Kind == OccurrenceKind.ReverseChain)?.Hop?.Path
+                    ?? throw new ArgumentException("The plan was made against another federation view.", nameof(plan));
+            throw new ReverseChainRefusedException(path, TokenListRefusal(refusing.Id));
+        }
+    }
+
+    // Why a shard does not admit a token list: it no longer proves token alternatives at all, or the list is over its bound.
+    private ReverseChainRefusal TokenListRefusal(ShardId shard) =>
+        _capabilities.ProvesTokenAlternatives(shard) ? ReverseChainRefusal.TooCostly : ReverseChainRefusal.NotCertified;
 
     private void Admit(QueryPlan plan, IReadOnlySet<ResourceType> authorizedTypes)
     {

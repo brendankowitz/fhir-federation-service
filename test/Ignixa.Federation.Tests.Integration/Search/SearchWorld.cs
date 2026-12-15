@@ -151,6 +151,7 @@ internal static class SearchWorld
     /// Whether <c>Condition</c> is searchable by <c>_id</c> and <c>Condition.subject:Patient</c> is certified for distributed
     /// reverse chains, a second <c>_has</c> path beside <c>Observation.subject:Patient</c>.
     /// </param>
+    /// <param name="maxTokenAlternatives">Every shard's token alternatives bound, if any; unbounded by default.</param>
     /// <param name="referenceRepetition">
     /// The shards that prove AND repetition of a reference parameter (<c>a=1&amp;a=2</c>), such as a repeated native <c>_has</c>;
     /// none by default.
@@ -179,7 +180,8 @@ internal static class SearchWorld
         string? withoutNativeReverse = null,
         string? tokenModifier = null,
         bool conditionReverseChain = false,
-        IReadOnlyCollection<string>? referenceRepetition = null)
+        IReadOnlyCollection<string>? referenceRepetition = null,
+        int? maxTokenAlternatives = null)
     {
         registry ??= Registry;
         List<SearchParameterSupport> patientParameters =
@@ -349,7 +351,8 @@ internal static class SearchWorld
                 : [SearchParamType.String, SearchParamType.Token],
             distributedForward || revInclude || conditionRevInclude || selfRevInclude ? [SearchParamType.String, SearchParamType.Token, SearchParamType.Reference] : [SearchParamType.String, SearchParamType.Token],
             countShapes,
-            shard == withoutNativeReverse ? pathsWithoutNativeReverse : allPaths);
+            shard == withoutNativeReverse ? pathsWithoutNativeReverse : allPaths,
+            maxTokenAlternatives);
 
         return new SearchCapabilities(
             registry,

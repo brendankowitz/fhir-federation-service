@@ -1,4 +1,4 @@
-"""Start two stock FHIR R4 shards natively and load the committed collision corpus.
+"""Start two stock FHIR R4 shards natively and load the committed collision corpus and reference supplement.
 
 east  stock Ignixa on a private LocalDB instance and catalog
 west  stock Microsoft FHIR Server on a fresh, GUID-guarded catalog on the local
@@ -22,13 +22,25 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-CORPUS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds" / "collision"
-EAST_PLACEHOLDER = "https://fhir-east.example.org/"
+SEEDS_DIR = REPO_ROOT / "test" / "fixtures" / "federation-oracle" / "seeds"
+# Loaded in this order for each shard: the collision corpus, then the reference supplement.
+CORPORA = ("collision", "reference")
+# The reserved placeholder base of each shard in the committed corpora; the only values the launcher rewrites.
+PLACEHOLDERS = {"east": "https://fhir-east.example.org/", "west": "https://fhir-west.example.org/"}
+# Every reference a seed may hold, anywhere: a relative Patient reference, or one placeholder base followed by a Patient
+# reference, spelled exactly. The id is a FHIR id other than "." or "..".
+SEED_REFERENCE = re.compile(r"(?:https://fhir-(?:east|west)\.example\.org/)?Patient/(?!\.{1,2}$)[A-Za-z0-9\-.]{1,64}")
+# The one reserved-domain value a seed may keep, and only as code.coding[].system.
+ORACLE_CODE_SYSTEM = "https://example.org/fhir/CodeSystem/oracle"
+# RFC 2606 reserved names, matched against a lowercased host or token, with or without a trailing dot.
+RESERVED_HOST = re.compile(r"(?:^|\.)(?:example\.(?:com|net|org)|[a-z0-9-]+\.(?:example|test|invalid))\.?$")
 
 DEVELOPER_SERVER = "lpc:localhost"
 STARTUP_BUDGET_SECONDS = 300
@@ -162,9 +174,7 @@ def check_prerequisites(args: argparse.Namespace) -> Prerequisites:
     curl = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "curl.exe"
     if not curl.is_file():
         raise PrerequisiteError("System32 curl.exe is missing")
-    for side in ("east", "west"):
-        if not (CORPUS_DIR / f"{side}.json").is_file():
-            raise PrerequisiteError(f"committed corpus file {side}.json is missing")
+    require_corpora()
     runtimes = installed_runtimes(dotnet)
     prerequisites = Prerequisites(
         dotnet=dotnet,
@@ -179,25 +189,128 @@ def check_prerequisites(args: argparse.Namespace) -> Prerequisites:
 # --- corpus ----------------------------------------------------------------------------------------
 
 
-def collision_corpus(east_base: str) -> tuple[list[dict], list[dict]]:
-    """The committed east and west resources, Patients first, with the one synthetic reference rewritten.
+def require_corpora() -> None:
+    for corpus in CORPORA:
+        for side in ("east", "west"):
+            if not (SEEDS_DIR / corpus / f"{side}.json").is_file():
+                raise PrerequisiteError(f"committed corpus file {corpus}/{side}.json is missing")
 
-    The only change is the west ``obs-dup-xref`` subject: its reserved placeholder base becomes the real east base.
-    Anything else that still carries the placeholder fails the load.
+
+def seed_corpus(east_base: str, west_base: str) -> tuple[list[dict], list[dict]]:
+    """The committed east and west resources: the collision corpus, then the reference supplement, Patients first.
+
+    Two passes. First every corpus of both shards is loaded and validated, and nothing is changed: a resource both corpora
+    define for one shard fails the load; every value under a "reference" key, at any depth, must match SEED_REFERENCE (a
+    relative Patient/<id>, or an exact placeholder base followed by Patient/<id>); and no other string may name a reserved
+    host (in any scheme, port, case, trailing dot or encoding) or be a URL whose authority is not plain canonical ASCII,
+    except ORACLE_CODE_SYSTEM as a code.coding[].system and a valid placeholder reference as subject.reference, the one
+    place it is rewritten. Only then is each subject reference that starts with a placeholder base (PLACEHOLDERS) rewritten
+    to that shard's real base. A failure in either shard's corpora therefore leaves every resource as committed, and the
+    caller writes nothing.
     """
-    sides = []
-    for side in ("east", "west"):
-        resources = json.loads((CORPUS_DIR / f"{side}.json").read_text(encoding="utf-8"))
+    loaded = {side: [] for side in ("east", "west")}
+    for side, resources in loaded.items():
+        seen = set()
+        for corpus in CORPORA:
+            for resource in json.loads((SEEDS_DIR / corpus / f"{side}.json").read_text(encoding="utf-8")):
+                key = (resource["resourceType"], resource["id"])
+                if key in seen:
+                    raise LaunchError(f"the committed corpora define {key[0]}/{key[1]} twice for {side}")
+                seen.add(key)
+                validate_seed(side, key, resource)
+                resources.append(resource)
+    bases = {"east": east_base, "west": west_base}
+    for resources in loaded.values():
         for resource in resources:
-            if side == "west" and resource["id"] == "obs-dup-xref":
-                reference = resource["subject"]["reference"]
-                if not reference.startswith(EAST_PLACEHOLDER):
-                    raise LaunchError("the committed corpus no longer has the expected cross-shard reference")
-                resource["subject"]["reference"] = east_base + "/" + reference[len(EAST_PLACEHOLDER):]
-            if "example.org/" in json.dumps(resource).replace("https://example.org/fhir/CodeSystem/", ""):
-                raise LaunchError("the committed corpus has an unexpected placeholder reference")
-        sides.append(sorted(resources, key=lambda r: r["resourceType"] != "Patient"))
-    return sides[0], sides[1]
+            rewrite_subject(resource, bases)
+    return tuple(sorted(loaded[side], key=lambda r: r["resourceType"] != "Patient") for side in ("east", "west"))
+
+
+def validate_seed(side: str, key: tuple[str, str], resource: dict) -> None:
+    """Fails the load unless every reference in the resource is in the seed grammar and no other string names a reserved
+    host; changes nothing."""
+    for path, value in seed_references(resource):
+        if not (isinstance(value, str) and SEED_REFERENCE.fullmatch(value)):
+            raise LaunchError(f"{side} {key[0]}/{key[1]} has a reference outside the seed grammar at "
+                              + ".".join(map(str, path)))
+    for path, value in seed_strings(resource):
+        allowed = ((is_coding_system(path) and value == ORACLE_CODE_SYSTEM)
+                   or (path == ("subject", "reference") and SEED_REFERENCE.fullmatch(value) is not None))
+        if not allowed and names_reserved_host(value):
+            raise LaunchError(f"the committed corpus has an unexpected placeholder in {side} {key[0]}/{key[1]}")
+
+def rewrite_subject(resource: dict, bases: dict[str, str]) -> None:
+    """Rewrites, in place, a subject reference that starts with a placeholder base (PLACEHOLDERS) to that shard's base."""
+    subject = resource.get("subject")
+    reference = subject.get("reference") if isinstance(subject, dict) else None
+    for owner, placeholder in PLACEHOLDERS.items():
+        if isinstance(reference, str) and reference.startswith(placeholder):
+            subject["reference"] = bases[owner] + "/" + reference[len(placeholder):]
+
+
+def seed_references(node, path: tuple = ()):
+    """Every value held under a "reference" key in a seed resource, at any depth, with the path that reaches it."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "reference":
+                yield path + (key,), value
+            yield from seed_references(value, path + (key,))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from seed_references(value, path + (index,))
+
+
+def seed_strings(node, path: tuple = ()):
+    """Every string value in a seed resource, with the path of keys and indexes that reaches it."""
+    if isinstance(node, str):
+        yield path, node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield from seed_strings(value, path + (key,))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from seed_strings(value, path + (index,))
+
+
+def is_coding_system(path: tuple) -> bool:
+    return len(path) == 4 and path[:2] == ("code", "coding") and isinstance(path[2], int) and path[3] == "system"
+
+
+# Every IDNA (UTS #46) label separator: full stop, ideographic full stop, fullwidth and halfwidth ideographic full stop.
+LABEL_SEPARATORS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
+def canonical(text: str) -> str:
+    """Percent-decoded, every IDNA label separator mapped to ".", compatibility-normalized and lowercased.
+
+    Separators are mapped both before and after normalization: NFKC itself maps the halfwidth ideographic full stop to
+    the ideographic one, not to ".".
+    """
+    return unicodedata.normalize("NFKC", unquote(text).translate(LABEL_SEPARATORS)).translate(LABEL_SEPARATORS).lower()
+
+
+def names_reserved_host(value: str) -> bool:
+    """Whether a seed string names a reserved host, or might hide one.
+
+    A URL whose authority is not plain canonical ASCII (a percent escape, a backslash, a non-ASCII character or an IDNA
+    "xn--" label) counts as one, as does an unparsable URL. Otherwise the parsed host of every URL, whatever its scheme,
+    port, user information or case, and every bare dotted token are checked, each also canonicalized (percent-decoded,
+    every IDNA label separator mapped to ".", normalized, lowercased, trailing dot removed).
+    """
+    lowered = value.lower()
+    hosts = set()
+    for text in (lowered, canonical(lowered)):
+        hosts.update(re.findall(r"[a-z0-9.-]+", text))
+    for url in re.findall(r"[a-z][a-z0-9+.-]*://\S+", lowered):
+        authority = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
+        if "%" in authority or "\\" in authority or not authority.isascii() or "xn--" in authority:
+            return True
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            return True
+        hosts.update((host, canonical(host)))
+    return any(RESERVED_HOST.search(host.rstrip(".")) for host in hosts if host)
 
 
 # --- HTTP ------------------------------------------------------------------------------------------
@@ -501,9 +614,12 @@ def microsoft_command(prereq: Prerequisites, catalog: str, folder: Path) -> tupl
 # --- the run ---------------------------------------------------------------------------------------
 
 
-def verify(east: Endpoint, west: Endpoint) -> None:
-    """Read the loaded corpus back: literal Eli/Gus, and the cross-shard reference and its target."""
+def verify(east: Endpoint, west: Endpoint, planned: dict[str, list[dict]]) -> None:
+    """Read the loaded corpora back: literal Eli/Gus, the cross-shard reference and its target, then every planned
+    resource, each Patient with the names it was given and each Observation with exactly the subject spelling it was
+    given (the reference paths are certified on those exact spellings)."""
     given = lambda patient: patient["name"][0]["given"]
+    names = lambda patient: [(n.get("family"), n.get("given")) for n in patient.get("name", [])]
     if given(east.get_resource("Patient", "dup")) != ["Eli"] or given(west.get_resource("Patient", "dup")) != ["Gus"]:
         raise LaunchError("Patient/dup does not hold Eli on east and Gus on west")
     xref = west.get_resource("Observation", "obs-dup-xref")["subject"]["reference"]
@@ -511,6 +627,15 @@ def verify(east: Endpoint, west: Endpoint) -> None:
         raise LaunchError("west obs-dup-xref does not reference the east Patient/dup")
     if given(east.get_resource("Patient", "dup", url=xref)) != ["Eli"]:
         raise LaunchError("the cross-shard reference does not resolve to the east Patient/dup")
+    for side, endpoint in (("east", east), ("west", west)):
+        for resource in planned[side]:
+            checkpoint()
+            stored = endpoint.get_resource(resource["resourceType"], resource["id"])
+            if resource["resourceType"] == "Observation":
+                if (stored.get("subject") or {}).get("reference") != resource["subject"]["reference"]:
+                    raise LaunchError(f"{side} Observation/{resource['id']} does not hold the subject it was given")
+            elif names(stored) != names(resource):
+                raise LaunchError(f"{side} Patient/{resource['id']} does not hold the names it was given")
 
 
 def guarded(problems: list[str], label: str, action, *args) -> None:
@@ -626,15 +751,15 @@ def launch(stack: contextlib.ExitStack, prereq: Prerequisites, verify_only: bool
     deadline = time.monotonic() + STARTUP_BUDGET_SECONDS
     east = await_ready(children[0], prereq.curl, "/tenant/1", deadline)
     west = await_ready(children[1], prereq.curl, "", deadline)
-    log("both shards are serving R4 metadata; loading the collision corpus")
+    log("both shards are serving R4 metadata; loading the collision corpus and the reference supplement")
 
-    east_resources, west_resources = collision_corpus(east.base)
+    east_resources, west_resources = seed_corpus(east.base, west.base)
     for endpoint, resources in ((east, east_resources), (west, west_resources)):
         for resource in resources:
             checkpoint()
             endpoint.put(resource)
     checkpoint()
-    verify(east, west)
+    verify(east, west, {"east": east_resources, "west": west_resources})
     checkpoint()  # a press during final verification must exit 130 before any endpoint is advertised
 
     if verify_only:
@@ -694,7 +819,8 @@ def main(argv: list[str]) -> int:
     for problem in problems:
         log(problem)
     if args.verify and status == 0 and not problems:
-        log("verified: Eli on east, Gus on west, cross-shard reference resolves; cleanup complete")
+        log("verified: Eli on east, Gus on west, cross-shard reference resolves, every seeded resource reads back; "
+            "cleanup complete")
         print(json.dumps({"verified": True}), flush=True)
     return status if not problems else (status or 3)
 

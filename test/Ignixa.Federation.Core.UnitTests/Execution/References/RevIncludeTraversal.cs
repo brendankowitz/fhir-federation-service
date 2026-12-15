@@ -61,8 +61,11 @@ internal static class RevIncludeTraversal
             [TestShards.East(), TestShards.West("https://west-legacy.example/fhir").WithProfile(SmallGet.Name)],
             [.. TestShards.Profiles, SmallGet]);
 
-    /// <summary>Plans <paramref name="encoded"/> on <paramref name="type"/>, every path certified by both shards for <paramref name="registry"/>.</summary>
-    public static QueryPlan Plan(ShardRegistry registry, string encoded, string type = "Patient")
+    /// <summary>
+    /// Plans <paramref name="encoded"/> on <paramref name="type"/>, every path certified by both shards for <paramref name="registry"/>,
+    /// each certificate bounding its reference lists to <paramref name="maxAlternatives"/> alternatives (unbounded when null).
+    /// </summary>
+    public static QueryPlan Plan(ShardRegistry registry, string encoded, string type = "Patient", int? maxAlternatives = null)
     {
         ReferencePathCertification[] Certified(ReferenceSearchForms own, ReferenceSearchForms foreign) =>
         [
@@ -73,7 +76,8 @@ internal static class RevIncludeTraversal
                 foreign,
                 registry.Version,
                 null,
-                TestSearch.StandaloneShape(path))),
+                TestSearch.StandaloneShape(path),
+                maxAlternatives)),
         ];
 
         var capabilities = new SearchCapabilities(

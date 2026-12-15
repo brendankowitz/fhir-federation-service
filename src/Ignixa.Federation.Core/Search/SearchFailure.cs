@@ -17,7 +17,8 @@ public sealed record SearchFailure
         IsNotSupported = code is SearchFailureCode.UnsupportedResourceType or SearchFailureCode.UnsupportedParameter
             or SearchFailureCode.UnsupportedModifier or SearchFailureCode.UnsupportedRepetition or SearchFailureCode.UnsupportedAlternatives
             or SearchFailureCode.UnsupportedChain or SearchFailureCode.UnsupportedInclude or SearchFailureCode.UnsupportedSort
-            or SearchFailureCode.UnsupportedFormat or SearchFailureCode.ExactCountNotCertified or SearchFailureCode.UnsupportedReferenceFilter;
+            or SearchFailureCode.UnsupportedFormat or SearchFailureCode.ExactCountNotCertified or SearchFailureCode.UnsupportedReferenceFilter
+            or SearchFailureCode.TooManyAlternatives;
         string description = Describe(code);
         Message = ordinal == NoOrdinal
             ? $"The search is not supported: {description}"
@@ -65,6 +66,7 @@ public sealed record SearchFailure
         SearchFailureCode.UnsupportedFormat => "only JSON is supported.",
         SearchFailureCode.ExactCountNotCertified => "an exact count is not certified for this query on every shard.",
         SearchFailureCode.UnsupportedReferenceFilter => "searching by a reference value is not supported.",
+        SearchFailureCode.TooManyAlternatives => "it has more alternative values than every shard is certified to answer.",
         _ => throw new ArgumentOutOfRangeException(nameof(code), code, "Undefined failure code."),
     };
 }

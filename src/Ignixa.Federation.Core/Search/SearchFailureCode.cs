@@ -79,4 +79,11 @@ public enum SearchFailureCode
     /// parameter is not a reference value.
     /// </summary>
     UnsupportedReferenceFilter,
+
+    /// <summary>
+    /// A token parameter, or a chain terminal sent to the shards, has more comma-separated OR alternatives than some shard's
+    /// <see cref="SearchCertification.MaxTokenAlternatives"/>. The host refuses it as too costly; the list is never split or
+    /// truncated.
+    /// </summary>
+    TooManyAlternatives,
 }

@@ -1,5 +1,6 @@
 using System.Collections;
 using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Execution.Counts;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
@@ -54,6 +55,25 @@ public sealed class PrototypeShardBackendTests
         Registrations<MultiShardHttpClient>(services).ShouldBe(1);
         Registrations<ShardCapabilityRefresher>(services).ShouldBe(1);
         services.Count(d => d.ImplementationType == typeof(ShardCapabilityRefreshWorker)).ShouldBe(1);
+    }
+
+    [Fact]
+    public void EveryShardGetsTheCountDialectItsPinnedProfileAnswers()
+    {
+        FederationOptions options = Federation(Managed("east", IgnixaProfile), Managed("west", MicrosoftProfile));
+        var services = new ServiceCollection();
+
+        services.AddPrototypeShardBackend(options, GenerousLimits("east", "west"));
+
+        using IHost host = Build(services);
+        host.Services.GetRequiredService<IReadOnlyDictionary<ShardId, CountDialect>>().ShouldBe(
+            new Dictionary<ShardId, CountDialect>
+            {
+                [ShardId.Parse("east")] = CountDialect.CountZeroWithSummaryCount,
+                [ShardId.Parse("west")] = CountDialect.CountZero,
+            },
+            ignoreOrder: true);
+        Registrations<IReadOnlyDictionary<ShardId, CountDialect>>(services).ShouldBe(1);
     }
 
     [Fact]

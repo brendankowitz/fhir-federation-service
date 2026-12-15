@@ -1,0 +1,54 @@
+using System.Collections.Frozen;
+using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Search;
+using Ignixa.Federation.Core.Shards;
+
+namespace Ignixa.Federation.Shards.Capabilities.Refresh;
+
+/// <summary>
+/// The fixed vocabulary of the <c>Observation.subject:Patient</c> reference certification: the types, revinclude declaration
+/// and shape it certifies, and how its probes spell a value and plan a query.
+/// </summary>
+internal static class ReferencePathTerms
+{
+    public const string Shape = "Observation?@Observation.subject:Patient";
+    public const string RevInclude = "Observation:subject";
+    public const string IncludeTyped = "Observation:subject:Patient";
+
+    /// <summary>
+    /// The longest reference OR list the certification proves on every source, arm by arm, and so the bound it certifies:
+    /// a served revinclude page or forward chain that would send a longer list is refused as too costly.
+    /// </summary>
+    public const int MaxReferenceAlternatives = 3;
+
+    /// <summary>
+    /// The longest token OR list the certification proves on every owner, arm by arm, for every token parameter it publishes,
+    /// and so the token bound it certifies: a longer client list, <c>_has</c> terminal or generated reverse-chain id list is
+    /// refused as too costly, and a longer include fetch is split.
+    /// </summary>
+    public const int MaxTokenAlternatives = 3;
+
+    public static readonly ResourceType PatientType = ResourceType.Parse("Patient");
+    public static readonly ResourceType ObservationType = ResourceType.Parse("Observation");
+    public static readonly FrozenSet<ResourceType> Readable = FrozenSet.Create(PatientType, ObservationType);
+
+    // FHIR-escapes one search value, so its own , | $ \ are not read as search syntax.
+    public static string Escape(string value) =>
+        value.Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace(",", "\\,", StringComparison.Ordinal)
+            .Replace("|", "\\|", StringComparison.Ordinal)
+            .Replace("$", "\\$", StringComparison.Ordinal);
+
+    public static ResourceKey Key(ShardDescriptor shard, ResourceType type, ResourceId id) => new(shard.Id, type, id);
+
+    /// <summary>
+    /// The owners in ordinal shard-id order: the one order a certification run reads, pairs, probes and names owners in, so
+    /// neither its outcome nor its log depends on how the registry lists them.
+    /// </summary>
+    public static IReadOnlyList<ShardDescriptor> InShardIdOrder(IEnumerable<ShardDescriptor> shards) =>
+        [.. shards.OrderBy(shard => shard.Id.Value, StringComparer.Ordinal)];
+
+    // The plan the gateway would make for query, or null when it does not parse or plan.
+    public static QueryPlan? TryPlan(SearchPlanner planner, ResourceType type, string query) =>
+        SearchQuery.Parse(query).Query is { } parsed ? planner.Plan(type, parsed).Plan : null;
+}

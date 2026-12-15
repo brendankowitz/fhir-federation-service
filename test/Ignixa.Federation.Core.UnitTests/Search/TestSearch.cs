@@ -102,8 +102,9 @@ internal static class TestSearch
         IEnumerable<SearchParamType>? and = null,
         IEnumerable<SearchParamType>? or = null,
         IEnumerable<string>? exactCountShapes = null,
-        IEnumerable<ReferencePathCertification>? paths = null) =>
-        new(modifiers ?? AllModifiers, and ?? AllTypes, or ?? AllTypes, exactCountShapes ?? [], paths ?? AllPaths);
+        IEnumerable<ReferencePathCertification>? paths = null,
+        int? maxTokenAlternatives = null) =>
+        new(modifiers ?? AllModifiers, and ?? AllTypes, or ?? AllTypes, exactCountShapes ?? [], paths ?? AllPaths, maxTokenAlternatives);
 
     public static ShardRegistry Registry() => TestShards.Create(TestShards.East(), TestShards.West());
 

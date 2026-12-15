@@ -94,13 +94,19 @@ public sealed class FederatedCountExecutor
     /// registered shard; or a target's replacements do not match the occurrences the plan replaces.
     /// </exception>
     /// <exception cref="ExactCountNotCertifiedException">
-    /// Not every shard searches the plan's type or certifies its count shape exact; or a chain's hop is not certified by
+    /// Not every shard searches the plan's type or certifies its count shape exact; a token list of two or more alternatives
+    /// the count would send, kept from the plan or a distributed reverse replacement, goes to a shard that no longer proves
+    /// token alternatives; or a chain's hop is not certified by
     /// these capabilities as the plan certified it: the operation the planner required (native or distributed, forward or
     /// reverse) is no longer certified on every shard, the certified shards differ from the plan's, or, for a reference
     /// rewrite, a shard's coverage is not attested for the current registry version, its emitted forms or coverage
     /// differ from the plan's, or it no longer includes every planned count shape.
     /// </exception>
-    /// <exception cref="FetchBudgetExhaustedException">The count needs more calls than <paramref name="callBudget"/>.</exception>
+    /// <exception cref="FetchBudgetExhaustedException">
+    /// The count needs more calls than <paramref name="callBudget"/>; a token list it would send a shard, kept from the plan
+    /// or a distributed reverse replacement, has more alternatives than that shard's current token bound; or a distributed
+    /// forward replacement for a shard has more alternatives than that shard's current certificate allows for the path.
+    /// </exception>
     /// <exception cref="ShardFailureException">
     /// A shard failed, timed out, or answered with something other than a bare total of at most 2147483647: no total,
     /// any entry, or a <c>next</c> link.
@@ -174,10 +180,74 @@ public sealed class FederatedCountExecutor
                 continue;
             }
 
+            if (!WithinAlternativesBound(plan, shard.Id, replacements))
+            {
+                throw new FetchBudgetExhaustedException();
+            }
+
             requests.Add(CountRequest(plan, shard.Id, replacements, target.Method));
         }
 
         return [.. requests];
+    }
+
+    /// <summary>
+    /// Whether every token list the count sends <paramref name="shard"/> is within that shard's current token bound, and
+    /// every distributed forward replacement within the alternatives bound its current certificate sets for the path (design
+    /// spec §7.5). The plan may have been made under another view, so its kept token predicates and native chain terminals
+    /// are rechecked here rather than trusted; the caller supplies the replacements, so a reverse chain's <c>_id</c> list and
+    /// a forward chain's reference list are checked too. A list over its bound is too costly, before any shard is called.
+    /// </summary>
+    private bool WithinAlternativesBound(QueryPlan plan, ShardId shard, FrozenDictionary<int, string> replacements)
+    {
+        foreach (PlannedOccurrence occurrence in plan.Occurrences)
+        {
+            // A kept occurrence reaches the shard unchanged; a replaced chain's terminal is not part of the count.
+            if (occurrence is { Action: OccurrenceAction.Keep, TokenAlternatives: > 0 and int kept } && !AdmitsTokenList(shard, kept))
+            {
+                return false;
+            }
+
+            // A generated id list is plain ids joined by commas, so its alternatives are its comma-separated parts.
+            if (occurrence is { Kind: OccurrenceKind.ReverseChain, Action: OccurrenceAction.Replace }
+                && replacements.TryGetValue(occurrence.Occurrence.Ordinal, out string? ids)
+                && !AdmitsTokenList(shard, ids.Split(',').Length))
+            {
+                return false;
+            }
+
+            if (occurrence is { Kind: OccurrenceKind.ForwardChain, Action: OccurrenceAction.Replace, Hop: { } hop }
+                && replacements.TryGetValue(occurrence.Occurrence.Ordinal, out string? list)
+                && _capabilities.CertifiedPath(hop.Path, ReferencePathOperations.DistributedForward) is { } current
+                && current.TryGetValue(shard, out ReferencePathCertification? certified)
+                && !certified.AdmitsAlternatives(list))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="shard"/> admits a token list of <paramref name="alternatives"/> alternatives
+    /// (<see cref="SearchCapabilities.AdmitsTokenList"/>); a shard that no longer proves token alternatives refuses the count as
+    /// not certified rather than as too costly.
+    /// </summary>
+    /// <exception cref="ExactCountNotCertifiedException">The list has two or more alternatives and the shard no longer proves token alternatives.</exception>
+    private bool AdmitsTokenList(ShardId shard, int alternatives)
+    {
+        if (_capabilities.AdmitsTokenList(shard, alternatives))
+        {
+            return true;
+        }
+
+        if (!_capabilities.ProvesTokenAlternatives(shard))
+        {
+            throw new ExactCountNotCertifiedException();
+        }
+
+        return false;
     }
 
     /// <summary>Builds the exact count request this executor sends one registered shard, in that shard's dialect.</summary>

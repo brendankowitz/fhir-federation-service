@@ -13,7 +13,8 @@ public sealed class ReferenceHop
         string expression,
         ChainResolutionMode? mode,
         ParameterOccurrence? terminal,
-        FrozenDictionary<ShardId, ReferencePathCertification> certifications)
+        FrozenDictionary<ShardId, ReferencePathCertification> certifications,
+        FrozenDictionary<ShardId, int>? maxTokenAlternatives = null)
     {
         Path = path;
         Definition = definition;
@@ -21,6 +22,7 @@ public sealed class ReferenceHop
         Mode = mode;
         Terminal = terminal;
         Certifications = certifications;
+        MaxTokenAlternatives = maxTokenAlternatives ?? FrozenDictionary<ShardId, int>.Empty;
     }
 
     /// <summary>Gets the typed path.</summary>
@@ -44,4 +46,12 @@ public sealed class ReferenceHop
 
     /// <summary>Gets each shard's certification for <see cref="Path"/>, including the reference spellings it matches.</summary>
     public IReadOnlyDictionary<ShardId, ReferencePathCertification> Certifications { get; }
+
+    /// <summary>
+    /// Gets each shard's <see cref="SearchCertification.MaxTokenAlternatives"/> as the view certified it when the hop was
+    /// planned, for the shards that have one; a shard that is absent bounds no token list. The token lists the federation
+    /// generates for the hop, an include's <c>_id</c> fetch and a reverse chain's <c>_id</c> list, are held to the bound of the
+    /// shard they are sent to.
+    /// </summary>
+    public IReadOnlyDictionary<ShardId, int> MaxTokenAlternatives { get; }
 }

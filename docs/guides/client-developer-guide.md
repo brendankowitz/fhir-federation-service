@@ -40,9 +40,16 @@ evidence of a configured backend; see [Operate a gateway](../site/operator.md) a
 ## Walk the collision on the prototype catalog
 
 The shipped `PrototypeCatalog` profile admits Patient `_id`, `given` and `name` search, plus the owner-qualified Patient
-read. It does not admit includes or chaining. So the shipped client can run the oracle's `name=Orchid` query, which
-returns both patients; search by id, which also returns both; or add `given`, which selects one.
-For the mode and its registration, see [Bind a backend](../site/binding.md) and [Search support](../site/status.md).
+read. When the reference witness rows are loaded, it also admits two Observation-to-Patient reference paths:
+`_revinclude=Observation:subject` and the distributed forward chain `Observation?subject:Patient.name=…`. See
+[Follow included and chained results](#follow-included-and-chained-results). It admits `_include`, `_has` and token OR
+lists such as `_id=a,b` only when every owner also certifies token-list arity. This guide's corpus does not hold the
+witnesses for that: they were refused on the deployment it ran against, before token arity could be certified, and an
+offline test predicts they still are (see [Limits](#limits)).
+
+So the shipped client can run the oracle's `name=Orchid` query, which returns both patients; search by id, which also
+returns both; or add `given`, which selects one. For the mode and its registration, see
+[Bind a backend](../site/binding.md) and [Search support](../site/status.md).
 
 You need:
 
@@ -55,7 +62,8 @@ You need:
 - `FEDERATION_ACCESS_TOKEN` is required here because the gateway authenticates callers; an anonymous search gets 401.
   Set tokens without echo, as in "Prepare the fixture and credentials" below, and clear them when you finish.
   `FEDERATION_ACCESS_TOKEN` is the caller's federation bearer token: its audience is the federation application, and an
-  app role grants `Patient`. A SMART scope in `scp` or `scope` is refused with 403, even alongside a granted role.
+  app role grants `Patient`; the reference paths in [Follow included and chained results](#follow-included-and-chained-results)
+  also need `Observation`. A SMART scope in `scp` or `scope` is refused with 403, even alongside a granted role.
 
 ### Search by name
 
@@ -161,40 +169,276 @@ harness in `PrototypeCatalog` mode and listening on loopback HTTPS with the trus
 with both owners registered and proxy reads on. Every hop used real TLS. Two parts were synthetic:
 
 - The caller's `FEDERATION_ACCESS_TOKEN` came from a synthetic identity provider, with the `Federation.Reader` role.
+  The role granted `Patient` and `Observation`.
 - The gateway's shard credentials came from a synthetic credential source in place of the stock Azure provider. The
   native servers require no token, so **stock Azure credential acquisition was not exercised**.
+
+The launcher, `deploy/prototype/shards/start.py`, also loads the reference supplement,
+`test/fixtures/federation-oracle/seeds/reference/east.json` and `west.json`, next to the collision corpus. The runs in
+[Follow included and chained results](#follow-included-and-chained-results) need it.
 
 The opt-in integration test
 [NativePrototypeNameWalkthroughTests](../../test/Ignixa.Federation.Tests.Integration/Search/NativePrototypeNameWalkthroughTests.cs)
 uses the same native owners, the gateway's real TLS route to them and synthetic shard credentials, but it hosts the
 gateway in memory, with no TLS between caller and gateway, and does not run the sample. Earlier runs of the same
 gateway against synthetic HTTPS owners also saw an anonymous search get 401, a caller without a granted role get 403,
-and the Patient-only profile refuse forward include, reverse include and chaining with 400. None of this is a
+and the Patient-only profile refuse forward include, reverse include and chaining with 400. That was before the
+reference paths were certified: with the reference supplement loaded, the stock profile now admits two of them (see
+[Follow included and chained results](#follow-included-and-chained-results)). None of this is a
 production deployment: a real one needs real caller authentication and working shard credentials; see
 [Operate a gateway](../site/operator.md).
+
+## Follow included and chained results
+
+Searching by name needs no reference between resources. Two searches do: asking for the Observations that point at the
+matching patients, and asking for Observations whose subject is a matching patient. The stock profile admits exactly
+these two reference paths, and only for `Observation.subject` pointing at a `Patient`. (The
+[sample README](../../samples/Ignixa.Federation.SampleClient/README.md) also lists single-value Observation `_id` and
+`code` search under the same witness condition; this guide does not cover it.) This section shows each path, then
+what it cannot do. For the support rules, see [Search support](../site/status.md).
+
+### What you need
+
+- Everything in "Walk the collision on the prototype catalog".
+- The reference supplement loaded into both owners, in addition to the collision corpus:
+  `test/fixtures/federation-oracle/seeds/reference/east.json` and `west.json`. The
+  [prototype shards script](../../deploy/prototype/shards/README.md) loads it for you. The profile admits these two
+  paths only when live witnesses on every owner prove the owner's own-base absolute lookup form, and that needs the
+  supplement's witness rows within the first 64 Patients and 64 Observations of each owner. Without a complete
+  witness set, both searches get 400, as they did before.
+- Per the sample README, once a complete witness set is found, a failed probe, an unplannable view, a truncated
+  inventory or a budget overrun during verification leaves the host cold (not ready). This is documented; it was not
+  observed here.
+- A caller whose app role grants `Observation` as well as `Patient`. The observed caller had both.
+
+The runs below used the setup in [How the observed runs were set up](#how-the-observed-runs-were-set-up). That means
+the stock gateway in `PrototypeCatalog` mode, the unmodified sample, a synthetic identity provider and synthetic
+shard credentials. **Stock Azure credential acquisition was not exercised.** As before, the bases are placeholders:
+the east owner base was `https://localhost:<east-port>/tenant/1/`, the west one `https://localhost:<west-port>/`,
+and the shard aliases are specific to that run.
+
+### Search with reverse includes
+
+Ask for the patients named Orchid and every Observation that points at them. The searched type, `Patient`, gives the
+matches. The Observations that `_revinclude` pulls in are the includes. Use `_count` of 3 or less; see
+[Limits](#limits):
+
+```powershell
+dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param name=Orchid --param _revinclude=Observation:subject --param _count=3 --max-pages 10 --read alternate
+```
+
+This is an observed run, not a copy of your output. It exited 0:
+
+```text
+page 1: matches=2 includes=6 outcomes=0
+match  <east owner base>Patient/dup  (shard=k7q2)
+match  <west owner base>Patient/dup  (shard=p5w8)
+include  <east owner base>Observation/obs-dup  (shard=k7q2)
+include  <east owner base>Observation/ref-dup-own  (shard=k7q2)
+include  <east owner base>Observation/ref-dup-west  (shard=k7q2)
+include  <west owner base>Observation/obs-dup  (shard=p5w8)
+include  <west owner base>Observation/obs-dup-xref  (shard=p5w8)
+include  <west owner base>Observation/ref-dup-own  (shard=p5w8)
+summary: pages=1 matches=2 includes=6 outcomes=0
+Patient/dup read via alternate from <federation base>shards/k7q2/Patient/dup
+```
+
+What this output shows:
+
+- One page with the two `Patient/dup` matches, one per owner, and six includes. Each include has its own owner URL
+  and shard alias. The sample prints `include` only for an entry whose `search.mode` is `include`.
+- Two includes share the id `Observation/obs-dup`, one per owner. Only the owner URL tells them apart.
+- The read line is for the first match. The CLI never reads an include.
+
+What it does not show. A separate wire check, outside the CLI, fetched the page and every entry in the observed run:
+
+- The page returned 200 with no `next` link and 8 entries: 2 with `search.mode` `match` (east's `Patient/dup` with
+  given name Eli, west's with Gus) and 6 with `include`. Each carried the `source-shard` extension alias that the
+  sample printed, and an `alternate` link, `<federation base>shards/<alias>/<Type>/<id>`. The sample can't tell a
+  `match` entry from one with no mode, because it prints an absent mode as `match`.
+- The two `Observation/obs-dup` entries are different resources. The sample prints neither their bodies nor
+  `Observation.subject`. The `subject.reference` values were:
+
+  | Include | Its `subject.reference` |
+  | --- | --- |
+  | east `obs-dup` | relative `Patient/dup`: east's patient, Eli |
+  | east `ref-dup-own` | east's absolute `Patient/dup` |
+  | east `ref-dup-west` | west's absolute `Patient/dup`: Gus |
+  | west `obs-dup` | relative `Patient/dup`: west's patient, Gus |
+  | west `obs-dup-xref` | east's absolute `Patient/dup`: Eli |
+  | west `ref-dup-own` | west's absolute `Patient/dup` |
+
+- Every one of the 8 entries was read twice: directly at its `fullUrl`, and through its `alternate` link. All 16
+  reads returned 200. Each alternate read returned the same bytes as the direct read, with `Content-Location`
+  naming the owner `fullUrl`.
+- None of the corpus's per-owner Cedar controls (`Patient/east-only`, `Patient/west-only`), and no other supplement
+  Patient or its Observations, appeared.
+
+What that means for your client:
+
+- An include can live on a different owner from the patient it references. Here, east's `ref-dup-west` points at
+  west's patient, and west's `obs-dup-xref` points at east's.
+- A searchset Bundle does not nest includes under a match. Key each entry by its `fullUrl`, and resolve each include's
+  `subject` to a match yourself. A relative reference is relative to the include's own owner, so east's `obs-dup`
+  and west's `obs-dup` both say `Patient/dup` and mean different patients.
+- Do not count includes as hits.
+
+### Follow one link
+
+The CLI reads only the first match, never an include. In code, `SearchResultSet.Includes` and `SearchPage.Includes`
+hold the include entries. `ReadViaFederationAsync(entry)` reads a match or an include through its `Alternate` link with
+the federation credential. `ReadDirectAsync(entry)` reads it from its `fullUrl` on an allowed owner, with that owner's
+credential; see
+[FederationClient.cs](../../samples/Ignixa.Federation.SampleClient/FederationClient.cs). An include may live on a
+different owner than its match. If that owner's base is not in `--direct-shard`, `ReadDirectAsync` rejects the entry
+with `LinkRejectedException` before it sends anything. Without that owner's credential, the request goes out
+unauthenticated. If the owner requires a credential, it can refuse, and the refusal surfaces as an HTTP error. Treat
+the alternate link as opaque: don't build `shards/<alias>/...` yourself, follow the link the entry carries. See
+[Read a match](../site/client-reads.md) for both routes and their credentials.
+
+### Search through a forward chain
+
+Ask for the Observations whose subject is a patient named Orchid:
+
+```powershell
+dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Observation --param subject:Patient.name=Orchid --max-pages 10 --read alternate
+```
+
+Observed output, exit 0:
+
+```text
+page 1: matches=6 includes=0 outcomes=0
+match  <east owner base>Observation/obs-dup  (shard=k7q2)
+match  <east owner base>Observation/ref-dup-own  (shard=k7q2)
+match  <east owner base>Observation/ref-dup-west  (shard=k7q2)
+match  <west owner base>Observation/obs-dup  (shard=p5w8)
+match  <west owner base>Observation/obs-dup-xref  (shard=p5w8)
+match  <west owner base>Observation/ref-dup-own  (shard=p5w8)
+summary: pages=1 matches=6 includes=0 outcomes=0
+Observation/obs-dup read via alternate from <federation base>shards/k7q2/Observation/obs-dup
+```
+
+These are the same six Observations as the reverse include, now as matches. The gateway first finds the witnesses, the
+Patients named Orchid on every owner (two here). It then asks each owner for Observations whose subject is any witness
+by its absolute URL. That is why east's `ref-dup-west` and west's `obs-dup-xref`, which point across owners, are found.
+It is one distributed hop and no more.
+
+The wire check in the observed run found one page, 200, no `next` link, and the same six Observations as matches. All
+12 reads, direct and alternate, returned 200 with identical bytes and `Content-Location` equal to the `fullUrl`.
+
+To see the owning server answer directly, read the first match from east. Set `SHARD_ACCESS_TOKEN` to east's
+credential, as in "Choose a read route and its credential":
+
+```powershell
+dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Observation --param subject:Patient.name=Orchid --max-pages 10 --read direct --direct-shard 'https://fhir-east.example.org/'
+```
+
+The observed run printed the same six matches and summary, exited 0, and ended with
+`Observation/obs-dup read via direct from <east owner base>Observation/obs-dup`. The same caveat applies: the native
+owners needed no token, so that run used a placeholder `SHARD_ACCESS_TOKEN` and did not test per-owner credentials.
+
+### Limits
+
+Three of these limits were observed: the `_revinclude` cap at `_count=4` (with the 200 at `_count=3`), the `_include`
+400 and the `_has` 400. The rest come from [Search support](../site/status.md) and the
+[sample README](../../samples/Ignixa.Federation.SampleClient/README.md), and were not observed here: the chain cap of
+3 witnesses, that the `_include` and `_has` refusals come before any owner is searched, the refusal of token OR lists
+such as `_id=a,b` on this corpus, what a token-certified deployment does instead, and the combination limits.
+
+- **At most 3 matches or witnesses.** Each owner is sent one list that holds the page's matches (for `_revinclude`) or
+  the witnesses (for the chain) from all owners, at most 3. A `_revinclude` page with more than 3 matches in total, or
+  a chain with more than 3 witnesses, gets 400 `too-costly`. Use `_count` of 3 or less with `_revinclude`. This probe
+  has no name filter, and the corpus holds more than 3 Patients:
+
+  ```powershell
+  dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param _revinclude=Observation:subject --param _count=4 --read none
+  ```
+
+  Observed, exit 4:
+
+  ```text
+  error: The request failed with HTTP 400 (BadRequest).
+    issue error/too-costly: The search needs more backend work than one request may use.
+  ```
+
+  The same command with `--param _count=3 --max-pages 1` exited 0. It printed `page 1: matches=3 includes=6
+  outcomes=0`, a `stopped after 1 page(s): more pages are available (not fetched).` line, and
+  `summary: pages=1 matches=3 includes=6 outcomes=0`. That unfiltered page includes control Patients, which is fine
+  here because it is not the Orchid walkthrough.
+- **`_include`, `_has` and token OR lists are refused on this corpus.** Include fetches and the `_has` reverse step
+  send generated `_id` OR lists, so the stock prototype admits `_include=Observation:subject:Patient`, the distributed
+  `_has` and token OR lists of up to 3 values only when every owner also certifies token-list arity, from witness rows
+  [Search support](../site/status.md) lists. The committed seeds this guide's native run used do not hold them (four
+  Patients per owner, and one code on every Observation). The observed refusals below predate that certification; an
+  offline test of the same seeds predicts they stay refused, with 400 `not-supported` before any owner is searched, as
+  do token OR lists such as `_id=a,b`, but that is a prediction, not a native observation. On a deployment whose owners certify token arity, a token list
+  of more than 3 values gets 400 `too-costly` before any owner call, an include fetch for more than 3 targets on one
+  owner is sent as consecutive lists of at most 3, and a `_has` whose generated id list for some owner would hold more
+  than 3 ids gets 400 `too-costly` after its source-side sub-queries have run (they are charged to the request's
+  existing call, byte and time budget) and before any primary request. None of that certified behaviour was observed
+  here. Observed on this corpus, each with exit 4:
+
+  ```powershell
+  dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Observation --param _include=Observation:subject:Patient --read none
+  ```
+
+  ```text
+  error: The request failed with HTTP 400 (BadRequest).
+    issue error/not-supported: Search parameter 0 is not supported: the include is not supported on every shard.
+  ```
+
+  ```powershell
+  dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Patient --param _has:Observation:subject:code=oracle-code --read none
+  ```
+
+  ```text
+  error: The request failed with HTTP 400 (BadRequest).
+    issue error/not-supported: Search parameter 0 is not supported: the chain is not supported; one certified reference hop is the limit.
+  ```
+- **No combinations.** Neither path combines with a count-only search (`_summary=count` or `_count=0`), a paged total
+  (`_total`) or a `_sort`. `_revinclude` does not combine with any chain; the forward chain does not combine with
+  another chain or with an include.
+- **Grants for both types.** Per [Search support](../site/status.md), a denied include type is omitted with a generic
+  outcome, and the chain needs read grants for both types. This was not observed with a missing grant; the
+  documentation states it.
+
+The opt-in integration test
+[NativePrototypeReferencePathTests](../../test/Ignixa.Federation.Tests.Integration/Search/NativePrototypeReferencePathTests.cs)
+runs both paths through the stock catalog host against two native owners loaded with the collision corpus and the
+reference supplement. It is skipped unless `FED_NATIVE_EAST_BASE` and `FED_NATIVE_WEST_BASE` are set. This guide's
+runs used the sample CLI instead. Neither is a certification of a deployment. For the sample's own options and exit
+codes, see its [README](../../samples/Ignixa.Federation.SampleClient/README.md).
 
 ## Check the collision with the acceptance driver
 
 [collision_walkthrough.py](client-acceptance/collision_walkthrough.py) is a small read-only driver. It builds the
-[.NET sample](../site/sample-client.md), runs it three times for the oracle case from "What counts as success?", and
-judges the sample's printed output:
+[.NET sample](../site/sample-client.md), runs it five times for the oracle case from "What counts as success?" and the
+two reference paths from "Follow included and chained results", and judges the sample's printed output:
 
 | Run | Query | Required result |
 | --- | --- | --- |
 | `walk` | `Patient?name=Orchid&_count=1` | Exactly two matches, the first shard base plus `Patient/dup` and the second shard base plus `Patient/dup`, then a read of the first match |
 | `given=Eli` | `Patient?name=Orchid&given=Eli&_count=1` | Exactly one match, the first shard base plus `Patient/dup`, then a read of that URL |
 | `given=Gus` | `Patient?name=Orchid&given=Gus&_count=1` | Exactly one match, the second shard base plus `Patient/dup`, then a read of that URL |
+| `revinclude` | `Patient?name=Orchid&_revinclude=Observation:subject&_count=3` | Exactly two matches (each shard base plus `Patient/dup`) and exactly six includes (first base plus `Observation/obs-dup`, `Observation/ref-dup-own`, `Observation/ref-dup-west`; second base plus `Observation/obs-dup`, `Observation/obs-dup-xref`, `Observation/ref-dup-own`), then a read of the first match |
+| `chain` | `Observation?subject:Patient.name=Orchid` | Exactly those six Observation URLs as matches and no includes, then a read of the first match |
 
 The sample cannot print a given name, so the two filtered runs bind each given name to its owner through the server's
-filter, and each owner's match is read. The alternate read is the default. The driver does not load fixtures,
-provision services, or read, set or print credentials.
+filter, and each owner's match is read. The alternate read is the default. The two reference runs need the reference
+supplement loaded in both owners. The driver does not load fixtures, provision services, or read, set or print
+credentials.
 
 ### Observed results
 
-- Against the native setup in [How the observed runs were set up](#how-the-observed-runs-were-set-up), the driver
-  printed `verdict: PASS` and exited 0 with `--read alternate`, and again with `--read direct`.
+- Against the native setup in [How the observed runs were set up](#how-the-observed-runs-were-set-up), the five-run
+  driver printed `verdict: PASS` and exited 0 with `--read alternate`, and again with `--read direct`. The direct run
+  used a placeholder `SHARD_ACCESS_TOKEN`: the native owners need no token, so per-owner credentials were not tested.
+  In both modes the `revinclude` run printed `summary: pages=1 matches=2 includes=6 outcomes=0` and read the first
+  `Patient/dup`. The `chain` run printed `summary: pages=1 matches=6 includes=0 outcomes=0` and read
+  `Observation/obs-dup` from the first owner, through the federation's alternate route or directly from its `fullUrl`.
 - With the two `--shard-base` values swapped, it printed `verdict: FAIL` and exited 1, listing the missing and
-  unexpected match URLs of the `given=Eli` and `given=Gus` runs.
+  unexpected match URLs of the `given=Eli` and `given=Gus` runs. For `revinclude` and `chain`, it also listed the
+  owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner.
 - Against a host with no search configured, the sample gets HTTP 503 with the message "Search is not configured on
   this host." and exits 4. The driver prints `verdict: FAIL` and exits 1.
 - Against a gateway whose owners are not admitted for `name`, the search is refused with HTTP 400 `not-supported`
@@ -213,6 +457,10 @@ environment.
   [harness contract](../../test/fixtures/federation-oracle/README.md#harness-contract) describes: ids preserved, and
   the reserved `https://fhir-{east,west}.example.org/` bases replaced with the real shard bases. This guide does not
   script the writes.
+- For the `revinclude` and `chain` runs, also load the reference supplement,
+  `test/fixtures/federation-oracle/seeds/reference/east.json` and `west.json`, the same way. The
+  [prototype shards script](../../deploy/prototype/shards/README.md) loads both sets. The caller's role must grant
+  `Observation` as well as `Patient`.
 - Register both shards in the federation with distinct aliases, and turn proxy reads on for the alternate read.
 - Reach the federation over trusted HTTPS. The sample accepts only absolute `https` bases.
 
@@ -226,7 +474,8 @@ $env:SHARD_ACCESS_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureS
 ```
 
 The driver's `--read direct` sends the one `SHARD_ACCESS_TOKEN` to both owners: the `walk` run lists both shards and
-reads whichever holds the first match, and each `given=` run lists and reads only its own owner. Use `direct` only
+reads whichever holds the first match, each `given=` run lists and reads only its own owner, and the `revinclude`
+and `chain` runs list both shards, like `walk`, and read whichever holds the first match. Use `direct` only
 when one credential is safe and intended for either owner, or when neither owner requires one. When the owners need
 separate credentials, run the driver with `--read alternate` (the gateway reads with its own identity) and use the
 per-owner direct commands in "Choose a read route and its credential" above. A well-scoped `FEDERATION_ACCESS_TOKEN`
@@ -253,7 +502,7 @@ python -B docs/guides/client-acceptance/collision_walkthrough.py `
 |---|---|
 | `--base <url>` | The federation base URL, in the plain form described below the table. |
 | `--shard-base <url>` | A shard base URL, in the same plain form; give it twice: first the owner of Orchid Eli, then the owner of Orchid Gus. |
-| `--read alternate\|direct` | Default `alternate`. `direct` passes the shard bases to the sample as `--direct-shard` (both for `walk`, the run's own owner for each `given=` run) and sends the one `SHARD_ACCESS_TOKEN` to both owners, so use it only with a credential intended for both (see "Prepare the fixture and credentials" above). |
+| `--read alternate\|direct` | Default `alternate`. `direct` passes the shard bases to the sample as `--direct-shard` (both for `walk`, `revinclude` and `chain`, the run's own owner for each `given=` run) and sends the one `SHARD_ACCESS_TOKEN` to both owners, so use it only with a credential intended for both (see "Prepare the fixture and credentials" above). |
 | `--max-pages N` | Page limit passed to the sample. Default 10, minimum 3. |
 | `--dotnet PATH` | The `dotnet` to use. Default `dotnet`. |
 
@@ -269,11 +518,11 @@ without an embedded IPv4 part); a name made only of decimal or `0x` hex labels i
 spaces or non-ASCII characters. Any other spelling, such as `https://fed.example/gateway/../fhir/`, is a usage error
 (exit 2) before anything is built.
 
-The driver builds the sample in Release, then runs the three sample commands from the table above, the equivalent of
+The driver builds the sample in Release, then runs the five sample commands from the table above, the equivalent of
 the commands in [Run and adapt the .NET sample](../site/sample-client.md). Before each run it prints a header such as
 `== walk: Patient?name=Orchid&_count=1 ==`, followed by the sample's own stdout and stderr. It then prints
 `verdict: PASS` or `verdict: FAIL`, with one `- <reason>` line per failed check; a reason from one of the runs starts
-with that run's label, such as `- given=Gus: …`, and a build failure has none. PASS needs all three runs to
+with that run's label, such as `- given=Gus: …`, and a build failure has none. PASS needs all five runs to
 pass. Exit code: 0 for PASS, 1 for FAIL, 2 for a usage error.
 
 The sample omits the access tokens it is given and resource bodies, but anything the server supplied can appear in its
@@ -283,23 +532,28 @@ Review it before sharing.
 
 ### What the driver checks
 
-For each of the three runs:
+For each of the five runs:
 
 - The sample exits 0, and every output line matches the sample's line grammar.
 - Each page header agrees with the lines under it, and no page has more than one match (an empty trailing page is
-  allowed).
-- The run terminates: no `stopped after` line within `--max-pages`.
-- No page carries an include or outcome line, and the summary agrees with the pages: matches=2 for `walk` and 1 for
-  each `given=` run, includes=0 and outcomes=0.
-- The matches are exactly the expected owner URLs from the run table, with no repeat across pages. These are the URLs
-  as the sample prints them: reduced to scheme, authority and path, and normalised by .NET's `Uri`. They are not the
+  allowed). The `revinclude` run is the exception: a page may have up to 3 matches. The `chain` run's six matches
+  are checked as an exact set instead.
+- The run terminates: no `stopped after` line, and no more pages than `--max-pages`.
+- Include lines appear only in the `revinclude` run, and no run has an outcome line. The summary agrees with the
+  pages: matches=2 for `walk`, 1 for each `given=` run, 2 for `revinclude` and 6 for `chain`; includes=6 for
+  `revinclude` and 0 for every other run; outcomes=0.
+- The matches are exactly the expected owner URLs from the run table, with no repeat across pages. In `revinclude`,
+  the includes are exactly the six expected include URLs, also with no repeat, and each page's includes are exactly
+  those that reference that page's matches (a page's includes are computed from its own matches only). These are the
+  URLs as the sample prints them: reduced to scheme, authority and path, and normalised by .NET's `Uri`. They are not the
   raw Bundle `fullUrl` or the request sent on the wire.
-- Every match has a shard alias, and in `walk` the two aliases differ. Each `given=` run's match carries the alias that
-  `walk` printed for the same owner URL.
+- Every match and include has a shard alias, and in `walk` the two aliases differ. Each `given=` run's match, and each
+  `revinclude` and `chain` entry, carries the alias `walk` printed for its owner's `Patient/dup`.
 - Exactly one read line, in the requested mode. For `alternate`, the printed URL is the federation base plus
-  `shards/<alias>/Patient/dup` for the read match's alias. For `direct`, it is that match's printed URL. In `walk` the
-  read match is the first one; in each `given=` run it is the run's own owner URL. With `direct`, the two filtered
-  runs read both owners' `Patient/dup` from the owners themselves. With `alternate`, they read through the two
+  `shards/<alias>/<Type>/<id>` for the read match's alias, with `Patient/dup` in the Patient runs and the first
+  match's `Observation/<id>` in `chain`. For `direct`, it is that match's printed URL. In `walk`, `revinclude` and
+  `chain` the read match is the first one; in each `given=` run it is the run's own owner URL. With `direct`, the two
+  filtered runs read both owners' `Patient/dup` from the owners themselves. With `alternate`, they read through the two
   distinct aliases the gateway attached to the owners' matches; the sample's output cannot show which server served
   each body.
 
@@ -308,8 +562,13 @@ For each of the three runs:
 - Resource bodies. "What counts as success?" requires the east `Patient/dup` to carry the given name `Eli` and the
   west one `Gus`. The sample prints no bodies on purpose, so the driver relies on the server's `given` filter to tie
   each name to its owner. Check the bodies on the wire, as the observed run did.
-- `search.mode`. The sample prints an entry with no `search.mode` as a match, so a missing mode passes.
-- Includes, chains and the other oracle cases.
+- The `search.mode` of a match. The sample prints an absent mode as `match`, so a missing mode passes. An `include`
+  line does mean `search.mode` `include`.
+- The `Observation.subject` references of the includes and matches. The sample prints none.
+- Reads of includes. The CLI never reads one.
+- The `_include`, `_has` and token-list refusals of this corpus, what a token-certified deployment admits instead,
+  and the `too-costly` caps.
+- The other oracle cases.
 - HTTP details beyond what the sample reports.
 
 ### Test the driver

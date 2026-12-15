@@ -27,8 +27,18 @@ namespace Ignixa.Federation.Core.Execution.Includes;
 /// current version. Shard faults, contract violations and budget exhaustion fail the call; they are never outcomes.
 /// </para>
 /// <para>
-/// Each reached group's entire <c>_id</c> list must fit one initial request. The host checks the final GET request-target
-/// or POST body, including the clamped page size, before the resolver sends it.
+/// A group's <c>_id</c> list is a token OR list, so it is held to its owner's
+/// <see cref="SearchCertification.MaxTokenAlternatives"/> as the hop recorded it (<see cref="ReferenceHop.MaxTokenAlternatives"/>):
+/// a group of more ids is fetched as consecutive lists of at most that many, in discovery order (design spec §7.6). The
+/// ids are distinct and <c>_id</c> matches by identity, so the lists select disjoint resources: fully drained, they hold
+/// exactly the resources one list would. They are emitted in list order and then each backend's order, which need not be
+/// the order one unsplit search returns, so under overflow the retained includes are the first in that order. Each list is
+/// its own initial request with its own <c>next</c> chain, followed to its end before the next list is sent. No federation
+/// continuation carries include state (includes are recomputed for every page), so splitting needs no cursor change.
+/// </para>
+/// <para>
+/// Each reached list must fit one initial request. The host checks the final GET request-target or POST body, including
+/// the clamped page size, before the resolver sends it.
 /// </para>
 /// <para>The resolver is stateless between calls and safe to share.</para>
 /// </remarks>
@@ -238,6 +248,11 @@ public sealed class ForwardIncludeResolver
                         groups.Add(group);
                     }
 
+                    if (hop.MaxTokenAlternatives.TryGetValue(target.Shard, out int bound))
+                    {
+                        group.Bound(bound);
+                    }
+
                     group.Add(target.Id);
                 }
             }
@@ -247,8 +262,8 @@ public sealed class ForwardIncludeResolver
     }
 
     /// <summary>
-    /// Fetches one group's targets into <paramref name="includes"/>, following <c>next</c> until the backend is exhausted or
-    /// a distinct resource beyond the limit proves overflow.
+    /// Fetches one group's targets into <paramref name="includes"/>, list by list, each following <c>next</c> until the
+    /// backend is exhausted or a distinct resource beyond the limit proves overflow; no later list is measured or sent then.
     /// </summary>
     /// <returns><see langword="true"/> when the page's includes overflowed.</returns>
     private async Task<bool> FetchAsync(
@@ -261,17 +276,40 @@ public sealed class ForwardIncludeResolver
         ShardDescriptor descriptor = _registry.TryGetById(group.Shard, out ShardDescriptor? found)
             ? found
             : throw new UnreachableException("The classifier routes only to registered shards.");
+        foreach (ResourceId[] list in group.Lists())
+        {
+            if (await FetchListAsync(group, descriptor, list, includes, emitted, scheduler, cancellationToken))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Fetches one <c>_id</c> list of a group into <paramref name="includes"/>.</summary>
+    /// <returns><see langword="true"/> when the page's includes overflowed.</returns>
+    private async Task<bool> FetchListAsync(
+        TargetGroup group,
+        ShardDescriptor descriptor,
+        ResourceId[] list,
+        List<ShardEntry> includes,
+        HashSet<(ResourceKey, string?)> emitted,
+        FetchScheduler scheduler,
+        CancellationToken cancellationToken)
+    {
         ShardSearchMethod method = descriptor.Profile.SupportsPostSearch ? ShardSearchMethod.PostSearch : ShardSearchMethod.Get;
         var template = new ShardSearchRequest(
             group.Shard,
             group.Type,
-            [new ParameterOccurrence("_id", group.IdValue)],
-            group.Count,
+            [new ParameterOccurrence("_id", string.Join(',', list))],
+            list.Length,
             method);
         var stream = new ShardStream(template, descriptor);
+        var requested = new HashSet<ResourceId>(list);
 
         // One more than the free slots, so a full answer can prove overflow; long, because the limit may be int.MaxValue.
-        int wanted = (int)Math.Min(group.Count, (long)_maxIncludesPerPage - includes.Count + 1);
+        int wanted = (int)Math.Min(list.Length, (long)_maxIncludesPerPage - includes.Count + 1);
         ShardSearchRequest first = stream.FirstPage(wanted);
         cancellationToken.ThrowIfCancellationRequested();
         if (!_fits(first))
@@ -291,7 +329,7 @@ public sealed class ForwardIncludeResolver
             // Validate the whole page before acting on any of it, so a bad row after the overflow witness still fails. A row
             // for a match was never requested, so it fails here too.
             stream.Validate(page, redeemed);
-            if (!page.Entries.All(entry => group.Requested(entry.Key.Id)))
+            if (!page.Entries.All(entry => requested.Contains(entry.Key.Id)))
             {
                 throw new ShardFailureException(group.Shard, ShardFailureReason.ContractViolation, null);
             }
@@ -322,20 +360,16 @@ public sealed class ForwardIncludeResolver
         }
     }
 
-    /// <summary>The distinct targets of one shard and type, in first-discovery order.</summary>
+    /// <summary>The distinct targets of one shard and type, in first-discovery order, and the owner's token bound.</summary>
     private sealed class TargetGroup(ShardId shard, ResourceType type)
     {
         private readonly List<ResourceId> _ids = [];
         private readonly HashSet<ResourceId> _requested = [];
+        private int? _bound;
 
         public ShardId Shard { get; } = shard;
 
         public ResourceType Type { get; } = type;
-
-        public int Count => _ids.Count;
-
-        /// <summary>Gets the <c>_id</c> value that asks for every target, in discovery order.</summary>
-        public string IdValue => string.Join(',', _ids);
 
         public void Add(ResourceId id)
         {
@@ -345,6 +379,10 @@ public sealed class ForwardIncludeResolver
             }
         }
 
-        public bool Requested(ResourceId id) => _requested.Contains(id);
+        /// <summary>Records a token bound the owner certified; every hop records the same view's bound, and the smallest holds.</summary>
+        public void Bound(int bound) => _bound = _bound is { } current ? Math.Min(current, bound) : bound;
+
+        /// <summary>Gets the targets as consecutive <c>_id</c> lists of at most the bound, in discovery order; one list without a bound.</summary>
+        public IEnumerable<ResourceId[]> Lists() => _ids.Chunk(_bound ?? _ids.Count);
     }
 }

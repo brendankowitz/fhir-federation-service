@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
 
@@ -62,6 +63,44 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
                 };
             }
         });
+
+    /// <summary>
+    /// Starts a configured host and waits for it to be ready. A witnessed admission makes about a hundred owner exchanges, so
+    /// under a loaded parallel suite it can outlast the host's default readiness wait; this waits up to 90 seconds, for
+    /// readiness only.
+    /// </summary>
+    /// <param name="logs">When given, captures the host's log entries.</param>
+    public async Task<SearchHost> StartAdmittedAsync(CapturedLogs? logs = null)
+    {
+        SearchHost? host = Start(setup =>
+        {
+            if (logs is not null)
+            {
+                setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs);
+            }
+        });
+        try
+        {
+            using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            guard.CancelAfter(TimeSpan.FromSeconds(90));
+            while (true)
+            {
+                using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), guard.Token);
+                if (ready.IsSuccessStatusCode)
+                {
+                    SearchHost admitted = host;
+                    host = null;
+                    return admitted;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(20), guard.Token);
+            }
+        }
+        finally
+        {
+            host?.Dispose();
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {

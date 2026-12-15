@@ -3,6 +3,8 @@ using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
@@ -129,7 +131,10 @@ public static class ShardCapabilityRefreshExtensions
                 provider.GetRequiredService<ShardRegistry>(),
                 (shard, cancellationToken) => Fetch(clientForShard, shard, cancellationToken),
                 provider.GetService<TimeProvider>() ?? TimeProvider.System,
-                provider.GetRequiredService<IFederationSearchSpecification>());
+                provider.GetRequiredService<IFederationSearchSpecification>())
+            {
+                AdmissionLog = provider.GetService<ILoggerFactory>()?.CreateLogger(typeof(PrototypeBackendCatalog).FullName!) ?? NullLogger.Instance,
+            };
         });
         services.AddHostedService<ShardCapabilityRefreshWorker>();
         services.AddHealthChecks().AddCheck<ShardCapabilityHealthCheck>("shard-capabilities", tags: ["ready"]);

@@ -24,7 +24,9 @@ internal static class ForwardChainPrimary
     /// <param name="primary">The request, which keeps the plan's page size; <see langword="null"/> on refusal.</param>
     /// <param name="refusal">
     /// Why the request was not built: <see cref="ForwardChainRefusalReason.UnspellableReference"/> with the first chain
-    /// whose keys the shard cannot spell, or <see cref="ForwardChainRefusalReason.RequestTooLarge"/> with ordinal -1.
+    /// whose keys the shard cannot spell, or <see cref="ForwardChainRefusalReason.RequestTooLarge"/> with ordinal -1 when a
+    /// chain's list has more alternatives than the shard's <see cref="ReferencePathCertification.MaxReferenceAlternatives"/>
+    /// or the request does not fit.
     /// </param>
     /// <returns><see langword="false"/> on refusal.</returns>
     public static bool TryBuild(
@@ -44,6 +46,13 @@ internal static class ForwardChainPrimary
             if (!ReferenceOrList.TryRender(witnesses[ordinal], shard.Id, plan.Registry, certified.OwnSideForms, certified.ForeignForms, out string? orList))
             {
                 refusal = (ForwardChainRefusalReason.UnspellableReference, ordinal);
+                return false;
+            }
+
+            // A list longer than the shard proved it honours arm by arm is too costly, like a request that does not fit.
+            if (!certified.AdmitsAlternatives(orList))
+            {
+                refusal = (ForwardChainRefusalReason.RequestTooLarge, -1);
                 return false;
             }
 

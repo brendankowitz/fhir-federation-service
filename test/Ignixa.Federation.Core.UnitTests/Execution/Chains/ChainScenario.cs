@@ -6,6 +6,7 @@ using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Search;
 using Ignixa.Federation.Core.UnitTests.Shards;
+using Ignixa.Specification.ValueSets.Normative;
 
 namespace Ignixa.Federation.Core.UnitTests.Execution.Chains;
 
@@ -41,6 +42,7 @@ internal static class ChainScenario
         "Observation?code=a%7Cb&@Observation.subject:Patient&@Observation.subject:Patient",
         "Observation?code=abc&@Observation.subject:Patient&code=abc",
         "Observation?code=a%20b&@Observation.subject:Patient",
+        "Observation?code=a%2Cb%2Cc&@Observation.subject:Patient",
     ];
 
     public static IReadOnlySet<ResourceType> AllReadable { get; } = new HashSet<ResourceType> { Patient, Observation, Practitioner };
@@ -83,17 +85,27 @@ internal static class ChainScenario
         return new SearchPlanner(Capabilities(registry), chains, new LimitOptions());
     }
 
-    /// <summary>Gets the scenario's capabilities; <paramref name="westOwnSide"/> replaces west's own-side forms.</summary>
-    public static SearchCapabilities Capabilities(ShardRegistry registry, ReferenceSearchForms westOwnSide = ReferenceSearchForms.CanonicalAbsolute) => new(
+    /// <summary>
+    /// Gets the scenario's capabilities; <paramref name="westOwnSide"/> replaces west's own-side forms, and every certificate
+    /// bounds its reference lists to <paramref name="maxAlternatives"/> alternatives (unbounded when null).
+    /// </summary>
+    public static SearchCapabilities Capabilities(
+        ShardRegistry registry,
+        ReferenceSearchForms westOwnSide = ReferenceSearchForms.CanonicalAbsolute,
+        int? maxAlternatives = null,
+        int? maxTokenAlternatives = null,
+        bool tokenOr = true) => new(
         registry,
         registry.Shards.Select(s => new ShardSearchCapability(
             s.Id,
             TestSearch.AllResources,
             TestSearch.Certification(
+                or: tokenOr ? null : [.. TestSearch.AllTypes.Where(type => type != SearchParamType.Token)],
+                maxTokenAlternatives: maxTokenAlternatives,
                 paths:
                 [
-                    Forward(TestSearch.ObservationSubjectPatient, registry, s.Id, westOwnSide),
-                    Forward(TestSearch.ObservationPerformerPractitioner, registry, s.Id, westOwnSide),
+                    Forward(TestSearch.ObservationSubjectPatient, registry, s.Id, westOwnSide, maxAlternatives),
+                    Forward(TestSearch.ObservationPerformerPractitioner, registry, s.Id, westOwnSide, maxAlternatives),
                 ]), "4.0.1")), TestSearch.R4Specification);
 
     public static QueryPlan Plan(ShardRegistry registry, string encoded, params string[] passthrough) =>
@@ -102,6 +114,13 @@ internal static class ChainScenario
     /// <summary>Plans <paramref name="encoded"/> with west certifying <paramref name="westOwnSide"/> for its own keys.</summary>
     public static QueryPlan Plan(ShardRegistry registry, ReferenceSearchForms westOwnSide, string encoded) =>
         TestSearch.PlanOk("Observation", encoded, new SearchPlanner(Capabilities(registry, westOwnSide), new ChainResolutionOptions(), new LimitOptions()));
+
+    /// <summary>Plans <paramref name="encoded"/> with every certificate bounding its reference lists to <paramref name="maxAlternatives"/> alternatives.</summary>
+    public static QueryPlan Plan(ShardRegistry registry, int maxAlternatives, string encoded) =>
+        TestSearch.PlanOk(
+            "Observation",
+            encoded,
+            new SearchPlanner(Capabilities(registry, maxAlternatives: maxAlternatives), new ChainResolutionOptions(), new LimitOptions()));
 
     public static ForwardChainResolver Resolver(
         IShardClient client,
@@ -143,7 +162,8 @@ internal static class ChainScenario
     public static Task<UnsortedPage> ExecuteAsync(this ForwardChainReady ready, IShardClient client, ShardRegistry registry, CancellationToken cancellationToken) =>
         new UnsortedPageExecutor(client, registry, 4).ExecuteAsync(ready.Streams, ready.PageSize, null, ready.RemainingFetchBudget, cancellationToken);
 
-    private static ReferencePathCertification Forward(ReferencePath path, ShardRegistry registry, ShardId queried, ReferenceSearchForms westOwnSide) =>
+    private static ReferencePathCertification Forward(
+        ReferencePath path, ShardRegistry registry, ShardId queried, ReferenceSearchForms westOwnSide, int? maxAlternatives) =>
         queried == East
             ? new(
                 path,
@@ -151,12 +171,16 @@ internal static class ChainScenario
                 ReferenceSearchForms.Relative,
                 ReferenceSearchForms.CanonicalAbsolute,
                 registry.Version,
-                Shapes)
+                Shapes,
+                null,
+                maxAlternatives)
             : new(
                 path,
                 ReferencePathOperations.NativeForward | ReferencePathOperations.DistributedForward | ReferencePathOperations.IncludeExtraction,
                 westOwnSide,
                 ReferenceSearchForms.CanonicalAbsolute | ReferenceSearchForms.LinkBaseAliases,
                 registry.Version,
-                Shapes);
+                Shapes,
+                null,
+                maxAlternatives);
 }

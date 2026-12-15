@@ -16,12 +16,16 @@ public sealed class SearchCertification
     private readonly FrozenDictionary<SearchParamType, FrozenSet<string>> _modifiers;
     private readonly FrozenDictionary<ReferencePath, ReferencePathCertification> _paths;
 
-    /// <summary>Initializes a new instance of the <see cref="SearchCertification"/> class.</summary>
+    /// <summary>Initializes a new instance of the <see cref="SearchCertification"/> class without a token alternatives bound.</summary>
     /// <param name="modifiers">The modifiers proven per parameter type, such as <c>exact</c> for string; <see cref="TypeModifier"/> for typed references.</param>
     /// <param name="andRepetition">The parameter types whose repetition (<c>a=1&amp;a=2</c>) the shard ANDs exactly.</param>
     /// <param name="orAlternatives">The parameter types whose alternatives (<c>a=1,2</c>) the shard ORs exactly.</param>
     /// <param name="exactCountShapes">The normalized query shapes, such as <c>Patient?gender=,&amp;name:exact</c>, the shard counts exactly.</param>
     /// <param name="referencePaths">The reference paths proven, at most one certification each.</param>
+    /// <remarks>
+    /// Kept so binaries built against this five-argument form keep working; it is the six-argument constructor with
+    /// <c>maxTokenAlternatives</c> <see langword="null"/>, token lists of any length.
+    /// </remarks>
     /// <exception cref="ArgumentException">A modifier or shape is blank or malformed, or a path is certified twice.</exception>
     public SearchCertification(
         IReadOnlyDictionary<SearchParamType, IReadOnlyCollection<string>> modifiers,
@@ -29,6 +33,33 @@ public sealed class SearchCertification
         IEnumerable<SearchParamType> orAlternatives,
         IEnumerable<string> exactCountShapes,
         IEnumerable<ReferencePathCertification> referencePaths)
+        : this(modifiers, andRepetition, orAlternatives, exactCountShapes, referencePaths, maxTokenAlternatives: null)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="SearchCertification"/> class.</summary>
+    /// <param name="modifiers">The modifiers proven per parameter type, such as <c>exact</c> for string; <see cref="TypeModifier"/> for typed references.</param>
+    /// <param name="andRepetition">The parameter types whose repetition (<c>a=1&amp;a=2</c>) the shard ANDs exactly.</param>
+    /// <param name="orAlternatives">The parameter types whose alternatives (<c>a=1,2</c>) the shard ORs exactly.</param>
+    /// <param name="exactCountShapes">The normalized query shapes, such as <c>Patient?gender=,&amp;name:exact</c>, the shard counts exactly.</param>
+    /// <param name="referencePaths">The reference paths proven, at most one certification each.</param>
+    /// <param name="maxTokenAlternatives">
+    /// The most OR alternatives one token list sent to this shard may carry (<c>code=a,b</c>, <c>_id=a,b</c>), whether a
+    /// caller wrote it or the federation generated it; <see langword="null"/> means the evidence covers token lists of any
+    /// length. Set it to the largest list the shard was proven to honour arm by arm. A caller's longer list, and a generated
+    /// reverse-chain or count <c>_id</c> list that is longer, is refused as too costly before it is sent, never split or
+    /// truncated; an include's <c>_id</c> fetch is split into lists of at most the bound (design spec §7.5, §7.6). Only allowed
+    /// when <paramref name="orAlternatives"/> includes <see cref="SearchParamType.Token"/>, and then positive.
+    /// </param>
+    /// <exception cref="ArgumentException">A modifier or shape is blank or malformed, a path is certified twice, or the token alternatives bound is not positive or token alternatives are not proven.</exception>
+    /// <remarks>Every argument is positional, so a call with fewer binds the five-argument constructor unambiguously.</remarks>
+    public SearchCertification(
+        IReadOnlyDictionary<SearchParamType, IReadOnlyCollection<string>> modifiers,
+        IEnumerable<SearchParamType> andRepetition,
+        IEnumerable<SearchParamType> orAlternatives,
+        IEnumerable<string> exactCountShapes,
+        IEnumerable<ReferencePathCertification> referencePaths,
+        int? maxTokenAlternatives)
     {
         ArgumentNullException.ThrowIfNull(modifiers);
         foreach (string modifier in modifiers.Values.SelectMany(m => m))
@@ -59,6 +90,12 @@ public sealed class SearchCertification
         }
 
         _paths = paths.ToFrozenDictionary();
+        if (maxTokenAlternatives is { } max && (max <= 0 || !OrAlternatives.Contains(SearchParamType.Token)))
+        {
+            throw new ArgumentException("A token alternatives bound is positive and certified only with token alternatives.", nameof(maxTokenAlternatives));
+        }
+
+        MaxTokenAlternatives = maxTokenAlternatives;
     }
 
     /// <summary>Gets the parameter types whose repetition is proven.</summary>
@@ -66,6 +103,12 @@ public sealed class SearchCertification
 
     /// <summary>Gets the parameter types whose alternatives are proven.</summary>
     public IReadOnlySet<SearchParamType> OrAlternatives { get; }
+
+    /// <summary>
+    /// Gets the most OR alternatives one token list sent to this shard may carry, or <see langword="null"/> when the evidence
+    /// covers token lists of any length.
+    /// </summary>
+    public int? MaxTokenAlternatives { get; }
 
     /// <summary>Gets the normalized query shapes counted exactly, compared ordinally.</summary>
     public IReadOnlySet<string> ExactCountShapes { get; }

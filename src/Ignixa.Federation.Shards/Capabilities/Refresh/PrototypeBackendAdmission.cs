@@ -6,8 +6,8 @@ using Ignixa.Federation.Core.Shards;
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
 /// <summary>
-/// What <see cref="PrototypeBackendCatalog.TryAdmitAsync"/> admitted: the narrow Patient search view and the one resource
-/// type a host may read, bound to the exact evidence the probes passed against.
+/// What <see cref="PrototypeBackendCatalog.TryAdmitAsync"/> admitted: the narrow search view and the resource types a host
+/// may read, bound to the exact evidence the probes passed against.
 /// </summary>
 /// <remarks>
 /// <para>Immutable. Admission is a local, opt-in prototype: the operator's choice of pinned profile attests the deployed
@@ -20,26 +20,35 @@ public sealed class PrototypeBackendAdmission
 {
     private readonly ShardCapabilityRefresher _refresher;
     private readonly ImmutableArray<(ShardId Shard, ShardCapabilityEvidence Evidence)> _admitted;
+    private readonly IReadOnlyDictionary<ShardId, ShardDescriptor>? _witnessPartners;
 
     internal PrototypeBackendAdmission(
         ShardCapabilityRefresher refresher,
         ImmutableArray<(ShardId Shard, ShardCapabilityEvidence Evidence)> admitted,
         SearchCapabilities searchCapabilities,
-        ImmutableArray<ResourceType> readableResourceTypes)
+        ImmutableArray<ResourceType> readableResourceTypes,
+        IReadOnlyDictionary<ShardId, ShardDescriptor>? witnessPartners)
     {
         _refresher = refresher;
         _admitted = admitted;
+        _witnessPartners = witnessPartners;
         SearchCapabilities = searchCapabilities;
         ReadableResourceTypes = readableResourceTypes;
     }
 
     /// <summary>
-    /// Gets the planner input: <c>Patient</c> alone, with only <c>_id</c>, <c>given</c> and <c>name</c>, and no includes or optional
-    /// search proofs. Its registry is the refresher's.
+    /// Gets the planner input. Always <c>Patient</c> with only <c>_id</c>, <c>given</c> and <c>name</c>. Only when live witnesses
+    /// certified it, also <c>Observation</c> with single-value <c>_id</c> and <c>code</c> and the <c>subject</c> reference
+    /// paths to <c>Patient</c> that it certifies (revinclude and the distributed forward chain) with OR alternatives on
+    /// reference parameters only; never a token OR list, include extraction, distributed reverse chain, exact count,
+    /// modifier or repetition. Its registry is the refresher's.
     /// </summary>
     public SearchCapabilities SearchCapabilities { get; }
 
-    /// <summary>Gets the resource types every shard advertised an unmodified <c>read</c> for: only <c>Patient</c>.</summary>
+    /// <summary>
+    /// Gets the resource types every shard advertised an unmodified <c>read</c> for and the admission covers: <c>Patient</c>,
+    /// and <c>Observation</c> only with the witnessed reference view.
+    /// </summary>
     public ImmutableArray<ResourceType> ReadableResourceTypes { get; }
 
     /// <summary>
@@ -71,12 +80,31 @@ public sealed class PrototypeBackendAdmission
     /// <remarks>
     /// Currency can change as soon as this returns: what holds is that no publication landed between the check and the
     /// action, not that the installed state stays current. <see cref="IsCurrent"/> remains a lock-free observation that
-    /// guarantees nothing about what follows it.
+    /// guarantees nothing about what follows it. When a witnessed reference view is declined, the shard whose evidence was
+    /// replaced is logged as a warning, by id and alias only, after the publication lock is released; when several were
+    /// replaced, the first by shard id, whatever the registry's order.
     /// </remarks>
     public bool TryCommitIfCurrent(Action install)
     {
         ArgumentNullException.ThrowIfNull(install);
-        return _refresher.TryCommitIfCurrent(IsCurrentIn, install);
+        if (_refresher.TryCommitIfCurrent(IsCurrentIn, install))
+        {
+            return true;
+        }
+
+        ShardCapabilitySnapshot now = _refresher.Current;
+        if (_witnessPartners is { } partners
+            && _admitted
+                .OrderBy(admitted => admitted.Shard.Value, StringComparer.Ordinal)
+                .FirstOrDefault(admitted => !ReferenceEquals(now.Shards[admitted.Shard].Evidence, admitted.Evidence)) is { Shard: { } stale })
+        {
+            PrototypeBackendCatalog.LogRefusal(
+                _refresher.AdmissionLog,
+                new ReferenceCertificationOutcome.Refused(
+                    ReferenceProbe.EvidenceReplaced, now.Descriptors.Single(d => d.Id == stale), partners.GetValueOrDefault(stale)));
+        }
+
+        return false;
     }
 
     private bool IsCurrentIn(ShardCapabilitySnapshot snapshot) =>
