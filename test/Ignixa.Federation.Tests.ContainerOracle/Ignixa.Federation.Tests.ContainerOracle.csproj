@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The container differential oracle: real Ignixa and Microsoft FHIR containers behind the stock gateway host.
+    Not in Ignixa.Federation.slnx, like the backend contracts: it needs Docker, and runs in .github/workflows/container-oracle.yml.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <RootNamespace>Ignixa.Federation.Tests.ContainerOracle</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="Testcontainers" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ignixa.Federation.Api\Ignixa.Federation.Api.csproj" />
+  </ItemGroup>
+
+  <!-- The offline oracle (seeds, resolver, admission, plan, comparator) is tested in the integration project; linked here unchanged. -->
+  <ItemGroup>
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\ExpectedAdmission.cs" Link="Oracle\ExpectedAdmission.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleCasePlan.cs" Link="Oracle\OracleCasePlan.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleFixtures.cs" Link="Oracle\OracleFixtures.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OraclePageComparator.cs" Link="Oracle\OraclePageComparator.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleSeeds.cs" Link="Oracle\OracleSeeds.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\SeedResolver.cs" Link="Oracle\SeedResolver.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Authentication\SyntheticIdentityProvider.cs" Link="Gateway\SyntheticIdentityProvider.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Authentication\SyntheticTokenRequest.cs" Link="Gateway\SyntheticTokenRequest.cs" />
+    <Compile Include="..\Ignixa.Federation.Shards.UnitTests\Http\SyntheticCredentials.cs" Link="Gateway\SyntheticCredentials.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.BackendContracts\BackendEvidenceException.cs" Link="Containers\BackendEvidenceException.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.BackendContracts\FhirSqlContainers.cs" Link="Containers\FhirSqlContainers.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.BackendContracts\MicrosoftFhirServerImage.cs" Link="Containers\MicrosoftFhirServerImage.cs" />
+  </ItemGroup>
+
+</Project>

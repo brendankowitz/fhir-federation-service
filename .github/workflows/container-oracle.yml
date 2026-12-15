@@ -1,0 +1,66 @@
+name: Container oracle
+
+# The differential oracle against real shard containers: Ignixa (ghcr.io/brendankowitz/ignixa-fhir, pinned by digest)
+# and Microsoft FHIR Server R4 (pinned by digest) on SQL Server, behind the stock gateway host. One job per scenario, each
+# with fresh containers; no Azure. Skips fail the job and every job must run its exact number of tests.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+concurrency:
+  group: container-oracle-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scenario:
+    name: Container oracle (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # tests = 1 admission check + the scenario's planned cases (OracleCasePlan).
+          - scenario: unique-id-colocated
+            class: UniqueIdColocatedOracleTests
+            tests: 8
+          - scenario: unique-id-cross-shard
+            class: UniqueIdCrossShardOracleTests
+            tests: 9
+          - scenario: collision
+            class: CollisionOracleTests
+            tests: 7
+          - scenario: reference
+            class: ReferenceOracleTests
+            tests: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build
+        run: dotnet build test/Ignixa.Federation.Tests.ContainerOracle/Ignixa.Federation.Tests.ContainerOracle.csproj -c Release -warnaserror
+
+      - name: Run the ${{ matrix.scenario }} scenario
+        run: >-
+          dotnet run --project test/Ignixa.Federation.Tests.ContainerOracle/Ignixa.Federation.Tests.ContainerOracle.csproj
+          --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
+          --filter-class '*${{ matrix.class }}' --minimum-expected-tests ${{ matrix.tests }}

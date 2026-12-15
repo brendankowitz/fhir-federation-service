@@ -32,6 +32,7 @@ internal sealed class FhirSqlContainers : IAsyncDisposable
     private const int LogByteLimit = 12 * 1024;
 
     private static readonly TimeSpan RemovalBudget = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan PingBudget = TimeSpan.FromSeconds(30);
 
     private static readonly Uri DockerEndpoint = new(OperatingSystem.IsWindows()
         ? "npipe://./pipe/dockerDesktopLinuxEngine"
@@ -63,7 +64,20 @@ internal sealed class FhirSqlContainers : IAsyncDisposable
             async () =>
             {
                 using DockerClient docker = new DockerClientBuilder().WithEndpoint(DockerEndpoint).Build();
-                await docker.System.PingAsync(cancellationToken);
+                using (var ping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    // An absent engine can leave the connection waiting rather than refusing it.
+                    ping.CancelAfter(PingBudget);
+                    try
+                    {
+                        await docker.System.PingAsync(ping.Token);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new TimeoutException();
+                    }
+                }
+
                 TestcontainersSettings.ResourceReaperEnabled = false;
 
                 INetwork created = new NetworkBuilder()
