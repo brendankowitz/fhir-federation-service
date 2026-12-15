@@ -1,0 +1,135 @@
+using System.Text.Json.Nodes;
+using Shouldly;
+using Xunit;
+
+namespace Ignixa.Federation.Tests.Integration.Oracle;
+
+/// <summary>
+/// The admission each scenario must reach, derived from its seeds by a predicate written here, never from the gateway. A
+/// v1-B-shaped token supplement flips the native scenario to token certification with no code change.
+/// </summary>
+public sealed class ExpectedAdmissionTests
+{
+    [Fact]
+    public void TheUniqueIdPlacements_ShareNoPatientId_SoOnlyThePatientViewIsAdmitted()
+    {
+        ExpectedAdmission.Derive(OracleScenario.UniqueIdColocated.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "shared-patient", null));
+        ExpectedAdmission.Derive(OracleScenario.UniqueIdCrossShard.LoadSeeds()).State.ShouldBe(OracleAdmission.PatientOnly);
+    }
+
+    [Fact]
+    public void TheCollisionCorpusAlone_LacksTheAbsoluteSpellings_SoOnlyThePatientViewIsAdmitted() =>
+        ExpectedAdmission.Derive(OracleScenario.Collision.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "witness-set", null));
+
+    [Fact]
+    public void TheNativeCorpora_CertifyTheReferencePaths_ButNotTokenArity()
+    {
+        AdmissionVerdict verdict = ExpectedAdmission.Derive(OracleScenario.Reference.LoadSeeds());
+
+        verdict.State.ShouldBe(OracleAdmission.Reference);
+        verdict.WitnessId.ShouldBe("dup");
+        verdict.Reason.ShouldBe("token-list Patient._id on east", "east holds four Patients, one short of four arms and a control");
+    }
+
+    [Fact]
+    public void AV1BShapedTokenSupplement_FlipsTheNativeScenarioToTokenCertification()
+    {
+        AdmissionVerdict verdict = ExpectedAdmission.Derive(WithSupplement(TokenSupplement("east"), TokenSupplement("west")));
+
+        verdict.ShouldBe(new AdmissionVerdict(OracleAdmission.TokenCertified, "certified", "dup"));
+    }
+
+    [Fact]
+    public void ASupplementWithOnlyTwoTokenCodesOnOneOwner_KeepsTheReferenceView()
+    {
+        string east = TokenSupplement("east", codes: 2);
+
+        AdmissionVerdict verdict = ExpectedAdmission.Derive(WithSupplement(east, TokenSupplement("west")));
+
+        verdict.ShouldBe(new AdmissionVerdict(OracleAdmission.Reference, "token-list Observation.code on east", "dup"));
+    }
+
+    [Fact]
+    public void ASupplementWithoutItsPatient_KeepsTheReferenceView() =>
+        ExpectedAdmission.Derive(WithSupplement(TokenSupplement("east", patient: false), TokenSupplement("west")))
+            .ShouldBe(new AdmissionVerdict(OracleAdmission.Reference, "token-list Patient._id on east", "dup"));
+
+    [Fact]
+    public void FewerThanThreeFullyStoredIdsOnAnOwner_LeaveOnlyThePatientView()
+    {
+        OracleSeedSet seeds = Without(OracleScenario.Reference.LoadSeeds(), "east", "Observation/ref-dup-own");
+
+        ExpectedAdmission.Derive(seeds).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "reference-lists", null));
+    }
+
+    [Fact]
+    public void AnotherPatientMatchingTheWitnessName_LeavesOnlyThePatientView()
+    {
+        OracleSeedSet seeds = With(OracleScenario.Reference.LoadSeeds(), "east", """{"resourceType": "Patient", "id": "p-orchid", "name": [{"family": "Orchid", "given": ["Ada"]}]}""");
+
+        ExpectedAdmission.Derive(seeds).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "same-id-control", null));
+    }
+
+    [Fact]
+    public void AWitnessNameNoOtherPatientIsClearlyUnrelatedTo_LeavesOnlyThePatientView()
+    {
+        OracleSeedSet seeds = OracleScenario.Reference.LoadSeeds();
+        foreach (string owner in new[] { "east", "west" })
+        {
+            foreach (SeedResource patient in seeds.Owners[owner].Where(r => r.Type == "Patient" && r.Id != "dup"))
+            {
+                patient.Body["name"] = JsonNode.Parse("""[{"family": "Orchidaceae", "given": ["Orrin"]}]""");
+            }
+        }
+
+        ExpectedAdmission.Derive(seeds).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "discriminating-name", null));
+    }
+
+    [Fact]
+    public void AnInventoryAboveTheProbeBound_IsNotModelled()
+    {
+        string patients = string.Join(',', Enumerable.Range(0, 65).Select(i => $$"""{"resourceType": "Patient", "id": "p{{i}}", "name": [{"family": "Ash"}]}"""));
+
+        Should.Throw<NotSupportedException>(() => ExpectedAdmission.Derive(OracleSeedSet.FromJson(new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["east"] = [$"[{patients}]"],
+            ["west"] = ["[]"],
+        })));
+    }
+
+    /// <summary>
+    /// A v1-B-shaped supplement for one owner: one more Patient (five in all) and four Observations, each with its own
+    /// <c>tok-</c> code in the oracle code system; the committed <c>oracle-code</c> Observations are the control.
+    /// </summary>
+    internal static string TokenSupplement(string owner, int codes = 4, bool patient = true)
+    {
+        var resources = new List<string>();
+        if (patient)
+        {
+            resources.Add($$"""{"resourceType": "Patient", "id": "tok-{{owner}}", "active": true, "name": [{"family": "Spruce", "given": ["Tia"]}]}""");
+        }
+
+        string subject = patient ? $"Patient/tok-{owner}" : "Patient/ref-a";
+        resources.AddRange(Enumerable.Range(1, codes).Select(i =>
+            $$$"""{"resourceType": "Observation", "id": "tok-{{{owner}}}-{{{i}}}", "status": "final", "code": {"coding": [{"system": "{{{OracleSeedGrammar.OracleCodeSystem}}}", "code": "tok-{{{i}}}"}]}, "subject": {"reference": "{{{subject}}}"}}"""));
+        return $"[{string.Join(',', resources)}]";
+    }
+
+    /// <summary>The native corpora with a supplement document appended per owner, as v1-B appends to seeds/reference.</summary>
+    internal static OracleSeedSet WithSupplement(string east, string west) =>
+        OracleSeedSet.FromJson(OracleScenario.Reference.ShardFiles.ToDictionary(
+            owner => owner.Key,
+            owner => (IReadOnlyList<string>)[.. owner.Value.Select(file => File.ReadAllText(Path.Combine(OracleFixtures.FixtureDirectory, file))), owner.Key == "east" ? east : west]));
+
+    private static OracleSeedSet With(OracleSeedSet seeds, string owner, string resource) =>
+        OracleSeedSet.FromJson(seeds.Owners.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyList<string>)[Document(pair.Value.Select(r => r.Body)), pair.Key == owner ? $"[{resource}]" : "[]"]));
+
+    private static OracleSeedSet Without(OracleSeedSet seeds, string owner, string key) =>
+        OracleSeedSet.FromJson(seeds.Owners.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyList<string>)[Document(pair.Value.Where(r => pair.Key != owner || r.Key != key).Select(r => r.Body))]));
+
+    private static string Document(IEnumerable<JsonObject> resources) => new JsonArray([.. resources.Select(r => r.DeepClone())]).ToJsonString();
+}

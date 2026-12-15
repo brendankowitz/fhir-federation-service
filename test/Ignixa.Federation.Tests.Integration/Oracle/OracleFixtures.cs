@@ -94,10 +94,14 @@ internal sealed record SeededBase(string Owner, string BaseUrl, IReadOnlySet<str
 /// One manifest case bound to a run's real bases. Identities are <c>Type/id</c> for the unique-id corpus and
 /// owning fullUrls, already rebased onto the registered shard bases, for the collision corpus.
 /// </summary>
+/// <param name="Query">The search as the manifest spells it, sent unchanged to every system.</param>
+/// <param name="ChainMode">The chain resolution mode the case runs under (Passthrough or Distributed), or null for a case without a chain.</param>
 /// <param name="ExpectedOracleMatches">Unique-id only: <c>expectedMatches</c> plus <c>missedVsOracle</c>; null for collision.</param>
 /// <param name="OracleBase">Unique-id only; null for collision, which never consults the oracle.</param>
 internal sealed record BoundCase(
     string Id,
+    string Query,
+    string? ChainMode,
     OracleCorpus Corpus,
     bool IsNegativeControl,
     int? Count,
@@ -170,6 +174,8 @@ internal static class OracleFixtures
 
         return new BoundCase(
             Id: caseId,
+            Query: RequiredString(testCase, "query"),
+            ChainMode: (string?)testCase["mode"],
             Corpus: corpus,
             IsNegativeControl: (string?)testCase["role"] == "negative-control",
             Count: (int?)testCase["count"],
@@ -184,7 +190,10 @@ internal static class OracleFixtures
             OracleBase: oracleBase);
     }
 
-    private static string LocateManifest()
+    /// <summary>Gets the committed fixture directory, test/fixtures/federation-oracle.</summary>
+    public static string FixtureDirectory => Path.GetDirectoryName(LocateManifest())!;
+
+    internal static string LocateManifest()
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
         {
