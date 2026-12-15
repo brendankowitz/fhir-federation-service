@@ -46,7 +46,7 @@ fetched from, and the job log records it.
 | `UniqueIdColocatedOracleTests` | `unique-id-colocated` | 10 | Patient view; 3 compared with the oracle server, 5 × `400 not-supported`; Passthrough equivalence |
 | `UniqueIdCrossShardOracleTests` | `unique-id-cross-shard` | 11 | Patient view; 3 compared, 5 × `400 not-supported`; Passthrough equivalence; negative control |
 | `CollisionOracleTests` | `collision` | 7 | Patient view; 1 compared, 5 × `400 not-supported` |
-| `ReferenceOracleTests` | `reference` (start.py's corpora) | 16 | reference view; 7 compared, 1 absent value, 7 × `400 not-supported` |
+| `ReferenceOracleTests` | `reference` (start.py's corpora) | 16 | full view (observed in a local Docker run on 16 December 2026; a local observation, not a CI result); 12 compared, 1 absent value, 2 refused: `ref.token.4` as `400 too-costly` and the Passthrough chain as `400 not-supported` |
 
 Each minimum (`--minimum-expected-tests`) is one admission check plus the scenario's planned cases; the run has exactly
 that many. Case ids never depend on the derived admission, so the counts stay fixed when the expectations change.
@@ -56,18 +56,27 @@ that many. Case ids never depend on the derived admission, so the counts stay fi
 Arity 1 (`ref.token.1`) searches the present code `oracle-code`; it is a plain token search, compared in every view.
 The absent code (`ref.token.absent`) is its own labelled absent-value case.
 
-The token-OR cases (arities 2 and 3), `_include` and `_has` become positive comparisons with no edit once both of the
-following hold, and arity 4 becomes the exact over-cap refusal. Until then all of them are exact `not-supported` refusals.
+The token-OR cases (arities 2 and 3), `_include` and `_has` are positive comparisons, and arity 4 is the exact over-cap
+refusal (`400 too-costly`), because both of the following hold. Had either failed, all of them would be exact
+`not-supported` refusals.
 
-- **Seeds.** The seeds witness token arity (`ExpectedAdmission`). This holds now: the v1-B supplement to `seeds/reference`
-  (#66) adds a Patient and four `tok-` Observations per owner.
+- **Seeds.** The seeds witness token arity (`ExpectedAdmission`): the v1-B supplement to `seeds/reference` (#66) adds a
+  Patient and four `tok-` Observations per owner.
 - **Include declaration.** Every owner's include declaration qualifies (`PinnedImageCapabilities`). Both images declare
-  only the untyped `Observation:subject`. The switch `ProductAcceptsUntypedIncludeDeclaration` encodes the gateway
-  product's declaration rule and nothing else. It is `false` today. Linden's product PR flips it when the gateway
-  accepts the untyped form.
+  only the untyped `Observation:subject`, and the gateway accepts it. The switch `ProductAcceptsUntypedIncludeDeclaration`
+  encodes the gateway product's declaration rule and nothing else. It is `true`.
+
+Of the reference scenario's 15 planned cases, 12 are compared (`ref.patient.name`, `ref.chain.given`, `ref.chain.name`,
+`ref.chain.name.paged`, `ref.revinclude`, `ref.revinclude.paged`, `ref.include`, `ref.token.1`, `ref.token.2`,
+`ref.token.3`, `ref.patient.ids.3`, `ref.has`), one is the absent value (`ref.token.absent`) and two are refused:
+`ref.token.4` with `400 too-costly`, and `ref.chain.passthrough` with `400 not-supported`, because the host that lists
+`Observation.subject:Patient` as Passthrough refuses chains. The breakdown is derived from `OracleCasePlan` and
+`ExpectedAdmission`, and `OracleCasePlanTests` pins it offline. A local Docker run on 16 December 2026 observed it: 16
+tests, 16 succeeded, 0 failed, 0 skipped, with the full view admitted. That run is a local observation, not a CI
+result; the container-oracle workflow runs every scenario, including `reference`, on each pull request to main.
 
 Two guards catch a stale switch:
 
 - **Offline:** a switch that is on while no pinned image qualifies fails.
-- **On containers:** a gateway that certifies while the switch is off fails the admission check, because the
-  expectation is the reference view.
+- **On containers:** a gateway that stays on the reference view while the switch is on fails the admission check, because
+  the expectation is the full view. A gateway that certifies while the switch is off would fail it the other way.

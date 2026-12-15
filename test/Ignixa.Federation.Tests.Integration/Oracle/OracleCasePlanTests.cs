@@ -15,18 +15,18 @@ public sealed class OracleCasePlanTests
         new Dictionary<string, string> { ["east"] = "https://127.0.0.1:5101/tenant/1", ["west"] = "https://127.0.0.1:5102/" },
         "https://127.0.0.1:5100/tenant/1");
 
-    public static TheoryData<string, int, int, int, int> TodaysCounts => new()
+    public static TheoryData<string, int, int, int, int> ExpectedCounts => new()
     {
         // scenario, compared, refused, passthrough equivalences, negative controls
         { "unique-id-colocated", 3, 5, 1, 0 },
         { "unique-id-cross-shard", 3, 5, 1, 1 },
         { "collision", 1, 5, 0, 0 },
-        { "reference", 7, 7, 0, 0 },
+        { "reference", 12, 2, 0, 0 },
     };
 
     [Theory]
-    [MemberData(nameof(TodaysCounts))]
-    public void TodaysSeeds_PlanTheseCases(string name, int compared, int refused, int equivalences, int negativeControls)
+    [MemberData(nameof(ExpectedCounts))]
+    public void TheCommittedSeeds_PlanTheseCases(string name, int compared, int refused, int equivalences, int negativeControls)
     {
         IReadOnlyList<OracleCase> plan = Plan(OracleScenario.All.Single(s => s.Name == name));
 
@@ -38,20 +38,18 @@ public sealed class OracleCasePlanTests
     }
 
     [Fact]
-    public void TheNativeScenarioToday_ComparesChainsAndRevIncludes_AndRefusesTokenListsIncludeAndHas()
+    public void TheNativeScenario_ComparesChainsRevIncludesTokenListsIncludeAndHas_AndRefusesOnlyTheOverCapListAndPassthrough()
     {
         IReadOnlyList<OracleCase> plan = Plan(OracleScenario.Reference);
 
         Ids(plan, OracleCaseKind.Compared).ShouldBe(
-            ["ref.patient.name", "ref.chain.given", "ref.chain.name", "ref.chain.name.paged", "ref.revinclude", "ref.revinclude.paged", "ref.token.1"]);
+        [
+            "ref.patient.name", "ref.chain.given", "ref.chain.name", "ref.chain.name.paged", "ref.revinclude", "ref.revinclude.paged",
+            "ref.include", "ref.token.1", "ref.token.2", "ref.token.3", "ref.patient.ids.3", "ref.has",
+        ]);
         plan.Where(c => c.Kind == OracleCaseKind.Refused).ToDictionary(c => c.Id, c => c.IssueCode).ShouldBe(new Dictionary<string, string?>
         {
-            ["ref.include"] = "not-supported",
-            ["ref.token.2"] = "not-supported",
-            ["ref.token.3"] = "not-supported",
-            ["ref.token.4"] = "not-supported",
-            ["ref.patient.ids.3"] = "not-supported",
-            ["ref.has"] = "not-supported",
+            ["ref.token.4"] = "too-costly",
             ["ref.chain.passthrough"] = "not-supported",
         });
         Case(plan, "ref.chain.passthrough").PassthroughHost.ShouldBeTrue();
