@@ -18,7 +18,8 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </summary>
 /// <remarks>
 /// <para><b>Precedence.</b> As the reference stage's, on the same budget, deadline and inventories, which are complete by now.
-/// Without the typed include advertised on every shard there is no candidate; without a complete token witness set
+/// Without the typed include, or the untyped one that covers it (<see cref="ReferencePathTerms.DeclaresTypedInclude"/>),
+/// declared on every shard there is no candidate; without a complete token witness set
 /// (<see cref="TokenListRule"/>) on every owner for every parameter in <see cref="TokenParameter.All"/>, and a reverse-chain
 /// terminal for every reference witness, the witnesses are missing; once the deadline has passed before they are all found,
 /// they are not within the bound. Each keeps the reference view, saying why, and sends nothing. Once every witness is found,
@@ -59,7 +60,7 @@ internal sealed class TokenArityCertification(
     /// </returns>
     public async Task<ReferenceCertificationOutcome> RunAsync(ReferenceCertificationOutcome.Certified reference, ReferenceWitnessSet witnesses)
     {
-        if (!Shards.All(AdvertisesTypedInclude))
+        if (!Shards.All(DeclaresTheInclude))
         {
             // Settled like discovery: the caller's cancellation first, then a passed deadline is the budget bound.
             ShardDescriptor first = Shards[0];
@@ -67,7 +68,7 @@ internal sealed class TokenArityCertification(
             {
                 Narrowed = DeadlinePassed()
                     ? Bound((first, witnesses.Partners[first.Id]))
-                    : new ReferenceCertificationOutcome.NoCandidates($"not every shard advertises the {IncludeTyped} include"),
+                    : new ReferenceCertificationOutcome.NoCandidates($"not every shard declares the {IncludeTyped} or {IncludeUntyped} include"),
             };
         }
 
@@ -119,8 +120,9 @@ internal sealed class TokenArityCertification(
         return new ReferenceCertificationOutcome.Certified(view, witnesses.Partners);
     }
 
-    private bool AdvertisesTypedInclude(ShardDescriptor shard) =>
-        start.Shards[shard.Id].Evidence!.SearchableResources[ObservationType].Includes.Any(include => include.Value == IncludeTyped);
+    // Whether the shard explicitly declares the typed include or the untyped one that covers it.
+    private bool DeclaresTheInclude(ShardDescriptor shard) =>
+        start.Shards[shard.Id].Evidence!.SearchableResources[ObservationType].Includes.Any(include => DeclaresTypedInclude(include.Value));
 
     /// <summary>
     /// Every owner's token witnesses and every reference witness's reverse-chain terminal, from the complete inventories and

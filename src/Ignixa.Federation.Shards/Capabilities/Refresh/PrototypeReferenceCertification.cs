@@ -39,7 +39,8 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// credential failure or any other failure that is not the run running out refuses too; it is neither absence nor a
 /// bound.</para>
 /// <para><b>Token stage.</b> Only a certified reference view goes on to it, with the same precedence, budget, deadline and
-/// (by then complete) inventories: no typed include advertised on every shard, missing token witnesses or the deadline
+/// (by then complete) inventories: a shard declaring neither the typed include nor the untyped one that covers it
+/// (<see cref="ReferencePathTerms.DeclaresTypedInclude"/>), missing token witnesses or the deadline
 /// passing before they are found keep the reference view, saying why in
 /// <see cref="ReferenceCertificationOutcome.Certified.Narrowed"/>; once they are all found every token, include and
 /// reverse-chain probe must pass or the run is refused.</para>
@@ -63,7 +64,11 @@ internal static class PrototypeReferenceCertification
         new(ObservationType, ["_id", "code"], ["subject"], [], []),
     ];
 
-    /// <summary>The full view's resources and declarations: the reference view's, and the typed Observation include.</summary>
+    /// <summary>
+    /// The full view's resources and declarations: the reference view's, and the typed Observation include, which a shard
+    /// declaring only the untyped subject include contributes too (<see cref="ProjectedResource.KeptIncludes"/>). Only the
+    /// typed value is ever published.
+    /// </summary>
     internal static ImmutableArray<ProjectedResource> FullSelection { get; } =
     [
         new(PatientType, PrototypeBackendCatalog.RequiredCodes, [], [], [RevInclude]),

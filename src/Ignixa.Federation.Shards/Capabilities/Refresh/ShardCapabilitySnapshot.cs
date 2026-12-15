@@ -163,7 +163,8 @@ public sealed class ShardCapabilitySnapshot
     internal ShardRegistry Registry => _registry;
 
     // Every shard must advertise every selected resource. Only the selected codes and include declarations it advertises are
-    // kept, in advertised order. Every published code must then be in Core's view; Core publishes no direct reference
+    // kept, in advertised order (an include through ProjectedResource.KeptIncludes, which may keep a qualifying untyped
+    // declaration as the typed one). Every published code must then be in Core's view; Core publishes no direct reference
     // filter, so a reference code is kept for planning without being required there.
     private bool TryProject(
         IReadOnlyList<ProjectedResource> selection,
@@ -193,7 +194,7 @@ public sealed class ShardCapabilitySnapshot
                     evidence.CommonSearchParameters.Concat(resource.SearchParameters)
                         .Where(parameter => codes.Contains(parameter.Code))
                         .Select(ShardCapabilityBridge.MapParameter),
-                    resource.Includes.Select(include => include.Value).Where(selected.Includes.Contains),
+                    selected.KeptIncludes(resource.Includes.Select(include => include.Value)),
                     resource.RevIncludes.Select(include => include.Value).Where(selected.RevIncludes.Contains)));
             }
 

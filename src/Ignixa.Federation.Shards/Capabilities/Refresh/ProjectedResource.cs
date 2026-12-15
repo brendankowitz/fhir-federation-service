@@ -13,11 +13,32 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// The reference codes kept for planning. Core publishes no direct reference filter, so these are never required in the
 /// published parameters; the caller proves them by planning.
 /// </param>
-/// <param name="Includes">The <c>searchInclude</c> values kept when advertised, compared exactly.</param>
+/// <param name="Includes">
+/// The <c>searchInclude</c> values kept when advertised, compared exactly, except that naming
+/// <see cref="ReferencePathTerms.IncludeTyped"/> also keeps it for a shard declaring only the untyped subject include
+/// (<see cref="KeptIncludes"/>).
+/// </param>
 /// <param name="RevIncludes">The <c>searchRevInclude</c> values kept when advertised, compared exactly.</param>
 internal sealed record ProjectedResource(
     ResourceType Type,
     ImmutableArray<string> PublishedCodes,
     ImmutableArray<string> ReferenceCodes,
     ImmutableArray<string> Includes,
-    ImmutableArray<string> RevIncludes);
+    ImmutableArray<string> RevIncludes)
+{
+    /// <summary>
+    /// The <c>searchInclude</c> values one shard's advertisement contributes, in advertised order and each once. When this
+    /// projection names <see cref="ReferencePathTerms.IncludeTyped"/>, a declaration that qualifies for it
+    /// (<see cref="ReferencePathTerms.DeclaresTypedInclude"/>) contributes that typed value and never itself (design spec
+    /// §9.1); every other value is kept only when named exactly.
+    /// </summary>
+    /// <param name="advertised">The shard's advertised <c>searchInclude</c> values for <see cref="Type"/>.</param>
+    public IEnumerable<string> KeptIncludes(IEnumerable<string> advertised)
+    {
+        bool typed = Includes.Contains(ReferencePathTerms.IncludeTyped);
+        return advertised
+            .Select(value => typed && ReferencePathTerms.DeclaresTypedInclude(value) ? ReferencePathTerms.IncludeTyped : value)
+            .Where(Includes.Contains)
+            .Distinct(StringComparer.Ordinal);
+    }
+}

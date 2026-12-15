@@ -14,6 +14,7 @@ internal static class ReferencePathTerms
     public const string Shape = "Observation?@Observation.subject:Patient";
     public const string RevInclude = "Observation:subject";
     public const string IncludeTyped = "Observation:subject:Patient";
+    public const string IncludeUntyped = "Observation:subject";
 
     /// <summary>
     /// The longest reference OR list the certification proves on every source, arm by arm, and so the bound it certifies:
@@ -31,6 +32,15 @@ internal static class ReferencePathTerms
     public static readonly ResourceType PatientType = ResourceType.Parse("Patient");
     public static readonly ResourceType ObservationType = ResourceType.Parse("Observation");
     public static readonly FrozenSet<ResourceType> Readable = FrozenSet.Create(PatientType, ObservationType);
+
+    /// <summary>
+    /// Whether one shard's Observation <c>searchInclude</c> value declares the include the full view publishes (design spec
+    /// §9.1): <see cref="IncludeTyped"/> itself, or the explicit <see cref="IncludeUntyped"/>, which covers every subject
+    /// target and so the certified Patient one. The comparison is ordinal; wildcards, which the reader never keeps, another
+    /// path or target, and another case do not qualify. Only the typed value is ever published, and a client's untyped include
+    /// stays refused, because subject is polymorphic and Patient is the only target the full view certifies.
+    /// </summary>
+    public static bool DeclaresTypedInclude(string declaration) => declaration is IncludeTyped or IncludeUntyped;
 
     // FHIR-escapes one search value, so its own , | $ \ are not read as search syntax.
     public static string Escape(string value) =>

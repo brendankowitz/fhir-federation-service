@@ -105,6 +105,18 @@ internal sealed class ReferenceWitnessWorld
         return this;
     }
 
+    /// <summary>
+    /// Both owners declare the Observation includes their pinned natives declare: east (Ignixa) <c>Observation:subject</c> and
+    /// <c>Observation:*</c>, west (Microsoft FHIR Server) <c>*</c> and <c>Observation:subject</c>. Neither names the typed
+    /// include; each declares the untyped one explicitly, beside a wildcard that is never evidence.
+    /// </summary>
+    public ReferenceWitnessWorld DeclareNativeIncludes()
+    {
+        East.ObservationIncludes = ["Observation:subject", "Observation:*"];
+        West.ObservationIncludes = ["*", "Observation:subject"];
+        return this;
+    }
+
     /// <summary>The answer for one request, or <see langword="null"/> for a target neither store knows.</summary>
     /// <remarks>
     /// An answer without a hook keeps its connection alive, so the many small admission exchanges reuse connections rather
@@ -516,8 +528,11 @@ internal sealed class WitnessOwner
     /// <summary>Gets or sets whether metadata is the reduced Patient-only capture instead of the reference advertisement.</summary>
     public bool ReducedMetadata { get; set; }
 
-    /// <summary>Gets or sets whether the Observation include advertisement declares only the untyped <c>Observation:subject</c>.</summary>
-    public bool AdvertisesOnlyUntypedInclude { get; set; }
+    /// <summary>
+    /// Gets or sets the Observation <c>searchInclude</c> values the reference advertisement declares, in order, in place of the
+    /// fixture's; <see langword="null"/> keeps the fixture's (east both the untyped and typed subject, west only the typed).
+    /// </summary>
+    public IReadOnlyList<string>? ObservationIncludes { get; set; }
 
     public void AddPatient(string id, string family, string given) => Patients.Add(new StoredPatient(id, family, given, Tick()));
 
@@ -538,11 +553,9 @@ internal sealed class WitnessOwner
         if (resourcePath == "metadata")
         {
             string metadata = PrototypeOwners.Metadata(ReducedMetadata ? MetadataName : $"{MetadataName}-reference");
-            if (AdvertisesOnlyUntypedInclude)
+            if (ObservationIncludes is { } includes)
             {
-                metadata = metadata
-                    .Replace("\"searchInclude\": [\"Observation:subject\", \"Observation:subject:Patient\"]", "\"searchInclude\": [\"Observation:subject\"]", StringComparison.Ordinal)
-                    .Replace("\"searchInclude\": [\"Observation:subject:Patient\"]", "\"searchInclude\": [\"Observation:subject\"]", StringComparison.Ordinal);
+                metadata = DeclareObservationIncludes(metadata, includes);
             }
 
             return ScriptedResponse.Json(metadata, beforeHead);
@@ -560,6 +573,18 @@ internal sealed class WitnessOwner
 
     private static ScriptedResponse Read(string? json, Func<CancellationToken, Task>? beforeHead) =>
         json is null ? ScriptedResponse.Status(404) : ScriptedResponse.Json(json, beforeHead);
+
+    // Replaces the Observation searchInclude array of either reference fixture, failing loudly when neither is present (the
+    // reduced capture, or a fixture whose formatting changed) rather than serving the fixture's own declaration unnoticed.
+    private static string DeclareObservationIncludes(string metadata, IReadOnlyList<string> includes)
+    {
+        const string east = "\"searchInclude\": [\"Observation:subject\", \"Observation:subject:Patient\"]";
+        const string west = "\"searchInclude\": [\"Observation:subject:Patient\"]";
+        string fixture = metadata.Contains(east, StringComparison.Ordinal) ? east
+            : metadata.Contains(west, StringComparison.Ordinal) ? west
+            : throw new InvalidOperationException("The metadata fixture has no known Observation searchInclude array to replace.");
+        return metadata.Replace(fixture, $"\"searchInclude\": [{string.Join(", ", includes.Select(i => $"\"{i}\""))}]", StringComparison.Ordinal);
+    }
 
     private static List<(string Key, string Value)> Pairs(string query) =>
         [.. query.Split('&', StringSplitOptions.RemoveEmptyEntries).Select(pair =>

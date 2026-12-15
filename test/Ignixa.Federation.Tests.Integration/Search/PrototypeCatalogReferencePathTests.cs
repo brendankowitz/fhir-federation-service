@@ -53,19 +53,11 @@ public sealed class PrototypeCatalogReferencePathTests
     };
 
     /// <summary>Each broken witness behavior, the probe that refuses it, and the owners the refusal names.</summary>
-    public static TheoryData<string, string, string, string> Mutations
-    {
-        get
-        {
-            var data = new TheoryData<string, string, string, string>();
-            foreach ((string mutation, string probe, string owner, string other) in ReferenceWitnessWorld.Mutations)
-            {
-                data.Add(mutation, probe, owner, other);
-            }
+    public static TheoryData<string, string, string, string> Mutations => Data(ReferenceWitnessWorld.Mutations);
 
-            return data;
-        }
-    }
+    /// <summary>The broken witness behaviors the full view's own probes refuse, and a budget exhausted during verification.</summary>
+    public static TheoryData<string, string, string, string> FullViewMutations =>
+        Data(ReferenceWitnessWorld.Mutations.Where(m => m.Probe is "TokenAlternatives" or "ReverseChain" || m.Mutation == "budget exhausted during verification"));
 
     /// <summary>The reduced pinned captures advertise no Observation reference search: no candidates, today's Patient view.</summary>
     [Theory]
@@ -238,13 +230,16 @@ public sealed class PrototypeCatalogReferencePathTests
     /// Precedence: west would drop the second arm of every token list, but its Patient inventory, read to its end, holds one
     /// Patient too few to witness a four-arm <c>_id</c> list. The token witness set is incomplete, so no token list is probed:
     /// the reference view is admitted with the missing witness logged as information, nothing is refused, and token lists,
-    /// <c>_include</c> and <c>_has</c> stay refused before any owner I/O.
+    /// <c>_include</c> and <c>_has</c> stay refused before any owner I/O. The same holds when both owners declare only the
+    /// pinned natives' untyped include: a qualifying declaration does not stand in for a witness.
     /// </summary>
-    [Fact]
-    public async Task AnArmDroppingOwnerWithAnIncompleteTokenWitnessSet_KeepsTheReferenceView_WithoutAnyTokenProbe()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnArmDroppingOwnerWithAnIncompleteTokenWitnessSet_KeepsTheReferenceView_WithoutAnyTokenProbe(bool nativeIncludes)
     {
         await using var rig = new CatalogBackendRig();
-        ReferenceWitnessWorld world = Witnesses(rig);
+        ReferenceWitnessWorld world = Witnesses(rig, nativeIncludes);
         world.West.Patients.RemoveAll(p => p.Id == "wp5");
         world.West.DropsTokenArm = 2;
         using var logs = new CapturedLogs();
@@ -265,13 +260,18 @@ public sealed class PrototypeCatalogReferencePathTests
     /// <summary>
     /// A complete token witness set on every owner, every arity of one to three and the four-arm control exact: the stock host
     /// admits client token lists of up to three alternatives, <c>_include</c> of the typed subject and the distributed
-    /// <c>_has</c>, each answered from every owner.
+    /// <c>_has</c>, each answered from every owner, and refuses a fourth alternative as too costly. Both owners qualify by
+    /// declaring the typed include, or by declaring only the untyped one beside a wildcard as the pinned natives do, with no
+    /// native <c>_has</c> in either; either way <c>/metadata</c> publishes only the typed include, and a client's untyped
+    /// include is refused before any owner I/O.
     /// </summary>
-    [Fact]
-    public async Task ACertifiedTokenArity_AdmitsTokenListsIncludeAndReverseChains()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACertifiedTokenArity_AdmitsTokenListsIncludeAndReverseChains(bool nativeIncludes)
     {
         await using var rig = new CatalogBackendRig();
-        Witnesses(rig);
+        Witnesses(rig, nativeIncludes);
         using var logs = new CapturedLogs();
         using SearchHost host = await rig.StartAdmittedAsync(logs);
         string east = rig.Owners.East.BaseUrl;
@@ -286,6 +286,17 @@ public sealed class PrototypeCatalogReferencePathTests
         included.Where(e => e.Mode == "match").Select(e => e.FullUrl).ShouldBe([$"{east}/Observation/e-rel", $"{east}/Observation/e-for"], ignoreOrder: true);
         included.Where(e => e.Mode == "include").Select(e => e.FullUrl).ShouldBe([$"{east}/Patient/shared", $"{west}/Patient/shared"], ignoreOrder: true);
         (await ReadAllAsync(host, "/Patient?_has:Observation:subject:code=c-e-for")).Select(e => e.FullUrl).ShouldBe([$"{west}/Patient/shared"]);
+        JsonElement observation = (await host.GetAsync("/metadata", token: null)).Json.GetProperty("rest")[0].GetProperty("resource").EnumerateArray()
+            .Single(r => r.GetProperty("type").GetString() == "Observation");
+        observation.GetProperty("searchInclude").EnumerateArray().Select(i => i.GetString()).ShouldBe(["Observation:subject:Patient"]);
+        await ShouldBeRefusedBeforeOwnerIoAsync(rig, host, "/Observation?_include=Observation:subject");
+        int eastBefore = rig.Owners.East.Requests.Count;
+        int westBefore = rig.Owners.West.Requests.Count;
+        SearchResult fourArms = await host.GetAsync("/Observation?code=c1,c2,c3,c4", host.Token());
+        fourArms.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        fourArms.IssueCode.ShouldBe("too-costly");
+        rig.Owners.East.Requests.Count.ShouldBe(eastBefore);
+        rig.Owners.West.Requests.Count.ShouldBe(westBefore);
     }
 
     /// <summary>The certified bound is three: a fourth alternative is refused as too costly before any owner I/O, never split.</summary>
@@ -536,10 +547,23 @@ public sealed class PrototypeCatalogReferencePathTests
     /// </summary>
     [Theory]
     [MemberData(nameof(Mutations))]
-    public async Task AWitnessThatFailsAProbe_LeavesTheHostCold_AndLogsTheOwnerPairAndProbe(string mutation, string probe, string owner, string other)
+    public async Task AWitnessThatFailsAProbe_LeavesTheHostCold_AndLogsTheOwnerPairAndProbe(string mutation, string probe, string owner, string other) =>
+        await ShouldRefuseTheBrokenWitnessAsync(mutation, probe, owner, other, nativeIncludes: false);
+
+    /// <summary>
+    /// The full view's proofs are unchanged when the owners qualify by the pinned natives' untyped include declarations: a
+    /// dropped, ignored or extra token arm, a reverse chain that does not resolve exactly, or the budget running out during
+    /// verification still leaves the host cold, naming the same probe and owners.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(FullViewMutations))]
+    public async Task UnderNativeIncludeDeclarations_AWitnessThatFailsAFullViewProbe_LeavesTheHostCold(string mutation, string probe, string owner, string other) =>
+        await ShouldRefuseTheBrokenWitnessAsync(mutation, probe, owner, other, nativeIncludes: true);
+
+    private static async Task ShouldRefuseTheBrokenWitnessAsync(string mutation, string probe, string owner, string other, bool nativeIncludes)
     {
         await using var rig = new CatalogBackendRig();
-        ReferenceWitnessWorld world = Witnesses(rig);
+        ReferenceWitnessWorld world = Witnesses(rig, nativeIncludes);
         world.Break(mutation);
         using var logs = new CapturedLogs();
         using SearchHost host = rig.Start(setup => setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs));
@@ -628,9 +652,25 @@ public sealed class PrototypeCatalogReferencePathTests
         _ => shard,
     };
 
-    private static ReferenceWitnessWorld Witnesses(CatalogBackendRig rig)
+    private static TheoryData<string, string, string, string> Data(IEnumerable<(string Mutation, string Probe, string Owner, string Other)> mutations)
+    {
+        var data = new TheoryData<string, string, string, string>();
+        foreach ((string mutation, string probe, string owner, string other) in mutations)
+        {
+            data.Add(mutation, probe, owner, other);
+        }
+
+        return data;
+    }
+
+    private static ReferenceWitnessWorld Witnesses(CatalogBackendRig rig, bool nativeIncludes = false)
     {
         ReferenceWitnessWorld world = new ReferenceWitnessWorld(rig.Owners.East, rig.Owners.West).Seed();
+        if (nativeIncludes)
+        {
+            world.DeclareNativeIncludes();
+        }
+
         rig.Owners.Override = world.Answer;
         return world;
     }
