@@ -74,16 +74,13 @@ internal static class NativeSearchsets
     /// <param name="baseUrl">The shard base the page was fetched from.</param>
     /// <param name="where">Names the page in the failure message.</param>
     /// <exception cref="InvalidDataException">
-    /// More than one <c>next</c> relation, or a <c>next</c> whose url is missing, empty, not absolute, or not under
+    /// A <c>link</c> that is present but not an array of objects each with a string <c>relation</c>; more than one
+    /// <c>next</c> relation; or a <c>next</c> whose url is missing, empty, not absolute, or not under
     /// <paramref name="baseUrl"/> (another scheme, host, port or base path).
     /// </exception>
     public static string? NextLink(JsonNode page, string baseUrl, string where)
     {
-        JsonObject[] next =
-        [
-            .. (page["link"] as JsonArray ?? []).OfType<JsonObject>()
-                .Where(link => string.Equals((string?)link["relation"], "next", StringComparison.OrdinalIgnoreCase)),
-        ];
+        JsonObject[] next = [.. Links(page, where).Where(link => string.Equals((string)link["relation"]!, "next", StringComparison.OrdinalIgnoreCase))];
         if (next.Length == 0)
         {
             return null;
@@ -110,6 +107,32 @@ internal static class NativeSearchsets
         }
 
         return url;
+    }
+
+    // An absent link is no links; anything else must be an array of objects with a string relation, so a malformed one
+    // can't hide a next and pass the page off as the last.
+    private static IEnumerable<JsonObject> Links(JsonNode page, string where)
+    {
+        JsonNode? links = page["link"];
+        if (links is null)
+        {
+            return [];
+        }
+
+        if (links is not JsonArray array)
+        {
+            throw new InvalidDataException($"The {where} link is not an array.");
+        }
+
+        for (int index = 0; index < array.Count; index++)
+        {
+            if (array[index] is not JsonObject link || link["relation"] is not JsonValue relation || !relation.TryGetValue(out string? _))
+            {
+                throw new InvalidDataException($"The {where} link {index + 1} is not an object with a string relation.");
+            }
+        }
+
+        return array.Cast<JsonObject>();
     }
 
     private static void Validate(JsonNode page, string where)

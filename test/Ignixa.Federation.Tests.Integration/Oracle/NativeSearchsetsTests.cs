@@ -97,6 +97,36 @@ public sealed class NativeSearchsetsTests
         ])).Message.ShouldContain("west");
     }
 
+    /// <summary>
+    /// Malformed <c>link</c> containers and members: a lone link object instead of an array (here a <c>next</c>, which would
+    /// otherwise be dropped as if the page were the last), and members that are a string, null, an array, lack a
+    /// <c>relation</c>, or have a numeric one. None of them may pass as "no next link".
+    /// </summary>
+    public static TheoryData<string> MalformedLinks => new()
+    {
+        """{"relation": "next", "url": "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"}""",
+        """["https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"]""",
+        """[null]""",
+        """[[{"relation": "next", "url": "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"}]]""",
+        """[{"url": "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"}]""",
+        """[{"relation": 1, "url": "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"}]""",
+    };
+
+    [Theory]
+    [MemberData(nameof(MalformedLinks))]
+    public void AMalformedLinkContainerOrMember_IsRejected_OnTheLastMergedPage(string links)
+    {
+        const string WestBase = "https://127.0.0.1:5102/tenant/1";
+        JsonObject page = Searchset();
+        page["link"] = JsonNode.Parse(links);
+
+        Should.Throw<InvalidDataException>(() => NativeSearchsets.Merge(
+        [
+            ("east", Bases.Shards["east"], [Searchset(("Observation/obs-orchid-1", "match"))]),
+            ("west", WestBase, [page]),
+        ])).Message.ShouldContain("west page 1");
+    }
+
     /// <summary>A page with no <c>next</c> relation ends the search; other relations don't count as one.</summary>
     [Fact]
     public void APageWithoutANextRelation_IsComplete()
