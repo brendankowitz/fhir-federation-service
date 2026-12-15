@@ -15,7 +15,7 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// </summary>
 /// <remarks>
 /// The procedure is <see cref="ReferencePathRun"/>: admission must certify the reference paths on the native owners, and a
-/// Patient view or a refusal fails the test with the catalog's own logged reason. <see cref="CommittedReferenceSeedTests"/>
+/// Patient view, token narrowing ("without token OR lists, _include or _has") or a refusal fails the test with the catalog's own logged reason. <see cref="CommittedReferenceSeedTests"/>
 /// runs the same procedure offline against scripted owners loaded with the same committed seeds.
 /// </remarks>
 public sealed class NativePrototypeReferencePathTests

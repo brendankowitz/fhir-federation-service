@@ -79,17 +79,32 @@ internal static class ReferencePathWitness
         parameter == "_id" ? arms.Contains(resource.Id) : resource.Codes.Any(arms.Contains);
 
     /// <summary>
-    /// <c>Observation?_id=…&amp;_include=Observation:subject:Patient</c>: as matches, exactly the committed Observations with
-    /// those ids on either owner, and as includes exactly the Patients their subjects resolve to (a relative subject on its own
-    /// owner, an absolute one on the owner it names), each once, at its owner's base.
+    /// <c>Observation?_id=…&amp;_include=Observation:subject:Patient</c> (paged): across the run, as matches, exactly the committed
+    /// Observations with those ids on either owner, each once; and on every page, as includes, exactly the Patients that page's
+    /// own matches' subjects resolve to (a relative subject on its own owner, an absolute one on the owner it names), each once
+    /// on the page, at its owner's base. Includes are judged per page (spec section 7.6), so a Patient on a page whose matches do
+    /// not name it fails, and one correctly included on two pages passes.
     /// </summary>
     public static void AssertInclude(IEnumerable<string> rawPageBodies, IReadOnlyCollection<string> ids, string eastBase, string westBase)
     {
-        SeededResource[] matched = [.. ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/')).Where(r => r.Type == "Observation" && ids.Contains(r.Id))];
-        AssertEntries(
-            rawPageBodies,
-            [.. matched.Select(r => ("match", r.FullUrl)), .. matched.Select(r => r.SubjectUrl!).Distinct(StringComparer.Ordinal).Select(url => ("include", url))],
-            $"Observation?_id={string.Join(',', ids)}&_include=Observation:subject:Patient");
+        string search = $"Observation?_id={string.Join(',', ids)}&_include=Observation:subject:Patient";
+        Dictionary<string, SeededResource> observations = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'))
+            .Where(r => r.Type == "Observation" && ids.Contains(r.Id)).ToDictionary(r => r.FullUrl, StringComparer.Ordinal);
+        IReadOnlyList<NameWalkthroughWitness.Entry>[] pages = [.. rawPageBodies.Select(body => NameWalkthroughWitness.Read([body]))];
+
+        string[] matches = [.. pages.SelectMany(page => page).Where(e => e.Mode == "match").Select(e => e.FullUrl).Order(StringComparer.Ordinal)];
+        string[] expected = [.. observations.Keys.Order(StringComparer.Ordinal)];
+        expected.ShouldNotBeEmpty($"The committed seeds must hold matches for {search}.");
+        matches.ShouldBe(expected, Case.Sensitive, $"{search} must match exactly the committed Observations, each once, at its owner's base.");
+
+        for (int i = 0; i < pages.Length; i++)
+        {
+            string[] pageMatches = [.. pages[i].Where(e => e.Mode == "match").Select(e => e.FullUrl)];
+            string[] want = [.. pageMatches.Select(url => observations[url].SubjectUrl!).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+            pages[i].Where(e => e.Mode != "match" && e.Mode != "include").ShouldBeEmpty($"Page {i + 1} of {search} holds an entry that is neither a match nor an include.");
+            pages[i].Where(e => e.Mode == "include").Select(e => e.FullUrl).Order(StringComparer.Ordinal)
+                .ShouldBe(want, Case.Sensitive, $"Page {i + 1} of {search} must include exactly the Patients its own matches ({string.Join(", ", pageMatches)}) name, each once.");
+        }
     }
 
     /// <summary>

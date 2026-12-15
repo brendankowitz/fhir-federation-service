@@ -135,6 +135,85 @@ public sealed class ReferencePathWitnessTests
             [Page([.. matches.Select(u => Entry("Observation", u, "match")), .. includes.Select(u => Entry("Patient", u, "match"))])], ids, East, West));
     }
 
+    // One Observation per page, as _count=1 pages them; the includes of each page come from that page's match alone.
+    private const string EastObservation = East + "/Observation/tok-e-1";
+    private const string WestObservation = West + "/Observation/tok-w-1";
+    private const string CrossOwnerObservation = West + "/Observation/obs-dup-xref";
+    private const string EastTokPatient = East + "/Patient/tok-pat-east";
+    private const string WestTokPatient = West + "/Patient/tok-pat-west";
+    private static readonly string[] PagedIds = ["tok-e-1", "tok-w-1", "obs-dup-xref"];
+
+    [Fact]
+    public void Includes_AreJudgedPerPage_FromThatPagesMatches()
+    {
+        // The cross-owner Observation lives on west and names east's Patient/dup by an absolute reference.
+        ReferencePathWitness.AssertInclude(
+            [
+                Page(Entry("Observation", EastObservation, "match"), Entry("Patient", EastTokPatient, "include")),
+                Page(Entry("Observation", CrossOwnerObservation, "match"), Entry("Patient", $"{East}/Patient/dup", "include")),
+                Page(Entry("Observation", WestObservation, "match"), Entry("Patient", WestTokPatient, "include")),
+            ],
+            PagedIds,
+            East,
+            West);
+    }
+
+    [Fact]
+    public void AnIncludeOnAnotherPagesMatchPage_Fails()
+    {
+        // Every Patient is present exactly once and every match is too, so a check over the whole search passes; the page rule does not.
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertInclude(
+            [
+                Page(Entry("Observation", EastObservation, "match"), Entry("Patient", WestTokPatient, "include")),
+                Page(Entry("Observation", CrossOwnerObservation, "match"), Entry("Patient", $"{East}/Patient/dup", "include")),
+                Page(Entry("Observation", WestObservation, "match"), Entry("Patient", EastTokPatient, "include")),
+            ],
+            PagedIds,
+            East,
+            West));
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertInclude(
+            [
+                Page(Entry("Observation", EastObservation, "match")),
+                Page(Entry("Observation", CrossOwnerObservation, "match")),
+                Page(Entry("Observation", WestObservation, "match"), Entry("Patient", EastTokPatient, "include"), Entry("Patient", WestTokPatient, "include"), Entry("Patient", $"{East}/Patient/dup", "include")),
+            ],
+            PagedIds,
+            East,
+            West),
+            "every include on the last page");
+    }
+
+    [Fact]
+    public void APatientIncludedOnTwoPages_IsLegitimateWhenBothPagesMatchAnObservationNamingIt()
+    {
+        string[] ids = ["tok-e-1", "tok-e-2"];
+        string[] pages =
+        [
+            Page(Entry("Observation", EastObservation, "match"), Entry("Patient", EastTokPatient, "include")),
+            Page(Entry("Observation", $"{East}/Observation/tok-e-2", "match"), Entry("Patient", EastTokPatient, "include")),
+        ];
+        ReferencePathWitness.AssertInclude(pages, ids, East, West);
+
+        // A page that matches both names the Patient once; the repeat within one page, or an include on a page that
+        // matched no Observation naming it, is still wrong.
+        ReferencePathWitness.AssertInclude(
+            [Page(Entry("Observation", EastObservation, "match"), Entry("Observation", $"{East}/Observation/tok-e-2", "match"), Entry("Patient", EastTokPatient, "include"))], ids, East, West);
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertInclude(
+            [Page(Entry("Observation", EastObservation, "match"), Entry("Observation", $"{East}/Observation/tok-e-2", "match"), Entry("Patient", EastTokPatient, "include"), Entry("Patient", EastTokPatient, "include"))], ids, East, West));
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertInclude(
+            [pages[0], Page(Entry("Observation", $"{East}/Observation/tok-e-2", "match"))], ids, East, West));
+    }
+
+    [Fact]
+    public void ACrossOwnerSubject_IsIncludedFromTheOwnerItNames_NotFromTheOwnerStoringTheObservation()
+    {
+        // obs-dup-xref is stored on west and names east's Patient/dup: west's own Patient/dup is not what it includes.
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertInclude(
+            [Page(Entry("Observation", CrossOwnerObservation, "match"), Entry("Patient", $"{West}/Patient/dup", "include"))], ["obs-dup-xref"], East, West));
+        ReferencePathWitness.AssertInclude(
+            [Page(Entry("Observation", CrossOwnerObservation, "match"), Entry("Patient", $"{East}/Patient/dup", "include"))], ["obs-dup-xref"], East, West);
+    }
+
     private static void RevIncludeFails(IEnumerable<string> includes) =>
         Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertRevInclude(
             [Page([.. Dups, .. includes.Select(u => Observation(u, "include"))])], East, West));

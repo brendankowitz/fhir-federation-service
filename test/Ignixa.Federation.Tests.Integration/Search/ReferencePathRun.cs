@@ -12,7 +12,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// <c>/metadata</c> must publish the Observation reference view, <c>Patient?name=Orchid&amp;_revinclude=Observation:subject&amp;_count=3</c>
 /// and <c>Observation?subject:Patient.name=Orchid</c> must return exactly the entries <see cref="ReferencePathWitness"/> expects,
 /// and, because the seeds witness token OR lists on every owner, one OR list of three alternatives per certified parameter
-/// (Patient <c>_id</c>, Observation <c>_id</c> and <c>code</c>), a narrow <c>_include=Observation:subject:Patient</c> and a narrow
+/// (Patient <c>_id</c>, Observation <c>_id</c> and <c>code</c>), a narrow <c>_include=Observation:subject:Patient</c> (paged one
+/// match at a time, so each page's includes are checked against that page's matches) and a narrow
 /// distributed <c>_has</c> must be admitted with 200 and exactly the owner-qualified entries the seeds imply. The opt-in native
 /// test runs it over native shards; <see cref="CommittedReferenceSeedTests"/> runs the identical procedure over scripted owners.
 /// </summary>
@@ -70,12 +71,14 @@ internal static class ReferencePathRun
             ReferencePathWitness.AssertTokenList(await ReadPagesAsync(host, search, name, receipts, cancellationToken), type, parameter, arms, eastBase, westBase);
         }
 
-        // _include: three Observations whose subjects are relative (east and west obs-dup, its own Patient/dup) and absolute
-        // across owners (west obs-dup-xref names east's dup, east ref-dup-west names west's dup), so both owners' Orchids are
-        // included, each once at its own base.
-        string[] includedIds = ["obs-dup", "obs-dup-xref", "ref-dup-west"];
+        // _include, paged one match per page so the includes are judged per page. The three ids select three Observations: east's
+        // tok-e-1 (a relative subject: east's tok-pat-east), west's tok-w-1 (relative: west's tok-pat-west) and west's
+        // obs-dup-xref, whose absolute subject names east's Patient/dup. A server that ignores absolute references would
+        // resolve that subject on west, so the cross-owner target is distinguishable from the two relative ones.
+        string[] includedIds = ["tok-e-1", "tok-w-1", "obs-dup-xref"];
         IReadOnlyList<string> include = await ReadPagesAsync(
-            host, $"/Observation?_id={string.Join(',', includedIds)}&_include=Observation:subject:Patient", "include", receipts, cancellationToken);
+            host, $"/Observation?_id={string.Join(',', includedIds)}&_include=Observation:subject:Patient&_count=1", "include", receipts, cancellationToken);
+        include.Count.ShouldBeGreaterThan(1, "_count=1 must page the three matches, or the per-page include rule is not exercised.");
         ReferencePathWitness.AssertInclude(include, includedIds, eastBase, westBase);
 
         // The distributed _has: the Patients named by Observations with one token code, which each owner holds once.
