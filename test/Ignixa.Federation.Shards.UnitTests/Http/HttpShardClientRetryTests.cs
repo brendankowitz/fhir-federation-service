@@ -17,23 +17,24 @@ public sealed class HttpShardClientRetryTests
 
     private const string NextQuery = "?name=Sarah&_count=10&ct=Y3Vyc29y";
 
-    // The deadline of a call whose every exchange is a loopback hangup: far above any runner's worst case for two of them.
-    private static readonly TimeSpan HangupCallTimeout = TimeSpan.FromMinutes(2);
+    // The deadline of a call that runs the retry path at real loopback servers, with the real 200 ms backoff between its two
+    // exchanges: far above any runner's worst case, so a starved runner cannot turn the retry into a deadline timeout.
+    private static readonly TimeSpan RetryCallTimeout = TimeSpan.FromMinutes(2);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
     public async Task GetSearch503ThenOk_RetriesOnceAndMetersBothSends()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         string page = shard.SarahPage(null, null, Searchsets.Entry(Searchsets.Patient("p1")));
         shard.Server.Respond(ScriptedResponse.Status(503, SecretBody), ScriptedResponse.Json(page));
 
-        ShardPage result = await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        Task<ShardPage> call = await SettledAsync(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
 
-        result.Entries.ShouldHaveSingleItem();
         shard.Server.Requests.Select(r => (r.Method, r.Target)).ShouldBe([("GET", "/fhir/Patient?name=Sarah&_count=10"), ("GET", "/fhir/Patient?name=Sarah&_count=10")]);
         shard.Meter.Sends.Count.ShouldBe(2);
+        (await call).Entries.ShouldHaveSingleItem();
         shard.Meter.Bytes.ShouldBe(Encoding.UTF8.GetByteCount(page));
         shard.Credentials.Calls.ShouldBe(1);
     }
@@ -41,13 +42,15 @@ public sealed class HttpShardClientRetryTests
     [Fact]
     public async Task RetriedAttempt_CarriesTheSameHeadersAndAFreshExactRequest()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         shard.Server.Respond(ScriptedResponse.Status(503), ScriptedResponse.Json(shard.SarahPage()));
 
-        await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        Task<ShardPage> call = await SettledAsync(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
 
         IReadOnlyList<RecordedRequest> requests = shard.Server.Requests;
         requests.Count.ShouldBe(2);
+        shard.Meter.Sends.Count.ShouldBe(2);
+        await call;
         foreach (RecordedRequest request in requests)
         {
             request.HeaderValues("Authorization").ShouldBe(["Bearer " + SyntheticCredentials.Token]);
@@ -65,28 +68,31 @@ public sealed class HttpShardClientRetryTests
     [InlineData(504)]
     public async Task TransientStatus_IsRetriedOnce(int status)
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         shard.Server.Respond(ScriptedResponse.Status(status, SecretBody), ScriptedResponse.Json(shard.SarahPage()));
 
-        await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        Task<ShardPage> call = await SettledAsync(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
 
         shard.Server.Requests.Count.ShouldBe(2);
+        shard.Meter.Sends.Count.ShouldBe(2);
+        await call;
     }
 
     [Fact]
     public async Task Get503Twice_StopsAfterOneRetryAndReportsTheBackendStatus()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         shard.Server.Respond(ScriptedResponse.Status(503, SecretBody), ScriptedResponse.Status(503, SecretBody), ScriptedResponse.Json(shard.SarahPage()));
 
-        ShardCallException failure = await Should.ThrowAsync<ShardCallException>(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct));
+        ShardCallException failure = await Should.ThrowAsync<ShardCallException>(
+            () => shard.Client.SearchAsync(shard.SarahRequest(), Ct).WaitAsync(RetryCallTimeout + TimeSpan.FromSeconds(30), Ct));
 
+        shard.Server.Requests.Count.ShouldBe(2);
+        shard.Meter.Sends.Count.ShouldBe(2);
         failure.Failure.ShouldBe(ShardCallFailure.UnexpectedStatus);
         failure.StatusCode.ShouldBe(503);
         failure.InnerException.ShouldBeNull();
         failure.Message.ShouldNotContain("internal detail");
-        shard.Server.Requests.Count.ShouldBe(2);
-        shard.Meter.Sends.Count.ShouldBe(2);
     }
 
     [Theory]
@@ -129,13 +135,14 @@ public sealed class HttpShardClientRetryTests
     public async Task CursorRedeemedByGet_IsRetriedEvenWhenTheSearchWasAPost()
     {
         // The search that produced this cursor was a POST; redeeming its next link follows it with a GET.
-        await using var shard = ShardHarness.Start(ShardHarness.Follow);
+        await using var shard = ShardHarness.Start(ShardHarness.Follow, callTimeout: RetryCallTimeout);
         shard.Server.Respond(ScriptedResponse.Status(503), ScriptedResponse.Json(Searchsets.Page(self: null)));
 
-        await shard.Client.ContinueAsync(shard.Cursor(NextQuery, NextLinkRedemption.FollowGet), Ct);
+        Task<ShardPage> call = await SettledAsync(shard.Client.ContinueAsync(shard.Cursor(NextQuery, NextLinkRedemption.FollowGet), Ct));
 
         shard.Server.Requests.Select(r => r.Method).ShouldBe(["GET", "GET"]);
         shard.Meter.Sends.Count.ShouldBe(2);
+        await call;
     }
 
     [Fact]
@@ -155,14 +162,14 @@ public sealed class HttpShardClientRetryTests
     [Fact]
     public async Task Read503ThenOk_RetriesOnce()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         shard.Server.Respond(ScriptedResponse.Status(503, SecretBody), ScriptedResponse.Json("{\"resourceType\":\"Patient\",\"id\":\"p1\"}"));
 
-        ShardReadResult result = await shard.Client.ReadAsync(Key(shard, "p1"), Ct);
+        Task<ShardReadResult> call = await SettledAsync(shard.Client.ReadAsync(Key(shard, "p1"), Ct));
 
-        result.Resource.Length.ShouldBeGreaterThan(0);
         shard.Server.Requests.Select(r => r.Target).ShouldBe(["/fhir/Patient/p1", "/fhir/Patient/p1"]);
         shard.Meter.Sends.Count.ShouldBe(2);
+        (await call).Resource.Length.ShouldBeGreaterThan(0);
     }
 
     [Theory]
@@ -235,15 +242,15 @@ public sealed class HttpShardClientRetryTests
     [Fact]
     public async Task GetConnectionClosedWithoutAnAnswer_IsRetriedOnceByTheClientAndEverySendIsMetered()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         string page = shard.SarahPage(null, null, Searchsets.Entry(Searchsets.Patient("p1")));
         shard.Server.Respond(ScriptedResponse.Hangup(), ScriptedResponse.Json(page));
 
-        ShardPage result = await Guard(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
+        Task<ShardPage> call = await SettledAsync(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
 
-        result.Entries.ShouldHaveSingleItem();
         shard.Server.Requests.Count.ShouldBe(2);
         shard.Meter.Sends.Count.ShouldBe(2);
+        (await call).Entries.ShouldHaveSingleItem();
         shard.Credentials.Calls.ShouldBe(1);
     }
 
@@ -255,11 +262,11 @@ public sealed class HttpShardClientRetryTests
     [Fact]
     public async Task GetConnectionClosedTwice_FailsAsTransportAfterExactlyTwoSendsWhateverIsQueued()
     {
-        await using var shard = ShardHarness.Start(callTimeout: HangupCallTimeout);
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         shard.Server.Respond(ScriptedResponse.Hangup(), ScriptedResponse.Hangup(), ScriptedResponse.Json(shard.SarahPage()));
 
         ShardCallException failure = await Should.ThrowAsync<ShardCallException>(
-            () => shard.Client.SearchAsync(shard.SarahRequest(), Ct).WaitAsync(HangupCallTimeout + TimeSpan.FromSeconds(30), Ct));
+            () => shard.Client.SearchAsync(shard.SarahRequest(), Ct).WaitAsync(RetryCallTimeout + TimeSpan.FromSeconds(30), Ct));
 
         shard.Server.Requests.Count.ShouldBe(2);
         shard.Meter.Sends.Count.ShouldBe(2);
@@ -326,15 +333,16 @@ public sealed class HttpShardClientRetryTests
     [Fact]
     public async Task BodyTruncatedOnTheWire_IsRetriedOnceAndMeterCountsEveryByteConsumed()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         string page = shard.SarahPage(null, null, Searchsets.Entry(Searchsets.Patient("p1")));
         ScriptedResponse truncated = ScriptedResponse.Json(page).TruncatingBody();
         shard.Server.Respond(truncated, ScriptedResponse.Json(page));
 
-        ShardPage result = await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        Task<ShardPage> call = await SettledAsync(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
 
-        result.Entries.ShouldHaveSingleItem();
+        shard.Server.Requests.Count.ShouldBe(2);
         shard.Meter.Sends.Count.ShouldBe(2);
+        (await call).Entries.ShouldHaveSingleItem();
         shard.Meter.Bytes.ShouldBe(2L * Encoding.UTF8.GetByteCount(page));
     }
 
@@ -367,16 +375,17 @@ public sealed class HttpShardClientRetryTests
     [Fact]
     public async Task MeterDenyingTheRetry_PropagatesUnchangedWithoutASecondPhysicalSend()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         var exhausted = new InvalidOperationException("synthetic budget exhausted");
         shard.Meter.ThrowOnSend = exhausted;
         shard.Meter.ThrowFromSend = 2;
         shard.Server.Respond(ScriptedResponse.Status(503), ScriptedResponse.Json(shard.SarahPage()));
 
-        (await Should.ThrowAsync<InvalidOperationException>(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct))).ShouldBeSameAs(exhausted);
+        Task<ShardPage> call = await SettledAsync(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
 
         shard.Server.Requests.ShouldHaveSingleItem();
         shard.Meter.Sends.Count.ShouldBe(2);
+        (await Should.ThrowAsync<InvalidOperationException>(() => call)).ShouldBeSameAs(exhausted);
     }
 
     [Fact]
@@ -397,15 +406,17 @@ public sealed class HttpShardClientRetryTests
     [Fact]
     public async Task MeterDenyingTheRetryWithAWireLikeException_IsNotATransportFailure()
     {
-        await using var shard = ShardHarness.Start();
+        await using var shard = ShardHarness.Start(callTimeout: RetryCallTimeout);
         var denial = new IOException("synthetic meter store unavailable");
         shard.Meter.ThrowOnSend = denial;
         shard.Meter.ThrowFromSend = 2;
         shard.Server.Respond(ScriptedResponse.Status(503), ScriptedResponse.Json(shard.SarahPage()));
 
-        (await Should.ThrowAsync<IOException>(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct))).ShouldBeSameAs(denial);
+        Task<ShardPage> call = await SettledAsync(shard.Client.SearchAsync(shard.SarahRequest(), Ct));
 
         shard.Server.Requests.ShouldHaveSingleItem();
+        shard.Meter.Sends.Count.ShouldBe(2);
+        (await Should.ThrowAsync<IOException>(() => call)).ShouldBeSameAs(denial);
     }
 
     [Fact]
@@ -599,6 +610,18 @@ public sealed class HttpShardClientRetryTests
 
     // Every await on a call is bounded, so a regression fails the test rather than hanging the run.
     private static Task<T> Guard<T>(Task<T> call) => call.WaitAsync(TimeSpan.FromSeconds(15), Ct);
+
+    // Waits for a retry-path call to end, however it ends, at most 30 s past its RetryCallTimeout deadline, without
+    // observing its outcome. The test asserts the send counts first and reads the outcome after, so a run that fails anyway
+    // names the missing or extra send rather than the outcome it caused.
+    private static async Task<Task<T>> SettledAsync<T>(Task<T> call)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        await Task.WhenAny(call, Task.Delay(RetryCallTimeout + TimeSpan.FromSeconds(30), guard.Token));
+        await guard.CancelAsync();
+        call.IsCompleted.ShouldBeTrue("the call outlived its deadline by 30 s");
+        return call;
+    }
 
     private sealed class BackoffClock : TimeProvider
     {

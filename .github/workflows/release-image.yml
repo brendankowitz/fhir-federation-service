@@ -1,0 +1,353 @@
+# Builds the gateway image from deploy/Dockerfile. Pull requests get a dry run: the same version, tags, labels,
+# provenance and SBOM as a release, written to a local OCI archive, never pushed. Publishing happens only from a v*
+# tag, pushed or re-run by manual dispatch, whose version equals the one Directory.Build.props builds.
+#
+# Stable versions only: tools/release_version.py refuses a VersionSuffix, so prereleases are not published here. In this
+# repository, a tag push or dispatch that may not publish (a mistyped tag, a mismatched version) fails the run; a pull
+# request or a fork is simply not a release.
+#
+# Publishing is serialized across all release tags (one queue, nothing cancelled). Each release first looks up its exact
+# :X.Y.Z. If it already exists, it is never rebuilt or overwritten: a rerun reuses its digest, but only if that digest is
+# a release exactly as this workflow publishes it (an OCI index of one linux/amd64 image and its one buildx attestation,
+# carrying an SPDX SBOM and SLSA provenance) and the image is labelled exactly X.Y.Z and with the tag's commit, and only
+# re-evaluates promotion. If the registry cannot confirm either way, or
+# the label is missing, unreadable or different, the job fails before any tag is written. Otherwise :X.Y.Z is built and pushed, with its
+# created label and timestamps taken from the tagged commit (SOURCE_DATE_EPOCH). Then, still inside that queue, it
+# re-reads the repository's v* tags and the registry's current :X.Y and :latest (their OCI version labels), and points
+# both at the :X.Y.Z digest only if X.Y.Z is at least all of them. An unreadable label keeps them where they are. Only a
+# push to the registry from outside this workflow can still race it.
+#
+# Not atomic: the :X.Y.Z push and the :X.Y and :latest update are separate registry writes, and the alias update is one
+# imagetools create that writes each tag in turn. A failure after the push can leave :X.Y.Z published and the aliases
+# unmoved, or one alias moved and the other not. Rerunning the release reconciles them: it reuses :X.Y.Z and decides
+# the aliases again.
+name: Release image
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, without the v (for example 1.0.0). Run from the tag v<version>.
+        required: true
+        type: string
+  # Everything the image build reads: deploy/Dockerfile's COPY inputs (the root build files, src/ and LICENSE), the
+  # build context filter, the version reader and this workflow.
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - 'src/**'
+      - 'Directory.Build.props'
+      - 'Directory.Packages.props'
+      - 'global.json'
+      - 'nuget.config'
+      - '.editorconfig'
+      - 'Ignixa.Federation.slnx'
+      - 'LICENSE'
+      - '.dockerignore'
+      - 'tools/release_version*.py'
+      - '.github/workflows/release-image.yml'
+
+permissions: {}
+
+# Pull requests share a group per ref, so a new push cancels the old dry run. Every other run has a group of its own,
+# so no run evicts another pending one; releases are serialized by the publish job's own queue.
+concurrency:
+  group: release-image-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/brendankowitz/fhir-federation-service
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.props.outputs.version }}
+      floating: ${{ steps.props.outputs.floating }}
+      publish_eligible: ${{ steps.props.outputs.publish_eligible }}
+      created: ${{ steps.props.outputs.created }}
+      epoch: ${{ steps.props.outputs.epoch }}
+    steps:
+      # Full history, so the dry run's preview sees every v* tag.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # tools/release_version.py refuses anything but a stable SemVer 2.0.0 version; its tests run first. The Dockerfile
+      # then re-checks the version against the published host, so a misreading here fails the build.
+      - name: Test the version reader
+        run: python3 -B tools/release_version_test.py
+
+      # publish_eligible is this run's case-sensitive gate decision (GitHub's expression comparisons ignore case). The
+      # dispatch input reaches it only through the environment. In this repository, a tag push or dispatch that may not
+      # publish fails here, with a fixed message, so it never goes green without an image.
+      - name: Read the version Directory.Build.props builds, and whether this run may publish it
+        id: props
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python3 -B tools/release_version.py read Directory.Build.props
+
+  dry-run:
+    if: github.event_name == 'pull_request'
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A preview from this checkout's tags; a release decides :X.Y and :latest again when it publishes.
+      - name: Image tags and labels a release of this version would get
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.floating == 'true' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.floating == 'true' }}
+          labels: org.opencontainers.image.created=${{ needs.version.outputs.created }}
+
+      # Buildx, the BuildKit image and (below) the SBOM scanner are pinned, so a release tag fixes the builder too.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Build without pushing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          build-args: RELEASE_VERSION=${{ needs.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/image.oci.tar
+
+      - name: Summarise
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Release image dry run (not pushed)"
+            echo "Version: \`$VERSION\`"
+            echo "Tags a release would push:"
+            echo "$TAGS" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    # The job, its release environment and packages: write are reached only when ALL of these hold:
+    #   1. the run is in brendankowitz/fhir-federation-service (never a fork);
+    #   2. the event is a push of a v* tag, or a manual dispatch;
+    #   3. the ref is exactly refs/tags/v<version>, the version Directory.Build.props builds at that ref;
+    #   4. a dispatch requested exactly that version;
+    #   5. publish_eligible, the version job's case-sensitive check of 1-4 (tools/release_version.py, unit-tested):
+    #      GitHub's == ignores case, so 1-4 alone would admit refs/tags/V1.0.0.
+    # The first step re-checks it (tools/release_version.py gate) as a second line of defence.
+    if: >-
+      github.repository == 'brendankowitz/fhir-federation-service'
+      && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch')
+      && github.ref == format('refs/tags/v{0}', needs.version.outputs.version)
+      && (github.event_name != 'workflow_dispatch' || inputs.version == needs.version.outputs.version)
+      && needs.version.outputs.publish_eligible == 'true'
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    # One queue for every release ref: a slow or awaiting-approval older release cannot overtake a newer one, and the
+    # floating-tag decision below runs with no other release in flight. queue: max keeps every pending release instead
+    # of cancelling it (as docs.yml's Pages deployment does).
+    concurrency:
+      group: release-image-publish
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A release is always a tag's commit: a dispatch re-runs a tag, it never publishes a branch. The dispatch input
+      # reaches the check only through the environment, and its refusal never repeats it.
+      - name: Refuse a ref or version that does not match Directory.Build.props
+        id: gate
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python3 -B tools/release_version.py gate
+
+      # GITHUB_SHA and the checkout are fixed when the run starts, but the tag can move while the release waits in the
+      # queue. So the repository's tag v<version> is resolved now (annotated tags peeled to their commit) and must still
+      # point at this run's commit; it is checked again right before the build pushes, after :X.Y.Z is pushed or reused
+      # (so a tag moved during the build fails the run even when the aliases do not move), and in the alias move's step.
+      # Each check leaves a window before the write it guards (the build itself, for the push), which only a tag ruleset
+      # that forbids updating and deleting v* tags closes (deploy/README). A tag moved during the build leaves :X.Y.Z
+      # labelled with the old commit: the alias move refuses, and a rerun's reuse check fails on the revision label.
+      - name: Refuse a tag that no longer points at this run's commit
+        id: tag
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py verify-tag
+
+      # Buildx (pinned, with the BuildKit image) and the GHCR login come before every registry read: the exact tag's
+      # label is read by digest with buildx, and the floating tags' labels later, so a private package (as GHCR creates
+      # it on the first publish) is readable. No tag is written until the exact-version lookup below decides.
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Log in to GHCR
+        id: login
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # An existing :X.Y.Z is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates promotion,
+      # after checking, by digest, that it is an OCI index of one linux/amd64 image and that image's one buildx
+      # attestation (read raw, it must carry an SPDX SBOM and SLSA provenance; a standalone image, such as the index's
+      # child, is refused), that each of those statements, fetched by digest and checked against it, is an in-toto
+      # Statement of its annotated type about that image, and that the image is labelled exactly X.Y.Z and with this
+      # tag's commit (GITHUB_SHA, which metadata-action writes as org.opencontainers.image.revision when it builds).
+      # Out of scope: who produced the artifact. The provenance is not verified against a trusted signer; reuse
+      # establishes matching labels, platform and a self-consistent attestation, and the v* tag rulesets and this job's
+      # packages: write scope limit who can push. Absent only on a 404 for its own
+      # manifest; an unreadable lookup, a different shape, a missing attestation, or a missing, unreadable or different
+      # label fails the job here, before any write.
+      - name: Look up the exact version in the registry
+        id: exact
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py exact
+
+      # Only the exact version here; :X.Y and :latest are decided after the push. The created label is the tagged
+      # commit's time, not the build's.
+      - name: Image tag and labels
+        id: meta
+        if: steps.exact.outputs.exists == 'false'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
+          labels: org.opencontainers.image.created=${{ needs.version.outputs.created }}
+
+      - name: Refuse a tag moved before the push
+        id: tag-before-push
+        if: steps.exact.outputs.exists == 'false'
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py verify-tag
+
+      - name: Build and push
+        id: build
+        if: steps.exact.outputs.exists == 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          build-args: RELEASE_VERSION=${{ needs.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          push: true
+
+      # After :X.Y.Z is pushed (or reused), and whether or not the aliases then move: a tag moved during the build means
+      # :X.Y.Z may hold the old commit, so the run fails here instead of reporting success.
+      - name: Refuse a tag moved during the build
+        id: tag-after-push
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py verify-tag
+
+      # Decided now, inside the serialized job and after :X.Y.Z exists (so the package exists): the repository's current
+      # v* tags and the registry's current :X.Y and :latest labels. A floating tag is absent only on a 404 for its own
+      # manifest; any other answer, or any failure reading an existing tag's label, keeps both where they are.
+      - name: Decide whether :X.Y and :latest move
+        id: floating
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py floating
+
+      # Retags the :X.Y.Z index (image and attestations) by digest; nothing is rebuilt. The tag is re-checked in this
+      # same step, immediately before the write (bash stops at the first failing command).
+      - name: Move :X.Y and :latest to this release
+        id: move
+        if: steps.floating.outputs.floating == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          MINOR: ${{ steps.floating.outputs.minor }}
+          DIGEST: ${{ steps.exact.outputs.digest || steps.build.outputs.digest }}
+        run: |
+          python3 -B tools/release_version.py verify-tag
+          docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+
+      # Written whenever :X.Y.Z exists (pushed now or reused), even if promotion then failed.
+      - name: Summarise
+        id: summary
+        if: always() && (steps.build.outcome == 'success' || steps.exact.outputs.exists == 'true')
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          DIGEST: ${{ steps.exact.outputs.digest || steps.build.outputs.digest }}
+          REUSED: ${{ steps.exact.outputs.exists }}
+          DECIDED: ${{ steps.floating.outcome }}
+          FLOATING: ${{ steps.floating.outputs.floating }}
+          MOVED: ${{ steps.move.outcome }}
+          MINOR: ${{ steps.floating.outputs.minor }}
+        run: |
+          {
+            if [ "$REUSED" = true ]; then
+              echo "### ${IMAGE}:${VERSION} already existed at ${DIGEST} (not rebuilt)"
+            else
+              echo "### Published ${IMAGE}:${VERSION} at ${DIGEST}"
+            fi
+            if [ "$DECIDED" != success ]; then
+              echo "The promotion decision did not complete (${DECIDED}); :X.Y and :latest were not moved."
+            elif [ "$FLOATING" != true ]; then
+              echo "\`:${MINOR}\` and \`:latest\` were left where they were (see the decision step)."
+            elif [ "$MOVED" = success ]; then
+              echo "- \`${IMAGE}:${MINOR}\`"
+              echo "- \`${IMAGE}:latest\`"
+            else
+              echo "Moving \`:${MINOR}\` and \`:latest\` failed (${MOVED}); re-run to retry."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

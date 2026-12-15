@@ -26,7 +26,7 @@ export default defineConfig({
           'client-developer-guide', 'client-http', 'client-bundles', 'client-reads',
           'client-paging', 'client-errors', 'sample-client',
         ] },
-        { label: 'Reference', items: ['configuration', 'contracts', 'client-api'] },
+        { label: 'Reference', items: ['configuration', 'contracts', 'client-api', 'releases'] },
       ],
     }),
   ],

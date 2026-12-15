@@ -20,10 +20,11 @@
     <NuGetAuditLevel>low</NuGetAuditLevel>
   </PropertyGroup>
 
-  <!-- Package metadata. This is the only build file that names the repository. -->
+  <!-- Package metadata. This is the only build file that names the repository. VersionPrefix is the release version:
+       every assembly reports it, CHANGELOG.md's latest release must name it, and the release image workflow publishes
+       only the tag v<version>. -->
   <PropertyGroup>
-    <VersionPrefix>0.1.0</VersionPrefix>
-    <VersionSuffix>alpha</VersionSuffix>
+    <VersionPrefix>1.0.0</VersionPrefix>
     <IsPackable>false</IsPackable>
     <Authors>Brendan Kowitz</Authors>
     <Company>Brendan Kowitz</Company>
@@ -41,9 +42,12 @@
     <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
 
-  <!-- Production code under src/: public API must be documented (CS1591 stays an error via TreatWarningsAsErrors). -->
+  <!-- Production code under src/: public API must be documented (CS1591 stays an error via TreatWarningsAsErrors). The
+       shipped projects commit packages.lock.json, and the image restores them in locked mode, so a release tag fixes
+       every package and its content hash. A package change must update the lock files (dotnet restore does). -->
   <PropertyGroup Condition="$(MSBuildProjectDirectory.StartsWith('$(MSBuildThisFileDirectory)src'))">
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
 
   <!-- Test projects under test/. -->
