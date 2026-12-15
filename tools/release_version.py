@@ -358,24 +358,63 @@ def image_version(reference, run=subprocess.run):
     return label if isinstance(label, str) and label else None
 
 
+_INDEX_TYPES = ('application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json')
+_IMAGE_TYPES = ('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json')
+_LINUX_AMD64 = {'architecture': 'amd64', 'os': 'linux'}
+
+
+def _is_attestation_of(entry, image_digest):
+    """Whether an index entry is exactly buildx's attestation manifest for the image `image_digest`."""
+    annotations = entry.get('annotations')
+    return (entry.get('mediaType') in _IMAGE_TYPES
+            and entry.get('platform') == {'architecture': 'unknown', 'os': 'unknown'}
+            and isinstance(annotations, dict)
+            and annotations.get('vnd.docker.reference.type') == 'attestation-manifest'
+            and annotations.get('vnd.docker.reference.digest') == image_digest)
+
+
+def _single_linux_amd64(whole):
+    """The config of the one runnable linux/amd64 image in buildx's `{{json .}}` document, or None (see image_labels)."""
+    if not isinstance(whole, dict) or not isinstance(whole.get('manifest'), dict):
+        return None
+    manifest, config = whole['manifest'], whole.get('image')
+    kind = manifest.get('mediaType')
+    if kind in _INDEX_TYPES:
+        entries = manifest.get('manifests')
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            return None
+        images = [entry for entry in entries if entry.get('platform') != {'architecture': 'unknown', 'os': 'unknown'}]
+        if len(images) != 1 or images[0].get('platform') != _LINUX_AMD64 or images[0].get('mediaType') not in _IMAGE_TYPES:
+            return None
+        if not all(_is_attestation_of(entry, images[0].get('digest')) for entry in entries if entry is not images[0]):
+            return None
+    elif kind not in _IMAGE_TYPES:
+        return None
+    if not isinstance(config, dict) or config.get('os') != 'linux' or config.get('architecture') != 'amd64' or config.get('variant'):
+        return None
+    return config
+
+
 def image_labels(reference, run=subprocess.run):
-    """The OCI labels of the linux/amd64 image `reference` names (a tag or a digest), or None if they cannot be read:
-    buildx failing for any reason (including a "not found" for a child manifest or config blob), or no linux/amd64
-    image. A single-platform image (a standalone manifest, or an index with one image) must have a config with
-    os=linux and architecture=amd64; a multi-platform index must have a linux/amd64 entry, whose config says the same,
-    and the labels are that image's."""
-    inspected = run(['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .Image}}'],
+    """The OCI labels of the one linux/amd64 image `reference` names (a tag or a digest), or None if they cannot be read.
+
+    Read from one `buildx imagetools inspect --format '{{json .}}'`, so the structure and the labels are the same
+    snapshot. Promotion moves the whole manifest, so it must hold exactly one runnable image, linux/amd64 (no variant):
+    a standalone image manifest, or an index of that one image plus only attestation manifests exactly as buildx writes
+    them (platform unknown/unknown, annotated as the attestation-manifest of that image). Any other entry, a second
+    image of any platform or version, an unknown manifest type, a config that is not linux/amd64, or buildx failing
+    (including a "not found" for a child manifest or config blob) is None.
+    """
+    inspected = run(['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .}}'],
                     capture_output=True, text=True)
     if inspected.returncode != 0:
         return None
     try:
-        document = json.loads(inspected.stdout)
+        whole = json.loads(inspected.stdout)
     except ValueError:
         return None
-    # A single-platform image is its config; a multi-platform one is a map from platform to config.
-    config = document if isinstance(document, dict) and 'config' in document else (
-        document.get('linux/amd64') if isinstance(document, dict) else None)
-    if not isinstance(config, dict) or config.get('os') != 'linux' or config.get('architecture') != 'amd64':
+    config = _single_linux_amd64(whole)
+    if config is None:
         return None
     inner = config.get('config')
     labels = inner.get('Labels') if isinstance(inner, dict) else None

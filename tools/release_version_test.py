@@ -220,7 +220,8 @@ class RegistryVersionTests(unittest.TestCase):
 
     @staticmethod
     def image(labels):
-        return json.dumps({'architecture': 'amd64', 'os': 'linux', 'config': {'Labels': labels}})
+        """buildx's `{{json .}}` for a release as buildx pushes it: one linux/amd64 image and its attestation."""
+        return json.dumps(buildx_index(config_with(labels)))
 
     def test_a_404_for_the_tag_manifest_is_absent_and_reads_nothing_else(self):
         version, calls = self.inspect(404)
@@ -448,51 +449,115 @@ class ExactTagTests(unittest.TestCase):
 
     @staticmethod
     def inspected_as(document):
-        """A labels reader backed by the real image_labels, over a raw buildx `.Image` document for the digest."""
+        """A labels reader backed by the real image_labels, over a raw buildx `{{json .}}` document for the digest."""
         def run(arguments, **_):
             return subprocess.CompletedProcess(arguments, 0, json.dumps(document), '')
 
         return lambda digest: image_labels(f'{IMAGE}@{digest}', run=run)
 
-    @staticmethod
-    def config(os_name='linux', architecture='amd64', version='2.0.0', revision=COMMIT):
-        config = {'config': {'Labels': {'org.opencontainers.image.version': version,
-                                        'org.opencontainers.image.revision': revision}}}
-        if os_name is not None:
-            config['os'] = os_name
-        if architecture is not None:
-            config['architecture'] = architecture
-        return config
-
     def reuse(self, document):
         return exact_action(('present', DIGEST), EXPECTED, self.inspected_as(document))[0]
 
-    def test_a_single_platform_image_for_linux_amd64_is_reused(self):
-        self.assertEqual(self.reuse(self.config()), 'reuse')
+    def test_a_buildx_index_of_one_linux_amd64_image_and_its_attestation_is_reused(self):
+        self.assertEqual(self.reuse(buildx_index(release_config())), 'reuse')
 
-    def test_a_single_platform_image_for_another_platform_is_refused_even_with_matching_labels(self):
+    def test_a_standalone_linux_amd64_manifest_is_reused(self):
+        self.assertEqual(self.reuse(standalone(release_config())), 'reuse')
+
+    def test_an_image_for_another_platform_is_refused_even_with_matching_labels(self):
         for os_name, architecture in (('linux', 'arm64'), ('linux', 'arm'), ('windows', 'amd64'), ('linux', 'AMD64')):
             with self.subTest(platform=f'{os_name}/{architecture}'):
-                self.assertEqual(self.reuse(self.config(os_name, architecture)), 'fail')
+                self.assertEqual(self.reuse(standalone(release_config(os_name, architecture))), 'fail')
+                self.assertEqual(self.reuse(buildx_index(
+                    release_config(os_name, architecture), platform={'os': os_name, 'architecture': architecture})), 'fail')
 
-    def test_a_single_platform_image_whose_platform_cannot_be_read_is_refused(self):
+    def test_an_image_whose_platform_cannot_be_read_is_refused(self):
         for os_name, architecture in ((None, 'amd64'), ('linux', None), (None, None), ('linux', 7)):
             with self.subTest(platform=f'{os_name}/{architecture}'):
-                self.assertEqual(self.reuse(self.config(os_name, architecture)), 'fail')
+                self.assertEqual(self.reuse(standalone(release_config(os_name, architecture))), 'fail')
+        self.assertEqual(self.reuse(buildx_index(release_config(), platform={'os': 'linux', 'architecture': 'amd64', 'variant': 'v3'})), 'fail')
+        self.assertEqual(self.reuse({'name': IMAGE, 'manifest': {'mediaType': 'application/octet-stream'}, 'image': release_config()}), 'fail')
+
+    def test_an_index_with_another_runnable_image_besides_linux_amd64_is_refused(self):
+        # The amd64 image is the release, but the arm64 one is another version and commit. Promotion moves the whole
+        # index, so an arm64 client would pull the wrong release through :latest or :X.Y.
+        mixed = buildx_index(
+            {'linux/amd64': release_config(), 'linux/arm64': release_config('linux', 'arm64', '1.8.0', OTHER_COMMIT)},
+            extra=[image_descriptor('linux', 'arm64', ARM64_DIGEST)])
+        self.assertEqual(self.reuse(mixed), 'fail')
+
+        # Even an arm64 image with the same labels is a second runnable image, which no release of this workflow has.
+        same = buildx_index(
+            {'linux/amd64': release_config(), 'linux/arm64': release_config('linux', 'arm64')},
+            extra=[image_descriptor('linux', 'arm64', ARM64_DIGEST)])
+        self.assertEqual(self.reuse(same), 'fail')
 
     def test_an_index_without_linux_amd64_is_refused(self):
-        self.assertEqual(self.reuse({'linux/arm64': self.config('linux', 'arm64'), 'linux/arm/v7': self.config('linux', 'arm')}), 'fail')
+        arm_only = {'name': IMAGE, 'manifest': {'mediaType': INDEX_TYPE, 'manifests': [
+            image_descriptor('linux', 'arm64', ARM64_DIGEST), attestation(ARM64_DIGEST)]},
+            'image': release_config('linux', 'arm64')}
+        self.assertEqual(self.reuse(arm_only), 'fail')
 
-    def test_an_index_with_linux_amd64_is_reused_on_that_image_s_labels(self):
-        index = {'linux/arm64': self.config('linux', 'arm64', version='1.8.0', revision=OTHER_COMMIT), 'linux/amd64': self.config()}
-        self.assertEqual(self.reuse(index), 'reuse')
+    def test_only_the_exact_attestation_shape_is_ignored(self):
+        not_attestations = {
+            'another annotation type': attestation(AMD64_DIGEST, kind='something-else'),
+            'no annotations': {**attestation(AMD64_DIGEST), 'annotations': {}},
+            'a real platform': {**attestation(AMD64_DIGEST), 'platform': {'os': 'linux', 'architecture': 'arm64'}},
+            'a platform variant': {**attestation(AMD64_DIGEST), 'platform': {'os': 'unknown', 'architecture': 'unknown', 'variant': 'v1'}},
+            'attesting another image': attestation(ARM64_DIGEST),
+            'not a manifest': {**attestation(AMD64_DIGEST), 'mediaType': INDEX_TYPE},
+        }
+        for name, entry in not_attestations.items():
+            with self.subTest(name):
+                document = buildx_index(release_config())
+                document['manifest']['manifests'][1] = entry
+                self.assertEqual(self.reuse(document), 'fail')
 
-        # The labels checked are the amd64 image's, not another platform's.
-        mislabelled = {'linux/arm64': self.config('linux', 'arm64'), 'linux/amd64': self.config(version='1.8.0')}
-        self.assertEqual(self.reuse(mislabelled), 'fail')
 
-    def test_an_index_whose_linux_amd64_entry_is_another_platform_is_refused(self):
-        self.assertEqual(self.reuse({'linux/amd64': self.config('linux', 'arm64')}), 'fail')
+INDEX_TYPE = 'application/vnd.oci.image.index.v1+json'
+MANIFEST_TYPE = 'application/vnd.oci.image.manifest.v1+json'
+AMD64_DIGEST = 'sha256:' + 'a' * 64
+ARM64_DIGEST = 'sha256:' + 'b' * 64
+ATTESTATION_DIGEST = 'sha256:' + 'c' * 64
+
+
+def config_with(labels, os_name='linux', architecture='amd64'):
+    config = {'config': {'Labels': labels}}
+    if os_name is not None:
+        config['os'] = os_name
+    if architecture is not None:
+        config['architecture'] = architecture
+    return config
+
+
+def release_config(os_name='linux', architecture='amd64', version='2.0.0', revision=COMMIT):
+    return config_with({'org.opencontainers.image.version': version, 'org.opencontainers.image.revision': revision},
+                       os_name, architecture)
+
+
+def image_descriptor(os_name, architecture, digest):
+    return {'mediaType': MANIFEST_TYPE, 'digest': digest, 'platform': {'architecture': architecture, 'os': os_name}}
+
+
+def attestation(for_digest, kind='attestation-manifest'):
+    """An attestation manifest exactly as buildx writes it into an index."""
+    return {'mediaType': MANIFEST_TYPE, 'digest': ATTESTATION_DIGEST,
+            'platform': {'architecture': 'unknown', 'os': 'unknown'},
+            'annotations': {'vnd.docker.reference.digest': for_digest, 'vnd.docker.reference.type': kind}}
+
+
+def buildx_index(image, platform=None, extra=()):
+    """buildx's `{{json .}}` for an index of one image (amd64 unless `platform`), its attestation, and `extra`."""
+    first = {'mediaType': MANIFEST_TYPE, 'digest': AMD64_DIGEST,
+             'platform': platform or {'architecture': 'amd64', 'os': 'linux'}}
+    return {'name': IMAGE, 'manifest': {'mediaType': INDEX_TYPE, 'manifests': [first, attestation(AMD64_DIGEST), *extra]},
+            'image': image}
+
+
+def standalone(image):
+    """buildx's `{{json .}}` for a single image manifest that is not in an index."""
+    return {'name': IMAGE, 'manifest': {'mediaType': MANIFEST_TYPE, 'config': {'digest': 'sha256:' + 'd' * 64}},
+            'image': image}
 
 
 class ManifestTests(unittest.TestCase):
