@@ -168,10 +168,9 @@ corpus: stock Ignixa R4 as east (base `https://localhost:<east-port>/tenant/1/`)
 as west (`https://localhost:<west-port>/`). The gateway was the stock API host, started in-process by a local test
 harness in `PrototypeCatalog` mode and listening on loopback HTTPS with the trusted local development certificate,
 with both owners registered and proxy reads on. Every hop used real TLS. The sample outputs in
-[Follow included and chained results](#follow-included-and-chained-results) were recorded at head `3534884` on
-2026-12-16 with the unmodified sample CLI. Only the two acceptance-driver PASS runs (`--read alternate` and
-`--read direct`) share that head and day. The earlier driver failure reported here is a swapped-base run (exit 1,
-`agent-working/issue-2-linden-task-p11c/native/runs/final-driver-7923ae1-swapped.txt` lines 41–54); the
+[Follow included and chained results](#follow-included-and-chained-results) were recorded on 2026-12-16 with the unmodified sample CLI, after the product change that lets an untyped include declaration qualify.
+Only the two acceptance-driver PASS runs (`--read alternate` and
+`--read direct`) share that day. The earlier driver failure reported here is a swapped-base run (exit 1); the
 other driver results are source-backed expectations that the supplied runs did not observe. See
 [Check the collision with the acceptance driver](#check-the-collision-with-the-acceptance-driver). The
 name-search and direct-read outputs above,
@@ -222,8 +221,8 @@ what it cannot do. For the support rules, see [Search support](../site/status.md
   host reads each owner's Patients and Observations with one search each, up to 64 rows per search. Once it has found a
   witness set, it refuses to certify unless both inventories on every owner were read to their end
   (`ReferenceWitnessDiscovery.RefuseUnusable`,
-  [ReferenceWitnessDiscovery.cs](../../src/Ignixa.Federation.Shards/Capabilities/Refresh/ReferenceWitnessDiscovery.cs)
-  lines 298–314; the design spec's prototype full view, §9.2, says the same), so in
+  [ReferenceWitnessDiscovery.cs](../../src/Ignixa.Federation.Shards/Capabilities/Refresh/ReferenceWitnessDiscovery.cs);
+  the design spec's prototype full view, §9.2, says the same), so in
   practice an owner holds at most 64 Patients and at most 64 Observations. Witness rows within the first 64 of a longer
   inventory do not meet the prerequisite: a truncated inventory in which a witness set is found leaves the host cold,
   and one in which none is found keeps the narrower view. The reference paths need the reference witnesses, which prove
@@ -240,9 +239,10 @@ what it cannot do. For the support rules, see [Search support](../site/status.md
   inventory or a budget overrun, instead leaves the host cold (not ready).
 - A caller whose app role grants `Observation` as well as `Patient`. The observed caller had both.
 
-The sample outputs below were recorded at head `3534884` on 2026-12-16 with the setup in
-[How the observed runs were set up](#how-the-observed-runs-were-set-up); the two driver PASS runs were made at the
-same head and day, and the wire checks come from earlier runs of the same setup. That means
+The sample outputs below were recorded on 2026-12-16 with the setup in
+[How the observed runs were set up](#how-the-observed-runs-were-set-up), after the product change that lets an untyped
+include declaration qualify; the two driver PASS runs were made on the same day, and the wire checks come from earlier
+runs of the same setup. That means
 the stock gateway in `PrototypeCatalog` mode, the unmodified sample, a synthetic identity provider and synthetic
 shard credentials. **Stock Azure credential acquisition was not exercised.** As before, the bases are placeholders:
 the east owner base was `https://localhost:<east-port>/tenant/1/`, the west one `https://localhost:<west-port>/`,
@@ -532,16 +532,14 @@ generated id list would exceed 3, and the combination limits.
   ```
 - **Certification depends on the data and the declarations.** The prerequisites, and what the host does when they are
   not met, are under [What you need](#what-you-need); they are not repeated here. Two earlier observations of a
-  narrower view exist, each from its own local receipt (kept under `agent-working/`, git-ignored, not published):
-  - Client searches: an archived CLI probe, `agent-working/issue-2-linden-task-p11c/native/runs/explore-limits.txt`
-    lines 19–26, got 400 `not-supported` for the typed `_include=Observation:subject:Patient` ("the include is not
-    supported on every shard") and for a `_has` with a code terminal ("the chain is not supported; one certified
-    reference hop is the limit"). That file records no token OR list refused for a client.
-  - Admission: a later native test, `agent-working/issue-2-linden-task-v1-b/native/runs/native-reference-path-run1.txt`
-    lines 2–5, ran at `751f597`, which already contains the token seed rows (commit `62ce561`), on the product that
+  narrower view exist, each from a local note that is not published:
+  - Client searches: an archived CLI probe got 400 `not-supported` for the typed `_include=Observation:subject:Patient`
+    ("the include is not supported on every shard") and for a `_has` with a code terminal ("the chain is not supported;
+    one certified reference hop is the limit"). That probe records no token OR list refused for a client.
+  - Admission: a later native test, run on a build that already contained the token seed rows, on the product that
     required the typed include in each shard's own declaration. It recorded admission
     narrowing to the reference view, not a client request: "not every shard advertises the Observation:subject:Patient
-    include". That file records no client token-OR refusal either.
+    include". That test records no client token-OR refusal either.
 
   The
   [shards README](../../deploy/prototype/shards/README.md#reference-supplement) holds the seed rows, engine pins, the
@@ -557,7 +555,7 @@ The opt-in integration test
 [NativePrototypeReferencePathTests](../../test/Ignixa.Federation.Tests.Integration/Search/NativePrototypeReferencePathTests.cs)
 runs these paths through the stock catalog host against two native owners loaded with the collision corpus and the
 reference supplement. It is skipped unless `FED_NATIVE_EAST_BASE` and `FED_NATIVE_WEST_BASE` are set. It passed against
-the pinned natives at head `3534884` on 2026-12-16. This guide's outputs came from the sample CLI instead. Neither is
+the pinned natives on 2026-12-16, after the product change that lets an untyped include declaration qualify. This guide's outputs came from the sample CLI instead. Neither is
 a certification of a deployment. For the sample's own options and exit codes, see its
 [README](../../samples/Ignixa.Federation.SampleClient/README.md).
 
@@ -582,19 +580,18 @@ credentials.
 
 ### Observed results
 
-- Against the native setup in [How the observed runs were set up](#how-the-observed-runs-were-set-up), at head
-  `3534884` on 2026-12-16, the five-run driver printed `verdict: PASS` and exited 0 with `--read alternate`, and again
+- Against the native setup in [How the observed runs were set up](#how-the-observed-runs-were-set-up), on 2026-12-16,
+  the five-run driver printed `verdict: PASS` and exited 0 with `--read alternate`, and again
   with `--read direct`. The direct run
   used a placeholder `SHARD_ACCESS_TOKEN`: the native owners need no token, so per-owner credentials were not tested.
   In both modes the `revinclude` run printed `summary: pages=1 matches=2 includes=6 outcomes=0` and read the first
   `Patient/dup`. The `chain` run printed `summary: pages=1 matches=6 includes=0 outcomes=0` and read
   `Observation/obs-dup` from the first owner, through the federation's alternate route or directly from its `fullUrl`.
-  These two PASS runs are the only driver results dated to that head and day.
+  These two PASS runs are the only driver results dated 2026-12-16.
 - With the two `--shard-base` values swapped, it printed `verdict: FAIL` and exited 1, listing the missing and
   unexpected match URLs of the `given=Eli` and `given=Gus` runs. For `revinclude` and `chain`, it also listed the
   owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner. This was observed in an earlier
-  run of the same setup (receipt `agent-working/issue-2-linden-task-p11c/native/runs/final-driver-7923ae1-swapped.txt`
-  lines 41–54, git-ignored and not published), not on 2026-12-16. It is the earlier driver failure reported here.
+  run of the same setup (its output is kept locally and not published), not on 2026-12-16. It is the earlier driver failure reported here.
 
 ### Expected (not observed in the supplied runs)
 
@@ -605,7 +602,7 @@ These two outcomes come from the source and the driver's behaviour. None of the 
 - Against a **ready** gateway whose capability view lacks `name`, the search is refused with HTTP 400 `not-supported`
   before any owner is searched or read. This applies only to such a ready gateway: the stock catalog requires `name`
   for admission (`RequiredCodes` and the capability projection in
-  `src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeBackendCatalog.cs`, lines 96 and 160–164), so a stock
+  `src/Ignixa.Federation.Shards/Capabilities/Refresh/PrototypeBackendCatalog.cs`), so a stock
   gateway over owners that lack `name` is not admitted at all. For the ready gateway, the sample then prints no
   matches and no summary and exits 4, and the driver prints `verdict: FAIL` and exits 1.
 

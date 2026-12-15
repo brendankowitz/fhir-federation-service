@@ -168,12 +168,12 @@ opt-in `NativePrototypeReferencePathTests` runs the same requests against these 
 resolves both subjects at east and answers with exactly those two Patients, none from west; passing `_has` through
 to each shard cannot produce that owner-qualified result, and the test fails it.
 
-With the product change on this branch, the stock host certifies token arity on the pinned natives. The change lets a
+With the product change that lets an untyped include declaration qualify, the stock host certifies token arity on the pinned natives. The change lets a
 shard that declares the untyped `Observation:subject` include qualify for the typed `Observation:subject:Patient`
 (wildcards never count) and publishes only the typed value in the gateway's `/metadata`. Both pinned natives declare the
 untyped `Observation:subject`: east's CapabilityStatement lists `Observation:subject` and `Observation:*` as
-`searchInclude`, west's lists `*` and `Observation:subject` (as read on 2026-12-15). Observed on 2026-12-16 at head
-`3534884`, with both natives started by this launcher, in two separate runs, each with a synthetic identity provider and
+`searchInclude`, west's lists `*` and `Observation:subject` (as read on 2026-12-15). Observed on 2026-12-16, with both
+natives started by this launcher, in two separate runs, each with a synthetic identity provider and
 synthetic shard credentials, so neither exercised stock Azure credential acquisition:
 
 - `NativePrototypeReferencePathTests` passed (1 of 1). The test hosts the gateway in memory (it uses
@@ -187,7 +187,7 @@ The
 [client developer guide](../../../docs/guides/client-developer-guide.md#follow-included-and-chained-results) shows the
 sample CLI's output for the same searches.
 
-On 2026-12-15, against the earlier product on the pull request branch (Ignixa `2f07ac88` east, Microsoft FHIR Server
+On 2026-12-15, against the product before that change (Ignixa `2f07ac88` east, Microsoft FHIR Server
 `2a67597a` west, started by this launcher), that same test failed: the stock catalog admitted only the reference view,
 with the message "not every shard advertises the `Observation:subject:Patient` include". Token lists, `_include` and `_has`
 were therefore not admitted natively. That earlier product required the typed include in the shard's own
