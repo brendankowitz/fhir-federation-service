@@ -17,14 +17,16 @@ namespace Ignixa.Federation.Shards.Http;
 /// backend being alive. Cancellation and the credential provider's or meter's own exceptions (including a
 /// <see cref="ShardCallException"/> or <see cref="BrokenCircuitException"/> they throw, which keep their identity) say
 /// nothing about the backend. In a closed circuit they are recorded as successes: they are not failures, but they do dilute
-/// the failure ratio. A probe that ends that way proved nothing, so it reopens the circuit and never closes it.</para>
+/// the failure ratio. A probe that ends that way proved nothing: it neither closes the circuit nor extends the break, and
+/// the next attempt, from any caller, is the probe.</para>
 /// <para><b>Retry.</b> Only a transient status or wire fault on a GET is retried, once, after a short delay and within the
 /// call's single deadline. A timeout is never retried. A POST is never retried, however it failed. Each attempt, including a
 /// retry, is its own send to the transfer meter, which may refuse it; a refusal propagates unchanged and nothing is sent.</para>
 /// <para><b>Breaker.</b> With at least five attempts in the 30-second sampling window and a failure ratio of at least
 /// one half, the circuit opens and calls fail at once with <see cref="ShardCallFailure.CircuitOpen"/>. The first attempt
 /// after 15 seconds is the probe; until it ends every other attempt still fails at once. Only the probe decides recovery:
-/// an answer closes the circuit with an empty sampling window, anything else opens it for another 15 seconds. A retry
+/// an answer closes the circuit with an empty sampling window, a failure that counts against the backend opens it for
+/// another 15 seconds, and an outcome that proves nothing makes the next attempt the probe. A retry
 /// counts as an attempt. The credential is acquired inside the attempt, so an open circuit rejects a call before any
 /// credential is requested. A retry that meets the circuit its first attempt opened fails with
 /// <see cref="ShardCallFailure.CircuitOpen"/> although that first attempt was sent. Metadata refresh bypasses all of this.</para>
@@ -100,7 +102,7 @@ public sealed class ShardResilience
             ? await _retry.ExecuteAsync(token => AttemptAsync(attempt, token), cancellationToken).ConfigureAwait(false)
             : await AttemptAsync(attempt, cancellationToken).ConfigureAwait(false);
 
-    // Only an answer, even an unwelcome one, proves the backend alive. A probe that ended any other way proved nothing.
+    // Only an answer, even an unwelcome one, proves the backend alive.
     private static bool Answered(Exception? exception) =>
         exception is null or ShardCallException { Fault: ShardFault.Answered };
 
@@ -176,9 +178,17 @@ public sealed class ShardResilience
                     _window = new ClosedWindow(_clock);
                     _generation++;
                 }
-                else
+                else if (CountsAgainstBackend(exception))
                 {
                     Open();
+                }
+                else
+                {
+                    // A probe that proved nothing (its caller cancelled, or the meter or credential provider refused it)
+                    // neither closes the circuit nor extends the break: the next attempt, from any caller, is the probe.
+                    // Otherwise one caller abandoning each probe could keep the shard dark for everyone.
+                    _phase = Phase.Open;
+                    _openUntil = _clock.GetUtcNow();
                 }
             }
             else if (_window.RecordTrips(CountsAgainstBackend(exception)))

@@ -25,4 +25,4 @@ The design spec sets these security boundaries. A way around any of them is in s
 * **No SMART or caller-token passthrough.** The gateway refuses tokens that carry SMART scopes with 403. Callers authorise with role claims only, and backends see only the federation's own read-only credential ([spec §10.1](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#101-caller-authorisation-d2), [§10.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#102-backend-credentials)).
 * **Credentials stay with their shard.** A shard credential goes only to requests that match that shard's base URL. The gateway does not follow redirects ([spec §10.2](docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#102-backend-credentials)).
 
-The authentication and authorisation code is not implemented yet. See the status table in the [README](README.md#project-status-by-capability).
+The [v1 security audit](docs/security/v1-audit.md) lists the accepted risks and hardening notes. A shared per-shard circuit breaker is one of the accepted risks. Reports that restate them are not new vulnerabilities unless they show a larger impact.
