@@ -17,7 +17,8 @@ limits in detail, see [search support](status.md), [limits and budgets](limits.m
 The version is set once, in [Directory.Build.props][props], and every assembly reports it. Pushing the tag
 `v<version>` runs the [release image workflow][workflow], which publishes
 `ghcr.io/brendankowitz/fhir-federation-service` as `:<version>`, with build provenance and an SBOM. Releases publish
-one at a time. A published `:<version>` is never rebuilt or overwritten: a rerun reuses it. After pushing (or reusing)
+one at a time. A published `:<version>` is never rebuilt or overwritten: a rerun reuses it, but only if the image it
+points at is labelled with exactly that version; otherwise the run fails before writing any tag. After pushing (or reusing)
 `:<version>`, a release re-reads the repository's `v*` tags and the registry's current
 `:<major>.<minor>` and `:latest`, and moves those two only if its version is at least all of them; an unreadable
 version label leaves them unchanged. A re-run or slow older release therefore does not move them backwards, though a
@@ -25,6 +26,10 @@ push to the registry from outside the workflow can still race it. Only stable ve
 not. The
 workflow refuses to publish from a fork, from any other ref, or a version that `Directory.Build.props` does not
 build. Pull requests that change the image get a dry run, which builds the same image without pushing it.
+
+Publishing is not atomic. Pushing `:<version>` and moving `:<major>.<minor>` and `:latest` are separate registry
+writes, so a failure part-way can leave `:<version>` published with neither alias moved, or only one of them. Rerun
+the release to reconcile them: it reuses `:<version>` and decides the aliases again.
 
 Until a version is tagged, build the image yourself from the [Dockerfile][dockerfile]; see [run a local gateway](quickstart.md).
 

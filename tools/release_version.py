@@ -16,8 +16,9 @@
 
   release_version.py exact
       In the serialized publish job, before building: looks up the exact :X.Y.Z. Absent (a 404 for its own manifest)
-      writes exists=false, so it is built and pushed. Present writes exists=true and its digest, so a rerun reuses it and
-      only re-evaluates promotion. Anything else fails the job rather than overwrite it.
+      writes exists=false, so it is built and pushed. Present, with the image at its digest labelled exactly X.Y.Z,
+      writes exists=true and that digest, so a rerun reuses it and only re-evaluates promotion. Anything else (an
+      unreadable lookup, or a missing, unreadable or different label) fails the job before any tag is written.
 
   release_version.py floating
       In the serialized publish job, after :X.Y.Z is pushed: re-reads the repository's v* tags (gh api) and the
@@ -240,14 +241,22 @@ def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pul
     return 'present', digest if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
 
 
-def exact_action(state):
-    """('push', None), ('reuse', digest) or ('fail', message) for the exact tag's manifest state."""
+def exact_action(state, version, label_of):
+    """('push', None), ('reuse', digest) or ('fail', message) for the exact tag's manifest state.
+
+    An existing tag is reused only if the image at its digest, read by `label_of(digest)`, is labelled exactly
+    `version`: the digest checked is the one promotion then moves :X.Y and :latest to. A missing, unreadable or
+    different label fails, before any tag is written.
+    """
     found, digest = state
     if found == 'absent':
         return 'push', None
-    if found == 'present' and digest and _DIGEST.fullmatch(digest):
-        return 'reuse', digest
-    return 'fail', 'The registry did not confirm whether this exact version exists, so it is not pushed over.'
+    if found != 'present' or not digest or not _DIGEST.fullmatch(digest):
+        return 'fail', 'The registry did not confirm whether this exact version exists, so it is not pushed over.'
+    if label_of(digest) != version:
+        return 'fail', (f'The image the :{version} tag points at is not labelled {version} (or its label could not be '
+                        'read), so it is neither reused nor overwritten; nothing was promoted.')
+    return 'reuse', digest
 
 
 def registry_version(image, tag, http=_http, run=subprocess.run, credentials=None, registry=None):
@@ -264,8 +273,13 @@ def registry_version(image, tag, http=_http, run=subprocess.run, credentials=Non
         return ''
     if found != 'present':
         return None
+    return image_version(f'{image}:{tag}', run=run)
 
-    inspected = run(['docker', 'buildx', 'imagetools', 'inspect', f'{image}:{tag}', '--format', '{{json .Image}}'],
+
+def image_version(reference, run=subprocess.run):
+    """The OCI version label of the image `reference` names (a tag or a digest), or None if it cannot be read: buildx
+    failing for any reason, including a "not found" for a child manifest or config blob, or a missing label."""
+    inspected = run(['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .Image}}'],
                     capture_output=True, text=True)
     if inspected.returncode != 0:
         return None
@@ -301,7 +315,8 @@ def _exact():
     version, image = os.environ['RELEASE_VERSION'], os.environ['IMAGE']
     # pull,push, as docker push asks: the package may not exist yet, and the job may create it.
     state = manifest(image, version, credentials=(os.environ['GITHUB_ACTOR'], os.environ['GH_TOKEN']), scope='pull,push')
-    action, detail = exact_action(state)
+    # By digest, so the image checked is exactly the one promotion would move the aliases to.
+    action, detail = exact_action(state, version, lambda digest: image_version(f'{image}@{digest}'))
     if action == 'fail':
         return _refuse(detail)
     _output(exists=str(action == 'reuse').lower(), digest=detail or '')

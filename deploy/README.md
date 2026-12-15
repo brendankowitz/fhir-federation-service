@@ -20,7 +20,10 @@ docker build -f deploy/Dockerfile --build-arg RELEASE_VERSION=1.0.0 -t ignixa-fe
 
 The [release image workflow](../.github/workflows/release-image.yml) builds this way on pull requests (without pushing)
 and publishes `ghcr.io/brendankowitz/fhir-federation-service` only from a `v<version>` tag. A rerun never overwrites a
-published `:X.Y.Z`: if it already exists, the workflow reuses its digest and only re-evaluates `:X.Y` and `:latest`.
+published `:X.Y.Z`: if it already exists, the workflow reuses its digest (only if the image there is labelled exactly
+`X.Y.Z`; otherwise it fails before writing any tag) and only re-evaluates `:X.Y` and `:latest`. These are separate
+registry writes, not one atomic update: a failure part-way can leave `:X.Y.Z` published with neither alias moved, or
+only one of them. Rerunning the release reconciles them.
 
 GHCR creates the package as **private** on its first publish. After the first release, the owner makes it public once:
 on GitHub, open the package (the repository's **Packages** list, or your profile's **Packages** tab), then

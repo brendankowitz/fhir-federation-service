@@ -7,12 +7,18 @@
 # request or a fork is simply not a release.
 #
 # Publishing is serialized across all release tags (one queue, nothing cancelled). Each release first looks up its exact
-# :X.Y.Z. If it already exists, it is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates
-# promotion. If the registry cannot confirm either way, the job fails. Otherwise :X.Y.Z is built and pushed, with its
+# :X.Y.Z. If it already exists, it is never rebuilt or overwritten: a rerun reuses its digest, but only if the image at
+# that digest is labelled exactly X.Y.Z, and only re-evaluates promotion. If the registry cannot confirm either way, or
+# the label is missing, unreadable or different, the job fails before any tag is written. Otherwise :X.Y.Z is built and pushed, with its
 # created label and timestamps taken from the tagged commit (SOURCE_DATE_EPOCH). Then, still inside that queue, it
 # re-reads the repository's v* tags and the registry's current :X.Y and :latest (their OCI version labels), and points
 # both at the :X.Y.Z digest only if X.Y.Z is at least all of them. An unreadable label keeps them where they are. Only a
 # push to the registry from outside this workflow can still race it.
+#
+# Not atomic: the :X.Y.Z push and the :X.Y and :latest update are separate registry writes, and the alias update is one
+# imagetools create that writes each tag in turn. A failure after the push can leave :X.Y.Z published and the aliases
+# unmoved, or one alias moved and the other not. Rerunning the release reconciles them: it reuses :X.Y.Z and decides
+# the aliases again.
 name: Release image
 
 on:
@@ -190,8 +196,9 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: python3 -B tools/release_version.py gate
 
-      # An existing :X.Y.Z is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates promotion.
-      # Absent only on a 404 for its own manifest; if the registry cannot confirm either way, the job fails here.
+      # An existing :X.Y.Z is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates promotion,
+      # after checking, by digest, that the image there is labelled exactly X.Y.Z. Absent only on a 404 for its own
+      # manifest; an unreadable lookup or a missing, unreadable or different label fails the job here, before any write.
       - name: Look up the exact version in the registry
         id: exact
         env:
