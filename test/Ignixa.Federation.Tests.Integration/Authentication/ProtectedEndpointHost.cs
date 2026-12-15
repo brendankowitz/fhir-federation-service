@@ -50,14 +50,22 @@ internal sealed class ProtectedEndpointHost : IAsyncDisposable
             options => options.BackchannelHttpHandler = provider);
 
         WebApplication app = builder.Build();
-        app.UseAuthentication();
-        app.UseAuthorization();
-        app.MapGet(ProtectedPath, DescribeCallerAsync)
-            .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = FederationCallerAuthentication.SchemeName });
+        try
+        {
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.MapGet(ProtectedPath, DescribeCallerAsync)
+                .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = FederationCallerAuthentication.SchemeName });
 
-        await app.StartAsync();
-
-        return new ProtectedEndpointHost(app, app.GetTestClient());
+            await app.StartAsync();
+            return new ProtectedEndpointHost(app, app.GetTestClient());
+        }
+        catch
+        {
+            // The caller gets the host only from a start that succeeded, so a failed start disposes the application.
+            await app.DisposeAsync();
+            throw;
+        }
     }
 
     public async Task<ProtectedResponse> GetAsync(string? token)

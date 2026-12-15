@@ -46,7 +46,7 @@ public sealed class PrototypeCatalogBackendTests
         ShardCapabilityRefresher refresher = host.Services.GetRequiredService<ShardCapabilityRefresher>();
 
         // Discovered, but west advertises a release the catalog does not pin: an attempt against it admits nothing.
-        await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(entry => entry.Evidence is not null));
+        await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(entry => entry.Evidence is not null), TestContext.Current.CancellationToken);
         attempt = await AttemptAsync(clock, attempt);
         await AssertColdAsync(host, rig);
 
@@ -75,7 +75,7 @@ public sealed class PrototypeCatalogBackendTests
         using SearchHost host = rig.Start(setup => setup.Time = clock);
         (StepTimer refresh, StepTimer attempt) = await StartupWaitsAsync(clock);
         ShardCapabilityRefresher refresher = host.Services.GetRequiredService<ShardCapabilityRefresher>();
-        await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(entry => entry.Evidence is not null));
+        await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(entry => entry.Evidence is not null), TestContext.Current.CancellationToken);
         attempt = await AttemptAsync(clock, attempt);
         await host.WaitForReadinessAsync();
         (await host.GetAsync(Search)).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -158,7 +158,7 @@ public sealed class PrototypeCatalogBackendTests
                 loopbackRouter: false);
 
             ShardCapabilityRefresher refresher = host.Services.GetRequiredService<ShardCapabilityRefresher>();
-            await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(entry => entry.Failure is not null));
+            await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(entry => entry.Failure is not null), TestContext.Current.CancellationToken);
 
             refresher.Current.Shards.Values.ShouldAllBe(entry => entry.Failure == ShardCallFailure.CredentialUnavailable && entry.Evidence == null);
             await AssertColdAsync(host, rig);
@@ -306,7 +306,7 @@ public sealed class PrototypeCatalogBackendTests
     {
         ShardCapabilitySnapshot before = refresher.Current;
         refresh.Fire();
-        await AdapterRig.UntilAsync(() => refresher.Current.Shards.All(entry => !ReferenceEquals(entry.Value, before.Shards[entry.Key])));
+        await AdapterRig.UntilAsync(() => refresher.Current.Shards.All(entry => !ReferenceEquals(entry.Value, before.Shards[entry.Key])), TestContext.Current.CancellationToken);
     }
 
     // Cold refuses before any owner sees the search.

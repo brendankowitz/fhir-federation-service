@@ -67,7 +67,7 @@ public sealed class PrototypeReferenceThreeOwnerTests
         Task run = refresher.RunAsync(stop.Token);
         try
         {
-            await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(e => e.Evidence is not null));
+            await AdapterRig.UntilAsync(() => refresher.Current.Shards.Values.All(e => e.Evidence is not null), TestContext.Current.CancellationToken);
 
             PrototypeBackendAdmission admission = (await PrototypeBackendCatalog.TryAdmitAsync(router, refresher, TestContext.Current.CancellationToken)).ShouldNotBeNull();
 
@@ -420,6 +420,49 @@ public sealed class PrototypeReferenceThreeOwnerTests
     public static TheoryData<string> OrderScenarios => new() { "proven absence", "truncated inventories", "verification failure", "budget cutoff", "forward primaries" };
 
     /// <summary>
+    /// North answers its metadata with a server error, so it publishes a failure instead of evidence: the rig's startup fails at
+    /// once, not at the end of its patience, and disposes what it started (refresh loop, router, listeners) before it throws.
+    /// </summary>
+    [Fact]
+    public async Task AStartupWhoseOwnerPublishesAFailure_FailsFast_AndDisposesTheRig()
+    {
+        ThreeOwnerRig? started = null;
+
+        InvalidOperationException failed = await Should.ThrowAsync<InvalidOperationException>(() => ThreeOwnerRig.StartAsync(
+                r =>
+                {
+                    started = r;
+                    r.North.Server.Router = _ => ScriptedResponse.Status(500);
+                },
+                CancellationToken.None,
+                "north")
+            .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        failed.Message.ShouldContain("north");
+        started.ShouldNotBeNull().IsDisposed.ShouldBeTrue();
+        started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
+    }
+
+    /// <summary>A startup cancelled while it waits for the owners disposes what it started before the cancellation propagates.</summary>
+    [Fact]
+    public async Task ACancelledStartup_DisposesTheRig()
+    {
+        ThreeOwnerRig? started = null;
+        using var cancel = new CancellationTokenSource();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => ThreeOwnerRig.StartAsync(
+                r =>
+                {
+                    started = r;
+                    cancel.Cancel();
+                },
+                cancel.Token,
+                "north")
+            .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+        started.ShouldNotBeNull().IsDisposed.ShouldBeTrue();
+        started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// The same three owners under every registry order give the same admission outcome and the same admission log, line for
     /// line: which owner pair is named for a proven absence or a truncation warning, and which owner and probe for a failure or
     /// budget cutoff, never
@@ -654,43 +697,65 @@ public sealed class PrototypeReferenceThreeOwnerTests
 
         public ShardCapabilityRefresher Refresher { get; private set; } = null!;
 
+        /// <summary>Gets whether <see cref="DisposeAsync"/> has completed: the refresh loop stopped and every server closed.</summary>
+        public bool IsDisposed { get; private set; }
+
+        /// <summary>Gets the refresh loop, once started.</summary>
+        public Task? Run => _run;
+
         public static Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange = null) => StartAsync(arrange, "north");
 
         /// <summary>Starts the rig with <paramref name="extras"/> (any of <c>north</c> and <c>south</c>) after east and west.</summary>
-        public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, params string[] extras)
+        public static Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, params string[] extras) =>
+            StartAsync(arrange, CancellationToken.None, extras);
+
+        /// <summary>
+        /// Starts the rig with <paramref name="extras"/> after east and west, and returns it once every owner's first fetch
+        /// published evidence. <paramref name="arrange"/> sees the rig before its refresh loop starts.
+        /// </summary>
+        public static async Task<ThreeOwnerRig> StartAsync(Action<ThreeOwnerRig>? arrange, CancellationToken cancellationToken, params string[] extras)
         {
             var rig = new ThreeOwnerRig(extras);
-            arrange?.Invoke(rig);
-            ShardOptions[] extraOptions =
-            [
-                .. extras.Select(name => new ShardOptions
-                {
-                    Id = name,
-                    Alias = Aliases[name],
-                    BaseUrl = rig._extraServers[name].BaseUrl,
-                    Profile = PrototypeBackendCatalog.Profiles[0].Name,
-                    Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
-                }),
-            ];
-            ShardOptions[] options = [.. rig.Owners.ShardOptions(), .. extraOptions];
-            if (rig.RegistryOrder is { } order)
+            try
             {
-                options = [.. order.Select(id => options.Single(o => o.Id == id))];
-            }
+                arrange?.Invoke(rig);
+                ShardOptions[] extraOptions =
+                [
+                    .. extras.Select(name => new ShardOptions
+                    {
+                        Id = name,
+                        Alias = Aliases[name],
+                        BaseUrl = rig._extraServers[name].BaseUrl,
+                        Profile = PrototypeBackendCatalog.Profiles[0].Name,
+                        Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://synthetic.example" },
+                    }),
+                ];
+                ShardOptions[] options = [.. rig.Owners.ShardOptions(), .. extraOptions];
+                if (rig.RegistryOrder is { } order)
+                {
+                    options = [.. order.Select(id => options.Single(o => o.Id == id))];
+                }
 
-            ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
-            rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), AdapterRig.Patience, 1L << 20, new ShardRequestLimits(8192, 8192));
-            rig._services = new ServiceCollection()
-                .AddSingleton(registry)
-                .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
-                .AddSingleton<TimeProvider>(new ManualTimeProvider())
-                .AddLogging(logging => logging.AddProvider(rig.Logs))
-                .AddShardCapabilityRefresh((_, shard) => rig.Router.GetClient(shard))
-                .BuildServiceProvider();
-            rig.Refresher = rig._services.GetRequiredService<ShardCapabilityRefresher>();
-            rig._run = rig.Refresher.RunAsync(rig._stop.Token);
-            await AdapterRig.UntilAsync(() => rig.Refresher.Current.Shards.Values.All(e => e.Evidence is not null));
-            return rig;
+                ShardRegistry registry = ShardRegistry.Create(options, PrototypeBackendCatalog.Profiles);
+                rig._router = PrototypeOwners.CreateRouter(registry, new SyntheticCredentials(), AdapterRig.Patience, 1L << 20, new ShardRequestLimits(8192, 8192));
+                rig._services = new ServiceCollection()
+                    .AddSingleton(registry)
+                    .AddSingleton<IFederationSearchSpecification>(TestSpecifications.R4)
+                    .AddSingleton<TimeProvider>(new ManualTimeProvider())
+                    .AddLogging(logging => logging.AddProvider(rig.Logs))
+                    .AddShardCapabilityRefresh((_, shard) => rig.Router.GetClient(shard))
+                    .BuildServiceProvider();
+                rig.Refresher = rig._services.GetRequiredService<ShardCapabilityRefresher>();
+                rig._run = rig.Refresher.RunAsync(rig._stop.Token);
+                await AdapterRig.UntilAsync(() => RigStart.Published(rig.Refresher, rig._run, failuresCount: false), cancellationToken);
+                return rig;
+            }
+            catch (Exception startup)
+            {
+                // The caller gets the rig only from a start that succeeded, so a failed start gives back what it started.
+                await RigStart.DisposeAfterFailedStartAsync(rig, startup);
+                throw;
+            }
         }
 
         public string AllLogs() => string.Join(Environment.NewLine, Logs.Entries.Select(e => e.Message));
@@ -721,7 +786,9 @@ public sealed class PrototypeReferenceThreeOwnerTests
                 {
                     await server.DisposeAsync();
                 }
+
                 await Owners.DisposeAsync();
+                IsDisposed = true;
             }
         }
     }

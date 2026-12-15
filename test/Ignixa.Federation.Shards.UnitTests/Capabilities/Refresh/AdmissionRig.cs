@@ -21,7 +21,7 @@ internal sealed class AdmissionRig : IAsyncDisposable
     public const string Version = "1.2.3";
 
     private readonly CancellationTokenSource _stop = new();
-    private readonly Task _run;
+    private Task? _run;
 
     private AdmissionRig(ShardHarness shard, ProbeRoutes routes, ShardCapabilityFetch? fetch, IFederationSearchSpecification specification)
     {
@@ -32,7 +32,6 @@ internal sealed class AdmissionRig : IAsyncDisposable
             fetch ?? ((_, cancellationToken) => shard.Client.GetCapabilitiesAsync(cancellationToken)),
             Time,
             specification);
-        _run = Refresher.RunAsync(_stop.Token);
     }
 
     public static ResourceType Patient => ShardHarness.Patient;
@@ -68,21 +67,55 @@ internal sealed class AdmissionRig : IAsyncDisposable
     public static ShardCapabilityFetch Returning(ShardCapabilityEvidence evidence) =>
         (_, _) => Task.FromResult(evidence);
 
+    /// <summary>Gets whether <see cref="DisposeAsync"/> has completed: the refresh loop stopped and the shard closed.</summary>
+    public bool IsDisposed { get; private set; }
+
+    /// <summary>Gets the refresh loop, once started.</summary>
+    public Task? Run => _run;
+
     /// <summary>Starts the rig and returns once the refresher's first fetch has been published, as evidence or a failure.</summary>
-    public static async Task<AdmissionRig> StartAsync(
+    public static Task<AdmissionRig> StartAsync(
         BackendProfile? profile = null,
         ScriptedResponse? advertisement = null,
         Func<ShardHarness, ShardCapabilityFetch>? fetch = null,
-        IFederationSearchSpecification? specification = null)
+        IFederationSearchSpecification? specification = null) =>
+        StartCoreAsync(profile, advertisement, fetch, specification, null, CancellationToken.None);
+
+    /// <summary>As the other overload; <paramref name="created"/> sees the rig before its refresh loop starts.</summary>
+    public static Task<AdmissionRig> StartAsync(
+        Action<AdmissionRig>? created, CancellationToken cancellationToken, Func<ShardHarness, ShardCapabilityFetch>? fetch = null) =>
+        StartCoreAsync(null, null, fetch, null, created, cancellationToken);
+
+    private static async Task<AdmissionRig> StartCoreAsync(
+        BackendProfile? profile,
+        ScriptedResponse? advertisement,
+        Func<ShardHarness, ShardCapabilityFetch>? fetch,
+        IFederationSearchSpecification? specification,
+        Action<AdmissionRig>? created,
+        CancellationToken cancellationToken)
     {
         ShardHarness shard = ShardHarness.Start(profile);
         var routes = new ProbeRoutes(shard.Server) { Advertisement = advertisement ?? Advertise() };
         var rig = new AdmissionRig(shard, routes, fetch?.Invoke(shard), specification ?? TestSpecifications.R4);
-        ShardId id = shard.Shard.Id;
-        await Watchdog.EventuallyAsync(
-            () => rig.Refresher.Current.Shards[id] is { Evidence: not null } or { Failure: not null },
-            "the first capability fetch to be published");
-        return rig;
+        try
+        {
+            created?.Invoke(rig);
+            rig._run = rig.Refresher.RunAsync(rig._stop.Token);
+            await Watchdog.EventuallyAsync(
+                () =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return RigStart.Published(rig.Refresher, rig._run, failuresCount: true);
+                },
+                "the first capability fetch to be published");
+            return rig;
+        }
+        catch (Exception startup)
+        {
+            // The caller gets the rig only from a start that succeeded, so a failed start gives back what it started.
+            await RigStart.DisposeAfterFailedStartAsync(rig, startup);
+            throw;
+        }
     }
 
     /// <summary>Runs one more refresh sweep and returns once its result is published.</summary>
@@ -102,12 +135,16 @@ internal sealed class AdmissionRig : IAsyncDisposable
         try
         {
             await _stop.CancelAsync();
-            await _run.WaitAsync(Watchdog.Interval);
+            if (_run is not null)
+            {
+                await _run.WaitAsync(Watchdog.Interval);
+            }
         }
         finally
         {
             _stop.Dispose();
             await Shard.DisposeAsync();
+            IsDisposed = true;
         }
     }
 }

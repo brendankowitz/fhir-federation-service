@@ -19,7 +19,7 @@ internal sealed class PrototypeRig : IAsyncDisposable
     private const string Alias = "k7q2";
 
     private readonly CancellationTokenSource _stop = new();
-    private readonly Task _run;
+    private Task? _run;
     private readonly BackendProfile _eastProfile;
     private readonly BackendProfile _westProfile;
 
@@ -43,7 +43,6 @@ internal sealed class PrototypeRig : IAsyncDisposable
             fetch?.Invoke(Router) ?? ((shard, cancellationToken) => Router.GetClient(shard).GetCapabilitiesAsync(cancellationToken)),
             Time,
             TestSpecifications.R4);
-        _run = Refresher.RunAsync(_stop.Token);
     }
 
 
@@ -71,13 +70,34 @@ internal sealed class PrototypeRig : IAsyncDisposable
 
     public IEnumerable<string> WestWires => West.Requests.Select(ProbeScript.Wire);
 
+    /// <summary>Gets whether <see cref="DisposeAsync"/> has completed: the refresh loop stopped and both servers closed.</summary>
+    public bool IsDisposed { get; private set; }
+
+    /// <summary>Gets the refresh loop, once started.</summary>
+    public Task? Run => _run;
+
     /// <summary>Starts the rig and returns once the refresher's first sweep has published both shards.</summary>
-    public static async Task<PrototypeRig> StartAsync(
+    public static Task<PrototypeRig> StartAsync(
         BackendProfile? east = null,
         BackendProfile? west = null,
         string? eastStatement = null,
         string? westStatement = null,
-        Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch = null)
+        Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch = null) =>
+        StartCoreAsync(east, west, eastStatement, westStatement, fetch, null, CancellationToken.None);
+
+    /// <summary>As the other overload; <paramref name="created"/> sees the rig before its refresh loop starts.</summary>
+    public static Task<PrototypeRig> StartAsync(
+        Action<PrototypeRig>? created, CancellationToken cancellationToken, Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch = null) =>
+        StartCoreAsync(null, null, null, null, fetch, created, cancellationToken);
+
+    private static async Task<PrototypeRig> StartCoreAsync(
+        BackendProfile? east,
+        BackendProfile? west,
+        string? eastStatement,
+        string? westStatement,
+        Func<MultiShardHttpClient, ShardCapabilityFetch>? fetch,
+        Action<PrototypeRig>? created,
+        CancellationToken cancellationToken)
     {
         var rig = new PrototypeRig(
             east ?? PrototypeBackendCatalog.Profiles[0],
@@ -85,10 +105,25 @@ internal sealed class PrototypeRig : IAsyncDisposable
             eastStatement ?? PrototypeFixtures.East,
             westStatement ?? PrototypeFixtures.West,
             fetch);
-        await Watchdog.EventuallyAsync(
-            () => rig.Refresher.Current.Shards.Values.All(entry => entry is { Evidence: not null } or { Failure: not null }),
-            "the first capability sweep to be published");
-        return rig;
+        try
+        {
+            created?.Invoke(rig);
+            rig._run = rig.Refresher.RunAsync(rig._stop.Token);
+            await Watchdog.EventuallyAsync(
+                () =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return RigStart.Published(rig.Refresher, rig._run, failuresCount: true);
+                },
+                "the first capability sweep to be published");
+            return rig;
+        }
+        catch (Exception startup)
+        {
+            // The caller gets the rig only from a start that succeeded, so a failed start gives back what it started.
+            await RigStart.DisposeAfterFailedStartAsync(rig, startup);
+            throw;
+        }
     }
 
     /// <summary>Scripts both shards to pass every probe of a GET-only, next-link-following profile.</summary>
@@ -133,7 +168,10 @@ internal sealed class PrototypeRig : IAsyncDisposable
         try
         {
             await _stop.CancelAsync();
-            await _run.WaitAsync(Watchdog.Interval);
+            if (_run is not null)
+            {
+                await _run.WaitAsync(Watchdog.Interval);
+            }
         }
         finally
         {
@@ -141,6 +179,7 @@ internal sealed class PrototypeRig : IAsyncDisposable
             Router.Dispose();
             await East.DisposeAsync();
             await West.DisposeAsync();
+            IsDisposed = true;
         }
     }
 

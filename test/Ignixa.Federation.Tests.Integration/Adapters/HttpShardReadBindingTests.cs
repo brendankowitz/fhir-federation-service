@@ -319,7 +319,7 @@ public sealed class HttpShardReadBindingTests
         Task<ShardReadResult> read = new HttpShardReadBinding(rig.Router).ReadAsync(rig.Registry, rig.Key(), budget, budget.Token).AsTask();
         if (duringResponse)
         {
-            await AdapterRig.UntilAsync(() => read.IsCompleted || rig.East.Requests.Count == 1);
+            await AdapterRig.UntilAsync(() => read.IsCompleted || rig.East.Requests.Count == 1, TestContext.Current.CancellationToken);
             await caller.CancelAsync();
         }
 

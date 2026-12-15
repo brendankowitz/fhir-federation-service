@@ -48,6 +48,50 @@ public sealed class PrototypeReferenceCommitTests
         declined.Message.ShouldNotContain("127.0.0.1");
     }
 
+    /// <summary>
+    /// West answers its metadata with a server error, so it publishes a failure instead of evidence: the rig's startup fails at
+    /// once and disposes what it started before it throws.
+    /// </summary>
+    [Fact]
+    public async Task AStartupWhoseOwnerPublishesAFailure_FailsFast_AndDisposesTheRig()
+    {
+        LoggedRig? started = null;
+
+        InvalidOperationException failed = await Should.ThrowAsync<InvalidOperationException>(() => LoggedRig.StartAsync(
+                rig =>
+                {
+                    started = rig;
+                    rig.Owners.Override = (server, request) =>
+                        ReferenceEquals(server, rig.Owners.West) && request.Target == "/fhir/metadata" ? ScriptedResponse.Status(500) : rig.World.Answer(server, request);
+                },
+                CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(30), Ct));
+
+        failed.Message.ShouldContain("west");
+        started.ShouldNotBeNull().IsDisposed.ShouldBeTrue();
+        started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
+    }
+
+    /// <summary>A startup cancelled while it waits for the owners disposes what it started before the cancellation propagates.</summary>
+    [Fact]
+    public async Task ACancelledStartup_DisposesTheRig()
+    {
+        LoggedRig? started = null;
+        using var cancel = new CancellationTokenSource();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => LoggedRig.StartAsync(
+                rig =>
+                {
+                    started = rig;
+                    cancel.Cancel();
+                },
+                cancel.Token)
+            .WaitAsync(TimeSpan.FromSeconds(30), Ct));
+
+        started.ShouldNotBeNull().IsDisposed.ShouldBeTrue();
+        started.Run.ShouldNotBeNull().IsCompleted.ShouldBeTrue();
+    }
+
     /// <summary>Evidence replaced while the witness probes run refuses the admission, and the warning names the witness pair.</summary>
     [Fact]
     public async Task EvidenceReplacedDuringTheProbes_IsLoggedWithTheWitnessPair()
@@ -1037,8 +1081,8 @@ public sealed class PrototypeReferenceCommitTests
         private readonly CancellationTokenSource _stop = new();
         private readonly ServiceProvider _services;
         private readonly SendCounter _meter = new();
-        private readonly Task _run;
-        private readonly DateTimeOffset _started;
+        private Task? _run;
+        private DateTimeOffset _started;
 
         private LoggedRig(Action<ReferenceWitnessWorld>? arrange, IReadOnlyDictionary<string, ShardRequestLimits>? limits, bool westFirst)
         {
@@ -1057,8 +1101,6 @@ public sealed class PrototypeReferenceCommitTests
                 .AddShardCapabilityRefresh((_, shard) => Router.GetClient(shard))
                 .BuildServiceProvider();
             Refresher = _services.GetRequiredService<ShardCapabilityRefresher>();
-            _started = Clock.GetUtcNow();
-            _run = Refresher.RunAsync(_stop.Token);
         }
 
         public PrototypeOwners Owners { get; } = new();
@@ -1077,19 +1119,49 @@ public sealed class PrototypeReferenceCommitTests
 
         public IReadOnlyDictionary<string, int> RouterSends => _meter.Sends.ToDictionary(p => p.Key.Value, p => p.Value);
 
+        /// <summary>Gets whether <see cref="DisposeAsync"/> has completed: the refresh loop stopped and every owner closed.</summary>
+        public bool IsDisposed { get; private set; }
+
+        /// <summary>Gets the refresh loop, once started.</summary>
+        public Task? Run => _run;
+
+        public static Task<LoggedRig> StartAsync(
+            Action<ReferenceWitnessWorld>? arrange = null, IReadOnlyDictionary<string, ShardRequestLimits>? limits = null, bool westFirst = false) =>
+            StartAsync(null, CancellationToken.None, arrange, limits, westFirst);
+
+        /// <summary>
+        /// Starts the rig and returns it once both owners' first fetch published evidence. <paramref name="created"/> sees the rig
+        /// before its refresh loop starts.
+        /// </summary>
         public static async Task<LoggedRig> StartAsync(
-            Action<ReferenceWitnessWorld>? arrange = null, IReadOnlyDictionary<string, ShardRequestLimits>? limits = null, bool westFirst = false)
+            Action<LoggedRig>? created,
+            CancellationToken cancellationToken,
+            Action<ReferenceWitnessWorld>? arrange = null,
+            IReadOnlyDictionary<string, ShardRequestLimits>? limits = null,
+            bool westFirst = false)
         {
             var rig = new LoggedRig(arrange, limits, westFirst);
-            await AdapterRig.UntilAsync(() => rig.Refresher.Current.Shards.Values.All(e => e.Evidence is not null));
-            return rig;
+            try
+            {
+                created?.Invoke(rig);
+                rig._started = rig.Clock.GetUtcNow();
+                rig._run = rig.Refresher.RunAsync(rig._stop.Token);
+                await AdapterRig.UntilAsync(() => RigStart.Published(rig.Refresher, rig._run, failuresCount: false), cancellationToken);
+                return rig;
+            }
+            catch (Exception startup)
+            {
+                // The caller gets the rig only from a start that succeeded, so a failed start gives back what it started.
+                await RigStart.DisposeAfterFailedStartAsync(rig, startup);
+                throw;
+            }
         }
 
         public async Task RefreshAsync()
         {
             ShardCapabilitySnapshot before = Refresher.Current;
             Clock.Advance(AdapterRig.UntilTheNextSweep(Clock, _started));
-            await AdapterRig.UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])));
+            await AdapterRig.UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])), TestContext.Current.CancellationToken);
         }
 
         public async ValueTask DisposeAsync()
@@ -1097,7 +1169,10 @@ public sealed class PrototypeReferenceCommitTests
             try
             {
                 await _stop.CancelAsync();
-                await _run.WaitAsync(TimeSpan.FromSeconds(10));
+                if (_run is not null)
+                {
+                    await _run.WaitAsync(AdapterRig.Patience);
+                }
             }
             finally
             {
@@ -1106,6 +1181,7 @@ public sealed class PrototypeReferenceCommitTests
                 Router.Dispose();
                 Logs.Dispose();
                 await Owners.DisposeAsync();
+                IsDisposed = true;
             }
         }
     }

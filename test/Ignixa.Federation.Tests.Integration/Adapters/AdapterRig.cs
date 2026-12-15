@@ -61,14 +61,14 @@ internal sealed class AdapterRig : IAsyncDisposable
     {
         _started = Clock.GetUtcNow();
         _refresh = Refresher.RunAsync(_stop.Token);
-        await UntilAsync(() => Refresher.Current.Shards.Values.All(e => e.Evidence is not null || e.Failure is not null));
+        await UntilAsync(() => Refresher.Current.Shards.Values.All(e => e.Evidence is not null || e.Failure is not null), TestContext.Current.CancellationToken);
     }
 
     public async Task RefreshAsync()
     {
         var before = Refresher.Current;
         Clock.Advance(UntilTheNextSweep(Clock, _started));
-        await UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])));
+        await UntilAsync(() => Refresher.Current.Shards.All(e => !ReferenceEquals(e.Value, before.Shards[e.Key])), TestContext.Current.CancellationToken);
     }
 
     /// <summary>
@@ -97,22 +97,32 @@ internal sealed class AdapterRig : IAsyncDisposable
     /// </summary>
     public static readonly TimeSpan Patience = TimeSpan.FromMinutes(2);
 
-    /// <summary>Polls <paramref name="ready"/> until it holds, failing with a <see cref="TimeoutException"/> after <see cref="Patience"/>.</summary>
+    /// <summary>
+    /// Polls <paramref name="ready"/> until it holds, failing with a <see cref="TimeoutException"/> after <see cref="Patience"/>.
+    /// The test's cancellation and <paramref name="cancellationToken"/> are observed before every poll; an exception
+    /// <paramref name="ready"/> throws propagates at once.
+    /// </summary>
     /// <exception cref="TimeoutException">The condition did not hold within <see cref="Patience"/>.</exception>
-    /// <exception cref="OperationCanceledException">The test was cancelled.</exception>
-    public static async Task UntilAsync(Func<bool> ready)
+    /// <exception cref="OperationCanceledException">The test or <paramref name="cancellationToken"/> was cancelled.</exception>
+    public static async Task UntilAsync(Func<bool> ready, CancellationToken cancellationToken = default)
     {
-        CancellationToken test = TestContext.Current.CancellationToken;
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(test);
+        using var callers = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken, cancellationToken);
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(callers.Token);
         guard.CancelAfter(Patience);
         try
         {
-            while (!ready())
+            while (true)
             {
+                callers.Token.ThrowIfCancellationRequested();
+                if (ready())
+                {
+                    return;
+                }
+
                 await Task.Delay(TimeSpan.FromMilliseconds(10), guard.Token);
             }
         }
-        catch (OperationCanceledException) when (!test.IsCancellationRequested)
+        catch (OperationCanceledException) when (!callers.IsCancellationRequested)
         {
             throw new TimeoutException($"The rig's condition did not hold within {Patience}.");
         }

@@ -23,6 +23,7 @@
     <Compile Include="..\Ignixa.Federation.Shards.UnitTests\Http\Searchsets.cs" Link="Adapters\Fixtures\Searchsets.cs" />
     <Compile Include="..\Ignixa.Federation.Shards.UnitTests\Http\SyntheticCredentials.cs" Link="Adapters\Fixtures\SyntheticCredentials.cs" />
     <Compile Include="..\Ignixa.Federation.Shards.UnitTests\Capabilities\Refresh\ManualTimeProvider.cs" Link="Adapters\Fixtures\ManualTimeProvider.cs" />
+    <Compile Include="..\Ignixa.Federation.Shards.UnitTests\Capabilities\Refresh\RigStart.cs" Link="Adapters\Fixtures\RigStart.cs" />
     <EmbeddedResource Include="..\Ignixa.Federation.Shards.UnitTests\Capabilities\Fixtures\Prototype\*.json" LogicalName="Prototype.%(Filename)%(Extension)" />
   </ItemGroup>
 
