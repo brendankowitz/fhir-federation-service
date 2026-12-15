@@ -59,7 +59,8 @@ The absent code (`ref.token.absent`) is its own labelled absent-value case.
 The token-OR cases (arities 2 and 3), `_include` and `_has` become positive comparisons with no edit once both of the
 following hold, and arity 4 becomes the exact over-cap refusal. Until then all of them are exact `not-supported` refusals.
 
-- **Seeds.** The seeds witness token arity (`ExpectedAdmission`). The v1-B supplement to `seeds/reference` supplies this.
+- **Seeds.** The seeds witness token arity (`ExpectedAdmission`). This holds now: the v1-B supplement to `seeds/reference`
+  (#66) adds a Patient and four `tok-` Observations per owner.
 - **Include declaration.** Every owner's include declaration qualifies (`PinnedImageCapabilities`). Both images declare
   only the untyped `Observation:subject`. The switch `ProductAcceptsUntypedIncludeDeclaration` encodes the gateway
   product's declaration rule and nothing else. It is `false` today. Linden's product PR flips it when the gateway

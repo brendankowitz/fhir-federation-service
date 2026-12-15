@@ -57,6 +57,37 @@ public sealed class OracleCasePlanTests
         Case(plan, "ref.chain.passthrough").PassthroughHost.ShouldBeTrue();
         Case(plan, "ref.chain.given").Bound!.ExpectedFederationMatches.Count.ShouldBe(3, "east obs-dup, east ref-dup-own, west obs-dup-xref");
         Case(plan, "ref.revinclude").Bound!.IncludeRelations.Values.Sum(targets => targets.Count).ShouldBe(6);
+        Case(plan, "ref.token.2").Query.ShouldBe("Observation?code=tok-amber,tok-basalt", "the token lists search the committed tok- codes");
+    }
+
+    /// <summary>
+    /// The committed seeds already witness token arity, so once the switch is on the reference scenario expects
+    /// certified admission and positive token-OR, <c>_include</c> and <c>_has</c> comparisons with no other edit.
+    /// </summary>
+    [Fact]
+    public void TheCommittedSeeds_WithTheSwitchOn_ExpectCertifiedTokenListsIncludeAndHas()
+    {
+        OracleSeedSet seeds = OracleScenario.Reference.LoadSeeds();
+        AdmissionVerdict verdict = ExpectedAdmission.ForDeployment(seeds, PinnedImageCapabilities.DeploymentQualifies(productAcceptsUntyped: true));
+
+        IReadOnlyList<OracleCase> plan = OracleCasePlan.For(OracleScenario.Reference, seeds, verdict, Bases);
+
+        verdict.State.ShouldBe(OracleAdmission.TokenCertified);
+        Ids(plan, OracleCaseKind.Compared).ShouldBe(
+        [
+            "ref.patient.name", "ref.chain.given", "ref.chain.name", "ref.chain.name.paged", "ref.revinclude", "ref.revinclude.paged",
+            "ref.include", "ref.token.1", "ref.token.2", "ref.token.3", "ref.patient.ids.3", "ref.has",
+        ]);
+        plan.Where(c => c.Kind == OracleCaseKind.Refused).ToDictionary(c => c.Id, c => c.IssueCode).ShouldBe(new Dictionary<string, string?>
+        {
+            ["ref.token.4"] = "too-costly",
+            ["ref.chain.passthrough"] = "not-supported",
+        });
+        Case(plan, "ref.token.2").Bound!.ExpectedFederationMatches.Count.ShouldBe(4, "tok-amber and tok-basalt on each owner");
+        Case(plan, "ref.token.3").Bound!.ExpectedFederationMatches.Count.ShouldBe(6, "three tok codes on each owner");
+        Case(plan, "ref.has").Bound!.ExpectedFederationMatches.ShouldBe(
+            [Bases.Shards["east"] + "Patient/tok-pat-east", Bases.Shards["west"] + "Patient/tok-pat-west"], ignoreOrder: true);
+        Case(plan, "ref.include").Bound!.IncludeRelations.Count.ShouldBeGreaterThan(0);
     }
 
     [Fact]

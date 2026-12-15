@@ -97,7 +97,7 @@ The [container oracle][container-oracle] runs the stock host (`PrototypeCatalog`
 | `collision` | the collision corpus | Patient view | `Patient?name=` compared; chains and includes `400 not-supported` |
 | `reference` | the native corpora (collision, then reference) | reference view | chains and `_revinclude` compared; token lists, `_include`, `_has` and a Passthrough chain `400 not-supported` |
 
-Token arity is not certified on real containers yet. Both images declare only the untyped `Observation:subject` include, which today's catalog does not accept, and the committed seeds hold no token witnesses. The oracle expects certification, and switches its token, `_include` and `_has` cases to positive comparisons, once both change: a seed supplement that witnesses token arity, and the product switch `ProductAcceptsUntypedIncludeDeclaration` in the oracle's [pinned-image snapshot][pinned-images].
+Token arity is not certified on real containers yet. The committed seeds now witness token arity, but both images declare only the untyped `Observation:subject` include, which today's catalog does not accept, so the oracle expects the reference view and exact 400 `not-supported` refusals for token lists, `_include` and `_has`. When the product accepts the untyped declaration and the switch `ProductAcceptsUntypedIncludeDeclaration` in the oracle's [pinned-image snapshot][pinned-images] flips, the oracle expects certification and compares those cases positively, with no other edit.
 
 ## Discovery, reads and identity
 

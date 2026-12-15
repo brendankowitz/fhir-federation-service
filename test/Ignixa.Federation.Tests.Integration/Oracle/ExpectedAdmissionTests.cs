@@ -42,10 +42,27 @@ public sealed class ExpectedAdmissionTests
     public void TheCollisionCorpusAlone_LacksTheAbsoluteSpellings_SoOnlyThePatientViewIsAdmitted() =>
         ExpectedAdmission.Derive(OracleScenario.Collision.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.PatientOnly, "witness-set", null));
 
+    /// <summary>The committed seeds carry v1-B's token supplement, so the seeds alone certify token arity.</summary>
     [Fact]
-    public void TheNativeCorpora_CertifyTheReferencePaths_ButNotTokenArity()
+    public void TheNativeCorpora_WitnessTokenArity()
     {
-        AdmissionVerdict verdict = ExpectedAdmission.Derive(OracleScenario.Reference.LoadSeeds());
+        ExpectedAdmission.Derive(OracleScenario.Reference.LoadSeeds()).ShouldBe(new AdmissionVerdict(OracleAdmission.TokenCertified, "certified", "dup"));
+    }
+
+    /// <summary>The pinned images' declarations don't qualify while the switch is off, so the deployment keeps the reference view.</summary>
+    [Fact]
+    public void TheNativeCorpora_OnThePinnedImages_KeepTheReferenceViewWhileTheSwitchIsOff()
+    {
+        ExpectedAdmission.ForDeployment(OracleScenario.Reference.LoadSeeds(), PinnedImageCapabilities.DeploymentQualifies(productAcceptsUntyped: false))
+            .ShouldBe(new AdmissionVerdict(OracleAdmission.Reference, "include-declaration", "dup"));
+        ExpectedAdmission.ForDeployment(OracleScenario.Reference.LoadSeeds(), PinnedImageCapabilities.DeploymentQualifies(productAcceptsUntyped: true))
+            .ShouldBe(new AdmissionVerdict(OracleAdmission.TokenCertified, "certified", "dup"));
+    }
+
+    [Fact]
+    public void TheNativeCorporaWithoutTheTokenSupplement_CertifyTheReferencePaths_ButNotTokenArity()
+    {
+        AdmissionVerdict verdict = ExpectedAdmission.Derive(WithoutTokenSupplement());
 
         verdict.State.ShouldBe(OracleAdmission.Reference);
         verdict.WitnessId.ShouldBe("dup");
@@ -70,7 +87,7 @@ public sealed class ExpectedAdmissionTests
 
     [Fact]
     public void QualifyingDeclarations_DoNotCertifySeedsThatLackTokenWitnesses() =>
-        ExpectedAdmission.ForDeployment(OracleScenario.Reference.LoadSeeds(), includeDeclarationsQualify: true).State.ShouldBe(OracleAdmission.Reference);
+        ExpectedAdmission.ForDeployment(WithoutTokenSupplement(), includeDeclarationsQualify: true).State.ShouldBe(OracleAdmission.Reference);
 
     [Fact]
     public void ASupplementWithOnlyTwoTokenCodesOnOneOwner_KeepsTheReferenceView()
@@ -148,11 +165,25 @@ public sealed class ExpectedAdmissionTests
         return $"[{string.Join(',', resources)}]";
     }
 
-    /// <summary>The native corpora with a supplement document appended per owner, as v1-B appends to seeds/reference.</summary>
+    /// <summary>
+    /// The native corpora without v1-B's committed token supplement (every resource whose id starts <c>tok-</c>), plus
+    /// <paramref name="east"/> and <paramref name="west"/> appended per owner, as v1-B appended to seeds/reference.
+    /// </summary>
     internal static OracleSeedSet WithSupplement(string east, string west) =>
-        OracleSeedSet.FromJson(OracleScenario.Reference.ShardFiles.ToDictionary(
-            owner => owner.Key,
-            owner => (IReadOnlyList<string>)[.. owner.Value.Select(file => File.ReadAllText(Path.Combine(OracleFixtures.FixtureDirectory, file))), owner.Key == "east" ? east : west]));
+        OracleSeedSet.FromJson(WithoutTokenSupplement().Owners.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyList<string>)[Document(pair.Value.Select(r => r.Body)), pair.Key == "east" ? east : west]));
+
+    /// <summary>The native corpora as they were before v1-B: the committed seeds without the <c>tok-</c> resources.</summary>
+    internal static OracleSeedSet WithoutTokenSupplement()
+    {
+        OracleSeedSet seeds = OracleScenario.Reference.LoadSeeds();
+        seeds.Owners.Values.SelectMany(resources => resources).Count(r => r.Id.StartsWith("tok-", StringComparison.Ordinal))
+            .ShouldBe(10, "v1-B's supplement: a Patient and four token Observations per owner");
+        return OracleSeedSet.FromJson(seeds.Owners.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyList<string>)[Document(pair.Value.Where(r => !r.Id.StartsWith("tok-", StringComparison.Ordinal)).Select(r => r.Body))]));
+    }
 
     private static OracleSeedSet With(OracleSeedSet seeds, string owner, string resource) =>
         OracleSeedSet.FromJson(seeds.Owners.ToDictionary(
