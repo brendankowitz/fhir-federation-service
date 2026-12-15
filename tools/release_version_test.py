@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import hashlib  # noqa: E402
 import http.server  # noqa: E402
 import json  # noqa: E402
 import re  # noqa: E402
@@ -14,7 +15,7 @@ import threading  # noqa: E402
 
 from release_version import (  # noqa: E402
     REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_labels, image_version,
-    live_tag_commit, manifest, moves_floating_tags, release_labels, tag_refusal,
+    fetch_blob, live_tag_commit, manifest, moves_floating_tags, release_labels, tag_refusal,
     publish_refusal, registry_version, release_request, release_version)
 
 
@@ -419,13 +420,13 @@ class ExactTagTests(unittest.TestCase):
     def labelled(cls, version, revision=COMMIT):
         """A release-labels reader backed by the real release_labels, over injected buildx answers for the digest."""
         if version is cls.UNREADABLE:
-            return lambda digest: release_labels(IMAGE, digest, run=release_run(None))
+            return lambda digest: release_labels(IMAGE, digest, run=release_run(None), fetch=fetch_stored)
         labels = {}
         if version is not None:
             labels['org.opencontainers.image.version'] = version
         if revision is not None:
             labels['org.opencontainers.image.revision'] = revision
-        return lambda digest: release_labels(IMAGE, digest, run=release_run(buildx_index(config_with(labels))))
+        return lambda digest: release_labels(IMAGE, digest, run=release_run(buildx_index(config_with(labels))), fetch=fetch_stored)
 
     def test_absent_is_pushed(self):
         self.assertEqual(exact_action(('absent', None), EXPECTED, self.labelled('2.0.0')), ('push', None))
@@ -474,7 +475,7 @@ class ExactTagTests(unittest.TestCase):
     def inspected_as(document, attestation=None):
         """A release-labels reader backed by the real release_labels, over a buildx `{{json .}}` document for the digest
         and the raw attestation manifest (a complete SBOM and provenance attestation unless given)."""
-        return lambda digest: release_labels(IMAGE, digest, run=release_run(document, attestation))
+        return lambda digest: release_labels(IMAGE, digest, run=release_run(document, attestation), fetch=fetch_stored)
 
     def reuse(self, document, attestation=None):
         return exact_action(('present', DIGEST), EXPECTED, self.inspected_as(document, attestation))[0]
@@ -502,6 +503,53 @@ class ExactTagTests(unittest.TestCase):
 
     def test_an_attestation_without_provenance_is_refused(self):
         self.assertEqual(self.reuse(buildx_index(release_config()), attestation_manifest(SBOM)), 'fail')
+
+    def payloads(self, sbom=None, provenance=None):
+        """Reuse of a valid release index whose SBOM and provenance layers carry the given (or valid) payloads."""
+        return self.reuse(buildx_index(release_config()), attestation_with(
+            sbom or layer(SBOM, statement(SBOM)), provenance or layer(PROVENANCE_V1, statement(PROVENANCE_V1))))
+
+    def test_valid_statements_for_the_runnable_image_are_reused(self):
+        self.assertEqual(self.payloads(), 'reuse')
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V1, statement(
+            PROVENANCE_V1, kind='https://in-toto.io/Statement/v1'))), 'reuse')
+
+    def test_a_statement_about_another_image_is_refused(self):
+        # The attestation advertises both types, but its payloads describe a different image.
+        self.assertEqual(self.payloads(sbom=layer(SBOM, statement(SBOM, subject=ARM64_DIGEST))), 'fail')
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V1, statement(PROVENANCE_V1, subject=ARM64_DIGEST))), 'fail')
+
+    def test_a_statement_whose_predicate_type_is_not_its_annotation_is_refused(self):
+        self.assertEqual(self.payloads(sbom=layer(SBOM, statement(PROVENANCE_V1))), 'fail')
+        self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V1, statement(PROVENANCE_V02))), 'fail')
+
+    def test_a_blob_whose_content_does_not_match_its_digest_is_refused(self):
+        tampered = layer(SBOM, statement(SBOM), digest='sha256:' + 'f' * 64)
+        self.assertEqual(self.payloads(sbom=tampered), 'fail')
+
+    def test_a_missing_blob_is_refused(self):
+        missing = layer(SBOM, statement(SBOM))
+        BLOBS.pop(missing['digest'])
+        self.assertEqual(self.payloads(sbom=missing), 'fail')
+
+    def test_a_payload_that_is_not_an_in_toto_statement_is_refused(self):
+        not_statements = {
+            'not JSON': b'not json',
+            'a list': b'[]',
+            'no _type': {key: value for key, value in statement(SBOM).items() if key != '_type'},
+            'another _type': statement(SBOM, kind='https://in-toto.io/Statement/v2'),
+            'no subject': {key: value for key, value in statement(SBOM).items() if key != 'subject'},
+            'subject not a list': {**statement(SBOM), 'subject': {'digest': {'sha256': 'a' * 64}}},
+        }
+        for name, payload in not_statements.items():
+            with self.subTest(name):
+                self.assertEqual(self.payloads(sbom=layer(SBOM, payload)), 'fail')
+
+    def test_an_empty_predicate_is_refused(self):
+        for predicate in ({}, [], 'x', None):
+            with self.subTest(predicate=predicate):
+                empty = {**statement(PROVENANCE_V1), 'predicate': predicate}
+                self.assertEqual(self.payloads(provenance=layer(PROVENANCE_V1, empty)), 'fail')
 
     def test_an_empty_or_unreadable_attestation_is_refused(self):
         not_in_toto = attestation_manifest(SBOM, PROVENANCE_V1)
@@ -616,14 +664,44 @@ PROVENANCE_V02 = 'https://slsa.dev/provenance/v0.2'
 RAW_FAILS = object()
 
 
-def attestation_manifest(*predicates):
-    """The raw attestation manifest buildx pushes, with one in-toto layer per predicate type."""
+BLOBS = {}
+
+
+def fetch_stored(image, digest):
+    """The blob store behind release_labels in these tests: what layer() stored under `digest`, or None."""
+    assert image == IMAGE, image
+    return BLOBS.get(digest)
+
+
+def statement(predicate_type, subject=AMD64_DIGEST, predicate=None, kind='https://in-toto.io/Statement/v0.1'):
+    """An in-toto Statement as buildx writes it: about the runnable image `subject`, with a non-empty predicate."""
+    return {'_type': kind, 'predicateType': predicate_type,
+            'subject': [{'name': 'pkg:docker/ghcr.io/brendankowitz/fhir-federation-service@2.0.0',
+                         'digest': {'sha256': subject.removeprefix('sha256:')}}],
+            'predicate': {'spdxVersion': 'SPDX-2.3'} if predicate is None else predicate}
+
+
+def layer(annotation, payload, digest=None):
+    """An in-toto layer annotated `annotation` whose blob is `payload` (a statement, or raw bytes), stored under
+    `digest` (its sha256 unless given, to simulate a blob that does not match)."""
+    blob = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    digest = digest or 'sha256:' + hashlib.sha256(blob).hexdigest()
+    BLOBS[digest] = blob
+    return {'mediaType': 'application/vnd.in-toto+json', 'digest': digest, 'size': len(blob),
+            'annotations': {'in-toto.io/predicate-type': annotation}}
+
+
+def attestation_with(*layers):
+    """The raw attestation manifest buildx pushes, with the given layers."""
     return {'schemaVersion': 2, 'mediaType': MANIFEST_TYPE,
             'artifactType': 'application/vnd.docker.attestation.manifest.v1+json',
             'config': {'mediaType': 'application/vnd.oci.empty.v1+json', 'digest': 'sha256:' + 'e' * 64, 'size': 2},
-            'layers': [{'mediaType': 'application/vnd.in-toto+json', 'digest': f'sha256:{index:064x}', 'size': 1,
-                        'annotations': {'in-toto.io/predicate-type': predicate}}
-                       for index, predicate in enumerate(predicates, start=1)]}
+            'layers': list(layers)}
+
+
+def attestation_manifest(*predicates):
+    """The raw attestation manifest buildx pushes, with one valid in-toto layer per predicate type."""
+    return attestation_with(*(layer(predicate, statement(predicate)) for predicate in predicates))
 
 
 def release_run(document, attestation=None):
@@ -831,6 +909,53 @@ class PublishStepOrderTests(unittest.TestCase):
                       'docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"')),
         ])
         self.assertEqual(steps[-1][0], 'summary')
+
+
+class FetchBlobTests(unittest.TestCase):
+    """Blobs come over the registry HTTP API. GHCR answers a blob GET with a 307 to its blob host, so exactly one
+    redirect is followed, to https on the registry or GHCR's blob host only, without the registry token; the caller
+    then checks the content against the layer digest, so the storage host cannot substitute it."""
+
+    BLOB = 'sha256:' + 'd' * 64
+    BLOB_URL = f'https://ghcr.io/v2/brendankowitz/fhir-federation-service/blobs/{BLOB}'
+
+    def fetch(self, *answers):
+        calls = []
+        queue = list(answers)
+
+        def http(method, url, headers):
+            calls.append((method, url, headers.get('Authorization')))
+            if '/token?' in url:
+                return 200, json.dumps({'token': 'registry-token'}).encode(), {}
+            return queue.pop(0)
+
+        return fetch_blob(IMAGE, self.BLOB, http=http, credentials=('actor', 'job-token')), calls
+
+    def test_a_direct_answer_is_returned(self):
+        blob, calls = self.fetch((200, b'payload', {}))
+        self.assertEqual(blob, b'payload')
+        self.assertEqual(calls[-1], ('GET', self.BLOB_URL, 'Bearer registry-token'))
+
+    def test_one_redirect_to_the_blob_host_is_followed_without_the_token(self):
+        location = 'https://pkg-containers.githubusercontent.com/ghcr1/blobs/sha256:dd?sig=x'
+        blob, calls = self.fetch((307, b'', {'Location': location}), (200, b'payload', {}))
+        self.assertEqual(blob, b'payload')
+        self.assertEqual(calls[-1], ('GET', location, None))
+
+    def test_other_redirects_and_answers_are_refused(self):
+        cases = {
+            'another host': ((307, b'', {'Location': 'https://example.org/blob'}),),
+            'plain http': ((307, b'', {'Location': 'http://pkg-containers.githubusercontent.com/blob'}),),
+            'no location': ((307, b'', {}),),
+            'a second redirect': ((307, b'', {'Location': 'https://pkg-containers.githubusercontent.com/a'}),
+                                  (307, b'', {'Location': 'https://pkg-containers.githubusercontent.com/b'})),
+            'unauthorized': ((401, b'', {}),),
+            'not found': ((404, b'', {}),),
+            'redirect target fails': ((307, b'', {'Location': 'https://pkg-containers.githubusercontent.com/a'}), (403, b'', {})),
+        }
+        for name, answers in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.fetch(*answers)[0])
 
 
 if __name__ == '__main__':

@@ -235,8 +235,12 @@ jobs:
       # An existing :X.Y.Z is never rebuilt or overwritten: a rerun reuses its digest and only re-evaluates promotion,
       # after checking, by digest, that it is an OCI index of one linux/amd64 image and that image's one buildx
       # attestation (read raw, it must carry an SPDX SBOM and SLSA provenance; a standalone image, such as the index's
-      # child, is refused), and that the image is labelled exactly X.Y.Z and with this tag's commit (GITHUB_SHA, which
-      # metadata-action writes as org.opencontainers.image.revision when it builds). Absent only on a 404 for its own
+      # child, is refused), that each of those statements, fetched by digest and checked against it, is an in-toto
+      # Statement of its annotated type about that image, and that the image is labelled exactly X.Y.Z and with this
+      # tag's commit (GITHUB_SHA, which metadata-action writes as org.opencontainers.image.revision when it builds).
+      # Out of scope: who produced the artifact. The provenance is not verified against a trusted signer; reuse
+      # establishes matching labels, platform and a self-consistent attestation, and the v* tag rulesets and this job's
+      # packages: write scope limit who can push. Absent only on a 404 for its own
       # manifest; an unreadable lookup, a different shape, a missing attestation, or a missing, unreadable or different
       # label fails the job here, before any write.
       - name: Look up the exact version in the registry

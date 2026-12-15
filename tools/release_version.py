@@ -38,6 +38,7 @@ floating also reads GITHUB_ACTOR and GH_TOKEN (the job token) for the registry.
 """
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 
@@ -283,16 +285,11 @@ def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pul
     (user, token) pair, and `scope`). Any other answer, or a failed token request or lookup, is unreadable. The digest
     is the manifest's Docker-Content-Digest, when the registry sends a well-formed one.
     """
-    host, _, repository = image.partition('/')
-    registry = registry or f'https://{host}'
+    session = _registry_session(image, http, credentials, registry, scope)
+    if session is None:
+        return 'unreadable', None
+    registry, repository, token = session
     try:
-        headers = {}
-        if credentials:
-            headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(credentials).encode()).decode()
-        status, body, _ = http('GET', f'{registry}/token?service={host}&scope=repository:{repository}:{scope}', headers)
-        if status != 200:
-            return 'unreadable', None
-        token = json.loads(body)['token']
         status, _, answer = http('HEAD', f'{registry}/v2/{repository}/manifests/{tag}',
                                  {'Authorization': f'Bearer {token}', 'Accept': _MANIFEST_TYPES})
     except (OSError, ValueError, KeyError, TypeError):
@@ -303,6 +300,75 @@ def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pul
         return 'unreadable', None
     digest = next((value for name, value in answer.items() if name.lower() == 'docker-content-digest'), None)
     return 'present', digest if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
+
+
+def _registry_session(image, http, credentials, registry, scope):
+    """(registry base URL, repository, bearer token) for image's registry, or None if no token was issued."""
+    host, _, repository = image.partition('/')
+    registry = registry or f'https://{host}'
+    try:
+        headers = {}
+        if credentials:
+            headers['Authorization'] = 'Basic ' + base64.b64encode(':'.join(credentials).encode()).decode()
+        status, body, _ = http('GET', f'{registry}/token?service={host}&scope=repository:{repository}:{scope}', headers)
+        if status != 200:
+            return None
+        return registry, repository, json.loads(body)['token']
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+# Where a registry may send a blob GET: GHCR answers with a 307 to its blob storage.
+_BLOB_HOSTS = ('pkg-containers.githubusercontent.com',)
+_MAX_BLOB = 16 * 1024 * 1024
+
+
+def fetch_blob(image, digest, http=_http, credentials=None, registry=None):
+    """The bytes of blob `digest` in image's repository, or None. The caller must check them against `digest`.
+
+    A GET with the registry token, never following redirects itself. A registry that redirects to blob storage (GHCR
+    does, with a 307) is followed exactly one hop, only to https on the registry's own host or a known blob host, and
+    without the token. Integrity does not rest on that host: the caller compares the content with the digest the
+    authenticated manifest named. Any other answer, a second redirect, or a blob over 16 MiB is None.
+    """
+    session = _registry_session(image, http, credentials, registry, 'pull')
+    if session is None:
+        return None
+    registry, repository, token = session
+    try:
+        status, body, headers = http('GET', f'{registry}/v2/{repository}/blobs/{digest}', {'Authorization': f'Bearer {token}'})
+        if status in (301, 302, 303, 307, 308):
+            location = next((value for name, value in headers.items() if name.lower() == 'location'), None)
+            target = urllib.parse.urlsplit(location) if isinstance(location, str) else None
+            if (target is None or target.scheme != 'https'
+                    or target.hostname not in (urllib.parse.urlsplit(registry).hostname, *_BLOB_HOSTS)):
+                return None
+            status, body, _ = http('GET', location, {})
+    except (OSError, ValueError):
+        return None
+    return body if status == 200 and isinstance(body, bytes) and len(body) <= _MAX_BLOB else None
+
+
+_STATEMENT_TYPES = ('https://in-toto.io/Statement/v0.1', 'https://in-toto.io/Statement/v1')
+
+
+def _statement_valid(blob, digest, predicate_type, subject):
+    """Whether `blob` is the layer `digest` names and an in-toto Statement of `predicate_type` about image `subject`."""
+    if not isinstance(blob, bytes) or 'sha256:' + hashlib.sha256(blob).hexdigest() != digest:
+        return False
+    try:
+        document = json.loads(blob)
+    except ValueError:
+        return False
+    if not isinstance(document, dict) or document.get('_type') not in _STATEMENT_TYPES:
+        return False
+    if document.get('predicateType') != predicate_type:
+        return False
+    predicate, subjects = document.get('predicate'), document.get('subject')
+    if not isinstance(predicate, dict) or not predicate or not isinstance(subjects, list):
+        return False
+    return any(isinstance(entry, dict) and isinstance(entry.get('digest'), dict)
+               and entry['digest'].get('sha256') == subject.removeprefix('sha256:') for entry in subjects)
 
 
 def exact_action(state, expected, labels_of):
@@ -435,14 +501,21 @@ _SBOM = 'https://spdx.dev/Document'
 _PROVENANCE = ('https://slsa.dev/provenance/v0.2', 'https://slsa.dev/provenance/v1')
 
 
-def release_labels(image, digest, run=subprocess.run):
+def release_labels(image, digest, run=subprocess.run, fetch=None):
     """The OCI labels of the release image@digest, or None unless it is a release exactly as this workflow publishes it.
 
     image_labels' checks, and more, because reuse promotes this digest: it must be an OCI index (never a standalone
     image manifest, such as the index's runnable child) of exactly one runnable linux/amd64 image and exactly one buildx
     attestation manifest for that image, and that attestation (read raw, by its digest) must carry an in-toto layer with
-    an SPDX SBOM and one with SLSA provenance (v0.2 or v1). Anything missing or unreadable is None.
+    an SPDX SBOM and one with SLSA provenance (v0.2 or v1). Each of those layers' blobs is fetched by its digest
+    (`fetch(image, digest)`, fetch_blob by default) and must be exactly that blob and an in-toto Statement (v0.1 or v1)
+    whose predicateType is the layer's annotation, whose predicate is a non-empty object, and whose subject names the
+    runnable image's digest. Anything missing or unreadable is None.
+
+    This establishes matching labels, platform and a self-consistent attestation, not who produced them: the provenance
+    is not verified against a trusted signer.
     """
+    fetch = fetch or fetch_blob
     whole = _inspect(f'{image}@{digest}', run)
     if not isinstance(whole, dict) or not isinstance(whole.get('manifest'), dict):
         return None
@@ -465,13 +538,21 @@ def release_labels(image, digest, run=subprocess.run):
     layers = attestation.get('layers')
     if not isinstance(layers, list):
         return None
-    predicates = {
-        (layer.get('annotations') or {}).get('in-toto.io/predicate-type')
+    statements = [
+        (layer.get('digest'), layer['annotations'].get('in-toto.io/predicate-type'))
         for layer in layers
         if isinstance(layer, dict) and layer.get('mediaType') == 'application/vnd.in-toto+json'
-        and isinstance(layer.get('annotations'), dict)}
+        and isinstance(layer.get('annotations'), dict)
+        and layer['annotations'].get('in-toto.io/predicate-type') in (_SBOM, *_PROVENANCE)]
+    predicates = {predicate for _, predicate in statements}
     if _SBOM not in predicates or not predicates.intersection(_PROVENANCE):
         return None
+    child = next(entry['digest'] for entry in entries if entry is not attestations[0])
+    for layer_digest, predicate in statements:
+        if not isinstance(layer_digest, str) or not _DIGEST.fullmatch(layer_digest):
+            return None
+        if not _statement_valid(fetch(image, layer_digest), layer_digest, predicate, child):
+            return None
     return _labels(_single_linux_amd64(whole))
 
 
@@ -500,7 +581,9 @@ def _exact():
     checked_out = subprocess.run(['git', 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
     if checked_out != commit:
         return _refuse('The checked-out commit is not the run\'s commit, so an existing image cannot be checked against it.')
-    action, detail = exact_action(state, (version, commit), lambda digest: release_labels(image, digest))
+    credentials = (os.environ['GITHUB_ACTOR'], os.environ['GH_TOKEN'])
+    action, detail = exact_action(state, (version, commit), lambda digest: release_labels(
+        image, digest, fetch=lambda repository, blob: fetch_blob(repository, blob, credentials=credentials)))
     if action == 'fail':
         return _refuse(detail)
     _output(exists=str(action == 'reuse').lower(), digest=detail or '')
