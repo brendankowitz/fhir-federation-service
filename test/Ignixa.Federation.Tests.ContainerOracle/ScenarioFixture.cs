@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Oracle;
 
@@ -9,6 +10,7 @@ namespace Ignixa.Federation.Tests.ContainerOracle;
 /// The expected admission is derived from the seeds and the pinned images' include declarations before anything starts. A
 /// run that cannot start fails every test in the class; nothing is skipped.
 /// </summary>
+[SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "Released through OracleReleases, which attempts every release independently.")]
 public abstract class ScenarioFixture : IAsyncLifetime
 {
     private static readonly TimeSpan ShardBudget = TimeSpan.FromMinutes(20);
@@ -55,11 +57,14 @@ public abstract class ScenarioFixture : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         Console.WriteLine($"[container-oracle] {Scenario.Name}: admission derived from the seeds is {Verdict.State} ({Verdict.Reason}).");
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        budget.CancelAfter(ShardBudget);
-        _shards = await OracleShards.StartAsync(Scenario, Seeds, Scenario.LoadOracleSeeds(), _certificate, budget.Token);
         try
         {
+            using (var budget = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+            {
+                budget.CancelAfter(ShardBudget);
+                _shards = await OracleShards.StartAsync(Scenario, Seeds, Scenario.LoadOracleSeeds(), _certificate, budget.Token);
+            }
+
             Plan = OracleCasePlan.For(Scenario, Seeds, Verdict, new OracleBases(Shards.Bases, Shards.OracleBase));
             _gateway = OracleGateway.Start(Shards.Bases, _certificate.Trust, passthrough: false);
             _passthroughGateway = OracleGateway.Start(Shards.Bases, _certificate.Trust, passthrough: true);
@@ -67,38 +72,52 @@ public abstract class ScenarioFixture : IAsyncLifetime
                 Settle(Gateway, TestContext.Current.CancellationToken),
                 Settle(PassthroughGateway, TestContext.Current.CancellationToken));
         }
-        catch
+        catch (Exception startup)
         {
-            // The containers' log tails explain a gateway that never became ready; then everything is released here,
-            // whether or not the runner disposes a fixture whose initialization failed.
-            await Shards.WriteLogsAsync();
-            await DisposeAsync();
+            // The containers' log tails explain a gateway that never became ready. Writing them and every release are each
+            // attempted, whether or not the runner disposes a fixture whose initialization failed, and any of their
+            // failures is reported with the startup failure.
+            await OracleReleases.ReleaseAllAsync(
+                startup,
+                [() => _shards is { } shards ? new ValueTask(shards.WriteLogsAsync()) : ValueTask.CompletedTask, .. Releases()]);
             throw;
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        _gateway?.Dispose();
-        _passthroughGateway?.Dispose();
-        (_gateway, _passthroughGateway) = (null, null);
-        try
-        {
-            if (_shards is { } shards)
-            {
-                _shards = null;
-                await shards.DisposeAsync();
-            }
-        }
-        finally
-        {
-            _certificate.Dispose();
-        }
-
+        await OracleReleases.ReleaseAllAsync(null, Releases());
         GC.SuppressFinalize(this);
     }
 
     internal OracleCase Case(string id) => Plan.Single(c => c.Id == id);
+
+    // Each owned resource's release, each taking what it releases so a second disposal releases nothing again.
+    private Func<ValueTask>[] Releases() =>
+    [
+        () =>
+        {
+            Interlocked.Exchange(ref _gateway, null)?.Dispose();
+            return ValueTask.CompletedTask;
+        },
+        () =>
+        {
+            Interlocked.Exchange(ref _passthroughGateway, null)?.Dispose();
+            return ValueTask.CompletedTask;
+        },
+        async () =>
+        {
+            if (Interlocked.Exchange(ref _shards, null) is { } shards)
+            {
+                await shards.DisposeAsync();
+            }
+        },
+        () =>
+        {
+            _certificate.Dispose();
+            return ValueTask.CompletedTask;
+        },
+    ];
 
     // A host expected to admit something must become ready; one expected to admit nothing must probe the first owner whose
     // seeds refuse it (fewer than two Patients, in shard order) and stay cold.

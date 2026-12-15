@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Text.Json.Nodes;
 using DotNet.Testcontainers.Containers;
@@ -11,6 +12,7 @@ namespace Ignixa.Federation.Tests.ContainerOracle;
 /// Server as <c>west</c>, and, for the unique-id corpus, a second Ignixa as the oracle server. Each serves HTTPS with the
 /// run's certificate on a loopback port. The scenario's seeds are written, read back and searchable before this returns.
 /// </summary>
+[SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "Released through OracleReleases, which attempts every release independently.")]
 internal sealed class OracleShards : IAsyncDisposable
 {
     private static readonly TimeSpan ServerReadyBudget = TimeSpan.FromMinutes(8);
@@ -59,11 +61,15 @@ internal sealed class OracleShards : IAsyncDisposable
     /// <summary>Writes every container's log tail to standard error, for a failure found after startup.</summary>
     public Task WriteLogsAsync() => _containers.WriteLogsAsync();
 
-    public async ValueTask DisposeAsync()
-    {
-        Http.Dispose();
-        await _containers.DisposeAsync();
-    }
+    public async ValueTask DisposeAsync() =>
+        await OracleReleases.ReleaseAllAsync(
+            null,
+            () =>
+            {
+                Http.Dispose();
+                return ValueTask.CompletedTask;
+            },
+            () => _containers.DisposeAsync());
 
     private async Task StartCoreAsync(OracleSeedSet seeds, OracleSeedSet? oracleSeeds, OracleCertificate certificate, CancellationToken cancellationToken)
     {

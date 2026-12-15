@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
@@ -29,6 +30,7 @@ namespace Ignixa.Federation.Tests.ContainerOracle;
 /// provider, an ephemeral Data Protection key ring, and the router, rebuilt through the transport's existing test
 /// constructor so it trusts the run's certificate and counts every send.
 /// </summary>
+[SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "Released through OracleReleases, which attempts every release independently.")]
 internal sealed class OracleGateway : IDisposable
 {
     public const string PublicBase = "https://federation.container-oracle.test";
@@ -78,13 +80,9 @@ internal sealed class OracleGateway : IDisposable
             });
             _client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, BaseAddress = new Uri(PublicBase) });
         }
-        catch
+        catch (Exception startup)
         {
-            _client?.Dispose();
-            _factory?.Dispose();
-            _root?.Dispose();
-            _identity.Dispose();
-            _contentRoot.Delete(recursive: true);
+            OracleReleases.ReleaseAll(startup, [.. Releases()]);
             throw;
         }
     }
@@ -194,14 +192,17 @@ internal sealed class OracleGateway : IDisposable
         return pages;
     }
 
-    public void Dispose()
-    {
-        _client.Dispose();
-        _factory.Dispose();
-        _root.Dispose();
-        _identity.Dispose();
-        _contentRoot.Delete(recursive: true);
-    }
+    public void Dispose() => OracleReleases.ReleaseAll(null, [.. Releases()]);
+
+    // Every resource this host owns, released independently; a member not yet created is skipped.
+    private IEnumerable<Action> Releases() =>
+    [
+        () => _client?.Dispose(),
+        () => _factory?.Dispose(),
+        () => _root?.Dispose(),
+        _identity.Dispose,
+        () => _contentRoot.Delete(recursive: true),
+    ];
 
     // The gateway's links are absolute under the public base; the in-memory server serves it at its root.
     private static string ToLocal(string link) =>
