@@ -165,7 +165,7 @@ opt-in `NativePrototypeReferencePathTests` runs the same requests against these 
 `FED_NATIVE_WEST_BASE` set to the printed bases); among them is the distributed `_has`, sent as
 `Patient?_has:Observation:subject:_id=tok-e-1,obs-dup-xref`, the certification's own reverse-chain shape. East's
 `tok-e-1` names east's `Patient/tok-pat-east` and west's `obs-dup-xref` names east's `Patient/dup`, so the gateway
-resolves both subjects at east and answers with exactly those two Patients and nothing from west; passing `_has` through
+resolves both subjects at east and answers with exactly those two Patients, none from west; passing `_has` through
 to each shard cannot produce that owner-qualified result, and the test fails it.
 
 With the product change on this branch, the stock host certifies token arity on the pinned natives. The change lets a
@@ -173,11 +173,17 @@ shard that declares the untyped `Observation:subject` include qualify for the ty
 (wildcards never count) and publishes only the typed value in the gateway's `/metadata`. Both pinned natives declare the
 untyped `Observation:subject`: east's CapabilityStatement lists `Observation:subject` and `Observation:*` as
 `searchInclude`, west's lists `*` and `Observation:subject` (as read on 2026-12-15). Observed on 2026-12-16 at head
-`3534884`, with both natives started by this launcher, `NativePrototypeReferencePathTests` passed (1 of 1). The
-admission log held only the two "lookup forms measured" lines, with no refusal or Patient-view line, and the gateway's
-`/metadata` advertised `Observation` `searchInclude` `Observation:subject:Patient` and `Patient` `searchRevInclude`
-`Observation:subject`. The gateway there was a scratch harness with a synthetic identity provider and synthetic shard
-credentials, so stock Azure credential acquisition was not exercised. The
+`3534884`, with both natives started by this launcher, in two separate runs, each with a synthetic identity provider and
+synthetic shard credentials, so neither exercised stock Azure credential acquisition:
+
+- `NativePrototypeReferencePathTests` passed (1 of 1). The test hosts the gateway in memory (it uses
+  `NativePrototypeHost` and the in-memory `SearchHost`). Its admission log held only the two "lookup forms measured"
+  lines, with no refusal or Patient-view line, and the gateway's `/metadata` in that run advertised `Observation`
+  `searchInclude` `Observation:subject:Patient` and `Patient` `searchRevInclude` `Observation:subject`.
+- The sample CLI ran against the stock API host in a separate scratch harness on loopback HTTPS, over the same natives.
+  That run admitted the token OR lists, the typed `_include` and `_has`; it is a different run from the test's.
+
+The
 [client developer guide](../../../docs/guides/client-developer-guide.md#follow-included-and-chained-results) shows the
 sample CLI's output for the same searches.
 

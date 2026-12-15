@@ -169,7 +169,8 @@ as west (`https://localhost:<west-port>/`). The gateway was the stock API host, 
 harness in `PrototypeCatalog` mode and listening on loopback HTTPS with the trusted local development certificate,
 with both owners registered and proxy reads on. Every hop used real TLS. The sample outputs in
 [Follow included and chained results](#follow-included-and-chained-results) and the acceptance-driver results were
-recorded at head `3534884` on 2026-12-16 with the unmodified sample CLI. The name-search and direct-read outputs above,
+recorded at head `3534884` on 2026-12-16 with the unmodified sample CLI, and the two driver PASS runs (`--read alternate`
+and `--read direct`) on the same day at the same head. The name-search and direct-read outputs above,
 and the wire checks that this guide describes, were recorded in earlier runs of the same setup. Two parts were
 synthetic:
 
@@ -212,23 +213,24 @@ what it cannot do. For the support rules, see [Search support](../site/status.md
 - Everything in "Walk the collision on the prototype catalog".
 - The reference supplement loaded into both owners, in addition to the collision corpus:
   `test/fixtures/federation-oracle/seeds/reference/east.json` and `west.json`. The
-  [prototype shards script](../../deploy/prototype/shards/README.md) loads it for you. The profile admits the reference
-  paths only when live witnesses on every owner prove the owner's own-base absolute lookup form, and that needs the
-  supplement's witness rows within the first 64 Patients and 64 Observations of each owner. Without a complete
-  witness set, both searches get 400, as they did before.
-- For the token-certified searches (token OR lists, `_include`, `_has`), the same supplement's token witness rows, and
-  every owner declaring `Observation:subject` in its CapabilityStatement `searchInclude`, typed
-  (`Observation:subject:Patient`) or untyped; a wildcard does not count. Both pinned natives declare the untyped
-  `Observation:subject`. The gateway's `/metadata` publishes only the typed value. Without the witness rows or the
-  declaration the host keeps the reference view and refuses those searches with 400 `not-supported`.
-- Per the sample README, once a complete witness set is found, a failed probe, an unplannable view, a truncated
-  inventory or a budget overrun during verification leaves the host cold (not ready). This is documented; it was not
-  observed here.
+  [prototype shards script](../../deploy/prototype/shards/README.md) loads it for you.
+- On every owner: the supplement's witness rows within the first 64 Patients and 64 Observations that the host reads
+  (the reference paths need the reference witnesses, which prove the owner's own-base absolute lookup form; the
+  token-certified searches, meaning token OR lists, `_include` and `_has`, also need the token witness rows); for the
+  token-certified searches, a CapabilityStatement `searchInclude` that declares `Observation:subject`, typed
+  (`Observation:subject:Patient`) or untyped, where a wildcard does not count; and every probe the host runs at
+  admission must succeed. Both pinned natives declare the untyped `Observation:subject`. The gateway's `/metadata`
+  publishes only the typed value.
+- If that is not met, the documented rule (the sample README and design spec §9.2, not an observation in this guide
+  unless a later section says so) is that the host keeps the narrower view: the Patient-only view without the reference
+  witnesses, or the reference view without the token witnesses or declarations, and refuses the affected searches with
+  400 `not-supported`. A failed proof after complete discovery, such as a failed probe, an unplannable view, a truncated
+  inventory or a budget overrun, instead leaves the host cold (not ready).
 - A caller whose app role grants `Observation` as well as `Patient`. The observed caller had both.
 
 The sample outputs below were recorded at head `3534884` on 2026-12-16 with the setup in
-[How the observed runs were set up](#how-the-observed-runs-were-set-up); the wire checks and the `--read direct` run
-come from earlier runs of the same setup. That means
+[How the observed runs were set up](#how-the-observed-runs-were-set-up); the two driver PASS runs were made at the
+same head and day, and the wire checks come from earlier runs of the same setup. That means
 the stock gateway in `PrototypeCatalog` mode, the unmodified sample, a synthetic identity provider and synthetic
 shard credentials. **Stock Azure credential acquisition was not exercised.** As before, the bases are placeholders:
 the east owner base was `https://localhost:<east-port>/tenant/1/`, the west one `https://localhost:<west-port>/`,
@@ -413,13 +415,19 @@ Observation/tok-e-1 read via alternate from <federation base>shards/k7q2/Observa
 Page 2 shows the cross-owner include: the match is on west, and its include is east's `Patient/dup`, qualified by
 east's owner URL and alias. Resolve an include by its `fullUrl`, not by the match's owner. With `--param _count=3` in
 place of `_count=1`, the same search returned one page of 3 matches and 3 includes. The unfiltered
-`Observation?_include=Observation:subject:Patient` was admitted as well, with `--read none`: two pages, `page 1:
-matches=20 includes=7`, `page 2: matches=6 includes=3`, and `summary: pages=2 matches=26 includes=8 outcomes=0`.
+`Observation?_include=Observation:subject:Patient` was admitted as well, with `--read none`: two pages, printed as
+`page 1: matches=20 includes=7 outcomes=0` and `page 2: matches=6 includes=3 outcomes=0`, then
+`summary: pages=2 matches=26 includes=8 outcomes=0`. The page headers count each page's own entries, 7 + 3 = 10
+includes. The sample's summary counts distinct `fullUrl` values across the pages: its result set drops an entry whose
+`fullUrl` it has already collected, because an include can repeat on a later page. Here east's and west's
+`Patient/ref-b` appear on page 1 and again on page 2, so the 10 include lines are 8 distinct includes. The same rule
+applies to matches, but no match repeated, so 20 + 6 = 26.
 
 ### Search with `_has`
 
 Ask for the Patients that some Observation points at. The `_has` is resolved by the federation: it finds the matching
-Observations on every owner, then asks each owner for the Patients those Observations name. Observations on one owner can
+Observations on every owner, then asks for the Patients those Observations name, from the owners of the resolved subjects.
+Observations on one owner can
 name a Patient on another, so a Patient's own owner is not necessarily where its Observation is. Pass
 `_has:Observation:subject:_id=tok-e-1,obs-dup-xref`: east's `tok-e-1` names east's `Patient/tok-pat-east`, and west's
 `obs-dup-xref` names east's `Patient/dup`:
@@ -438,16 +446,19 @@ summary: pages=1 matches=2 includes=0 outcomes=0
 Patient/dup read via alternate from <federation base>shards/k7q2/Patient/dup
 ```
 
-Both matches are on east and nothing came from west. Passing `_has` through to each shard could not give that
-owner-qualified answer. The same kind of search with a code terminal,
+Both matches are on east; this run returned no west Patient. The Observation query goes to every owner, but the Patient
+query goes only to the owners of the Patients the matching Observations name, here east. Passing `_has` through to each
+shard could not give that owner-qualified answer. The same kind of search with a code terminal,
 `--param _has:Observation:subject:code=oracle-code --read none`, was admitted and returned six matches, three per owner.
-The west native advertises no `_has`; the federation admitted the distributed `_has` anyway, because the spec needs no
-native `_has` advertisement.
+In the 2026-12-15 capture of the pinned shards, the west native advertised no `_has` while east advertised
+`_has:special`; the new metadata receipt is the gateway's, not a shard's. The federation admitted the distributed `_has`
+anyway, because the spec needs no native `_has` advertisement.
 
 ### Limits
 
-Observed limits: the `_revinclude` cap at `_count=4` (with the 200 at `_count=3`), the token list of four values, and the
-untyped client `_include`. The rest come from [Search support](../site/status.md) and the
+Observed limits: the `_revinclude` cap at `_count=4` (the Orchid-filtered `_count=3` request in "Search with reverse
+includes" returned 200 in the same run), the token list of four values, and the untyped client `_include`. The rest
+come from [Search support](../site/status.md) and the
 [sample README](../../samples/Ignixa.Federation.SampleClient/README.md), and were not observed here: the chain cap of
 3 witnesses, the consecutive lists for an include fetch that targets more than 3 ids on one owner, the `_has` whose
 generated id list would exceed 3, and the combination limits.
@@ -468,7 +479,8 @@ generated id list would exceed 3, and the combination limits.
     issue error/too-costly: The search needs more backend work than one request may use.
   ```
 
-  The same command with `--param _count=3 --max-pages 1` exited 0 in an earlier run. It printed `page 1: matches=3
+  The same unfiltered command with `--param _count=3 --max-pages 1` exited 0 in an earlier run, recorded only in an
+  archived transcript; it is not the Orchid-filtered `_count=3` request above. It printed `page 1: matches=3
   includes=6 outcomes=0`, a `stopped after 1 page(s): more pages are available (not fetched).` line, and
   `summary: pages=1 matches=3 includes=6 outcomes=0`. That unfiltered page includes control Patients, which is fine
   here because it is not the Orchid walkthrough.
@@ -503,11 +515,16 @@ generated id list would exceed 3, and the combination limits.
   error: The request failed with HTTP 400 (BadRequest).
     issue error/not-supported: Search parameter 1 is not supported: the include is not supported on every shard.
   ```
-- **Certification depends on the data and the declarations.** The token searches, `_include` and `_has` are admitted
-  only while the witness rows in the reference seed supplement are in the first 64 rows of each owner and every owner
-  declares `Observation:subject`, typed or untyped; wildcards do not count. Without them the host keeps the reference
-  view and refuses those searches with 400 `not-supported`. Earlier runs, made before the token rows were committed and
-  before an owner's untyped declaration qualified, saw exactly that refusal. The
+- **Certification depends on the data and the declarations.** The prerequisite is the one under "What you need": the
+  supplement's witness rows within the first 64 rows of each owner, every owner declaring `Observation:subject` (typed
+  or untyped; wildcards do not count), and successful admission probes. When it is not met, the documented fallback is
+  the narrower view with 400 `not-supported`, and a failed proof after complete discovery leaves the host cold. What was
+  observed of that fallback comes from earlier runs of the earlier product, before the token rows were committed and
+  before an untyped declaration qualified. An archived CLI probe got 400 `not-supported` for the typed
+  `_include=Observation:subject:Patient` ("the include is not supported on every shard") and for a `_has` with a code
+  terminal ("the chain is not supported; one certified reference hop is the limit"). No token OR list was refused for a
+  client in those runs. The later native test, on the earlier product, recorded admission narrowing to the reference
+  view, not a client request: "not every shard advertises the Observation:subject:Patient include". The
   [shards README](../../deploy/prototype/shards/README.md#reference-supplement) holds the seed rows, engine pins, the
   declarations and direct probes.
 - **No combinations.** Neither path combines with a count-only search (`_summary=count` or `_count=0`), a paged total
@@ -553,14 +570,18 @@ credentials.
   In both modes the `revinclude` run printed `summary: pages=1 matches=2 includes=6 outcomes=0` and read the first
   `Patient/dup`. The `chain` run printed `summary: pages=1 matches=6 includes=0 outcomes=0` and read
   `Observation/obs-dup` from the first owner, through the federation's alternate route or directly from its `fullUrl`.
+  These two PASS runs are the only driver results dated to that head and day.
 - With the two `--shard-base` values swapped, it printed `verdict: FAIL` and exited 1, listing the missing and
   unexpected match URLs of the `given=Eli` and `given=Gus` runs. For `revinclude` and `chain`, it also listed the
-  owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner.
-- Against a host with no search configured, the sample gets HTTP 503 with the message "Search is not configured on
-  this host." and exits 4. The driver prints `verdict: FAIL` and exits 1.
+  owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner. This was observed in an earlier
+  run of the same setup, not on 2026-12-16.
+- Expected behaviour, not observed in the 2026-12-16 runs: against a host with no search configured, the host returns
+  HTTP 503 with the message "Search is not configured on this host." (from the host's source), so the sample exits 4,
+  and the driver prints `verdict: FAIL` and exits 1.
 - Against a gateway whose owners are not admitted for `name`, the search is refused with HTTP 400 `not-supported`
   before any owner is searched or read. The sample prints no matches and no summary and exits 4, and the driver prints
-  `verdict: FAIL` and exits 1. This was observed before the shipped `PrototypeCatalog` profile admitted `name`.
+  `verdict: FAIL` and exits 1. This was observed in an earlier run, before the shipped `PrototypeCatalog` profile
+  admitted `name`, not on 2026-12-16.
 
 A PASS is evidence about the federation you ran it against, not a certification of a deployment.
 
