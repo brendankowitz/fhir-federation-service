@@ -355,10 +355,11 @@ public sealed class HttpShardClientBreakerTests
     }
 
     [Fact]
-    public async Task AProbeTheCallerCancels_ProvesNothing_AndLeavesTheCircuitOpen()
+    public async Task AProbeTheCallerCancels_ProvesNothing_AndTheNextAttemptIsTheOnlyProbe()
     {
+        // One caller abandoning each probe must not keep the shard dark for every other caller (security audit M-1).
         var clock = new ManualTimeProvider();
-        await using var shard = ShardHarness.Start(clock: clock);
+        await using var shard = ShardHarness.Start(callTimeout: TimeSpan.FromMinutes(1), clock: clock);
         await TripAsync(shard);
         clock.Advance(PastTheBreak);
         shard.Server.Respond(ScriptedResponse.Stall());
@@ -369,14 +370,23 @@ public sealed class HttpShardClientBreakerTests
         await caller.CancelAsync();
         await Should.ThrowAsync<OperationCanceledException>(() => probe.WaitAsync(TimeSpan.FromSeconds(10), Ct));
 
-        await AssertCircuitOpenAsync(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct));
-        clock.Advance(PastTheBreak);
+        // No time passes: the next attempt is admitted as the probe, and while it is in flight every other attempt fails fast.
+        var next = new ResponseHold();
+        shard.Server.Respond(Held(shard, succeeds: true, next));
+        Task<ShardPage> reprobe = shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct);
+        await next.ArrivalAsync(Ct);
+        await AssertCircuitOpenAsync(() => shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct));
+        shard.Server.Requests.Count.ShouldBe(ShardResilience.MinimumThroughput + 2);
+
+        next.Release();
+        await Guard(reprobe);
         shard.Server.Respond(ScriptedResponse.Json(shard.SarahPage()));
-        await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        await Guard(shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct));
+        shard.Server.Requests.Count.ShouldBe(ShardResilience.MinimumThroughput + 3);
     }
 
     [Fact]
-    public async Task AProbeTheMeterRefuses_ProvesNothing_AndLeavesTheCircuitOpen()
+    public async Task AProbeTheMeterRefuses_ProvesNothing_AndTheNextAttemptIsTheProbe()
     {
         var clock = new ManualTimeProvider();
         await using var shard = ShardHarness.Start(clock: clock);
@@ -388,8 +398,7 @@ public sealed class HttpShardClientBreakerTests
         (await Should.ThrowAsync<InvalidOperationException>(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct))).ShouldBeSameAs(exhausted);
 
         shard.Meter.ThrowOnSend = null;
-        await AssertCircuitOpenAsync(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct));
-        shard.Server.Requests.Count.ShouldBe(ShardResilience.MinimumThroughput);
+        await AssertNextAttemptProbesAndClosesAsync(shard);
     }
 
     [Fact]
@@ -479,8 +488,7 @@ public sealed class HttpShardClientBreakerTests
         (await Should.ThrowAsync<ShardCallException>(() => Guard(shard.Client.SearchAsync(shard.SarahRequest(), Ct)))).ShouldBeSameAs(fromTheMeter);
 
         shard.Meter.ThrowOnSend = null;
-        await AssertCircuitOpenAsync(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct));
-        shard.Server.Requests.Count.ShouldBe(ShardResilience.MinimumThroughput);
+        await AssertNextAttemptProbesAndClosesAsync(shard);
     }
 
     [Fact]
@@ -496,11 +504,11 @@ public sealed class HttpShardClientBreakerTests
         (await Should.ThrowAsync<BrokenCircuitException>(() => Guard(shard.Client.SearchAsync(shard.SarahRequest(), Ct)))).ShouldBeSameAs(fromTheMeter);
 
         shard.Meter.ThrowOnSend = null;
-        await AssertCircuitOpenAsync(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct));
+        await AssertNextAttemptProbesAndClosesAsync(shard);
     }
 
     [Fact]
-    public async Task AProbeWhoseCredentialFails_ProvesNothing_AndLeavesTheCircuitOpen()
+    public async Task AProbeWhoseCredentialFails_ProvesNothing_AndTheNextAttemptIsTheProbe()
     {
         var clock = new ManualTimeProvider();
         await using var shard = ShardHarness.Start(clock: clock);
@@ -512,8 +520,7 @@ public sealed class HttpShardClientBreakerTests
         (await Should.ThrowAsync<HttpRequestException>(() => Guard(shard.Client.SearchAsync(shard.SarahRequest(), Ct)))).ShouldBeSameAs(unavailable);
 
         shard.Credentials.Acquire = _ => ValueTask.FromResult(SyntheticCredentials.Token);
-        await AssertCircuitOpenAsync(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct));
-        shard.Server.Requests.Count.ShouldBe(ShardResilience.MinimumThroughput);
+        await AssertNextAttemptProbesAndClosesAsync(shard);
     }
 
     [Fact]
@@ -560,6 +567,19 @@ public sealed class HttpShardClientBreakerTests
             refused.Failure.ShouldBe(ShardCallFailure.UnexpectedStatus);
             refused.StatusCode.ShouldBe(503);
         }
+    }
+
+    // After a probe that proved nothing, with no time passing: the next attempt reaches the shard as the probe, and its
+    // answer closes the circuit for the attempt after it.
+    private static async Task AssertNextAttemptProbesAndClosesAsync(ShardHarness shard)
+    {
+        int sent = shard.Server.Requests.Count;
+        shard.Server.Respond(ScriptedResponse.Json(shard.SarahPage()), ScriptedResponse.Json(shard.SarahPage()));
+
+        await Guard(shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct));
+        await Guard(shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct));
+
+        shard.Server.Requests.Count.ShouldBe(sent + 2);
     }
 
     private static async Task<ShardCallException> AssertCircuitOpenAsync<T>(Func<Task<T>> call)

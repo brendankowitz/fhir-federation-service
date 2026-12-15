@@ -6,6 +6,7 @@
 | [Guides](guides/README.md) | Operator and client instructions. |
 | [vNext](vnext/README.md) | Work after v1: import and export, writes, shard balancing. |
 | [Design spec](superpowers/specs/2026-11-19-fhir-federation-service-design.md) | The authority for behaviour. |
+| [Security audit](security/v1-audit.md) | The v1 whole-product audit: findings, accepted risks and hardening notes. |
 | [Deployment](../deploy/README.md) | The Dockerfile and the compose stack. |
 
 Other entry points: the [README](../README.md) has the capability status table, [AGENTS.md](../AGENTS.md) has the build commands, and [REVIEW.md](../REVIEW.md) has the review criteria.
