@@ -1,25 +1,35 @@
 """Release version checks for the release image workflow.
 
   release_version.py read [Directory.Build.props]
-      Prints the version Directory.Build.props builds and, under GitHub Actions, writes `version` and `floating` to
-      $GITHUB_OUTPUT. `floating` is true when the version is at least every stable v* tag in the repository (read with
-      `git tag`), so only the highest release moves :latest and :X.Y. Only stable versions are published: the props must
-      set VersionPrefix exactly once to a SemVer 2.0.0 MAJOR.MINOR.PATCH, and set neither VersionSuffix nor Version.
+      Prints the version Directory.Build.props builds and, under GitHub Actions, writes to $GITHUB_OUTPUT:
+        version            the stable version (the props must set VersionPrefix exactly once to a SemVer 2.0.0
+                           MAJOR.MINOR.PATCH, and set neither VersionSuffix nor Version);
+        floating           whether it is at least every stable v* tag in this checkout (the dry run's preview only);
+        publish_eligible   whether this run may publish it (see gate), compared case-sensitively, unlike GitHub's
+                           expressions; the publish job's if: requires it.
+      Exits non-zero only when the props build no publishable version.
 
   release_version.py gate
-      The publish job's in-step check, behind the job's own if: condition. Reads RELEASE_VERSION, GITHUB_REF,
-      GITHUB_EVENT_NAME and REQUESTED_VERSION (the dispatch input) from the environment, and refuses unless the run is a
-      tag push or a dispatch on refs/tags/v<version>, and a dispatch requested exactly that version. The refusal never
-      repeats the requested value.
+      The publish job's in-step check: refuses (exit 1) unless publish_eligible would be true.
 
-Both exit non-zero with a workflow error annotation when they refuse.
+  release_version.py floating
+      In the serialized publish job, after :X.Y.Z is pushed: re-reads the repository's v* tags (gh api) and the
+      registry's current :latest and :X.Y version labels, and writes `floating` and `minor` to $GITHUB_OUTPUT. They move
+      only if the version is at least all of them; an unreadable registry label keeps them where they are.
+
+The gate reads GITHUB_REPOSITORY, GITHUB_REF, GITHUB_EVENT_NAME and REQUESTED_VERSION (the dispatch input) from the
+environment, and its refusal never repeats the requested value. RELEASE_VERSION and IMAGE name the version and image.
 """
 
+import json
 import os
 import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ElementTree
+
+# The only repository that publishes; a fork's runs never do.
+REPOSITORY = 'brendankowitz/fhir-federation-service'
 
 # SemVer 2.0.0 MAJOR.MINOR.PATCH (https://semver.org), with ASCII [0-9] for \d: no leading zeros, no prerelease or build.
 _NUMBER = r'(?:0|[1-9][0-9]*)'
@@ -59,12 +69,33 @@ def moves_floating_tags(version, tags):
 
     Any other tag (a prerelease, build metadata, a leading zero, a missing v) is not a release and is ignored.
     """
-    released = [tag[1:] for tag in tags if tag.startswith('v') and STABLE.fullmatch(tag[1:])]
+    names = [tag.removeprefix('refs/tags/') for tag in tags]
+    released = [name[1:] for name in names if name.startswith('v') and STABLE.fullmatch(name[1:])]
     return all(_key(version) >= _key(other) for other in released)
 
 
-def publish_refusal(version, ref, event, requested):
-    """Why the run may not publish `version`, or None. Never includes `requested`, which a dispatcher chose."""
+def floating_decision(version, tags, registry):
+    """Whether :X.Y and :latest may move to `version`, and why.
+
+    `tags` are the repository's tags (with or without refs/tags/). `registry` maps each floating tag to the version label
+    of the image it points at now: '' when the tag does not exist, None when it exists but its label could not be read.
+    They move only if the version is at least every stable v* tag and every current label; anything unreadable or
+    unrecognised keeps them where they are.
+    """
+    if not moves_floating_tags(version, tags):
+        return False, 'a higher stable v* tag exists'
+    for tag, current in registry.items():
+        if current is None:
+            return False, f':{tag} exists, but its version label could not be read'
+        if current and (not STABLE.fullmatch(current) or _key(current) > _key(version)):
+            return False, f':{tag} already points at a higher or unrecognised version'
+    return True, 'it is the highest release, in the repository and the registry'
+
+
+def publish_refusal(version, repository, ref, event, requested):
+    """Why the run may not publish `version`, or None. Case-sensitive; never includes `requested`, a dispatcher's input."""
+    if repository != REPOSITORY:
+        return f'Only {REPOSITORY} publishes; this run is in another repository.'
     if event not in ('push', 'workflow_dispatch'):
         return f'Only a tag push or a manual dispatch publishes; this run is a {event} event.'
     if ref != f'refs/tags/v{version}':
@@ -89,19 +120,59 @@ def _read(path):
         return _refuse(str(error))
     tags = subprocess.run(['git', 'tag', '--list', 'v*'], check=True, capture_output=True, text=True).stdout.split()
     floating = moves_floating_tags(version, tags)
-    if 'GITHUB_OUTPUT' in os.environ:
-        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-            output.write(f'version={version}\nfloating={str(floating).lower()}\n')
+    refusal = _run_refusal(version)
+    _output(version=version, floating=str(floating).lower(), publish_eligible=str(refusal is None).lower())
     print(f'Directory.Build.props builds {version}; '
-          + ('it moves :latest and :X.Y.' if floating else 'a higher release exists, so it moves only its own tag.'))
+          + ('it would move :latest and :X.Y.' if floating else 'a higher release exists, so it moves only its own tag.'))
+    print('This run may publish it.' if refusal is None else f'This run does not publish: {refusal}')
     return 0
 
 
+def _run_refusal(version):
+    return publish_refusal(
+        version, os.environ.get('GITHUB_REPOSITORY', ''), os.environ.get('GITHUB_REF', ''),
+        os.environ.get('GITHUB_EVENT_NAME', ''), os.environ.get('REQUESTED_VERSION', ''))
+
+
 def _gate():
-    refusal = publish_refusal(
-        os.environ['RELEASE_VERSION'], os.environ['GITHUB_REF'], os.environ['GITHUB_EVENT_NAME'],
-        os.environ.get('REQUESTED_VERSION', ''))
+    refusal = _run_refusal(os.environ['RELEASE_VERSION'])
     return _refuse(refusal) if refusal else 0
+
+
+def _registry_version(reference):
+    """The OCI version label of the image `reference` names: '' if the tag does not exist, None if unreadable."""
+    inspected = subprocess.run(
+        ['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .Image}}'],
+        capture_output=True, text=True)
+    if inspected.returncode != 0:
+        return '' if 'not found' in inspected.stderr.lower() else None
+    try:
+        image = json.loads(inspected.stdout)
+    except json.JSONDecodeError:
+        return None
+    # A single-platform image is its config; a multi-platform one is a map from platform to config.
+    config = image if 'config' in image else image.get('linux/amd64', {})
+    return ((config.get('config') or {}).get('Labels') or {}).get('org.opencontainers.image.version') or None
+
+
+def _floating():
+    version, image = os.environ['RELEASE_VERSION'], os.environ['IMAGE']
+    tags = subprocess.run(
+        ['gh', 'api', '--paginate', f"repos/{os.environ['GITHUB_REPOSITORY']}/git/matching-refs/tags/v", '--jq', '.[].ref'],
+        check=True, capture_output=True, text=True).stdout.split()
+    minor = '.'.join(version.split('.')[:2])
+    registry = {tag: _registry_version(f'{image}:{tag}') for tag in ('latest', minor)}
+    moves, reason = floating_decision(version, tags, registry)
+    _output(floating=str(moves).lower(), minor=minor)
+    message = f':{minor} and :latest ' + ('move' if moves else 'stay where they are') + f' because {reason}.'
+    print(message if moves else '::warning::' + message.replace('\r', ' ').replace('\n', ' '))
+    return 0
+
+
+def _output(**values):
+    if 'GITHUB_OUTPUT' in os.environ:
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.writelines(f'{name}={value}\n' for name, value in values.items())
 
 
 def main(argv):
@@ -109,6 +180,8 @@ def main(argv):
         return _read(argv[2] if len(argv) > 2 else 'Directory.Build.props')
     if len(argv) == 2 and argv[1] == 'gate':
         return _gate()
+    if len(argv) == 2 and argv[1] == 'floating':
+        return _floating()
     print(__doc__, file=sys.stderr)
     return 2
 

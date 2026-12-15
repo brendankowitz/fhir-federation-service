@@ -66,8 +66,9 @@ has proved it can answer it.
     (#61).
 - **Release.** A release image workflow that builds `ghcr.io/brendankowitz/fhir-federation-service` on pull requests
   and publishes it, with provenance and an SBOM, only from this repository's `v<version>` tag, pushed or manually
-  dispatched with the same version, where `version` is the stable version `Directory.Build.props` builds. `:X.Y` and
-  `:latest` move only to the highest stable release. A release tag fixes the image's build inputs: both .NET base images are pinned by digest,
+  dispatched with the same version, where `version` is the stable version `Directory.Build.props` builds. Releases
+  publish one at a time, and `:X.Y` and `:latest` move only to a version at least the highest `v*` tag and what they
+  point at in the registry. A release tag fixes the image's build inputs: both .NET base images are pinned by digest,
   and the shipped projects restore in locked mode from committed `packages.lock.json` files. Byte-for-byte identical
   image digests across rebuilds (which also carry provenance and an SBOM) are not verified.
 

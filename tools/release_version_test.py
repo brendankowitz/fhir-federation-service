@@ -6,7 +6,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from release_version import VersionError, moves_floating_tags, publish_refusal, release_version  # noqa: E402
+from release_version import (  # noqa: E402
+    REPOSITORY, VersionError, floating_decision, moves_floating_tags, publish_refusal, release_version)
 
 
 def props(prefix=None, suffix=None, version=None):
@@ -85,33 +86,80 @@ class FloatingTagTests(unittest.TestCase):
 
 
 class PublishGateTests(unittest.TestCase):
-    """The publish job's in-step check, behind the job's own if: condition."""
+    """The publish gate: the version job's publish_eligible output and the publish job's in-step check. GitHub's own
+    expression comparisons ignore case, so this one, which does not, decides."""
+
+    def refusal(self, ref='refs/tags/v1.0.0', event='push', requested='', repository=REPOSITORY):
+        return publish_refusal('1.0.0', repository, ref, event, requested)
 
     def test_the_matching_tag_push_publishes(self):
-        self.assertIsNone(publish_refusal('1.0.0', 'refs/tags/v1.0.0', 'push', ''))
+        self.assertIsNone(self.refusal())
 
     def test_a_dispatch_of_the_matching_tag_with_the_same_version_publishes(self):
-        self.assertIsNone(publish_refusal('1.0.0', 'refs/tags/v1.0.0', 'workflow_dispatch', '1.0.0'))
+        self.assertIsNone(self.refusal(event='workflow_dispatch', requested='1.0.0'))
+
+    def test_the_tag_and_repository_compare_case_sensitively(self):
+        self.assertIsNotNone(self.refusal(ref='refs/tags/V1.0.0'))
+        self.assertIsNotNone(self.refusal(ref='refs/tags/V1.0.0', event='workflow_dispatch', requested='1.0.0'))
+        self.assertIsNotNone(self.refusal(ref='Refs/Tags/v1.0.0'))
+        self.assertIsNotNone(self.refusal(repository='BrendanKowitz/fhir-federation-service'))
+
+    def test_a_fork_never_publishes(self):
+        for repository in ('someone/fhir-federation-service', 'brendankowitz/fhir-federation-service-fork', ''):
+            with self.subTest(repository=repository):
+                self.assertIsNotNone(self.refusal(repository=repository))
 
     def test_other_refs_and_events_are_refused(self):
         for ref, event in (
                 ('refs/tags/v1.0.1', 'push'),
                 ('refs/tags/1.0.0', 'push'),
+                ('refs/heads/v1.0.0', 'push'),
                 ('refs/heads/main', 'push'),
                 ('refs/heads/main', 'workflow_dispatch'),
                 ('refs/pull/1/merge', 'pull_request'),
                 ('refs/tags/v1.0.0', 'pull_request'),
                 ('refs/tags/v1.0.0', 'schedule')):
             with self.subTest(ref=ref, event=event):
-                self.assertIsNotNone(publish_refusal('1.0.0', ref, event, '1.0.0'))
+                self.assertIsNotNone(self.refusal(ref=ref, event=event, requested='1.0.0'))
 
     def test_a_dispatch_requesting_another_version_is_refused_without_echoing_it(self):
-        for requested in ('1.0.1', '', ' 1.0.0', '1.0.0\n::error::forged', 'v1.0.0'):
+        for requested in ('1.0.1', '', ' 1.0.0', '1.0.0\n::error::forged', 'v1.0.0', '1.0.0 '):
             with self.subTest(requested=requested):
                 # The same fixed text whatever was requested, so nothing a dispatcher typed reaches the annotation.
                 self.assertEqual(
-                    publish_refusal('1.0.0', 'refs/tags/v1.0.0', 'workflow_dispatch', requested),
+                    self.refusal(event='workflow_dispatch', requested=requested),
                     'The dispatch requested a version other than the 1.0.0 that Directory.Build.props builds at v1.0.0.')
+
+
+class FloatingDecisionTests(unittest.TestCase):
+    """Inside the serialized publish job, after :X.Y.Z is pushed: the refreshed tags and the registry's current :X.Y and
+    :latest (by their OCI version label) must all be at or below the version. Registry values are '' for an absent tag
+    and None for one whose label could not be read."""
+
+    def test_the_first_release_moves_them(self):
+        self.assertTrue(floating_decision('1.0.0', ['refs/tags/v1.0.0'], {'latest': '', '1.0': ''})[0])
+
+    def test_a_rerun_of_the_current_release_moves_them_again(self):
+        self.assertTrue(floating_decision('1.0.0', ['refs/tags/v1.0.0'], {'latest': '1.0.0', '1.0': '1.0.0'})[0])
+
+    def test_a_higher_tag_published_meanwhile_keeps_them(self):
+        moves, reason = floating_decision('1.0.0', ['refs/tags/v1.0.0', 'refs/tags/v1.0.1'], {'latest': '1.0.0', '1.0': '1.0.0'})
+        self.assertFalse(moves)
+        self.assertIn('tag', reason)
+
+    def test_a_registry_already_at_a_higher_version_keeps_them(self):
+        for registry in ({'latest': '1.0.1', '1.0': '1.0.0'}, {'latest': '1.0.0', '1.0': '1.0.1'}, {'latest': '1.10.0', '1.0': ''}):
+            with self.subTest(registry=registry):
+                self.assertFalse(floating_decision('1.9.0' if registry['latest'] == '1.10.0' else '1.0.0', ['refs/tags/v1.0.0'], registry)[0])
+
+    def test_an_unreadable_or_unrecognised_registry_label_keeps_them(self):
+        for current in (None, 'main', '1.0.0-rc.1', '01.0.0'):
+            with self.subTest(current=current):
+                self.assertFalse(floating_decision('1.0.0', ['refs/tags/v1.0.0'], {'latest': current, '1.0': ''})[0])
+
+    def test_tags_are_accepted_with_or_without_the_refs_prefix(self):
+        self.assertFalse(floating_decision('1.0.0', ['v1.1.0'], {'latest': ''})[0])
+        self.assertFalse(floating_decision('1.0.0', ['refs/tags/v1.1.0'], {'latest': ''})[0])
 
 
 if __name__ == '__main__':

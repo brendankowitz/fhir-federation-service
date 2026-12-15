@@ -3,8 +3,11 @@
 # tag, pushed or re-run by manual dispatch, whose version equals the one Directory.Build.props builds.
 #
 # Stable versions only: tools/release_version.py refuses a VersionSuffix, so prereleases are not published here.
-# Every release pushes :X.Y.Z. It also moves :X.Y and :latest only when X.Y.Z is the highest stable v* tag in the
-# repository, on a tag push and a dispatch alike, so re-running an older tag never moves them backwards.
+# Publishing is serialized across all release tags (one queue, nothing cancelled). Each release pushes :X.Y.Z first;
+# then, still inside that queue, it re-reads the repository's v* tags and the registry's current :X.Y and :latest (their
+# OCI version labels), and points both at the new digest only if X.Y.Z is at least all of them. An unreadable label keeps
+# them where they are. This holds on a tag push and a dispatch alike; only a push to the registry from outside this
+# workflow can still race it.
 name: Release image
 
 on:
@@ -45,8 +48,9 @@ jobs:
     outputs:
       version: ${{ steps.props.outputs.version }}
       floating: ${{ steps.props.outputs.floating }}
+      publish_eligible: ${{ steps.props.outputs.publish_eligible }}
     steps:
-      # Full history, so every v* tag is present to compare against.
+      # Full history, so the dry run's preview sees every v* tag.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,8 +62,12 @@ jobs:
       - name: Test the version reader
         run: python3 -B tools/release_version_test.py
 
-      - name: Read the version Directory.Build.props builds, and whether it is the highest release
+      # publish_eligible is this run's case-sensitive gate decision (GitHub's expression comparisons ignore case). The
+      # dispatch input reaches it only through the environment.
+      - name: Read the version Directory.Build.props builds, and whether this run may publish it
         id: props
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: python3 -B tools/release_version.py read Directory.Build.props
 
   dry-run:
@@ -75,6 +83,7 @@ jobs:
         with:
           persist-credentials: false
 
+      # A preview from this checkout's tags; a release decides :X.Y and :latest again when it publishes.
       - name: Image tags and labels a release of this version would get
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -120,17 +129,27 @@ jobs:
     #   1. the run is in brendankowitz/fhir-federation-service (never a fork);
     #   2. the event is a push of a v* tag, or a manual dispatch;
     #   3. the ref is exactly refs/tags/v<version>, the version Directory.Build.props builds at that ref;
-    #   4. a dispatch requested exactly that version.
-    # The first step re-checks 2-4 (tools/release_version.py gate, unit-tested) as a second line of defence.
+    #   4. a dispatch requested exactly that version;
+    #   5. publish_eligible, the version job's case-sensitive check of 1-4 (tools/release_version.py, unit-tested):
+    #      GitHub's == ignores case, so 1-4 alone would admit refs/tags/V1.0.0.
+    # The first step re-checks it (tools/release_version.py gate) as a second line of defence.
     if: >-
       github.repository == 'brendankowitz/fhir-federation-service'
       && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch')
       && github.ref == format('refs/tags/v{0}', needs.version.outputs.version)
       && (github.event_name != 'workflow_dispatch' || inputs.version == needs.version.outputs.version)
+      && needs.version.outputs.publish_eligible == 'true'
     needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
+    # One queue for every release ref: a slow or awaiting-approval older release cannot overtake a newer one, and the
+    # floating-tag decision below runs with no other release in flight. queue: max keeps every pending release instead
+    # of cancelling it (as docs.yml's Pages deployment does).
+    concurrency:
+      group: release-image-publish
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -148,7 +167,8 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: python3 -B tools/release_version.py gate
 
-      - name: Image tags and labels
+      # Only the exact version here; :X.Y and :latest are decided after the push.
+      - name: Image tag and labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -156,8 +176,6 @@ jobs:
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=v${{ needs.version.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.floating == 'true' }}
-            type=raw,value=latest,enable=${{ needs.version.outputs.floating == 'true' }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -183,14 +201,39 @@ jobs:
           sbom: true
           push: true
 
+      # Decided now, inside the serialized job and after :X.Y.Z exists (so a missing floating tag reads as absent, not
+      # as an unknown package): the repository's current v* tags and the registry's current :X.Y and :latest labels.
+      - name: Decide whether :X.Y and :latest move
+        id: floating
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release_version.py floating
+
+      # Retags the pushed index (image and attestations) by digest; nothing is rebuilt.
+      - name: Move :X.Y and :latest to this release
+        if: steps.floating.outputs.floating == 'true'
+        env:
+          MINOR: ${{ steps.floating.outputs.minor }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+
       - name: Summarise
         env:
           VERSION: ${{ needs.version.outputs.version }}
           TAGS: ${{ steps.meta.outputs.tags }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          FLOATING: ${{ steps.floating.outputs.floating }}
+          MINOR: ${{ steps.floating.outputs.minor }}
         run: |
           {
             echo "### Published ${IMAGE}@${DIGEST}"
             echo "Version: \`$VERSION\`"
             echo "$TAGS" | sed 's/^/- `/; s/$/`/'
+            if [ "$FLOATING" = true ]; then
+              echo "- \`${IMAGE}:${MINOR}\`"
+              echo "- \`${IMAGE}:latest\`"
+            else
+              echo "\`:${MINOR}\` and \`:latest\` were left where they were (see the decision step)."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
