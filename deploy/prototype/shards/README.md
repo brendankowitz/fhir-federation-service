@@ -138,13 +138,13 @@ names are clearly unrelated to Orchid (ASCII, sharing no prefix with it either w
 | `Observation/ref-a-rel`, `ref-a-own`, `ref-b-rel`, `ref-b-own` | both | `ref-a` and `ref-b` by relative and own absolute reference |
 | `Observation/ref-a-west`, `ref-b-west` | east | `ref-a` and `ref-b` under west's base |
 | `Observation/ref-a-east`, `ref-b-east` | west | `ref-a` and `ref-b` under east's base |
-| `Patient/tok-pat-east` (Quince; Zane) | east | a fifth Patient, so that a token `_id` list of four Patient ids leaves a Patient that matches none of them (the excluded control); the subject of `tok-e-1` … `tok-e-4` |
+| `Patient/tok-pat-east` (Quince; Zane) | east | a fifth Patient on the shard: with it, each owner can pick four exclusive Patient `_id` positives and still keep a Patient that matches none of them as the excluded control; the subject of `tok-e-1` … `tok-e-4` |
 | `Patient/tok-pat-west` (Quince; Yuri) | west | as `tok-pat-east`, on west; the subject of `tok-w-1` … `tok-w-4` |
-| `Observation/tok-e-1` … `tok-e-4` | east | codes `tok-amber`, `tok-basalt`, `tok-coral`, `tok-dune` (one each, in the oracle code system), subject `Patient/tok-pat-east`: four distinct plain codes, each on one Observation only, for the Observation `code` list |
-| `Observation/tok-w-1` … `tok-w-4` | west | the same four codes on west, subject `Patient/tok-pat-west` |
+| `Observation/tok-e-1` … `tok-e-4` | east | codes `tok-amber`, `tok-basalt`, `tok-coral`, `tok-dune` (one each, in the oracle code system), subject `Patient/tok-pat-east`: four exclusive positives for both Observation `_id` (by id) and Observation `code` (by code) |
+| `Observation/tok-w-1` … `tok-w-4` | west | the same four codes on west, subject `Patient/tok-pat-west`; the same roles |
 
-Every other Observation carries `oracle-code`, so it matches none of the `tok-*` codes and can serve as the excluded
-control for the `code` list. The Python mirror of the token rule,
+Every other Observation carries `oracle-code`, so it matches none of the `tok-*` codes or ids and can serve as the
+excluded control for both the `_id` and the `code` list. The Python mirror of the token rule,
 `test_the_committed_corpora_meet_the_token_witness_rule_for_each_owner` in `test_start.py` (it mirrors `TokenListRule`,
 described in [Status](../../../docs/site/status.md)), finds a witness list for Patient `_id`, Observation `_id` and
 Observation `code` on each shard over these files. Its search, run over the corpora as they stood before commit
@@ -169,6 +169,21 @@ fails: the stock catalog admitted only the reference view, with the message "not
 lists `Observation:subject` and `Observation:*` as `searchInclude`, west's lists `*` and `Observation:subject`; neither
 lists the typed include that the host's token-arity stage requires. A change in the product that bears on this is
 pending; this README does not describe it as done.
+
+In the same session both shards were also queried directly with curl, not through the gateway. Each returned its own
+matching rows for these requests, each case tried as written:
+
+- Observation `code=tok-amber,tok-basalt,tok-coral` with `,` and again with `%2C` between the values.
+- Observation `code` with the four values `tok-amber,tok-basalt,tok-coral,tok-dune`, with `,` only.
+- Patient `_id=dup,ref-a,ref-b` and Observation `_id=obs-dup,ref-a-rel,ref-b-rel`, three values each, with `,` only.
+- Patient `_id` with five values, `dup,ref-a,ref-b,tok-pat-east,tok-pat-west`, with `,` only; each shard returned the
+  four of them it stores.
+- `Observation?_id=…&_include=Observation:subject:Patient` (typed) and `…&_include=Observation:subject` (untyped), two
+  separate probes; each shard returned the matching Observations and the Patients they point to on that shard.
+- `Patient?_has:Observation:subject:code=` with `tok-amber`, and with `tok-amber,tok-basalt`.
+
+These are shard-local results. They show that the engines answer those requests, not that the gateway resolves
+owner-qualified references or certifies token arity; the gateway never reached that stage.
 
 ## Intentional constraints
 

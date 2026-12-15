@@ -192,8 +192,9 @@ production deployment: a real one needs real caller authentication and working s
 ## Follow included and chained results
 
 Searching by name needs no reference between resources. Two searches do: asking for the Observations that point at the
-matching patients, and asking for Observations whose subject is a matching patient. The stock profile admits exactly
-these two reference paths, and only for `Observation.subject` pointing at a `Patient`. (The
+matching patients, and asking for Observations whose subject is a matching patient. The reference-only view, which is what
+the stock profile serves until token arity is certified, admits exactly these two reference paths, and only for
+`Observation.subject` pointing at a `Patient`. (The
 [sample README](../../samples/Ignixa.Federation.SampleClient/README.md) also lists single-value Observation `_id` and
 `code` search under the same witness condition; this guide does not cover it.) This section shows each path, then
 what it cannot do. For the support rules, see [Search support](../site/status.md).
@@ -368,30 +369,21 @@ such as `_id=a,b`, what a token-certified deployment does instead, and the combi
   here because it is not the Orchid walkthrough.
 - **`_include`, `_has` and token OR lists need token-arity certification, which the pinned natives did not reach.**
   Include fetches and the `_has` reverse step send generated `_id` OR lists, so the stock prototype admits
-  `_include=Observation:subject:Patient`, the distributed `_has` and token OR lists of up to 3 values only when every
-  owner also certifies token-list arity, from witness rows [Search support](../site/status.md) lists, and every owner
-  advertises the typed include. The committed reference seeds now hold those rows: with the collision corpus each owner
-  holds 5 Patients and 13 Observations, and the token rows are `Patient/tok-pat-east` with `Observation/tok-e-1` to
-  `tok-e-4` on east, and `Patient/tok-pat-west` with `Observation/tok-w-1` to `tok-w-4` on west (codes `tok-amber`,
-  `tok-basalt`, `tok-coral`, `tok-dune`). Offline, `CommittedReferenceSeedTests` certifies token arity over the seeds
-  against scripted owners that advertise the typed include. Natively, one run on 2026-12-15 (head `751f597`; Ignixa
-  `2f07ac88` as east, Microsoft FHIR Server `2a67597a` as west, started by the prototype shards script) failed the
-  opt-in `NativePrototypeReferencePathTests`: the stock catalog admitted only the reference view, with the message "not
-  every shard advertises the Observation:subject:Patient include". East's CapabilityStatement lists
-  `Observation:subject` and `Observation:*` as `searchInclude`, and west's lists `*` and `Observation:subject`; neither
-  lists the typed include. Token OR lists, `_include` and `_has` were therefore not admitted natively in that run.
-  Queried directly, not through the gateway, both owners returned the expected rows for token OR lists of 3 and 4 codes
-  or ids (in both the `,` and `%2C` spellings), for `_include=Observation:subject:Patient` typed and untyped, and for
-  `_has:Observation:subject:code=` with one and two values; that is the owners' behaviour, not a gateway certification.
-  A product change related to this is pending. That run did not rerun this
-  guide's CLI commands, so the refusals below stay attributed to their earlier runs, made before the token rows were
-  committed; the refusal of token OR lists such as `_id=a,b` was not observed through the CLI at all. On a deployment
-  whose owners certify token arity, a token list
-  of more than 3 values gets 400 `too-costly` before any owner call, an include fetch for more than 3 targets on one
-  owner is sent as consecutive lists of at most 3, and a `_has` whose generated id list for some owner would hold more
-  than 3 ids gets 400 `too-costly` after its source-side sub-queries have run (they are charged to the request's
-  existing call, byte and time budget) and before any primary request. None of that certified behaviour was observed
-  here. Observed in those earlier runs, each with exit 4:
+  `_include=Observation:subject:Patient`, the distributed `_has` and token OR lists only when every owner advertises the
+  typed include and passes the token-arity witnesses that [Search support](../site/status.md) lists. The committed
+  reference seeds now hold those witness rows, and an offline test certifies them against scripted owners. Natively,
+  the one run made with them stopped at the typed-include precondition: the stock catalog kept the reference view, so
+  token OR lists, `_include` and `_has` were not admitted. Queries sent straight to the shards gave shard-local answers,
+  which say nothing about the gateway. A product change related to this is pending. The
+  [shards README](../../deploy/prototype/shards/README.md#reference-supplement) holds the seed rows, engine pins,
+  advertisements and direct probes. That run did not rerun this guide's CLI commands, so the refusals below stay
+  attributed to earlier runs, made before the token rows were committed; the refusal of token OR lists such as
+  `_id=a,b` was not observed through the CLI at all. On a stock prototype that has certified token arity, the limit is
+  3 values: a token list of more than 3 values gets 400 `too-costly` before any owner call, an include fetch for more
+  than 3 targets on one owner is sent as consecutive lists of at most 3, and a `_has` whose generated id list for some
+  owner would hold more than 3 ids gets 400 `too-costly` after its source-side sub-queries have run (they are charged
+  to the request's existing call, byte and time budget) and before any primary request. None of that certified
+  behaviour was observed here. Observed in those earlier runs, each with exit 4:
 
   ```powershell
   dotnet run --project samples/Ignixa.Federation.SampleClient -c Release -- --base 'https://fed.example/fhir/' --type Observation --param _include=Observation:subject:Patient --read none
