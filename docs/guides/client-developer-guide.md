@@ -170,7 +170,7 @@ harness in `PrototypeCatalog` mode and listening on loopback HTTPS with the trus
 with both owners registered and proxy reads on. Every hop used real TLS. The sample outputs in
 [Follow included and chained results](#follow-included-and-chained-results) were recorded at head `3534884` on
 2026-12-16 with the unmodified sample CLI. Only the two acceptance-driver PASS runs (`--read alternate` and
-`--read direct`) share that head and day. The one earlier observed driver FAIL is the swapped-base run (exit 1,
+`--read direct`) share that head and day. The earlier driver failure reported here is a swapped-base run (exit 1,
 `agent-working/issue-2-linden-task-p11c/native/runs/final-driver-7923ae1-swapped.txt` lines 41–54); the
 other driver results are source-backed expectations that the supplied runs did not observe. See
 [Check the collision with the acceptance driver](#check-the-collision-with-the-acceptance-driver). The
@@ -530,10 +530,9 @@ generated id list would exceed 3, and the combination limits.
   error: The request failed with HTTP 400 (BadRequest).
     issue error/not-supported: Search parameter 1 is not supported: the include is not supported on every shard.
   ```
-- **Certification depends on the data and the declarations.** The prerequisites are the ones under
-  [What you need](#what-you-need); they are not repeated here. When they are not met, the documented fallback is the
-  narrower view with 400 `not-supported`. Two earlier observations of that fallback exist, each from its own local
-  receipt (kept under `agent-working/`, git-ignored, not published):
+- **Certification depends on the data and the declarations.** The prerequisites, and what the host does when they are
+  not met, are under [What you need](#what-you-need); they are not repeated here. Two earlier observations of a
+  narrower view exist, each from its own local receipt (kept under `agent-working/`, git-ignored, not published):
   - Client searches: an archived CLI probe, `agent-working/issue-2-linden-task-p11c/native/runs/explore-limits.txt`
     lines 19–26, got 400 `not-supported` for the typed `_include=Observation:subject:Patient` ("the include is not
     supported on every shard") and for a `_has` with a code terminal ("the chain is not supported; one certified
@@ -595,7 +594,7 @@ credentials.
   unexpected match URLs of the `given=Eli` and `given=Gus` runs. For `revinclude` and `chain`, it also listed the
   owner-specific Observations `ref-dup-west` and `obs-dup-xref` under the wrong owner. This was observed in an earlier
   run of the same setup (receipt `agent-working/issue-2-linden-task-p11c/native/runs/final-driver-7923ae1-swapped.txt`
-  lines 41–54, git-ignored and not published), not on 2026-12-16. It is the one earlier observed driver FAIL.
+  lines 41–54, git-ignored and not published), not on 2026-12-16. It is the earlier driver failure reported here.
 
 ### Expected (not observed in the supplied runs)
 
