@@ -217,7 +217,7 @@ Examples, with Sarah as `Patient/p1` on shard A and `Patient/p2` on shard B:
 - Terminal modifiers preserved intact. `:missing` on a chain terminal and `:not` across a chain → 400.
 - Only on a **certified chain-path allowlist** (known reference forms, witnesses cannot be contained resources).
 - Canonical-reference chains and nested `_has` → 400.
-- A distributed `_has` needs no native `_has` advertisement: the federation sends only the source sub-query and the targeted `_id` primary. The stock prototype catalog admits it only in its certified full view (§9.2).
+- A distributed `_has` needs no native `_has` advertisement: the federation sends only the source sub-query, the targeted `_id` primary and, when asked, its count. The stock prototype catalog admits it only in its certified full view (§9.2).
 
 **Distributed forward chain** — `Observation?subject:Patient.name=Sarah`:
 1. Sub-query `Patient?name=Sarah&_elements=id` on all shards in parallel, paging to exhaustion → set of `(shard, Patient, id)`.
@@ -447,8 +447,8 @@ Config key names; token envelope wire format; exact default limits within the st
 | Rename (2026-11-20, Forge) | Rename-only: product Ignixa Federation, .NET 11, Ignixa.Federation.* projects, source-shard extension URL; no design change |
 | Registry and IShardClient contract placement (2026-11-20, Forge/Astra) | §12.1: the shard registry and IShardClient contract (Core.Shards), ParameterOccurrence (Core.Search) and options (Core.Configuration) are in Core; Shards holds the HTTP implementation and concrete profiles; v1 behaviour unchanged |
 | Next-link redemption by start method (2026-11-20, Forge, review R5/R5b) | §7.4: GET starts follow GET; POST starts follow GET or re-POST per the profile's `NextLinkRedemption`; re-POST requires POST `_search` support. Matches `BackendProfile.RedemptionFor` |
-| Pinned natives declare only the untyped `Observation:subject` include, so the prototype never certified its full view (2026-12-15, Astra ruling a) | §9.1 narrow exception: an explicit untyped declaration counts as `Observation:subject:Patient` for the prototype full view, which publishes only the typed value; §9.2 unchanged proofs; wildcards never count |
 | Version-neutral search specification (VP1) | §§2, 3, 7.7, 9.1 and 12.1: select one certified release per federation view, default R4, and share its schema and definitions across planning, publication and extraction. No mixed releases or conversion. |
+| Pinned natives declare only the untyped `Observation:subject` include, so the prototype never certified its full view (2026-12-15, Astra ruling a) | §9.1 narrow exception: an explicit untyped declaration counts as `Observation:subject:Patient` for the prototype full view, which publishes only the typed value; §9.2 unchanged proofs; wildcards never count |
 
 ## 20. Prior art
 
