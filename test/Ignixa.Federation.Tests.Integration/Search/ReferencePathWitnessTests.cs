@@ -68,7 +68,7 @@ public sealed class ReferencePathWitnessTests
             [Page([.. Observations.Where(u => u.StartsWith(East, StringComparison.Ordinal)).Select(u => Observation(u, "match"))])], East, West));
 
     [Fact]
-    public void TheTokenAndHasExpectations_PassOnExactEntries_AndFailOnAMissingExtraOrWrongModeEntry()
+    public void TheTokenExpectations_PassOnExactEntries_AndFailOnAMissingExtraOrWrongModeEntry()
     {
         string[] codes = ["tok-amber", "tok-basalt", "tok-coral"];
         string[] amber = [$"{East}/Observation/tok-e-1", $"{West}/Observation/tok-w-1"];
@@ -82,11 +82,52 @@ public sealed class ReferencePathWitnessTests
         Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertTokenList(
             [Page([Entry("Observation", positives[0], "include"), .. all.Skip(1)])], "Observation", "code", codes, East, West));
 
-        string[] patients = [$"{East}/Patient/tok-pat-east", $"{West}/Patient/tok-pat-west"];
-        ReferencePathWitness.AssertHas([Page([.. patients.Select(u => Entry("Patient", u, "match"))])], "tok-amber", East, West);
-        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas([Page([Entry("Patient", patients[0], "match")])], "tok-amber", East, West));
+    }
+
+    // The distributed _has on the certification's own reverse-chain shape: a cross-owner id list. east's tok-e-1 names east's own
+    // Patient/tok-pat-east, and west's obs-dup-xref names east's Patient/dup by absolute reference, so the gateway resolves both
+    // subjects at east and sends west nothing.
+    private static readonly string[] HasIds = ["tok-e-1", "obs-dup-xref"];
+    private const string EastDup = East + "/Patient/dup";
+    private const string WestDup = West + "/Patient/dup";
+
+    [Fact]
+    public void TheHasExpectation_IsEastsTwoPatients_ResolvedAtTheOwnersTheObservationsName()
+    {
+        ReferencePathWitness.AssertHas([Page(Entry("Patient", EastTokPatient, "match"), Entry("Patient", EastDup, "match"))], "_id", HasIds, East, West);
+        ReferencePathWitness.AssertHas(
+            [Page(Entry("Patient", EastTokPatient, "match")), Page(Entry("Patient", EastDup, "match"))], "_id", HasIds, East + "/", West);
+    }
+
+    [Fact]
+    public void AHasAnswerFromWestsOwnDup_Fails_AsPerShardPassthroughWouldAnswerIt()
+    {
+        // west resolves obs-dup-xref's subject on west, so passthrough answers with west's own Patient/dup, not the east one the
+        // absolute reference names.
         Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas(
-            [Page([.. patients.Select(u => Entry("Patient", u, "match")), Entry("Patient", $"{East}/Patient/dup", "match")])], "tok-amber", East, West));
+            [Page(Entry("Patient", EastTokPatient, "match"), Entry("Patient", WestDup, "match"))], "_id", HasIds, East, West), "west's Patient/dup replaces east's");
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas(
+            [Page(Entry("Patient", EastTokPatient, "match"), Entry("Patient", EastDup, "match"), Entry("Patient", WestDup, "match"))], "_id", HasIds, East, West), "west's Patient/dup as well");
+    }
+
+    [Fact]
+    public void AHasAnswer_FailsOnAMissingRepeatedOrWrongModeEntry()
+    {
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas([Page(Entry("Patient", EastTokPatient, "match"))], "_id", HasIds, East, West), "missing east Patient/dup");
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas([Page(Entry("Patient", EastDup, "match"))], "_id", HasIds, East, West), "missing tok-pat-east");
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas(
+            [Page(Entry("Patient", EastTokPatient, "match"), Entry("Patient", EastDup, "match"), Entry("Patient", EastDup, "match"))], "_id", HasIds, East, West), "repeated");
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas(
+            [Page(Entry("Patient", EastTokPatient, "match"), Entry("Patient", EastDup, "include"))], "_id", HasIds, East, West), "marked include");
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas(
+            [Page(Entry("Patient", EastTokPatient, "match"), Entry("Patient", EastDup, "match"), Entry("Patient", WestTokPatient, "match"))], "_id", HasIds, East, West), "an unnamed Patient");
+    }
+
+    [Fact]
+    public void AHasOnACode_ResolvesEachSubjectAtTheOwnerStoringTheObservation()
+    {
+        ReferencePathWitness.AssertHas([Page(Entry("Patient", EastTokPatient, "match"), Entry("Patient", WestTokPatient, "match"))], "code", ["tok-amber"], East, West);
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertHas([Page(Entry("Patient", EastTokPatient, "match"))], "code", ["tok-amber"], East, West));
     }
 
     [Fact]
@@ -142,6 +183,30 @@ public sealed class ReferencePathWitnessTests
     }
 
     [Fact]
+    public void AnOwner_NeedsAnExcludedControl_ARowOfTheTypeHoldingNoArm()
+    {
+        // Each owner's non-arm rows are dropped in turn. The response is exactly what the seeds imply, so every other check holds:
+        // only the missing control can fail it, because a list that matched every stored row would then go unnoticed.
+        foreach ((string type, string parameter, string[] arms) in new[]
+        {
+            ("Patient", "_id", new[] { "dup", "ref-a", "ref-b" }),
+            ("Observation", "_id", new[] { "obs-dup", "ref-a-rel", "ref-b-rel" }),
+            ("Observation", "code", new[] { "tok-amber", "tok-basalt", "tok-coral" }),
+        })
+        {
+            IReadOnlyList<SeededResource> seeds = ReferenceSeedCorpus.All(East, West);
+            bool holdsAnArm(SeededResource r) => parameter == "_id" ? arms.Contains(r.Id) : r.Codes.Any(arms.Contains);
+            foreach (string owner in new[] { East, West })
+            {
+                SeededResource[] withoutControl = [.. seeds.Where(r => r.Owner != owner || r.Type != type || holdsAnArm(r))];
+                string[] matches = [.. withoutControl.Where(r => r.Type == type && holdsAnArm(r)).Select(r => Entry(type, r.FullUrl, "match"))];
+                Should.Throw<ShouldAssertException>(
+                    () => ReferencePathWitness.AssertTokenList([Page(matches)], type, parameter, arms, withoutControl, [East, West]), $"{type}.{parameter} on {owner} without an excluded control");
+            }
+        }
+    }
+
+    [Fact]
     public void TheIncludeExpectation_RequiresEachSubjectOnceAtItsOwnersBase()
     {
         string[] ids = ["tok-e-1", "tok-w-1"];
@@ -163,6 +228,21 @@ public sealed class ReferencePathWitnessTests
     private const string EastTokPatient = East + "/Patient/tok-pat-east";
     private const string WestTokPatient = West + "/Patient/tok-pat-west";
     private static readonly string[] PagedIds = ["tok-e-1", "tok-w-1", "obs-dup-xref"];
+
+    [Fact]
+    public void AnUnpagedInclude_NamesEachSubjectOnce_AndTheCrossOwnerSubjectAtItsOwnersBase()
+    {
+        string[] matches = [Entry("Observation", EastObservation, "match"), Entry("Observation", CrossOwnerObservation, "match"), Entry("Observation", WestObservation, "match")];
+        string[] includes = [Entry("Patient", EastTokPatient, "include"), Entry("Patient", $"{East}/Patient/dup", "include"), Entry("Patient", WestTokPatient, "include")];
+        ReferencePathWitness.AssertInclude([Page([.. matches, .. includes])], PagedIds, 3, East, West);
+
+        // West's own Patient/dup in place of the east one the absolute subject names.
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertInclude(
+            [Page([.. matches, includes[0], Entry("Patient", $"{West}/Patient/dup", "include"), includes[2]])], PagedIds, 3, East, West));
+        // The matches spread over pages that hold fewer than the page size implies.
+        Should.Throw<ShouldAssertException>(() => ReferencePathWitness.AssertInclude(
+            [Page(matches[0], includes[0]), Page(matches[1], matches[2], includes[1], includes[2])], PagedIds, 3, East, West));
+    }
 
     [Fact]
     public void Includes_AreJudgedPerPage_FromThatPagesMatches()

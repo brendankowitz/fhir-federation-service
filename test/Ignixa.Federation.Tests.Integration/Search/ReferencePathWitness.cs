@@ -39,7 +39,7 @@ internal static class ReferencePathWitness
 
     /// <summary>
     /// A token OR list on <paramref name="parameter"/> (<c>_id</c> or <c>code</c>) of <paramref name="type"/>: the arms must be
-    /// three distinct values the seeds witness (each with an exclusive positive), then as matches, exactly
+    /// three distinct values the seeds witness (each with an exclusive positive, and every owner with an excluded control), then as matches, exactly
     /// every committed resource of that type on either owner that holds any arm, each at its own owner's base, and nothing else.
     /// </summary>
     public static void AssertTokenList(IEnumerable<string> rawPageBodies, string type, string parameter, IReadOnlyCollection<string> arms, string eastBase, string westBase)
@@ -67,11 +67,18 @@ internal static class ReferencePathWitness
     // all distinct, and for each a resource that holds it and no other arm (an exclusive positive), on every configured owner
     // for a code and on every owner holding the id (at least one) for an _id, since a code is seeded on both owners and an id
     // may exist on one. The owners are the configured ones, not those the rows happen to name, so an owner with no rows fails.
+    // Every configured owner must also store a row of the type that holds none of the arms (an excluded control), or a list
+    // that matched every stored row would pass.
     private static void AssertArmsAreWitnessed(IReadOnlyList<SeededResource> all, IReadOnlyList<string> owners, string type, string parameter, IReadOnlyCollection<string> arms)
     {
         const int Alternatives = 3;
         arms.Count.ShouldBe(Alternatives, $"{type}.{parameter} must be tested with {Alternatives} alternatives as written.");
         arms.Distinct(StringComparer.Ordinal).Count().ShouldBe(Alternatives, $"{type}.{parameter} must be tested at {Alternatives} distinct arms.");
+        foreach (string owner in owners)
+        {
+            all.Any(r => r.Owner == owner && r.Type == type && !Holds(r, parameter, arms))
+                .ShouldBeTrue($"{type}.{parameter} has no excluded control on {owner}: no stored {type} holds none of the arms.");
+        }
         foreach (string arm in arms)
         {
             string[] others = [.. arms.Where(a => a != arm)];
@@ -129,14 +136,20 @@ internal static class ReferencePathWitness
     }
 
     /// <summary>
-    /// <c>Patient?_has:Observation:subject:code=…</c>: as matches, exactly the committed Patients, on either owner, that some
-    /// committed Observation with <paramref name="code"/> names, resolving each subject as the owner storing it does.
+    /// <c>Patient?_has:Observation:subject:</c><paramref name="parameter"/><c>=</c><paramref name="values"/>: as matches, exactly the
+    /// committed Patients, on either owner, that some committed Observation holding any of the <paramref name="values"/> (as
+    /// <c>_id</c> or <c>code</c>) names, resolving each subject as the owner storing the Observation does: a relative subject on
+    /// that owner, an absolute one on the owner it names. With an <c>_id</c> list that spans owners, a gateway that passes
+    /// <c>_has</c> through to each shard instead answers with the other owner's own Patient, and fails.
     /// </summary>
-    public static void AssertHas(IEnumerable<string> rawPageBodies, string code, string eastBase, string westBase)
+    public static void AssertHas(IEnumerable<string> rawPageBodies, string parameter, IReadOnlyCollection<string> values, string eastBase, string westBase)
     {
         IReadOnlyList<SeededResource> all = ReferenceSeedCorpus.All(eastBase.TrimEnd('/'), westBase.TrimEnd('/'));
-        HashSet<string> named = [.. all.Where(r => r.Type == "Observation" && r.Codes.Contains(code)).Select(r => r.SubjectUrl!)];
-        AssertEntries(rawPageBodies, all.Where(r => r.Type == "Patient" && named.Contains(r.FullUrl)).Select(r => ("match", r.FullUrl)), $"Patient?_has:Observation:subject:code={code}");
+        HashSet<string> named = [.. all.Where(r => r.Type == "Observation" && Holds(r, parameter, values)).Select(r => r.SubjectUrl!)];
+        AssertEntries(
+            rawPageBodies,
+            all.Where(r => r.Type == "Patient" && named.Contains(r.FullUrl)).Select(r => ("match", r.FullUrl)),
+            $"Patient?_has:Observation:subject:{parameter}={string.Join(',', values)}");
     }
 
     // Exactly the expected (mode, fullUrl) pairs, each once; a non-empty expectation, so a search whose seeds went missing cannot pass vacuously.

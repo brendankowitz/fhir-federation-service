@@ -13,8 +13,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// and <c>Observation?subject:Patient.name=Orchid</c> must return exactly the entries <see cref="ReferencePathWitness"/> expects,
 /// and, because the seeds witness token OR lists on every owner, one OR list of three alternatives per certified parameter
 /// (Patient <c>_id</c>, Observation <c>_id</c> and <c>code</c>), a narrow <c>_include=Observation:subject:Patient</c> (paged exactly
-/// one match per page, so each page's includes are checked against that page's matches) and a narrow
-/// distributed <c>_has</c> must be admitted with 200 and exactly the owner-qualified entries the seeds imply. The opt-in native
+/// one match per page, so each page's includes are checked against that page's matches, and once unpaged) and a narrow
+/// distributed <c>_has</c> (an <c>_id</c> list of two Observations on different owners, the certification's reverse-chain shape) must be admitted with 200 and exactly the owner-qualified entries the seeds imply. The opt-in native
 /// test runs it over native shards; <see cref="CommittedReferenceSeedTests"/> runs the identical procedure over scripted owners.
 /// </summary>
 internal static class ReferencePathRun
@@ -24,7 +24,7 @@ internal static class ReferencePathRun
     private const int MaxPages = 20;
 
     // Observation codes only the supplement's token rows hold, one per row: the OR list at the certified bound (three
-    // alternatives), of which the first alone is the _has code.
+    // alternatives).
     private static readonly string[] TokenCodes = ["tok-amber", "tok-basalt", "tok-coral"];
 
     // The certification run's own deadline is four minutes; readiness is waited for a little longer.
@@ -81,9 +81,18 @@ internal static class ReferencePathRun
         // _count=1 pages the three matches one per page; AssertInclude requires exactly that split.
         ReferencePathWitness.AssertInclude(include, includedIds, 1, eastBase, westBase);
 
-        // The distributed _has: the Patients named by Observations with one token code, which each owner holds once.
-        IReadOnlyList<string> has = await ReadPagesAsync(host, $"/Patient?_has:Observation:subject:code={TokenCodes[0]}", "has", receipts, cancellationToken);
-        ReferencePathWitness.AssertHas(has, TokenCodes[0], eastBase, westBase);
+        // The same _include unpaged (three matches on one page), so east's include fetch is the two-id list _id=dup,tok-pat-east.
+        IReadOnlyList<string> includeUnpaged = await ReadPagesAsync(
+            host, $"/Observation?_id={string.Join(',', includedIds)}&_include=Observation:subject:Patient&_count=3", "include-unpaged", receipts, cancellationToken);
+        ReferencePathWitness.AssertInclude(includeUnpaged, includedIds, 3, eastBase, westBase);
+
+        // The distributed _has on the certification's reverse-chain shape: an _id list of two Observations on different owners.
+        // east's tok-e-1 names east's tok-pat-east; west's obs-dup-xref names east's Patient/dup by absolute reference. The gateway
+        // resolves both subjects at east and sends west nothing, so the answer is exactly east's two Patients. A gateway that
+        // passed _has through to each shard would answer with west's own Patient/dup, and the witness fails it.
+        string[] hasIds = ["tok-e-1", "obs-dup-xref"];
+        IReadOnlyList<string> has = await ReadPagesAsync(host, $"/Patient?_has:Observation:subject:_id={string.Join(',', hasIds)}", "has", receipts, cancellationToken);
+        ReferencePathWitness.AssertHas(has, "_id", hasIds, eastBase, westBase);
     }
     // Waits for readiness, failing fast with the catalog's own reason when it keeps the Patient view or stays cold. Every
     // catalog line seen is written to admission.log either way.
