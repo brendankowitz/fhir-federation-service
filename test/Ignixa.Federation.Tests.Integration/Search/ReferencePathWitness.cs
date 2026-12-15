@@ -7,9 +7,11 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// Bundle pages (<see cref="NameWalkthroughWitness.Read"/>): the same rule for the scripted owners offline and for the opt-in
 /// native run. The two reference paths, the token OR lists and the narrow <c>_include</c> and <c>_has</c> requests all compare
 /// to entries derived from the committed seeds. Full URLs compare as strings, so a relative, versioned or other-owner URL
-/// fails, as does a missing, extra or repeated entry, or an entry in the wrong search mode. Each entry's body must also be the
-/// seeded resource behind its URL (resourceType, id and, for a Patient, the owner's given name), so an omitted, swapped or
-/// wrong body fails even under the right URL and mode.
+/// fails, as does a missing, extra or repeated entry, or an entry in the wrong search mode. Each entry's body must also carry
+/// the identity of the seeded resource behind its URL (resourceType, id and, for a Patient, the owner's given name), so an
+/// omitted body, or one naming another resource, fails even under the right URL and mode. Nothing else in the body is
+/// checked: east's and west's Observation/ref-dup-own share type and id and differ only in their subject, so their bodies
+/// swapped still pass.
 /// </summary>
 internal static class ReferencePathWitness
 {
@@ -158,8 +160,8 @@ internal static class ReferencePathWitness
             $"Patient?_has:Observation:subject:{parameter}={string.Join(',', values)}");
     }
 
-    // Exactly the expected (mode, fullUrl) pairs, each once, each with the seeded resource's body; a non-empty expectation, so a
-    // search whose seeds went missing cannot pass vacuously.
+    // Exactly the expected (mode, fullUrl) pairs, each once, each with the seeded resource's identity; a non-empty expectation,
+    // so a search whose seeds went missing cannot pass vacuously.
     private static void AssertEntries(IEnumerable<string> rawPageBodies, IEnumerable<(string Mode, string FullUrl)> expected, IReadOnlyList<SeededResource> seeds, string search)
     {
         string[] want = [.. expected.Select(e => $"{e.Mode} {e.FullUrl}").Order(StringComparer.Ordinal)];
@@ -170,9 +172,10 @@ internal static class ReferencePathWitness
         AssertBodies(entries, seeds, search);
     }
 
-    // Each entry's body is the seeded resource behind its URL: its resourceType and id, and for a Patient its seeded given name,
-    // which is what tells east's Patient/dup (Eli) from west's (Gus). An entry without a resource reads as empty and fails. The
-    // URLs were compared first, so a URL no seed holds fails here too.
+    // Each entry's body names the seeded resource behind its URL: its resourceType and id, and for a Patient its seeded given
+    // name, which is what tells east's Patient/dup (Eli) from west's (Gus). Only that identity is compared, not the rest of the
+    // body. An entry without a resource reads as empty and fails. The URLs were compared first, so a URL no seed holds fails
+    // here too.
     private static void AssertBodies(IEnumerable<NameWalkthroughWitness.Entry> entries, IReadOnlyList<SeededResource> seeds, string search)
     {
         Dictionary<string, SeededResource> byUrl = seeds.ToDictionary(r => r.FullUrl, StringComparer.Ordinal);
