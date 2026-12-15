@@ -44,6 +44,10 @@ Restrict Redis access to the serving pool. Inject the credential separately from
 
 Keep tokens, authorization headers, full query strings, continuation URLs, resource IDs and bodies out of ordinary logs, traces, metric labels and support tickets. Apply redaction at ingress and on clients as well as at the API. The [audit design][design] calls for a separate protected sink with caller, parameters, shards, counts and outcome, **not resource content**. Search parameters themselves can identify a patient. Restrict readers, encrypt storage, set retention and test deletion. The [stock startup][host] does not install that sink. The design also calls for `traceparent` and an opaque `X-Federation-Caller`; an [identifier derivation helper][correlation] is not proof that a transport sends either. Never trust a client-supplied correlation header as identity or use a correlation ID to authorize a read.
 
+## Limit each caller at ingress
+
+**Put per-principal rate and concurrency limits in front of the gateway.** The gateway limits the work of one request, but not how many requests one caller sends. Each shard has one circuit breaker shared by every caller. A backend call that times out, or returns 408, 429 or 5xx, counts against that breaker whichever caller caused it. One authorized caller can therefore trip a shard's circuit with admitted searches that outlast `Federation:Timeouts:BackendCall`, or with enough volume that the shard throttles the gateway's credential. Other callers then get 503 for that shard until a recovery probe succeeds. Only a probe that fails against the backend extends the break. A probe that its caller abandons proves nothing, so the next attempt becomes the probe. Results stay fail-closed and nothing is disclosed, but the outage is shared. Key the limits on the validated issuer and subject, not on client IP. Keep `BackendCall` close to the slowest legitimate admitted query. Alert on repeated circuit-open 503s for one alias. This is M-1 in the [security audit][audit]. [Shard resilience][resilience] · [breaker tests][breaker-tests] · [Limits](limits.md)
+
 ## Before routing real traffic
 
 Run these checks in an isolated staging deployment with synthetic identities and non-sensitive resources. Record status, shard alias and whether a call occurred, **not** token values or payloads.
@@ -85,3 +89,6 @@ For the rollout, use [Authentication and authorization](authentication.md) to co
 [binding]: ../../src/Ignixa.Federation.Api/Continuations/ContinuationBinding.cs
 [replay]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchContinuationTests.cs
 [correlation]: ../../src/Ignixa.Federation.Api/Correlation/CallerCorrelation.cs
+[audit]: ../security/v1-audit.md
+[resilience]: ../../src/Ignixa.Federation.Shards/Http/ShardResilience.cs
+[breaker-tests]: ../../test/Ignixa.Federation.Shards.UnitTests/Http/HttpShardClientBreakerTests.cs
