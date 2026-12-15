@@ -66,6 +66,62 @@ public sealed class NativeSearchsetsTests
             .ShouldBe(["[chain.cross-shard.distributed] federation: missing match Observation/obs-orchid-2 (returned 0, expected 1)"]);
     }
 
+    /// <summary>
+    /// A native page's <c>next</c> links that can't be followed to the rest of the search on the same shard: no url, an
+    /// empty url, a relative url, another host, another port, another tenant on the same server, and two <c>next</c> links.
+    /// </summary>
+    public static TheoryData<string> MalformedNextLinks => new()
+    {
+        """[{"relation": "next"}]""",
+        """[{"relation": "next", "url": ""}]""",
+        """[{"relation": "next", "url": "Observation?_count=1&ct=abc"}]""",
+        """[{"relation": "next", "url": "https://other.example.org/tenant/1/Observation?_count=1&ct=abc"}]""",
+        """[{"relation": "next", "url": "https://127.0.0.1:5199/tenant/1/Observation?_count=1&ct=abc"}]""",
+        """[{"relation": "next", "url": "https://127.0.0.1:5102/tenant/2/Observation?_count=1&ct=abc"}]""",
+        """[{"relation": "next", "url": "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc"}, {"relation": "next", "url": "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=def"}]""",
+    };
+
+    [Theory]
+    [MemberData(nameof(MalformedNextLinks))]
+    public void AMalformedNextLink_IsRejected_BeforeTheNativeSearchIsTreatedAsComplete(string links)
+    {
+        const string WestBase = "https://127.0.0.1:5102/tenant/1";
+        JsonObject page = Searchset();
+        page["link"] = JsonNode.Parse(links);
+
+        Should.Throw<InvalidDataException>(() => NativeSearchsets.NextLink(page, WestBase, "west page 1")).Message.ShouldContain("west page 1");
+        Should.Throw<InvalidDataException>(() => NativeSearchsets.Merge(
+        [
+            ("east", Bases.Shards["east"], [Searchset(("Observation/obs-orchid-1", "match"))]),
+            ("west", WestBase, [page]),
+        ])).Message.ShouldContain("west");
+    }
+
+    /// <summary>A page with no <c>next</c> relation ends the search; other relations don't count as one.</summary>
+    [Fact]
+    public void APageWithoutANextRelation_IsComplete()
+    {
+        JsonObject page = Searchset();
+        page["link"] = JsonNode.Parse("""[{"relation": "self", "url": "https://127.0.0.1:5102/Observation?_count=1"}]""");
+
+        NativeSearchsets.NextLink(page, "https://127.0.0.1:5102", "west page 1").ShouldBeNull();
+        NativeSearchsets.NextLink(Searchset(), "https://127.0.0.1:5102", "west page 1").ShouldBeNull();
+    }
+
+    /// <summary>A well-formed <c>next</c> on the shard's own base is followed; on the last merged page it means the pages are incomplete.</summary>
+    [Fact]
+    public void AWellFormedNextLink_IsFollowed_AndMayNotEndTheMergedPages()
+    {
+        const string WestBase = "https://127.0.0.1:5102/tenant/1";
+        const string Next = "https://127.0.0.1:5102/tenant/1/Observation?_count=1&ct=abc";
+        JsonObject first = Searchset(("Observation/obs-1", "match"));
+        first["link"] = JsonNode.Parse($$"""[{"relation": "self", "url": "{{WestBase}}/Observation?_count=1"}, {"relation": "next", "url": "{{Next}}"}]""");
+
+        NativeSearchsets.NextLink(first, WestBase, "west page 1").ShouldBe(Next);
+        ((JsonArray)NativeSearchsets.Merge([("west", WestBase, [first, Searchset(("Observation/obs-2", "match"))])])["entry"]!).Count.ShouldBe(2);
+        Should.Throw<InvalidDataException>(() => NativeSearchsets.Merge([("west", WestBase, [first])])).Message.ShouldContain("west page 1");
+    }
+
     private static JsonObject Searchset(params (string FullUrl, string Mode)[] entries) => new JsonObject
     {
         ["resourceType"] = "Bundle",

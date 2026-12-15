@@ -118,7 +118,7 @@ internal static class OracleCasePlan
     private static List<OracleCase> NativeCases(Context context)
     {
         // The token lists use the seeded tok- codes, so a token supplement turns them into positive cases unchanged. The
-        // single-value case uses oracle-code, which every native Observation holds, so it always has matches to compare.
+        // single-value case uses oracle-code, which 18 of the 26 native Observations hold (all but the tok- rows), so it always has matches to compare.
         string[] tokens =
         [
             .. context.Seeds.Owners.Values.SelectMany(resources => resources)

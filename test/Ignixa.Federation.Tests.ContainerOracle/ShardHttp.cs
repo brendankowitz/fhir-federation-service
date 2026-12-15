@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
+using Ignixa.Federation.Tests.Integration.Oracle;
 
 namespace Ignixa.Federation.Tests.ContainerOracle;
 
@@ -60,8 +61,12 @@ internal sealed class ShardHttp : IDisposable
         }
     }
 
-    /// <summary>Runs a search and follows every <c>next</c> link, requiring each page to be a 200 searchset Bundle.</summary>
+    /// <summary>
+    /// Runs a search and follows every <c>next</c> link, requiring each page to be a 200 searchset Bundle whose <c>next</c>,
+    /// if any, is well formed and on <paramref name="baseUrl"/> (<see cref="NativeSearchsets.NextLink"/>).
+    /// </summary>
     /// <exception cref="InvalidOperationException">A page failed, or the search did not end within the page bound.</exception>
+    /// <exception cref="InvalidDataException">A page's <c>next</c> link is malformed.</exception>
     public async Task<IReadOnlyList<JsonNode>> SearchAllAsync(string baseUrl, string query, CancellationToken cancellationToken)
     {
         var pages = new List<JsonNode>();
@@ -85,12 +90,13 @@ internal sealed class ShardHttp : IDisposable
             }
 
             pages.Add(body);
-            url = NextLink(body);
+            url = NativeSearchsets.NextLink(body, baseUrl, $"{query} page {pages.Count}");
         }
 
         return pages;
     }
 
+    /// <summary>The gateway page's <c>next</c> link; native shard pages use <see cref="NativeSearchsets.NextLink"/>.</summary>
     public static string? NextLink(JsonNode page) =>
         (page["link"] as JsonArray ?? []).OfType<JsonObject>()
             .Where(link => string.Equals((string?)link["relation"], "next", StringComparison.OrdinalIgnoreCase))

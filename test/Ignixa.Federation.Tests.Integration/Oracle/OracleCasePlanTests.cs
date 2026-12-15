@@ -182,7 +182,7 @@ public sealed class OracleCasePlanTests
         OracleCase present = Case(plan, "ref.token.1");
         present.Query.ShouldBe("Observation?code=oracle-code&_count=5");
         present.Kind.ShouldBe(OracleCaseKind.Compared);
-        present.Bound!.ExpectedFederationMatches.Count.ShouldBe(18, "every committed native Observation carries oracle-code");
+        present.Bound!.ExpectedFederationMatches.Count.ShouldBe(18, "18 of the 26 committed native Observations carry oracle-code; the 8 tok- Observations carry only their tok- code");
         OracleCase absent = Case(plan, "ref.token.absent");
         absent.Kind.ShouldBe(OracleCaseKind.AbsentValue);
         absent.Query.ShouldBe("Observation?code=tok-absent");
