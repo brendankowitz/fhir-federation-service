@@ -25,7 +25,33 @@ internal static class AuthoritativeCopyDetector
         var findings = new List<Finding>();
         new Tally(@case.Snapshot, @case.Surface == Surface.Chain ? Surface.Chain : Surface.Search, null, findings)
             .Compare(@case.Expected.Matches, [.. normal.SelectMany(page => page.Matches)]);
+        if (@case.Surface is Surface.Include or Surface.RevInclude)
+        {
+            foreach (Page page in normal)
+            {
+                CompareIncludes(@case, page, findings);
+            }
+        }
+
         return Ordered(findings);
+    }
+
+    /// <summary>
+    /// The page's due includes are the fixture edges of its actual matches minus those matches, each once. An include
+    /// that repeats one of the page's own matches is a duplicate of that match, not an extra identity.
+    /// </summary>
+    private static void CompareIncludes(TopologyCase @case, Page page, List<Finding> findings)
+    {
+        HashSet<ResourceKey> matched = [.. page.Matches.Select(row => row.Key)];
+        ResourceKey[] due =
+        [
+            .. @case.Expected.Edges.Where(edge => matched.Contains(edge.Match)).Select(edge => edge.Target).Distinct().Where(target => !matched.Contains(target)),
+        ];
+        new Tally(@case.Snapshot, @case.Surface, page.Number, findings).Compare(due, [.. page.Includes.Where(row => !matched.Contains(row.Key))]);
+        foreach (IGrouping<ResourceKey, Row> repeated in page.Includes.Where(row => matched.Contains(row.Key)).GroupBy(row => row.Key))
+        {
+            findings.AddRange(repeated.Select(row => new Finding(@case.Surface, FindingReason.DuplicateAuthoritativeCopy, page.Number, row.Key, row.Key, 1, 1 + repeated.Count())));
+        }
     }
 
     private static List<Finding> Ordered(IEnumerable<Finding> findings) =>

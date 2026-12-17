@@ -1,0 +1,111 @@
+using Ignixa.Federation.Tests.Topology.Fixtures;
+using Shouldly;
+using static Ignixa.Federation.Tests.Topology.Fixtures.FindingReason;
+using static Ignixa.Federation.Tests.Topology.Fixtures.WireBaselines;
+
+namespace Ignixa.Federation.Tests.Topology;
+
+/// <summary>
+/// Includes and revincludes are judged per page: the fixture edges of that page's actual matches, minus those
+/// matches, each expected exactly once on that page. No global include set; a shared target is due on every page
+/// that references it. Each mutation pins its exact findings; each untouched baseline is its corrected twin.
+/// </summary>
+public sealed class AuthoritativeCopyDetectorIncludeTests
+{
+    private const string EastOwnerKey = "east:Patient/tok-pat-east";
+
+    private static readonly Dictionary<string, (string Case, Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
+    {
+        ["duplicate locally"] = (
+            "offline.include.shared",
+            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            [Include(1, DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 2)]),
+        ["deduplicated across pages"] = (
+            "offline.include.shared",
+            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3]),
+            [Include(2, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+        ["moved to the page that does not reference it"] = (
+            "topology.include.paged",
+            () => Walk("Observation", [EastTok1, EastOwner.AsInclude(), EastOwner.AsInclude()], [EastTok2]),
+            [Include(1, DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 2), Include(2, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+        ["wrong version"] = (
+            "offline.include.shared",
+            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude().WithVersion("2")]),
+            [new Finding(Surface.Include, InvalidArtifact, 2, ResourceKey.Parse(EastOwnerKey), null, 0, 0, "Entry 2 versionId differs from its physical row.")]),
+        ["match repeated as include"] = (
+            "offline.include.shared",
+            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), EastTok1.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            [Include(1, DuplicateAuthoritativeCopy, "east:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
+        ["staged target beside the owner"] = (
+            "offline.include.shared",
+            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            [Include(1, DuplicateAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 1, 2)]),
+        ["staged target instead of the owner"] = (
+            "offline.include.shared",
+            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, StageOwner.AsInclude()]),
+            [Include(2, NonAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 0, 1), Include(2, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+        ["unrelated include"] = (
+            "offline.include.shared",
+            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), EastDup.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            [Include(1, UnexpectedMatch, "east:Patient/dup", null, 0, 1)]),
+        ["type/id dedup of the two dups"] = (
+            "topology.include.collision",
+            () => Walk("Observation", [EastObsDup, WestObsDup, WestObsDupXref, EastDup.AsInclude()]),
+            [Include(1, SameIdConflation, "west:Patient/dup", null, 1, 0)]),
+        ["shared east dup once per referencing match"] = (
+            "topology.include.collision",
+            () => Walk("Observation", [EastObsDup, WestObsDup, WestObsDupXref, EastDup.AsInclude(), WestDup.AsInclude(), EastDup.AsInclude()]),
+            [Include(1, DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 2)]),
+        ["omitted revinclude"] = (
+            "topology.revinclude.owner",
+            () => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok4.AsInclude()]),
+            [RevInclude(MissingAuthoritativeCopy, "east:Observation/tok-e-3", null, 1, 0)]),
+        ["staged revinclude"] = (
+            "topology.revinclude.owner",
+            () => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude(), StageTok1.AsInclude()]),
+            [RevInclude(DuplicateAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
+    };
+
+    public static TheoryData<string> MutationNames => [.. Mutations.Keys];
+
+    public static TheoryData<string> BaselineCases => ["offline.include.shared", "topology.include.paged", "topology.include.collision", "topology.revinclude.owner"];
+
+    [Theory]
+    [MemberData(nameof(BaselineCases))]
+    public void Baseline_HasNoFindings(string caseId) =>
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, Baseline(caseId)).ShouldBeEmpty();
+
+    [Theory]
+    [MemberData(nameof(MutationNames))]
+    public void Mutation_YieldsExactlyItsFindings(string mutation)
+    {
+        (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
+
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, walk()).ShouldBe(findings);
+    }
+
+    [Fact]
+    public void LostMatch_ReportsTheMatchNotItsInclude()
+    {
+        // tok-e-2 is gone from page 1; page 1's remaining match still references the owner, so the include stays due.
+        IReadOnlyList<ObservedPage> walk = Walk("Observation", [EastTok1, EastTok3, EastOwner.AsInclude()], []);
+
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get("offline.include.shared"), TopologyFixtures.GatewayRoot, walk)
+            .ShouldBe([new Finding(Surface.Search, MissingAuthoritativeCopy, null, ResourceKey.Parse("east:Observation/tok-e-2"), null, 1, 0)]);
+    }
+
+    private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
+    {
+        "offline.include.shared" => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+        "topology.include.paged" => Walk("Observation", [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude()]),
+        "topology.include.collision" => Walk("Observation", [WestObsDupXref, EastDup.AsInclude(), EastObsDup, WestDup.AsInclude(), WestObsDup]),
+        "topology.revinclude.owner" => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude()]),
+        _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
+    };
+
+    private static Finding Include(int page, FindingReason reason, string key, string? authoritative, int expected, int actual) =>
+        new(Surface.Include, reason, page, ResourceKey.Parse(key), authoritative is null ? null : ResourceKey.Parse(authoritative), expected, actual);
+
+    private static Finding RevInclude(FindingReason reason, string key, string? authoritative, int expected, int actual) =>
+        new(Surface.RevInclude, reason, 1, ResourceKey.Parse(key), authoritative is null ? null : ResourceKey.Parse(authoritative), expected, actual);
+}
