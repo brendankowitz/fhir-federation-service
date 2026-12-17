@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -192,6 +193,9 @@ internal static class AuthoritativeCopyDetector
     /// <summary>Normalizes the pages of one walk, collecting every malformation instead of stopping at the first.</summary>
     private sealed class Walk(TopologyCase @case, string gatewayRoot)
     {
+        // Throws rather than substituting U+FFFD, so a raw lone surrogate in a page body is caught, not laundered.
+        private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
         private readonly TopologySnapshot _snapshot = @case.Snapshot;
 
         private readonly string _continuation = $"{gatewayRoot.TrimEnd('/')}/{@case.ResourceType}?ct=";
@@ -232,9 +236,9 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, $"The page has status {observed.Status}, not 200.");
             }
 
-            if (Parse(observed.Body) is not { } bundle)
+            if (!TryParse(observed.Body, out JsonObject? bundle, out string? unparsable))
             {
-                return Reject(number, null, "The page body is not a JSON object.");
+                return Reject(number, null, unparsable);
             }
 
             if (Text(bundle["resourceType"]) != "Bundle" || Text(bundle["type"]) != "searchset")
@@ -473,17 +477,53 @@ internal static class AuthoritativeCopyDetector
             return null;
         }
 
-        // Duplicate keys are refused at parse, at any depth: JsonObject would otherwise throw on first access.
-        private static JsonObject? Parse(string body)
+        /// <summary>
+        /// Parses a page body into its bundle object, or names why it is not one. Lone surrogates, raw or escaped,
+        /// are refused here so that no later read of a property name or string value can throw; duplicate keys are
+        /// refused at any depth because JsonObject would otherwise throw on first access.
+        /// </summary>
+        private static bool TryParse(string body, [NotNullWhen(true)] out JsonObject? bundle, [NotNullWhen(false)] out string? failure)
         {
+            const string NotText = "The page body is not well-formed Unicode text.";
+            const string NotObject = "The page body is not a JSON object.";
+            bundle = null;
+            byte[] utf8;
             try
             {
-                return JsonNode.Parse(body, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false }) as JsonObject;
+                utf8 = StrictUtf8.GetBytes(body);
+            }
+            catch (EncoderFallbackException)
+            {
+                failure = NotText;
+                return false;
+            }
+
+            try
+            {
+                var reader = new Utf8JsonReader(utf8);
+                while (reader.Read())
+                {
+                    if ((reader.TokenType is JsonTokenType.PropertyName or JsonTokenType.String) && reader.ValueIsEscaped)
+                    {
+                        _ = reader.GetString();
+                    }
+                }
+
+                bundle = JsonNode.Parse(utf8, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false }) as JsonObject;
             }
             catch (JsonException)
             {
-                return null;
+                // Malformed JSON and duplicate keys both land here; neither is a bundle.
             }
+            catch (InvalidOperationException)
+            {
+                // Utf8JsonReader.GetString documents this for an escape that unescapes to an invalid UTF-16 surrogate.
+                failure = NotText;
+                return false;
+            }
+
+            failure = bundle is null ? NotObject : null;
+            return bundle is not null;
         }
     }
 }

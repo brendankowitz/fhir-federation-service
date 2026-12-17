@@ -15,6 +15,8 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     private const string MalformedToken = "The next link token is not a percent-encoded UTF-8 query value.";
 
+    private const string MalformedText = "The page body is not well-formed Unicode text.";
+
     private static readonly Dictionary<string, (Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
         ["no page"] = (() => [], [Invalid(null, null, "No page was observed.")]),
@@ -59,6 +61,13 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["duplicate resource key"] = (
             () => [.. SearchMixed.Take(2), SearchMixed[2] with { Body = SearchMixed[2].Body.Replace("\"active\":true", "\"active\":true,\"active\":true", StringComparison.Ordinal) }],
             [Invalid(3, null, "The page body is not a JSON object.")]),
+        ["escaped lone surrogate in an ignored bundle property name"] = (() => Spliced(1, "\"type\":\"searchset\"", "\"type\":\"searchset\",\"\\uD800\":1"), [Invalid(1, null, MalformedText)]),
+        ["escaped lone surrogate in an ignored resource property name"] = (() => Spliced(2, "\"active\":true", "\"\\uDC00active\":true"), [Invalid(2, null, MalformedText)]),
+        ["escaped lone surrogate in the search mode"] = (() => Spliced(1, "\"mode\":\"match\"", "\"mode\":\"match\\uD800\""), [Invalid(1, null, MalformedText)]),
+        ["escaped lone surrogate in the resource id"] = (() => Spliced(3, "\"id\":\"tok-pat-east\"", "\"id\":\"tok-pat-east\\uDBFF\""), [Invalid(3, null, MalformedText)]),
+        ["escaped lone surrogate in the family marker"] = (() => Spliced(1, "\"family\":\"Orchid\"", "\"family\":\"Orchid\\uDFFF\""), [Invalid(1, null, MalformedText)]),
+        ["raw lone surrogate in an ignored string value"] = (() => Spliced(2, "\"active\":true", "\"active\":\"\uD800\""), [Invalid(2, null, MalformedText)]),
+        ["raw lone surrogate in an ignored property name"] = (() => Spliced(1, "\"type\":\"searchset\"", "\"type\":\"searchset\",\"\uDC00\":1"), [Invalid(1, null, MalformedText)]),
         ["outcome entry"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"]!["mode"] = "outcome"), [Invalid(1, null, "Entry 1 has search mode 'outcome', not match or include.")]),
         ["no mode"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!.AsObject().Remove("search")), [Invalid(1, null, "Entry 1 has search mode '(none)', not match or include.")]),
         ["relative fullUrl"] = (() => Walk("Patient", [EastDup with { FullUrl = "Patient/dup" }], [WestDup], [EastOwner]), [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
@@ -117,6 +126,11 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     public void WellFormedEscapedToken_IsAccepted(string token) =>
         Judge(SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + token)).ShouldBeEmpty();
 
+    // The corrected twin of the lone-surrogate rows: an escaped surrogate pair is one well-formed character.
+    [Fact]
+    public void EscapedSurrogatePairInAnIgnoredPropertyName_IsAccepted() =>
+        Judge(Spliced(1, "\"type\":\"searchset\"", "\"type\":\"searchset\",\"\\uD83D\\uDE00\":1")).ShouldBeEmpty();
+
     [Theory]
     [MemberData(nameof(MutationNames))]
     public void Mutation_IsAnInvalidArtifactAndNothingElse(string mutation)
@@ -159,6 +173,14 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     private static IReadOnlyList<Finding> Judge(IReadOnlyList<ObservedPage> walk) =>
         AuthoritativeCopyDetector.Judge(TopologyCases.Get("offline.search.mixed"), Root, walk);
+
+    /// <summary>The baseline with one exact text splice on one page's raw body, so malformed text survives to the detector.</summary>
+    private static IReadOnlyList<ObservedPage> Spliced(int page, string from, string to) =>
+    [
+        .. SearchMixed.Select((observed, index) => index != page - 1 ? observed
+            : observed.Body.Contains(from, StringComparison.Ordinal) ? observed with { Body = observed.Body.Replace(from, to, StringComparison.Ordinal) }
+            : throw new InvalidOperationException($"Page {page} has no '{from}' to splice.")),
+    ];
 
     private static Finding Invalid(int? page, string? key, string detail) =>
         new(Surface.Search, FindingReason.InvalidArtifact, page, key is null ? null : ResourceKey.Parse(key), null, 0, 0, detail);
