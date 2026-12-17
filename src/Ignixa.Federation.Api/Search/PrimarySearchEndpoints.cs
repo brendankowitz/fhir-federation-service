@@ -67,6 +67,7 @@ internal static class PrimarySearchEndpoints
         // The handler logs token validation exceptions from the library. Keep detailed token data out of host logs.
         builder.Logging.AddFilter(typeof(JwtBearerHandler).FullName, LogLevel.None);
         builder.Services.AddSingleton(settings);
+        builder.Services.AddSingleton<CallerAdmissions>();
         builder.Services.TryAddSingleton<IDistributedForwardSearch, DistributedForwardSearch>();
         builder.Services.TryAddSingleton<IRevIncludePageResolver, RevIncludePageResolver>();
         if (catalog)

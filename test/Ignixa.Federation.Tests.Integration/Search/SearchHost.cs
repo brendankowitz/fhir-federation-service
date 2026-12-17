@@ -237,14 +237,19 @@ internal sealed class SearchHostSetup
 /// <summary>A buffered response from the search host.</summary>
 internal sealed class SearchResult
 {
-    private SearchResult(HttpStatusCode status, string? mediaType, string? charset, string body, IReadOnlyList<string> challenges)
+    private SearchResult(
+        HttpStatusCode status, string? mediaType, string? charset, string body, IReadOnlyList<string> challenges, string? retryAfter)
     {
         StatusCode = status;
         MediaType = mediaType;
         Charset = charset;
         Body = body;
         Challenges = challenges;
+        RetryAfter = retryAfter;
     }
+
+    /// <summary>Gets the raw <c>Retry-After</c> header, or <see langword="null"/> when there is none.</summary>
+    public string? RetryAfter { get; }
 
     public HttpStatusCode StatusCode { get; }
 
@@ -287,6 +292,7 @@ internal sealed class SearchResult
             response.Content.Headers.ContentType?.MediaType,
             response.Content.Headers.ContentType?.CharSet,
             body,
-            [.. response.Headers.WwwAuthenticate.Select(h => h.ToString())]);
+            [.. response.Headers.WwwAuthenticate.Select(h => h.ToString())],
+            response.Headers.TryGetValues("Retry-After", out IEnumerable<string>? retry) ? string.Join(",", retry) : null);
     }
 }

@@ -135,6 +135,7 @@ internal sealed class PrimarySearch
     private readonly FrozenDictionary<ShardId, CountDialect>? _countDialects;
     private readonly IRevIncludePageResolver? _revIncludes;
     private readonly IDistributedForwardSearch? _forward;
+    private readonly CallerAdmission _admission;
 
     /// <summary>Gets the proxied read, built from the same enablement snapshot the search links and capability statement follow.</summary>
     public ProxiedReads Reads { get; }
@@ -155,8 +156,10 @@ internal sealed class PrimarySearch
         IDataProtectionProvider protection,
         IContinuationCache? continuationCache,
         TimeProvider time,
-        int maxRequestLineBytes)
+        int maxRequestLineBytes,
+        CallerAdmission admission)
     {
+        _admission = admission;
         _revIncludes = revIncludes;
         _forward = forward;
         _settings = settings;
@@ -167,7 +170,8 @@ internal sealed class PrimarySearch
             settings,
             _registry,
             options.ProxyReads ? readBinding : null,
-            readableTypes is null ? searchable : searchable.Where(readableTypes.Contains));
+            readableTypes is null ? searchable : searchable.Where(readableTypes.Contains),
+            admission);
         _limits = options.Limits;
         _timeouts = options.Timeouts;
         _planner = new SearchPlanner(capabilities, options.ChainResolution, options.Limits);
@@ -257,7 +261,8 @@ internal sealed class PrimarySearch
             services.GetRequiredService<IDataProtectionProvider>(),
             services.GetService<IContinuationCache>(),
             services.GetRequiredService<TimeProvider>(),
-            services.GetRequiredService<IOptions<KestrelServerOptions>>().Value.Limits.MaxRequestLineSize);
+            services.GetRequiredService<IOptions<KestrelServerOptions>>().Value.Limits.MaxRequestLineSize,
+            services.GetRequiredService<CallerAdmissions>().Get(options.Limits.Callers));
     }
 
     /// <summary>Serves one search request.</summary>
@@ -335,6 +340,11 @@ internal sealed class PrimarySearch
             || !access.CanRead(type))
         {
             return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not search this resource type.");
+        }
+
+        if (_admission.Admit(http, _settings.Issuer, authentication.Principal.Identities.Single()) is { } throttled)
+        {
+            return throttled;
         }
 
         string urlQuery = http.Request.QueryString.HasValue ? http.Request.QueryString.Value![1..] : string.Empty;
