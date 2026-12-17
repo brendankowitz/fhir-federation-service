@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Oracle;
 
@@ -77,6 +78,12 @@ internal sealed class TopologySnapshot
     private readonly Dictionary<CopyLocator, CopyReceipt> _receiptsByDestination;
     private readonly Dictionary<ResourceKey, RetiredKey> _retired;
 
+    /// <exception cref="ArgumentException">
+    /// The topology is not one a deployment could be in: shard or backing identities collide, a base is not canonical,
+    /// a shard does not publish exactly one backing of its role, a row is unaccounted for or reuses a retired key, a
+    /// live reference dangles, a receipt names no stored row or joins rows of different units or content, receipts
+    /// cycle, or a key is retired without a receipt moving it elsewhere. The message names the broken fact.
+    /// </exception>
     public TopologySnapshot(
         string generation,
         IReadOnlyList<FixtureShard> shards,
@@ -86,6 +93,61 @@ internal sealed class TopologySnapshot
         IReadOnlyList<CopyReceipt> receipts,
         IReadOnlyList<RetiredKey> retired)
     {
+        Require(generation.Length > 0, "A snapshot needs a non-empty generation.");
+        Unique(shards, shard => shard.Id, id => $"Two shards share id '{id}'.");
+        Unique(shards, shard => shard.Alias, alias => $"Two shards share alias '{alias}'.");
+        Unique(shards, shard => shard.Ordinal.ToString(CultureInfo.InvariantCulture), ordinal => $"Two shards share ordinal '{ordinal}'.");
+        Bases = new OracleBases(shards.ToDictionary(shard => shard.Id, shard => shard.ClientBase, StringComparer.Ordinal), oracle: null);
+        foreach (FixtureShard shard in shards)
+        {
+            Require(
+                Bases.Shards[shard.Id] == shard.ClientBase,
+                $"Shard '{shard.Id}' client base '{shard.ClientBase}' is not canonical; it would be '{Bases.Shards[shard.Id]}'.");
+        }
+
+        Unique(shards, shard => shard.ClientBase, clientBase => $"Two shards share client base '{clientBase}'.");
+        _shards = shards.ToDictionary(shard => shard.Id, StringComparer.Ordinal);
+
+        Unique(backings, backing => backing.Id, id => $"Two backings share id '{id}'.");
+        Unique(backings, backing => backing.NativeBase, nativeBase => $"Two backings share native base '{nativeBase}'.");
+        foreach (PhysicalBacking backing in backings)
+        {
+            Require(_shards.ContainsKey(backing.ShardId), $"Backing '{backing.Id}' belongs to unknown shard '{backing.ShardId}'.");
+        }
+
+        foreach (FixtureShard shard in shards)
+        {
+            int serving = backings.Count(backing => backing.ShardId == shard.Id && backing.Role == BackingRole.Serving);
+            int staged = backings.Count(backing => backing.ShardId == shard.Id && backing.Role == BackingRole.Staged);
+            Require(
+                !shard.Published || serving == 1,
+                $"Published shard '{shard.Id}' must have exactly one serving backing; it has {serving}.");
+            Require(!shard.Published || staged == 0, $"Published shard '{shard.Id}' must have no staged backing.");
+            Require(
+                shard.Published || (serving == 0 && staged == 1),
+                $"Unpublished shard '{shard.Id}' must have exactly one staged backing and no serving one.");
+        }
+
+        _backings = backings.ToDictionary(backing => backing.Id, StringComparer.Ordinal);
+
+        foreach ((string unit, string owner) in units)
+        {
+            Require(_shards.ContainsKey(owner), $"Unit '{unit}' is owned by unknown shard '{owner}'.");
+        }
+
+        foreach (PhysicalCopy copy in copies)
+        {
+            Require(_backings.ContainsKey(copy.Backing), $"Copy {copy.Locator} is stored on unknown backing '{copy.Backing}'.");
+            Require(copy.Type is "Patient" or "Observation", $"Copy {copy.Locator} is neither a Patient nor an Observation.");
+            Require(units.ContainsKey(copy.Unit), $"Copy {copy.Locator} names undeclared unit '{copy.Unit}'.");
+        }
+
+        Unique(copies, copy => $"Backing '{copy.Backing}' holds {copy.Type}/{copy.Id}", row => row + " twice.");
+        _copies = copies.ToDictionary(copy => (copy.Backing, copy.Type, copy.Id));
+
+        Unique(receipts, receipt => receipt.Destination.ToString(), destination => $"Copy {destination} is the destination of more than one receipt.");
+        _receiptsByDestination = receipts.ToDictionary(receipt => receipt.Destination);
+
         Generation = generation;
         Shards = shards;
         Backings = backings;
@@ -93,12 +155,22 @@ internal sealed class TopologySnapshot
         Copies = copies;
         Receipts = receipts;
         Retired = retired;
-        Bases = new OracleBases(shards.ToDictionary(shard => shard.Id, shard => shard.ClientBase, StringComparer.Ordinal), oracle: null);
-        _shards = shards.ToDictionary(shard => shard.Id, StringComparer.Ordinal);
-        _backings = backings.ToDictionary(backing => backing.Id, StringComparer.Ordinal);
-        _copies = copies.ToDictionary(copy => (copy.Backing, copy.Type, copy.Id));
-        _receiptsByDestination = receipts.ToDictionary(receipt => receipt.Destination);
+
+        ValidateReceiptEndpoints();
+        Unique(retired, key => key.Key.ToString(), key => $"Key {key} is retired twice.");
+        foreach (RetiredKey key in retired)
+        {
+            Require(_shards.ContainsKey(key.Key.Shard), $"Retired key {key.Key} names unknown shard '{key.Key.Shard}'.");
+            Require(
+                receipts.Any(receipt => receipt.MoveId == key.MoveId && KeyOf(receipt.Source) == key.Key && KeyOf(receipt.Destination) != key.Key),
+                $"{key.Key} is retired by '{key.MoveId}' without a receipt moving it to another key.");
+        }
+
         _retired = retired.ToDictionary(key => key.Key);
+
+        ValidatePlacement();
+        ValidateLiveEdges();
+        ValidateReceipts();
     }
 
     public string Generation { get; }
@@ -198,6 +270,99 @@ internal sealed class TopologySnapshot
                 owner => owner.Key,
                 owner => (IReadOnlyList<string>)[new JsonArray([.. owner.Select(copy => copy.Seed.Body.DeepClone())]).ToJsonString()],
                 StringComparer.Ordinal));
+
+    private static void Require(bool holds, string message)
+    {
+        if (!holds)
+        {
+            throw new ArgumentException(message);
+        }
+    }
+
+    private static void Unique<T>(IEnumerable<T> items, Func<T, string> key, Func<string, string> message)
+    {
+        if (items.GroupBy(key, StringComparer.Ordinal).FirstOrDefault(group => group.Count() > 1) is { } repeated)
+        {
+            throw new ArgumentException(message(repeated.Key));
+        }
+    }
+
+    // Every row on a serving backing is either live, retired, or owned elsewhere only because its key was retired by a
+    // move; and every unit a public shard owns is reachable through at least one live row.
+    private void ValidatePlacement()
+    {
+        foreach (PhysicalCopy copy in Copies.Where(copy => _backings[copy.Backing].Role == BackingRole.Serving))
+        {
+            PhysicalBacking backing = _backings[copy.Backing];
+            bool retired = _retired.ContainsKey(KeyOf(copy));
+            bool owned = Units[copy.Unit] == backing.ShardId;
+            Require(
+                owned || retired,
+                $"Copy {copy.Locator} on serving backing '{backing.Id}' is unaccounted: unit '{copy.Unit}' is owned by '{Units[copy.Unit]}' and {KeyOf(copy)} is not retired.");
+            Require(!(owned && retired), $"Retired key {KeyOf(copy)} is live again on backing '{backing.Id}'.");
+        }
+
+        foreach ((string unit, string owner) in Units.Where(unit => _shards[unit.Value].Published))
+        {
+            Require(Live.Any(copy => copy.Unit == unit), $"Unit '{unit}' of published shard '{owner}' has no live row.");
+        }
+    }
+
+    // A live subject must name a live Patient: relative to the row's own shard, or a placeholder for its owner's shard.
+    private void ValidateLiveEdges()
+    {
+        foreach (PhysicalCopy copy in Live.Where(copy => copy.Seed.Subject is not null))
+        {
+            string reference = copy.Seed.Subject!;
+            ResourceKey source = KeyOf(copy);
+            ResourceKey? target = OracleSeedGrammar.Placeholders
+                .Where(placeholder => reference.StartsWith(placeholder.Value, StringComparison.Ordinal))
+                .Select(placeholder => Relative(placeholder.Key, reference[placeholder.Value.Length..]))
+                .FirstOrDefault() ?? Relative(source.Shard, reference);
+            Require(target is not null, $"{source} has subject '{reference}', which is not Patient/id under a known base.");
+            Require(LiveAt(target!) is not null, $"{source} references {target}, which is not live.");
+        }
+
+        static ResourceKey? Relative(string shard, string reference) =>
+            reference.Split('/') is ["Patient", { Length: > 0 } id] ? new ResourceKey(shard, "Patient", id) : null;
+    }
+
+    // A receipt names a move and two distinct rows stored at exactly the stated versions.
+    private void ValidateReceiptEndpoints()
+    {
+        foreach (CopyReceipt receipt in Receipts)
+        {
+            Require(receipt.MoveId.Length > 0, $"Receipt with an empty move id copies {receipt.Destination} from {receipt.Source}.");
+            Require(receipt.Destination != receipt.Source, $"Receipt '{receipt.MoveId}' copies {receipt.Destination} from itself.");
+            Require(CopyAt(receipt.Destination) is not null, $"Receipt '{receipt.MoveId}' destination {receipt.Destination} is not a stored row.");
+            Require(CopyAt(receipt.Source) is not null, $"Receipt '{receipt.MoveId}' source {receipt.Source} is not a stored row.");
+        }
+    }
+
+    // A receipt joins rows of one unit and one content marker, and following receipts never returns to a row.
+    private void ValidateReceipts()
+    {
+        foreach (CopyReceipt receipt in Receipts)
+        {
+            PhysicalCopy destination = CopyAt(receipt.Destination)!;
+            PhysicalCopy source = CopyAt(receipt.Source)!;
+            Require(
+                destination.Unit == source.Unit,
+                $"Receipt '{receipt.MoveId}' copies {receipt.Destination} in unit '{destination.Unit}' from {receipt.Source} in unit '{source.Unit}'.");
+            Require(
+                Marker(destination) == Marker(source),
+                $"Receipt '{receipt.MoveId}' copies {receipt.Destination} from {receipt.Source} but their markers differ.");
+        }
+
+        foreach (CopyReceipt receipt in Receipts)
+        {
+            var seen = new HashSet<CopyLocator> { receipt.Destination };
+            for (CopyLocator at = receipt.Source; _receiptsByDestination.TryGetValue(at, out CopyReceipt? next); at = next.Source)
+            {
+                Require(seen.Add(at), $"Receipts form a cycle through {at}.");
+            }
+        }
+    }
 }
 
 /// <summary>
