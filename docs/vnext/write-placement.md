@@ -30,6 +30,42 @@ PlacementDecision = Target(shardId, generation, placementEpoch) | Reject(reason)
 
 The [Ignixa Distributed Sharding investigation](https://github.com/brendankowitz/ignixa-fhir/blob/3aa193f245865f15a828e6175aa353733df8a318/docs/features/distributed-sharding/investigations/distributed-mode.md) describes separate read and write placement and patient-compartment co-location for database partitions. The federation applies those ideas to independent HTTP servers and does not depend on Ignixa's internal tenancy types. See [V1](decisions.md#v1) and [V2](decisions.md#v2).
 
+### Placement catalog contract (proposed)
+
+The contract lives in `Ignixa.Federation.Core.Placement`. It contains pure types and I/O interfaces only. No catalog implementation, host wiring, or HTTP route uses it yet.
+
+**Policy.** `PlacementPolicy` is a versioned allowlist that maps a resource type to one rule. `Partition` places every resource of the type by its scope. `IdHash` places each resource by its own identity. A type that is not listed is rejected before any directory read. Patient-compartment co-location is deferred. It needs a certified compartment extractor and proof that the anchor read is safe before any type can use a patient key.
+
+**Keys.** A `PlacementKey` is a persisted compatibility encoding, compared by its bytes. The bytes are length-prefixed fields, each a big-endian `uint32` byte count followed by strict UTF-8: `IPK1`, the kind (`partition` or `resource`), the scope, and, for a resource key, the type and the case-sensitive ID. A scope is 1 to 64 ASCII letters, digits, `.`, `_`, or `-`. An encoded key is at most 256 bytes. Its string form is lowercase hex. Logs show only the kind, never the key.
+
+**Seeding.** `PlacementSeed` proposes a shard only for a key that has no assignment. The proposal is a rendezvous hash. The first two bytes of SHA-256 over the key bytes select one of 65,536 buckets. Each shard in the full pinned registry scores SHA-256 over the framed fields `IPS1`, the big-endian bucket, and the alias. The highest unsigned score wins, and a tie goes to the ordinally smallest alias. Adding a shard moves only the keys that the new shard wins. The proposal is not an assignment. Admission claims it, and a present row always wins, so existing resources are never rehashed.
+
+**Decisions.** `Resolve` is pure. It returns `Target(shardAlias, generation, placementEpoch)` only for a persisted assignment. It checks in this order, and the first failure wins:
+
+| Step | Check | Reject reason |
+|---|---|---|
+| 1 | The type is in the policy. | `UnsupportedType` |
+| 2 | The input key kind matches the type's rule. | `KeyKindMismatch` |
+| 3 | The snapshot was read for this input, registry version, generation (fixed at 1), and policy version. | `SnapshotMismatch` |
+| 4 | For replace or delete, the identity alias is in the registry, and the snapshot has exactly one exact identity row for it. That row is committed, and a replace keeps its key. The key has exactly one assignment, on a registered shard. That shard is the identity's shard, and the epochs agree. | `UnknownShard`, `MissingIdentity`, `AmbiguousIdentity`, `Occupied` (reserved), `Retired`, `KeyChanged`, `MissingAssignment`, `AmbiguousAssignment`, `ShardMismatch`, `EpochMismatch` |
+| 5 | For create, any requested alias is registered. The key has at most one assignment, on a registered shard. A requested alias matches the owner. The exact destination identity has no row. | `UnknownShard`, `AmbiguousAssignment`, `ShardMismatch`, `AmbiguousIdentity`, `Occupied`, `Retired` |
+| 6 | A create for a key that has no assignment goes to admission. | `Unassigned` |
+
+`Unassigned` is never returned to a caller. Admission proposes a shard, claims it, re-reads a fresh snapshot even when the claim wins, and resolves again. A missing assignment for an existing identity is `MissingAssignment`, not `Unassigned`.
+
+The host maps reject reasons to these statuses before any dispatch:
+
+| Status | Reasons |
+|---|---|
+| `400` | `UnsupportedType`, `KeyKindMismatch` |
+| `409` | `Occupied`, `KeyChanged`, `MissingIdentity`, `ShardMismatch` on create |
+| `410` | `Retired`, after authorization |
+| `503` | `SnapshotMismatch`, `UnknownShard`, `AmbiguousIdentity`, `MissingAssignment`, `AmbiguousAssignment`, `EpochMismatch`, `ShardMismatch` on replace or delete |
+
+`ShardMismatch` depends on the input. On create, a qualified request named a shard that does not own the key, which is a `409`. On replace or delete, the identity row disagrees with its assignment. That is directory drift, so it is a `503`. Authorization failures still return `401` or `403` first.
+
+**Catalog.** `IPlacementCatalog` reads snapshots, claims assignments, reserves identities, and moves them from reserved to committed to retired. A claim with expected version `0` asserts absence. A present row always wins, and a positive expected version without a row is unavailable rather than an insert. A reservation is insert-only, even for the same owner. A transition compares the full expected row and keeps the original owner. The catalog version is a watermark, not a compare-and-swap token. Calls can share one `IPlacementUnitOfWork`, and disposing it without commit rolls back. Expected conflicts raise `PlacementConflictException` with a reject reason. Provider failure, inconsistent data, a lost fence, or an unknown commit raise a payload-free `PlacementUnavailableException`, which is `503` and is never treated as absent.
+
 ## HTTP contract
 
 `[base]` is the federation base. The first implementation exposes qualified writes only. A later capability may expose routed create at `POST [base]/[type]` for a type with a configured, unambiguous placement rule. It still does not expose unqualified instance writes or reads.
