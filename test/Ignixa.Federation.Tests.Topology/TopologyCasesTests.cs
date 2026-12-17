@@ -1,0 +1,105 @@
+using Ignixa.Federation.Tests.Topology.Fixtures;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.Topology;
+
+/// <summary>The case inventory is fixed: its ids, the controls each query implies, and that every pin agrees with the resolver.</summary>
+public sealed class TopologyCasesTests
+{
+    [Fact]
+    public void LiveRows_AreTheThirteenDesignRowsInOrder()
+    {
+        string[] ids = [.. TopologyCases.Live.Select(@case => @case.Id), .. TopologyCases.Refusals.Select(refusal => refusal.Id)];
+
+        ids.ShouldBe(
+        [
+            "topology.search.owner", "topology.search.leak", "topology.search.collision", "topology.include.paged",
+            "topology.include.collision", "topology.revinclude.owner", "topology.chain.local", "topology.chain.distributed",
+            "topology.count.zero", "topology.count.summary", "topology.count.total-accurate", "topology.count.total-estimate",
+            "topology.export.disabled",
+        ]);
+        TopologyCases.Live.ShouldAllBe(@case => @case.Snapshot == TopologyFixtures.Detached);
+        TopologyCases.Live.Single(@case => @case.Host == Host.Leak).Id.ShouldBe("topology.search.leak");
+    }
+
+    [Fact]
+    public void Refusals_AreExactStatusAndCodeGuards()
+    {
+        TopologyCases.Refusals.Select(refusal => $"{refusal.Request} {refusal.Status} {refusal.Code}").ShouldBe(
+        [
+            "/Patient?_id=tok-pat-east&_count=0 400 not-supported",
+            "/Patient?_id=tok-pat-east&_summary=count 400 not-supported",
+            "/Patient?_id=tok-pat-east&_total=accurate 400 not-supported",
+            "/Patient?_id=tok-pat-east&_total=estimate 400 not-supported",
+            "/$export 501 not-supported",
+        ]);
+    }
+
+    [Theory]
+    [InlineData("topology.search.owner", "Search", "None", 1, 1)]
+    [InlineData("topology.include.collision", "Include", "None", 3, 3)]
+    [InlineData("topology.revinclude.owner", "RevInclude", "None", 1, 1)]
+    [InlineData("topology.chain.local", "Chain", "None", 2, 4)]
+    [InlineData("offline.count.moved", "Count", "CountOnly", null, 1)]
+    [InlineData("offline.count.collisions", "Count", "CountOnly", 0, 2)]
+    [InlineData("offline.count.paged", "Count", "Total", 1, 2)]
+    public void Case_DerivesItsSurfaceAndControlsFromItsQuery(string id, string surface, string form, int? pageSize, int total)
+    {
+        TopologyCase @case = TopologyCases.Get(id);
+
+        @case.Surface.ShouldBe(Enum.Parse<Surface>(surface));
+        @case.CountForm.ShouldBe(Enum.Parse<CountForm>(form));
+        @case.PageSize.ShouldBe(pageSize);
+        @case.ExpectedTotal.ShouldBe(total);
+        @case.Request.ShouldBe("/" + @case.Query);
+    }
+
+    [Fact]
+    public void DistributedChain_SelectsObservationsByTheirOwnersPatient_NotBySameIdPatients()
+    {
+        TopologyCase chain = TopologyCases.Get("topology.chain.distributed");
+
+        chain.Expected.Matches.Select(key => key.ToString()).ShouldBe(
+            ["east:Observation/obs-dup", "east:Observation/ref-dup-own", "west:Observation/obs-dup-xref"]);
+        chain.PageSize.ShouldBeNull();
+    }
+
+    [Fact]
+    public void CountCases_ArePairedWithTheirRowWalks()
+    {
+        TopologyCases.Get("offline.count.moved").CompanionWalk.ShouldBe("topology.search.owner");
+        TopologyCases.Get("offline.count.collisions").CompanionWalk.ShouldBe("topology.search.collision");
+        TopologyCases.Get("offline.count.moved").Expected.Matches.ShouldBe(TopologyCases.Get("topology.search.owner").Expected.Matches);
+    }
+
+    [Theory]
+    [InlineData("east:Patient/dup", "", "pins matches [east:Patient/dup]")]
+    [InlineData("east:Patient/tok-pat-east,stage:Patient/tok-pat-east", "", "pins matches [east:Patient/tok-pat-east, stage:Patient/tok-pat-east]")]
+    [InlineData("east:Patient/tok-pat-east", "east:Patient/tok-pat-east>east:Observation/tok-e-1", "edges [east:Patient/tok-pat-east -> east:Observation/tok-e-1]")]
+    public void Case_WithAPinTheResolverDisagreesWith_IsRefused(string matches, string edges, string fragment)
+    {
+        ArgumentException refused = Should.Throw<ArgumentException>(() => new TopologyCase(
+            "wrong",
+            Host.Public,
+            "Patient?_id=tok-pat-east",
+            TopologyFixtures.Detached,
+            new ExpectedAnswer(
+                [.. matches.Split(',').Select(ResourceKey.Parse)],
+                [.. edges.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(edge => edge.Split('>')).Select(pair => new IncludeEdge(ResourceKey.Parse(pair[0]), ResourceKey.Parse(pair[1])))]),
+            [],
+            null));
+
+        refused.Message.ShouldContain(fragment, Case.Sensitive);
+        refused.Message.ShouldContain("the resolver answers [east:Patient/tok-pat-east]", Case.Sensitive);
+    }
+
+    [Theory]
+    [InlineData("Patient?_id=tok-pat-east&_summary=data")]
+    [InlineData("Patient?_id=tok-pat-east&_summary=true")]
+    [InlineData("Patient?_id=tok-pat-east&_sort=family")]
+    public void Case_OutsideTheGrammar_IsRefused(string query)
+    {
+        Should.Throw<ArgumentException>(() => new TopologyCase(
+            "outside", Host.Public, query, TopologyFixtures.Detached, new ExpectedAnswer([ResourceKey.Parse("east:Patient/tok-pat-east")], []), [], null));
+    }
+}
