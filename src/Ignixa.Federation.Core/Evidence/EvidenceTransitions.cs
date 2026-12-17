@@ -1,0 +1,52 @@
+namespace Ignixa.Federation.Core.Evidence;
+
+/// <summary>
+/// The closed set of transition names an <see cref="EvidenceRecord"/> may carry, per <see cref="EvidenceStream"/>.
+/// </summary>
+/// <remarks>
+/// Names are case-sensitive and written to the canonical body as is. A transition is identified by name, never by its
+/// sequence number alone.
+/// </remarks>
+public static class EvidenceTransitions
+{
+    /// <summary>Placement: an assignment was made, at sequence 1 in A2.</summary>
+    public const string Assigned = "Assigned";
+
+    /// <summary>Placement: an identity was reserved (sequence 1).</summary>
+    public const string Reserved = "Reserved";
+
+    /// <summary>Placement: a reserved identity was committed (sequence 2).</summary>
+    public const string Committed = "Committed";
+
+    /// <summary>Placement: an identity was retired (sequence 3).</summary>
+    public const string Retired = "Retired";
+
+    /// <summary>Ledger: the key was claimed (sequence 1).</summary>
+    public const string Claimed = "Claimed";
+
+    /// <summary>Ledger: the single send was durably authorised (sequence 2).</summary>
+    public const string Dispatched = "Dispatched";
+
+    /// <summary>Ledger: the outcome was recorded (sequence 3).</summary>
+    public const string Completed = "Completed";
+
+    /// <summary>Ledger: the outcome after a possible send is unknown (sequence 3).</summary>
+    public const string Unknown = "Unknown";
+
+    /// <summary>
+    /// Ledger: a proven resolution of <see cref="Unknown"/>. It appends at sequence 4 and never overwrites the
+    /// <see cref="Unknown"/> link.
+    /// </summary>
+    public const string Resolved = "Resolved";
+
+    /// <summary>Determines whether <paramref name="transition"/> is a known transition of <paramref name="stream"/>.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="transition">The transition name, compared ordinally.</param>
+    /// <returns><see langword="true"/> when the transition belongs to the stream.</returns>
+    public static bool IsKnown(EvidenceStream stream, string? transition) => stream switch
+    {
+        EvidenceStream.Placement => transition is Assigned or Reserved or Committed or Retired,
+        EvidenceStream.Ledger => transition is Claimed or Dispatched or Completed or Unknown or Resolved,
+        _ => false,
+    };
+}
