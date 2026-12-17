@@ -13,6 +13,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// picks the first match.
 /// </para>
 /// <para>
+/// An exact identity row is trusted only once it agrees with its own stored key's assignment: one assignment, on a
+/// registered shard, naming the row's shard and epoch. Every row a decision reads (the replace or delete identity, and
+/// a create's requested and owner destinations) is checked this way before its state, its key or its occupancy can
+/// produce a request conflict, so inconsistent persisted rows fail closed (503) and never surface as 409 or 410.
+/// </para>
+/// <para>
 /// Thread-safe: the router holds only the immutable registry and policy.
 /// </para>
 /// </remarks>
@@ -72,16 +78,70 @@ public sealed class ShardRouter : IShardRouter
     private static List<Assignment> AssignmentsFor(PlacementKey key, RoutingSnapshot snapshot) =>
         snapshot.Assignments.Where(assignment => assignment.PlacementKey == key).ToList();
 
-    /// <summary>Refuses a create whose exact destination identity is already held, live or retired.</summary>
-    private static Reject? DestinationConflict(QualifiedIdentity destination, RoutingSnapshot snapshot)
+    /// <summary>
+    /// Why the rows at an exact create destination cannot be trusted (503): they are duplicated, or the one row there
+    /// disagrees with its own key's assignment. <see langword="null"/> when the destination is free or its row is trusted.
+    /// </summary>
+    private Reject? UntrustedDestination(QualifiedIdentity destination, RoutingSnapshot snapshot)
     {
         List<IdentityRecord> rows = RowsFor(destination, snapshot);
         return rows.Count switch
         {
             0 => null,
             > 1 => Rejected(PlacementRejectReason.AmbiguousIdentity),
-            _ => Rejected(rows[0].State == IdentityState.Retired ? PlacementRejectReason.Retired : PlacementRejectReason.Occupied),
+            _ => RouteOf(rows[0], snapshot) as Reject,
         };
+    }
+
+    /// <summary>
+    /// Refuses a create whose exact destination identity is already held, live or retired. An untrusted destination
+    /// fails closed first, so a held row only yields <see cref="PlacementRejectReason.Occupied"/> or
+    /// <see cref="PlacementRejectReason.Retired"/> once it agrees with its own key's assignment.
+    /// </summary>
+    private Reject? DestinationConflict(QualifiedIdentity destination, RoutingSnapshot snapshot)
+    {
+        if (UntrustedDestination(destination, snapshot) is { } untrusted)
+        {
+            return untrusted;
+        }
+
+        IdentityRecord? held = RowsFor(destination, snapshot).SingleOrDefault();
+        return held is null
+            ? null
+            : Rejected(held.State == IdentityState.Retired ? PlacementRejectReason.Retired : PlacementRejectReason.Occupied);
+    }
+
+    /// <summary>
+    /// The <see cref="Target"/> an exact identity row's own stored key assigns it, or why the row cannot be trusted:
+    /// its key has no single assignment on a registered shard, or that assignment names another shard or epoch.
+    /// </summary>
+    /// <remarks>
+    /// Every reason returned here is persisted inconsistency (503). Callers check a row with this before its state, its
+    /// key or its occupancy can produce a request conflict, so inconsistent rows never surface as 409.
+    /// </remarks>
+    private PlacementDecision RouteOf(IdentityRecord row, RoutingSnapshot snapshot)
+    {
+        List<Assignment> assignments = AssignmentsFor(row.PlacementKey, snapshot);
+        if (assignments.Count != 1)
+        {
+            return Rejected(assignments.Count == 0 ? PlacementRejectReason.MissingAssignment : PlacementRejectReason.AmbiguousAssignment);
+        }
+
+        Assignment assignment = assignments[0];
+        if (!IsKnown(assignment.ShardAlias))
+        {
+            return Rejected(PlacementRejectReason.UnknownShard);
+        }
+
+        // The row says the identity lives on one shard; its key's assignment says another. Fail closed, never redirect.
+        if (assignment.ShardAlias != row.Identity.ShardAlias)
+        {
+            return Rejected(PlacementRejectReason.AssignmentShardDrift);
+        }
+
+        return row.PlacementEpoch != assignment.PlacementEpoch
+            ? Rejected(PlacementRejectReason.EpochMismatch)
+            : new Target(assignment.ShardAlias, snapshot.Generation, assignment.PlacementEpoch);
     }
 
     private bool IsKnown(ShardAlias alias) => _registry.TryGetByAlias(alias, out _);
@@ -99,7 +159,14 @@ public sealed class ShardRouter : IShardRouter
             return Rejected(rows.Count == 0 ? PlacementRejectReason.MissingIdentity : PlacementRejectReason.AmbiguousIdentity);
         }
 
+        // Trust the row before its state or key can produce a request conflict.
         IdentityRecord row = rows[0];
+        PlacementDecision route = RouteOf(row, snapshot);
+        if (route is Reject)
+        {
+            return route;
+        }
+
         switch (row.State)
         {
             case IdentityState.Reserved:
@@ -108,40 +175,23 @@ public sealed class ShardRouter : IShardRouter
                 return Rejected(PlacementRejectReason.Retired);
         }
 
-        // Compare the replace key before looking up any assignment, so a changed key never consults a new mapping.
-        if (replacementKey is not null && replacementKey != row.PlacementKey)
-        {
-            return Rejected(PlacementRejectReason.KeyChanged);
-        }
-
-        List<Assignment> assignments = AssignmentsFor(row.PlacementKey, snapshot);
-        if (assignments.Count != 1)
-        {
-            return Rejected(assignments.Count == 0 ? PlacementRejectReason.MissingAssignment : PlacementRejectReason.AmbiguousAssignment);
-        }
-
-        Assignment assignment = assignments[0];
-        if (!IsKnown(assignment.ShardAlias))
-        {
-            return Rejected(PlacementRejectReason.UnknownShard);
-        }
-
-        // The row says the identity lives on one shard; its key's assignment says another. Fail closed, never redirect.
-        if (assignment.ShardAlias != identity.ShardAlias)
-        {
-            return Rejected(PlacementRejectReason.AssignmentShardDrift);
-        }
-
-        return row.PlacementEpoch != assignment.PlacementEpoch
-            ? Rejected(PlacementRejectReason.EpochMismatch)
-            : new Target(assignment.ShardAlias, snapshot.Generation, assignment.PlacementEpoch);
+        // Only the stored key's assignment is consulted; a changed key never reaches a new mapping.
+        return replacementKey is not null && replacementKey != row.PlacementKey
+            ? Rejected(PlacementRejectReason.KeyChanged)
+            : route;
     }
 
     private PlacementDecision ResolveCreate(CreatePlacement create, RoutingSnapshot snapshot)
     {
-        if (create.RequestedShard is { } requested && !IsKnown(requested))
+        QualifiedIdentity? requested = null;
+        if (create.RequestedShard is { } shard)
         {
-            return Rejected(PlacementRejectReason.UnknownShard);
+            if (!IsKnown(shard))
+            {
+                return Rejected(PlacementRejectReason.UnknownShard);
+            }
+
+            requested = new QualifiedIdentity(shard, create.Type, create.Id);
         }
 
         List<Assignment> assignments = AssignmentsFor(create.Key, snapshot);
@@ -150,12 +200,16 @@ public sealed class ShardRouter : IShardRouter
             return Rejected(PlacementRejectReason.AmbiguousAssignment);
         }
 
+        // Judge a row already at the requested destination first, so its inconsistency is never masked by a 409.
+        if (requested is not null && UntrustedDestination(requested, snapshot) is { } untrusted)
+        {
+            return untrusted;
+        }
+
         if (assignments.Count == 0)
         {
             // A new key: refuse a held destination now; otherwise admission must claim before anything is sent.
-            return (create.RequestedShard is { } shard
-                    ? DestinationConflict(new QualifiedIdentity(shard, create.Type, create.Id), snapshot)
-                    : null)
+            return (requested is null ? null : DestinationConflict(requested, snapshot))
                 ?? Rejected(PlacementRejectReason.Unassigned);
         }
 
@@ -165,7 +219,7 @@ public sealed class ShardRouter : IShardRouter
             return Rejected(PlacementRejectReason.UnknownShard);
         }
 
-        if (create.RequestedShard is not null && create.RequestedShard != assignment.ShardAlias)
+        if (requested is not null && requested.ShardAlias != assignment.ShardAlias)
         {
             return Rejected(PlacementRejectReason.ShardMismatch);
         }

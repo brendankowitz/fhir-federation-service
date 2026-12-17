@@ -64,8 +64,9 @@ public interface IPlacementCatalog
     /// create with no requested shard names no destination itself, so this owner-resolved lookup is mandatory: without
     /// it an occupied or retired destination would look absent and resolve to a false <see cref="Target"/>. When a
     /// shard is requested, the catalog also reads <c>(requested alias, type, id)</c>, whether or not the key has an
-    /// assignment. The same rules apply to the re-read after <see cref="ClaimAsync"/>, which resolves the winning
-    /// owner.
+    /// assignment. For every destination row read, the catalog also reads every assignment of that row's stored key,
+    /// which can differ from the input key, so the router can check the row before reporting it as a conflict. The
+    /// same rules apply to the re-read after <see cref="ClaimAsync"/>, which resolves the winning owner.
     /// </description></item>
     /// <item><description>
     /// <see cref="ReplacePlacement"/> and <see cref="DeletePlacement"/>: every row of the exact input identity, and
@@ -130,7 +131,9 @@ public interface IPlacementCatalog
     /// <exception cref="PlacementUnavailableException">
     /// The key has no assignment. Admission reserves only after resolving a <see cref="Target"/> from that assignment,
     /// so its absence here means the directory is inconsistent with the caller's read, not an expected conflict. The
-    /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned.
+    /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned. Likewise, a row already
+    /// held at <paramref name="identity"/> that disagrees with its own stored key's assignment is inconsistent data,
+    /// never an <see cref="PlacementRejectReason.Occupied"/> or <see cref="PlacementRejectReason.Retired"/> conflict.
     /// </exception>
     Task<IdentityRecord> ReserveIdentityAsync(
         QualifiedIdentity identity,

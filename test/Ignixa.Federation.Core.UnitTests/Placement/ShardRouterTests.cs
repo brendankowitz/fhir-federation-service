@@ -252,6 +252,43 @@ public sealed class ShardRouterTests
         Resolve(replace, Snapshot(replace, assignedElsewhere, identities)).ShouldBe(new Reject(PlacementRejectReason.AssignmentShardDrift));
     }
 
+    public static TheoryData<IdentityState, Assignment[], PlacementRejectReason> UntrustedRowsBehindARequestConflict => new()
+    {
+        // Without the row check first, a reserved row would be Occupied (409) and a retired one Retired (410).
+        { IdentityState.Reserved, [Assigned(PatientKey, West)], PlacementRejectReason.AssignmentShardDrift },
+        { IdentityState.Reserved, [], PlacementRejectReason.MissingAssignment },
+        { IdentityState.Reserved, [Assigned(PatientKey, East), Assigned(PatientKey, West)], PlacementRejectReason.AmbiguousAssignment },
+        { IdentityState.Reserved, [Assigned(PatientKey, East, epoch: 2)], PlacementRejectReason.EpochMismatch },
+        { IdentityState.Retired, [Assigned(PatientKey, West)], PlacementRejectReason.AssignmentShardDrift },
+    };
+
+    [Theory]
+    [MemberData(nameof(UntrustedRowsBehindARequestConflict))]
+    public void ReplaceOrDelete_OfARowThatDisagreesWithItsAssignment_FailsClosedBeforeItsState(
+        IdentityState state,
+        Assignment[] assignments,
+        PlacementRejectReason reason)
+    {
+        IdentityRecord row = new(PatientOnEast, PatientKey, 1, state, Owner);
+        var delete = new DeletePlacement(PatientOnEast);
+        var replace = new ReplacePlacement(PatientOnEast, PatientKey);
+
+        Resolve(delete, Snapshot(delete, assignments, [row])).ShouldBe(new Reject(reason));
+        Resolve(replace, Snapshot(replace, assignments, [row])).ShouldBe(new Reject(reason));
+    }
+
+    [Fact]
+    public void Replace_WithAChangedKeyOnADriftedRow_IsAssignmentShardDrift_NotKeyChanged()
+    {
+        var input = new ReplacePlacement(PatientOnEast, OtherPatientKey);
+        RoutingSnapshot snapshot = Snapshot(
+            input,
+            [Assigned(PatientKey, West), Assigned(OtherPatientKey, East)],
+            [Committed(PatientOnEast, PatientKey)]);
+
+        Resolve(input, snapshot).ShouldBe(new Reject(PlacementRejectReason.AssignmentShardDrift));
+    }
+
     [Fact]
     public void IdentityEpochOtherThanItsAssignment_IsEpochMismatch()
     {
@@ -287,10 +324,32 @@ public sealed class ShardRouterTests
     [InlineData(IdentityState.Retired, PlacementRejectReason.Retired)]
     public void Create_RequestedOnAnOccupiedShardWithoutAnAssignment_IsRejected(IdentityState state, PlacementRejectReason reason)
     {
+        // The held row's own key is assigned to its shard, so the row is trusted and the conflict is the request's.
         var input = new CreatePlacement(Patient, A1, PatientKey, East);
+        RoutingSnapshot snapshot = Snapshot(
+            input,
+            [Assigned(OtherPatientKey, East)],
+            [new IdentityRecord(PatientOnEast, OtherPatientKey, 1, state, Owner)]);
 
-        Resolve(input, Snapshot(input, identities: [new IdentityRecord(PatientOnEast, OtherPatientKey, 1, state, Owner)]))
-            .ShouldBe(new Reject(reason));
+        Resolve(input, snapshot).ShouldBe(new Reject(reason));
+    }
+
+    public static TheoryData<Assignment[], PlacementRejectReason> UntrustedRequestedRows => new()
+    {
+        { [Assigned(OtherPatientKey, West)], PlacementRejectReason.AssignmentShardDrift },
+        { [], PlacementRejectReason.MissingAssignment },
+    };
+
+    [Theory]
+    [MemberData(nameof(UntrustedRequestedRows))]
+    public void Create_RequestedOntoARowThatDisagreesWithItsAssignment_FailsClosed_NotOccupied(
+        Assignment[] assignments,
+        PlacementRejectReason reason)
+    {
+        var input = new CreatePlacement(Patient, A1, PatientKey, East);
+        RoutingSnapshot snapshot = Snapshot(input, assignments, [new IdentityRecord(PatientOnEast, OtherPatientKey, 1, IdentityState.Reserved, Owner)]);
+
+        Resolve(input, snapshot).ShouldBe(new Reject(reason));
     }
 
     [Fact]
@@ -316,6 +375,31 @@ public sealed class ShardRouterTests
         var input = new CreatePlacement(Organization, O1, EastPartition, East);
 
         Resolve(input, Snapshot(input, [Assigned(EastPartition, West)])).ShouldBe(new Reject(PlacementRejectReason.ShardMismatch));
+    }
+
+    [Fact]
+    public void Create_RequestedOntoAConsistentRowOnANonOwner_IsShardMismatch()
+    {
+        var input = new CreatePlacement(Organization, O1, EastPartition, East);
+        RoutingSnapshot snapshot = Snapshot(
+            input,
+            [Assigned(EastPartition, West), Assigned(WestPartition, East)],
+            [Committed(OrganizationOnEast, WestPartition)]);
+
+        Resolve(input, snapshot).ShouldBe(new Reject(PlacementRejectReason.ShardMismatch));
+    }
+
+    [Fact]
+    public void Create_RequestedOntoADriftedRowOnANonOwner_IsAssignmentShardDrift_NotShardMismatch()
+    {
+        // The requested row's own key is assigned to West, not East: the persisted rows disagree before the request does.
+        var input = new CreatePlacement(Organization, O1, EastPartition, East);
+        RoutingSnapshot snapshot = Snapshot(
+            input,
+            [Assigned(EastPartition, West), Assigned(WestPartition, West)],
+            [Committed(OrganizationOnEast, WestPartition)]);
+
+        Resolve(input, snapshot).ShouldBe(new Reject(PlacementRejectReason.AssignmentShardDrift));
     }
 
     [Fact]
@@ -354,6 +438,28 @@ public sealed class ShardRouterTests
         RoutingSnapshot snapshot = Snapshot(input, [Assigned(EastPartition, East)], [new IdentityRecord(OrganizationOnEast, EastPartition, 1, state, Owner)]);
 
         Resolve(input, snapshot).ShouldBe(new Reject(reason));
+    }
+
+    public static TheoryData<Assignment[], PlacementRejectReason> UntrustedOwnerDestinationRows => new()
+    {
+        // The owner's destination row is stored under WestPartition, whose assignment does not put it on East.
+        { [Assigned(EastPartition, East), Assigned(WestPartition, West)], PlacementRejectReason.AssignmentShardDrift },
+        { [Assigned(EastPartition, East)], PlacementRejectReason.MissingAssignment },
+        { [Assigned(EastPartition, East), Assigned(WestPartition, East, epoch: 2)], PlacementRejectReason.EpochMismatch },
+    };
+
+    [Theory]
+    [MemberData(nameof(UntrustedOwnerDestinationRows))]
+    public void Create_OntoAnOwnerDestinationRowThatDisagreesWithItsAssignment_FailsClosed_NotOccupied(
+        Assignment[] assignments,
+        PlacementRejectReason reason)
+    {
+        var routed = new CreatePlacement(Organization, O1, EastPartition, RequestedShard: null);
+        var qualified = new CreatePlacement(Organization, O1, EastPartition, East);
+        IdentityRecord[] identities = [Committed(OrganizationOnEast, WestPartition)];
+
+        Resolve(routed, Snapshot(routed, assignments, identities)).ShouldBe(new Reject(reason));
+        Resolve(qualified, Snapshot(qualified, assignments, identities)).ShouldBe(new Reject(reason));
     }
 
     [Fact]

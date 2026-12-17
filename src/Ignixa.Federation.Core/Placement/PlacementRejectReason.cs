@@ -3,7 +3,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// <summary>Why <see cref="IShardRouter.Resolve"/> refused to produce a <see cref="Target"/>.</summary>
 /// <remarks>
 /// Values are persisted in diagnostics and mapped to HTTP status by the host; never reorder or reuse them. Only
-/// <see cref="Unassigned"/> is a normal outcome: it sends a create to admission, never to a caller.
+/// <see cref="Unassigned"/> is a normal outcome: it sends a create to admission, never to a caller. The request
+/// conflicts <see cref="Occupied"/>, <see cref="Retired"/>, <see cref="KeyChanged"/> and <see cref="ShardMismatch"/> are
+/// reported only after every identity row the decision reads agrees with its own key's assignment; a row that does not
+/// yields a persisted-data reason instead.
 /// </remarks>
 public enum PlacementRejectReason
 {
@@ -38,7 +41,8 @@ public enum PlacementRejectReason
     Unassigned = 9,
 
     /// <summary>
-    /// An existing identity's placement key has no assignment. A router reason only: the catalog reports a missing
+    /// An identity row's stored placement key has no assignment, whether the row is the one a replace or delete names
+    /// or one already held at a create's destination. A router reason only: the catalog reports a missing
     /// assignment during a reservation as <see cref="PlacementUnavailableException"/>, not as a conflict.
     /// </summary>
     MissingAssignment = 10,
@@ -46,7 +50,7 @@ public enum PlacementRejectReason
     /// <summary>The snapshot holds more than one assignment for one placement key.</summary>
     AmbiguousAssignment = 11,
 
-    /// <summary>The identity's placement epoch differs from its assignment's.</summary>
+    /// <summary>An identity row's placement epoch differs from its stored key's assignment's.</summary>
     EpochMismatch = 12,
 
     /// <summary>
@@ -56,7 +60,8 @@ public enum PlacementRejectReason
     ShardMismatch = 13,
 
     /// <summary>
-    /// An existing identity row is on a shard other than the one its key is assigned to. The persisted rows disagree,
+    /// An identity row, whether the one a replace or delete names or one already held at a create's destination, is on a
+    /// shard other than the one its stored key is assigned to. The persisted rows disagree,
     /// so the write fails closed (503) and is never redirected. Inconsistent persisted rows never map to 409, whatever
     /// the HTTP verb.
     /// </summary>
