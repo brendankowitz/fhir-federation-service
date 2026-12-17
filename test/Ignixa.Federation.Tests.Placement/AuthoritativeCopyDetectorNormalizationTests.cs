@@ -117,7 +117,9 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
 
     /// <summary>
     /// The owner's true instant in forms a FHIR instant does not take. The zoneless ones are written in this machine's
-    /// zone, so a parser that reads a missing zone as local time would accept every one of them on any machine.
+    /// zone, so a parser that reads a missing zone as local time would accept every one of them on any machine. The rest
+    /// break the lexical shape: a point with no digit after it, an offset that is not <c>±hh:mm</c>, or a fraction finer
+    /// than a tick, which no stored instant can equal without rounding.
     /// </summary>
     public static TheoryData<string> NonInstants
     {
@@ -131,6 +133,14 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
                 local.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture),
                 "2026-12-01 00:00:00Z",
                 "2026-12-01T00:00Z",
+                "2026-12-01T00:00:00.Z",
+                "2026-12-01T00:00:00+0:00",
+                "2026-12-01T00:00:00+0000",
+                "2026-12-01T00:00:00+00",
+                "2026-12-01T00:00:00z",
+                "2026-12-01T00:00:00.00000001Z",
+                "2026-12-01T00:00:00.000000005+00:00",
+                "2026-12-01T00:00:00Z\n",
             ];
         }
     }
@@ -156,14 +166,27 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
     public void EscapedSurrogatePairInAnIgnoredPropertyName_IsAccepted() =>
         Judge(Spliced(1, "\"type\":\"searchset\"", "\"type\":\"searchset\",\"\\uD83D\\uDE00\":1")).ShouldBeEmpty();
 
-    // The corrected twins of the non-instant rows: the same instant with its zone, as Z or any numeric offset.
+    // The corrected twins of the non-instant rows: the same instant with its zone, as Z or any numeric offset, and with
+    // any number of insignificant trailing fractional zeros, even past a tick's precision.
     [Theory]
     [InlineData("2026-12-01T00:00:00Z")]
+    [InlineData("2026-12-01T00:00:00.0Z")]
+    [InlineData("2026-12-01T00:00:00.00000000Z")]
+    [InlineData("2026-12-01T00:00:00.000000000000-00:00")]
     [InlineData("2026-12-01T00:00:00.000+00:00")]
     [InlineData("2026-12-01T13:00:00.000+13:00")]
     [InlineData("2026-11-30T19:00:00-05:00")]
     public void InstantWithItsZone_IsAccepted(string instant) =>
         Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)])).ShouldBeEmpty();
+
+    // A well-formed instant one tick either side of the owner's is another instant, so the fraction is read, not dropped.
+    [Theory]
+    [InlineData("2026-12-01T00:00:00.0000001Z")]
+    [InlineData("2026-11-30T23:59:59.9999999Z")]
+    [InlineData("2026-12-01T00:00:00.00000010+00:00")]
+    public void NeighbouringInstant_IsALastUpdatedDrift(string instant) =>
+        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)]))
+            .ShouldBe([Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]);
 
     [Theory]
     [MemberData(nameof(NonInstants))]

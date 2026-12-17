@@ -187,16 +187,6 @@ internal static class AuthoritativeCopyDetector
     /// <summary>Normalizes the pages of one walk, collecting every malformation instead of stopping at the first.</summary>
     private sealed class Walk(PlacementCase @case, string gatewayRoot)
     {
-        // A FHIR instant: seconds, an optional fraction, and a zone that is Z or a numeric offset. Every form names its
-        // zone, so AssumeUniversal only reads the literal Z as UTC; a zoneless value matches no form and is refused.
-        private static readonly string[] InstantForms =
-        [
-            "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
-            "yyyy-MM-dd'T'HH:mm:sszzz",
-            "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz",
-        ];
-
         // Throws rather than substituting U+FFFD, so a raw lone surrogate in a page body is caught, not laundered.
         private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -415,7 +405,7 @@ internal static class AuthoritativeCopyDetector
             JsonObject? meta = metaNode as JsonObject;
             string? drift =
                 Text(meta?["versionId"]) != copy.VersionId ? "versionId"
-                : !(DateTimeOffset.TryParseExact(Text(meta?["lastUpdated"]), InstantForms, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset instant) && instant == copy.LastUpdated) ? "lastUpdated"
+                : !(FhirInstant.TryParse(Text(meta?["lastUpdated"]), out DateTimeOffset instant) && instant == copy.LastUpdated) ? "lastUpdated"
                 : ResourceMarker.Of(resource) != _snapshot.Marker(copy) ? "marker"
                 : null;
             if (drift is not null)
