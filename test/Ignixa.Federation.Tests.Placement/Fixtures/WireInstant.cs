@@ -8,7 +8,7 @@ namespace Ignixa.Federation.Tests.Placement.Fixtures;
 /// <c>±hh:mm</c>. A zoneless value is refused rather than read in the machine's zone, so the result is the same on
 /// every machine.
 /// </summary>
-internal static partial class FhirInstant
+internal static partial class WireInstant
 {
     private const int TickDigits = 7;
 

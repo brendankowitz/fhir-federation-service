@@ -405,7 +405,7 @@ internal static class AuthoritativeCopyDetector
             JsonObject? meta = metaNode as JsonObject;
             string? drift =
                 Text(meta?["versionId"]) != copy.VersionId ? "versionId"
-                : !(FhirInstant.TryParse(Text(meta?["lastUpdated"]), out DateTimeOffset instant) && instant == copy.LastUpdated) ? "lastUpdated"
+                : !(WireInstant.TryParse(Text(meta?["lastUpdated"]), out DateTimeOffset instant) && instant == copy.LastUpdated) ? "lastUpdated"
                 : ResourceMarker.Of(resource) != _snapshot.Marker(copy) ? "marker"
                 : null;
             if (drift is not null)
