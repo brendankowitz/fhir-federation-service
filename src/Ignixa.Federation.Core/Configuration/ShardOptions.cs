@@ -24,6 +24,13 @@ public sealed class ShardOptions
     /// <summary>Gets or sets the federation's credential for this shard (design spec §10.2). Required.</summary>
     public AuthOptions? Auth { get; set; }
 
+    /// <summary>
+    /// Gets or sets the federation's separate mutation credential for this shard (vNext V1), or <see langword="null"/> when
+    /// the shard accepts no writes. Same shape as <see cref="Auth"/>, and never the same principal (a different audience or
+    /// secret reference is not a different identity). Read and validated only when writes are enabled; reads never use it.
+    /// </summary>
+    public AuthOptions? WriteAuth { get; set; }
+
     /// <summary>Gets the other https base forms the shard is known by, such as a custom domain (design spec §4.2, §10.2).</summary>
     public IList<string> LinkBaseAliases { get; } = new List<string>();
 }

@@ -19,7 +19,13 @@ namespace Ignixa.Federation.Api.Search;
 /// so an extra constrained endpoint would turn the <c>405</c> or <c>404</c> of an unrelated path into something else.
 /// </para>
 /// <para>
-/// The <c>Allow</c> header of a <c>405</c> names the methods that FHIR path serves.
+/// The <c>Allow</c> header of a <c>405</c> names the methods that FHIR path serves. With
+/// <see cref="SearchHostSettings.WritesEnabled"/> (vNext V1) the owner-qualified create, update and delete are let through
+/// to their routes, and the other write methods on those paths name them: <c>GET, POST</c> on
+/// <c>shards/{alias}/[type]</c>, <c>GET, PUT, DELETE</c> on <c>shards/{alias}/[type]/[id]</c>. The alias is still never
+/// looked up here, so this names what the path shape serves; a shard without a write credential refuses with
+/// <c>Allow: GET</c> only after authentication, so an anonymous caller cannot learn which owners accept writes.
+/// Unqualified writes stay refused: they cannot name an owner.
 /// </para>
 /// </remarks>
 internal static partial class UnsupportedInteractions
@@ -29,15 +35,17 @@ internal static partial class UnsupportedInteractions
     private const string OperationRefused = "Operations are not supported by this host.";
     private const string BundleRefused = "Batch and transaction are not supported by this host.";
     private const string WriteRefused = "This host is read-only: it does not create, update or delete resources.";
+    private const string MethodRefused = "This method is not supported on this path; writes are owner-qualified, at /shards/{alias}.";
 
     /// <summary>Starts answering the refused interactions ahead of routing, authentication and every other middleware.</summary>
     /// <param name="app">The built application.</param>
     /// <returns>The same application.</returns>
     public static WebApplication UseUnsupportedInteractions(this WebApplication app)
     {
+        bool writes = app.Services.GetService<SearchHostSettings>()?.WritesEnabled == true;
         app.Use(async (http, next) =>
         {
-            if (Refuse(http) is { } refusal)
+            if (Refuse(http, writes) is { } refusal)
             {
                 await refusal.ExecuteAsync(http);
             }
@@ -53,7 +61,7 @@ internal static partial class UnsupportedInteractions
     [GeneratedRegex("^\\$[A-Za-z][A-Za-z0-9-]*$", RegexOptions.CultureInvariant)]
     private static partial Regex OperationName();
 
-    private static IResult? Refuse(HttpContext http)
+    private static IResult? Refuse(HttpContext http, bool writes)
     {
         // The health routes match their path case-insensitively, whatever follows, so a spelling like /Health/live, which is
         // also a lexically valid type and id, belongs to them and is never read as a write or a read of a resource.
@@ -75,6 +83,7 @@ internal static partial class UnsupportedInteractions
         bool post = HttpMethods.IsPost(method);
         bool write = post || HttpMethods.IsPut(method) || HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method);
         bool operation = get || post;
+        bool qualifiedWrites = writes && qualified;
 
         switch (path.Length)
         {
@@ -114,7 +123,12 @@ internal static partial class UnsupportedInteractions
                     return NotImplemented(SearchRefused);
                 }
 
-                return write && (IsType(single) || (!qualified && Is(single, "metadata"))) ? MethodNotAllowed(http, "GET") : null;
+                if (qualifiedWrites && write && IsType(single))
+                {
+                    return post ? null : MethodNotAllowed(http, "GET, POST", writes);
+                }
+
+                return write && (IsType(single) || (!qualified && Is(single, "metadata"))) ? MethodNotAllowed(http, "GET", writes) : null;
             case 2 when IsType(path[0]):
                 string second = path[1];
                 if (Is(second, "_history"))
@@ -135,10 +149,15 @@ internal static partial class UnsupportedInteractions
                         return qualified ? NotImplemented(SearchRefused) : null;
                     }
 
-                    return write ? MethodNotAllowed(http, "POST") : null;
+                    return write ? MethodNotAllowed(http, "POST", writes) : null;
                 }
 
-                return write && ResourceId.TryParse(second, out _) ? MethodNotAllowed(http, "GET") : null;
+                if (qualifiedWrites && write && ResourceId.TryParse(second, out _))
+                {
+                    return HttpMethods.IsPut(method) || HttpMethods.IsDelete(method) ? null : MethodNotAllowed(http, "GET, PUT, DELETE", writes);
+                }
+
+                return write && ResourceId.TryParse(second, out _) ? MethodNotAllowed(http, "GET", writes) : null;
             case 3 when IsType(path[0]) && ResourceId.TryParse(path[1], out _):
                 if (Is(path[2], "_history"))
                 {
@@ -182,9 +201,9 @@ internal static partial class UnsupportedInteractions
     private static IResult NotImplemented(string diagnostics) =>
         SearchOutcome.NotSupported(StatusCodes.Status501NotImplemented, diagnostics);
 
-    private static IResult MethodNotAllowed(HttpContext http, string allow)
+    private static IResult MethodNotAllowed(HttpContext http, string allow, bool writes)
     {
         http.Response.Headers.Allow = allow;
-        return SearchOutcome.NotSupported(StatusCodes.Status405MethodNotAllowed, WriteRefused);
+        return SearchOutcome.NotSupported(StatusCodes.Status405MethodNotAllowed, writes ? MethodRefused : WriteRefused);
     }
 }

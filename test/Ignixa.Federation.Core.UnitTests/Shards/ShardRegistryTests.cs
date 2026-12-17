@@ -37,6 +37,186 @@ public sealed class ShardRegistryTests
         shard.Ordinal.ShouldBe(0);
     }
 
+    /// <summary>
+    /// Core is a package: the factories shipped before vNext keep their exact signatures, parameter names included, so a
+    /// precompiled consumer binds and a named-argument caller compiles. They build with writes disabled.
+    /// </summary>
+    [Fact]
+    public void TheShippedFactorySignatures_AreUnchanged()
+    {
+        Type[] tryCreate =
+        [
+            typeof(IEnumerable<ShardOptions>), typeof(IEnumerable<BackendProfile>),
+            typeof(ShardRegistry).MakeByRefType(), typeof(IReadOnlyList<string>).MakeByRefType(),
+        ];
+        System.Reflection.MethodInfo? shippedTryCreate = typeof(ShardRegistry).GetMethod(nameof(ShardRegistry.TryCreate), tryCreate);
+        System.Reflection.MethodInfo? shippedCreate = typeof(ShardRegistry).GetMethod(
+            nameof(ShardRegistry.Create), [typeof(IEnumerable<ShardOptions>), typeof(IEnumerable<BackendProfile>)]);
+
+        shippedTryCreate.ShouldNotBeNull().ReturnType.ShouldBe(typeof(bool));
+        shippedTryCreate.GetParameters().Select(p => p.Name).ShouldBe(["shards", "profiles", "registry", "errors"]);
+        shippedCreate.ShouldNotBeNull().ReturnType.ShouldBe(typeof(ShardRegistry));
+        shippedCreate.GetParameters().Select(p => p.Name).ShouldBe(["shards", "profiles"]);
+        typeof(ShardRegistry).GetMethods().Where(m => m.Name is nameof(ShardRegistry.TryCreate) or nameof(ShardRegistry.Create))
+            .SelectMany(m => m.GetParameters()).ShouldNotContain(p => p.IsOptional, "an optional parameter would make the overloads ambiguous");
+    }
+
+    /// <summary>
+    /// The startup check of one write-credential pair needs no profile and builds no registry, and names the shard by the
+    /// configured index it is given, sparse or zero-padded, never a list position.
+    /// </summary>
+    [Fact]
+    public void ValidateWriteAuth_ChecksOnePairFromConfigurationAlone_AtItsConfiguredIndex()
+    {
+        ShardOptions noWrites = East();
+        noWrites.Profile = "not-a-supplied-profile";
+        ShardOptions separate = West();
+        separate.WriteAuth = Auth("ManagedIdentity", "writer-mi", null, "https://fhir.example", "unused");
+        ShardOptions same = East();
+        same.WriteAuth = Auth("ManagedIdentity", null, null, "https://fhir-write.example", "unused");
+        ShardOptions incomplete = East();
+        incomplete.WriteAuth = new AuthOptions { Type = "ClientCredentials", Resource = "https://fhir.example" };
+
+        ShardRegistry.ValidateWriteAuth(noWrites, "0").ShouldBeEmpty("a profile problem is not a write-credential problem");
+        ShardRegistry.ValidateWriteAuth(separate, "1").ShouldBeEmpty();
+        ShardRegistry.ValidateWriteAuth(same, "5").ShouldBe(["Federation:Shards:5:WriteAuth: must name a different principal from Auth."]);
+        ShardRegistry.ValidateWriteAuth(same, "01").ShouldBe(["Federation:Shards:01:WriteAuth: must name a different principal from Auth."]);
+        ShardRegistry.ValidateWriteAuth(incomplete, "7").ShouldBe([
+            "Federation:Shards:7:WriteAuth:TenantId: is required.",
+            "Federation:Shards:7:WriteAuth:ClientId: is required.",
+            "Federation:Shards:7:WriteAuth:SecretName: is required.",
+        ]);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("east")]
+    [InlineData("-1")]
+    [InlineData(" 1")]
+    [InlineData("1\nFederation:Shards:0:WriteAuth: forged")]
+    [InlineData("\u0661")]
+    public void ValidateWriteAuth_RefusesAnIndexThatIsNotDecimal_WithoutEchoingIt(string index)
+    {
+        ArgumentException failure = Should.Throw<ArgumentException>(() => ShardRegistry.ValidateWriteAuth(East(), index));
+
+        failure.ParamName.ShouldBe("configurationIndex");
+        if (!string.IsNullOrEmpty(index))
+        {
+            failure.Message.ShouldNotContain(index);
+        }
+    }
+
+    [Fact]
+    public void ValidateWriteAuth_RefusesNullArguments()
+    {
+        Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(null!, "0")).ParamName.ShouldBe("shard");
+        Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(East(), null!)).ParamName.ShouldBe("configurationIndex");
+    }
+
+    [Fact]
+    public void WriteAuth_IsAbsentUnlessConfigured()
+    {
+        Create(East()).Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeNull();
+    }
+
+    [Fact]
+    public void WriteAuth_IsParsedLikeAuth_AndDoesNotChangeTheRegistryVersion()
+    {
+        ShardOptions east = East();
+        string version = Create(east).Version;
+        east.WriteAuth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example", ClientId = "writer" };
+
+        ShardRegistry registry = ShardRegistry.Create([east], Profiles, writesEnabled: true);
+
+        ManagedIdentityAuth write = registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeOfType<ManagedIdentityAuth>();
+        write.Resource.ShouldBe("https://fhir.example");
+        write.ClientId.ShouldBe("writer");
+        registry.Version.ShouldBe(version, "rotating or adding a write credential must not invalidate continuations");
+    }
+
+    [Fact]
+    public void WriteAuth_ThatIsTheReadIdentity_IsAnError()
+    {
+        ShardOptions east = East();
+        east.WriteAuth = new AuthOptions { Type = east.Auth!.Type, Resource = east.Auth.Resource, ClientId = east.Auth.ClientId };
+
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
+        errors.ShouldBe(["Federation:Shards:0:WriteAuth: must name a different principal from Auth."]);
+    }
+
+    /// <summary>
+    /// The principal, not the credential record, must differ: a different token audience or secret reference is still the
+    /// same identity. Client ids compare case-insensitively and across types, and the tenant is not consulted, so a tenant
+    /// spelled as a domain and as a GUID cannot disguise the same app.
+    /// </summary>
+    [Theory]
+    [InlineData("ManagedIdentity", null, null, "ManagedIdentity", null, null, "the host's system-assigned identity, another audience")]
+    [InlineData("ManagedIdentity", "reader-mi", null, "ManagedIdentity", "reader-mi", null, "the same user-assigned identity, another audience")]
+    [InlineData("ManagedIdentity", "reader-mi", null, "ManagedIdentity", "READER-MI", null, "client ids are not case-sensitive")]
+    [InlineData("ClientCredentials", "reader-app", "tenant-a", "ClientCredentials", "reader-app", "tenant-a", "the same app, another secret and audience")]
+    [InlineData("ClientCredentials", "reader-app", "tenant-a", "ClientCredentials", "reader-app", "contoso.example", "the same app, its tenant spelled differently")]
+    [InlineData("ManagedIdentity", "shared-id", null, "ClientCredentials", "shared-id", "tenant-a", "one client id is one principal, whatever the type")]
+    public void WriteAuth_NamingTheReadPrincipal_IsAnError(
+        string readType, string? readClient, string? readTenant, string writeType, string? writeClient, string? writeTenant, string because)
+    {
+        ShardOptions east = East();
+        east.Auth = Auth(readType, readClient, readTenant, "https://fhir.example", "read-secret");
+        east.WriteAuth = Auth(writeType, writeClient, writeTenant, "https://fhir-write.example", "write-secret");
+
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out _, out IReadOnlyList<string> errors).ShouldBeFalse(because);
+        errors.ShouldBe(["Federation:Shards:0:WriteAuth: must name a different principal from Auth."]);
+    }
+
+    [Theory]
+    [InlineData("ManagedIdentity", null, null, "ManagedIdentity", "writer-mi", null)]
+    [InlineData("ManagedIdentity", "reader-mi", null, "ManagedIdentity", null, null)]
+    [InlineData("ClientCredentials", "reader-app", "tenant-a", "ClientCredentials", "writer-app", "tenant-a")]
+    [InlineData("ManagedIdentity", null, null, "ClientCredentials", "writer-app", "tenant-a")]
+    public void WriteAuth_NamingAnotherPrincipal_IsAccepted(
+        string readType, string? readClient, string? readTenant, string writeType, string? writeClient, string? writeTenant)
+    {
+        ShardOptions east = East();
+        east.Auth = Auth(readType, readClient, readTenant, "https://fhir.example", "read-secret");
+        east.WriteAuth = Auth(writeType, writeClient, writeTenant, "https://fhir.example", "write-secret");
+
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out ShardRegistry? registry, out _).ShouldBeTrue();
+        registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldNotBeNull();
+    }
+
+    /// <summary>With writes disabled, write-only settings are inert: neither parsed nor validated, and invisible to the version.</summary>
+    [Theory]
+    [InlineData("Bogus", null)]
+    [InlineData("ClientCredentials", null)]
+    [InlineData("ManagedIdentity", null)]
+    [InlineData("ManagedIdentity", "writer")]
+    public void WriteAuth_IsIgnoredWhenWritesAreDisabled(string type, string? clientId)
+    {
+        string version = Create(East()).Version;
+        ShardOptions east = East();
+        east.WriteAuth = new AuthOptions { Type = type, Resource = "https://fhir-write.example", ClientId = clientId };
+
+        ShardRegistry.TryCreate([east], Profiles, out ShardRegistry? registry, out IReadOnlyList<string> errors).ShouldBeTrue();
+
+        errors.ShouldBeEmpty();
+        registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeNull();
+        registry.Version.ShouldBe(version);
+        ShardRegistry.Create([east], Profiles).Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeNull();
+    }
+
+    [Fact]
+    public void InvalidWriteAuth_IsReportedAtItsOwnPath()
+    {
+        ShardOptions east = East();
+        east.WriteAuth = new AuthOptions { Type = "ClientCredentials", Resource = "https://fhir.example" };
+
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
+        errors.ShouldBe([
+            "Federation:Shards:0:WriteAuth:TenantId: is required.",
+            "Federation:Shards:0:WriteAuth:ClientId: is required.",
+            "Federation:Shards:0:WriteAuth:SecretName: is required.",
+        ]);
+    }
+
     [Fact]
     public void MutatingTheInputAfterCreation_ChangesNothing()
     {
@@ -248,4 +428,9 @@ public sealed class ShardRegistryTests
 
     private static ResourceKey Key(string shard, string type, string id) =>
         new(ShardId.Parse(shard), ResourceType.Parse(type), ResourceId.Parse(id));
+
+    private static AuthOptions Auth(string type, string? clientId, string? tenantId, string resource, string secret) =>
+        type == "ClientCredentials"
+            ? new AuthOptions { Type = type, ClientId = clientId, TenantId = tenantId, Resource = resource, SecretName = secret }
+            : new AuthOptions { Type = type, ClientId = clientId, Resource = resource };
 }

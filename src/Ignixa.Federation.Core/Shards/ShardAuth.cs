@@ -67,6 +67,30 @@ public abstract record ShardAuth
         }
     }
 
+    /// <summary>
+    /// Whether this credential and <paramref name="other"/> authenticate as the same principal, whatever token audience
+    /// (<c>Resource</c>) or secret reference each names (vNext V1: a write identity must be a separate principal).
+    /// </summary>
+    /// <remarks>
+    /// Two system-assigned managed identities are the host's one identity. Otherwise a principal is its client id: the
+    /// user-assigned identity's or the app registration's, compared case-insensitively and across both kinds, because one
+    /// client id is one principal. The tenant is deliberately not compared: it can be spelled as a domain or as a GUID,
+    /// which cannot be told apart offline, and the same app is never a separate identity for this purpose.
+    /// </remarks>
+    /// <param name="other">The credential to compare with.</param>
+    /// <returns><see langword="true"/> when both name the same principal.</returns>
+    internal bool NamesSamePrincipalAs(ShardAuth other) =>
+        (this, other) is (ManagedIdentityAuth { ClientId: null }, ManagedIdentityAuth { ClientId: null })
+        || (ClientIdOf(this) is { } mine && ClientIdOf(other) is { } theirs
+            && string.Equals(mine.Trim(), theirs.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    private static string? ClientIdOf(ShardAuth auth) => auth switch
+    {
+        ManagedIdentityAuth managed => managed.ClientId,
+        ClientCredentialsAuth credentials => credentials.ClientId,
+        _ => throw new InvalidOperationException("ShardAuth variants are declared only by Ignixa.Federation.Core."),
+    };
+
     private static bool Require(string? value, string path, ICollection<string> errors)
     {
         if (!string.IsNullOrWhiteSpace(value))
