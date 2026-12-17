@@ -14,10 +14,16 @@ namespace Ignixa.Federation.Core.Placement;
 /// never a compare-and-swap token for unrelated keys.
 /// </para>
 /// <para>
-/// <b>Units.</b> Every method takes an optional <see cref="IPlacementUnitOfWork"/>. With <see langword="null"/>, the
-/// call owns a short transaction of its own. With a unit, the call borrows the unit's connection and transaction,
-/// sees its provisional changes, and never commits or disposes it. A unit from another catalog, provider or database,
-/// or one that is disposed, committed or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
+/// <b>Units.</b> Every mutation (<see cref="ClaimAsync"/>, <see cref="ReserveIdentityAsync"/> and
+/// <see cref="TransitionAsync"/>) requires a live <see cref="IPlacementUnitOfWork"/> and never runs in a transaction of
+/// its own: a <see langword="null"/> unit throws <see cref="ArgumentNullException"/> before any work. A mutation's
+/// result is provisional and private to its unit until <see cref="IPlacementUnitOfWork.CommitAsync"/> succeeds, and
+/// that commit is the only place its evidence is appended and its SQL transaction committed, in that order. So no
+/// caller can observe a claimed assignment or a reservation that committed before its evidence was durable. Only the
+/// reads (<see cref="FindIdentityAsync"/> and <see cref="ReadAsync"/>) accept <see langword="null"/>, which runs them in
+/// a standalone short read transaction. A call with a unit borrows the unit's connection and transaction, sees its
+/// provisional changes, and never commits or disposes it. A unit from another catalog, provider or database, or one
+/// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
 /// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
 /// </para>
 /// <para>
@@ -39,7 +45,7 @@ public interface IPlacementCatalog
 
     /// <summary>Reads the row for one exact identity, for example to resolve a dependency before a routed read.</summary>
     /// <param name="identity">The exact identity.</param>
-    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a standalone short read transaction.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The row, or <see langword="null"/> only when the identity is proven absent.</returns>
     Task<IdentityRecord?> FindIdentityAsync(
@@ -49,7 +55,7 @@ public interface IPlacementCatalog
 
     /// <summary>Reads the routing snapshot <see cref="IShardRouter.Resolve"/> needs for <paramref name="input"/>.</summary>
     /// <param name="input">The write to route; it becomes <see cref="RoutingSnapshot.Query"/>.</param>
-    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a standalone short read transaction.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>
     /// A snapshot holding only the requested records, all read in one consistent snapshot, including both sides of
@@ -85,13 +91,14 @@ public interface IPlacementCatalog
     /// <param name="expectedVersion">
     /// 0 asserts the key is unassigned; a positive value is the <see cref="Assignment.Version"/> the caller last read.
     /// </param>
-    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="unit">The live unit the claim joins; the claim is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the claim.</param>
     /// <returns>
     /// The assignment now holding the key. A present row always wins, even over a stale positive expectation, so the
     /// result can name a shard other than <paramref name="proposedShard"/>. A new assignment has
-    /// <see cref="Assignment.Version"/> 1 and <see cref="Assignment.PlacementEpoch"/> 1. A win is not permission to
-    /// dispatch: the caller re-reads a snapshot and resolves again.
+    /// <see cref="Assignment.Version"/> 1 and <see cref="Assignment.PlacementEpoch"/> 1. The result is provisional and
+    /// private to <paramref name="unit"/> until it commits. A win is not permission to dispatch: the caller re-reads a
+    /// snapshot in the same unit and resolves again.
     /// </returns>
     /// <remarks>
     /// A committed claim is sticky and outlives any later rejection of the write that made it, so admission must pass
@@ -100,6 +107,7 @@ public interface IPlacementCatalog
     /// requested shard equals it. A requested shard other than the proposal is rejected with
     /// <see cref="PlacementRejectReason.ShardMismatch"/> without claiming.
     /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="expectedVersion"/> is negative.</exception>
     /// <exception cref="PlacementUnavailableException">
     /// <paramref name="expectedVersion"/> is positive but the key has no assignment; the catalog never inserts on it.
@@ -108,16 +116,19 @@ public interface IPlacementCatalog
         PlacementKey placementKey,
         ShardAlias proposedShard,
         long expectedVersion,
-        IPlacementUnitOfWork? unit = null,
+        IPlacementUnitOfWork unit,
         CancellationToken cancellationToken = default);
 
     /// <summary>Inserts a <see cref="IdentityState.Reserved"/> row for an exact identity.</summary>
     /// <param name="identity">The exact identity to reserve; its shard must own <paramref name="placementKey"/>.</param>
     /// <param name="placementKey">The key the identity is placed by.</param>
     /// <param name="reservationOwner">The ledger-derived owner; never a raw caller key.</param>
-    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="unit">The live unit the reservation joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the reservation.</param>
-    /// <returns>The reserved row, with the <see cref="Assignment.PlacementEpoch"/> of the key's assignment.</returns>
+    /// <returns>
+    /// The reserved row, with the <see cref="Assignment.PlacementEpoch"/> of the key's assignment. It is provisional and
+    /// private to <paramref name="unit"/> until it commits.
+    /// </returns>
     /// <remarks>
     /// <para>
     /// Insert-only, even for the same owner: a replay goes through the ledger, never through a second reserve. A
@@ -131,6 +142,7 @@ public interface IPlacementCatalog
     /// <see cref="PlacementUnavailableException"/>.
     /// </para>
     /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementConflictException">
     /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
     /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise
@@ -150,7 +162,7 @@ public interface IPlacementCatalog
         QualifiedIdentity identity,
         PlacementKey placementKey,
         ReservationOwner reservationOwner,
-        IPlacementUnitOfWork? unit = null,
+        IPlacementUnitOfWork unit,
         CancellationToken cancellationToken = default);
 
     /// <summary>Moves an identity row one step along its lifecycle.</summary>
@@ -159,9 +171,13 @@ public interface IPlacementCatalog
     /// <see cref="IdentityState.Committed"/> from <see cref="IdentityState.Reserved"/> on create proof, or
     /// <see cref="IdentityState.Retired"/> from <see cref="IdentityState.Committed"/> on delete proof.
     /// </param>
-    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="unit">The live unit the transition joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the transition.</param>
-    /// <returns>The row in its new state. The key, epoch and original reservation owner are unchanged.</returns>
+    /// <returns>
+    /// The row in its new state, provisional and private to <paramref name="unit"/> until it commits. The key, epoch and
+    /// original reservation owner are unchanged.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="nextState"/> is not the one legal successor of the expected state.</exception>
     /// <exception cref="PlacementConflictException">
     /// The current row differs from <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
@@ -171,6 +187,6 @@ public interface IPlacementCatalog
     Task<IdentityRecord> TransitionAsync(
         IdentityRecord expected,
         IdentityState nextState,
-        IPlacementUnitOfWork? unit = null,
+        IPlacementUnitOfWork unit,
         CancellationToken cancellationToken = default);
 }
