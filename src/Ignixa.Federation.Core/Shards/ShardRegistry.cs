@@ -46,6 +46,11 @@ public sealed class ShardRegistry
     /// Every problem, each prefixed with its configuration path (for example <c>Federation:Shards:1:Alias: ...</c>);
     /// empty on success. Auth values are never echoed.
     /// </param>
+    /// <param name="writesEnabled">
+    /// Whether writes are enabled (vNext V1). Only then is each shard's <see cref="ShardOptions.WriteAuth"/> parsed and
+    /// validated, including that it names a different principal from <c>Auth</c>; otherwise it is ignored, so stale write
+    /// settings can neither fail the registry nor appear on a descriptor. The version never depends on it.
+    /// </param>
     /// <returns><see langword="true"/> when the configuration is valid.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="profiles"/> holds a <see langword="null"/> or a repeated name.</exception>
@@ -53,7 +58,8 @@ public sealed class ShardRegistry
         IEnumerable<ShardOptions> shards,
         IEnumerable<BackendProfile> profiles,
         [NotNullWhen(true)] out ShardRegistry? registry,
-        out IReadOnlyList<string> errors)
+        out IReadOnlyList<string> errors,
+        bool writesEnabled = false)
     {
         ArgumentNullException.ThrowIfNull(shards);
         ArgumentNullException.ThrowIfNull(profiles);
@@ -99,17 +105,18 @@ public sealed class ShardRegistry
 
             ShardAuth? auth = ShardAuth.Parse(options.Auth, $"{path}:Auth", found);
 
-            // The mutation identity is optional, parsed exactly like Auth, and must be a separate identity (vNext V1).
+            // The mutation identity (vNext V1) is read only when writes are enabled: optional, parsed exactly like Auth, and
+            // a separate principal. Disabled, a stale or invalid value is inert and never reaches a descriptor.
             ShardAuth? writeAuth = null;
             bool writeAuthValid = true;
-            if (options.WriteAuth is not null)
+            if (writesEnabled && options.WriteAuth is not null)
             {
                 int before = found.Count;
                 writeAuth = ShardAuth.Parse(options.WriteAuth, $"{path}:WriteAuth", found);
                 writeAuthValid = found.Count == before;
-                if (writeAuth is not null && writeAuth == auth)
+                if (writeAuth is not null && auth is not null && writeAuth.NamesSamePrincipalAs(auth))
                 {
-                    found.Add($"{path}:WriteAuth: must be a different identity from Auth.");
+                    found.Add($"{path}:WriteAuth: must name a different principal from Auth.");
                     writeAuthValid = false;
                 }
             }
@@ -128,15 +135,16 @@ public sealed class ShardRegistry
     /// <summary>Validates configured shards and builds a registry.</summary>
     /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
     /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
+    /// <param name="writesEnabled">Whether writes are enabled; see <see cref="TryCreate"/>.</param>
     /// <returns>The registry.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// The configuration is invalid (the message lists every error), or <paramref name="profiles"/> holds a
     /// <see langword="null"/> or a repeated name.
     /// </exception>
-    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles)
+    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles, bool writesEnabled = false)
     {
-        return TryCreate(shards, profiles, out ShardRegistry? registry, out IReadOnlyList<string> errors)
+        return TryCreate(shards, profiles, out ShardRegistry? registry, out IReadOnlyList<string> errors, writesEnabled)
             ? registry
             : throw new ArgumentException(
                 $"Invalid shard configuration:{Environment.NewLine}{string.Join(Environment.NewLine, errors)}",

@@ -26,7 +26,8 @@ public sealed class ShardOptions
 
     /// <summary>
     /// Gets or sets the federation's separate mutation credential for this shard (vNext V1), or <see langword="null"/> when
-    /// the shard accepts no writes. Same shape as <see cref="Auth"/>, and never the same identity. Reads never use it.
+    /// the shard accepts no writes. Same shape as <see cref="Auth"/>, and never the same principal (a different audience or
+    /// secret reference is not a different identity). Read and validated only when writes are enabled; reads never use it.
     /// </summary>
     public AuthOptions? WriteAuth { get; set; }
 

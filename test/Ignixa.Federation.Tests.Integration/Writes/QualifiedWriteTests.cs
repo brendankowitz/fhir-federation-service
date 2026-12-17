@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Authentication;
 using Ignixa.Federation.Tests.Integration.Search;
 using Shouldly;
@@ -196,6 +197,9 @@ public sealed class QualifiedWriteTests
     [InlineData("If-Match", "W/\"1\"")]
     [InlineData("If-None-Match", "*")]
     [InlineData("If-None-Exist", "identifier=x")]
+    [InlineData("If-Unmodified-Since", "Tue, 15 Dec 2026 00:00:00 GMT")]
+    [InlineData("If-Modified-Since", "Tue, 15 Dec 2026 00:00:00 GMT")]
+    [InlineData("If-Range", "W/\"1\"")]
     [InlineData(null, null)]
     public async Task ConditionalWritesAndWriteParameters_AreNotSupported(string? header, string? value)
     {
@@ -279,6 +283,63 @@ public sealed class QualifiedWriteTests
         string.Join(", ", response.Content.Headers.Allow).ShouldBe(allow);
     }
 
+    public static TheoryData<string, string[]> StaleWriteSettings => new()
+    {
+        { "a role in both Roles and WriteRoles", [$"Federation:Host:WriteRoles:{SearchWorld.ReaderRole}:0=Patient"] },
+        { "a WriteRoles type that does not parse", [$"Federation:Host:WriteRoles:{WriterRole}:0=not a type"] },
+        { "an empty WriteRoles role", [$"Federation:Host:WriteRoles:{WriterRole}="] },
+        { "a WriteAuth of an unknown type", ["Federation:Shards:0:WriteAuth:Type=Bogus", "Federation:Shards:0:WriteAuth:Resource=https://fhir.example"] },
+        { "an incomplete WriteAuth", ["Federation:Shards:1:WriteAuth:Type=ClientCredentials"] },
+        { "a WriteAuth naming the read principal", ["Federation:Shards:0:WriteAuth:Type=ManagedIdentity", "Federation:Shards:0:WriteAuth:Resource=https://other.example"] },
+    };
+
+    /// <summary>
+    /// With writes disabled, write-only settings are inert: the host starts, installs the same read view (the configured
+    /// registry must match the certified one, so a version change would leave it unready) and answers reads byte for byte
+    /// as a host without them. Enabled, the same settings fail startup (<see cref="AnInvalidWriteConfiguration_FailsStartup"/>).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(StaleWriteSettings))]
+    public async Task WithWritesDisabled_StaleWriteSettings_DoNotAffectTheReadPath(string because, string[] settings)
+    {
+        using SearchHost clean = SearchHost.Start();
+        using SearchHost stale = SearchHost.Start(setup =>
+        {
+            foreach (string setting in settings)
+            {
+                string[] pair = setting.Split('=', 2);
+                setup.Settings[pair[0]] = pair[1];
+            }
+        });
+
+        foreach (string path in new[] { "/Observation?code=oracle-code", $"/shards/{East}/Patient/dup", "/metadata" })
+        {
+            SearchResult expected = await clean.GetAsync(path, clean.Token());
+            SearchResult actual = await stale.GetAsync(path, stale.Token());
+            actual.StatusCode.ShouldBe(expected.StatusCode, $"{because}: {path}");
+            WithoutDate(actual.Body).ShouldBe(WithoutDate(expected.Body), $"{because}: {path}");
+        }
+
+        (await clean.GetAsync("/Observation?code=oracle-code", clean.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await SendAsync(stale, "POST", $"/shards/{East}/Patient", PatientBody, Writer(stale), Key)).StatusCode
+            .ShouldBe(HttpStatusCode.MethodNotAllowed, because);
+    }
+
+    /// <summary>Shard 0 reads as the host's system-assigned identity; the same identity for another audience is not a separate writer.</summary>
+    [Fact]
+    public void EnabledWithAWriteAuthNamingTheReadPrincipal_FailsStartup()
+    {
+        Should.Throw<Exception>(() =>
+        {
+            using SearchHost host = SearchHost.Start(setup =>
+            {
+                Configure(setup);
+                setup.Settings["Federation:Shards:0:WriteAuth:ClientId"] = "";
+                setup.Settings["Federation:Shards:0:WriteAuth:Resource"] = "https://other.example";
+            });
+        });
+    }
+
     [Theory]
     [InlineData("Federation:Writes:Enabled", "yes")]
     [InlineData("Federation:Host:WriteRoles:Federation.Reader:0", "Patient")]
@@ -307,6 +368,18 @@ public sealed class QualifiedWriteTests
                 setup.Settings["Federation:Writes:Enabled"] = "true";
             });
         });
+    }
+
+    // A CapabilityStatement is dated by the host that renders it; nothing else in these bodies differs between hosts.
+    private static string WithoutDate(string body)
+    {
+        if (JsonNode.Parse(body) is not JsonObject json)
+        {
+            return body;
+        }
+
+        json.Remove("date");
+        return json.ToJsonString();
     }
 
     internal static void Configure(SearchHostSetup setup, bool enabled = true)

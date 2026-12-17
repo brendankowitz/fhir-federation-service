@@ -77,7 +77,8 @@ public sealed class ShardDescriptor
 
     /// <summary>
     /// Gets the shard's separate mutation credential (vNext V1), or <see langword="null"/> when the shard accepts no
-    /// writes. Never equal to <see cref="Auth"/>; the read transport never sees it. Excluded from the registry version.
+    /// writes. Never the same principal as <see cref="Auth"/>, and absent unless the registry was built with writes enabled;
+    /// the read transport never sees it. Excluded from the registry version.
     /// </summary>
     public ShardAuth? WriteAuth { get; }
 

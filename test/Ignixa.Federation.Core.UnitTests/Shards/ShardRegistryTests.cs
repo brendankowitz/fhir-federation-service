@@ -50,7 +50,7 @@ public sealed class ShardRegistryTests
         string version = Create(east).Version;
         east.WriteAuth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example", ClientId = "writer" };
 
-        ShardRegistry registry = Create(east);
+        ShardRegistry registry = ShardRegistry.Create([east], Profiles, writesEnabled: true);
 
         ManagedIdentityAuth write = registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeOfType<ManagedIdentityAuth>();
         write.Resource.ShouldBe("https://fhir.example");
@@ -64,8 +64,67 @@ public sealed class ShardRegistryTests
         ShardOptions east = East();
         east.WriteAuth = new AuthOptions { Type = east.Auth!.Type, Resource = east.Auth.Resource, ClientId = east.Auth.ClientId };
 
-        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
-        errors.ShouldBe(["Federation:Shards:0:WriteAuth: must be a different identity from Auth."]);
+        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors, writesEnabled: true).ShouldBeFalse();
+        errors.ShouldBe(["Federation:Shards:0:WriteAuth: must name a different principal from Auth."]);
+    }
+
+    /// <summary>
+    /// The principal, not the credential record, must differ: a different token audience or secret reference is still the
+    /// same identity. Client ids compare case-insensitively and across types, and the tenant is not consulted, so a tenant
+    /// spelled as a domain and as a GUID cannot disguise the same app.
+    /// </summary>
+    [Theory]
+    [InlineData("ManagedIdentity", null, null, "ManagedIdentity", null, null, "the host's system-assigned identity, another audience")]
+    [InlineData("ManagedIdentity", "reader-mi", null, "ManagedIdentity", "reader-mi", null, "the same user-assigned identity, another audience")]
+    [InlineData("ManagedIdentity", "reader-mi", null, "ManagedIdentity", "READER-MI", null, "client ids are not case-sensitive")]
+    [InlineData("ClientCredentials", "reader-app", "tenant-a", "ClientCredentials", "reader-app", "tenant-a", "the same app, another secret and audience")]
+    [InlineData("ClientCredentials", "reader-app", "tenant-a", "ClientCredentials", "reader-app", "contoso.example", "the same app, its tenant spelled differently")]
+    [InlineData("ManagedIdentity", "shared-id", null, "ClientCredentials", "shared-id", "tenant-a", "one client id is one principal, whatever the type")]
+    public void WriteAuth_NamingTheReadPrincipal_IsAnError(
+        string readType, string? readClient, string? readTenant, string writeType, string? writeClient, string? writeTenant, string because)
+    {
+        ShardOptions east = East();
+        east.Auth = Auth(readType, readClient, readTenant, "https://fhir.example", "read-secret");
+        east.WriteAuth = Auth(writeType, writeClient, writeTenant, "https://fhir-write.example", "write-secret");
+
+        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors, writesEnabled: true).ShouldBeFalse(because);
+        errors.ShouldBe(["Federation:Shards:0:WriteAuth: must name a different principal from Auth."]);
+    }
+
+    [Theory]
+    [InlineData("ManagedIdentity", null, null, "ManagedIdentity", "writer-mi", null)]
+    [InlineData("ManagedIdentity", "reader-mi", null, "ManagedIdentity", null, null)]
+    [InlineData("ClientCredentials", "reader-app", "tenant-a", "ClientCredentials", "writer-app", "tenant-a")]
+    [InlineData("ManagedIdentity", null, null, "ClientCredentials", "writer-app", "tenant-a")]
+    public void WriteAuth_NamingAnotherPrincipal_IsAccepted(
+        string readType, string? readClient, string? readTenant, string writeType, string? writeClient, string? writeTenant)
+    {
+        ShardOptions east = East();
+        east.Auth = Auth(readType, readClient, readTenant, "https://fhir.example", "read-secret");
+        east.WriteAuth = Auth(writeType, writeClient, writeTenant, "https://fhir.example", "write-secret");
+
+        ShardRegistry.TryCreate([east], Profiles, out ShardRegistry? registry, out _, writesEnabled: true).ShouldBeTrue();
+        registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldNotBeNull();
+    }
+
+    /// <summary>With writes disabled, write-only settings are inert: neither parsed nor validated, and invisible to the version.</summary>
+    [Theory]
+    [InlineData("Bogus", null)]
+    [InlineData("ClientCredentials", null)]
+    [InlineData("ManagedIdentity", null)]
+    [InlineData("ManagedIdentity", "writer")]
+    public void WriteAuth_IsIgnoredWhenWritesAreDisabled(string type, string? clientId)
+    {
+        string version = Create(East()).Version;
+        ShardOptions east = East();
+        east.WriteAuth = new AuthOptions { Type = type, Resource = "https://fhir-write.example", ClientId = clientId };
+
+        ShardRegistry.TryCreate([east], Profiles, out ShardRegistry? registry, out IReadOnlyList<string> errors).ShouldBeTrue();
+
+        errors.ShouldBeEmpty();
+        registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeNull();
+        registry.Version.ShouldBe(version);
+        ShardRegistry.Create([east], Profiles).Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeNull();
     }
 
     [Fact]
@@ -74,7 +133,7 @@ public sealed class ShardRegistryTests
         ShardOptions east = East();
         east.WriteAuth = new AuthOptions { Type = "ClientCredentials", Resource = "https://fhir.example" };
 
-        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
+        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors, writesEnabled: true).ShouldBeFalse();
         errors.ShouldBe([
             "Federation:Shards:0:WriteAuth:TenantId: is required.",
             "Federation:Shards:0:WriteAuth:ClientId: is required.",
@@ -293,4 +352,9 @@ public sealed class ShardRegistryTests
 
     private static ResourceKey Key(string shard, string type, string id) =>
         new(ShardId.Parse(shard), ResourceType.Parse(type), ResourceId.Parse(id));
+
+    private static AuthOptions Auth(string type, string? clientId, string? tenantId, string resource, string secret) =>
+        type == "ClientCredentials"
+            ? new AuthOptions { Type = type, ClientId = clientId, TenantId = tenantId, Resource = resource, SecretName = secret }
+            : new AuthOptions { Type = type, ClientId = clientId, Resource = resource };
 }

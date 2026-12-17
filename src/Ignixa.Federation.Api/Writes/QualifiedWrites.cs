@@ -44,7 +44,16 @@ internal sealed class QualifiedWrites
     private const string Scheme = FederationCallerAuthentication.SchemeName;
     private const string FhirJson = "application/fhir+json";
 
-    private static readonly string[] ConditionalHeaders = ["If-Match", "If-None-Match", "If-None-Exist"];
+    // Every RFC 9110 section 13.1 precondition, and FHIR's conditional create. None is certified, so each is refused.
+    private static readonly string[] ConditionalHeaders =
+    [
+        HeaderNames.IfMatch,
+        HeaderNames.IfNoneMatch,
+        HeaderNames.IfModifiedSince,
+        HeaderNames.IfUnmodifiedSince,
+        HeaderNames.IfRange,
+        "If-None-Exist",
+    ];
 
     private readonly SearchHostSettings _settings;
     private readonly ShardRegistry _configured;

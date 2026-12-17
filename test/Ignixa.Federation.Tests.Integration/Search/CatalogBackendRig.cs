@@ -71,7 +71,8 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
                     shard.WriteAuth = WriteAuth(i, shard);
                     return shard;
                 })],
-                PrototypeBackendCatalog.Profiles)
+                PrototypeBackendCatalog.Profiles,
+                writesEnabled: true)
             .Shards.Select(s => s.WriteAuth!).ToHashSet();
 
     /// <summary>Gets the registry the configured shard rows bind to; its version is the host's.</summary>
@@ -107,12 +108,14 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     /// </summary>
     /// <param name="logs">When given, captures the host's log entries.</param>
     /// <param name="writesEnabled">Whether <c>Federation:Writes:Enabled</c> is set.</param>
+    /// <param name="configure">The test's changes to the setup, applied after the rig's.</param>
     [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope",
         Justification = "The caller owns the returned host; a failed wait releases it and reports both failures.")]
-    public async Task<SearchHost> StartAdmittedAsync(CapturedLogs? logs = null, bool writesEnabled = false)
+    public async Task<SearchHost> StartAdmittedAsync(CapturedLogs? logs = null, bool writesEnabled = false, Action<SearchHostSetup>? configure = null)
     {
         SearchHost host = Start(setup =>
         {
+            configure?.Invoke(setup);
             if (writesEnabled)
             {
                 setup.Settings["Federation:Writes:Enabled"] = "true";

@@ -306,7 +306,7 @@ A `BackendProfile` per certified server type declares: `self`-link normalisation
 
 ### 10.2 Backend credentials
 
-Per-shard managed identity or client credentials with a **read-only** role. No caller-token passthrough in v1. A vNext per-shard `WriteAuth` must be a different identity; reads never use it, and in A1 nothing acquires it. Credentials are attached only to requests whose scheme, host, port and base path match the shard's `BaseUrl` or a `LinkBaseAliases` entry; any other backend link is a shard failure. Redirects are not followed.
+Per-shard managed identity or client credentials with a **read-only** role. No caller-token passthrough in v1. A vNext per-shard `WriteAuth` must name a different principal, not merely another audience or secret reference; it is read only when writes are enabled, reads never use it, and in A1 nothing acquires it. Credentials are attached only to requests whose scheme, host, port and base path match the shard's `BaseUrl` or a `LinkBaseAliases` entry; any other backend link is a shard failure. Redirects are not followed.
 
 Clients that follow `fullUrl` directly authenticate to the shard with their own identity, so the shard enforces its own authorisation on those reads.
 

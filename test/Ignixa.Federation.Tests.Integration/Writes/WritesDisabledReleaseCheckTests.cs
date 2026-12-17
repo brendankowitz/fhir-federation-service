@@ -82,6 +82,31 @@ public sealed class WritesDisabledReleaseCheckTests
         }
     }
 
+    /// <summary>
+    /// With writes disabled, stale or invalid write settings on a catalog host change nothing: the view is admitted from the
+    /// owners, search pages, and the registry the read transport and the view are built on has the version of the write-free
+    /// configuration.
+    /// </summary>
+    [Fact]
+    public async Task WithWritesDisabled_StaleWriteSettings_LeaveAdmissionAndTheRegistryVersionUnchanged()
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.Owners.Override = (server, request) => request.Target != SearchTarget
+            ? null
+            : ScriptedResponse.Json(Searchsets.Page(
+                server.BaseUrl + request.Target["/fhir".Length..], null, null, Searchsets.Entry(Searchsets.Patient("dup"))));
+        using SearchHost host = await rig.StartAdmittedAsync(configure: setup =>
+        {
+            setup.Settings["Federation:Shards:0:WriteAuth:Type"] = "Bogus";
+            setup.Settings["Federation:Shards:1:WriteAuth:ClientId"] = string.Empty;
+            setup.Settings[$"Federation:Host:WriteRoles:{SearchWorld.ReaderRole}:0"] = "Patient";
+        });
+
+        (await host.GetAsync(Search, host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await host.GetAsync(Read, host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
+        host.Services.GetRequiredService<ShardRegistry>().Version.ShouldBe(rig.Registry.Version);
+    }
+
     /// <summary>Sends one admitted write of each kind; enabled, each is refused before dispatch, disabled each is the v1 405.</summary>
     private static async Task WriteAsync(SearchHost host, bool writesEnabled, string writer)
     {

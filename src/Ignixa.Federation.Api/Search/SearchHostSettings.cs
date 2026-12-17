@@ -100,14 +100,20 @@ internal sealed class SearchHostSettings
         string audience = NonBlank(section["Audience"]) ?? throw Invalid("Audience");
 
         IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> grants = ReadGrants(section, "Roles");
-        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> writeGrants = ReadGrants(section, "WriteRoles");
+
+        // WriteRoles is a write-only setting: read and validated only when writes are enabled, so a stale value cannot
+        // stop a read-only host.
+        bool writesEnabled = ReadWritesEnabled(configuration);
+        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> writeGrants = writesEnabled
+            ? ReadGrants(section, "WriteRoles")
+            : ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>>.Empty;
         if (writeGrants.Keys.Any(grants.ContainsKey))
         {
             // Independent roles (vNext V1): a role that read and wrote would let a read grant write.
             throw new InvalidOperationException($"{SectionName}:WriteRoles must not name a role that {SectionName}:Roles also names.");
         }
 
-        return new SearchHostSettings(publicBase, authority, issuer, audience, grants, writeGrants, ReadWritesEnabled(configuration));
+        return new SearchHostSettings(publicBase, authority, issuer, audience, grants, writeGrants, writesEnabled);
     }
 
     private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadGrants(IConfigurationSection section, string key)
