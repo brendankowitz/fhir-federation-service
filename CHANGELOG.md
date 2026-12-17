@@ -28,7 +28,7 @@ has proved it can answer it.
   - Distributed forward chains and `_revinclude` pages (#18).
 - **HTTP API.** Authenticated read-only FHIR R4 search (GET and form POST), `/metadata`, owner-qualified reads, and
   inline continuation tokens (#17). FHIR `OperationOutcome` responses for unsupported interactions (#37). The
-  `/metadata` CapabilityStatement's `software` names `Ignixa Federation` and the host build's version. Over HTTP:
+  `/metadata` CapabilityStatement's `software` names `Ignixa Federation` and the host's release version, without any `+` build metadata. Over HTTP:
   - certified `_lastUpdated` sorts (#35);
   - distributed forward chains and the default reverse-include resolver (#36, #38);
   - certified forward `_include` (#40);

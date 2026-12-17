@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Search;
@@ -7,14 +8,13 @@ using Ignixa.Specification.ValueSets.Normative;
 
 namespace Ignixa.Federation.Api.Metadata;
 
-internal static class MetadataEndpoints
+internal static partial class MetadataEndpoints
 {
     private const string SoftwareName = "Ignixa Federation";
 
-    // The host build's version as every assembly reports it: Directory.Build.props, plus +<commit> only when the build saw a
-    // git checkout (the container image is built without .git, so it reports the plain version).
-    private static readonly string? SoftwareVersion = typeof(MetadataEndpoints).Assembly
-        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+    // The release component of the host build's version; any +build metadata (such as a source revision) is not published.
+    private static readonly string? SoftwareVersion = PublishedVersion(typeof(MetadataEndpoints).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
 
     public static void MapFederatedMetadata(this WebApplication app)
     {
@@ -51,6 +51,43 @@ internal static class MetadataEndpoints
         });
     }
 
+    /// <summary>
+    /// The version <c>/metadata</c> publishes for an assembly informational version: the release component (major, minor,
+    /// patch and any prerelease) of a valid SemVer 2.0.0 version, without its <c>+</c> build metadata, which can carry a
+    /// source revision or a downstream build's private identifiers. Telemetry keeps the full value.
+    /// </summary>
+    /// <param name="informational">The informational version, or <see langword="null"/>.</param>
+    /// <returns>The release component, or <see langword="null"/> when the text is not a valid SemVer version.</returns>
+    internal static string? PublishedVersion(string? informational)
+    {
+        Match match = informational is null ? Match.Empty : SemanticVersion().Match(informational);
+        return match.Success ? match.Groups["release"].Value : null;
+    }
+
+    /// <summary>Writes <c>CapabilityStatement.software</c>: the gateway's name and, when one is publishable, its version.</summary>
+    /// <param name="json">The writer, positioned inside the statement object.</param>
+    /// <param name="version">The published version (<see cref="PublishedVersion"/>), or <see langword="null"/> to omit it.</param>
+    internal static void WriteSoftware(Utf8JsonWriter json, string? version)
+    {
+        json.WriteStartObject("software");
+        json.WriteString("name", SoftwareName);
+        if (version is not null)
+        {
+            json.WriteString("version", version);
+        }
+
+        json.WriteEndObject();
+    }
+
+    // SemVer 2.0.0 (https://semver.org), ASCII only: numeric identifiers without leading zeros, and build metadata that is
+    // validated but never captured into the published release component.
+    [GeneratedRegex(
+        @"\A(?<release>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+        + @"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?)"
+        + @"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex SemanticVersion();
+
     /// <summary>Writes the CapabilityStatement for a view.</summary>
     /// <param name="publicBase">The public base URL the statement names.</param>
     /// <param name="publishedAt">The statement's date.</param>
@@ -75,14 +112,7 @@ internal static class MetadataEndpoints
             json.WriteString("status", "active");
             json.WriteString("date", publishedAt);
             json.WriteString("kind", "instance");
-            json.WriteStartObject("software");
-            json.WriteString("name", SoftwareName);
-            if (SoftwareVersion is { } version)
-            {
-                json.WriteString("version", version);
-            }
-
-            json.WriteEndObject();
+            WriteSoftware(json, SoftwareVersion);
             json.WriteStartObject("implementation");
             json.WriteString("description", SoftwareName);
             json.WriteString("url", publicBase);
