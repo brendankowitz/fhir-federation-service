@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Oracle;
 using Ignixa.Federation.Tests.Topology.Fixtures;
 using Shouldly;
@@ -186,6 +187,47 @@ public sealed class TopologySnapshotTests
             snapshot.IsLive(copy).ShouldBeTrue();
             snapshot.ReceiptFor(copy).ShouldBe(new CopyReceipt(TopologyFixtures.RelocateMove, copy.Locator, new CopyLocator("e0", copy.Type, copy.Id, "1")));
         }
+    }
+
+    [Fact]
+    public void Snapshot_OwnsItsInputs_SoChangingThemAfterConstructionChangesNothing()
+    {
+        TopologySnapshot source = TopologyFixtures.SameUrlBefore;
+        ResourceKey ownerKey = ResourceKey.Parse("east:Patient/tok-pat-east");
+        JsonObject inputBody = (JsonObject)source.LiveAt(ownerKey)!.Seed.Body.DeepClone();
+        List<FixtureShard> shards = [.. source.Shards];
+        List<PhysicalBacking> backings = [.. source.Backings];
+        Dictionary<string, string> units = source.Units.ToDictionary(StringComparer.Ordinal);
+        List<PhysicalCopy> copies =
+        [
+            .. source.Copies.Select(copy => copy.Backing == "e0" && copy.Id == "tok-pat-east"
+                ? copy with { Seed = copy.Seed with { Body = inputBody } }
+                : copy with { Seed = copy.Seed with { Body = (JsonObject)copy.Seed.Body.DeepClone() } }),
+        ];
+        List<LiveRow> live = [.. source.LiveRows];
+        List<CopyReceipt> receipts = [];
+        List<RetiredKey> retired = [];
+        var snapshot = new TopologySnapshot("g1-owned", shards, backings, units, copies, live, receipts, retired);
+        string marker = snapshot.Marker(snapshot.LiveAt(ownerKey)!);
+        string family = snapshot.Stored(snapshot.LiveAt(ownerKey)!)["name"]![0]!["family"]!.GetValue<string>();
+        family.ShouldNotBe("Mutated");
+
+        inputBody["name"]![0]!["family"] = "Mutated";
+        snapshot.LiveAt(ownerKey)!.Seed.Body["name"]![0]!["family"] = "Mutated";
+        units[TopologyFixtures.TokEastUnit] = "west";
+        receipts.Add(new CopyReceipt("late", new("w0", "Patient", "dup", "1"), new("e0", "Patient", "dup", "1")));
+        retired.Add(new RetiredKey(ResourceKey.Parse("east:Patient/dup"), "late"));
+        shards.Clear();
+        backings.Clear();
+        copies.Clear();
+        live.Clear();
+
+        snapshot.Marker(snapshot.LiveAt(ownerKey)!).ShouldBe(marker);
+        snapshot.Stored(snapshot.LiveAt(ownerKey)!)["name"]![0]!["family"]!.GetValue<string>().ShouldBe(family);
+        snapshot.Units[TopologyFixtures.TokEastUnit].ShouldBe("east");
+        (snapshot.Shards.Count, snapshot.Backings.Count, snapshot.Copies.Count, snapshot.LiveRows.Count, snapshot.Receipts.Count, snapshot.Retired.Count)
+            .ShouldBe((2, 2, source.Copies.Count, source.LiveRows.Count, 0, 0));
+        snapshot.Live.Count().ShouldBe(source.Live.Count());
     }
 
     [Fact]

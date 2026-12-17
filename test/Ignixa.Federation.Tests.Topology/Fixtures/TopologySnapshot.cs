@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Oracle;
@@ -46,14 +47,29 @@ internal sealed record CopyLocator(string Backing, string Type, string Id, strin
     public override string ToString() => $"{Backing}:{Type}/{Id}@{VersionId}";
 }
 
-/// <summary>One stored row: the committed seed row it was written from (placeholder bases kept), its version, instant and placement unit.</summary>
+/// <summary>
+/// One stored row: the committed seed row it was written from (placeholder bases kept), its version, instant and placement
+/// unit. The seed is held as JSON text, so neither the body it was built from nor one read back from it can change the row.
+/// </summary>
 internal sealed record PhysicalCopy(string Backing, SeedResource Seed, string VersionId, DateTimeOffset LastUpdated, string Unit)
 {
-    public string Type => Seed.Type;
+    private readonly (string Owner, string Type, string Id, string Body) _seed = Freeze(Seed);
 
-    public string Id => Seed.Id;
+    /// <summary>Gets a fresh copy of the seed row; changing it changes nothing stored.</summary>
+    public SeedResource Seed
+    {
+        get => new(_seed.Owner, _seed.Type, _seed.Id, (JsonObject)JsonNode.Parse(_seed.Body)!);
+        init => _seed = Freeze(value);
+    }
+
+    public string Type => _seed.Type;
+
+    public string Id => _seed.Id;
 
     public CopyLocator Locator => new(Backing, Type, Id, VersionId);
+
+    private static (string Owner, string Type, string Id, string Body) Freeze(SeedResource seed) =>
+        (seed.Owner, seed.Type, seed.Id, seed.Body.ToJsonString());
 }
 
 /// <summary>
@@ -105,6 +121,16 @@ internal sealed class TopologySnapshot
         IReadOnlyList<CopyReceipt> receipts,
         IReadOnlyList<RetiredKey> retired)
     {
+        // The snapshot owns private copies, so a caller that keeps and later changes its collections cannot change a
+        // topology that has already been validated. Every element is an immutable record.
+        shards = [.. shards];
+        backings = [.. backings];
+        units = units.ToFrozenDictionary(StringComparer.Ordinal);
+        copies = [.. copies];
+        live = [.. live];
+        receipts = [.. receipts];
+        retired = [.. retired];
+
         Require(generation.Length > 0, "A snapshot needs a non-empty generation.");
         Unique(shards, shard => shard.Id, id => $"Two shards share id '{id}'.");
         Unique(shards, shard => shard.Alias, alias => $"Two shards share alias '{alias}'.");
