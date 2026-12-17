@@ -27,7 +27,8 @@ has proved it can answer it.
   - Depth-one distributed reverse chains (`_has`) (#15).
   - Distributed forward chains and `_revinclude` pages (#18).
 - **HTTP API.** Authenticated read-only FHIR R4 search (GET and form POST), `/metadata`, owner-qualified reads, and
-  inline continuation tokens (#17). FHIR `OperationOutcome` responses for unsupported interactions (#37). Over HTTP:
+  inline continuation tokens (#17). FHIR `OperationOutcome` responses for unsupported interactions (#37). The
+  `/metadata` CapabilityStatement's `software` names `Ignixa Federation` and the host's release version, without any `+` build metadata. Over HTTP:
   - certified `_lastUpdated` sorts (#35);
   - distributed forward chains and the default reverse-include resolver (#36, #38);
   - certified forward `_include` (#40);
@@ -71,6 +72,10 @@ has proved it can answer it.
   point at in the registry. A release tag fixes the image's build inputs: both .NET base images are pinned by digest,
   and the shipped projects restore in locked mode from committed `packages.lock.json` files. Byte-for-byte identical
   image digests across rebuilds (which also carry provenance and an SBOM) are not verified.
+  When a release run is repeated, it reuses an already published `:X.Y.Z` only after checking it first. The check
+  reads the registry directly, by digest, within size limits, and verifies each manifest and blob against its digest.
+  It also requires the SPDX 2.3 document fields. A pull request's dry run must show that the check accepts the real
+  build and refuses altered copies of it (#70).
 
 ### Security
 
@@ -124,7 +129,8 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
 - **Include declarations must be explicit.** An owner that declares only a wildcard include (`*` or `Observation:*`),
   rather than the typed or untyped `Observation:subject` one, keeps the host at the reference view: token lists,
   `_include` and `_has` get 400 `not-supported`.
-- **Deployment.** The container serves plain HTTP on port 8080, so terminate TLS at ingress. Only the release image is
+- **Deployment.** The release workflow targets only linux/amd64; no 1.0.0 image has been published. The container
+  serves plain HTTP on port 8080, so terminate TLS at ingress. Only the release image is
   pinned: the Compose placeholder shards use the `busybox:stable` tag, and the test projects have no lock files. The
   stock host does not configure Data Protection key persistence; operators must persist and protect the key ring
   shared by replicas.
