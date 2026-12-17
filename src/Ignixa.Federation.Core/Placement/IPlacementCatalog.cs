@@ -1,0 +1,131 @@
+using Ignixa.Federation.Core.Shards;
+
+namespace Ignixa.Federation.Core.Placement;
+
+/// <summary>
+/// The placement directory: persisted key-to-shard assignments and exact identity rows (design §2, I/O).
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Versions.</b> <see cref="RoutingSnapshot.Generation"/> is fixed at 1 and <see cref="RoutingSnapshot.PolicyVersion"/>
+/// starts at 1; neither changes with writes. <see cref="RoutingSnapshot.CatalogVersion"/> starts at 0 and increments
+/// transactionally once per effective directory row mutation; it does not move on a miss, a losing claim, a rollback,
+/// a probe or a ledger-only change. It is a snapshot watermark, comparable only within one recovery incarnation, and
+/// never a compare-and-swap token for unrelated keys.
+/// </para>
+/// <para>
+/// <b>Units.</b> Every method takes an optional <see cref="IPlacementUnitOfWork"/>. With <see langword="null"/>, the
+/// call owns a short transaction of its own. With a unit, the call borrows the unit's connection and transaction,
+/// sees its provisional changes, and never commits or disposes it. A unit from another catalog, provider or database,
+/// or one that is disposed, committed or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
+/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
+/// </para>
+/// <para>
+/// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw
+/// <see cref="PlacementConflictException"/>. Provider failure, inconsistent persisted data, a lost fence or an unknown
+/// commit outcome throw <see cref="PlacementUnavailableException"/>, which callers must never treat as "absent".
+/// Caller cancellation surfaces as <see cref="OperationCanceledException"/> and is not proof of rollback.
+/// </para>
+/// </remarks>
+public interface IPlacementCatalog
+{
+    /// <summary>Opens a unit of work for a sequence of calls that must commit together.</summary>
+    /// <param name="cancellationToken">Cancels opening the unit.</param>
+    /// <returns>An open unit. Disposing it without committing rolls back.</returns>
+    Task<IPlacementUnitOfWork> BeginAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the row for one exact identity, for example to resolve a dependency before a routed read.</summary>
+    /// <param name="identity">The exact identity.</param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The row, or <see langword="null"/> only when the identity is proven absent.</returns>
+    Task<IdentityRecord?> FindIdentityAsync(
+        QualifiedIdentity identity,
+        IPlacementUnitOfWork? unit = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the routing snapshot <see cref="IShardRouter.Resolve"/> needs for <paramref name="input"/>.</summary>
+    /// <param name="input">The write to route; it becomes <see cref="RoutingSnapshot.Query"/>.</param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>
+    /// A snapshot holding only the requested records, including both sides of every relevant mapping: the exact
+    /// identity rows the input names and the assignments for their keys and the input key. An empty collection is a
+    /// proven miss, never "not loaded".
+    /// </returns>
+    Task<RoutingSnapshot> ReadAsync(
+        PlacementInput input,
+        IPlacementUnitOfWork? unit = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Claims a shard for a placement key, or returns the assignment that already holds it.</summary>
+    /// <param name="placementKey">The key to assign.</param>
+    /// <param name="proposedShard">The shard to assign when the key is unassigned, usually from <see cref="PlacementSeed"/>.</param>
+    /// <param name="expectedVersion">
+    /// 0 asserts the key is unassigned; a positive value is the <see cref="Assignment.Version"/> the caller last read.
+    /// </param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="cancellationToken">Cancels the claim.</param>
+    /// <returns>
+    /// The assignment now holding the key. A present row always wins, even over a stale positive expectation, so the
+    /// result can name a shard other than <paramref name="proposedShard"/>. A new assignment has
+    /// <see cref="Assignment.Version"/> 1 and <see cref="Assignment.PlacementEpoch"/> 1. A win is not permission to
+    /// dispatch: the caller re-reads a snapshot and resolves again.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="expectedVersion"/> is negative.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// <paramref name="expectedVersion"/> is positive but the key has no assignment; the catalog never inserts on it.
+    /// </exception>
+    Task<Assignment> ClaimAsync(
+        PlacementKey placementKey,
+        ShardAlias proposedShard,
+        long expectedVersion,
+        IPlacementUnitOfWork? unit = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Inserts a <see cref="IdentityState.Reserved"/> row for an exact identity.</summary>
+    /// <param name="identity">The exact identity to reserve; its shard must own <paramref name="placementKey"/>.</param>
+    /// <param name="placementKey">The key the identity is placed by.</param>
+    /// <param name="reservationOwner">The ledger-derived owner; never a raw caller key.</param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="cancellationToken">Cancels the reservation.</param>
+    /// <returns>The reserved row, with the <see cref="Assignment.PlacementEpoch"/> of the key's assignment.</returns>
+    /// <remarks>
+    /// Insert-only, even for the same owner: a replay goes through the ledger, never through a second reserve. A
+    /// reservation is never released on timeout, recycle or delete; an abandoned one stays blocked until explicit
+    /// reconciliation.
+    /// </remarks>
+    /// <exception cref="PlacementConflictException">
+    /// The identity already has a row (<see cref="PlacementRejectReason.Retired"/> when that row is retired, otherwise
+    /// <see cref="PlacementRejectReason.Occupied"/>), the key has no assignment
+    /// (<see cref="PlacementRejectReason.MissingAssignment"/>), or its assignment names another shard
+    /// (<see cref="PlacementRejectReason.ShardMismatch"/>).
+    /// </exception>
+    Task<IdentityRecord> ReserveIdentityAsync(
+        QualifiedIdentity identity,
+        PlacementKey placementKey,
+        ReservationOwner reservationOwner,
+        IPlacementUnitOfWork? unit = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Moves an identity row one step along its lifecycle.</summary>
+    /// <param name="expected">The full row the caller read; compared field by field under lock.</param>
+    /// <param name="nextState">
+    /// <see cref="IdentityState.Committed"/> from <see cref="IdentityState.Reserved"/> on create proof, or
+    /// <see cref="IdentityState.Retired"/> from <see cref="IdentityState.Committed"/> on delete proof.
+    /// </param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
+    /// <param name="cancellationToken">Cancels the transition.</param>
+    /// <returns>The row in its new state. The key, epoch and original reservation owner are unchanged.</returns>
+    /// <exception cref="ArgumentException"><paramref name="nextState"/> is not the one legal successor of the expected state.</exception>
+    /// <exception cref="PlacementConflictException">
+    /// The current row differs from <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
+    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>.
+    /// </exception>
+    /// <exception cref="PlacementUnavailableException">The row is absent; identity rows are never deleted.</exception>
+    Task<IdentityRecord> TransitionAsync(
+        IdentityRecord expected,
+        IdentityState nextState,
+        IPlacementUnitOfWork? unit = null,
+        CancellationToken cancellationToken = default);
+}
