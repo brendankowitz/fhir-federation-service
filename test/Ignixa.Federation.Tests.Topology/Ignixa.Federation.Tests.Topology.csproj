@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The offline topology oracle: fixture truth for detached, replaced, relocated and overlapping shards, and the detector
+    that judges observed searchset pages against it. Deliberately no ProjectReference and no product package, so a
+    product type reaching the shared fixture code breaks this build.
+  -->
+  <PropertyGroup>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <!-- BCL-only oracle sources (URL spelling, seeds, seed resolver, next-link rule), tested in the integration project; linked unchanged. -->
+  <ItemGroup>
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\NativeSearchsets.cs" Link="Oracle\NativeSearchsets.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleFixtures.cs" Link="Oracle\OracleFixtures.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\OracleSeeds.cs" Link="Oracle\OracleSeeds.cs" />
+    <Compile Include="..\Ignixa.Federation.Tests.Integration\Oracle\SeedResolver.cs" Link="Oracle\SeedResolver.cs" />
+  </ItemGroup>
+
+</Project>

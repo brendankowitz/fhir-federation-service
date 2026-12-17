@@ -12,5 +12,6 @@
     <Project Path="test/Ignixa.Federation.SampleClient.UnitTests/Ignixa.Federation.SampleClient.UnitTests.csproj" />
     <Project Path="test/Ignixa.Federation.Shards.UnitTests/Ignixa.Federation.Shards.UnitTests.csproj" />
     <Project Path="test/Ignixa.Federation.Tests.Integration/Ignixa.Federation.Tests.Integration.csproj" />
+    <Project Path="test/Ignixa.Federation.Tests.Topology/Ignixa.Federation.Tests.Topology.csproj" />
   </Folder>
 </Solution>

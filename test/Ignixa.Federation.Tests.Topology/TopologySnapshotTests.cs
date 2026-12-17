@@ -1,0 +1,183 @@
+using Ignixa.Federation.Tests.Integration.Oracle;
+using Ignixa.Federation.Tests.Topology.Fixtures;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.Topology;
+
+/// <summary>
+/// The named topologies pin exactly the facts the detector and the later container scenario rely on: who is public,
+/// which backing serves, which rows are live, and the only receipts and retirements that explain the other rows.
+/// </summary>
+public sealed class TopologySnapshotTests
+{
+    private static readonly ResourceKey EastDup = ResourceKey.Parse("east:Patient/dup");
+    private static readonly ResourceKey WestDup = ResourceKey.Parse("west:Patient/dup");
+
+    [Fact]
+    public void Detached_PublishesEastAndWestOnly_AndStageReservesOrdinalTwo()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Detached;
+
+        snapshot.Shards.Where(shard => shard.Published).Select(shard => (shard.Id, shard.Alias, shard.Ordinal))
+            .ShouldBe([("east", "k7q2", 0), ("west", "p5w8", 1)]);
+        FixtureShard stage = snapshot.Shard("stage");
+        (stage.Alias, stage.Ordinal, stage.Published).ShouldBe(("s3t9", 2, false));
+        snapshot.Addressed(stage).Role.ShouldBe(BackingRole.Staged);
+    }
+
+    [Fact]
+    public void Detached_StageHoldsExactlySixReceiptedCopies_NoneLive()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Detached;
+
+        PhysicalCopy[] staged = [.. snapshot.Copies.Where(copy => copy.Backing == "s0")];
+        staged.Select(copy => copy.Seed.Key).ShouldBe(TopologyFixtures.StageCopied, ignoreOrder: true);
+        staged.ShouldAllBe(copy => !snapshot.IsLive(copy));
+        foreach (PhysicalCopy copy in staged)
+        {
+            CopyReceipt receipt = snapshot.ReceiptFor(copy).ShouldNotBeNull();
+            receipt.MoveId.ShouldBe(TopologyFixtures.StageCopyMove);
+            receipt.Source.ShouldBe(new CopyLocator("e0", copy.Type, copy.Id, "1"));
+            snapshot.KeyOf(receipt.Source).ShouldBe(new ResourceKey("east", copy.Type, copy.Id));
+            snapshot.Marker(copy).ShouldBe(snapshot.Marker(snapshot.CopyAt(receipt.Source).ShouldNotBeNull()));
+            copy.LastUpdated.ShouldBe(TopologyFixtures.StagedAt);
+        }
+    }
+
+    [Fact]
+    public void Detached_BothDupsLive_EqualVersionAndInstantWithoutAReceipt_AreTwoIdentities()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Detached;
+
+        PhysicalCopy east = snapshot.LiveAt(EastDup).ShouldNotBeNull();
+        PhysicalCopy west = snapshot.LiveAt(WestDup).ShouldNotBeNull();
+        (east.VersionId, east.LastUpdated).ShouldBe((west.VersionId, west.LastUpdated));
+        snapshot.ReceiptFor(east).ShouldBeNull();
+        snapshot.ReceiptFor(west).ShouldBeNull();
+        snapshot.Marker(east).ShouldBe("Patient Orchid,Eli");
+        snapshot.Marker(west).ShouldBe("Patient Orchid,Gus");
+    }
+
+    [Fact]
+    public void Detached_AuthoritativeSeeds_AreExactlyTheCommittedEastAndWestRows()
+    {
+        OracleSeedSet committed = OracleScenario.Reference.LoadSeeds();
+
+        OracleSeedSet live = TopologyFixtures.Detached.AuthoritativeSeeds();
+
+        live.Owners.Keys.ShouldBe(["east", "west"], ignoreOrder: true);
+        foreach ((string owner, IReadOnlyList<SeedResource> rows) in committed.Owners)
+        {
+            live.Owners[owner].Select(row => row.Key).ShouldBe(rows.Select(row => row.Key), ignoreOrder: true);
+        }
+    }
+
+    [Fact]
+    public void Detached_ResolverOverTheLiveProjection_FindsBothOrchidsAsDistinctOwnerIdentities()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Detached;
+        var resolver = new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases.Shards, shardLocal: false);
+
+        SeedAnswer answer = resolver.Resolve(SeedQuery.Parse("Patient?name=Orchid"));
+
+        answer.Matches.Select(url => snapshot.Resolve(url)).ShouldBe([EastDup, WestDup], ignoreOrder: true);
+    }
+
+    [Fact]
+    public void StoredBody_BindsPlaceholderSubjectsToThePublicBase()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Detached;
+
+        snapshot.Marker(snapshot.LiveAt(ResourceKey.Parse("west:Observation/obs-dup-xref"))!)
+            .ShouldBe("Observation oracle-code -> https://east.topology.test/tenant-a/Patient/dup");
+        snapshot.Marker(snapshot.LiveAt(ResourceKey.Parse("east:Observation/tok-e-1"))!)
+            .ShouldBe("Observation tok-amber -> Patient/tok-pat-east");
+    }
+
+    [Fact]
+    public void Resolve_NamesTheShardOfTheLongestBase_AndExactlyTypeAndId()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Detached;
+
+        snapshot.Resolve("https://east.topology.test/tenant-a/Patient/dup").ShouldBe(EastDup);
+        snapshot.Resolve("https://stage.topology.test/tenant-c/Patient/tok-pat-east").ShouldBe(ResourceKey.Parse("stage:Patient/tok-pat-east"));
+        snapshot.Resolve("https://east.topology.test/tenant-a/Patient/dup/_history/1").ShouldBeNull();
+        snapshot.Resolve("https://east.topology.test/tenant-b/Patient/dup").ShouldBeNull();
+        snapshot.Resolve("https://dest.topology.test/tenant-d/Patient/dup").ShouldBeNull();
+    }
+
+    [Fact]
+    public void SameUrl_SwapsTheBackingOnly_PreservingEveryPublicFactAndRowMetadata()
+    {
+        TopologySnapshot before = TopologyFixtures.SameUrlBefore;
+        TopologySnapshot after = TopologyFixtures.SameUrlAfter;
+
+        after.Generation.ShouldNotBe(before.Generation);
+        after.Shard("east").ShouldBe(before.Shard("east"));
+        PhysicalBacking old = before.Addressed(before.Shard("east"));
+        PhysicalBacking current = after.Addressed(after.Shard("east"));
+        (old.Id, current.Id, current.Epoch).ShouldBe(("e0", "e1", old.Epoch + 1));
+        after.Backing("e0").Role.ShouldBe(BackingRole.Retained);
+        after.Retired.ShouldBeEmpty();
+
+        before.Live.Select(copy => (before.KeyOf(copy), copy.VersionId, copy.LastUpdated, before.Marker(copy)))
+            .ShouldBe(after.Live.Select(copy => (after.KeyOf(copy), copy.VersionId, copy.LastUpdated, after.Marker(copy))), ignoreOrder: true);
+        after.Copies.Where(copy => copy.Backing == "e0").ShouldAllBe(copy => !after.IsLive(copy));
+        foreach (PhysicalCopy copy in after.Copies.Where(copy => copy.Backing == "e1"))
+        {
+            CopyReceipt receipt = after.ReceiptFor(copy).ShouldNotBeNull();
+            (receipt.MoveId, receipt.Source.Backing).ShouldBe((TopologyFixtures.SameUrlMove, "e0"));
+            after.KeyOf(receipt.Source).ShouldBe(after.KeyOf(copy));
+        }
+    }
+
+    [Fact]
+    public void Relocated_MovesTheWholeUnitToDest_RetiresTheEastKeys_AndKeepsTheirBytesAndTheCollisionPair()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Relocated;
+
+        snapshot.Units[TopologyFixtures.TokEastUnit].ShouldBe("dest");
+        snapshot.Shard("dest").ClientBase.ShouldNotBe(snapshot.Shard("east").ClientBase);
+        foreach (string key in TopologyFixtures.StageCopied.Skip(1))
+        {
+            ResourceKey old = ResourceKey.Parse("east:" + key);
+            ResourceKey moved = ResourceKey.Parse("dest:" + key);
+            PhysicalCopy live = snapshot.LiveAt(moved).ShouldNotBeNull();
+            (live.VersionId, live.LastUpdated).ShouldBe(("1", TopologyFixtures.RelocatedAt));
+            snapshot.LiveAt(old).ShouldBeNull();
+            snapshot.Retirement(old).ShouldBe(new RetiredKey(old, TopologyFixtures.RelocateMove));
+            PhysicalCopy retained = snapshot.CopyAt("e0", old.Type, old.Id).ShouldNotBeNull();
+            snapshot.ReceiptFor(live).ShouldBe(new CopyReceipt(TopologyFixtures.RelocateMove, live.Locator, retained.Locator));
+        }
+
+        snapshot.LiveAt(EastDup).ShouldNotBeNull();
+        snapshot.LiveAt(WestDup).ShouldNotBeNull();
+        snapshot.LiveAt(ResourceKey.Parse("east:Patient/east-only")).ShouldNotBeNull();
+    }
+
+    [Fact]
+    public void Overlap_HasTwoUnpublishedCandidatesWithReservedOrdinals_AndThreeDistinctEastUnits()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Overlap;
+
+        snapshot.Shards.Where(shard => !shard.Published).Select(shard => (shard.Id, shard.Ordinal)).ShouldBe([("d1", 2), ("d2", 3)]);
+        snapshot.Copies.ShouldAllBe(copy => snapshot.Backing(copy.Backing).ShardId == "east" || snapshot.Backing(copy.Backing).ShardId == "west");
+        (string u, string v, string w) = TopologyFixtures.OverlapUnits;
+        new[] { u, v, w }.Distinct().Count().ShouldBe(3);
+        new[] { u, v, w }.ShouldAllBe(unit => snapshot.Units[unit] == "east");
+        snapshot.Live.Count(copy => copy.Unit == u).ShouldBe(5);
+    }
+
+    [Fact]
+    public void StageOnlyPatient_IsAStagedRowWithNoReceipt_OwnedByTheUnpublishedStage()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.StageOnlyPatient;
+
+        PhysicalCopy ghost = snapshot.CopyAt("s0", "Patient", "ref-a").ShouldNotBeNull();
+        snapshot.ReceiptFor(ghost).ShouldBeNull();
+        snapshot.IsLive(ghost).ShouldBeFalse();
+        snapshot.Units[ghost.Unit].ShouldBe("stage");
+        snapshot.Marker(ghost).ShouldBe("Patient Birch,Zane");
+        snapshot.AuthoritativeSeeds().Owners.Keys.ShouldBe(["east", "west"], ignoreOrder: true);
+    }
+}
