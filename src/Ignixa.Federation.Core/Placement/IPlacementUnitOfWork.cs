@@ -65,7 +65,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <param name="evidence">
     /// Exactly one record for each effective change the unit made, and nothing else, in dependency order: a record
     /// follows any record it depends on, including its chain predecessor. The caller supplies each record's content and
-    /// its chain position (stream, key and sequence); the unit owns the <see cref="EvidenceRecord.PrevHash"/> value.
+    /// its chain position (stream, key and sequence); the unit owns the <see cref="EvidenceRecord.PrevHash"/> value and
+    /// is the authority for each record's required replay facts.
     /// The list is copied when the call starts, so later changes to it have no effect.
     /// </param>
     /// <param name="cancellationToken">
@@ -84,9 +85,22 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <para>
     /// <b>Validate.</b> Before any append, the copied list is matched one to one against the frozen changes: each
     /// change has exactly one record, and each record matches its change in stream, key, sequence, transition and
-    /// target, and carries <see cref="ActivationId"/>. A missing, extra, duplicate or mismatched record is rejected, so
-    /// a mixed unit cannot commit a reservation while submitting only its ledger record. The list is empty only for a
-    /// unit with no effective change.
+    /// target, and carries <see cref="ActivationId"/>. A header match is not enough, so the facts are checked too
+    /// (below). A missing, extra, duplicate or mismatched record is rejected, so a mixed unit cannot commit a
+    /// reservation while submitting only its ledger record. The list is empty only for a unit with no effective change.
+    /// </para>
+    /// <para>
+    /// <b>Facts.</b> The unit, not the caller, is the authority for each record's required replay facts. Before any
+    /// append it derives them from the frozen change itself: <c>unitBinding</c>, the unit's stable binding, on every
+    /// record; the placement key a claim assigned; the identity and reservation owner of a reservation, and the
+    /// original owner a later transition keeps; and the nonempty <c>fingerprint</c>, <c>callerScopeHash</c> and
+    /// <c>interactionKind</c> of a ledger change. The full set per transition is listed in
+    /// <c>docs/vnext/write-placement.md</c>. The record the unit encodes carries every derived fact with exactly the
+    /// derived value, compared ordinally (for a protected fact, its decoded value). A provider may get there by
+    /// validating the supplied facts, where a missing or differing required fact is rejected, or by overwriting them
+    /// from the change; even then a supplied value that differs is rejected, never silently replaced. Any other fact
+    /// must be in the codec's allowlist for the record's stream and transition and must not contradict the change. So
+    /// SQL never commits one reservation owner while the immutable evidence names another.
     /// </para>
     /// <para>
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt
@@ -110,8 +124,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <exception cref="ArgumentException">
     /// <paramref name="evidence"/> holds a <see langword="null"/> record or one whose
     /// <see cref="EvidenceRecord.ActivationId"/> is not <see cref="ActivationId"/>, or does not match the frozen
-    /// effective changes one to one. Rejected before any append; the unit rolls back without sending COMMIT and is
-    /// doomed.
+    /// effective changes one to one; or a record's required replay facts are missing or differ from the values derived
+    /// from its change, or it carries a fact outside the allowlist or one that contradicts the change. Rejected before
+    /// any append; the unit rolls back without sending COMMIT and is doomed.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The unit was already committed, disposed or doomed. The rejected call initiates no further commit, but proves

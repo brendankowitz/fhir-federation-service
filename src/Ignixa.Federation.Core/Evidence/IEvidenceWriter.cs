@@ -14,8 +14,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// and the commit: it freezes the unit, appends the unit's evidence through this writer in dependency order, and only
 /// then commits. Evidence for every change is durable before the single SQL commit, and nothing is dispatched until
 /// that commit is confirmed. A caller never appends a unit-owned decision itself; it passes the records to
-/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>, which also binds each record's predecessor hash to the
-/// durable receipt this writer returned for its predecessor and records every receipt in the same SQL transaction. A failed or uncertain append dooms the unit: the commit
+/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>, which is the authority for each record's required replay
+/// facts, binds each record's predecessor hash to the durable receipt this writer returned for its predecessor, and
+/// records every receipt in the same SQL transaction. A failed or uncertain append dooms the unit: the commit
 /// rolls back and throws <see cref="Placement.PlacementUnavailableException"/>, the write fails with 503 before any
 /// dispatch, and no other owner is chosen.
 /// </para>
