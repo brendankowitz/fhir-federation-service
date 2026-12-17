@@ -46,6 +46,8 @@ internal sealed record RefusalCase(string Id, string Request, int Status, string
 /// </summary>
 internal sealed class TopologyCase
 {
+    // The stock LimitOptions.DefaultPageSize (src/Ignixa.Federation.Core/Configuration/LimitOptions.cs:7); no fixture host overrides it.
+    private const int StockDefaultPageSize = 20;
     /// <param name="expectedFindings">The findings a correct judgement of the case's live host reports, in detector order; empty for a positive case.</param>
     /// <param name="companionWalk">The id of the row walk a count is paired with, since a missing row and a leaked one can cancel in a total.</param>
     /// <exception cref="ArgumentException">
@@ -98,7 +100,7 @@ internal sealed class TopologyCase
         // The resolver parses the predicate only; result controls change the shape of the answer, not its members.
         SeedQuery parsed = SeedQuery.Parse(parts[0] + "?" + string.Join("&", predicate));
         ResourceType = parsed.ResourceType;
-        PageSize = parsed.Count;
+        PageSize = parsed.Count ?? StockDefaultPageSize;
         RowSurface = parsed.Inclusion == SeedInclusion.Forward ? Surface.Include
             : parsed.Inclusion == SeedInclusion.Reverse ? Surface.RevInclude
             : parsed.Chained ? Surface.Chain
@@ -153,8 +155,11 @@ internal sealed class TopologyCase
 
     public string ResourceType { get; }
 
-    /// <summary>Gets the requested <c>_count</c>: every nonterminal page carries exactly this many matches. Null when the query leaves it to the gateway.</summary>
-    public int? PageSize { get; }
+    /// <summary>
+    /// Gets the effective page size: the requested <c>_count</c>, else the gateway's stock default. Every nonterminal page
+    /// carries exactly this many matches and the last at most this many, so a short page cannot pass as a full one.
+    /// </summary>
+    public int PageSize { get; }
 
     /// <summary>Gets the path a live run sends with <c>GetAsync</c>.</summary>
     public string Request => "/" + Query;

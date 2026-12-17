@@ -212,10 +212,10 @@ internal static class AuthoritativeCopyDetector
             }
 
             var result = new List<Page>();
-            var nextLinks = new HashSet<string>(StringComparer.Ordinal);
+            var cursors = new HashSet<string>(StringComparer.Ordinal);
             for (int index = 0; index < pages.Count; index++)
             {
-                if (Normalize(index + 1, pages[index], terminal: index == pages.Count - 1, nextLinks) is { } page)
+                if (Normalize(index + 1, pages[index], terminal: index == pages.Count - 1, cursors) is { } page)
                 {
                     result.Add(page);
                 }
@@ -224,7 +224,7 @@ internal static class AuthoritativeCopyDetector
             return result;
         }
 
-        private Page? Normalize(int number, ObservedPage observed, bool terminal, HashSet<string> nextLinks)
+        private Page? Normalize(int number, ObservedPage observed, bool terminal, HashSet<string> cursors)
         {
             if (observed.Status != 200)
             {
@@ -276,7 +276,8 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, "The page has no next link, but another page follows.");
             }
 
-            if (next is not null && !nextLinks.Add(next))
+            // The server redeems the decoded ct value, so ct=1 and ct=%31 are one cursor; its payload stays opaque.
+            if (next is not null && !cursors.Add(Uri.UnescapeDataString(next[_continuation.Length..].Replace('+', ' '))))
             {
                 return Reject(number, null, "The page repeats an earlier next link.");
             }
@@ -326,8 +327,9 @@ internal static class AuthoritativeCopyDetector
                 return null;
             }
 
-            if (@case.PageSize is { } size && @case.CountForm != CountForm.CountOnly)
+            if (@case.CountForm != CountForm.CountOnly)
             {
+                int size = @case.PageSize;
                 if (!terminal && page.Matches.Count != size)
                 {
                     return Reject(number, null, $"The page has {page.Matches.Count} matches, not the page size {size}.");

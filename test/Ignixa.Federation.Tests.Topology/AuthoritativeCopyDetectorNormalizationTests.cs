@@ -37,6 +37,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["truncated"] = (() => [.. SearchMixed.Take(2)], [Invalid(2, null, "The last observed page has a next link, so the walk is truncated.")]),
         ["missing next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().RemoveAt(1)), [Invalid(1, null, "The page has no next link, but another page follows.")]),
         ["cycle"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1"), [Invalid(2, null, "The page repeats an earlier next link.")]),
+        ["cycle through an escaped token"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%31"), [Invalid(2, null, "The page repeats an earlier next link.")]),
         ["entry object"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"] = new JsonObject()), [Invalid(1, null, "The entry element is not an array of objects.")]),
         ["entry null"] = (() => SearchMixed.EditPage(3, bundle => bundle["entry"] = null), [Invalid(3, null, "The entry element is not an array of objects.")]),
         ["total null on a walk that requested none"] = (() => SearchMixed.EditPage(1, bundle => bundle["total"] = null), [Invalid(1, null, "The page carries a total, but none was requested.")]),

@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Topology.Fixtures;
 using Shouldly;
 using static Ignixa.Federation.Tests.Topology.Fixtures.FindingReason;
@@ -66,6 +67,34 @@ public sealed class AuthoritativeCopyDetectorChainTests
         });
 
         AuthoritativeCopyDetector.Judge(TopologyCases.Get("topology.chain.distributed"), TopologyFixtures.GatewayRoot, reversed).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void DistributedChain_SplitShortOfTheStockPageSize_IsInvalid()
+    {
+        // No _count, so the gateway's stock page size governs: three hits never span two pages.
+        JsonObject bundle = JsonNode.Parse(ChainDistributed[0].Body)!.AsObject();
+        JsonObject[] entries = [.. bundle["entry"]!.AsArray().Select(entry => entry!.DeepClone().AsObject())];
+        IReadOnlyList<ObservedPage> split =
+        [
+            Page(entries[..1], next: TopologyFixtures.GatewayRoot + "/Observation?ct=1"),
+            Page(entries[1..], next: null),
+        ];
+
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get("topology.chain.distributed"), TopologyFixtures.GatewayRoot, split).ShouldBe(
+            [new Finding(Surface.Chain, FindingReason.InvalidArtifact, 1, null, null, 0, 0, "The page has 1 matches, not the page size 20.")]);
+
+        ObservedPage Page(JsonObject[] rows, string? next)
+        {
+            var page = new JsonObject
+            {
+                ["resourceType"] = "Bundle",
+                ["type"] = "searchset",
+                ["link"] = next is null ? new JsonArray() : new JsonArray(new JsonObject { ["relation"] = "next", ["url"] = next }),
+                ["entry"] = new JsonArray(rows),
+            };
+            return new ObservedPage(200, page.ToJsonString());
+        }
     }
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
