@@ -106,9 +106,13 @@ internal static class PrimarySearchEndpoints
 
     /// <summary>
     /// Checks every configured write credential at startup, from configuration alone and without acquiring one: a cold host
-    /// builds no registry until a view is prepared. The raw shape comes first, because binding silently drops a
-    /// <c>WriteAuth</c> that is a scalar, an explicit JSON <c>null</c> or an empty object, which would leave the shard looking
-    /// as if it had none; then each bound pair is checked as the registry checks it.
+    /// builds no registry until a view is prepared. The raw shape comes first, because binding silently drops what is not
+    /// usable: a <c>WriteAuth</c> that is a scalar, an explicit JSON <c>null</c> or an empty object would leave the shard
+    /// looking as if it had none, and a dropped or blank field (a <c>ClientId</c> that is an object, an array, <c>null</c>,
+    /// empty or blank; the JSON provider reads <c>[]</c> as empty) would turn a user-assigned managed identity into the
+    /// host's system-assigned one. So a present <c>WriteAuth</c> must be an object, each of its credential fields that is
+    /// present must be one non-blank value, and only omitting a field leaves it unset. Unknown fields are ignored, as for
+    /// <c>Auth</c>. Then each bound pair is checked as the registry checks it.
     /// </summary>
     /// <exception cref="InvalidOperationException">A write credential is malformed or names the read principal; the message carries configuration paths only.</exception>
     private static void ValidateWriteCredentials(ConfigurationManager configuration)
@@ -120,9 +124,26 @@ internal static class PrimarySearchEndpoints
             // Presence among the row's children: a null or empty object neither exists nor has a value, but was written.
             IConfigurationSection? writeAuth = row.GetChildren()
                 .FirstOrDefault(child => string.Equals(child.Key, nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase));
-            if (writeAuth is not null && (!string.IsNullOrEmpty(writeAuth.Value) || !writeAuth.GetChildren().Any()))
+            if (writeAuth is null)
             {
-                errors.Add($"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}: must be an object holding the write credential's settings.");
+                continue;
+            }
+
+            string path = $"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}";
+            if (!string.IsNullOrEmpty(writeAuth.Value) || !writeAuth.GetChildren().Any())
+            {
+                errors.Add($"{path}: must be an object holding the write credential's settings.");
+                continue;
+            }
+
+            // Only the credential's own fields, reported by their canonical names: a provider-supplied key is never echoed.
+            foreach (string field in CredentialFields)
+            {
+                if (writeAuth.GetChildren().FirstOrDefault(child => string.Equals(child.Key, field, StringComparison.OrdinalIgnoreCase)) is { } value
+                    && (value.GetChildren().Any() || string.IsNullOrWhiteSpace(value.Value)))
+                {
+                    errors.Add($"{path}:{field}: must be a single non-blank value; omit it to leave it unset.");
+                }
             }
         }
 
@@ -139,6 +160,15 @@ internal static class PrimarySearchEndpoints
                 "The Federation write credentials are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));
         }
     }
+
+    private static readonly string[] CredentialFields =
+    [
+        nameof(AuthOptions.Type),
+        nameof(AuthOptions.Resource),
+        nameof(AuthOptions.ClientId),
+        nameof(AuthOptions.TenantId),
+        nameof(AuthOptions.SecretName),
+    ];
 
     /// <summary>Starts the single search budget after routing but before the explicit authentication middleware.</summary>
     public static void UsePrimarySearchBudget(this WebApplication app)

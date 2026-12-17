@@ -334,7 +334,7 @@ public sealed class QualifiedWriteTests
             using SearchHost host = SearchHost.Start(setup =>
             {
                 Configure(setup);
-                setup.Settings["Federation:Shards:0:WriteAuth:ClientId"] = "";
+                setup.Settings.Remove("Federation:Shards:0:WriteAuth:ClientId");
                 setup.Settings["Federation:Shards:0:WriteAuth:Resource"] = "https://other.example";
             });
         });
@@ -370,7 +370,7 @@ public sealed class QualifiedWriteTests
                 Configure(setup);
                 setup.Capabilities = null;
                 setup.WaitForReadiness = false;
-                setup.Settings["Federation:Shards:0:WriteAuth:ClientId"] = "";
+                setup.Settings.Remove("Federation:Shards:0:WriteAuth:ClientId");
                 setup.Settings["Federation:Shards:0:WriteAuth:Resource"] = "https://other.example";
             });
         });
@@ -386,7 +386,7 @@ public sealed class QualifiedWriteTests
             Configure(setup, enabled: false);
             setup.Capabilities = null;
             setup.WaitForReadiness = false;
-            setup.Settings["Federation:Shards:0:WriteAuth:ClientId"] = "";
+            setup.Settings.Remove("Federation:Shards:0:WriteAuth:ClientId");
         });
 
         host.Shards.Calls.ShouldBeEmpty();

@@ -159,6 +159,39 @@ public sealed class WritesDisabledReleaseCheckTests
         failure.Message.ShouldContain("Federation:Shards:0:WriteAuth", Case.Sensitive, because);
     }
 
+    public static TheoryData<string, string> MalformedWriteAuthField => new()
+    {
+        { "an object", """{"Value":"writer"}""" },
+        { "an empty object", "{}" },
+        { "an array", """["writer"]""" },
+        { "an empty array, which the JSON provider reads as an empty value", "[]" },
+        { "an explicit null", "null" },
+        { "an empty string", "\"\"" },
+        { "whitespace", "\"  \"" },
+    };
+
+    /// <summary>
+    /// Binding drops a field that is not a usable single value, and a dropped or blank <c>ClientId</c> silently makes a managed
+    /// identity the host's system-assigned one. With writes enabled, every supplied <c>WriteAuth</c> field must therefore be a
+    /// non-blank scalar; only omitting a field means absent.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(MalformedWriteAuthField))]
+    public async Task ColdStartupWithWritesEnabled_RefusesAWriteAuthFieldThatIsNotASingleValue(string because, string json)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root => ((JsonObject)Shard(root, 0)["WriteAuth"]!)["ClientId"] = JsonNode.Parse(json);
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
+            () =>
+            {
+                using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
+            },
+            because);
+
+        failure.Message.ShouldContain("Federation:Shards:0:WriteAuth:ClientId", Case.Sensitive, because);
+    }
+
     [Fact]
     public async Task ColdStartupWithWritesDisabled_IgnoresAMalformedWriteAuthInTheSettingsFile()
     {
