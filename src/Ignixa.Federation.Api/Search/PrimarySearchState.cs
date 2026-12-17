@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.RegularExpressions;
 using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Core.Configuration;
@@ -21,8 +22,9 @@ namespace Ignixa.Federation.Api.Search;
 /// <see cref="Current"/> once and uses only that bundle, so a publication never changes a request in flight.
 /// <para>
 /// Capture the raw search options at startup so publication cannot mix newly reloaded settings with the host's startup
-/// settings. The host start already rejects a malformed value or a policy rule failure (<see cref="FederationPolicy"/>);
-/// the shard rules need a view's profiles, so they are checked when a view is prepared.
+/// settings: that copy is the <see cref="FederationPolicy"/>, the same one the host start validates. A malformed value or a
+/// policy rule failure fails the host start, and fails <see cref="Create"/> before the seed view is resolved; the shard
+/// rules need a view's profiles, so they are checked when a view is prepared.
 /// </para>
 /// Readers do not take the writer lock. Manual <see cref="Publish"/> serializes its build and swap and uses unconditional
 /// currency. A proof-backed source prepares outside its commit gate and owns the order of its installs and withdrawals.
@@ -38,7 +40,7 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     private readonly IServiceProvider _services;
     private readonly IFederationSearchSpecification _specification;
     private readonly SearchHostSettings _settings;
-    private readonly KeyValuePair<string, string?>[] _federation;
+    private readonly IReadOnlyList<KeyValuePair<string, string?>> _federation;
     private readonly Lock _writer = new();
     private Ready? _current;
 
@@ -47,7 +49,7 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         _services = services;
         _specification = services.GetRequiredService<IFederationSearchSpecification>();
         _settings = settings;
-        _federation = Snapshot(services.GetRequiredService<IConfiguration>());
+        _federation = services.GetRequiredService<FederationPolicy>().Settings;
     }
 
     /// <summary>
@@ -90,21 +92,51 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         return new Ready(search, statement, isCurrent);
     }
 
-    /// <summary>The non-null <c>Federation</c> settings, relative to the section, as one immutable startup copy.</summary>
-    internal static KeyValuePair<string, string?>[] Snapshot(IConfiguration configuration) =>
-        [.. configuration.GetSection(FederationOptions.SectionName)
-            .AsEnumerable(makePathsRelative: true)
-            .Where(entry => entry.Value is not null)];
+    /// <summary>
+    /// The <c>Federation</c> settings, relative to the section, as one immutable copy. A leaf keeps an explicit
+    /// <see langword="null"/> (such as a JSON <c>null</c>), so <see cref="Bind"/> can tell it from an omitted setting.
+    /// </summary>
+    internal static KeyValuePair<string, string?>[] Snapshot(IConfiguration configuration)
+    {
+        IConfigurationSection federation = configuration.GetSection(FederationOptions.SectionName);
+        int prefix = federation.Path.Length + 1;
+        var settings = new List<KeyValuePair<string, string?>>();
+        var pending = new Stack<IConfigurationSection>(federation.GetChildren());
+        while (pending.TryPop(out IConfigurationSection? section))
+        {
+            bool leaf = true;
+            foreach (IConfigurationSection child in section.GetChildren())
+            {
+                leaf = false;
+                pending.Push(child);
+            }
+
+            if (leaf || section.Value is not null)
+            {
+                settings.Add(new(section.Path[prefix..], section.Value));
+            }
+        }
+
+        return [.. settings];
+    }
 
     /// <summary>Binds <see cref="FederationOptions"/> from a <see cref="Snapshot"/>.</summary>
     /// <exception cref="InvalidOperationException">
-    /// A value cannot be converted. The message names only the setting's path, never the value; there is no inner exception.
+    /// A value cannot be converted, or a scalar setting is an explicit <see langword="null"/>, an object or an array. The
+    /// message names only the settings' paths, one per line, never a value; there is no inner exception.
     /// </exception>
     internal static FederationOptions Bind(IEnumerable<KeyValuePair<string, string?>> federation)
     {
         var options = new FederationOptions();
         using var snapshot = new ConfigurationManager();
         snapshot.AddInMemoryCollection(federation);
+        var shapes = new List<string>();
+        CheckScalarShapes(snapshot.GetChildren(), typeof(FederationOptions), shapes);
+        if (shapes.Count > 0)
+        {
+            throw new InvalidOperationException(string.Join(Environment.NewLine, shapes));
+        }
+
         try
         {
             snapshot.Bind(options);
@@ -115,12 +147,67 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
             // exception quotes it too. Only the path, matched at the end of the message, is kept.
             Match path = BinderPath().Match(malformed.Message);
             throw new InvalidOperationException(path.Success
-                ? $"{FederationOptions.SectionName}:{path.Groups["path"].Value}: is not a valid value."
+                ? Invalid(path.Groups["path"].Value)
                 : $"{FederationOptions.SectionName}: a setting is not a valid value.");
         }
 
         return options;
     }
+
+    // The binder silently skips a scalar that is null, an object or an array, leaving the default to be validated in its
+    // place. Each is reported instead. A null nullable scalar (such as an optional string) still means "not set".
+    private static void CheckScalarShapes(IEnumerable<IConfigurationSection> sections, Type type, List<string> failures)
+    {
+        foreach (IConfigurationSection section in sections)
+        {
+            if (type.GetProperty(section.Key, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)?.PropertyType
+                is not { } member)
+            {
+                continue;
+            }
+
+            CheckShape(section, member, failures);
+        }
+    }
+
+    private static void CheckShape(IConfigurationSection section, Type member, List<string> failures)
+    {
+        if (IsScalar(member))
+        {
+            bool nonNullable = member.IsValueType && Nullable.GetUnderlyingType(member) is null;
+            if (section.GetChildren().Any() || (section.Value is null && nonNullable))
+            {
+                failures.Add(Invalid(section.Path));
+            }
+
+            return;
+        }
+
+        if (member != typeof(string) && member.GetInterfaces().Append(member).FirstOrDefault(IsEnumerable) is { } enumerable)
+        {
+            Type element = enumerable.GetGenericArguments()[0];
+            foreach (IConfigurationSection item in section.GetChildren())
+            {
+                CheckShape(item, element, failures);
+            }
+
+            return;
+        }
+
+        CheckScalarShapes(section.GetChildren(), member, failures);
+    }
+
+    private static bool IsEnumerable(Type type) => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>);
+
+    private static bool IsScalar(Type type)
+    {
+        Type underlying = Nullable.GetUnderlyingType(type) ?? type;
+        return underlying.IsPrimitive || underlying.IsEnum || underlying == typeof(string) || underlying == typeof(decimal)
+            || underlying == typeof(TimeSpan) || underlying == typeof(DateTimeOffset) || underlying == typeof(DateTime)
+            || underlying == typeof(Guid) || underlying == typeof(Uri);
+    }
+
+    private static string Invalid(string path) => $"{FederationOptions.SectionName}:{path}: is not a valid value.";
 
     [GeneratedRegex(@"' at '(?<path>[A-Za-z0-9_:]+)' to type '[^']*'\.\z", RegexOptions.CultureInvariant)]
     private static partial Regex BinderPath();
@@ -136,9 +223,12 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     /// <param name="services">The application services.</param>
     /// <param name="settings">The validated host settings.</param>
     /// <returns>The state, cold when no view is registered.</returns>
+    /// <exception cref="Microsoft.Extensions.Options.OptionsValidationException">The <see cref="FederationPolicy"/> is invalid; no seed is resolved.</exception>
     /// <exception cref="InvalidOperationException">A view is registered but search cannot be built (see <see cref="PrimarySearch.Create"/>).</exception>
     public static PrimarySearchState Create(IServiceProvider services, SearchHostSettings settings)
     {
+        // Checked before the seed is resolved, so an invalid setting never runs a seed factory.
+        services.GetRequiredService<FederationPolicy>().ThrowIfInvalid();
         var state = new PrimarySearchState(services, settings);
         state.Publish(services.GetService<SearchCapabilities>());
         return state;
