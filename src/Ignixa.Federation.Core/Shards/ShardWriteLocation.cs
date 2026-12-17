@@ -55,6 +55,14 @@ public static class ShardWriteLocation
         }
 
         string[] segments = absolute.Split('/');
+
+        // "https:", "", the authority, then the path. An empty path segment, such as the one in ".../fhir//Patient/p1", is
+        // malformed even where canonicalizing the base would hide it.
+        if (segments.AsSpan(Math.Min(3, segments.Length)).Contains(string.Empty))
+        {
+            return false;
+        }
+
         int tail = segments.Length >= 2 && segments[^2] == History ? 4 : 2;
         // "https:", "", the authority, then at least the type and id.
         if (segments.Length < 3 + tail)

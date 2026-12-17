@@ -127,20 +127,13 @@ public sealed class ShardRegistry
 
             ShardAuth? auth = ShardAuth.Parse(options.Auth, $"{path}:Auth", found);
 
-            // The mutation identity (vNext V1) is read only when writes are enabled: optional, parsed exactly like Auth, and
-            // a separate principal. Disabled, a stale or invalid value is inert and never reaches a descriptor.
+            // The mutation identity (vNext V1) is read only when writes are enabled. Disabled, a stale or invalid value is
+            // inert and never reaches a descriptor.
             ShardAuth? writeAuth = null;
             bool writeAuthValid = true;
             if (writesEnabled && options.WriteAuth is not null)
             {
-                int before = found.Count;
-                writeAuth = ShardAuth.Parse(options.WriteAuth, $"{path}:WriteAuth", found);
-                writeAuthValid = found.Count == before;
-                if (writeAuth is not null && auth is not null && writeAuth.NamesSamePrincipalAs(auth))
-                {
-                    found.Add($"{path}:WriteAuth: must name a different principal from Auth.");
-                    writeAuthValid = false;
-                }
+                (writeAuth, writeAuthValid) = ParseWriteAuth(options.WriteAuth, auth, path, found);
             }
 
             if (id is not null && alias is not null && baseUrl is not null && profile is not null && auth is not null && writeAuthValid)
@@ -152,6 +145,32 @@ public sealed class ShardRegistry
         registry = found.Count == 0 ? new ShardRegistry(descriptors) : null;
         errors = found.AsReadOnly();
         return registry is not null;
+    }
+
+    /// <summary>
+    /// Validates every configured <see cref="ShardOptions.WriteAuth"/> against its shard's <see cref="ShardOptions.Auth"/>
+    /// (vNext V1) from configuration alone: each parses, and names a different principal from the read credential. Needs no
+    /// backend profile and acquires no credential, so a host with writes enabled can refuse a bad pair at startup, before any
+    /// registry is built.
+    /// </summary>
+    /// <param name="shards">The configured shards, in ordinal order. A <see langword="null"/> entry is skipped; registry construction reports it.</param>
+    /// <returns>Every problem, each prefixed with its configuration path; empty when every write credential is valid. Auth values are never echoed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shards"/> is <see langword="null"/>.</exception>
+    public static IReadOnlyList<string> ValidateWriteAuth(IEnumerable<ShardOptions> shards)
+    {
+        ArgumentNullException.ThrowIfNull(shards);
+        var found = new List<string>();
+        int i = 0;
+        foreach (ShardOptions? options in shards)
+        {
+            string path = $"{ShardsPath}:{i++}";
+            if (options?.WriteAuth is { } writeOptions)
+            {
+                _ = ParseWriteAuth(writeOptions, ShardAuth.Parse(options.Auth, $"{path}:Auth", found), path, found);
+            }
+        }
+
+        return found.AsReadOnly();
     }
 
     /// <summary>Validates configured shards and builds a registry with writes disabled: every <see cref="ShardOptions.WriteAuth"/> is ignored.</summary>
@@ -185,6 +204,19 @@ public sealed class ShardRegistry
             : throw new ArgumentException(
                 $"Invalid shard configuration:{Environment.NewLine}{string.Join(Environment.NewLine, errors)}",
                 nameof(shards));
+    }
+
+    // The mutation identity: parsed exactly like Auth, and a separate principal from it.
+    private static (ShardAuth? WriteAuth, bool Valid) ParseWriteAuth(AuthOptions writeOptions, ShardAuth? auth, string path, List<string> found)
+    {
+        int before = found.Count;
+        ShardAuth? writeAuth = ShardAuth.Parse(writeOptions, $"{path}:WriteAuth", found);
+        if (writeAuth is not null && auth is not null && writeAuth.NamesSamePrincipalAs(auth))
+        {
+            found.Add($"{path}:WriteAuth: must name a different principal from Auth.");
+        }
+
+        return (writeAuth, found.Count == before);
     }
 
     /// <summary>Finds a shard by its identifier (ordinal, case-sensitive).</summary>

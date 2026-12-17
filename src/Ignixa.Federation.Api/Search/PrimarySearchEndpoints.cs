@@ -1,6 +1,8 @@
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Api.Reads;
+using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Shards;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.Features;
@@ -54,6 +56,19 @@ internal static class PrimarySearchEndpoints
             return catalog
                 ? throw new InvalidOperationException($"{CatalogBackendSelection.ModePath} requires a valid {SearchHostSettings.SectionName} section.")
                 : builder;
+        }
+
+        if (settings.WritesEnabled)
+        {
+            // A cold host builds no registry until a view is prepared, so check every write-credential pair now, from
+            // configuration alone; no credential is acquired.
+            var shards = new List<ShardOptions>();
+            builder.Configuration.GetSection($"{FederationOptions.SectionName}:Shards").Bind(shards);
+            if (ShardRegistry.ValidateWriteAuth(shards) is { Count: > 0 } errors)
+            {
+                throw new InvalidOperationException(
+                    "The Federation write credentials are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));
+            }
         }
 
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);

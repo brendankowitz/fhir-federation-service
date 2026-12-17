@@ -107,6 +107,26 @@ public sealed class WritesDisabledReleaseCheckTests
         host.Services.GetRequiredService<ShardRegistry>().Version.ShouldBe(rig.Registry.Version);
     }
 
+    /// <summary>
+    /// A switch that is a section rather than a boolean scalar is refused at startup, not read as off. Only a file-based
+    /// configuration can express it (the test host's setting channel also passes every parent path with an empty value), so
+    /// this uses the rig, whose host reads its <c>Federation</c> settings from <c>appsettings.json</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Writes:Enabled:0")]
+    [InlineData("Federation:Writes:Enabled:Value")]
+    public async Task ASwitchWithChildren_FailsStartup(string key)
+    {
+        await using var rig = new CatalogBackendRig();
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
+        {
+            using SearchHost host = rig.Start(setup => setup.Settings[key] = "true");
+        });
+
+        failure.Message.ShouldContain("Federation:Writes:Enabled");
+    }
+
     /// <summary>Sends one admitted write of each kind; enabled, each is refused before dispatch, disabled each is the v1 405.</summary>
     private static async Task WriteAsync(SearchHost host, bool writesEnabled, string writer)
     {

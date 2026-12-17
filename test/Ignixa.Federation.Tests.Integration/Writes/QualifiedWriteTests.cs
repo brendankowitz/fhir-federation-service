@@ -356,6 +356,148 @@ public sealed class QualifiedWriteTests
         });
     }
 
+    /// <summary>
+    /// With no seed view the host starts cold and builds no registry until a view is prepared, so the write-credential pairs
+    /// are checked at startup itself when writes are enabled, from configuration alone (no credential is acquired).
+    /// </summary>
+    [Fact]
+    public void ColdStartup_WithWritesEnabledAndAWriteAuthNamingTheReadPrincipal_Fails()
+    {
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
+        {
+            using SearchHost host = SearchHost.Start(setup =>
+            {
+                Configure(setup);
+                setup.Capabilities = null;
+                setup.WaitForReadiness = false;
+                setup.Settings["Federation:Shards:0:WriteAuth:ClientId"] = "";
+                setup.Settings["Federation:Shards:0:WriteAuth:Resource"] = "https://other.example";
+            });
+        });
+
+        Chain(failure).ShouldContain(e => e.Message.Contains("Federation:Shards:0:WriteAuth: must name a different principal from Auth.", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ColdStartup_WithWritesDisabled_IgnoresTheSameWriteAuth()
+    {
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            Configure(setup, enabled: false);
+            setup.Capabilities = null;
+            setup.WaitForReadiness = false;
+            setup.Settings["Federation:Shards:0:WriteAuth:ClientId"] = "";
+        });
+
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// Write-only settings never make a host a read host: a <c>Federation:Host</c> holding only <c>WriteRoles</c>, with writes
+    /// off, is an unconfigured host exactly as without it. Partial read settings are still refused.
+    /// </summary>
+    [Fact]
+    public async Task WithWritesDisabled_AHostSectionWithOnlyWriteRoles_IsNotAReadHost()
+    {
+        using SearchHost bare = SearchHost.Start(setup =>
+        {
+            setup.Unconfigure();
+            setup.WaitForReadiness = false;
+        });
+        using SearchHost stale = SearchHost.Start(setup =>
+        {
+            setup.Unconfigure();
+            setup.WaitForReadiness = false;
+            setup.Settings[$"Federation:Host:WriteRoles:{WriterRole}:0"] = "Patient";
+        });
+
+        foreach (string path in new[] { "/Patient?name=Orchid", "/health/ready", "/metadata" })
+        {
+            using HttpResponseMessage expected = await bare.Client.GetAsync(new Uri(path, UriKind.Relative), TestContext.Current.CancellationToken);
+            using HttpResponseMessage actual = await stale.Client.GetAsync(new Uri(path, UriKind.Relative), TestContext.Current.CancellationToken);
+            actual.StatusCode.ShouldBe(expected.StatusCode, path);
+            (await actual.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))
+                .ShouldBe(await expected.Content.ReadAsStringAsync(TestContext.Current.CancellationToken), path);
+        }
+    }
+
+    [Theory]
+    [InlineData("Federation:Host:Audience", "federation")]
+    [InlineData("Federation:Host:PublicBaseUrl", "https://fhir.example.test/federation")]
+    public void APartialReadHostSection_StillFailsStartup(string key, string value)
+    {
+        Should.Throw<Exception>(() =>
+        {
+            using SearchHost host = SearchHost.Start(setup =>
+            {
+                setup.Unconfigure();
+                setup.WaitForReadiness = false;
+                setup.Settings[$"Federation:Host:WriteRoles:{WriterRole}:0"] = "Patient";
+                setup.Settings[key] = value;
+            });
+        });
+    }
+
+    [Fact]
+    public void WithWritesEnabled_AHostSectionWithOnlyWriteRoles_FailsStartup()
+    {
+        Should.Throw<InvalidOperationException>(() =>
+        {
+            using SearchHost host = SearchHost.Start(setup =>
+            {
+                setup.Unconfigure();
+                setup.WaitForReadiness = false;
+                setup.Settings[$"Federation:Host:WriteRoles:{WriterRole}:0"] = "Patient";
+                setup.Settings["Federation:Writes:Enabled"] = "true";
+            });
+        });
+    }
+
+    /// <summary>The switch takes exactly a boolean scalar: <c>true</c> or <c>false</c>, case-insensitive, surrounding spaces ignored.</summary>
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("True", true)]
+    [InlineData(" TRUE ", true)]
+    [InlineData("false", false)]
+    [InlineData("False", false)]
+    public async Task TheSwitch_AcceptsABooleanScalar(string value, bool enabled)
+    {
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            Configure(setup, enabled: false);
+            setup.Settings["Federation:Writes:Enabled"] = value;
+        });
+
+        (await SendAsync(host, "POST", $"/shards/{East}/Patient", PatientBody, Writer(host), Key)).StatusCode
+            .ShouldBe(enabled ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.MethodNotAllowed);
+    }
+
+    [Theory]
+    [InlineData("Federation:Writes:Enabled", "1")]
+    [InlineData("Federation:Writes:Enabled", "on")]
+    [InlineData("Federation:Writes:Enabled", "")]
+    public void TheSwitch_RefusesAnythingButABooleanScalar_WithOrWithoutAHost(string key, string value)
+    {
+        foreach (bool withHost in new[] { true, false })
+        {
+            Should.Throw<InvalidOperationException>(
+                () =>
+                {
+                    using SearchHost host = SearchHost.Start(setup =>
+                    {
+                        if (!withHost)
+                        {
+                            setup.Unconfigure();
+                            setup.WaitForReadiness = false;
+                        }
+
+                        setup.Settings[key] = value;
+                    });
+                },
+                $"{key}={value}, host configured: {withHost}");
+        }
+    }
+
     [Fact]
     public void EnablingWritesWithoutAHost_FailsStartup()
     {
@@ -380,6 +522,14 @@ public sealed class QualifiedWriteTests
 
         json.Remove("date");
         return json.ToJsonString();
+    }
+
+    private static IEnumerable<Exception> Chain(Exception failure)
+    {
+        for (Exception? current = failure; current is not null; current = current.InnerException)
+        {
+            yield return current;
+        }
     }
 
     internal static void Configure(SearchHostSetup setup, bool enabled = true)

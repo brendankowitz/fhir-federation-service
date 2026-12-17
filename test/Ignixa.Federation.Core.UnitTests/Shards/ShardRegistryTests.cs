@@ -61,6 +61,29 @@ public sealed class ShardRegistryTests
             .SelectMany(m => m.GetParameters()).ShouldNotContain(p => p.IsOptional, "an optional parameter would make the overloads ambiguous");
     }
 
+    /// <summary>The startup check of write-credential pairs needs no profile and builds no registry.</summary>
+    [Fact]
+    public void ValidateWriteAuth_ChecksEachPairFromConfigurationAlone()
+    {
+        ShardOptions noWrites = East();
+        noWrites.Profile = "not-a-supplied-profile";
+        ShardOptions separate = West();
+        separate.WriteAuth = Auth("ManagedIdentity", "writer-mi", null, "https://fhir.example", "unused");
+        ShardOptions same = East();
+        same.WriteAuth = Auth("ManagedIdentity", null, null, "https://fhir-write.example", "unused");
+        ShardOptions incomplete = East();
+        incomplete.WriteAuth = new AuthOptions { Type = "ClientCredentials", Resource = "https://fhir.example" };
+
+        ShardRegistry.ValidateWriteAuth([noWrites, separate, null!]).ShouldBeEmpty("a profile problem is not a write-credential problem");
+        ShardRegistry.ValidateWriteAuth([separate, same]).ShouldBe(["Federation:Shards:1:WriteAuth: must name a different principal from Auth."]);
+        ShardRegistry.ValidateWriteAuth([incomplete]).ShouldBe([
+            "Federation:Shards:0:WriteAuth:TenantId: is required.",
+            "Federation:Shards:0:WriteAuth:ClientId: is required.",
+            "Federation:Shards:0:WriteAuth:SecretName: is required.",
+        ]);
+        Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(null!));
+    }
+
     [Fact]
     public void WriteAuth_IsAbsentUnlessConfigured()
     {

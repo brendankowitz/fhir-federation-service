@@ -64,13 +64,23 @@ internal sealed class SearchHostSettings
     /// <summary>Gets a value indicating whether owner-qualified writes are admitted (<see cref="WritesEnabledPath"/>).</summary>
     public bool WritesEnabled { get; }
 
-    /// <summary>Reads <see cref="WritesEnabledPath"/> strictly: absent is off, and only <c>true</c> or <c>false</c> are accepted.</summary>
+    /// <summary>
+    /// Reads <see cref="WritesEnabledPath"/> strictly: absent is off; otherwise it must be one scalar that
+    /// <see cref="bool.TryParse(string, out bool)"/> accepts, <c>true</c> or <c>false</c> in any case with surrounding
+    /// whitespace ignored. Anything else, including an empty value or a section with children, fails rather than reading as off.
+    /// </summary>
     /// <param name="configuration">The application configuration.</param>
     /// <returns>Whether writes are enabled.</returns>
-    /// <exception cref="InvalidOperationException">The value is present but not a boolean; the message names the key only.</exception>
+    /// <exception cref="InvalidOperationException">The switch is present but not a boolean scalar; the message names the key only.</exception>
     public static bool ReadWritesEnabled(IConfiguration configuration)
     {
-        string? value = configuration[WritesEnabledPath];
+        IConfigurationSection setting = configuration.GetSection(WritesEnabledPath);
+        if (setting.GetChildren().Any())
+        {
+            throw new InvalidOperationException($"{WritesEnabledPath} must be true or false, not a section.");
+        }
+
+        string? value = setting.Value;
         return value is null ? false
             : bool.TryParse(value, out bool enabled) ? enabled
             : throw new InvalidOperationException($"{WritesEnabledPath} must be true or false.");
@@ -78,12 +88,17 @@ internal sealed class SearchHostSettings
 
     /// <summary>Reads the section.</summary>
     /// <param name="configuration">The application configuration.</param>
-    /// <returns>The settings, or <see langword="null"/> when the section is absent and search is not configured.</returns>
-    /// <exception cref="InvalidOperationException">The section is present but a value is missing or invalid.</exception>
+    /// <returns>
+    /// The settings, or <see langword="null"/> when no read setting is present and search is not configured. Write-only
+    /// settings (<c>WriteRoles</c>) never make a host a read host.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">A read setting is present but a value is missing or invalid, or the write switch is invalid.</exception>
     public static SearchHostSettings? Read(IConfiguration configuration)
     {
         IConfigurationSection section = configuration.GetSection(SectionName);
-        if (!section.Exists())
+        bool readHost = !string.IsNullOrEmpty(section.Value)
+            || section.GetChildren().Any(child => !string.Equals(child.Key, "WriteRoles", StringComparison.OrdinalIgnoreCase));
+        if (!readHost)
         {
             return null;
         }
