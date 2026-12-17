@@ -69,10 +69,46 @@ public sealed class TopologyCasesTests
     [Fact]
     public void CountCases_ArePairedWithTheirRowWalks()
     {
-        TopologyCases.Get("offline.count.moved").CompanionWalk.ShouldBe("topology.search.owner");
-        TopologyCases.Get("offline.count.collisions").CompanionWalk.ShouldBe("topology.search.collision");
+        TopologyCases.Get("offline.count.moved").Companion!.Id.ShouldBe("topology.search.owner");
+        TopologyCases.Get("offline.count.collisions").Companion!.Id.ShouldBe("topology.search.collision");
         TopologyCases.Get("offline.count.moved").Expected.Matches.ShouldBe(TopologyCases.Get("topology.search.owner").Expected.Matches);
     }
+
+    private static readonly Dictionary<string, (Func<TopologyCase> Build, string Fragment)> Mispaired = new(StringComparer.Ordinal)
+    {
+        ["count-only without a companion"] = (
+            () => Pair("Patient?_id=tok-pat-east&_summary=count", TopologyFixtures.Detached, "east:Patient/tok-pat-east", null),
+            "Count-only case 'paired' has no companion row walk"),
+        ["relocated count over the detached walk"] = (
+            () => Pair("Patient?_id=tok-pat-east&_summary=count", TopologyFixtures.Relocated, "dest:Patient/tok-pat-east", TopologyCases.Get("topology.search.owner")),
+            "companion 'topology.search.owner' runs over another snapshot"),
+        ["public count over the leak-host walk"] = (
+            () => Pair("Patient?_id=tok-pat-east&_summary=count", TopologyFixtures.Detached, "east:Patient/tok-pat-east", TopologyCases.Get("topology.search.leak")),
+            "companion 'topology.search.leak' runs on another host"),
+        ["count over another predicate's walk"] = (
+            () => Pair("Patient?name=Orchid&_summary=count", TopologyFixtures.Detached, "east:Patient/dup,west:Patient/dup", TopologyCases.Get("topology.search.owner")),
+            "companion 'topology.search.owner' selects by another predicate"),
+        ["count over a count"] = (
+            () => Pair("Patient?_id=tok-pat-east&_count=0", TopologyFixtures.Detached, "east:Patient/tok-pat-east", TopologyCases.Get("offline.count.moved")),
+            "companion 'offline.count.moved' is not a row walk"),
+        ["row walk with a companion"] = (
+            () => Pair("Patient?_id=tok-pat-east&_count=1", TopologyFixtures.Detached, "east:Patient/tok-pat-east", TopologyCases.Get("topology.search.owner")),
+            "Case 'paired' is not count-only, so it pairs with no companion"),
+    };
+
+    public static TheoryData<string> MispairedNames => [.. Mispaired.Keys];
+
+    [Theory]
+    [MemberData(nameof(MispairedNames))]
+    public void CountPairing_ThatCouldHideACancellation_IsRefused(string pairing)
+    {
+        (Func<TopologyCase> build, string fragment) = Mispaired[pairing];
+
+        Should.Throw<ArgumentException>(build).Message.ShouldContain(fragment, Case.Sensitive);
+    }
+
+    private static TopologyCase Pair(string query, TopologySnapshot snapshot, string matches, TopologyCase? companion) =>
+        new("paired", Host.Public, query, snapshot, new ExpectedAnswer([.. matches.Split(',').Select(ResourceKey.Parse)], []), [], companion);
 
     [Theory]
     [InlineData("east:Patient/dup", "", "pins matches [east:Patient/dup]")]

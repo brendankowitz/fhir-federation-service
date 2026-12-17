@@ -48,8 +48,10 @@ internal sealed class TopologyCase
 {
     // The stock LimitOptions.DefaultPageSize (src/Ignixa.Federation.Core/Configuration/LimitOptions.cs:7); no fixture host overrides it.
     private const int StockDefaultPageSize = 20;
+
+    private readonly string _selection;
     /// <param name="expectedFindings">The findings a correct judgement of the case's live host reports, in detector order; empty for a positive case.</param>
-    /// <param name="companionWalk">The id of the row walk a count is paired with, since a missing row and a leaked one can cancel in a total.</param>
+    /// <param name="companion">The row walk a count-only case is judged with, since a missing row and a leaked one can cancel in a total.</param>
     /// <exception cref="ArgumentException">
     /// The query is outside the resolver grammar or carries an unsupported result control, or the pinned answer
     /// disagrees with <see cref="SeedResolver"/> over the snapshot's live projection.
@@ -61,7 +63,7 @@ internal sealed class TopologyCase
         TopologySnapshot snapshot,
         ExpectedAnswer expected,
         IReadOnlyList<Finding> expectedFindings,
-        string? companionWalk)
+        TopologyCase? companion)
     {
         Id = id;
         Host = host;
@@ -69,7 +71,7 @@ internal sealed class TopologyCase
         Snapshot = snapshot;
         Expected = expected;
         ExpectedFindings = expectedFindings;
-        CompanionWalk = companionWalk;
+        Companion = companion;
 
         string[] parts = query.Split('?', 2);
         var predicate = new List<string>();
@@ -107,6 +109,10 @@ internal sealed class TopologyCase
             : Surface.Search;
         Surface = CountForm != CountForm.None ? Surface.Count : RowSurface;
 
+        // The predicate a companion must share: the selection itself, without the paging and result controls.
+        _selection = parts[0] + "?" + string.Join("&", predicate.Where(parameter => !parameter.StartsWith("_count=", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
+        RequirePairing(companion);
+
         SeedAnswer answer = new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases.Shards, shardLocal: false).Resolve(parsed);
         string[] resolvedMatches = [.. answer.Matches.Select(url => snapshot.Resolve(url)!.ToString()).Order(StringComparer.Ordinal)];
         string[] pinnedMatches = [.. expected.Matches.Select(key => key.ToString()).Order(StringComparer.Ordinal)];
@@ -139,7 +145,7 @@ internal sealed class TopologyCase
 
     public IReadOnlyList<Finding> ExpectedFindings { get; }
 
-    public string? CompanionWalk { get; }
+    public TopologyCase? Companion { get; }
 
     /// <summary>Gets the surface the case is reported under: <see cref="Surface.Count"/> whenever a total is requested, otherwise <see cref="RowSurface"/>.</summary>
     public Surface Surface { get; }
@@ -166,4 +172,35 @@ internal sealed class TopologyCase
 
     /// <summary>Gets the authoritative predicate cardinality a total must equal.</summary>
     public int ExpectedTotal => Expected.Matches.Count;
+
+    // A count-only answer has no rows, so a missing row and a leaked one cancel in its total; only a row walk of the
+    // same selection, over the same snapshot on the same host, can expose them.
+    private void RequirePairing(TopologyCase? companion)
+    {
+        if (CountForm != CountForm.CountOnly)
+        {
+            if (companion is not null)
+            {
+                throw new ArgumentException($"Case '{Id}' is not count-only, so it pairs with no companion.", nameof(companion));
+            }
+
+            return;
+        }
+
+        if (companion is null)
+        {
+            throw new ArgumentException($"Count-only case '{Id}' has no companion row walk.", nameof(companion));
+        }
+
+        string? mismatch =
+            companion.CountForm != CountForm.None ? "is not a row walk"
+            : !ReferenceEquals(companion.Snapshot, Snapshot) ? "runs over another snapshot"
+            : companion.Host != Host ? "runs on another host"
+            : companion._selection != _selection ? "selects by another predicate"
+            : null;
+        if (mismatch is not null)
+        {
+            throw new ArgumentException($"Count-only case '{Id}': companion '{companion.Id}' {mismatch}.", nameof(companion));
+        }
+    }
 }

@@ -14,13 +14,13 @@ internal static class AuthoritativeCopyDetector
 {
     /// <param name="gatewayRoot">The gateway base every <c>next</c> link must continue under, as <c>{root}/{Type}?ct=token</c>.</param>
     /// <param name="companion">
-    /// The observed row walk of <see cref="TopologyCase.CompanionWalk"/>, judged with the count because a missing row
-    /// and a leaked one can cancel in a total. Its absence, when the case names one, is an invalid artifact.
+    /// The observed row walk of <see cref="TopologyCase.Companion"/>, judged with the count because a missing row
+    /// and a leaked one can cancel in a total. Its absence, when the case has a companion, is an invalid artifact.
     /// </param>
-    /// <exception cref="ArgumentException">A companion walk is supplied for a case that names none.</exception>
+    /// <exception cref="ArgumentException">A companion walk is supplied for a case that has none.</exception>
     public static IReadOnlyList<Finding> Judge(TopologyCase @case, string gatewayRoot, IReadOnlyList<ObservedPage> pages, IReadOnlyList<ObservedPage>? companion = null)
     {
-        if (companion is not null && @case.CompanionWalk is null)
+        if (companion is not null && @case.Companion is null)
         {
             throw new ArgumentException($"Case '{@case.Id}' pairs with no companion walk.", nameof(companion));
         }
@@ -29,15 +29,15 @@ internal static class AuthoritativeCopyDetector
         List<Page> normal = walk.Normalize(pages);
         List<Finding> invalid = [.. walk.Invalid];
         IReadOnlyList<Finding> paired = [];
-        if (@case.CompanionWalk is { } companionId)
+        if (@case.Companion is { } companionCase)
         {
             if (companion is null)
             {
-                invalid.Add(new Finding(@case.Surface, FindingReason.InvalidArtifact, null, null, null, 0, 0, $"The count requires its companion walk '{companionId}'."));
+                invalid.Add(new Finding(@case.Surface, FindingReason.InvalidArtifact, null, null, null, 0, 0, $"The count requires its companion walk '{companionCase.Id}'."));
             }
             else
             {
-                paired = Judge(TopologyCases.Get(companionId), gatewayRoot, companion);
+                paired = Judge(companionCase, gatewayRoot, companion);
                 invalid.AddRange(paired.Where(finding => finding.Reason == FindingReason.InvalidArtifact));
             }
         }

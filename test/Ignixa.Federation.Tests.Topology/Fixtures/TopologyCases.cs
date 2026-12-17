@@ -85,8 +85,8 @@ internal static class TopologyCases
             [.. TokObservations.Take(3)],
             [.. TokObservations.Take(3).Select(observation => (observation, EastTok))]),
         Case("offline.chain.stage-only-patient", "Observation?subject:Patient.given=Zane&_count=2", TopologyFixtures.StageOnlyPatient, TokObservations),
-        Case("offline.count.moved", OwnerPatient + "&_summary=count", TopologyFixtures.Detached, [EastTok], companion: "topology.search.owner"),
-        Case("offline.count.collisions", "Patient?name=Orchid&_count=0", TopologyFixtures.Detached, ["east:Patient/dup", "west:Patient/dup"], companion: "topology.search.collision"),
+        Case("offline.count.moved", OwnerPatient + "&_summary=count", TopologyFixtures.Detached, [EastTok], companion: LiveCase("topology.search.owner")),
+        Case("offline.count.collisions", "Patient?name=Orchid&_count=0", TopologyFixtures.Detached, ["east:Patient/dup", "west:Patient/dup"], companion: LiveCase("topology.search.collision")),
         Case("offline.count.paged", "Patient?name=Orchid&_total=accurate&_count=1", TopologyFixtures.Detached, ["east:Patient/dup", "west:Patient/dup"]),
 
         // A total-bearing walk that also requests includes: the total and each page's edges are both judged.
@@ -100,6 +100,9 @@ internal static class TopologyCases
 
     public static TopologyCase Get(string id) => Live.Concat(Offline).Single(@case => @case.Id == id);
 
+    // Offline is initialized after Live, so its companions resolve against Live alone.
+    private static TopologyCase LiveCase(string id) => Live.Single(@case => @case.Id == id);
+
     private static TopologyCase Case(
         string id,
         string query,
@@ -108,7 +111,7 @@ internal static class TopologyCases
         IEnumerable<(string Match, string Target)>? edges = null,
         Host host = Host.Public,
         IReadOnlyList<Finding>? findings = null,
-        string? companion = null) =>
+        TopologyCase? companion = null) =>
         new(
             id,
             host,
