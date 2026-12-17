@@ -197,11 +197,12 @@ public sealed class PlacementKeyTests
     [Fact]
     public void Parse_RejectsMoreThan256Bytes()
     {
-        // 257 bytes: the cap is checked before the fields are read.
+        // 257 bytes: the cap is checked before the fields are read. The input is otherwise well-formed lowercase hex,
+        // so only the cap yields this diagnostic; without it, parsing would fail later on the scope field.
         string value = Frame("IPK1", "partition") + "000000e8" + Convert.ToHexStringLower(new byte[232]);
         (value.Length / 2).ShouldBe(257);
 
-        Should.Throw<ArgumentException>(() => PlacementKey.Parse(value));
+        Should.Throw<ArgumentException>(() => PlacementKey.Parse(value)).Message.ShouldContain("at most 256 bytes");
     }
 
     [Fact]
