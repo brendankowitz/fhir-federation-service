@@ -108,16 +108,27 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// and any corresponding identity transition commit together. <c>Unknown</c> requires neither a receipt nor a
     /// reason. Only <c>Resolved</c> can follow it. Even for a ledger-only change, <c>Resolved</c> requires the
     /// sanitized outcome and a reference to attributable proof of that outcome for the same ledger key and operation.
-    /// A <c>operatorAttestation</c> qualifies: its reference identifies a durable ledger-stream record of an audited
-    /// admin resolution, appended in the same unit before <c>Resolved</c>, containing the admin principal hash,
-    /// claimed outcome, ledger key hash and permit ID. The key hash and permit ID must match that exact ledger key
-    /// and operation; one attestation cannot resolve another key. Its proof kind remains in evidence: it establishes
-    /// an authorized operator attested the outcome, never that the backend committed, so it is never reported as
+    /// Certified proof kinds establish that outcome.
+    /// </para>
+    /// <para>
+    /// An <c>operatorAttestation</c> is attributable proof for <c>Resolved</c> only once A3 defines the
+    /// admin-resolution record shape and its transition. Until then, <c>Resolved</c> backed by
+    /// <c>operatorAttestation</c> is unavailable and fails closed. Once defined, the admin-resolution record is
+    /// itself one of the unit's frozen effective ledger-stream changes: the unit validates it with every other
+    /// change before any append and appends it before <c>Resolved</c> in the same <see cref="CommitAsync"/>, so
+    /// <c>Resolved</c> references its durable receipt. The record contains the admin principal hash, claimed outcome,
+    /// ledger key hash and permit ID; the key hash and permit ID must match that exact ledger key and operation, so
+    /// one attestation cannot resolve another key. It carries the current writing activation, while the attested
+    /// dispatch may come from a verified predecessor activation. For an <c>operatorAttestation</c> the unit
+    /// verifies only that an authorized operator attested the supplied outcome for that ledger key and permit, not
+    /// that the backend produced it. Its proof kind remains in evidence and the outcome is never reported as
     /// backend-confirmed. It cannot replace certified create or delete proof for placement <c>Committed</c> or
-    /// <c>Retired</c>, or release or free a placement identity. Without certified proof, the identity stays
-    /// <c>Reserved</c> or <c>Unknown</c> and is never reassigned. <c>certifiedReadBack</c> and
-    /// <c>backendIdempotencyLookup</c> are reserved and uncertified. Any other fact must be on the codec's allowlist
-    /// for the stream and transition and must not contradict the change.
+    /// <c>Retired</c>, and it leaves the placement row unchanged: an unproven create stays <c>Reserved</c>, and an
+    /// existing identity with an unproven delete stays <c>Committed</c>. It never makes the identity reusable or
+    /// reassignable. When independently certified proof produces an identity transition, that transition commits
+    /// in the same unit as <c>Resolved</c>. <c>certifiedReadBack</c> and <c>backendIdempotencyLookup</c> are
+    /// reserved; neither is accepted under this contract until a later certified profile enables it. Any other
+    /// fact must be on the codec's allowlist for the stream and transition and must not contradict the change.
     /// </para>
     /// <para>
     /// <b>Proof origin.</b> Before any append, the unit verifies each proof reference, ledger receipt and outcome
