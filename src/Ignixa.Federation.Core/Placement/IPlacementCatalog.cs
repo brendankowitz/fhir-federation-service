@@ -119,13 +119,22 @@ public interface IPlacementCatalog
     /// <param name="cancellationToken">Cancels the reservation.</param>
     /// <returns>The reserved row, with the <see cref="Assignment.PlacementEpoch"/> of the key's assignment.</returns>
     /// <remarks>
+    /// <para>
     /// Insert-only, even for the same owner: a replay goes through the ledger, never through a second reserve. A
     /// reservation is never released on timeout, recycle or delete; an abandoned one stays blocked until explicit
     /// reconciliation.
+    /// </para>
+    /// <para>
+    /// Before reporting any conflict, the provider validates a row already held at <paramref name="identity"/> against
+    /// its own stored key's assignment, under the same lock. An inconsistent existing row takes precedence over every
+    /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
+    /// <see cref="PlacementUnavailableException"/>.
+    /// </para>
     /// </remarks>
     /// <exception cref="PlacementConflictException">
-    /// The identity already has a row (<see cref="PlacementRejectReason.Retired"/> when that row is retired, otherwise
-    /// <see cref="PlacementRejectReason.Occupied"/>), or the key's assignment names another shard
+    /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
+    /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise
+    /// <see cref="PlacementRejectReason.Occupied"/>), or <paramref name="placementKey"/>'s assignment names another shard
     /// (<see cref="PlacementRejectReason.ShardMismatch"/>).
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
@@ -133,7 +142,9 @@ public interface IPlacementCatalog
     /// so its absence here means the directory is inconsistent with the caller's read, not an expected conflict. The
     /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned. Likewise, a row already
     /// held at <paramref name="identity"/> that disagrees with its own stored key's assignment is inconsistent data,
-    /// never an <see cref="PlacementRejectReason.Occupied"/> or <see cref="PlacementRejectReason.Retired"/> conflict.
+    /// never an <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/> or
+    /// <see cref="PlacementRejectReason.ShardMismatch"/> conflict, whatever <paramref name="placementKey"/>'s assignment
+    /// says.
     /// </exception>
     Task<IdentityRecord> ReserveIdentityAsync(
         QualifiedIdentity identity,
