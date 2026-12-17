@@ -13,6 +13,8 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 {
     private const string Root = TopologyFixtures.GatewayRoot;
 
+    private const string MalformedToken = "The next link token is not a percent-encoded UTF-8 query value.";
+
     private static readonly Dictionary<string, (Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
         ["no page"] = (() => [], [Invalid(null, null, "No page was observed.")]),
@@ -38,6 +40,12 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["missing next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().RemoveAt(1)), [Invalid(1, null, "The page has no next link, but another page follows.")]),
         ["cycle"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1"), [Invalid(2, null, "The page repeats an earlier next link.")]),
         ["cycle through an escaped token"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%31"), [Invalid(2, null, "The page repeats an earlier next link.")]),
+        ["next token with a lone percent"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1%"), [Invalid(1, null, MalformedToken)]),
+        ["next token with a truncated escape"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1%3"), [Invalid(1, null, MalformedToken)]),
+        ["next token with a non-hex escape"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%G2"), [Invalid(2, null, MalformedToken)]),
+        ["next token escaping invalid UTF-8"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%FF"), [Invalid(1, null, MalformedToken)]),
+        ["next token escaping an encoded surrogate"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%ED%A0%80"), [Invalid(1, null, MalformedToken)]),
+        ["next token with a non-ASCII character"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=\u00e9"), [Invalid(1, null, MalformedToken)]),
         ["entry object"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"] = new JsonObject()), [Invalid(1, null, "The entry element is not an array of objects.")]),
         ["entry null"] = (() => SearchMixed.EditPage(3, bundle => bundle["entry"] = null), [Invalid(3, null, "The entry element is not an array of objects.")]),
         ["total null on a walk that requested none"] = (() => SearchMixed.EditPage(1, bundle => bundle["total"] = null), [Invalid(1, null, "The page carries a total, but none was requested.")]),
@@ -100,6 +108,14 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     [Fact]
     public void EmptyTerminalPage_IsAccepted() =>
         Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner], [])).ShouldBeEmpty();
+
+    // The corrected twins of the malformed-token rows: well-formed escapes, '+' and multi-byte UTF-8 stay opaque and pass.
+    [Theory]
+    [InlineData("%E2%9C%93")]
+    [InlineData("a+b")]
+    [InlineData("%2b%2F")]
+    public void WellFormedEscapedToken_IsAccepted(string token) =>
+        Judge(SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + token)).ShouldBeEmpty();
 
     [Theory]
     [MemberData(nameof(MutationNames))]

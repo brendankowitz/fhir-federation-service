@@ -1,6 +1,8 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Unicode;
 using Ignixa.Federation.Tests.Integration.Oracle;
 
 namespace Ignixa.Federation.Tests.Topology.Fixtures;
@@ -275,10 +277,19 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, "The page has no next link, but another page follows.");
             }
 
-            // The server redeems the decoded ct value, so ct=1 and ct=%31 are one cursor; its payload stays opaque.
-            if (next is not null && !cursors.Add(Uri.UnescapeDataString(next[_continuation.Length..].Replace('+', ' '))))
+            if (next is not null)
             {
-                return Reject(number, null, "The page repeats an earlier next link.");
+                // The server redeems the ct value as its query parser decodes it, so ct=1 and ct=%31 are one cursor and a
+                // value that parser refuses is no continuation at all; the decoded payload itself stays opaque.
+                if (Cursor(next[_continuation.Length..]) is not { } cursor)
+                {
+                    return Reject(number, null, "The next link token is not a percent-encoded UTF-8 query value.");
+                }
+
+                if (!cursors.Add(cursor))
+                {
+                    return Reject(number, null, "The page repeats an earlier next link.");
+                }
             }
 
             // A present key (null included) must have the shape its role needs; only an absent key is absence.
@@ -420,6 +431,41 @@ internal static class AuthoritativeCopyDetector
             next.StartsWith(_continuation, StringComparison.Ordinal)
             && next.Length > _continuation.Length
             && next.IndexOfAny(['&', '#'], _continuation.Length) < 0;
+
+        /// <summary>
+        /// Decodes a query value exactly as the gateway's query parser does (src/Ignixa.Federation.Core/Search/SearchQuery.cs
+        /// TryDecode): printable ASCII other than '#', '+' as a space, each <c>%XX</c> as one byte, the bytes strict UTF-8.
+        /// </summary>
+        /// <returns>The decoded value, or null for any value that parser refuses.</returns>
+        private static string? Cursor(string token)
+        {
+            var bytes = new byte[token.Length];
+            int length = 0;
+            for (int index = 0; index < token.Length; index++)
+            {
+                char c = token[index];
+                if (c is < '!' or > '~' or '#')
+                {
+                    return null;
+                }
+
+                if (c != '%')
+                {
+                    bytes[length++] = c == '+' ? (byte)' ' : (byte)c;
+                    continue;
+                }
+
+                if (token.Length - index < 3 || !char.IsAsciiHexDigit(token[index + 1]) || !char.IsAsciiHexDigit(token[index + 2]))
+                {
+                    return null;
+                }
+
+                bytes[length++] = byte.Parse(token.AsSpan(index + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
+                index += 2;
+            }
+
+            return Utf8.IsValid(bytes.AsSpan(0, length)) ? Encoding.UTF8.GetString(bytes, 0, length) : null;
+        }
 
         private Page? Reject(int? page, ResourceKey? key, string detail)
         {
