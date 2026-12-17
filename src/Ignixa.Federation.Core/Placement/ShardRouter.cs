@@ -141,9 +141,10 @@ public sealed class ShardRouter : IShardRouter
             return Rejected(PlacementRejectReason.UnknownShard);
         }
 
+        // The row says the identity lives on one shard; its key's assignment says another. Fail closed, never redirect.
         if (assignment.ShardAlias != identity.ShardAlias)
         {
-            return Rejected(PlacementRejectReason.ShardMismatch);
+            return Rejected(PlacementRejectReason.AssignmentShardDrift);
         }
 
         return row.PlacementEpoch != assignment.PlacementEpoch

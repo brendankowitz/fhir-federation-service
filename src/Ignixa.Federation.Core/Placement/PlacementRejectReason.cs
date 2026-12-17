@@ -46,6 +46,16 @@ public enum PlacementRejectReason
     /// <summary>The identity's placement epoch differs from its assignment's.</summary>
     EpochMismatch = 12,
 
-    /// <summary>The requested or identity shard is not the shard the placement key is assigned to.</summary>
+    /// <summary>
+    /// A create or reservation destination is not the shard its placement key is assigned to. The caller chose the
+    /// wrong owner: a conflict (409), never a directory fault.
+    /// </summary>
     ShardMismatch = 13,
+
+    /// <summary>
+    /// An existing identity row is on a shard other than the one its key is assigned to. The persisted rows disagree,
+    /// so the write fails closed (503) and is never redirected. Inconsistent persisted rows never map to 409, whatever
+    /// the HTTP verb.
+    /// </summary>
+    AssignmentShardDrift = 14,
 }

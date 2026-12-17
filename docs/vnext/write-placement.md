@@ -47,22 +47,22 @@ The contract lives in `Ignixa.Federation.Core.Placement`. It contains pure types
 | 1 | The type is in the policy. | `UnsupportedType` |
 | 2 | The input key kind matches the type's rule. | `KeyKindMismatch` |
 | 3 | The snapshot was read for this input, registry version, generation (fixed at 1), and policy version. | `SnapshotMismatch` |
-| 4 | For replace or delete, the identity alias is in the registry, and the snapshot has exactly one exact identity row for it. That row is committed, and a replace keeps its key. The key has exactly one assignment, on a registered shard. That shard is the identity's shard, and the epochs agree. | `UnknownShard`, `MissingIdentity`, `AmbiguousIdentity`, `Occupied` (reserved), `Retired`, `KeyChanged`, `MissingAssignment`, `AmbiguousAssignment`, `ShardMismatch`, `EpochMismatch` |
+| 4 | For replace or delete, the identity alias is in the registry, and the snapshot has exactly one exact identity row for it. That row is committed, and a replace keeps its key. The key has exactly one assignment, on a registered shard. That shard is the identity's shard, and the epochs agree. | `UnknownShard`, `MissingIdentity`, `AmbiguousIdentity`, `Occupied` (reserved), `Retired`, `KeyChanged`, `MissingAssignment`, `AmbiguousAssignment`, `AssignmentShardDrift`, `EpochMismatch` |
 | 5 | For create, any requested alias is registered. The key has at most one assignment, on a registered shard. A requested alias matches the owner. The exact destination identity has no row. | `UnknownShard`, `AmbiguousAssignment`, `ShardMismatch`, `AmbiguousIdentity`, `Occupied`, `Retired` |
 | 6 | A create for a key that has no assignment goes to admission. | `Unassigned` |
 
 `Unassigned` is never returned to a caller. Admission proposes a shard, claims it, re-reads a fresh snapshot even when the claim wins, and resolves again. A missing assignment for an existing identity is `MissingAssignment`, not `Unassigned`.
 
-The host maps reject reasons to these statuses before any dispatch:
+The host maps each reject reason to one status before any dispatch. The mapping depends only on the reason, never on the HTTP verb:
 
 | Status | Reasons |
 |---|---|
 | `400` | `UnsupportedType`, `KeyKindMismatch` |
-| `409` | `Occupied`, `KeyChanged`, `MissingIdentity`, `ShardMismatch` on create |
+| `409` | `Occupied`, `KeyChanged`, `MissingIdentity`, `ShardMismatch` |
 | `410` | `Retired`, after authorization |
-| `503` | `SnapshotMismatch`, `UnknownShard`, `AmbiguousIdentity`, `MissingAssignment`, `AmbiguousAssignment`, `EpochMismatch`, `ShardMismatch` on replace or delete |
+| `503` | `SnapshotMismatch`, `UnknownShard`, `AmbiguousIdentity`, `MissingAssignment`, `AmbiguousAssignment`, `EpochMismatch`, `AssignmentShardDrift` |
 
-`ShardMismatch` depends on the input. On create, a qualified request named a shard that does not own the key, which is a `409`. On replace or delete, the identity row disagrees with its assignment. That is directory drift, so it is a `503`. Authorization failures still return `401` or `403` first.
+`ShardMismatch` means a create or reservation destination is not the shard that owns the key. The caller chose the wrong owner, so it is a `409`. `AssignmentShardDrift` means an existing identity row is on a shard other than the one its key is assigned to. The persisted rows disagree, so the write fails closed with a `503` and is never redirected. Inconsistent persisted rows never return `409`. Authorization failures still return `401` or `403` first.
 
 **Catalog.** `IPlacementCatalog` reads snapshots, claims assignments, reserves identities, and moves them from reserved to committed to retired. A claim with expected version `0` asserts absence. A present row always wins, and a positive expected version without a row is unavailable rather than an insert. A reservation is insert-only, even for the same owner. A transition compares the full expected row and keeps the original owner. The catalog version is a watermark, not a compare-and-swap token. Calls can share one `IPlacementUnitOfWork`, and disposing it without commit rolls back. Expected conflicts raise `PlacementConflictException` with a reject reason. Provider failure, inconsistent data, a lost fence, or an unknown commit raise a payload-free `PlacementUnavailableException`, which is `503` and is never treated as absent.
 

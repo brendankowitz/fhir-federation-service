@@ -241,12 +241,15 @@ public sealed class ShardRouterTests
     }
 
     [Fact]
-    public void IdentityOnAShardOtherThanItsAssignment_IsShardMismatch()
+    public void IdentityOnAShardOtherThanItsAssignment_IsAssignmentShardDrift_NotShardMismatch()
     {
-        var input = new DeletePlacement(PatientOnEast);
+        var delete = new DeletePlacement(PatientOnEast);
+        var replace = new ReplacePlacement(PatientOnEast, PatientKey);
+        Assignment[] assignedElsewhere = [Assigned(PatientKey, West)];
+        IdentityRecord[] identities = [Committed(PatientOnEast, PatientKey)];
 
-        Resolve(input, Snapshot(input, [Assigned(PatientKey, West)], [Committed(PatientOnEast, PatientKey)]))
-            .ShouldBe(new Reject(PlacementRejectReason.ShardMismatch));
+        Resolve(delete, Snapshot(delete, assignedElsewhere, identities)).ShouldBe(new Reject(PlacementRejectReason.AssignmentShardDrift));
+        Resolve(replace, Snapshot(replace, assignedElsewhere, identities)).ShouldBe(new Reject(PlacementRejectReason.AssignmentShardDrift));
     }
 
     [Fact]
