@@ -1,10 +1,12 @@
+using System.Collections.ObjectModel;
 using Ignixa.Federation.Core.Identity;
 
 namespace Ignixa.Federation.Api.Search;
 
 /// <summary>
 /// The trusted <c>Federation:Host</c> configuration of the public search surface: the public base every link is built
-/// from, the one caller token issuer and audience, and the app-role grants.
+/// from, the one caller token issuer and audience, the app-role read grants and, separately, the app-role write grants
+/// with the <c>Federation:Writes:Enabled</c> switch (vNext V1).
 /// </summary>
 /// <remarks>
 /// Links are built only from <see cref="PublicBase"/>, never from the request's <c>Host</c> or forwarding headers.
@@ -15,6 +17,9 @@ internal sealed class SearchHostSettings
     /// <summary>The configuration section name.</summary>
     public const string SectionName = "Federation:Host";
 
+    /// <summary>The switch that admits owner-qualified writes; off unless set to <c>true</c>.</summary>
+    public const string WritesEnabledPath = "Federation:Writes:Enabled";
+
     private const int MaxPublicBaseLength = 2048;
 
     private SearchHostSettings(
@@ -22,13 +27,17 @@ internal sealed class SearchHostSettings
         Uri authority,
         string issuer,
         string audience,
-        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> roleGrants)
+        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> roleGrants,
+        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> writeRoleGrants,
+        bool writesEnabled)
     {
         PublicBase = publicBase;
         Authority = authority;
         Issuer = issuer;
         Audience = audience;
         RoleGrants = roleGrants;
+        WriteRoleGrants = writeRoleGrants;
+        WritesEnabled = writesEnabled;
     }
 
     /// <summary>Gets the absolute HTTPS public base, without a trailing slash, query, fragment or user information.</summary>
@@ -45,6 +54,27 @@ internal sealed class SearchHostSettings
 
     /// <summary>Gets the app role value to the resource types it may read.</summary>
     public IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> RoleGrants { get; }
+
+    /// <summary>
+    /// Gets the app role value to the resource types it may write (<c>WriteRoles</c>). No role appears in both this and
+    /// <see cref="RoleGrants"/>, so a role either reads or writes.
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> WriteRoleGrants { get; }
+
+    /// <summary>Gets a value indicating whether owner-qualified writes are admitted (<see cref="WritesEnabledPath"/>).</summary>
+    public bool WritesEnabled { get; }
+
+    /// <summary>Reads <see cref="WritesEnabledPath"/> strictly: absent is off, and only <c>true</c> or <c>false</c> are accepted.</summary>
+    /// <param name="configuration">The application configuration.</param>
+    /// <returns>Whether writes are enabled.</returns>
+    /// <exception cref="InvalidOperationException">The value is present but not a boolean; the message names the key only.</exception>
+    public static bool ReadWritesEnabled(IConfiguration configuration)
+    {
+        string? value = configuration[WritesEnabledPath];
+        return value is null ? false
+            : bool.TryParse(value, out bool enabled) ? enabled
+            : throw new InvalidOperationException($"{WritesEnabledPath} must be true or false.");
+    }
 
     /// <summary>Reads the section.</summary>
     /// <param name="configuration">The application configuration.</param>
@@ -69,24 +99,37 @@ internal sealed class SearchHostSettings
         string issuer = NonBlank(section["Issuer"]) ?? throw Invalid("Issuer");
         string audience = NonBlank(section["Audience"]) ?? throw Invalid("Audience");
 
+        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> grants = ReadGrants(section, "Roles");
+        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> writeGrants = ReadGrants(section, "WriteRoles");
+        if (writeGrants.Keys.Any(grants.ContainsKey))
+        {
+            // Independent roles (vNext V1): a role that read and wrote would let a read grant write.
+            throw new InvalidOperationException($"{SectionName}:WriteRoles must not name a role that {SectionName}:Roles also names.");
+        }
+
+        return new SearchHostSettings(publicBase, authority, issuer, audience, grants, writeGrants, ReadWritesEnabled(configuration));
+    }
+
+    private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadGrants(IConfigurationSection section, string key)
+    {
         var grants = new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal);
-        foreach (IConfigurationSection role in section.GetSection("Roles").GetChildren())
+        foreach (IConfigurationSection role in section.GetSection(key).GetChildren())
         {
             var types = new List<ResourceType>();
             foreach (IConfigurationSection type in role.GetChildren())
             {
-                types.Add(ResourceType.TryParse(type.Value, out ResourceType? parsedType) ? parsedType : throw Invalid("Roles"));
+                types.Add(ResourceType.TryParse(type.Value, out ResourceType? parsedType) ? parsedType : throw Invalid(key));
             }
 
             if (types.Count == 0)
             {
-                throw Invalid("Roles");
+                throw Invalid(key);
             }
 
             grants.Add(role.Key, types.AsReadOnly());
         }
 
-        return new SearchHostSettings(publicBase, authority, issuer, audience, grants.AsReadOnly());
+        return grants.AsReadOnly();
     }
 
     private static string? ReadPublicBase(string? value)
