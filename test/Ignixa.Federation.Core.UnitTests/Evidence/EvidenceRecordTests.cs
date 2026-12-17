@@ -10,6 +10,7 @@ public sealed class EvidenceRecordTests
     private static readonly Target Target = new(ShardAlias.Parse("k7q2"), 1, 1);
     private static readonly Guid Activation = Guid.Parse("11111111-2222-3333-4444-555555555555");
     private static readonly string Zeroes = new('0', 64);
+    private static readonly string Chained = new('a', 64);
     private static readonly DateTimeOffset Now = new(2026, 12, 17, 1, 2, 3, TimeSpan.Zero);
 
     private static EvidenceRecord Make(
@@ -21,7 +22,7 @@ public sealed class EvidenceRecordTests
         string? prevHash = null,
         DateTimeOffset? utc = null,
         IReadOnlyDictionary<string, string>? facts = null) =>
-        new(stream, recordKey, transition, Target, activation ?? Activation, sequence, prevHash ?? Zeroes, utc ?? Now,
+        new(stream, recordKey, transition, Target, activation ?? Activation, sequence, prevHash ?? (sequence == 1 ? Zeroes : Chained), utc ?? Now,
             facts ?? new Dictionary<string, string>());
 
     [Fact]
@@ -105,6 +106,17 @@ public sealed class EvidenceRecordTests
     public void Constructor_RequiresAUtcOffsetOfZero(int offsetHours)
     {
         Should.Throw<ArgumentException>(() => Make(utc: new DateTimeOffset(2026, 12, 17, 1, 2, 3, TimeSpan.FromHours(offsetHours))));
+    }
+
+    [Fact]
+    public void Constructor_RequiresAZeroPredecessorAtTheGenesisAndANonZeroOneAfterward()
+    {
+        Make(sequence: 1, prevHash: Zeroes).PrevHash.ShouldBe(Zeroes);
+        Make(sequence: 2, prevHash: Chained).PrevHash.ShouldBe(Chained);
+
+        Should.Throw<ArgumentException>(() => Make(sequence: 1, prevHash: Chained));
+        Should.Throw<ArgumentException>(() => Make(sequence: 2, prevHash: Zeroes));
+        Should.Throw<ArgumentException>(() => Make(sequence: long.MaxValue, prevHash: Zeroes));
     }
 
     [Theory]

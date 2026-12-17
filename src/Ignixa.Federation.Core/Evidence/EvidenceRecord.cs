@@ -17,7 +17,10 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <param name="Target">The shard, generation and epoch the decision was made for.</param>
 /// <param name="ActivationId">The nonempty activation that wrote the record.</param>
 /// <param name="Sequence">The positive position of the record in its chain.</param>
-/// <param name="PrevHash">The previous receipt's content hash (64 zeroes at sequence 1), as 64 lowercase hex characters.</param>
+/// <param name="PrevHash">
+/// The previous receipt's content hash as 64 lowercase hex characters: 64 zeroes at sequence 1 and never otherwise.
+/// That the hash matches the actual previous receipt is checked where the chain is read, not here.
+/// </param>
 /// <param name="Utc">The time of the decision; its offset is zero.</param>
 /// <param name="Facts">
 /// The sanitized replay facts. Copied on construction into an immutable map with ordinal key comparison; at most
@@ -66,8 +69,8 @@ public sealed record EvidenceRecord(
         ? Sequence
         : throw new ArgumentOutOfRangeException(nameof(Sequence), Sequence, "Must be positive.");
 
-    /// <summary>Gets the previous receipt's content hash.</summary>
-    public string PrevHash { get; } = EvidenceGuard.Sha256Hex(PrevHash, nameof(PrevHash));
+    /// <summary>Gets the previous receipt's content hash; 64 zeroes exactly at sequence 1.</summary>
+    public string PrevHash { get; } = Predecessor(PrevHash, Sequence);
 
     /// <summary>Gets the time of the decision, at a zero offset.</summary>
     public DateTimeOffset Utc { get; } = Utc.Offset == TimeSpan.Zero
@@ -110,6 +113,15 @@ public sealed record EvidenceRecord(
     /// <summary>Returns a redacted description without the key or the facts.</summary>
     /// <returns>A redacted description.</returns>
     public override string ToString() => $"EvidenceRecord {{ Stream = {Stream}, Transition = {Transition}, Sequence = {Sequence} }}";
+
+    private static string Predecessor(string prevHash, long sequence)
+    {
+        EvidenceGuard.Sha256Hex(prevHash, nameof(prevHash));
+        bool genesis = prevHash.AsSpan().IndexOfAnyExcept('0') < 0;
+        return genesis == (sequence == 1)
+            ? prevHash
+            : throw new ArgumentException("The predecessor hash is 64 zeroes at sequence 1 and never otherwise.", nameof(prevHash));
+    }
 
     private static string KnownTransition(EvidenceStream stream, string transition)
     {
