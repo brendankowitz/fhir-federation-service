@@ -1,0 +1,145 @@
+using System.Collections.Frozen;
+using Ignixa.Federation.Core.Placement;
+
+namespace Ignixa.Federation.Core.Evidence;
+
+/// <summary>
+/// One link of an evidence chain: a single named transition of a placement or ledger key, bound to the target it was
+/// decided for and to the activation that decided it.
+/// </summary>
+/// <remarks>
+/// The record is an immutable, validated value. It carries no bodies, raw caller or ledger keys, credentials, signed
+/// URLs or free-form errors, and <see cref="ToString"/> reveals neither the key nor the facts.
+/// </remarks>
+/// <param name="Stream">The chain the record belongs to.</param>
+/// <param name="RecordKey">The stable federation-keyed digest of the framed identity, as nonempty even-length lowercase hex.</param>
+/// <param name="Transition">A transition name known to <paramref name="Stream"/>; see <see cref="EvidenceTransitions"/>.</param>
+/// <param name="Target">The shard, generation and epoch the decision was made for.</param>
+/// <param name="ActivationId">The nonempty activation that wrote the record.</param>
+/// <param name="Sequence">The positive position of the record in its chain.</param>
+/// <param name="PrevHash">The previous receipt's content hash (64 zeroes at sequence 1), as 64 lowercase hex characters.</param>
+/// <param name="Utc">The time of the decision; its offset is zero.</param>
+/// <param name="Facts">
+/// The sanitized replay facts. Copied on construction into an immutable map with ordinal key comparison; at most
+/// <see cref="MaxFactCount"/> entries, keys of 1 to <see cref="MaxFactKeyLength"/> characters, values of at most
+/// <see cref="MaxFactValueLength"/> characters and never null.
+/// </param>
+public sealed record EvidenceRecord(
+    EvidenceStream Stream,
+    string RecordKey,
+    string Transition,
+    Target Target,
+    Guid ActivationId,
+    long Sequence,
+    string PrevHash,
+    DateTimeOffset Utc,
+    IReadOnlyDictionary<string, string> Facts)
+{
+    /// <summary>The most facts a record may carry.</summary>
+    public const int MaxFactCount = 64;
+
+    /// <summary>The longest fact key, in characters.</summary>
+    public const int MaxFactKeyLength = 64;
+
+    /// <summary>The longest fact value, in characters.</summary>
+    public const int MaxFactValueLength = 2048;
+
+    /// <summary>Gets the chain the record belongs to.</summary>
+    public EvidenceStream Stream { get; } = Enum.IsDefined(Stream) ? Stream : throw new ArgumentOutOfRangeException(nameof(Stream));
+
+    /// <summary>Gets the hex digest that identifies the chain.</summary>
+    public string RecordKey { get; } = EvidenceGuard.EvenLowerHex(RecordKey, nameof(RecordKey));
+
+    /// <summary>Gets the transition name.</summary>
+    public string Transition { get; } = KnownTransition(Stream, Transition);
+
+    /// <summary>Gets the target the decision was made for.</summary>
+    public Target Target { get; } = Target ?? throw new ArgumentNullException(nameof(Target));
+
+    /// <summary>Gets the activation that wrote the record.</summary>
+    public Guid ActivationId { get; } = ActivationId != Guid.Empty
+        ? ActivationId
+        : throw new ArgumentException("Must not be empty.", nameof(ActivationId));
+
+    /// <summary>Gets the position of the record in its chain.</summary>
+    public long Sequence { get; } = Sequence >= 1
+        ? Sequence
+        : throw new ArgumentOutOfRangeException(nameof(Sequence), Sequence, "Must be positive.");
+
+    /// <summary>Gets the previous receipt's content hash.</summary>
+    public string PrevHash { get; } = EvidenceGuard.Sha256Hex(PrevHash, nameof(PrevHash));
+
+    /// <summary>Gets the time of the decision, at a zero offset.</summary>
+    public DateTimeOffset Utc { get; } = Utc.Offset == TimeSpan.Zero
+        ? Utc
+        : throw new ArgumentException("Must have a zero UTC offset.", nameof(Utc));
+
+    /// <summary>Gets the immutable replay facts.</summary>
+    public IReadOnlyDictionary<string, string> Facts { get; } = FreezeFacts(Facts);
+
+    /// <summary>Determines whether another record is the same decision; facts compare by content.</summary>
+    /// <param name="other">The record to compare.</param>
+    /// <returns><see langword="true"/> when every field, including each fact, is equal.</returns>
+    public bool Equals(EvidenceRecord? other) =>
+        other is not null
+        && Stream == other.Stream
+        && RecordKey == other.RecordKey
+        && Transition == other.Transition
+        && Target == other.Target
+        && ActivationId == other.ActivationId
+        && Sequence == other.Sequence
+        && PrevHash == other.PrevHash
+        && Utc == other.Utc
+        && Facts.Count == other.Facts.Count
+        && Facts.All(f => other.Facts.TryGetValue(f.Key, out string? v) && string.Equals(f.Value, v, StringComparison.Ordinal));
+
+    /// <summary>Returns a hash code consistent with <see cref="Equals(EvidenceRecord)"/>.</summary>
+    /// <returns>The hash code.</returns>
+    public override int GetHashCode()
+    {
+        // Facts are an unordered map, so fold them commutatively.
+        int facts = 0;
+        foreach (KeyValuePair<string, string> fact in Facts)
+        {
+            facts ^= HashCode.Combine(fact.Key, fact.Value);
+        }
+
+        return HashCode.Combine(Stream, RecordKey, Transition, Target, ActivationId, Sequence, PrevHash, HashCode.Combine(Utc, facts));
+    }
+
+    /// <summary>Returns a redacted description without the key or the facts.</summary>
+    /// <returns>A redacted description.</returns>
+    public override string ToString() => $"EvidenceRecord {{ Stream = {Stream}, Transition = {Transition}, Sequence = {Sequence} }}";
+
+    private static string KnownTransition(EvidenceStream stream, string transition)
+    {
+        ArgumentNullException.ThrowIfNull(transition);
+        return EvidenceTransitions.IsKnown(stream, transition)
+            ? transition
+            : throw new ArgumentException("Unknown transition for the stream.", nameof(transition));
+    }
+
+    private static FrozenDictionary<string, string> FreezeFacts(IReadOnlyDictionary<string, string> facts)
+    {
+        ArgumentNullException.ThrowIfNull(facts, nameof(facts));
+        if (facts.Count > MaxFactCount)
+        {
+            throw new ArgumentException($"At most {MaxFactCount} facts are allowed.", nameof(facts));
+        }
+
+        foreach (KeyValuePair<string, string> fact in facts)
+        {
+            if (string.IsNullOrEmpty(fact.Key) || fact.Key.Length > MaxFactKeyLength)
+            {
+                throw new ArgumentException($"A fact key must be 1 to {MaxFactKeyLength} characters.", nameof(facts));
+            }
+
+            if (fact.Value is null || fact.Value.Length > MaxFactValueLength)
+            {
+                throw new ArgumentException($"A fact value must be non-null and at most {MaxFactValueLength} characters.", nameof(facts));
+            }
+        }
+
+        return facts.ToFrozenDictionary(StringComparer.Ordinal);
+    }
+}

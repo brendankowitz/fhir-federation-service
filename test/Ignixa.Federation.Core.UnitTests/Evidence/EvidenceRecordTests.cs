@@ -1,0 +1,192 @@
+using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
+using Shouldly;
+
+namespace Ignixa.Federation.Core.UnitTests.Evidence;
+
+public sealed class EvidenceRecordTests
+{
+    private static readonly Target Target = new(ShardAlias.Parse("k7q2"), 1, 1);
+    private static readonly Guid Activation = Guid.Parse("11111111-2222-3333-4444-555555555555");
+    private static readonly string Zeroes = new('0', 64);
+    private static readonly DateTimeOffset Now = new(2026, 12, 17, 1, 2, 3, TimeSpan.Zero);
+
+    private static EvidenceRecord Make(
+        EvidenceStream stream = EvidenceStream.Placement,
+        string recordKey = "ab12",
+        string transition = "Assigned",
+        Guid? activation = null,
+        long sequence = 1,
+        string? prevHash = null,
+        DateTimeOffset? utc = null,
+        IReadOnlyDictionary<string, string>? facts = null) =>
+        new(stream, recordKey, transition, Target, activation ?? Activation, sequence, prevHash ?? Zeroes, utc ?? Now,
+            facts ?? new Dictionary<string, string>());
+
+    [Fact]
+    public void Constructor_AcceptsEveryKnownTransitionOfItsStream()
+    {
+        foreach (string t in new[] { "Assigned", "Reserved", "Committed", "Retired" })
+        {
+            Make(EvidenceStream.Placement, transition: t).Transition.ShouldBe(t);
+        }
+
+        foreach (string t in new[] { "Claimed", "Dispatched", "Completed", "Unknown", "Resolved" })
+        {
+            Make(EvidenceStream.Ledger, transition: t).Transition.ShouldBe(t);
+        }
+    }
+
+    [Theory]
+    [InlineData(EvidenceStream.Placement, "Claimed")]
+    [InlineData(EvidenceStream.Placement, "Resolved")]
+    [InlineData(EvidenceStream.Ledger, "Assigned")]
+    [InlineData(EvidenceStream.Ledger, "Reserved")]
+    [InlineData(EvidenceStream.Ledger, "Committed")]
+    [InlineData(EvidenceStream.Ledger, "Retired")]
+    [InlineData(EvidenceStream.Placement, "assigned")]
+    [InlineData(EvidenceStream.Placement, "")]
+    [InlineData(EvidenceStream.Ledger, "Nope")]
+    public void Constructor_RejectsATransitionThatIsUnknownForItsStream(EvidenceStream stream, string transition)
+    {
+        Should.Throw<ArgumentException>(() => Make(stream, transition: transition));
+    }
+
+    [Fact]
+    public void Constructor_RejectsAnUndefinedStream()
+    {
+        Should.Throw<ArgumentOutOfRangeException>(() => Make((EvidenceStream)7));
+    }
+
+    [Fact]
+    public void Constructor_RejectsNulls()
+    {
+        Should.Throw<ArgumentNullException>(() => Make(recordKey: null!));
+        Should.Throw<ArgumentNullException>(() => Make(transition: null!));
+        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(
+            EvidenceStream.Placement, "ab", "Assigned", Target, Activation, 1, null!, Now, new Dictionary<string, string>()));
+        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(
+            EvidenceStream.Placement, "ab", "Assigned", null!, Activation, 1, Zeroes, Now, new Dictionary<string, string>()));
+        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(
+            EvidenceStream.Placement, "ab", "Assigned", Target, Activation, 1, Zeroes, Now, null!));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a")]
+    [InlineData("abc")]
+    [InlineData("AB12")]
+    [InlineData("zz")]
+    [InlineData("ab 1")]
+    [InlineData("ab12\n")]
+    public void Constructor_RequiresANonEmptyLowercaseEvenLengthHexKey(string key)
+    {
+        Should.Throw<ArgumentException>(() => Make(recordKey: key));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Constructor_RequiresAPositiveSequence(long sequence)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(() => Make(sequence: sequence));
+    }
+
+    [Fact]
+    public void Constructor_RejectsAnEmptyActivation()
+    {
+        Should.Throw<ArgumentException>(() => Make(activation: Guid.Empty));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-5)]
+    public void Constructor_RequiresAUtcOffsetOfZero(int offsetHours)
+    {
+        Should.Throw<ArgumentException>(() => Make(utc: new DateTimeOffset(2026, 12, 17, 1, 2, 3, TimeSpan.FromHours(offsetHours))));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("00")]
+    [InlineData("AB00000000000000000000000000000000000000000000000000000000000000")]
+    [InlineData("g000000000000000000000000000000000000000000000000000000000000000")]
+    public void Constructor_RequiresA64CharacterLowercaseHexPrevHash(string prevHash)
+    {
+        Should.Throw<ArgumentException>(() => Make(prevHash: prevHash));
+        Should.Throw<ArgumentException>(() => Make(prevHash: new string('a', 65)));
+    }
+
+    [Fact]
+    public void Constructor_CopiesTheFactsSoTheCallerCannotChangeThem()
+    {
+        var source = new Dictionary<string, string> { ["policy"] = "p1" };
+        EvidenceRecord record = Make(facts: source);
+
+        source["policy"] = "changed";
+        source["extra"] = "x";
+
+        record.Facts.Count.ShouldBe(1);
+        record.Facts["policy"].ShouldBe("p1");
+        (record.Facts is IDictionary<string, string> writable && !writable.IsReadOnly).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Constructor_CopiesFactsWithOrdinalKeyComparison()
+    {
+        EvidenceRecord record = Make(facts: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Policy"] = "p1" });
+
+        record.Facts.ContainsKey("Policy").ShouldBeTrue();
+        record.Facts.ContainsKey("policy").ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Constructor_RejectsInvalidFacts()
+    {
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { [""] = "v" }));
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { ["k"] = null! }));
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { [new string('k', EvidenceRecord.MaxFactKeyLength + 1)] = "v" }));
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { ["k"] = new string('v', EvidenceRecord.MaxFactValueLength + 1) }));
+
+        Dictionary<string, string> tooMany = Enumerable.Range(0, EvidenceRecord.MaxFactCount + 1).ToDictionary(i => $"k{i}", _ => "v");
+        Should.Throw<ArgumentException>(() => Make(facts: tooMany));
+    }
+
+    [Fact]
+    public void Constructor_AcceptsFactsAtTheBounds()
+    {
+        Dictionary<string, string> facts = Enumerable.Range(0, EvidenceRecord.MaxFactCount)
+            .ToDictionary(i => i == 0 ? new string('k', EvidenceRecord.MaxFactKeyLength) : $"k{i}", _ => new string('v', EvidenceRecord.MaxFactValueLength));
+
+        Make(facts: facts).Facts.Count.ShouldBe(EvidenceRecord.MaxFactCount);
+    }
+
+    [Fact]
+    public void ToString_RevealsNeitherTheKeyNorTheFacts()
+    {
+        EvidenceRecord record = Make(recordKey: "deadbeef", facts: new Dictionary<string, string> { ["secretfact"] = "secretvalue" });
+
+        string text = record.ToString();
+
+        text.ShouldNotContain("deadbeef");
+        text.ShouldNotContain("secretfact");
+        text.ShouldNotContain("secretvalue");
+        text.ShouldContain("Assigned");
+    }
+
+    [Fact]
+    public void Equality_ComparesFactsByContent()
+    {
+        EvidenceRecord a = Make(facts: new Dictionary<string, string> { ["a"] = "1", ["b"] = "2" });
+        EvidenceRecord same = Make(facts: new Dictionary<string, string> { ["b"] = "2", ["a"] = "1" });
+        EvidenceRecord different = Make(facts: new Dictionary<string, string> { ["a"] = "1", ["b"] = "3" });
+        EvidenceRecord fewer = Make(facts: new Dictionary<string, string> { ["a"] = "1" });
+
+        a.ShouldBe(same);
+        a.GetHashCode().ShouldBe(same.GetHashCode());
+        a.ShouldNotBe(different);
+        a.ShouldNotBe(fewer);
+        a.ShouldNotBe(Make(sequence: 2, facts: new Dictionary<string, string> { ["a"] = "1", ["b"] = "2" }));
+    }
+}
