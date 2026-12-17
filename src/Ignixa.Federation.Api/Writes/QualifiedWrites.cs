@@ -1,0 +1,233 @@
+using System.Text.Json;
+using Ignixa.Federation.Api.Authentication;
+using Ignixa.Federation.Api.Authorization;
+using Ignixa.Federation.Api.Budgets;
+using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Core.Execution;
+using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Shards;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.Net.Http.Headers;
+
+namespace Ignixa.Federation.Api.Writes;
+
+/// <summary>
+/// Admission of the owner-qualified writes <c>POST [base]/shards/{alias}/[type]</c> and
+/// <c>PUT</c>/<c>DELETE [base]/shards/{alias}/[type]/[id]</c> (vNext V1, write placement HTTP contract).
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Dispatch is disabled.</b> A write is only admitted, never sent: every admitted write answers <c>503</c>
+/// <c>transient</c> because the mutation ledger (vNext V4, stream A3) that must claim the <c>Idempotency-Key</c> and
+/// journal intent before any network I/O does not exist yet. So this type acquires no credential, builds no shard
+/// client and reads no shard's <see cref="ShardDescriptor.WriteAuth"/> beyond its presence.
+/// </para>
+/// <para>
+/// <b>Order.</b> Budget and signing freshness (as for search), authentication, the caller's write grant for the type
+/// (independent of its read grants), the alias (resolved in the configured registry, which alone carries write
+/// credentials), the shard's write credential (none: <c>405</c> <c>Allow: GET</c>), the id, the <c>Idempotency-Key</c>,
+/// conditional parameters (none is certified, so each is <c>400</c> <c>not-supported</c>), then the body: media type,
+/// size, and a JSON object of the route's type whose id, on <c>PUT</c>, is the route id. A cost breach, caller
+/// cancellation and the deadline outrank every outcome, as for the proxied read.
+/// </para>
+/// <para>Thread-safe: immutable after construction.</para>
+/// </remarks>
+internal sealed class QualifiedWrites
+{
+    /// <summary>The largest accepted write body. Larger bodies are refused without being buffered.</summary>
+    public const int MaxBodyBytes = 1024 * 1024;
+
+    /// <summary>The refusal every admitted write receives until the ledger exists.</summary>
+    public const string LedgerNotConfigured =
+        "The write was admitted but not sent: the mutation ledger is not configured, so no write can be dispatched.";
+
+    private const string Scheme = FederationCallerAuthentication.SchemeName;
+    private const string FhirJson = "application/fhir+json";
+
+    private static readonly string[] ConditionalHeaders = ["If-Match", "If-None-Match", "If-None-Exist"];
+
+    private readonly SearchHostSettings _settings;
+    private readonly ShardRegistry _configured;
+
+    /// <summary>Initializes a new instance of the <see cref="QualifiedWrites"/> class.</summary>
+    /// <param name="settings">The validated host settings, holding the write grants.</param>
+    /// <param name="configured">
+    /// The registry built from the configured shards, which carries each shard's write credential. It is the registry the
+    /// view was certified against (the same <see cref="ShardRegistry.Version"/>), but the view's own copy carries none.
+    /// </param>
+    public QualifiedWrites(SearchHostSettings settings, ShardRegistry configured)
+    {
+        _settings = settings;
+        _configured = configured;
+    }
+
+    /// <summary>Admits one write and refuses it before dispatch.</summary>
+    /// <param name="http">The request.</param>
+    /// <param name="alias">The raw alias segment.</param>
+    /// <param name="type">The type segment, already accepted by <see cref="ResourceTypeRouteConstraint"/>.</param>
+    /// <param name="id">The raw id segment on <c>PUT</c> and <c>DELETE</c>; <see langword="null"/> on <c>POST</c>.</param>
+    /// <param name="request">The budget and signing freshness bound established before authentication.</param>
+    /// <returns>A refusal: of the request, or of its dispatch.</returns>
+    /// <exception cref="OperationCanceledException">The caller aborted the request.</exception>
+    public async Task<IResult> WriteAsync(HttpContext http, string alias, string type, string? id, PrimarySearchEndpoints.SearchRequest request)
+    {
+        RequestBudget budget = request.Budget;
+        try
+        {
+            try
+            {
+                return await AdmitAsync(http, alias, ResourceType.Parse(type), id, request);
+            }
+            finally
+            {
+                budget.Checkpoint();
+            }
+        }
+        catch (RequestTooCostlyException)
+        {
+            return SearchOutcome.TooCostly();
+        }
+        catch (RequestDeadlineExceededException)
+        {
+            http.Response.Headers.Remove(HeaderNames.WWWAuthenticate);
+            return SearchOutcome.TimedOut();
+        }
+    }
+
+    private async Task<IResult> AdmitAsync(HttpContext http, string alias, ResourceType type, string? id, PrimarySearchEndpoints.SearchRequest request)
+    {
+        AuthenticateResult authentication = await http.AuthenticateAsync(Scheme);
+        request.Budget.Checkpoint();
+        if (request.CheckSigning() is { } unavailable)
+        {
+            return unavailable;
+        }
+
+        CallerAccess access = CallerAccess.EvaluateWrite(authentication, Scheme, _settings.WriteRoleGrants);
+        if (access.FailureStatusCode == StatusCodes.Status401Unauthorized)
+        {
+            await http.ChallengeAsync(Scheme);
+            return SearchOutcome.Error(StatusCodes.Status401Unauthorized, "login", "A valid federation caller token is required.");
+        }
+
+        if (access.FailureStatusCode is not null || !access.CanWrite(type))
+        {
+            return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not write this resource type.");
+        }
+
+        if (!ShardAlias.TryParse(alias, out ShardAlias? owner) || !_configured.TryGetByAlias(owner, out ShardDescriptor? shard))
+        {
+            return SearchOutcome.Error(StatusCodes.Status404NotFound, "not-found", "The shard was not found.");
+        }
+
+        if (shard.WriteAuth is null)
+        {
+            http.Response.Headers.Allow = "GET";
+            return SearchOutcome.NotSupported(StatusCodes.Status405MethodNotAllowed, $"Shard '{shard.Alias.Value}' does not accept writes.");
+        }
+
+        // "." and ".." are lexically valid ids but name no resource, and a transport may normalise them to another endpoint.
+        if (id is not null && (id is "." or ".." || !ResourceId.TryParse(id, out _)))
+        {
+            return SearchOutcome.Invalid("The resource id is not valid.");
+        }
+
+        switch (IdempotencyKey.Read(http.Request.Headers[IdempotencyKey.HeaderName], out _))
+        {
+            case IdempotencyKey.Problem.Missing:
+                return SearchOutcome.Error(StatusCodes.Status400BadRequest, "required", "Every write must carry an Idempotency-Key header.");
+            case IdempotencyKey.Problem.Invalid:
+                return SearchOutcome.Invalid("The Idempotency-Key header must be one structured-field string of 1 to 255 printable characters.");
+        }
+
+        if (http.Request.QueryString.HasValue || ConditionalHeaders.Any(http.Request.Headers.ContainsKey))
+        {
+            return SearchOutcome.NotSupported(StatusCodes.Status400BadRequest, "Conditional writes and write parameters are not supported.");
+        }
+
+        return HttpMethods.IsDelete(http.Request.Method)
+            ? SearchOutcome.Unavailable(LedgerNotConfigured)
+            : await AdmitBodyAsync(http, type, id, request.Budget.Token);
+    }
+
+    private static async Task<IResult> AdmitBodyAsync(HttpContext http, ResourceType type, string? id, CancellationToken cancellationToken)
+    {
+        if (!IsFhirJson(http.Request.ContentType))
+        {
+            return SearchOutcome.NotSupported(StatusCodes.Status415UnsupportedMediaType, "A write body must be application/fhir+json in UTF-8.");
+        }
+
+        byte[]? body = http.Request.ContentLength > MaxBodyBytes ? null : await ReadBodyAsync(http.Request.Body, cancellationToken);
+        if (body is null)
+        {
+            return SearchOutcome.Error(StatusCodes.Status413PayloadTooLarge, "too-long", "The write body is larger than this host accepts.");
+        }
+
+        return IsResource(body, type, id)
+            ? SearchOutcome.Unavailable(LedgerNotConfigured)
+            : SearchOutcome.Invalid(id is null
+                ? $"The body must be a {type.Value} resource."
+                : $"The body must be a {type.Value} resource whose id is the id in the URL.");
+    }
+
+    /// <summary>
+    /// True when the body is one valid UTF-8 JSON object with exactly one <c>resourceType</c>, the route type, and, on
+    /// <c>PUT</c>, exactly one <c>id</c>, the route id. A repeated member is refused because the backend that later
+    /// receives these bytes might read the other value. On <c>POST</c> the backend allocates the id, so a body id is not
+    /// checked here.
+    /// </summary>
+    private static bool IsResource(byte[] body, ResourceType type, string? id)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 64 });
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            int types = 0, ids = 0;
+            bool typeMatches = false, idMatches = false;
+            foreach (JsonProperty member in document.RootElement.EnumerateObject())
+            {
+                if (member.NameEquals("resourceType"))
+                {
+                    types++;
+                    typeMatches = member.Value.ValueKind == JsonValueKind.String && member.Value.ValueEquals(type.Value);
+                }
+                else if (member.NameEquals("id"))
+                {
+                    ids++;
+                    idMatches = member.Value.ValueKind == JsonValueKind.String && id is not null && member.Value.ValueEquals(id);
+                }
+            }
+
+            return types == 1 && typeMatches && (id is null ? ids <= 1 : ids == 1 && idMatches);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsFhirJson(string? contentType) =>
+        MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? media)
+        && media.MediaType.Equals(FhirJson, StringComparison.OrdinalIgnoreCase)
+        && media.Parameters.All(p =>
+            p.Name.Equals("charset", StringComparison.OrdinalIgnoreCase) && p.Value.Equals("utf-8", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Reads at most one byte past the limit, so an unannounced oversized body is refused without buffering it.</summary>
+    /// <returns>The body, or <see langword="null"/> when it exceeds the limit.</returns>
+    private static async Task<byte[]?> ReadBodyAsync(Stream body, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[MaxBodyBytes + 1];
+        int total = 0;
+        int read;
+        while (total < buffer.Length && (read = await body.ReadAsync(buffer.AsMemory(total), cancellationToken)) > 0)
+        {
+            total += read;
+        }
+
+        return total > MaxBodyBytes ? null : buffer[..total];
+    }
+}

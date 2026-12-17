@@ -8,6 +8,7 @@ using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Reads;
+using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Api.Responses;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution;
@@ -139,12 +140,16 @@ internal sealed class PrimarySearch
     /// <summary>Gets the proxied read, built from the same enablement snapshot the search links and capability statement follow.</summary>
     public ProxiedReads Reads { get; }
 
+    /// <summary>Gets the owner-qualified write admission, mapped only when writes are enabled; it never dispatches (vNext A1).</summary>
+    public QualifiedWrites Writes { get; }
+
     /// <summary>Gets whether this search can execute admitted paged <c>_revinclude</c> requests.</summary>
     internal bool ExecutesReverseIncludes => _revIncludes is not null;
 
     private PrimarySearch(
         SearchHostSettings settings,
         SearchCapabilities capabilities,
+        ShardRegistry configured,
         FederationOptions options,
         IShardClientFactory clients,
         FrozenDictionary<ShardId, CountDialect>? countDialects,
@@ -168,6 +173,7 @@ internal sealed class PrimarySearch
             _registry,
             options.ProxyReads ? readBinding : null,
             readableTypes is null ? searchable : searchable.Where(readableTypes.Contains));
+        Writes = new QualifiedWrites(settings, configured);
         _limits = options.Limits;
         _timeouts = options.Timeouts;
         _planner = new SearchPlanner(capabilities, options.ChainResolution, options.Limits);
@@ -247,6 +253,7 @@ internal sealed class PrimarySearch
         return new PrimarySearch(
             settings,
             capabilities,
+            configured,
             options,
             clients,
             CaptureCountDialects(capabilities.Registry, services.GetService<IReadOnlyDictionary<ShardId, CountDialect>>()),
