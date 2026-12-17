@@ -1,8 +1,8 @@
 namespace Ignixa.Federation.Tests.Placement.Fixtures;
 
 /// <summary>
-/// The fixed case inventory. <see cref="Live"/> and <see cref="Refusals"/> are the 13 rows the Docker scenario runs, in
-/// design order; <see cref="Offline"/> are baselines only offline mutations can exercise. Every answer is pinned by
+/// The fixed case inventory. <see cref="Live"/> and <see cref="Refusals"/> are the 13 rows a later container slice will
+/// run, in design order; <see cref="Offline"/> are baselines only offline mutations can exercise. Every answer is pinned by
 /// hand and cross-checked against the resolver when the case is built.
 /// </summary>
 internal static class PlacementCases

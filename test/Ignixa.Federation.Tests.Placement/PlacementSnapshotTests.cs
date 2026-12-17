@@ -6,8 +6,8 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.Placement;
 
 /// <summary>
-/// The named placements pin exactly the facts the detector and the later container scenario rely on: who is public,
-/// which rows each shard stores, which are live, and the only receipts that explain the other rows.
+/// The named placements pin exactly the facts the detector and the rows a later container slice will run rely on: who
+/// is public, which rows each shard stores, which are live, and the only receipts that explain the other rows.
 /// </summary>
 public sealed class PlacementSnapshotTests
 {

@@ -14,7 +14,7 @@ internal enum FindingReason
     /// <summary>An expected identity is absent.</summary>
     MissingAuthoritativeCopy,
 
-    /// <summary>An expected identity is absent while another identity with the same type and id is present.</summary>
+    /// <summary>An expected identity is absent while another expected identity with the same type and id is present.</summary>
     SameIdConflation,
 
     /// <summary>A live identity the predicate does not select appears.</summary>
