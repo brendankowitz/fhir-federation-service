@@ -80,7 +80,14 @@ public sealed record EvidenceRecord(
     /// <summary>Gets the immutable replay facts.</summary>
     public IReadOnlyDictionary<string, string> Facts { get; } = FreezeFacts(Facts);
 
-    /// <summary>Determines whether another record is the same decision; facts compare by content.</summary>
+    /// <summary>
+    /// Determines whether another record is equal in every field. Facts compare by exact content, and so does
+    /// <see cref="Utc"/>.
+    /// </summary>
+    /// <remarks>
+    /// This is value equality for the record, not the test for adopting an existing blob after a create-only conflict;
+    /// see <see cref="IEvidenceWriter"/>.
+    /// </remarks>
     /// <param name="other">The record to compare.</param>
     /// <returns><see langword="true"/> when every field, including each fact, is equal.</returns>
     public bool Equals(EvidenceRecord? other) =>

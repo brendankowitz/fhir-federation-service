@@ -16,10 +16,13 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </para>
 /// <para>
 /// When the store reports the sequence already exists (a create-only conflict, 412), an implementation reads the
-/// existing record and adopts it only if it is the identical decision: same stream, key, sequence, predecessor,
-/// transition, full target, activation and facts. For the ledger stream the fingerprint, caller-scope hash and
-/// interaction kind must also be identical; a missing or different one never adopts. An adopted append returns the
-/// existing record's receipt. Adoption proves durability only, not that SQL committed or that a resend is permitted.
+/// existing record and adopts it only if it is the same decision: same stream, key, sequence, predecessor, transition,
+/// full target and activation, the same unit binding, and equal decoded, allowlisted semantic facts. It does not
+/// require equal <see cref="EvidenceRecord.Utc"/> or equal raw fact strings, so a retry whose timestamp or randomized
+/// ciphertext differs is still the same decision. For the ledger stream the fingerprint, caller-scope hash and
+/// interaction kind must also be identical; a missing or different one never adopts. Adoption keeps the original
+/// UTC and bytes and returns the existing record's receipt, not the candidate's. It proves durability only, not that
+/// SQL committed or that a resend is permitted.
 /// </para>
 /// </remarks>
 public interface IEvidenceWriter
