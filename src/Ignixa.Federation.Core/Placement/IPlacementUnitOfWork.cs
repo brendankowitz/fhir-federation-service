@@ -116,7 +116,14 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <c>operatorAttestation</c> is unavailable and fails closed. Once defined, the admin-resolution record is
     /// itself one of the unit's frozen effective ledger-stream changes: the unit validates it with every other
     /// change before any append and appends it before <c>Resolved</c> in the same <see cref="CommitAsync"/>, so
-    /// <c>Resolved</c> references its durable receipt. The record contains the admin principal hash, claimed outcome,
+    /// <c>Resolved</c> references its durable receipt. Before any append, the unit checks the caller's proof
+    /// reference against the stable identity of that frozen record, its ledger key and its position in the unit's
+    /// frozen changes, never against a blob receipt, which does not exist yet. The persisted proof reference in
+    /// <c>Resolved</c> also carries the audit record's receipt, blob name and content hash. As with
+    /// <see cref="EvidenceRecord.PrevHash"/>, the unit binds it: before appending <c>Resolved</c> it rebuilds the
+    /// record with the receipt actually returned for the audit record, appended or adopted, which can differ from
+    /// the candidate's hash. A caller-supplied receipt value that conflicts with the bound one is rejected, as any
+    /// conflicting derived fact is. The record contains the admin principal hash, claimed outcome,
     /// ledger key hash and permit ID; the key hash and permit ID must match that exact ledger key and operation, so
     /// one attestation cannot resolve another key. It carries the current writing activation, while the attested
     /// dispatch may come from a verified predecessor activation. For an <c>operatorAttestation</c> the unit
