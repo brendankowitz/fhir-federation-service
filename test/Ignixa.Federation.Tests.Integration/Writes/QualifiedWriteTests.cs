@@ -14,7 +14,7 @@ namespace Ignixa.Federation.Tests.Integration.Writes;
 /// </summary>
 public sealed class QualifiedWriteTests
 {
-    private const string WriterRole = "Federation.Writer";
+    internal const string WriterRole = "Federation.Writer";
     private const string East = "k7q2";
     private const string West = "p9xm";
     private const string Key = "\"7f1c2d9e-key\"";
