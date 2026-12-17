@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
@@ -20,12 +21,13 @@ namespace Ignixa.Federation.Api.Search;
 /// <see cref="Current"/> once and uses only that bundle, so a publication never changes a request in flight.
 /// <para>
 /// Capture the raw search options at startup so publication cannot mix newly reloaded settings with the host's startup
-/// settings. Binding and validation wait for a view; bad search options must not prevent a cold host from listening.
+/// settings. The host start already rejects a malformed value or a policy rule failure (<see cref="FederationPolicy"/>);
+/// the shard rules need a view's profiles, so they are checked when a view is prepared.
 /// </para>
 /// Readers do not take the writer lock. Manual <see cref="Publish"/> serializes its build and swap and uses unconditional
 /// currency. A proof-backed source prepares outside its commit gate and owns the order of its installs and withdrawals.
 /// </remarks>
-internal sealed class PrimarySearchState : IHealthCheck, IFederationCapabilityPublisher
+internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapabilityPublisher
 {
     /// <summary>The name of the readiness check.</summary>
     public const string HealthCheckName = "search-capabilities";
@@ -45,10 +47,7 @@ internal sealed class PrimarySearchState : IHealthCheck, IFederationCapabilityPu
         _services = services;
         _specification = services.GetRequiredService<IFederationSearchSpecification>();
         _settings = settings;
-        _federation = [.. services.GetRequiredService<IConfiguration>()
-            .GetSection(FederationOptions.SectionName)
-            .AsEnumerable(makePathsRelative: true)
-            .Where(entry => entry.Value is not null)];
+        _federation = Snapshot(services.GetRequiredService<IConfiguration>());
     }
 
     /// <summary>
@@ -81,20 +80,50 @@ internal sealed class PrimarySearchState : IHealthCheck, IFederationCapabilityPu
             throw new InvalidOperationException("The capabilities must use the host's federation search specification.");
         }
 
-        // Bound per build from the startup copy, so a malformed value fails here rather than when the host starts.
-        var options = new FederationOptions();
-        using (var snapshot = new ConfigurationManager())
-        {
-            snapshot.AddInMemoryCollection(_federation);
-            snapshot.Bind(options);
-        }
-
+        // Bound per build from the startup copy. Startup already checked the policy rules (AddPrimarySearch); the shard
+        // rules need the view's profiles, so they are checked here.
+        FederationOptions options = Bind(_federation);
         PrimarySearch search = PrimarySearch.Create(_services, _settings, options, capabilities, readableTypes);
         DateTimeOffset publishedAt = _services.GetRequiredService<TimeProvider>().GetUtcNow();
         byte[] statement = MetadataEndpoints.WriteStatement(
             _settings.PublicBase, publishedAt, capabilities.Resources, search.Reads, search.ExecutesReverseIncludes, _specification);
         return new Ready(search, statement, isCurrent);
     }
+
+    /// <summary>The non-null <c>Federation</c> settings, relative to the section, as one immutable startup copy.</summary>
+    internal static KeyValuePair<string, string?>[] Snapshot(IConfiguration configuration) =>
+        [.. configuration.GetSection(FederationOptions.SectionName)
+            .AsEnumerable(makePathsRelative: true)
+            .Where(entry => entry.Value is not null)];
+
+    /// <summary>Binds <see cref="FederationOptions"/> from a <see cref="Snapshot"/>.</summary>
+    /// <exception cref="InvalidOperationException">
+    /// A value cannot be converted. The message names only the setting's path, never the value; there is no inner exception.
+    /// </exception>
+    internal static FederationOptions Bind(IEnumerable<KeyValuePair<string, string?>> federation)
+    {
+        var options = new FederationOptions();
+        using var snapshot = new ConfigurationManager();
+        snapshot.AddInMemoryCollection(federation);
+        try
+        {
+            snapshot.Bind(options);
+        }
+        catch (InvalidOperationException malformed)
+        {
+            // The binder quotes the value before the path ("...value '<value>' at '<path>' to type '<type>'."), and its inner
+            // exception quotes it too. Only the path, matched at the end of the message, is kept.
+            Match path = BinderPath().Match(malformed.Message);
+            throw new InvalidOperationException(path.Success
+                ? $"{FederationOptions.SectionName}:{path.Groups["path"].Value}: is not a valid value."
+                : $"{FederationOptions.SectionName}: a setting is not a valid value.");
+        }
+
+        return options;
+    }
+
+    [GeneratedRegex(@"' at '(?<path>[A-Za-z0-9_:]+)' to type '[^']*'\.\z", RegexOptions.CultureInvariant)]
+    private static partial Regex BinderPath();
 
     /// <summary>Swaps in a bundle prepared by this state, without building, blocking or checking evidence.</summary>
     /// <remarks>

@@ -288,20 +288,19 @@ public sealed class PrimarySearchCapabilityPublicationTests
         binding.Calls.ShouldBeEmpty();
     }
 
-    [Theory]
-    [InlineData("many")]
-    [InlineData("101")]
-    public async Task FederationSettingThatIsMalformedOrInvalidAtStartup_StartsColdAndIsRefusedOnEveryPublication(string maxPageSize)
+    [Fact]
+    public void MalformedSettingOnAHostWithAStartupView_FailsStartupNamingTheSettingNotItsValue()
     {
-        using SearchHost host = StartCold(setup => setup.Settings["Federation:Limits:MaxPageSize"] = maxPageSize);
-        IFederationCapabilityPublisher publisher = host.Services.GetRequiredService<IFederationCapabilityPublisher>();
-        await AssertColdAsync(host);
+        const string Hostile = "x' at 'HostileSeededValue41' to type 'y'.";
 
-        Should.Throw<InvalidOperationException>(() => publisher.Publish(ViewA()));
+        Exception failure = Should.Throw<Exception>(() =>
+        {
+            using SearchHost host = SearchHost.Start(setup => setup.Settings["Federation:Limits:MaxPageSize"] = Hostile);
+        });
 
-        EditLiveConfiguration(host, "Federation:Limits:MaxPageSize", "50");
-        Should.Throw<InvalidOperationException>(() => publisher.Publish(ViewA()));
-        await AssertColdAsync(host);
+        string text = failure.ToString();
+        text.ShouldContain("Federation:Limits:MaxPageSize");
+        text.ShouldNotContain("HostileSeededValue41");
     }
 
     [Fact]

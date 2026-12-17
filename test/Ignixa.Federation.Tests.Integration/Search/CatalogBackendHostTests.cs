@@ -20,6 +20,9 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 public sealed class CatalogBackendHostTests
 {
     private const string ModeKey = "Federation:Backend:Mode";
+    private const string HostilePassthrough = "Hostile-Passthrough-Value-73";
+    private const string HostileToken = "HostileToken73";
+    private const string MalformedPrivate = "many-private-value";
     private const string PrototypeCatalog = "PrototypeCatalog";
     private const string Query = "/Patient?name=Orchid";
     private const string NotReady =
@@ -173,6 +176,48 @@ public sealed class CatalogBackendHostTests
         AssertFailsStartup(ModeKey, mode, "Federation:Backend:Mode", setup => { });
 
     [Theory]
+    [MemberData(nameof(InvalidPolicies))]
+    public async Task CatalogMode_WithAnInvalidFederationPolicy_FailsStartupBeforeAnyAdmissionOrOwnerCall(string key, string value)
+    {
+        var source = new CapabilityPublicationWorkerTests.ScriptedAdmissions();
+        var shards = new ScriptedShards();
+
+        string text = await AssertStartFailsAsync(catalog: true, key, value, source, shards);
+
+        text.ShouldContain(key);
+        AssertNoValueEchoed(text);
+        source.Calls.ShouldBe(0);
+        shards.Calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidPolicies))]
+    public async Task ConfiguredColdHost_WithAnInvalidFederationPolicy_FailsStartupInsteadOfAtPublication(string key, string value)
+    {
+        var shards = new ScriptedShards();
+
+        string text = await AssertStartFailsAsync(catalog: false, key, value, new CapabilityPublicationWorkerTests.ScriptedAdmissions(), shards);
+
+        text.ShouldContain(key);
+        AssertNoValueEchoed(text);
+        shards.Calls.Count.ShouldBe(0);
+    }
+
+    public static TheoryData<string, string> InvalidPolicies() => new()
+    {
+        { "Federation:Limits:MaxPageSize", "0" },
+        { "Federation:Limits:MaxPageSize", "101" },
+        { "Federation:Limits:MaxPageSize", MalformedPrivate },
+        { "Federation:Limits:MaxChainKeys", "-1" },
+        { "Federation:Timeouts:ChainSubquery", "00:05:00" },
+        { "Federation:Tokens:SlidingLifetime", "02:00:00" },
+        { "Federation:ChainResolution:Passthrough:0", HostilePassthrough },
+
+        // A malformed value shaped like the binder's own message: only the real path may be reported.
+        { "Federation:Limits:MaxPageSize", $"x' at '{HostileToken}' to type 'y'." },
+    };
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void CatalogMode_WithModeChildren_RejectsModeBeforeCheckingHost(bool hasScalar)
@@ -277,6 +322,37 @@ public sealed class CatalogBackendHostTests
         shards.Calls.Count.ShouldBe(0);
         source.Calls.ShouldBe(0);
         return text;
+    }
+
+    private static void AssertNoValueEchoed(string text)
+    {
+        text.ShouldNotContain(HostilePassthrough);
+        text.ShouldNotContain(HostileToken);
+        text.ShouldNotContain(MalformedPrivate);
+    }
+
+    // Own StartAsync and disposal, as CreateCatalogBuilder does, so the startup failure is the one observed.
+    private static async Task<string> AssertStartFailsAsync(
+        bool catalog, string key, string value, CapabilityPublicationWorkerTests.ScriptedAdmissions source, ScriptedShards shards)
+    {
+        var setup = new SearchHostSetup();
+        if (catalog)
+        {
+            setup.Settings[ModeKey] = PrototypeCatalog;
+        }
+
+        setup.Settings[key] = value;
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddPrimarySearch();
+        builder.Services.AddSingleton<ICapabilityAdmissionSource>(source);
+        builder.Services.AddSingleton<IShardClientFactory>(shards);
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+        return failure.ToString();
     }
 
     // Own StartAsync and disposal separately so the startup exception is not racing Program.Run's host disposal.
