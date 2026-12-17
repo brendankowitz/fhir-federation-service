@@ -82,7 +82,8 @@ internal static class AuthoritativeCopyDetector
 
     /// <summary>
     /// The page's due includes are the fixture edges of its actual matches minus those matches, each once. An include
-    /// that repeats one of the page's own matches is a duplicate of that match, not an extra identity.
+    /// that repeats one of the page's own matches, or is a receipted copy of one, is a duplicate of that match rather
+    /// than an extra identity or a lone stand-in.
     /// </summary>
     private static void CompareIncludes(PlacementCase @case, Page page, List<Finding> findings)
     {
@@ -91,11 +92,16 @@ internal static class AuthoritativeCopyDetector
         [
             .. @case.Expected.Edges.Where(edge => matched.Contains(edge.Match)).Select(edge => edge.Target).Distinct().Where(target => !matched.Contains(target)),
         ];
-        new Tally(@case.Snapshot, @case.RowSurface, page.Number, findings).Compare(due, [.. page.Includes.Where(row => !matched.Contains(row.Key))]);
-        foreach (IGrouping<ResourceKey, Row> repeated in page.Includes.Where(row => matched.Contains(row.Key)).GroupBy(row => row.Key))
+        new Tally(@case.Snapshot, @case.RowSurface, page.Number, findings).Compare(due, [.. page.Includes.Where(row => MatchOf(row) is null)]);
+        foreach (IGrouping<ResourceKey, Row> repeated in page.Includes.Where(row => MatchOf(row) is not null).GroupBy(row => MatchOf(row)!))
         {
-            findings.AddRange(repeated.Select(row => new Finding(@case.RowSurface, FindingReason.DuplicateAuthoritativeCopy, page.Number, row.Key, row.Key, 1, 1 + repeated.Count())));
+            findings.AddRange(repeated.Select(row => new Finding(@case.RowSurface, FindingReason.DuplicateAuthoritativeCopy, page.Number, row.Key, repeated.Key, 1, 1 + repeated.Count())));
         }
+
+        ResourceKey? MatchOf(Row row) =>
+            matched.Contains(row.Key) ? row.Key
+            : !@case.Snapshot.IsLive(row.Copy) && @case.Snapshot.ReceiptFor(row.Copy)?.Source.Key is { } source && matched.Contains(source) ? source
+            : null;
     }
 
     private static List<Finding> Ordered(IEnumerable<Finding> findings) =>

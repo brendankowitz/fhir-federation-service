@@ -36,6 +36,14 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
             "offline.include.shared",
             () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude(), EastTok1.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
             [Include(1, DuplicateAuthoritativeCopy, "east:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
+        ["staged match as an include beside it"] = (
+            "offline.include.shared",
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude(), StageTok1.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            [Include(1, DuplicateAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
+        ["staged match as an include on a page it does not match"] = (
+            "offline.include.shared",
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude(), StageTok1.AsInclude()]),
+            [Include(2, NonAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 0, 1)]),
         ["staged target beside the owner"] = (
             "offline.include.shared",
             () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
@@ -64,6 +72,14 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
             "placement.revinclude.owner",
             () => Walk(OwnerRevInclude, [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude(), StageTok1.AsInclude()]),
             [RevInclude(DuplicateAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
+        ["staged match as a revinclude beside it"] = (
+            "placement.revinclude.owner",
+            () => Walk(OwnerRevInclude, [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude(), StageOwner.AsInclude()]),
+            [RevInclude(DuplicateAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 1, 2)]),
+        ["match repeated and staged as revincludes"] = (
+            "placement.revinclude.owner",
+            () => Walk(OwnerRevInclude, [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude(), EastOwner.AsInclude(), StageOwner.AsInclude()]),
+            [RevInclude(DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 3), RevInclude(DuplicateAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 1, 3)]),
         ["staged target on a total-bearing page"] = (
             "offline.count.include-paged",
             () => WalkWithTotal(PagedIncludeCount, 2, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()]),
