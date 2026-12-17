@@ -38,6 +38,51 @@ public sealed class ShardRegistryTests
     }
 
     [Fact]
+    public void WriteAuth_IsAbsentUnlessConfigured()
+    {
+        Create(East()).Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeNull();
+    }
+
+    [Fact]
+    public void WriteAuth_IsParsedLikeAuth_AndDoesNotChangeTheRegistryVersion()
+    {
+        ShardOptions east = East();
+        string version = Create(east).Version;
+        east.WriteAuth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example", ClientId = "writer" };
+
+        ShardRegistry registry = Create(east);
+
+        ManagedIdentityAuth write = registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldBeOfType<ManagedIdentityAuth>();
+        write.Resource.ShouldBe("https://fhir.example");
+        write.ClientId.ShouldBe("writer");
+        registry.Version.ShouldBe(version, "rotating or adding a write credential must not invalidate continuations");
+    }
+
+    [Fact]
+    public void WriteAuth_ThatIsTheReadIdentity_IsAnError()
+    {
+        ShardOptions east = East();
+        east.WriteAuth = new AuthOptions { Type = east.Auth!.Type, Resource = east.Auth.Resource, ClientId = east.Auth.ClientId };
+
+        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
+        errors.ShouldBe(["Federation:Shards:0:WriteAuth: must be a different identity from Auth."]);
+    }
+
+    [Fact]
+    public void InvalidWriteAuth_IsReportedAtItsOwnPath()
+    {
+        ShardOptions east = East();
+        east.WriteAuth = new AuthOptions { Type = "ClientCredentials", Resource = "https://fhir.example" };
+
+        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
+        errors.ShouldBe([
+            "Federation:Shards:0:WriteAuth:TenantId: is required.",
+            "Federation:Shards:0:WriteAuth:ClientId: is required.",
+            "Federation:Shards:0:WriteAuth:SecretName: is required.",
+        ]);
+    }
+
+    [Fact]
     public void MutatingTheInputAfterCreation_ChangesNothing()
     {
         ShardOptions east = East("https://east-private.example/fhir");

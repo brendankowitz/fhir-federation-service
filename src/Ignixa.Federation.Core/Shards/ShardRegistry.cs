@@ -98,9 +98,25 @@ public sealed class ShardRegistry
             }
 
             ShardAuth? auth = ShardAuth.Parse(options.Auth, $"{path}:Auth", found);
-            if (id is not null && alias is not null && baseUrl is not null && profile is not null && auth is not null)
+
+            // The mutation identity is optional, parsed exactly like Auth, and must be a separate identity (vNext V1).
+            ShardAuth? writeAuth = null;
+            bool writeAuthValid = true;
+            if (options.WriteAuth is not null)
             {
-                descriptors[i] = new ShardDescriptor(id, alias, baseUrl, linkBaseAliases.AsReadOnly(), profile, auth, i);
+                int before = found.Count;
+                writeAuth = ShardAuth.Parse(options.WriteAuth, $"{path}:WriteAuth", found);
+                writeAuthValid = found.Count == before;
+                if (writeAuth is not null && writeAuth == auth)
+                {
+                    found.Add($"{path}:WriteAuth: must be a different identity from Auth.");
+                    writeAuthValid = false;
+                }
+            }
+
+            if (id is not null && alias is not null && baseUrl is not null && profile is not null && auth is not null && writeAuthValid)
+            {
+                descriptors[i] = new ShardDescriptor(id, alias, baseUrl, linkBaseAliases.AsReadOnly(), profile, auth, writeAuth, i);
             }
         }
 
