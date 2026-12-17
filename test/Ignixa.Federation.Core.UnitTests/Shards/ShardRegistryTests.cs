@@ -37,6 +37,30 @@ public sealed class ShardRegistryTests
         shard.Ordinal.ShouldBe(0);
     }
 
+    /// <summary>
+    /// Core is a package: the factories shipped before vNext keep their exact signatures, parameter names included, so a
+    /// precompiled consumer binds and a named-argument caller compiles. They build with writes disabled.
+    /// </summary>
+    [Fact]
+    public void TheShippedFactorySignatures_AreUnchanged()
+    {
+        Type[] tryCreate =
+        [
+            typeof(IEnumerable<ShardOptions>), typeof(IEnumerable<BackendProfile>),
+            typeof(ShardRegistry).MakeByRefType(), typeof(IReadOnlyList<string>).MakeByRefType(),
+        ];
+        System.Reflection.MethodInfo? shippedTryCreate = typeof(ShardRegistry).GetMethod(nameof(ShardRegistry.TryCreate), tryCreate);
+        System.Reflection.MethodInfo? shippedCreate = typeof(ShardRegistry).GetMethod(
+            nameof(ShardRegistry.Create), [typeof(IEnumerable<ShardOptions>), typeof(IEnumerable<BackendProfile>)]);
+
+        shippedTryCreate.ShouldNotBeNull().ReturnType.ShouldBe(typeof(bool));
+        shippedTryCreate.GetParameters().Select(p => p.Name).ShouldBe(["shards", "profiles", "registry", "errors"]);
+        shippedCreate.ShouldNotBeNull().ReturnType.ShouldBe(typeof(ShardRegistry));
+        shippedCreate.GetParameters().Select(p => p.Name).ShouldBe(["shards", "profiles"]);
+        typeof(ShardRegistry).GetMethods().Where(m => m.Name is nameof(ShardRegistry.TryCreate) or nameof(ShardRegistry.Create))
+            .SelectMany(m => m.GetParameters()).ShouldNotContain(p => p.IsOptional, "an optional parameter would make the overloads ambiguous");
+    }
+
     [Fact]
     public void WriteAuth_IsAbsentUnlessConfigured()
     {
@@ -64,7 +88,7 @@ public sealed class ShardRegistryTests
         ShardOptions east = East();
         east.WriteAuth = new AuthOptions { Type = east.Auth!.Type, Resource = east.Auth.Resource, ClientId = east.Auth.ClientId };
 
-        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors, writesEnabled: true).ShouldBeFalse();
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
         errors.ShouldBe(["Federation:Shards:0:WriteAuth: must name a different principal from Auth."]);
     }
 
@@ -87,7 +111,7 @@ public sealed class ShardRegistryTests
         east.Auth = Auth(readType, readClient, readTenant, "https://fhir.example", "read-secret");
         east.WriteAuth = Auth(writeType, writeClient, writeTenant, "https://fhir-write.example", "write-secret");
 
-        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors, writesEnabled: true).ShouldBeFalse(because);
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out _, out IReadOnlyList<string> errors).ShouldBeFalse(because);
         errors.ShouldBe(["Federation:Shards:0:WriteAuth: must name a different principal from Auth."]);
     }
 
@@ -103,7 +127,7 @@ public sealed class ShardRegistryTests
         east.Auth = Auth(readType, readClient, readTenant, "https://fhir.example", "read-secret");
         east.WriteAuth = Auth(writeType, writeClient, writeTenant, "https://fhir.example", "write-secret");
 
-        ShardRegistry.TryCreate([east], Profiles, out ShardRegistry? registry, out _, writesEnabled: true).ShouldBeTrue();
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out ShardRegistry? registry, out _).ShouldBeTrue();
         registry.Shards.ShouldHaveSingleItem().WriteAuth.ShouldNotBeNull();
     }
 
@@ -133,7 +157,7 @@ public sealed class ShardRegistryTests
         ShardOptions east = East();
         east.WriteAuth = new AuthOptions { Type = "ClientCredentials", Resource = "https://fhir.example" };
 
-        ShardRegistry.TryCreate([east], Profiles, out _, out IReadOnlyList<string> errors, writesEnabled: true).ShouldBeFalse();
+        ShardRegistry.TryCreate([east], Profiles, writesEnabled: true, out _, out IReadOnlyList<string> errors).ShouldBeFalse();
         errors.ShouldBe([
             "Federation:Shards:0:WriteAuth:TenantId: is required.",
             "Federation:Shards:0:WriteAuth:ClientId: is required.",

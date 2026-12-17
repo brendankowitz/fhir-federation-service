@@ -240,7 +240,7 @@ internal sealed class PrimarySearch
 
         // The view was certified against one registry; the configured shards must describe exactly that registry. Write
         // credentials are read only when writes are enabled, and never change the version.
-        if (!ShardRegistry.TryCreate(options.Shards, profiles, out ShardRegistry? configured, out IReadOnlyList<string> errors, options.Writes.Enabled))
+        if (!ShardRegistry.TryCreate(options.Shards, profiles, options.Writes.Enabled, out ShardRegistry? configured, out IReadOnlyList<string> errors))
         {
             throw new InvalidOperationException(
                 "The Federation shards are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));

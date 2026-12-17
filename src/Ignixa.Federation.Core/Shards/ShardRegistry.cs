@@ -37,7 +37,8 @@ public sealed class ShardRegistry
     public string Version { get; }
 
     /// <summary>
-    /// Validates configured shards and builds a registry. Shard count above the soft limit is not an error here.
+    /// Validates configured shards and builds a registry with writes disabled: every <see cref="ShardOptions.WriteAuth"/> is
+    /// ignored. Shard count above the soft limit is not an error here.
     /// </summary>
     /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
     /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
@@ -46,11 +47,6 @@ public sealed class ShardRegistry
     /// Every problem, each prefixed with its configuration path (for example <c>Federation:Shards:1:Alias: ...</c>);
     /// empty on success. Auth values are never echoed.
     /// </param>
-    /// <param name="writesEnabled">
-    /// Whether writes are enabled (vNext V1). Only then is each shard's <see cref="ShardOptions.WriteAuth"/> parsed and
-    /// validated, including that it names a different principal from <c>Auth</c>; otherwise it is ignored, so stale write
-    /// settings can neither fail the registry nor appear on a descriptor. The version never depends on it.
-    /// </param>
     /// <returns><see langword="true"/> when the configuration is valid.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="profiles"/> holds a <see langword="null"/> or a repeated name.</exception>
@@ -58,8 +54,34 @@ public sealed class ShardRegistry
         IEnumerable<ShardOptions> shards,
         IEnumerable<BackendProfile> profiles,
         [NotNullWhen(true)] out ShardRegistry? registry,
-        out IReadOnlyList<string> errors,
-        bool writesEnabled = false)
+        out IReadOnlyList<string> errors) =>
+        TryCreate(shards, profiles, writesEnabled: false, out registry, out errors);
+
+    /// <summary>
+    /// Validates configured shards and builds a registry, reading write credentials only when
+    /// <paramref name="writesEnabled"/>. Shard count above the soft limit is not an error here.
+    /// </summary>
+    /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
+    /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
+    /// <param name="writesEnabled">
+    /// Whether writes are enabled (vNext V1). Only then is each shard's <see cref="ShardOptions.WriteAuth"/> parsed and
+    /// validated, including that it names a different principal from <c>Auth</c>; otherwise it is ignored, so stale write
+    /// settings can neither fail the registry nor appear on a descriptor. The version never depends on it.
+    /// </param>
+    /// <param name="registry">The registry, when the configuration is valid.</param>
+    /// <param name="errors">
+    /// Every problem, each prefixed with its configuration path (for example <c>Federation:Shards:1:Alias: ...</c>);
+    /// empty on success. Auth values are never echoed.
+    /// </param>
+    /// <returns><see langword="true"/> when the configuration is valid.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="profiles"/> holds a <see langword="null"/> or a repeated name.</exception>
+    public static bool TryCreate(
+        IEnumerable<ShardOptions> shards,
+        IEnumerable<BackendProfile> profiles,
+        bool writesEnabled,
+        [NotNullWhen(true)] out ShardRegistry? registry,
+        out IReadOnlyList<string> errors)
     {
         ArgumentNullException.ThrowIfNull(shards);
         ArgumentNullException.ThrowIfNull(profiles);
@@ -132,19 +154,33 @@ public sealed class ShardRegistry
         return registry is not null;
     }
 
-    /// <summary>Validates configured shards and builds a registry.</summary>
+    /// <summary>Validates configured shards and builds a registry with writes disabled: every <see cref="ShardOptions.WriteAuth"/> is ignored.</summary>
     /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
     /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
-    /// <param name="writesEnabled">Whether writes are enabled; see <see cref="TryCreate"/>.</param>
     /// <returns>The registry.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// The configuration is invalid (the message lists every error), or <paramref name="profiles"/> holds a
     /// <see langword="null"/> or a repeated name.
     /// </exception>
-    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles, bool writesEnabled = false)
+    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles) =>
+        Create(shards, profiles, writesEnabled: false);
+
+    /// <summary>Validates configured shards and builds a registry, reading write credentials only when <paramref name="writesEnabled"/>.</summary>
+    /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
+    /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
+    /// <param name="writesEnabled">
+    /// Whether writes are enabled; see <see cref="TryCreate(IEnumerable{ShardOptions}, IEnumerable{BackendProfile}, bool, out ShardRegistry?, out IReadOnlyList{string})"/>.
+    /// </param>
+    /// <returns>The registry.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// The configuration is invalid (the message lists every error), or <paramref name="profiles"/> holds a
+    /// <see langword="null"/> or a repeated name.
+    /// </exception>
+    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles, bool writesEnabled)
     {
-        return TryCreate(shards, profiles, out ShardRegistry? registry, out IReadOnlyList<string> errors, writesEnabled)
+        return TryCreate(shards, profiles, writesEnabled, out ShardRegistry? registry, out IReadOnlyList<string> errors)
             ? registry
             : throw new ArgumentException(
                 $"Invalid shard configuration:{Environment.NewLine}{string.Join(Environment.NewLine, errors)}",

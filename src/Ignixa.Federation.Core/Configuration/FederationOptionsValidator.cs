@@ -41,7 +41,7 @@ public sealed partial class FederationOptionsValidator : IValidateOptions<Federa
             failures.Add("Federation:Version: must be a certified release.");
         }
 
-        if (!ShardRegistry.TryCreate(options.Shards, _profiles, out _, out IReadOnlyList<string> shardErrors, options.Writes.Enabled))
+        if (!ShardRegistry.TryCreate(options.Shards, _profiles, options.Writes.Enabled, out _, out IReadOnlyList<string> shardErrors))
         {
             failures.AddRange(shardErrors);
         }
