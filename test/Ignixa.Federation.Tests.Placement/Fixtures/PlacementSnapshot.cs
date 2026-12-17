@@ -89,8 +89,9 @@ internal sealed class PlacementSnapshot
     /// <exception cref="ArgumentException">
     /// The placement is not one a deployment could be in: shard identities collide, a base is not canonical, a row is
     /// stored on an unknown shard or twice on one, a declared live row is not exactly one physical row on its published
-    /// shard, a row on a published shard is undeclared, a live reference dangles, a receipt names no stored row or joins
-    /// rows of different content, or receipts cycle. The message names the broken fact.
+    /// shard, a row on a published shard is undeclared, a live reference dangles, or a receipt names no stored row, copies
+    /// into a live row, copies from a row that is not live, or joins rows of different content. The message names the
+    /// broken fact.
     /// </exception>
     public PlacementSnapshot(
         IReadOnlyList<FixtureShard> shards,
@@ -283,23 +284,17 @@ internal sealed class PlacementSnapshot
         }
     }
 
-    // A receipt joins rows of one content marker, and following receipts never returns to a row.
+    // A receipt copies a live row into a row that is not live, so no receipt starts where another ends and receipts
+    // cannot chain or cycle; and it joins rows of one content marker.
     private void ValidateReceipts()
     {
         foreach (CopyReceipt receipt in Receipts)
         {
-            Require(
-                Marker(CopyAt(receipt.Destination)!) == Marker(CopyAt(receipt.Source)!),
-                $"Receipt copies {receipt.Destination} from {receipt.Source} but their markers differ.");
-        }
-
-        foreach (CopyReceipt receipt in Receipts)
-        {
-            var seen = new HashSet<CopyLocator> { receipt.Destination };
-            for (CopyLocator at = receipt.Source; _receiptsByDestination.TryGetValue(at, out CopyReceipt? next); at = next.Source)
-            {
-                Require(seen.Add(at), $"Receipts form a cycle through {at}.");
-            }
+            PhysicalCopy destination = CopyAt(receipt.Destination)!;
+            PhysicalCopy source = CopyAt(receipt.Source)!;
+            Require(!IsLive(destination), $"Receipt destination {receipt.Destination} is a live row.");
+            Require(IsLive(source), $"Receipt source {receipt.Source} is not a live row.");
+            Require(Marker(destination) == Marker(source), $"Receipt copies {receipt.Destination} from {receipt.Source} but their markers differ.");
         }
     }
 }

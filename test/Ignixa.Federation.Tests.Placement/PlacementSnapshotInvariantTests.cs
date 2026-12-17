@@ -30,7 +30,8 @@ public sealed class PlacementSnapshotInvariantTests
         ["receipt marker mismatch"] = (() => Rebuild(PlacementFixtures.Detached, copies: Copies(PlacementFixtures.Detached, c => c.Shard == "stage" && c.Id == "east-only" ? c with { Seed = Renamed(c.Seed, "Fern") } : c)), "markers differ"),
         ["destination in two receipts"] = (() => Rebuild(PlacementFixtures.Detached, receipts: [.. PlacementFixtures.Detached.Receipts, PlacementFixtures.Detached.Receipts[0]]), "is the destination of more than one receipt"),
         ["self receipt"] = (() => Rebuild(PlacementFixtures.Detached, receipts: [.. PlacementFixtures.Detached.Receipts, new CopyReceipt(new("east", "Patient", "dup", "1"), new("east", "Patient", "dup", "1"))]), "from itself"),
-        ["receipt cycle"] = (() => Rebuild(PlacementFixtures.Detached, receipts: [.. PlacementFixtures.Detached.Receipts, new CopyReceipt(new("east", "Patient", "east-only", "1"), new("stage", "Patient", "east-only", "1"))]), "Receipts form a cycle"),
+        ["receipt into a live row"] = (() => Rebuild(PlacementFixtures.Detached, receipts: [.. PlacementFixtures.Detached.Receipts, new CopyReceipt(new("east", "Patient", "east-only", "1"), new("stage", "Patient", "east-only", "1"))]), "Receipt destination east:Patient/east-only@1 is a live row."),
+        ["receipt from a staged row"] = (() => Rebuild(PlacementFixtures.StageOnlyPatient, receipts: [.. PlacementFixtures.StageOnlyPatient.Receipts, new CopyReceipt(new("stage", "Patient", "ref-a", "1"), new("stage", "Patient", "tok-pat-east", "1"))]), "Receipt source stage:Patient/tok-pat-east@1 is not a live row."),
         ["dangling relative edge"] = (() => WithoutTokOwner(), "east:Observation/tok-e-1 references east:Patient/tok-pat-east, which is not live"),
         ["dangling absolute edge"] = (() => WithoutWest(), "east:Observation/ref-dup-west references west:Patient/dup, which is not live"),
     };
