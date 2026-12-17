@@ -31,7 +31,10 @@ public interface IPlacementCatalog
 {
     /// <summary>Opens a unit of work for a sequence of calls that must commit together.</summary>
     /// <param name="cancellationToken">Cancels opening the unit.</param>
-    /// <returns>An open unit. Disposing it without committing rolls back.</returns>
+    /// <returns>
+    /// An open unit. Disposing it rolls back only while it is known not to have committed; see
+    /// <see cref="IPlacementUnitOfWork"/>.
+    /// </returns>
     Task<IPlacementUnitOfWork> BeginAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Reads the row for one exact identity, for example to resolve a dependency before a routed read.</summary>
