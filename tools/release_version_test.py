@@ -914,6 +914,32 @@ class RawReadTests(unittest.TestCase):
     """Every registry read behind reuse and promotion is raw: a manifest or blob by digest over the registry HTTP API,
     bounded, and checked against the digest it was asked for. No process (buildx or any other) renders anything."""
 
+    def test_with_the_default_transports_a_config_over_the_manifest_cap_but_within_the_blob_cap_is_read(self):
+        # Manifests are capped at _MAX_RESPONSE (1 MiB), blobs at _MAX_BLOB (16 MiB). A config is a blob, so a valid
+        # config just over 1 MiB must still be read by the floating label reads, which use the default transports.
+        config = config_with({'org.opencontainers.image.version': '1.0.1', 'padding': 'x' * (1024 * 1024)})
+        index = publish(buildx_index(config))
+        child = json.loads(STORE[index])['manifests'][0]['digest']
+        self.assertGreater(len(STORE[json.loads(STORE[child])['config']['digest']]), release_module._MAX_RESPONSE)
+
+        def answer(handler):
+            if handler.path.startswith('/token'):
+                _respond(handler, 200, json.dumps({'token': 'registry-token'}).encode())
+                return
+            reference = handler.path.rsplit('/', 1)[-1]
+            if handler.path.endswith('/manifests/latest'):
+                handler.send_response(200)
+                handler.send_header('Docker-Content-Digest', index)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+                return
+            body = STORE.get(reference)
+            _respond(handler, 200 if body is not None else 404, body or b'')
+
+        registry = _Registry(answer)
+        self.addCleanup(registry.close)
+        self.assertEqual(registry_version(IMAGE, 'latest', credentials=('actor', 'job-token'), registry=registry.url), '1.0.1')
+
     def test_no_process_is_started_for_any_registry_read(self):
         digest = publish(buildx_index(release_config()))
         with mock.patch.object(release_module.subprocess, 'run', side_effect=AssertionError('a process was started')):

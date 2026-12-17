@@ -510,7 +510,9 @@ class _Reader:
     def __init__(self, image, http=None, credentials=None, registry=None, anonymous=False, blob_http=None):
         self.image, self.credentials, self.registry, self.anonymous = image, credentials, registry, anonymous
         self.http = http or _http
-        self.blob_http = blob_http or http or _blob_http
+        # Blobs keep their own, larger bound by default: the manifest transport (_http, capped at _MAX_RESPONSE) is never
+        # reused for them. Only an injected transport other than _http (a test's fake) serves both.
+        self.blob_http = blob_http or (_blob_http if http in (None, _http) else http)
 
     def manifest(self, digest):
         """The JSON object stored as manifest `digest`, or None (unreadable, over the bound, or not that digest)."""
