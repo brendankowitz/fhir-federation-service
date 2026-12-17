@@ -1,10 +1,10 @@
 # Ignixa Federation vNext
 
-**Status:** Proposed. Pending maintainer review. No runtime features ship with this spec.
+**Status:** Accepted (accepted by Astra as owner proxy, 2026-12-17). Only write admission ([V1](decisions.md#v1)) is implemented: off by default, and with dispatch refused until the mutation ledger exists. No other vNext runtime feature ships.
 
 ## Purpose and scope
 
-Ignixa Federation v1 fans out read-only FHIR R4 searches. vNext proposes three additions: place writes on one shard, move data with asynchronous bulk jobs, and change ownership without exposing staged data. A placement key groups data within a single federation. It is not a tenant isolation boundary.
+Ignixa Federation v1 fans out read-only FHIR R4 searches. vNext adds three capabilities: place writes on one shard, move data with asynchronous bulk jobs, and change ownership without exposing staged data. A placement key groups data within a single federation. It is not a tenant isolation boundary.
 
 These proposals do not add SMART authorization, a global resource namespace, cross-shard transaction atomicity, or a federation-wide point-in-time snapshot. With vNext disabled, the [v1 owner decisions](../superpowers/specs/2026-11-19-fhir-federation-service-design.md#18-owner-decisions-resolved-2026-11-19) and the existing read-only API still apply.
 
@@ -12,10 +12,10 @@ These proposals do not add SMART authorization, a global resource namespace, cro
 
 | Document | Status | What it defines |
 |---|---|---|
-| [Write placement](write-placement.md) | Proposed | Router, credentials, FHIR interactions, and retries. |
-| [Import and export](import-export.md) | Proposed | Asynchronous job contracts, data routing, and storage access. |
-| [Shard rebalancing](shard-rebalancing.md) | Proposed | Registry generations, migration gates, and recovery. |
-| [Decisions](decisions.md) | Proposed | Defaults, rejected alternatives, and implementation PR boundaries. |
+| [Write placement](write-placement.md) | Accepted; admission implemented, dispatch disabled (A1) | Router, credentials, FHIR interactions, and retries. |
+| [Import and export](import-export.md) | Accepted | Asynchronous job contracts, data routing, and storage access. |
+| [Shard rebalancing](shard-rebalancing.md) | Accepted | Registry generations, migration gates, and recovery. |
+| [Decisions](decisions.md) | Accepted | Defaults, rejected alternatives, and implementation PR boundaries. |
 
 ## Dependencies on v1
 

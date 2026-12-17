@@ -107,6 +107,7 @@ The 2025 prototype (≈14.5K LOC) proved the execution patterns but was coupled 
 | `GET [base]/[type]/[id]` | 400 — ambiguous without a shard; OperationOutcome points at `fullUrl` or the proxied route. |
 | `[base]?_type=…`, `[base]/shards/{alias}/[type]?…`, vread, `_history` | 501 with OperationOutcome (v2). |
 | PUT / PATCH / DELETE / `$op` | 405 / 501 with OperationOutcome. |
+| `POST [base]/shards/{alias}/[type]`, `PUT`/`DELETE [base]/shards/{alias}/[type]/[id]` | vNext [V1](../../vnext/decisions.md#v1), off by default: 405 as above. Enabled, admitted with a write role and the shard's write credential, then 503 `transient` until the mutation ledger exists ([A1](../../vnext/write-placement.md#a1-implementation)). |
 
 JSON only in v1 (`application/fhir+json`); `_format=xml` → 415 **[call]**.
 
@@ -298,13 +299,14 @@ A `BackendProfile` per certified server type declares: `self`-link normalisation
 
 - The federation is an OAuth2 resource server (Entra ID; issuer/audience = federation).
 - **Authorisation is by role claims only** (Entra app roles, as Microsoft FHIR Server uses), mapped in configuration to readable resource types. **Tokens carrying any SMART scope (`patient/`, `user/`, `system/`, `launch*`) are refused with 403** in v1; `.well-known/smart-configuration` is not served.
+- vNext [V1](../../vnext/decisions.md#v1): write grants are a separate `WriteRoles` map; a role is either a read or a write grant, never both, and a write grant reads nothing.
 - **Confused-deputy rule:** backends see only the federation's read-only credential. A role mapped to a type means "may read all data of that type on all shards"; operators must only grant such roles to callers entitled to that.
 - Enforced at every stage: primary search, chain sub-queries and their witnesses, include/revinclude types, proxied reads, every continuation. A chain or `_has` through an unauthorised type → 403; an include of an unauthorised type is omitted with an outcome.
 - v2: SMART support via backend compartment search (`Patient/{id}/[type]`) plus local membership verification with Ignixa's compartment definitions.
 
 ### 10.2 Backend credentials
 
-Per-shard managed identity or client credentials with a **read-only** role. No caller-token passthrough in v1. Credentials are attached only to requests whose scheme, host, port and base path match the shard's `BaseUrl` or a `LinkBaseAliases` entry; any other backend link is a shard failure. Redirects are not followed.
+Per-shard managed identity or client credentials with a **read-only** role. No caller-token passthrough in v1. A vNext per-shard `WriteAuth` must be a different identity; reads never use it, and in A1 nothing acquires it. Credentials are attached only to requests whose scheme, host, port and base path match the shard's `BaseUrl` or a `LinkBaseAliases` entry; any other backend link is a shard failure. Redirects are not followed.
 
 Clients that follow `fullUrl` directly authenticate to the shard with their own identity, so the shard enforces its own authorisation on those reads.
 

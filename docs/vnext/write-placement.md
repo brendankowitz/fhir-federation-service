@@ -1,6 +1,6 @@
 # Write placement
 
-**Status:** Proposed. Pending maintainer review.
+**Status:** Accepted (accepted by Astra as owner proxy, 2026-12-17). The HTTP admission contract is implemented with dispatch disabled; see [A1 implementation](#a1-implementation).
 
 ## Purpose and scope
 
@@ -34,7 +34,7 @@ The [Ignixa Distributed Sharding investigation](https://github.com/brendankowitz
 
 `[base]` is the federation base. The first implementation exposes qualified writes only. A later capability may expose routed create at `POST [base]/[type]` for a type with a configured, unambiguous placement rule. It still does not expose unqualified instance writes or reads.
 
-| Proposed request | Behavior after enablement |
+| Request | Behavior after enablement |
 |---|---|
 | `POST [base]/shards/{alias}/[type]` | Create on the selected owner. For native POST, the backend allocates the public ID. If placement needs a preallocated ID, use a certified atomic create-with-known-ID operation that preserves public POST semantics. Otherwise do not enable that route and policy combination. |
 | `PUT [base]/shards/{alias}/[type]/[id]` | Require a valid client-assigned ID and exact agreement with the body ID. Require `If-Match` on managed updates. Create at an unused ID only when the profile certifies atomic create-if-absent, the ID is not retired, and admission establishes the placement. |
@@ -42,6 +42,18 @@ The [Ignixa Distributed Sharding investigation](https://github.com/brendankowitz
 | Qualified type-level conditional interactions | `If-None-Exist` for POST, search-based PUT and DELETE. Defer until a profile proves strict predicates, one authorized placement, and atomic match plus action under concurrent mutations. |
 | `POST [base]/shards/{alias}` | Single-shard `batch` or `transaction` where certified. A later opt-in `POST [base]` may accept routed cross-shard batches. It must reject a transaction routed to more than one shard before dispatch. |
 | PATCH | Not advertised in the first release. |
+
+### A1 implementation
+
+A1 ships admission only. Every admitted write is refused before dispatch, because the [ledger](#retries-and-consistency) that must claim the key and journal intent before any network I/O does not exist yet.
+
+- **Switch.** `Federation:Writes:Enabled`, off unless exactly `true`; any other value fails startup, as does enabling writes without `Federation:Host`. Disabled, every write keeps the v1 `405` `Allow: GET` and no write route exists.
+- **Grants.** `Federation:Host:WriteRoles:{role}` lists the types a role may write, independent of `Roles`; a role in both fails startup.
+- **Credentials.** `Federation:Shards:{n}:WriteAuth`, same shape as `Auth` and never the same identity. A shard without it answers `405` `Allow: GET` to an authenticated write. Only the write admission sees it: the read transport's registry carries none.
+- **Admission order.** Authentication (`401`), the write grant for the type (`403`), the alias (`404`), the shard's `WriteAuth` (`405`), the id (`400`), `Idempotency-Key` (`400` `required` when absent; `400` `invalid` unless exactly one RFC 8941 string of 1 to 255 printable characters), conditional headers and any query string (`400` `not-supported`: none is certified), `application/fhir+json` with at most `charset=utf-8` (`415`), at most 1 MiB (`413`), and one JSON object with exactly one `resourceType`, the route type, and, on `PUT`, exactly one `id`, the route id (`400`).
+- **Outcome.** An admitted write returns `503` `transient`, "mutation ledger is not configured". No write credential is acquired, no shard client is built and no backend request is sent.
+- **Allow.** With writes enabled, `PATCH` or `POST` on `shards/{alias}/[type]/[id]` answers `405` `Allow: GET, PUT, DELETE`, and `PUT` or `DELETE` on `shards/{alias}/[type]` answers `Allow: GET, POST`, from the path shape alone.
+- **Location.** `ShardWriteLocation` normalizes a backend `Location` to `{canonical shard base}/{type}/{id}[/_history/{vid}]` and rejects foreign or malformed values. It is unit-tested, and is applied once dispatch exists.
 
 [FHIR R4 DELETE](https://hl7.org/fhir/R4/http.html#delete) does not define a version-aware DELETE equivalent to [R4 version-aware update](https://hl7.org/fhir/R4/http.html#concurrency). Requiring `If-Match` on managed DELETE is a federation contract, not a feature implied by R4 DELETE support. Search-based conditional delete is a separate interaction.
 

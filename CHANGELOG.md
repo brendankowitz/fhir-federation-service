@@ -5,6 +5,16 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The version is set once, in
 [`Directory.Build.props`](Directory.Build.props); every assembly and the release image report it.
 
+## [Unreleased]
+
+### Added
+
+- **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
+  independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must differ from `Auth`. Enabled,
+  `POST /shards/{alias}/[type]` and `PUT`/`DELETE /shards/{alias}/[type]/[id]` are authenticated, authorized and
+  validated (including a required `Idempotency-Key`), then refused with 503 `transient`: no write is dispatched and no
+  write credential is acquired until the mutation ledger exists. Disabled, every write keeps the v1 405.
+
 ## [1.0.0] - Unreleased
 
 The first release: one read-only FHIR R4 search endpoint in front of several FHIR servers (shards). It keeps each

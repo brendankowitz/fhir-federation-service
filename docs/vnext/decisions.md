@@ -1,25 +1,27 @@
 # vNext decisions
 
-**Status:** Proposed. All records are pending maintainer review.
+**Status:** Accepted (accepted by Astra as owner proxy, 2026-12-17). V1 is implemented with dispatch disabled (A1); V2 to V10 are accepted and not implemented.
 
 ## Purpose and scope
 
-Record proposed defaults and where each proposal is implemented. PR names describe future slices, not existing pull requests. Nothing here changes the [v1 owner decisions](../superpowers/specs/2026-11-19-fhir-federation-service-design.md#18-owner-decisions-resolved-2026-11-19) or enables a feature in a v1 deployment. Review disagreements and failed backend certification should lead to an updated proposal or a disabled operation, not a silent fallback.
+Record the accepted defaults and where each is implemented. PR names describe slices, not existing pull requests. Nothing here changes the [v1 owner decisions](../superpowers/specs/2026-11-19-fhir-federation-service-design.md#18-owner-decisions-resolved-2026-11-19) or enables a feature in a v1 deployment. Review disagreements and failed backend certification should lead to an updated proposal or a disabled operation, not a silent fallback.
 
 ## V1
 
-**Proposed.** How do writes enter the federation?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). **Implemented (A1), dispatch disabled.** How do writes enter the federation?
 
 - **Default:** Keep writes off unless explicitly enabled. Expose qualified operations with independent write roles and credentials.
 - **Rationale:** Qualified routes let the federation validate an exact shard without changing v1 reads.
 - **Alternatives rejected:** Default-on writes, caller-token forwarding, and unqualified instance writes.
 - **Consequences:** Operators provision and rotate separate credentials. Clients must know the shard alias.
 - **v1 impact:** None. D1, D2, and D4 hold.
-- **Implementing PR:** **Write API and credentials**. See [HTTP contract](write-placement.md#http-contract).
+- **Implementing PR:** **Write API and credentials**. See [HTTP contract](write-placement.md#http-contract) and [A1 implementation](write-placement.md#a1-implementation).
+- **Evidence (A1):** writes off unless `Federation:Writes:Enabled` is exactly `true` (`QualifiedWriteTests`); only the owner-qualified create, update and delete routes exist, unqualified writes stay `405`; `Federation:Host:WriteRoles` grants are independent of `Roles`, a role in both fails startup, a read grant never writes and a write grant never reads (`CallerAccessTests`, `QualifiedWriteTests`); each shard's `WriteAuth` must differ from `Auth`, is excluded from the registry version and never reaches the read transport (`ShardRegistryTests`, `WritesDisabledReleaseCheckTests`); `Idempotency-Key` is required at admission; backend `Location` normalization is unit-tested (`ShardWriteLocationTests`); with a write identity configured on every owner, the v1 search, authorization, paging and proxied-read corpus acquires no write identity and owners only see the federation's own token (`WritesDisabledReleaseCheckTests` and every `CatalogBackendRig` test).
+- **Missing proof (recorded):** no write is dispatched. Every admitted write returns `503` `transient` "mutation ledger is not configured" until the V4 ledger (A3) can claim the key and journal intent, so no write credential is ever acquired and `Location` normalization is not yet applied to a live response. Before dispatch: certify create, update and delete and their preconditions (`If-Match`) per backend profile, implement write-credential acquisition and the protected write audit sink, and lift the `400` `not-supported` refusal of conditional parameters only where certified.
 
 ## V2
 
-**Proposed.** What decides ownership?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). What decides ownership?
 
 - **Default:** Use a sticky, versioned directory keyed by a validated placement key. Use certified patient co-location or hashing to choose new assignments, not to move existing ones.
 - **Rationale:** An assignment persists across topology changes.
@@ -30,7 +32,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V3
 
-**Proposed.** How much atomicity is supported?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). How much atomicity is supported?
 
 - **Default:** Allow certified single-shard transactions. Batch entries are independent. Conditional interactions require proof of strict predicates and an atomic action within one placement.
 - **Rationale:** A successful FHIR transaction promises atomicity, including under retries and races.
@@ -41,7 +43,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V4
 
-**Proposed.** What may retry a mutation?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). What may retry a mutation?
 
 - **Default:** Key durable intents and receipts by federation, stable caller identity, interaction kind, and idempotency key. Store the request fingerprint and original placement epoch as record fields. A new epoch never makes the same key new. Keep unknown outcomes unresolved until certified evidence settles them.
 - **Rationale:** Retries must not create data twice or dispatch to a new owner after a move.
@@ -52,7 +54,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V5
 
-**Proposed.** What constitutes a successful export?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). What constitutes a successful export?
 
 - **Default:** Publish a complete shard-tagged manifest from pinned public membership. Use direct grants for file downloads.
 - **Rationale:** Relative references require provenance. Clients can download large files without sending the bytes through the federation API.
@@ -63,7 +65,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V6
 
-**Proposed.** How does import avoid overwrites and replay?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). How does import avoid overwrites and replay?
 
 - **Default:** Use immutable, bounded create-only chunks with exact placement, create proof, and durable receipts. Start with fresh or exclusively fenced targets.
 - **Rationale:** Native upserts and unknown submissions make retries unsafe.
@@ -74,7 +76,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V7
 
-**Proposed.** How are new and copied shards made visible?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). How are new and copied shards made visible?
 
 - **Default:** Append empty shards. Stage copies outside public membership and certify same-URL replacement first.
 - **Rationale:** Membership excludes copies before joins, counts, and reads.
@@ -85,7 +87,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V8
 
-**Proposed.** What expires cursors after topology changes?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). What expires cursors after topology changes?
 
 - **Default:** Keep v1's content hash inputs and add a monotonic generation, backing epochs, and stable ordinals. Return `410` for valid vNext continuations from a different generation.
 - **Rationale:** The same `BaseUrl` does not prove that the backend can redeem a previous cursor.
@@ -96,7 +98,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V9
 
-**Proposed.** What makes cutover reversible?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). What makes cutover reversible?
 
 - **Default:** Fence backend writes. Drain affected jobs and readers, publish ownership once, verify read-only, and then open writes.
 - **Rationale:** A job lease does not fence an accepted backend request.
@@ -107,7 +109,7 @@ Record proposed defaults and where each proposal is implemented. PR names descri
 
 ## V10
 
-**Proposed.** What happens when a real URL changes?
+**Accepted** (accepted by Astra as owner proxy, 2026-12-17). What happens when a real URL changes?
 
 - **Default:** Block moves that cannot prove reference closure. Suppress only proven private replicas. Retain tombstones that return `410` to authorized callers without a redirect.
 - **Rationale:** D1 distinguishes resources on different shards. D4 rules out rewriting response content.
