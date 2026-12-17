@@ -263,6 +263,9 @@ public sealed class QualifiedWriteTests
     [InlineData("application/fhir+json; charset=\"utf-8 \"", HttpStatusCode.UnsupportedMediaType)]
     [InlineData("application/fhir+json; charset=\"utf-8\"; fhirVersion=4.0", HttpStatusCode.UnsupportedMediaType)]
     [InlineData("application/fhir+json; charset=\"\"", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("application/fhir+json; charset=utf-8; charset=utf-8", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("application/fhir+json; charset=\"utf-8\"; charset=utf-8", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("application/fhir+json; charset=utf-8; CHARSET=\"UTF-8\"", HttpStatusCode.UnsupportedMediaType)]
     public async Task TheCharsetParameter_IsComparedAfterUnquoting(string contentType, HttpStatusCode status)
     {
         using SearchHost host = SearchHost.Start(setup => Configure(setup));
