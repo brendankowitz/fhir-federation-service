@@ -5,7 +5,7 @@ namespace Ignixa.Federation.Tests.Placement.Fixtures;
 
 /// <summary>
 /// The named placements, each an explicit decision over the committed reference scenario (collision then reference, per
-/// owner, <see cref="OracleScenario.Reference"/>): which shard is public, which backing it publishes, which rows are live
+/// owner, <see cref="OracleScenario.Reference"/>): which shard is public, which rows each stores, which rows are live
 /// and which receipts explain the staged copies. A wrong host is an observation judged against these, never a state.
 /// </summary>
 internal static class PlacementFixtures
@@ -30,12 +30,6 @@ internal static class PlacementFixtures
 
     private static readonly OracleSeedSet Seeds = OracleScenario.Reference.LoadSeeds();
 
-    private static readonly PhysicalBacking E0 = new("e0", East.Id, "https://e0.native.test/", BackingRole.Serving);
-
-    private static readonly PhysicalBacking W0 = new("w0", West.Id, "https://w0.native.test/", BackingRole.Serving);
-
-    private static readonly PhysicalBacking S0 = new("s0", Stage.Id, "https://s0.native.test/", BackingRole.Staged);
-
     /// <summary>Gets east and west public with every committed row live, and stage populated with six receipted copies but unpublished. Both <c>Patient/dup</c> keys stay live.</summary>
     public static PlacementSnapshot Detached { get; } = BuildDetached(stageOnlyPatient: false);
 
@@ -44,9 +38,9 @@ internal static class PlacementFixtures
 
     private static PlacementSnapshot BuildDetached(bool stageOnlyPatient)
     {
-        PhysicalCopy[] east = [.. CopiesOf(E0, "east", SeededAt)];
-        PhysicalCopy[] stage = [.. CopiesOf(S0, "east", StagedAt, StageCopied.Contains)];
-        List<PhysicalCopy> copies = [.. east, .. CopiesOf(W0, "west", SeededAt), .. stage];
+        PhysicalCopy[] east = [.. CopiesOf(East.Id, "east", SeededAt)];
+        PhysicalCopy[] stage = [.. CopiesOf(Stage.Id, "east", StagedAt, StageCopied.Contains)];
+        List<PhysicalCopy> copies = [.. east, .. CopiesOf(West.Id, "west", SeededAt), .. stage];
         if (stageOnlyPatient)
         {
             var ghost = new SeedResource(
@@ -54,19 +48,18 @@ internal static class PlacementFixtures
                 "Patient",
                 "ref-a",
                 JsonNode.Parse("""{"resourceType": "Patient", "id": "ref-a", "active": true, "name": [{"family": "Birch", "given": ["Zane"]}]}""")!.AsObject());
-            copies.Add(new PhysicalCopy(S0.Id, ghost, "1", StagedAt));
+            copies.Add(new PhysicalCopy(Stage.Id, ghost, "1", StagedAt));
         }
 
         return new PlacementSnapshot(
             [East, West, Stage],
-            [E0, W0, S0],
             copies,
             [.. Declared(East.Id, "east"), .. Declared(West.Id, "west")],
             [.. Receipts(stage, east)]);
     }
 
-    private static IEnumerable<PhysicalCopy> CopiesOf(PhysicalBacking backing, string owner, DateTimeOffset at, Func<string, bool>? where = null) =>
-        Seeds.Owners[owner].Where(seed => where?.Invoke(seed.Key) ?? true).Select(seed => new PhysicalCopy(backing.Id, seed, "1", at));
+    private static IEnumerable<PhysicalCopy> CopiesOf(string shard, string owner, DateTimeOffset at, Func<string, bool>? where = null) =>
+        Seeds.Owners[owner].Where(seed => where?.Invoke(seed.Key) ?? true).Select(seed => new PhysicalCopy(shard, seed, "1", at));
 
     /// <summary>Declares the owner's committed seed rows live at version 1 under <paramref name="shard"/>, independently of any physical row.</summary>
     private static IEnumerable<LiveRow> Declared(string shard, string owner) =>

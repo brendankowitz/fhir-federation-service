@@ -134,7 +134,7 @@ internal static class AuthoritativeCopyDetector
                 }
                 else
                 {
-                    ResourceKey? source = snapshot.ReceiptFor(row.Copy) is { } receipt ? snapshot.KeyOf(receipt.Source) : null;
+                    ResourceKey? source = snapshot.ReceiptFor(row.Copy) is { } receipt ? receipt.Source.Key : null;
                     if (source is null || !expected.Contains(source))
                     {
                         Add(FindingReason.NonAuthoritativeCopy, row.Key, source, 0, 1);
@@ -400,9 +400,9 @@ internal static class AuthoritativeCopyDetector
                 return;
             }
 
-            if (_snapshot.CopyAt(_snapshot.Addressed(shard).Id, key.Type, key.Id) is not { } copy)
+            if (_snapshot.CopyAt(shard.Id, key.Type, key.Id) is not { } copy)
             {
-                Reject(page.Number, key, $"Entry {position} names no physical row behind its shard's base.");
+                Reject(page.Number, key, $"Entry {position} names no physical row on its shard.");
                 return;
             }
 

@@ -7,7 +7,7 @@ namespace Ignixa.Federation.Tests.Placement;
 
 /// <summary>
 /// The named placements pin exactly the facts the detector and the later container scenario rely on: who is public,
-/// which backing serves, which rows are live, and the only receipts that explain the other rows.
+/// which rows each shard stores, which are live, and the only receipts that explain the other rows.
 /// </summary>
 public sealed class PlacementSnapshotTests
 {
@@ -23,7 +23,6 @@ public sealed class PlacementSnapshotTests
             .ShouldBe([("east", "k7q2"), ("west", "p5w8")]);
         FixtureShard stage = snapshot.Shard("stage");
         (stage.Alias, stage.Published).ShouldBe(("s3t9", false));
-        snapshot.Addressed(stage).Role.ShouldBe(BackingRole.Staged);
     }
 
     [Fact]
@@ -31,7 +30,7 @@ public sealed class PlacementSnapshotTests
     {
         PlacementSnapshot snapshot = PlacementFixtures.Detached;
 
-        PhysicalCopy[] staged = [.. snapshot.Copies.Where(copy => copy.Backing == "s0")];
+        PhysicalCopy[] staged = [.. snapshot.Copies.Where(copy => copy.Shard == "stage")];
         staged.Select(copy => copy.Seed.Key).ShouldBe(
             ["Patient/east-only", "Patient/tok-pat-east", "Observation/tok-e-1", "Observation/tok-e-2", "Observation/tok-e-3", "Observation/tok-e-4"],
             ignoreOrder: true);
@@ -39,8 +38,7 @@ public sealed class PlacementSnapshotTests
         foreach (PhysicalCopy copy in staged)
         {
             CopyReceipt receipt = snapshot.ReceiptFor(copy).ShouldNotBeNull();
-            receipt.Source.ShouldBe(new CopyLocator("e0", copy.Type, copy.Id, "1"));
-            snapshot.KeyOf(receipt.Source).ShouldBe(new ResourceKey("east", copy.Type, copy.Id));
+            receipt.Source.ShouldBe(new CopyLocator("east", copy.Type, copy.Id, "1"));
             snapshot.Marker(copy).ShouldBe(snapshot.Marker(snapshot.CopyAt(receipt.Source).ShouldNotBeNull()));
             copy.LastUpdated.ShouldBe(PlacementFixtures.StagedAt);
         }
@@ -115,32 +113,30 @@ public sealed class PlacementSnapshotTests
         ResourceKey ownerKey = ResourceKey.Parse("east:Patient/tok-pat-east");
         JsonObject inputBody = (JsonObject)source.LiveAt(ownerKey)!.Seed.Body.DeepClone();
         List<FixtureShard> shards = [.. source.Shards];
-        List<PhysicalBacking> backings = [.. source.Backings];
         List<PhysicalCopy> copies =
         [
-            .. source.Copies.Select(copy => copy.Backing == "e0" && copy.Id == "tok-pat-east"
+            .. source.Copies.Select(copy => copy.Shard == "east" && copy.Id == "tok-pat-east"
                 ? copy with { Seed = copy.Seed with { Body = inputBody } }
                 : copy with { Seed = copy.Seed with { Body = (JsonObject)copy.Seed.Body.DeepClone() } }),
         ];
         List<LiveRow> live = [.. source.LiveRows];
         List<CopyReceipt> receipts = [.. source.Receipts];
-        var snapshot = new PlacementSnapshot(shards, backings, copies, live, receipts);
+        var snapshot = new PlacementSnapshot(shards, copies, live, receipts);
         string marker = snapshot.Marker(snapshot.LiveAt(ownerKey)!);
         string family = snapshot.Stored(snapshot.LiveAt(ownerKey)!)["name"]![0]!["family"]!.GetValue<string>();
         family.ShouldNotBe("Mutated");
 
         inputBody["name"]![0]!["family"] = "Mutated";
         snapshot.LiveAt(ownerKey)!.Seed.Body["name"]![0]!["family"] = "Mutated";
-        receipts.Add(new CopyReceipt(new("w0", "Patient", "dup", "1"), new("e0", "Patient", "dup", "1")));
+        receipts.Add(new CopyReceipt(new("west", "Patient", "dup", "1"), new("east", "Patient", "dup", "1")));
         shards.Clear();
-        backings.Clear();
         copies.Clear();
         live.Clear();
 
         snapshot.Marker(snapshot.LiveAt(ownerKey)!).ShouldBe(marker);
         snapshot.Stored(snapshot.LiveAt(ownerKey)!)["name"]![0]!["family"]!.GetValue<string>().ShouldBe(family);
-        (snapshot.Shards.Count, snapshot.Backings.Count, snapshot.Copies.Count, snapshot.LiveRows.Count, snapshot.Receipts.Count)
-            .ShouldBe((3, 3, source.Copies.Count, source.LiveRows.Count, source.Receipts.Count));
+        (snapshot.Shards.Count, snapshot.Copies.Count, snapshot.LiveRows.Count, snapshot.Receipts.Count)
+            .ShouldBe((3, source.Copies.Count, source.LiveRows.Count, source.Receipts.Count));
         snapshot.Live.Count().ShouldBe(source.Live.Count());
     }
 
@@ -148,7 +144,7 @@ public sealed class PlacementSnapshotTests
     public void BaseMap_CannotBeChangedThroughTheSnapshot()
     {
         PlacementSnapshot source = PlacementFixtures.Detached;
-        var snapshot = new PlacementSnapshot(source.Shards, source.Backings, source.Copies, source.LiveRows, source.Receipts);
+        var snapshot = new PlacementSnapshot(source.Shards, source.Copies, source.LiveRows, source.Receipts);
         var map = snapshot.Bases as IDictionary<string, string>;
 
         if (map is not null)
@@ -166,10 +162,10 @@ public sealed class PlacementSnapshotTests
     {
         PlacementSnapshot snapshot = PlacementFixtures.StageOnlyPatient;
 
-        PhysicalCopy ghost = snapshot.CopyAt("s0", "Patient", "ref-a").ShouldNotBeNull();
+        PhysicalCopy ghost = snapshot.CopyAt("stage", "Patient", "ref-a").ShouldNotBeNull();
         snapshot.ReceiptFor(ghost).ShouldBeNull();
         snapshot.IsLive(ghost).ShouldBeFalse();
-        snapshot.Backing(ghost.Backing).ShardId.ShouldBe("stage");
+        ghost.Shard.ShouldBe("stage");
         snapshot.Marker(ghost).ShouldBe("Patient Birch,Zane");
         snapshot.AuthoritativeSeeds().Owners.Keys.ShouldBe(["east", "west"], ignoreOrder: true);
     }

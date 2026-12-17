@@ -89,7 +89,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
             [Invalid(1, "east:Patient/dup", "Entry 1 does not carry exactly one source-shard extension with its shard's alias.")]),
         ["no physical row"] = (
             () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [Ghost()]),
-            [Invalid(4, "east:Patient/ghost", "Entry 1 names no physical row behind its shard's base.")]),
+            [Invalid(4, "east:Patient/ghost", "Entry 1 names no physical row on its shard.")]),
         ["changed copied version"] = (
             () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [StageOwner.WithVersion("2")]),
             [Invalid(4, "stage:Patient/tok-pat-east", "Entry 1 versionId differs from its physical row.")]),

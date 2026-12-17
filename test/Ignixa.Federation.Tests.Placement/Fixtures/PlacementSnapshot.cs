@@ -9,18 +9,6 @@ namespace Ignixa.Federation.Tests.Placement.Fixtures;
 /// <param name="Published">Whether the shard is public membership; an unpublished candidate only reserves its alias and base.</param>
 internal sealed record FixtureShard(string Id, string Alias, string ClientBase, bool Published);
 
-internal enum BackingRole
-{
-    /// <summary>The one backing a published shard's base reaches.</summary>
-    Serving,
-
-    /// <summary>A populated backing of an unpublished candidate, reachable only by a host that wrongly registers it.</summary>
-    Staged,
-}
-
-/// <summary>One physical server behind a shard. Its native base never appears in a public identity.</summary>
-internal sealed record PhysicalBacking(string Id, string ShardId, string NativeBase, BackingRole Role);
-
 /// <summary>A public, shard-qualified identity, written <c>shard:Type/id</c>.</summary>
 internal sealed record ResourceKey(string Shard, string Type, string Id)
 {
@@ -37,17 +25,20 @@ internal sealed record ResourceKey(string Shard, string Type, string Id)
     public override string ToString() => $"{Shard}:{Type}/{Id}";
 }
 
-/// <summary>Names one physical row: the backing it is stored on, its type/id there and the exact version stored.</summary>
-internal sealed record CopyLocator(string Backing, string Type, string Id, string VersionId)
+/// <summary>Names one physical row: the shard it is stored on, its type/id there and the exact version stored.</summary>
+internal sealed record CopyLocator(string Shard, string Type, string Id, string VersionId)
 {
-    public override string ToString() => $"{Backing}:{Type}/{Id}@{VersionId}";
+    /// <summary>Gets the public identity of the row: its shard and type/id, without the version.</summary>
+    public ResourceKey Key => new(Shard, Type, Id);
+
+    public override string ToString() => $"{Shard}:{Type}/{Id}@{VersionId}";
 }
 
 /// <summary>
 /// One stored row: the committed seed row it was written from (placeholder bases kept), its version and instant. The
 /// seed is held as JSON text, so neither the body it was built from nor one read back from it can change the row.
 /// </summary>
-internal sealed record PhysicalCopy(string Backing, SeedResource Seed, string VersionId, DateTimeOffset LastUpdated)
+internal sealed record PhysicalCopy(string Shard, SeedResource Seed, string VersionId, DateTimeOffset LastUpdated)
 {
     private readonly (string Owner, string Type, string Id, string Body) _seed = Freeze(Seed);
 
@@ -62,7 +53,7 @@ internal sealed record PhysicalCopy(string Backing, SeedResource Seed, string Ve
 
     public string Id => _seed.Id;
 
-    public CopyLocator Locator => new(Backing, Type, Id, VersionId);
+    public CopyLocator Locator => new(Shard, Type, Id, VersionId);
 
     private static (string Owner, string Type, string Id, string Body) Freeze(SeedResource seed) =>
         (seed.Owner, seed.Type, seed.Id, seed.Body.ToJsonString());
@@ -76,7 +67,7 @@ internal sealed record CopyReceipt(CopyLocator Destination, CopyLocator Source);
 
 /// <summary>
 /// A declared authoritative selection: the public key a correct answer serves, and the exact version it serves. Declared
-/// apart from the physical rows so that a row lost from every backing is a broken fixture, not a smaller expectation.
+/// apart from the physical rows so that a row lost from its shard is a broken fixture, not a smaller expectation.
 /// </summary>
 internal sealed record LiveRow(ResourceKey Key, string VersionId)
 {
@@ -84,27 +75,25 @@ internal sealed record LiveRow(ResourceKey Key, string VersionId)
 }
 
 /// <summary>
-/// One fixed placement a case is judged against, for its whole walk: shards, the backing each publishes, every physical
-/// row, the declared live rows and the copy receipts that explain the other rows. Expected answers are computed only over
-/// the declared live rows (<see cref="IsLive"/>); every other row is a staged copy on a shard outside public membership.
+/// One fixed placement a case is judged against, for its whole walk: shards, every physical row each stores, the
+/// declared live rows and the copy receipts that explain the other rows. Expected answers are computed only over the
+/// declared live rows (<see cref="IsLive"/>); every other row is a staged copy on a shard outside public membership.
 /// </summary>
 internal sealed class PlacementSnapshot
 {
     private readonly Dictionary<string, FixtureShard> _shards;
-    private readonly Dictionary<string, PhysicalBacking> _backings;
-    private readonly Dictionary<(string Backing, string Type, string Id), PhysicalCopy> _copies;
+    private readonly Dictionary<(string Shard, string Type, string Id), PhysicalCopy> _copies;
     private readonly Dictionary<CopyLocator, CopyReceipt> _receiptsByDestination;
     private readonly Dictionary<ResourceKey, PhysicalCopy> _live = [];
 
     /// <exception cref="ArgumentException">
-    /// The placement is not one a deployment could be in: shard or backing identities collide, a base is not canonical,
-    /// a shard does not publish exactly one backing of its role, a declared live row is not exactly one physical row on
-    /// its published shard's serving backing, a serving row is undeclared, a live reference dangles, a receipt names no
-    /// stored row or joins rows of different content, or receipts cycle. The message names the broken fact.
+    /// The placement is not one a deployment could be in: shard identities collide, a base is not canonical, a row is
+    /// stored on an unknown shard or twice on one, a declared live row is not exactly one physical row on its published
+    /// shard, a row on a published shard is undeclared, a live reference dangles, a receipt names no stored row or joins
+    /// rows of different content, or receipts cycle. The message names the broken fact.
     /// </exception>
     public PlacementSnapshot(
         IReadOnlyList<FixtureShard> shards,
-        IReadOnlyList<PhysicalBacking> backings,
         IReadOnlyList<PhysicalCopy> copies,
         IReadOnlyList<LiveRow> live,
         IReadOnlyList<CopyReceipt> receipts)
@@ -112,7 +101,6 @@ internal sealed class PlacementSnapshot
         // The snapshot owns private copies, so a caller that keeps and later changes its collections cannot change a
         // placement that has already been validated. Every element is an immutable record.
         shards = [.. shards];
-        backings = [.. backings];
         copies = [.. copies];
         live = [.. live];
         receipts = [.. receipts];
@@ -132,42 +120,19 @@ internal sealed class PlacementSnapshot
         Unique(shards, shard => shard.ClientBase, clientBase => $"Two shards share client base '{clientBase}'.");
         _shards = shards.ToDictionary(shard => shard.Id, StringComparer.Ordinal);
 
-        Unique(backings, backing => backing.Id, id => $"Two backings share id '{id}'.");
-        Unique(backings, backing => backing.NativeBase, nativeBase => $"Two backings share native base '{nativeBase}'.");
-        foreach (PhysicalBacking backing in backings)
-        {
-            Require(_shards.ContainsKey(backing.ShardId), $"Backing '{backing.Id}' belongs to unknown shard '{backing.ShardId}'.");
-        }
-
-        foreach (FixtureShard shard in shards)
-        {
-            int serving = backings.Count(backing => backing.ShardId == shard.Id && backing.Role == BackingRole.Serving);
-            int staged = backings.Count(backing => backing.ShardId == shard.Id && backing.Role == BackingRole.Staged);
-            Require(
-                !shard.Published || serving == 1,
-                $"Published shard '{shard.Id}' must have exactly one serving backing; it has {serving}.");
-            Require(!shard.Published || staged == 0, $"Published shard '{shard.Id}' must have no staged backing.");
-            Require(
-                shard.Published || (serving == 0 && staged == 1),
-                $"Unpublished shard '{shard.Id}' must have exactly one staged backing and no serving one.");
-        }
-
-        _backings = backings.ToDictionary(backing => backing.Id, StringComparer.Ordinal);
-
         foreach (PhysicalCopy copy in copies)
         {
-            Require(_backings.ContainsKey(copy.Backing), $"Copy {copy.Locator} is stored on unknown backing '{copy.Backing}'.");
+            Require(_shards.ContainsKey(copy.Shard), $"Copy {copy.Locator} is stored on unknown shard '{copy.Shard}'.");
             Require(copy.Type is "Patient" or "Observation", $"Copy {copy.Locator} is neither a Patient nor an Observation.");
         }
 
-        Unique(copies, copy => $"Backing '{copy.Backing}' holds {copy.Type}/{copy.Id}", row => row + " twice.");
-        _copies = copies.ToDictionary(copy => (copy.Backing, copy.Type, copy.Id));
+        Unique(copies, copy => $"Shard '{copy.Shard}' holds {copy.Type}/{copy.Id}", row => row + " twice.");
+        _copies = copies.ToDictionary(copy => (copy.Shard, copy.Type, copy.Id));
 
         Unique(receipts, receipt => receipt.Destination.ToString(), destination => $"Copy {destination} is the destination of more than one receipt.");
         _receiptsByDestination = receipts.ToDictionary(receipt => receipt.Destination);
 
         Shards = shards;
-        Backings = backings;
         Copies = copies;
         LiveRows = live;
         Receipts = receipts;
@@ -179,8 +144,6 @@ internal sealed class PlacementSnapshot
     }
 
     public IReadOnlyList<FixtureShard> Shards { get; }
-
-    public IReadOnlyList<PhysicalBacking> Backings { get; }
 
     public IReadOnlyList<PhysicalCopy> Copies { get; }
 
@@ -194,29 +157,19 @@ internal sealed class PlacementSnapshot
 
     public FixtureShard Shard(string id) => _shards[id];
 
-    public PhysicalBacking Backing(string id) => _backings[id];
-
-    /// <summary>The backing a request to the shard's base reaches: serving when published, staged when a candidate.</summary>
-    public PhysicalBacking Addressed(FixtureShard shard) =>
-        Backings.Single(backing => backing.ShardId == shard.Id && backing.Role == (shard.Published ? BackingRole.Serving : BackingRole.Staged));
-
-    public ResourceKey KeyOf(CopyLocator locator) => new(_backings[locator.Backing].ShardId, locator.Type, locator.Id);
-
-    public ResourceKey KeyOf(PhysicalCopy copy) => KeyOf(copy.Locator);
-
-    public PhysicalCopy? CopyAt(string backing, string type, string id) => _copies.GetValueOrDefault((backing, type, id));
+    public PhysicalCopy? CopyAt(string shard, string type, string id) => _copies.GetValueOrDefault((shard, type, id));
 
     public PhysicalCopy? CopyAt(CopyLocator locator) =>
-        CopyAt(locator.Backing, locator.Type, locator.Id) is { } copy && copy.VersionId == locator.VersionId ? copy : null;
+        CopyAt(locator.Shard, locator.Type, locator.Id) is { } copy && copy.VersionId == locator.VersionId ? copy : null;
 
-    /// <summary>Whether the row is the physical row of a declared live selection, which construction keeps one per key on its owner's serving backing.</summary>
-    public bool IsLive(PhysicalCopy copy) => _live.GetValueOrDefault(KeyOf(copy)) == copy;
+    /// <summary>Whether the row is the physical row of a declared live selection, which construction keeps one per key on its published owner.</summary>
+    public bool IsLive(PhysicalCopy copy) => _live.GetValueOrDefault(copy.Locator.Key) == copy;
 
     public IEnumerable<PhysicalCopy> Live => Copies.Where(IsLive);
 
     public PhysicalCopy? LiveAt(ResourceKey key) => _live.GetValueOrDefault(key);
 
-    /// <summary>The receipt proving where this exact row (backing and version) was copied from, or null when none does.</summary>
+    /// <summary>The receipt proving where this exact row (shard and version) was copied from, or null when none does.</summary>
     public CopyReceipt? ReceiptFor(PhysicalCopy copy) => _receiptsByDestination.GetValueOrDefault(copy.Locator);
 
     /// <summary>
@@ -235,7 +188,7 @@ internal sealed class PlacementSnapshot
             : null;
     }
 
-    /// <summary>The row's body as its backing stores it: the seed with each placeholder subject at that owner's public base.</summary>
+    /// <summary>The row's body as its shard stores it: the seed with each placeholder subject at that owner's public base.</summary>
     public JsonObject Stored(PhysicalCopy copy)
     {
         var body = (JsonObject)copy.Seed.Body.DeepClone();
@@ -258,7 +211,7 @@ internal sealed class PlacementSnapshot
     /// <summary>The live projection as committed seed rows per owning shard, for <see cref="SeedResolver"/>.</summary>
     public OracleSeedSet AuthoritativeSeeds() =>
         OracleSeedSet.FromJson(Live
-            .GroupBy(copy => _backings[copy.Backing].ShardId, StringComparer.Ordinal)
+            .GroupBy(copy => copy.Shard, StringComparer.Ordinal)
             .ToDictionary(
                 owner => owner.Key,
                 owner => (IReadOnlyList<string>)[new JsonArray([.. owner.Select(copy => copy.Seed.Body.DeepClone())]).ToJsonString()],
@@ -280,8 +233,8 @@ internal sealed class PlacementSnapshot
         }
     }
 
-    // Each declared live row is exactly one physical row, at its version, on its published shard's serving backing, and
-    // a serving backing holds only declared rows: the declaration and the physical inventory match one for one.
+    // Each declared live row is exactly one physical row, at its version, on its published shard, and a published shard
+    // holds only declared rows: the declaration and the physical inventory match one for one.
     private void ValidatePlacement()
     {
         Unique(LiveRows, row => row.Key.ToString(), key => $"Key {key} is declared live twice.");
@@ -290,14 +243,13 @@ internal sealed class PlacementSnapshot
             Require(
                 _shards.TryGetValue(row.Key.Shard, out FixtureShard? shard) && shard.Published,
                 $"Declared live row {row} is not on a published shard.");
-            PhysicalBacking serving = Addressed(shard!);
-            _live[row.Key] = CopyAt(new CopyLocator(serving.Id, row.Key.Type, row.Key.Id, row.VersionId))
-                ?? throw new ArgumentException($"Declared live row {row} has no physical row on backing '{serving.Id}'.");
+            _live[row.Key] = CopyAt(new CopyLocator(shard!.Id, row.Key.Type, row.Key.Id, row.VersionId))
+                ?? throw new ArgumentException($"Declared live row {row} has no physical row on shard '{shard.Id}'.");
         }
 
-        foreach (PhysicalCopy copy in Copies.Where(copy => _backings[copy.Backing].Role == BackingRole.Serving))
+        foreach (PhysicalCopy copy in Copies.Where(copy => _shards[copy.Shard].Published))
         {
-            Require(IsLive(copy), $"Copy {copy.Locator} on serving backing '{copy.Backing}' is unaccounted: no live row is declared for it.");
+            Require(IsLive(copy), $"Copy {copy.Locator} on published shard '{copy.Shard}' is unaccounted: no live row is declared for it.");
         }
     }
 
@@ -307,7 +259,7 @@ internal sealed class PlacementSnapshot
         foreach (PhysicalCopy copy in Live.Where(copy => copy.Seed.Subject is not null))
         {
             string reference = copy.Seed.Subject!;
-            ResourceKey source = KeyOf(copy);
+            ResourceKey source = copy.Locator.Key;
             ResourceKey? target = OracleSeedGrammar.Placeholders
                 .Where(placeholder => reference.StartsWith(placeholder.Value, StringComparison.Ordinal))
                 .Select(placeholder => Relative(placeholder.Key, reference[placeholder.Value.Length..]))
