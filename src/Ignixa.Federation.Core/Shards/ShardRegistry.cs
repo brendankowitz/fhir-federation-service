@@ -148,26 +148,33 @@ public sealed class ShardRegistry
     }
 
     /// <summary>
-    /// Validates every configured <see cref="ShardOptions.WriteAuth"/> against its shard's <see cref="ShardOptions.Auth"/>
-    /// (vNext V1) from configuration alone: each parses, and names a different principal from the read credential. Needs no
+    /// Validates one configured shard's <see cref="ShardOptions.WriteAuth"/> against its <see cref="ShardOptions.Auth"/>
+    /// (vNext V1) from configuration alone: it parses, and names a different principal from the read credential. Needs no
     /// backend profile and acquires no credential, so a host with writes enabled can refuse a bad pair at startup, before any
     /// registry is built.
     /// </summary>
-    /// <param name="shards">The configured shards, in ordinal order. A <see langword="null"/> entry is skipped; registry construction reports it.</param>
-    /// <returns>Every problem, each prefixed with its configuration path; empty when every write credential is valid. Auth values are never echoed.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="shards"/> is <see langword="null"/>.</exception>
-    public static IReadOnlyList<string> ValidateWriteAuth(IEnumerable<ShardOptions> shards)
+    /// <param name="shard">The configured shard.</param>
+    /// <param name="configurationIndex">
+    /// The shard's key under <c>Federation:Shards</c> as configured: a non-negative decimal index, which may be sparse and is
+    /// reported in its configured spelling (<c>5</c>, <c>01</c>), never the shard's position in a bound list.
+    /// </param>
+    /// <returns>Every problem, each prefixed with its configuration path; empty when there is no write credential or it is valid. Auth values are never echoed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shard"/> or <paramref name="configurationIndex"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="configurationIndex"/> is not a non-negative decimal index; it is not echoed.</exception>
+    public static IReadOnlyList<string> ValidateWriteAuth(ShardOptions shard, string configurationIndex)
     {
-        ArgumentNullException.ThrowIfNull(shards);
-        var found = new List<string>();
-        int i = 0;
-        foreach (ShardOptions? options in shards)
+        ArgumentNullException.ThrowIfNull(shard);
+        ArgumentNullException.ThrowIfNull(configurationIndex);
+        if (configurationIndex.Length == 0 || !configurationIndex.All(char.IsAsciiDigit))
         {
-            string path = $"{ShardsPath}:{i++}";
-            if (options?.WriteAuth is { } writeOptions)
-            {
-                _ = ParseWriteAuth(writeOptions, ShardAuth.Parse(options.Auth, $"{path}:Auth", found), path, found);
-            }
+            throw new ArgumentException("The configuration index must be a non-negative decimal index.", nameof(configurationIndex));
+        }
+
+        var found = new List<string>();
+        if (shard.WriteAuth is { } writeOptions)
+        {
+            string path = $"{ShardsPath}:{configurationIndex}";
+            _ = ParseWriteAuth(writeOptions, ShardAuth.Parse(shard.Auth, $"{path}:Auth", found), path, found);
         }
 
         return found.AsReadOnly();

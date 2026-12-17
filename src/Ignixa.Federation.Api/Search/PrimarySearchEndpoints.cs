@@ -112,14 +112,44 @@ internal static class PrimarySearchEndpoints
     /// empty or blank; the JSON provider reads <c>[]</c> as empty) would turn a user-assigned managed identity into the
     /// host's system-assigned one. So a present <c>WriteAuth</c> must be an object, each of its credential fields that is
     /// present must be one non-blank value, and only omitting a field leaves it unset. Unknown fields are ignored, as for
-    /// <c>Auth</c>. Then each bound pair is checked as the registry checks it.
+    /// <c>Auth</c>. Then each pair, bound row by row, is checked as the registry checks it.
+    /// <para>
+    /// Diagnostics follow the catalog reader's contract: a shard is named by its configured key, which must be a
+    /// non-negative decimal index (sparse indexes keep their own number). A key that is not one, or repeats an index, fails as
+    /// a whole-list error that never echoes the provider-supplied key.
+    /// </para>
     /// </summary>
     /// <exception cref="InvalidOperationException">A write credential is malformed or names the read principal; the message carries configuration paths only.</exception>
     private static void ValidateWriteCredentials(ConfigurationManager configuration)
     {
         const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
         var errors = new List<string>();
-        foreach (IConfigurationSection row in configuration.GetSection(ShardsPath).GetChildren())
+        var rows = new SortedDictionary<int, IConfigurationSection>();
+        bool badKey = false;
+        bool repeated = false;
+        foreach (IConfigurationSection child in configuration.GetSection(ShardsPath).GetChildren())
+        {
+            if (!TryIndex(child.Key, out int index))
+            {
+                badKey = true;
+            }
+            else if (!rows.TryAdd(index, child))
+            {
+                repeated = true;
+            }
+        }
+
+        if (badKey)
+        {
+            errors.Add($"{ShardsPath}: every entry key must be a non-negative decimal index.");
+        }
+
+        if (repeated)
+        {
+            errors.Add($"{ShardsPath}: must not repeat an index.");
+        }
+
+        foreach (IConfigurationSection row in rows.Values)
         {
             // Presence among the row's children: a null or empty object neither exists nor has a value, but was written.
             IConfigurationSection? writeAuth = row.GetChildren()
@@ -149,9 +179,12 @@ internal static class PrimarySearchEndpoints
 
         if (errors.Count == 0)
         {
-            var shards = new List<ShardOptions>();
-            configuration.GetSection(ShardsPath).Bind(shards);
-            errors.AddRange(ShardRegistry.ValidateWriteAuth(shards));
+            foreach (IConfigurationSection row in rows.Values)
+            {
+                var shard = new ShardOptions();
+                row.Bind(shard);
+                errors.AddRange(ShardRegistry.ValidateWriteAuth(shard, row.Key));
+            }
         }
 
         if (errors.Count > 0)
@@ -159,6 +192,14 @@ internal static class PrimarySearchEndpoints
             throw new InvalidOperationException(
                 "The Federation write credentials are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));
         }
+    }
+
+    // The catalog reader's index rule: ASCII digits only, so no sign, space or other numeral system, and within Int32.
+    private static bool TryIndex(string key, out int index)
+    {
+        index = 0;
+        return key.Length > 0 && key.All(char.IsAsciiDigit)
+            && int.TryParse(key, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index);
     }
 
     private static readonly string[] CredentialFields =

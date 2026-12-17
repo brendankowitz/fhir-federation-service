@@ -61,9 +61,12 @@ public sealed class ShardRegistryTests
             .SelectMany(m => m.GetParameters()).ShouldNotContain(p => p.IsOptional, "an optional parameter would make the overloads ambiguous");
     }
 
-    /// <summary>The startup check of write-credential pairs needs no profile and builds no registry.</summary>
+    /// <summary>
+    /// The startup check of one write-credential pair needs no profile and builds no registry, and names the shard by the
+    /// configured index it is given, sparse or zero-padded, never a list position.
+    /// </summary>
     [Fact]
-    public void ValidateWriteAuth_ChecksEachPairFromConfigurationAlone()
+    public void ValidateWriteAuth_ChecksOnePairFromConfigurationAlone_AtItsConfiguredIndex()
     {
         ShardOptions noWrites = East();
         noWrites.Profile = "not-a-supplied-profile";
@@ -74,14 +77,40 @@ public sealed class ShardRegistryTests
         ShardOptions incomplete = East();
         incomplete.WriteAuth = new AuthOptions { Type = "ClientCredentials", Resource = "https://fhir.example" };
 
-        ShardRegistry.ValidateWriteAuth([noWrites, separate, null!]).ShouldBeEmpty("a profile problem is not a write-credential problem");
-        ShardRegistry.ValidateWriteAuth([separate, same]).ShouldBe(["Federation:Shards:1:WriteAuth: must name a different principal from Auth."]);
-        ShardRegistry.ValidateWriteAuth([incomplete]).ShouldBe([
-            "Federation:Shards:0:WriteAuth:TenantId: is required.",
-            "Federation:Shards:0:WriteAuth:ClientId: is required.",
-            "Federation:Shards:0:WriteAuth:SecretName: is required.",
+        ShardRegistry.ValidateWriteAuth(noWrites, "0").ShouldBeEmpty("a profile problem is not a write-credential problem");
+        ShardRegistry.ValidateWriteAuth(separate, "1").ShouldBeEmpty();
+        ShardRegistry.ValidateWriteAuth(same, "5").ShouldBe(["Federation:Shards:5:WriteAuth: must name a different principal from Auth."]);
+        ShardRegistry.ValidateWriteAuth(same, "01").ShouldBe(["Federation:Shards:01:WriteAuth: must name a different principal from Auth."]);
+        ShardRegistry.ValidateWriteAuth(incomplete, "7").ShouldBe([
+            "Federation:Shards:7:WriteAuth:TenantId: is required.",
+            "Federation:Shards:7:WriteAuth:ClientId: is required.",
+            "Federation:Shards:7:WriteAuth:SecretName: is required.",
         ]);
-        Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(null!));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("east")]
+    [InlineData("-1")]
+    [InlineData(" 1")]
+    [InlineData("1\nFederation:Shards:0:WriteAuth: forged")]
+    [InlineData("\u0661")]
+    public void ValidateWriteAuth_RefusesAnIndexThatIsNotDecimal_WithoutEchoingIt(string index)
+    {
+        ArgumentException failure = Should.Throw<ArgumentException>(() => ShardRegistry.ValidateWriteAuth(East(), index));
+
+        failure.ParamName.ShouldBe("configurationIndex");
+        if (!string.IsNullOrEmpty(index))
+        {
+            failure.Message.ShouldNotContain(index);
+        }
+    }
+
+    [Fact]
+    public void ValidateWriteAuth_RefusesNullArguments()
+    {
+        Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(null!, "0")).ParamName.ShouldBe("shard");
+        Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(East(), null!)).ParamName.ShouldBe("configurationIndex");
     }
 
     [Fact]

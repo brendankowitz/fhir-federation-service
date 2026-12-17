@@ -239,6 +239,131 @@ public sealed class WritesDisabledReleaseCheckTests
         failure.Message.ShouldContain("Federation:Writes:Enabled", Case.Sensitive);
     }
 
+    public static TheoryData<string, bool> NulPaddedSwitch => new()
+    {
+        { "true\u0000", true },
+        { "\u0000true", true },
+        { "false\u0000", true },
+        { "true\u0000", false },
+        { "\u0000true", false },
+    };
+
+    /// <summary>
+    /// Only whitespace around the value is ignored. <see cref="bool.TryParse(string, out bool)"/> also strips NUL characters,
+    /// so a NUL-padded value would enable admission; it is refused, with or without a configured read host.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(NulPaddedSwitch))]
+    public async Task ANulPaddedSwitchInTheSettingsFile_FailsStartup(string value, bool readHost)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root =>
+        {
+            if (!readHost)
+            {
+                Unconfigure(root);
+            }
+
+            root["Federation"]!["Writes"] = new JsonObject { ["Enabled"] = value };
+        };
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
+            () =>
+            {
+                using SearchHost host = rig.Start();
+            },
+            $"{Uri.EscapeDataString(value)}, read host: {readHost}");
+
+        // The switch's own refusal, not the later "writes need a host" one a value read as true would reach.
+        failure.Message.ShouldBe("Federation:Writes:Enabled must be true or false.");
+    }
+
+    [Fact]
+    public async Task AWhitespacePaddedSwitchInTheSettingsFile_IsAccepted()
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root => root["Federation"]!["Writes"] = new JsonObject { ["Enabled"] = " \tTRUE\r\n" };
+
+        using SearchHost host = await rig.StartAdmittedAsync();
+
+        (await host.Client.GetAsync(new Uri("/shards/k7q2/Patient/p1", UriKind.Relative), TestContext.Current.CancellationToken))
+            .StatusCode.ShouldBe(HttpStatusCode.Unauthorized, "enabled or not, the read route needs a token");
+        host.Services.GetRequiredService<Api.Search.SearchHostSettings>().WritesEnabled.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// A write-credential error names the shard by its configured index, even when the indexes are sparse: the second shard,
+    /// configured at <c>Shards:5</c>, is reported as 5, not as its list position 1.
+    /// </summary>
+    [Theory]
+    [InlineData("pair")]
+    [InlineData("shape")]
+    public async Task AWriteCredentialError_NamesASparseShardByItsConfiguredIndex(string problem)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root =>
+        {
+            var shards = (JsonObject)root["Federation"]!["Shards"]!;
+            JsonNode second = shards["1"]!;
+            shards.Remove("1");
+            shards["5"] = second;
+            var writeAuth = (JsonObject)second["WriteAuth"]!;
+            if (problem == "pair")
+            {
+                writeAuth.Remove("ClientId"); // the read identity is the host's system-assigned one as well
+            }
+            else
+            {
+                writeAuth["ClientId"] = new JsonObject();
+            }
+        };
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
+        {
+            using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
+        });
+
+        failure.Message.ShouldContain(problem == "pair"
+            ? "Federation:Shards:5:WriteAuth: must name a different principal from Auth."
+            : "Federation:Shards:5:WriteAuth:ClientId: must be a single non-blank value", Case.Sensitive);
+        failure.Message.ShouldNotContain("Federation:Shards:1:", Case.Sensitive);
+    }
+
+    /// <summary>
+    /// A shard key that is not a decimal index is refused under the catalog's diagnostic contract, which never echoes the
+    /// provider-supplied key: it could carry anything, including line breaks that forge further diagnostics.
+    /// </summary>
+    [Theory]
+    [InlineData("east", "Federation:Shards: every entry key must be a non-negative decimal index.")]
+    [InlineData("1\r\nFederation:Shards:0:WriteAuth: forged", "Federation:Shards: every entry key must be a non-negative decimal index.")]
+    [InlineData("-1", "Federation:Shards: every entry key must be a non-negative decimal index.")]
+    [InlineData("00", "Federation:Shards: must not repeat an index.")]
+    public async Task AShardKeyThatIsNotADecimalIndex_IsRefusedWithoutBeingEchoed(string key, string expected)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root =>
+        {
+            var shards = (JsonObject)root["Federation"]!["Shards"]!;
+            JsonNode second = shards["1"]!;
+            shards.Remove("1");
+            shards[key] = second;
+            second["WriteAuth"] = "typo";
+        };
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
+        {
+            using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
+        });
+
+        failure.Message.ShouldContain(expected, Case.Sensitive);
+        if (key != "00")
+        {
+            failure.Message.ShouldNotContain(key, Case.Sensitive);
+        }
+
+        failure.Message.ShouldNotContain("forged", Case.Sensitive);
+    }
+
     /// <summary>The controls: with <c>Enabled</c> omitted, both file-backed hosts start.</summary>
     [Theory]
     [InlineData(true)]

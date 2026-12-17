@@ -68,10 +68,11 @@ internal sealed class SearchHostSettings
     public bool WritesEnabled { get; }
 
     /// <summary>
-    /// Reads <see cref="WritesEnabledPath"/> strictly: only omitting it means off; otherwise it must be one scalar that
-    /// <see cref="bool.TryParse(string, out bool)"/> accepts, <c>true</c> or <c>false</c> in any case with surrounding
-    /// whitespace ignored. Anything else, including an empty value, an explicit JSON <c>null</c>, an empty object or a section
-    /// with children, fails rather than reading as off.
+    /// Reads <see cref="WritesEnabledPath"/> strictly: only omitting it means off; otherwise it must be one scalar that is
+    /// <c>true</c> or <c>false</c> in any letter case once surrounding white space (<see cref="string.Trim()"/>) is removed.
+    /// Anything else, including an empty value, an explicit JSON <c>null</c>, an empty object, a section with children or a
+    /// value padded with NUL characters, fails rather than reading as off. <see cref="bool.TryParse(string, out bool)"/> is
+    /// deliberately not used: it also strips NUL characters.
     /// </summary>
     /// <remarks>
     /// Presence is decided among the parent's children: a JSON <c>null</c> or <c>{}</c> is a key with neither a value nor
@@ -96,7 +97,8 @@ internal sealed class SearchHostSettings
 
         string? value = setting.Value;
         return value is null ? throw new InvalidOperationException($"{WritesEnabledPath} must be true or false, not null or an empty object.")
-            : bool.TryParse(value, out bool enabled) ? enabled
+            : value.Trim() is var trimmed && string.Equals(trimmed, bool.TrueString, StringComparison.OrdinalIgnoreCase) ? true
+            : string.Equals(trimmed, bool.FalseString, StringComparison.OrdinalIgnoreCase) ? false
             : throw new InvalidOperationException($"{WritesEnabledPath} must be true or false.");
     }
 
