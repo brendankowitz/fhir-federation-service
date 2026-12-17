@@ -135,12 +135,14 @@ internal sealed class TopologySnapshot
         Unique(shards, shard => shard.Id, id => $"Two shards share id '{id}'.");
         Unique(shards, shard => shard.Alias, alias => $"Two shards share alias '{alias}'.");
         Unique(shards, shard => shard.Ordinal.ToString(CultureInfo.InvariantCulture), ordinal => $"Two shards share ordinal '{ordinal}'.");
-        Bases = new OracleBases(shards.ToDictionary(shard => shard.Id, shard => shard.ClientBase, StringComparer.Ordinal), oracle: null);
+        // OracleBases canonicalizes into a mutable dictionary, so the snapshot keeps a frozen copy of its answer instead.
+        Bases = new OracleBases(shards.ToDictionary(shard => shard.Id, shard => shard.ClientBase, StringComparer.Ordinal), oracle: null)
+            .Shards.ToFrozenDictionary(StringComparer.Ordinal);
         foreach (FixtureShard shard in shards)
         {
             Require(
-                Bases.Shards[shard.Id] == shard.ClientBase,
-                $"Shard '{shard.Id}' client base '{shard.ClientBase}' is not canonical; it would be '{Bases.Shards[shard.Id]}'.");
+                Bases[shard.Id] == shard.ClientBase,
+                $"Shard '{shard.Id}' client base '{shard.ClientBase}' is not canonical; it would be '{Bases[shard.Id]}'.");
         }
 
         Unique(shards, shard => shard.ClientBase, clientBase => $"Two shards share client base '{clientBase}'.");
@@ -230,8 +232,8 @@ internal sealed class TopologySnapshot
 
     public IReadOnlyList<RetiredKey> Retired { get; }
 
-    /// <summary>Gets every shard's client base, published or not, keyed by shard id, as <see cref="SeedResolver"/> takes them.</summary>
-    public OracleBases Bases { get; }
+    /// <summary>Gets every shard's client base, published or not, keyed by shard id, as <see cref="SeedResolver"/> takes them. The map is frozen.</summary>
+    public IReadOnlyDictionary<string, string> Bases { get; }
 
     public FixtureShard Shard(string id) => _shards[id];
 

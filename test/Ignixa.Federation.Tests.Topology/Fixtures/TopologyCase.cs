@@ -113,7 +113,7 @@ internal sealed class TopologyCase
         _selection = parts[0] + "?" + string.Join("&", predicate.Where(parameter => !parameter.StartsWith("_count=", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
         RequirePairing(companion);
 
-        SeedAnswer answer = new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases.Shards, shardLocal: false).Resolve(parsed);
+        SeedAnswer answer = new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases, shardLocal: false).Resolve(parsed);
         string[] resolvedMatches = [.. answer.Matches.Select(url => snapshot.Resolve(url)!.ToString()).Order(StringComparer.Ordinal)];
         string[] pinnedMatches = [.. expected.Matches.Select(key => key.ToString()).Order(StringComparer.Ordinal)];
         string[] resolvedEdges =

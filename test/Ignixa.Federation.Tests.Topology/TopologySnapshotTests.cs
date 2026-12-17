@@ -79,7 +79,7 @@ public sealed class TopologySnapshotTests
     public void Detached_ResolverOverTheLiveProjection_FindsBothOrchidsAsDistinctOwnerIdentities()
     {
         TopologySnapshot snapshot = TopologyFixtures.Detached;
-        var resolver = new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases.Shards, shardLocal: false);
+        var resolver = new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases, shardLocal: false);
 
         SeedAnswer answer = resolver.Resolve(SeedQuery.Parse("Patient?name=Orchid"));
 
@@ -228,6 +228,23 @@ public sealed class TopologySnapshotTests
         (snapshot.Shards.Count, snapshot.Backings.Count, snapshot.Copies.Count, snapshot.LiveRows.Count, snapshot.Receipts.Count, snapshot.Retired.Count)
             .ShouldBe((2, 2, source.Copies.Count, source.LiveRows.Count, 0, 0));
         snapshot.Live.Count().ShouldBe(source.Live.Count());
+    }
+
+    [Fact]
+    public void BaseMap_CannotBeChangedThroughTheSnapshot()
+    {
+        TopologySnapshot source = TopologyFixtures.Detached;
+        var snapshot = new TopologySnapshot("g1-bases", source.Shards, source.Backings, source.Units, source.Copies, source.LiveRows, source.Receipts, source.Retired);
+        var map = snapshot.Bases as IDictionary<string, string>;
+
+        if (map is not null)
+        {
+            Should.Throw<NotSupportedException>(() => map["east"] = "https://north.topology.test/tenant-a/");
+        }
+
+        snapshot.Bases["east"].ShouldBe("https://east.topology.test/tenant-a/");
+        new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases, shardLocal: false).Resolve(SeedQuery.Parse("Patient?name=Orchid"))
+            .Matches.Select(url => snapshot.Resolve(url)).ShouldBe([EastDup, WestDup], ignoreOrder: true);
     }
 
     [Fact]
