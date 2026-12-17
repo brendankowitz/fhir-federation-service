@@ -19,11 +19,13 @@ public sealed class AuthoritativeCopyDetectorCountTests
     private const string Collisions = "offline.count.collisions";
     private const string Paged = "offline.count.paged";
 
+    private const string SelfLink = "The first page does not carry exactly one self link naming the case's request.";
+
     private static readonly Dictionary<string, (string Case, Func<IReadOnlyList<ObservedPage>> Walk, Func<IReadOnlyList<ObservedPage>?> Companion, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
         ["count-only total one short"] = (
             Collisions,
-            () => WalkWithTotal("Patient", 1, [[]]),
+            () => WalkWithTotal(CollisionCount, 1, [[]]),
             () => Companion(Collisions),
             [Total(CountDeficit, 1, 2, 1)]),
         ["count-only total one over"] = (
@@ -33,7 +35,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
             [Total(CountExcess, 1, 1, 2)]),
         ["count-only total missing"] = (
             Collisions,
-            () => Walk("Patient", [[]]),
+            () => Walk(CollisionCount, [[]]),
             () => Companion(Collisions),
             [Invalid(1, "The page has no total, but one was requested.")]),
         ["count-only total fractional"] = (
@@ -53,7 +55,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
             [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only stray entry"] = (
             Collisions,
-            () => WalkWithTotal("Patient", 2, [EastDup]),
+            () => WalkWithTotal(CollisionCount, 2, [EastDup]),
             () => Companion(Collisions),
             [Invalid(1, "The count-only page carries entries.")]),
         ["count-only entry null"] = (
@@ -73,7 +75,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
             [Invalid(1, "The count-only page has a next link.")]),
         ["count-only second page"] = (
             Collisions,
-            () => WalkWithTotal("Patient", 2, [], []),
+            () => WalkWithTotal(CollisionCount, 2, [], []),
             () => Companion(Collisions),
             [Invalid(null, "A count-only answer is 2 pages, not one.")]),
         ["count-only without its companion walk"] = (
@@ -84,32 +86,42 @@ public sealed class AuthoritativeCopyDetectorCountTests
         ["equal total over a substituted owner"] = (
             Owner,
             () => CountOwner,
-            () => Walk("Patient", [StageOwner]),
+            () => Walk(OwnerSearch, [StageOwner]),
             [
                 Row(NonAuthoritativeCopy, "stage:Patient/tok-pat-east", "east:Patient/tok-pat-east", 0, 1),
                 Row(MissingAuthoritativeCopy, "east:Patient/tok-pat-east", null, 1, 0),
             ]),
         ["equal total over a collapsed collision"] = (
             Collisions,
-            () => WalkWithTotal("Patient", 2, [[]]),
-            () => Walk("Patient", [EastDup], [EastDup]),
+            () => WalkWithTotal(CollisionCount, 2, [[]]),
+            () => Walk(CollisionSearch, [EastDup], [EastDup]),
             [
                 Row(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 2),
                 Row(SameIdConflation, "west:Patient/dup", null, 1, 0),
             ]),
+        ["count of another predicate with the same total"] = (
+            Collisions,
+            () => Baseline(Collisions).EditPage(1, bundle => bundle["link"]![0]!["url"] = PlacementFixtures.GatewayRoot + "/Patient?_id=dup&_count=0"),
+            () => Companion(Collisions),
+            [Invalid(1, SelfLink)]),
+        ["companion of another predicate with the same rows"] = (
+            Collisions,
+            () => Baseline(Collisions),
+            () => Companion(Collisions)!.EditPage(1, bundle => bundle["link"]![0]!["url"] = PlacementFixtures.GatewayRoot + "/Patient?_id=dup&_count=1"),
+            [new Finding(Surface.Search, InvalidArtifact, 1, null, null, 0, 0, SelfLink)]),
         ["paged total inconsistent on a later page"] = (
             Paged,
-            () => WalkWithTotal("Patient", 2, [EastDup], [WestDup]).EditPage(2, bundle => bundle["total"] = 3),
+            () => WalkWithTotal(PagedCount, 2, [EastDup], [WestDup]).EditPage(2, bundle => bundle["total"] = 3),
             () => null,
             [Total(CountExcess, 2, 2, 3)]),
         ["paged total missing on a later page"] = (
             Paged,
-            () => WalkWithTotal("Patient", 2, [EastDup], [WestDup]).EditPage(2, bundle => bundle.Remove("total")),
+            () => WalkWithTotal(PagedCount, 2, [EastDup], [WestDup]).EditPage(2, bundle => bundle.Remove("total")),
             () => null,
             [Invalid(2, "The page has no total, but one was requested.")]),
         ["paged total kept while a row is lost"] = (
             Paged,
-            () => WalkWithTotal("Patient", 2, [EastDup], [EastDup]),
+            () => WalkWithTotal(PagedCount, 2, [EastDup], [EastDup]),
             () => null,
             [
                 Row(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 2),
@@ -142,7 +154,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
     [Fact]
     public void TotalOnASearchThatRequestedNone_IsInvalid()
     {
-        IReadOnlyList<ObservedPage> walk = WalkWithTotal("Patient", 1, [EastOwner]);
+        IReadOnlyList<ObservedPage> walk = WalkWithTotal(OwnerSearch, 1, [EastOwner]);
 
         IReadOnlyList<Finding> findings = AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.search.owner"), PlacementFixtures.GatewayRoot, walk);
 
@@ -153,7 +165,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
     [Fact]
     public void CompanionForACaseWithoutOne_IsRefused() =>
         Should.Throw<ArgumentException>(() =>
-            AuthoritativeCopyDetector.Judge(PlacementCases.Get(Paged), PlacementFixtures.GatewayRoot, Baseline(Paged), Walk("Patient", [EastDup], [WestDup])));
+            AuthoritativeCopyDetector.Judge(PlacementCases.Get(Paged), PlacementFixtures.GatewayRoot, Baseline(Paged), Walk(CollisionSearch, [EastDup], [WestDup])));
 
     // A case pins its answer at construction: emptying the caller's lists afterwards must not let an empty companion
     // walk and a count of zero pass for an answer of one.
@@ -170,23 +182,23 @@ public sealed class AuthoritativeCopyDetectorCountTests
         ownerMatches.Clear();
         countMatches.Clear();
 
-        AuthoritativeCopyDetector.Judge(count, PlacementFixtures.GatewayRoot, CountOwner, Walk("Patient", [[]]))
+        AuthoritativeCopyDetector.Judge(count, PlacementFixtures.GatewayRoot, CountOwner, Walk(OwnerSearch, [[]]))
             .ShouldBe([Row(MissingAuthoritativeCopy, "east:Patient/tok-pat-east", null, 1, 0)]);
     }
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
         Owner => CountOwner,
-        Collisions => WalkWithTotal("Patient", 2, [[]]),
-        Paged => WalkWithTotal("Patient", 2, [EastDup], [WestDup]),
+        Collisions => WalkWithTotal(CollisionCount, 2, [[]]),
+        Paged => WalkWithTotal(PagedCount, 2, [EastDup], [WestDup]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
     };
 
     /// <summary>The corrected row walk a count-only case is paired with, or null when the case needs none.</summary>
     private static IReadOnlyList<ObservedPage>? Companion(string caseId) => caseId switch
     {
-        Owner => Walk("Patient", [EastOwner]),
-        Collisions => Walk("Patient", [EastDup], [WestDup]),
+        Owner => Walk(OwnerSearch, [EastOwner]),
+        Collisions => Walk(CollisionSearch, [EastDup], [WestDup]),
         _ => null,
     };
 

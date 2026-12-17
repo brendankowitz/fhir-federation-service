@@ -41,6 +41,19 @@ internal sealed record WireEntry(string FullUrl, string Alias, string Resource, 
 /// </summary>
 internal static class WireBaselines
 {
+    // The relative request of each judged case, written out by hand: the gateway echoes it as every page's self link.
+    public const string OwnerSearch = "Patient?_id=tok-pat-east&_count=1";
+    public const string CollisionSearch = "Patient?name=Orchid&_count=1";
+    public const string MixedSearch = "Patient?_id=dup,tok-pat-east&_count=1";
+    public const string ZaneChain = "Observation?subject:Patient.given=Zane&_count=2";
+    public const string SharedInclude = "Observation?_id=tok-e-1,tok-e-2,tok-e-3&_include=Observation:subject:Patient&_count=2";
+    public const string PagedInclude = "Observation?_id=tok-e-1,tok-e-2&_include=Observation:subject:Patient&_count=1";
+    public const string CollisionInclude = "Observation?_id=obs-dup,obs-dup-xref&_include=Observation:subject:Patient&_count=3";
+    public const string OwnerRevInclude = "Patient?_id=tok-pat-east&_revinclude=Observation:subject:Patient&_count=1";
+    public const string CollisionCount = "Patient?name=Orchid&_count=0";
+    public const string PagedCount = "Patient?name=Orchid&_total=accurate&_count=1";
+    public const string PagedIncludeCount = "Observation?_id=tok-e-1,tok-e-2&_include=Observation:subject:Patient&_total=accurate&_count=1";
+
     public static readonly WireEntry EastDup = new(
         "https://east.placement.test/tenant-a/Patient/dup",
         "k7q2",
@@ -110,7 +123,7 @@ internal static class WireBaselines
         """{"resourceType":"Observation","id":"ref-a-rel","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"Patient/ref-a"}}""");
 
     /// <summary>Gets <c>offline.search.mixed</c>: the two unrelated <c>dup</c>s and the owner, one per page.</summary>
-    public static IReadOnlyList<ObservedPage> SearchMixed => Walk("Patient", [EastDup], [WestDup], [EastOwner]);
+    public static IReadOnlyList<ObservedPage> SearchMixed => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner]);
 
     /// <summary>Gets <c>offline.count.owner</c> as a fully literal count-only Bundle: one owner, no entries, no paging.</summary>
     public static IReadOnlyList<ObservedPage> CountOwner =>
@@ -154,16 +167,18 @@ internal static class WireBaselines
     public static string Cursor(int page) => $"zq7k{page}";
 
     /// <summary>
-    /// The gateway pages for <paramref name="pages"/> in order: each nonterminal page N links <c>next</c> to
+    /// The gateway pages answering <paramref name="query"/>, a case's relative request, for <paramref name="pages"/> in
+    /// order: every page's self link is <c>{root}/{query}</c>, each nonterminal page N links <c>next</c> to
     /// <c>{root}/{type}?ct=</c><see cref="Cursor"/>(N), the last has none, and <paramref name="total"/> is written on every page when given.
     /// </summary>
-    public static IReadOnlyList<ObservedPage> Walk(string type, params WireEntry[][] pages) => WalkWithTotal(type, null, pages);
+    public static IReadOnlyList<ObservedPage> Walk(string query, params WireEntry[][] pages) => WalkWithTotal(query, null, pages);
 
-    public static IReadOnlyList<ObservedPage> WalkWithTotal(string type, long? total, params WireEntry[][] pages) =>
+    public static IReadOnlyList<ObservedPage> WalkWithTotal(string query, long? total, params WireEntry[][] pages) =>
     [
         .. pages.Select((entries, index) =>
         {
-            var links = new JsonArray(Link("self", $"{PlacementFixtures.GatewayRoot}/{type}?page={index + 1}"));
+            string type = query.Split('?')[0];
+            var links = new JsonArray(Link("self", $"{PlacementFixtures.GatewayRoot}/{query}"));
             if (index < pages.Length - 1)
             {
                 links.Add(Link("next", $"{PlacementFixtures.GatewayRoot}/{type}?ct={Cursor(index + 1)}"));

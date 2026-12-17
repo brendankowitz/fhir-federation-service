@@ -18,6 +18,8 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     private const string MalformedText = "The page body is not well-formed Unicode text.";
 
+    private const string SelfLink = "The first page does not carry exactly one self link naming the case's request.";
+
     private static readonly Dictionary<string, (Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
         ["no page"] = (() => [], [Invalid(null, null, "No page was observed.")]),
@@ -26,6 +28,10 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["not a searchset"] = (() => SearchMixed.EditPage(1, bundle => bundle["type"] = "batch-response"), [Invalid(1, null, "The page is not a searchset Bundle.")]),
         ["previous relation"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("previous", Root + "/Patient?ct=" + Cursor(0)))), [Invalid(1, null, "A link relation is neither self nor next.")]),
         ["upper-case next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["relation"] = "NEXT"), [Invalid(1, null, "A link relation is neither self nor next.")]),
+        ["self link for another search"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![0]!["url"] = Root + "/Patient?_id=dup,east-only&_count=1"), [Invalid(1, null, SelfLink)]),
+        ["self link under another root"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![0]!["url"] = "https://east.placement.test/tenant-a/Patient?_id=dup,tok-pat-east&_count=1"), [Invalid(1, null, SelfLink)]),
+        ["no self link"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().RemoveAt(0)), [Invalid(1, null, SelfLink)]),
+        ["two self links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(bundle["link"]![0]!.DeepClone())), [Invalid(1, null, SelfLink)]),
         ["two next links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("next", Root + "/Patient?ct=" + Cursor(9)))), [Invalid(1, null, "The page 1 has 2 next links.")]),
         ["foreign next"] = (
             () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = "https://east.placement.test/tenant-a/Patient?ct=" + Cursor(1)),
@@ -54,7 +60,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["total null on a walk that requested none"] = (() => SearchMixed.EditPage(1, bundle => bundle["total"] = null), [Invalid(1, null, "The page carries a total, but none was requested.")]),
         ["search a scalar"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"] = "match"), [Invalid(1, null, "Entry 1 search is not an object.")]),
         ["meta a scalar"] = (
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"] = "1")]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"] = "1")]),
             [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 resource meta is not an object.")]),
         ["duplicate bundle key"] = (
             () => [SearchMixed[0] with { Body = SearchMixed[0].Body.Replace("\"type\":\"searchset\"", "\"type\":\"searchset\",\"type\":\"searchset\"", StringComparison.Ordinal) }, .. SearchMixed.Skip(1)],
@@ -71,42 +77,42 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["raw lone surrogate in an ignored property name"] = (() => Spliced(1, "\"type\":\"searchset\"", "\"type\":\"searchset\",\"\uDC00\":1"), [Invalid(1, null, MalformedText)]),
         ["outcome entry"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"]!["mode"] = "outcome"), [Invalid(1, null, "Entry 1 has a search mode other than match or include.")]),
         ["no mode"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!.AsObject().Remove("search")), [Invalid(1, null, "Entry 1 has a search mode other than match or include.")]),
-        ["relative fullUrl"] = (() => Walk("Patient", [EastDup with { FullUrl = "Patient/dup" }], [WestDup], [EastOwner]), [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
+        ["relative fullUrl"] = (() => Walk(MixedSearch, [EastDup with { FullUrl = "Patient/dup" }], [WestDup], [EastOwner]), [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
         ["unknown base"] = (
-            () => Walk("Patient", [EastDup with { FullUrl = "https://north.placement.test/tenant-a/Patient/dup" }], [WestDup], [EastOwner]),
+            () => Walk(MixedSearch, [EastDup with { FullUrl = "https://north.placement.test/tenant-a/Patient/dup" }], [WestDup], [EastOwner]),
             [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
         ["fullUrl with a query"] = (
-            () => Walk("Patient", [EastDup with { FullUrl = "https://east.placement.test/tenant-a/Patient/dup?x=1" }], [WestDup], [EastOwner]),
+            () => Walk(MixedSearch, [EastDup with { FullUrl = "https://east.placement.test/tenant-a/Patient/dup?x=1" }], [WestDup], [EastOwner]),
             [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
         ["body of another resource"] = (
-            () => Walk("Patient", [EastDup.WithResourceOf(EastOwner)], [WestDup], [EastOwner]),
+            () => Walk(MixedSearch, [EastDup.WithResourceOf(EastOwner)], [WestDup], [EastOwner]),
             [Invalid(1, "east:Patient/dup", "Entry 1 resource is not the one its fullUrl names.")]),
         ["wrong alias"] = (
-            () => Walk("Patient", [EastDup with { Alias = "p5w8" }], [WestDup], [EastOwner]),
+            () => Walk(MixedSearch, [EastDup with { Alias = "p5w8" }], [WestDup], [EastOwner]),
             [Invalid(1, "east:Patient/dup", "Entry 1 does not carry exactly one source-shard extension with its shard's alias.")]),
         ["two source-shard extensions"] = (
             () => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["extension"]!.AsArray().Add(new JsonObject { ["url"] = WireEntry.SourceShardUrl, ["valueString"] = "k7q2" })),
             [Invalid(1, "east:Patient/dup", "Entry 1 does not carry exactly one source-shard extension with its shard's alias.")]),
         ["no physical row"] = (
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [Ghost()]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner], [Ghost()]),
             [Invalid(4, "east:Patient/ghost", "Entry 1 names no physical row on its shard.")]),
         ["changed copied version"] = (
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [StageOwner.WithVersion("2")]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner], [StageOwner.WithVersion("2")]),
             [Invalid(4, "stage:Patient/tok-pat-east", "Entry 1 versionId differs from its physical row.")]),
         ["changed owner version"] = (
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.WithVersion("2")]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner.WithVersion("2")]),
             [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 versionId differs from its physical row.")]),
         ["copy's instant on the owner"] = (
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = "2026-12-02T00:00:00.000Z")]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = "2026-12-02T00:00:00.000Z")]),
             [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]),
         ["unreadable instant"] = (
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = "yesterday")]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = "yesterday")]),
             [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]),
         ["swapped dup bodies"] = (
-            () => Walk("Patient", [EastDup.WithResourceOf(WestDup)], [WestDup.WithResourceOf(EastDup)], [EastOwner]),
+            () => Walk(MixedSearch, [EastDup.WithResourceOf(WestDup)], [WestDup.WithResourceOf(EastDup)], [EastOwner]),
             [Invalid(1, "east:Patient/dup", "Entry 1 marker differs from its physical row."), Invalid(2, "west:Patient/dup", "Entry 1 marker differs from its physical row.")]),
-        ["short of the page size"] = (() => Walk("Patient", [], [EastDup], [WestDup, EastOwner]), [Invalid(1, null, "The page has 0 matches, not the page size 1."), Invalid(3, null, "The last page has 2 matches, more than the page size 1.")]),
-        ["over the page size"] = (() => Walk("Patient", [EastDup, WestDup], [EastOwner]), [Invalid(1, null, "The page has 2 matches, not the page size 1.")]),
+        ["short of the page size"] = (() => Walk(MixedSearch, [], [EastDup], [WestDup, EastOwner]), [Invalid(1, null, "The page has 0 matches, not the page size 1."), Invalid(3, null, "The last page has 2 matches, more than the page size 1.")]),
+        ["over the page size"] = (() => Walk(MixedSearch, [EastDup, WestDup], [EastOwner]), [Invalid(1, null, "The page has 2 matches, not the page size 1.")]),
     };
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
@@ -147,7 +153,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     [Fact]
     public void EmptyTerminalPage_IsAccepted() =>
-        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner], [])).ShouldBeEmpty();
+        Judge(Walk(MixedSearch, [EastDup], [WestDup], [EastOwner], [])).ShouldBeEmpty();
 
     // The corrected twins of the malformed-token rows: well-formed escapes, '+' and multi-byte UTF-8 stay opaque and pass.
     [Theory]
@@ -173,7 +179,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     [InlineData("2026-12-01T13:00:00.000+13:00")]
     [InlineData("2026-11-30T19:00:00-05:00")]
     public void InstantWithItsZone_IsAccepted(string instant) =>
-        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)])).ShouldBeEmpty();
+        Judge(Walk(MixedSearch, [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)])).ShouldBeEmpty();
 
     // A well-formed instant one tick either side of the owner's is another instant, so the fraction is read, not dropped.
     [Theory]
@@ -199,7 +205,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     public void InvalidArtifact_HidesEveryOtherFinding()
     {
         // The owner is missing, which a comparison would report; the malformed later page must suppress it.
-        IReadOnlyList<ObservedPage> walk = Walk("Patient", [EastDup], [WestDup], [EastDup.WithVersion("7")]);
+        IReadOnlyList<ObservedPage> walk = Walk(MixedSearch, [EastDup], [WestDup], [EastDup.WithVersion("7")]);
 
         IReadOnlyList<Finding> findings = Judge(walk);
 
@@ -225,7 +231,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     [InlineData("subject")]
     public void ObservationMarkerElementAsAScalar_IsAMarkerDrift(string element)
     {
-        IReadOnlyList<ObservedPage> walk = Walk("Observation", [EastTok1.Edit(resource => resource[element] = "tok-amber"), EastTok2], [EastTok3, EastTok4]);
+        IReadOnlyList<ObservedPage> walk = Walk(ZaneChain, [EastTok1.Edit(resource => resource[element] = "tok-amber"), EastTok2], [EastTok3, EastTok4]);
 
         IReadOnlyList<Finding> findings = AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.local"), Root, walk);
 
@@ -236,7 +242,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     private static void LastUpdatedShouldDrift(string instant)
     {
-        IReadOnlyList<ObservedPage> walk = Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)]);
+        IReadOnlyList<ObservedPage> walk = Walk(MixedSearch, [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)]);
 
         IReadOnlyList<Finding> findings = Judge(walk);
 

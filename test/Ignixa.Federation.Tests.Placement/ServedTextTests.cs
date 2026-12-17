@@ -26,7 +26,7 @@ public sealed class ServedTextTests
         ServedText.ShouldNotBeEchoedBy([Detail("The page repeats an earlier next link.")], Served(served));
 
     private static IReadOnlyList<ObservedPage> Served(string token) =>
-        Walk("Patient", [EastOwner], []).EditPage(1, bundle => bundle["link"]![1]!["url"] = PlacementFixtures.GatewayRoot + "/Patient?ct=" + token);
+        Walk(OwnerSearch, [EastOwner], []).EditPage(1, bundle => bundle["link"]![1]!["url"] = PlacementFixtures.GatewayRoot + "/Patient?ct=" + token);
 
     private static Finding Detail(string detail) => new(Surface.Search, FindingReason.InvalidArtifact, 1, null, null, 0, 0, detail);
 }

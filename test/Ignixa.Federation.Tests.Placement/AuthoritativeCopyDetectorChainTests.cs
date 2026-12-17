@@ -25,15 +25,15 @@ public sealed class AuthoritativeCopyDetectorChainTests
             [Chain(UnexpectedMatch, "west:Observation/obs-dup", null, 0, 1)]),
         ["staged Observation beside its owner"] = (
             "placement.chain.local",
-            () => Walk("Observation", [EastTok1, EastTok2], [EastTok3, EastTok4], [StageTok1]),
+            () => Walk(ZaneChain, [EastTok1, EastTok2], [EastTok3, EastTok4], [StageTok1]),
             [Chain(DuplicateAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
         ["staged Observation instead of its owner"] = (
             "placement.chain.local",
-            () => Walk("Observation", [StageTok1, EastTok2], [EastTok3, EastTok4]),
+            () => Walk(ZaneChain, [StageTok1, EastTok2], [EastTok3, EastTok4]),
             [Chain(NonAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 0, 1), Chain(MissingAuthoritativeCopy, "east:Observation/tok-e-1", null, 1, 0)]),
         ["resolved through the staged-only Patient"] = (
             "offline.chain.stage-only-patient",
-            () => Walk("Observation", [EastTok1, EastTok2], [EastTok3, EastTok4], [EastRefARel]),
+            () => Walk(ZaneChain, [EastTok1, EastTok2], [EastTok3, EastTok4], [EastRefARel]),
             [Chain(UnexpectedMatch, "east:Observation/ref-a-rel", null, 0, 1)]),
     };
 
@@ -96,17 +96,19 @@ public sealed class AuthoritativeCopyDetectorChainTests
             {
                 ["resourceType"] = "Bundle",
                 ["type"] = "searchset",
-                ["link"] = next is null ? new JsonArray() : new JsonArray(new JsonObject { ["relation"] = "next", ["url"] = next }),
+                ["link"] = next is null ? new JsonArray() : new JsonArray(Link("self", PlacementFixtures.GatewayRoot + "/Observation?subject:Patient.given=Eli"), Link("next", next)),
                 ["entry"] = new JsonArray(rows),
             };
             return new ObservedPage(200, page.ToJsonString());
         }
+
+        static JsonObject Link(string relation, string url) => new() { ["relation"] = relation, ["url"] = url };
     }
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
         "placement.chain.distributed" => ChainDistributed,
-        "placement.chain.local" or "offline.chain.stage-only-patient" => Walk("Observation", [EastTok1, EastTok2], [EastTok3, EastTok4]),
+        "placement.chain.local" or "offline.chain.stage-only-patient" => Walk(ZaneChain, [EastTok1, EastTok2], [EastTok3, EastTok4]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
     };
 

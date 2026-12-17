@@ -15,7 +15,10 @@ namespace Ignixa.Federation.Tests.Placement.Fixtures;
 /// </summary>
 internal static class AuthoritativeCopyDetector
 {
-    /// <param name="gatewayRoot">The gateway base every <c>next</c> link must continue under, as <c>{root}/{Type}?ct=token</c>.</param>
+    /// <param name="gatewayRoot">
+    /// The gateway base every <c>next</c> link must continue under, as <c>{root}/{Type}?ct=token</c>, and under which the
+    /// first page's self link names the case's request, as <c>{root}/{Query}</c>.
+    /// </param>
     /// <param name="companion">
     /// The observed row walk of <see cref="PlacementCase.Companion"/>, judged with the count because a missing row
     /// and a leaked one can cancel in a total. Its absence, when the case has a companion, is an invalid artifact.
@@ -194,6 +197,8 @@ internal static class AuthoritativeCopyDetector
 
         private readonly string _continuation = $"{gatewayRoot.TrimEnd('/')}/{@case.ResourceType}?ct=";
 
+        private readonly string _request = $"{gatewayRoot.TrimEnd('/')}/{@case.Query}";
+
         public List<Finding> Invalid { get; } = [];
 
         public List<Page> Normalize(IReadOnlyList<ObservedPage> pages)
@@ -253,6 +258,14 @@ internal static class AuthoritativeCopyDetector
             if (bundle["link"] is JsonArray links && links.Any(link => Text(link?["relation"]) is not ("self" or "next")))
             {
                 return Reject(number, null, "A link relation is neither self nor next.");
+            }
+
+            // The gateway echoes the request it answers as the self link. Without binding it, a count or a companion walk
+            // of another predicate with the same cardinality would vouch for this case. Later pages are bound by their
+            // cursors instead.
+            if (number == 1 && !NamesTheRequest(bundle))
+            {
+                return Reject(number, null, "The first page does not carry exactly one self link naming the case's request.");
             }
 
             if (next is not null && !IsContinuation(next))
@@ -422,6 +435,11 @@ internal static class AuthoritativeCopyDetector
 
             (mode == "match" ? page.Matches : page.Includes).Add(new Row(key, copy));
         }
+
+        // NativeSearchsets.NextLink has already checked that any link element is an array of objects with a string relation.
+        private bool NamesTheRequest(JsonObject bundle) =>
+            (bundle["link"] as JsonArray ?? []).Where(link => Text(link!["relation"]) == "self").ToArray() is [{ } self]
+            && string.Equals(Text(self["url"]), _request, StringComparison.Ordinal);
 
         private bool IsContinuation(string next) =>
             next.StartsWith(_continuation, StringComparison.Ordinal)

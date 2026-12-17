@@ -18,59 +18,59 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
     {
         ["duplicate locally"] = (
             "offline.include.shared",
-            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude(), EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
             [Include(1, DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 2)]),
         ["deduplicated across pages"] = (
             "offline.include.shared",
-            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3]),
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3]),
             [Include(2, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
         ["moved to the page that does not reference it"] = (
             "placement.include.paged",
-            () => Walk("Observation", [EastTok1, EastOwner.AsInclude(), EastOwner.AsInclude()], [EastTok2]),
+            () => Walk(PagedInclude, [EastTok1, EastOwner.AsInclude(), EastOwner.AsInclude()], [EastTok2]),
             [Include(1, DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 2), Include(2, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
         ["wrong version"] = (
             "offline.include.shared",
-            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude().WithVersion("2")]),
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude().WithVersion("2")]),
             [new Finding(Surface.Include, InvalidArtifact, 2, ResourceKey.Parse(EastOwnerKey), null, 0, 0, "Entry 2 versionId differs from its physical row.")]),
         ["match repeated as include"] = (
             "offline.include.shared",
-            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), EastTok1.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude(), EastTok1.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
             [Include(1, DuplicateAuthoritativeCopy, "east:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
         ["staged target beside the owner"] = (
             "offline.include.shared",
-            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
             [Include(1, DuplicateAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 1, 2)]),
         ["staged target instead of the owner"] = (
             "offline.include.shared",
-            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, StageOwner.AsInclude()]),
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, StageOwner.AsInclude()]),
             [Include(2, NonAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 0, 1), Include(2, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
         ["unrelated include"] = (
             "offline.include.shared",
-            () => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude(), EastDup.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+            () => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude(), EastDup.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
             [Include(1, UnexpectedMatch, "east:Patient/dup", null, 0, 1)]),
         ["type/id dedup of the two dups"] = (
             "placement.include.collision",
-            () => Walk("Observation", [EastObsDup, WestObsDup, WestObsDupXref, EastDup.AsInclude()]),
+            () => Walk(CollisionInclude, [EastObsDup, WestObsDup, WestObsDupXref, EastDup.AsInclude()]),
             [Include(1, SameIdConflation, "west:Patient/dup", null, 1, 0)]),
         ["shared east dup once per referencing match"] = (
             "placement.include.collision",
-            () => Walk("Observation", [EastObsDup, WestObsDup, WestObsDupXref, EastDup.AsInclude(), WestDup.AsInclude(), EastDup.AsInclude()]),
+            () => Walk(CollisionInclude, [EastObsDup, WestObsDup, WestObsDupXref, EastDup.AsInclude(), WestDup.AsInclude(), EastDup.AsInclude()]),
             [Include(1, DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 2)]),
         ["omitted revinclude"] = (
             "placement.revinclude.owner",
-            () => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok4.AsInclude()]),
+            () => Walk(OwnerRevInclude, [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok4.AsInclude()]),
             [RevInclude(MissingAuthoritativeCopy, "east:Observation/tok-e-3", null, 1, 0)]),
         ["staged revinclude"] = (
             "placement.revinclude.owner",
-            () => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude(), StageTok1.AsInclude()]),
+            () => Walk(OwnerRevInclude, [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude(), StageTok1.AsInclude()]),
             [RevInclude(DuplicateAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
         ["staged target on a total-bearing page"] = (
             "offline.count.include-paged",
-            () => WalkWithTotal("Observation", 2, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()]),
+            () => WalkWithTotal(PagedIncludeCount, 2, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()]),
             [Include(2, DuplicateAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 1, 2)]),
         ["include omitted from a total-bearing page"] = (
             "offline.count.include-paged",
-            () => WalkWithTotal("Observation", 2, [EastTok1], [EastTok2, EastOwner.AsInclude()]),
+            () => WalkWithTotal(PagedIncludeCount, 2, [EastTok1], [EastTok2, EastOwner.AsInclude()]),
             [Include(1, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
     };
 
@@ -79,15 +79,15 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
     {
         ["search"] = (
             "placement.search.owner",
-            () => Walk("Patient", [EastOwner, StageOwner.AsInclude()]),
+            () => Walk(OwnerSearch, [EastOwner, StageOwner.AsInclude()]),
             new Finding(Surface.Search, InvalidArtifact, 1, ResourceKey.Parse("stage:Patient/tok-pat-east"), null, 0, 0, "Entry 2 is an include, but the query requested none.")),
         ["chain"] = (
             "placement.chain.local",
-            () => Walk("Observation", [EastTok1, EastTok2, StageTok1.AsInclude()], [EastTok3, EastTok4]),
+            () => Walk(ZaneChain, [EastTok1, EastTok2, StageTok1.AsInclude()], [EastTok3, EastTok4]),
             new Finding(Surface.Chain, InvalidArtifact, 1, ResourceKey.Parse("stage:Observation/tok-e-1"), null, 0, 0, "Entry 3 is an include, but the query requested none.")),
         ["total-bearing walk"] = (
             "offline.count.paged",
-            () => WalkWithTotal("Patient", 2, [EastDup], [WestDup, StageOwner.AsInclude()]),
+            () => WalkWithTotal(PagedCount, 2, [EastDup], [WestDup, StageOwner.AsInclude()]),
             new Finding(Surface.Count, InvalidArtifact, 2, ResourceKey.Parse("stage:Patient/tok-pat-east"), null, 0, 0, "Entry 2 is an include, but the query requested none.")),
     };
 
@@ -133,7 +133,7 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
     public void LostMatch_ReportsTheMatchNotItsInclude()
     {
         // tok-e-2 is gone from page 1; page 1's remaining match still references the owner, so the include stays due.
-        IReadOnlyList<ObservedPage> walk = Walk("Observation", [EastTok1, EastTok3, EastOwner.AsInclude()], []);
+        IReadOnlyList<ObservedPage> walk = Walk(SharedInclude, [EastTok1, EastTok3, EastOwner.AsInclude()], []);
 
         AuthoritativeCopyDetector.Judge(PlacementCases.Get("offline.include.shared"), PlacementFixtures.GatewayRoot, walk)
             .ShouldBe([new Finding(Surface.Search, MissingAuthoritativeCopy, null, ResourceKey.Parse("east:Observation/tok-e-2"), null, 1, 0)]);
@@ -141,11 +141,11 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
-        "offline.include.shared" => Walk("Observation", [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
-        "placement.include.paged" => Walk("Observation", [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude()]),
-        "placement.include.collision" => Walk("Observation", [WestObsDupXref, EastDup.AsInclude(), EastObsDup, WestDup.AsInclude(), WestObsDup]),
-        "placement.revinclude.owner" => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude()]),
-        "offline.count.include-paged" => WalkWithTotal("Observation", 2, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude()]),
+        "offline.include.shared" => Walk(SharedInclude, [EastTok1, EastTok2, EastOwner.AsInclude()], [EastTok3, EastOwner.AsInclude()]),
+        "placement.include.paged" => Walk(PagedInclude, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude()]),
+        "placement.include.collision" => Walk(CollisionInclude, [WestObsDupXref, EastDup.AsInclude(), EastObsDup, WestDup.AsInclude(), WestObsDup]),
+        "placement.revinclude.owner" => Walk(OwnerRevInclude, [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude()]),
+        "offline.count.include-paged" => WalkWithTotal(PagedIncludeCount, 2, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude()]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
     };
 

@@ -48,44 +48,44 @@ public sealed class AuthoritativeCopyDetectorSearchTests
 
     private static readonly Dictionary<string, (PlacementCase Case, Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
-        ["drop owner"] = (Mixed, () => Walk("Patient", [EastDup], [WestDup]), [Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+        ["drop owner"] = (Mixed, () => Walk(MixedSearch, [EastDup], [WestDup]), [Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
         ["repeat owner across pages"] = (
             Mixed,
-            () => Walk("Patient", [EastOwner], [EastDup], [WestDup], [EastOwner]),
+            () => Walk(MixedSearch, [EastOwner], [EastDup], [WestDup], [EastOwner]),
             [Search(DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 2)]),
         ["dup three times"] = (
             Mixed,
-            () => Walk("Patient", [EastDup], [WestDup], [EastDup], [EastOwner], [EastDup]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastDup], [EastOwner], [EastDup]),
             [Search(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 3), Search(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 3)]),
         ["add mapped stage copy"] = (
             Mixed,
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [StageOwner]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner], [StageOwner]),
             [Search(DuplicateAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 1, 2)]),
         ["stage copy and a repeated owner"] = (
             Mixed,
-            () => Walk("Patient", [StageOwner], [EastDup], [EastOwner], [WestDup], [EastOwner]),
+            () => Walk(MixedSearch, [StageOwner], [EastDup], [EastOwner], [WestDup], [EastOwner]),
             [Search(DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 3), Search(DuplicateAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 1, 3)]),
         ["substitute stage only"] = (
             Mixed,
-            () => Walk("Patient", [EastDup], [WestDup], [StageOwner]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [StageOwner]),
             [Search(NonAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 0, 1), Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
-        ["collapse dup to east"] = (Mixed, () => Walk("Patient", [EastDup], [EastOwner]), [Search(SameIdConflation, "west:Patient/dup", null, 1, 0)]),
-        ["collapse dup to west"] = (Mixed, () => Walk("Patient", [WestDup], [EastOwner]), [Search(SameIdConflation, "east:Patient/dup", null, 1, 0)]),
+        ["collapse dup to east"] = (Mixed, () => Walk(MixedSearch, [EastDup], [EastOwner]), [Search(SameIdConflation, "west:Patient/dup", null, 1, 0)]),
+        ["collapse dup to west"] = (Mixed, () => Walk(MixedSearch, [WestDup], [EastOwner]), [Search(SameIdConflation, "east:Patient/dup", null, 1, 0)]),
         ["both dups missing"] = (
             Mixed,
-            () => Walk("Patient", [EastOwner]),
+            () => Walk(MixedSearch, [EastOwner]),
             [Search(MissingAuthoritativeCopy, "east:Patient/dup", null, 1, 0), Search(MissingAuthoritativeCopy, "west:Patient/dup", null, 1, 0)]),
         ["wrong-predicate row"] = (
             Mixed,
-            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [EastOnly]),
+            () => Walk(MixedSearch, [EastDup], [WestDup], [EastOwner], [EastOnly]),
             [Search(UnexpectedMatch, "east:Patient/east-only", null, 0, 1)]),
         ["receipted copy of an unexpected row"] = (
             Collision,
-            () => Walk("Patient", [WestDup], [EastDup], [StageEastOnly]),
+            () => Walk(CollisionSearch, [WestDup], [EastDup], [StageEastOnly]),
             [Search(NonAuthoritativeCopy, "stage:Patient/east-only", "east:Patient/east-only", 0, 1)]),
         ["staged row without a receipt"] = (
             OwnerBesideStageOnlyPatient,
-            () => Walk("Patient", [EastOwner], [StageRefA]),
+            () => Walk(OwnerSearch, [EastOwner], [StageRefA]),
             [Search(NonAuthoritativeCopy, "stage:Patient/ref-a", null, 0, 1)]),
     };
 
@@ -100,7 +100,7 @@ public sealed class AuthoritativeCopyDetectorSearchTests
 
     [Fact]
     public void Baseline_InAnotherPageOrder_HasNoFindings() =>
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get("offline.search.mixed"), PlacementFixtures.GatewayRoot, Walk("Patient", [EastOwner], [WestDup], [EastDup]))
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get("offline.search.mixed"), PlacementFixtures.GatewayRoot, Walk(MixedSearch, [EastOwner], [WestDup], [EastDup]))
             .ShouldBeEmpty();
 
     [Theory]
@@ -121,14 +121,14 @@ public sealed class AuthoritativeCopyDetectorSearchTests
     {
         PlacementCase leak = PlacementCases.Get("placement.search.leak");
 
-        AuthoritativeCopyDetector.Judge(leak, PlacementFixtures.GatewayRoot, Walk("Patient", [EastOwner], [StageOwner])).ShouldBe(leak.ExpectedFindings);
+        AuthoritativeCopyDetector.Judge(leak, PlacementFixtures.GatewayRoot, Walk(OwnerSearch, [EastOwner], [StageOwner])).ShouldBe(leak.ExpectedFindings);
     }
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
         "offline.search.mixed" => SearchMixed,
-        "placement.search.owner" => Walk("Patient", [EastOwner]),
-        "placement.search.collision" => Walk("Patient", [WestDup], [EastDup]),
+        "placement.search.owner" => Walk(OwnerSearch, [EastOwner]),
+        "placement.search.collision" => Walk(CollisionSearch, [WestDup], [EastDup]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
     };
 
