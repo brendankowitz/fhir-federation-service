@@ -37,7 +37,10 @@ public enum PlacementRejectReason
     /// <summary>A create's key has no assignment yet; admission must claim one, re-read and resolve again.</summary>
     Unassigned = 9,
 
-    /// <summary>An existing identity's placement key has no assignment.</summary>
+    /// <summary>
+    /// An existing identity's placement key has no assignment. A router reason only: the catalog reports a missing
+    /// assignment during a reservation as <see cref="PlacementUnavailableException"/>, not as a conflict.
+    /// </summary>
     MissingAssignment = 10,
 
     /// <summary>The snapshot holds more than one assignment for one placement key.</summary>

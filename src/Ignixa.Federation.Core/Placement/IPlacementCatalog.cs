@@ -121,9 +121,13 @@ public interface IPlacementCatalog
     /// </remarks>
     /// <exception cref="PlacementConflictException">
     /// The identity already has a row (<see cref="PlacementRejectReason.Retired"/> when that row is retired, otherwise
-    /// <see cref="PlacementRejectReason.Occupied"/>), the key has no assignment
-    /// (<see cref="PlacementRejectReason.MissingAssignment"/>), or its assignment names another shard
+    /// <see cref="PlacementRejectReason.Occupied"/>), or the key's assignment names another shard
     /// (<see cref="PlacementRejectReason.ShardMismatch"/>).
+    /// </exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// The key has no assignment. Admission reserves only after resolving a <see cref="Target"/> from that assignment,
+    /// so its absence here means the directory is inconsistent with the caller's read, not an expected conflict. The
+    /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned.
     /// </exception>
     Task<IdentityRecord> ReserveIdentityAsync(
         QualifiedIdentity identity,
