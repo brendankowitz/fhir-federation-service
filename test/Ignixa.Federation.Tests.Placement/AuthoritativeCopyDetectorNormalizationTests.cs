@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Placement.Fixtures;
 using Shouldly;
@@ -110,6 +111,26 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
 
+    /// <summary>
+    /// The owner's true instant in forms a FHIR instant does not take. The zoneless ones are written in this machine's
+    /// zone, so a parser that reads a missing zone as local time would accept every one of them on any machine.
+    /// </summary>
+    public static TheoryData<string> NonInstants
+    {
+        get
+        {
+            DateTimeOffset local = PlacementFixtures.SeededAt.ToLocalTime();
+            return
+            [
+                local.ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture),
+                local.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture),
+                local.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture),
+                "2026-12-01 00:00:00Z",
+                "2026-12-01T00:00Z",
+            ];
+        }
+    }
+
     [Fact]
     public void Baseline_HasNoFindings() =>
         Judge(SearchMixed).ShouldBeEmpty();
@@ -130,6 +151,21 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     [Fact]
     public void EscapedSurrogatePairInAnIgnoredPropertyName_IsAccepted() =>
         Judge(Spliced(1, "\"type\":\"searchset\"", "\"type\":\"searchset\",\"\\uD83D\\uDE00\":1")).ShouldBeEmpty();
+
+    // The corrected twins of the non-instant rows: the same instant with its zone, as Z or any numeric offset.
+    [Theory]
+    [InlineData("2026-12-01T00:00:00Z")]
+    [InlineData("2026-12-01T00:00:00.000+00:00")]
+    [InlineData("2026-12-01T13:00:00.000+13:00")]
+    [InlineData("2026-11-30T19:00:00-05:00")]
+    public void InstantWithItsZone_IsAccepted(string instant) =>
+        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)])).ShouldBeEmpty();
+
+    [Theory]
+    [MemberData(nameof(NonInstants))]
+    public void NonInstant_IsALastUpdatedDrift(string instant) =>
+        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)]))
+            .ShouldBe([Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]);
 
     [Theory]
     [MemberData(nameof(MutationNames))]
