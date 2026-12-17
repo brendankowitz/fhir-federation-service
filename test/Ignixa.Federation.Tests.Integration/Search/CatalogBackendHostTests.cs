@@ -20,6 +20,9 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 public sealed class CatalogBackendHostTests
 {
     private const string ModeKey = "Federation:Backend:Mode";
+    private const string HostilePassthrough = "Hostile-Passthrough-Value-73";
+    private const string HostileToken = "HostileToken73";
+    private const string MalformedPrivate = "many-private-value";
     private const string PrototypeCatalog = "PrototypeCatalog";
     private const string Query = "/Patient?name=Orchid";
     private const string NotReady =
@@ -173,6 +176,48 @@ public sealed class CatalogBackendHostTests
         AssertFailsStartup(ModeKey, mode, "Federation:Backend:Mode", setup => { });
 
     [Theory]
+    [MemberData(nameof(InvalidPolicies))]
+    public async Task CatalogMode_WithAnInvalidFederationPolicy_FailsStartupBeforeAnyAdmissionOrOwnerCall(string key, string value)
+    {
+        var source = new CapabilityPublicationWorkerTests.ScriptedAdmissions();
+        var shards = new ScriptedShards();
+
+        string text = await AssertStartFailsAsync(catalog: true, key, value, source, shards);
+
+        text.ShouldContain(key);
+        AssertNoValueEchoed(text);
+        source.Calls.ShouldBe(0);
+        shards.Calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidPolicies))]
+    public async Task ConfiguredColdHost_WithAnInvalidFederationPolicy_FailsStartupInsteadOfAtPublication(string key, string value)
+    {
+        var shards = new ScriptedShards();
+
+        string text = await AssertStartFailsAsync(catalog: false, key, value, new CapabilityPublicationWorkerTests.ScriptedAdmissions(), shards);
+
+        text.ShouldContain(key);
+        AssertNoValueEchoed(text);
+        shards.Calls.Count.ShouldBe(0);
+    }
+
+    public static TheoryData<string, string> InvalidPolicies() => new()
+    {
+        { "Federation:Limits:MaxPageSize", "0" },
+        { "Federation:Limits:MaxPageSize", "101" },
+        { "Federation:Limits:MaxPageSize", MalformedPrivate },
+        { "Federation:Limits:MaxChainKeys", "-1" },
+        { "Federation:Timeouts:ChainSubquery", "00:05:00" },
+        { "Federation:Tokens:SlidingLifetime", "02:00:00" },
+        { "Federation:ChainResolution:Passthrough:0", HostilePassthrough },
+
+        // A malformed value shaped like the binder's own message: only the real path may be reported.
+        { "Federation:Limits:MaxPageSize", $"x' at '{HostileToken}' to type 'y'." },
+    };
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void CatalogMode_WithModeChildren_RejectsModeBeforeCheckingHost(bool hasScalar)
@@ -277,6 +322,148 @@ public sealed class CatalogBackendHostTests
         shards.Calls.Count.ShouldBe(0);
         source.Calls.ShouldBe(0);
         return text;
+    }
+
+    [Theory]
+    [InlineData("""{ "Federation": { "Limits": { "MaxPageSize": null } } }""", "Federation:Limits:MaxPageSize")]
+    [InlineData("""{ "Federation": { "Limits": { "MaxPageSize": { "Value": 50 } } } }""", "Federation:Limits:MaxPageSize")]
+    [InlineData("""{ "Federation": { "Timeouts": { "Request": [ "00:00:30" ] } } }""", "Federation:Timeouts:Request")]
+    public async Task ConfiguredColdHost_WithAFileBackedScalarOfTheWrongShape_FailsStartupNamingOnlyThePath(string json, string expected)
+    {
+        string path = WriteJson(json);
+        try
+        {
+            await using WebApplication host = BuildColdHost(path);
+
+            Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+
+            failure.ToString().ShouldContain(expected + ": is not a valid value.");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task ConfiguredColdHost_WithTheSettingOmittedFromAFile_StartsWithTheDefault()
+    {
+        string path = WriteJson("""{ "Federation": { "Limits": { "MaxChainKeys": 500 } } }""");
+        try
+        {
+            await using WebApplication host = BuildColdHost(path);
+
+            await host.StartAsync(TestContext.Current.CancellationToken);
+            await host.StopAsync(TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task SeededHost_WithAnInvalidFederationPolicy_FailsBeforeTheSeedFactoryRuns()
+    {
+        int seedCalls = 0;
+        WebApplicationBuilder builder = CreateSeededBuilder(new SearchHostSetup { Capabilities = null }, services => services.AddSingleton<SearchCapabilities>(_ =>
+        {
+            Interlocked.Increment(ref seedCalls);
+            throw new InvalidOperationException("The seed factory ran.");
+        }));
+        builder.Configuration["Federation:Limits:MaxPageSize"] = "0";
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(async () =>
+        {
+            // In Program's order: the budget middleware resolves the search state before the host starts.
+            host.UseRouting();
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        });
+
+        failure.ToString().ShouldContain("Federation:Limits:MaxPageSize");
+        failure.ToString().ShouldNotContain("The seed factory ran.");
+        seedCalls.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task SeededHost_ValidatesTheSamePolicyCopyItPublishes_EvenIfConfigurationChangesBeforeStart()
+    {
+        var setup = new SearchHostSetup();
+        WebApplicationBuilder builder = CreateSeededBuilder(setup, services => services.AddSingleton(setup.Capabilities!));
+        await using WebApplication host = builder.Build();
+        host.UseRouting();
+        host.UsePrimarySearchBudget();
+
+        // A reload after the published search was built must not be what startup validates.
+        host.Configuration["Federation:Limits:MaxPageSize"] = "0";
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static WebApplicationBuilder CreateSeededBuilder(SearchHostSetup setup, Action<IServiceCollection> seed)
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        seed(builder.Services);
+        builder.AddPrimarySearch();
+        return builder;
+    }
+
+    private static WebApplication BuildColdHost(string jsonPath)
+    {
+        var setup = new SearchHostSetup();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Configuration.AddJsonFile(jsonPath, optional: false, reloadOnChange: false);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.AddPrimarySearch();
+        return builder.Build();
+    }
+
+    private static string WriteJson(string json)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"federation-policy-{Guid.NewGuid():N}.json");
+        File.WriteAllText(path, json);
+        return path;
+    }
+
+    private static void AssertNoValueEchoed(string text)
+    {
+        text.ShouldNotContain(HostilePassthrough);
+        text.ShouldNotContain(HostileToken);
+        text.ShouldNotContain(MalformedPrivate);
+    }
+
+    // Own StartAsync and disposal, as CreateCatalogBuilder does, so the startup failure is the one observed.
+    private static async Task<string> AssertStartFailsAsync(
+        bool catalog, string key, string value, CapabilityPublicationWorkerTests.ScriptedAdmissions source, ScriptedShards shards)
+    {
+        var setup = new SearchHostSetup();
+        if (catalog)
+        {
+            setup.Settings[ModeKey] = PrototypeCatalog;
+        }
+
+        setup.Settings[key] = value;
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddPrimarySearch();
+        builder.Services.AddSingleton<ICapabilityAdmissionSource>(source);
+        builder.Services.AddSingleton<IShardClientFactory>(shards);
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+        return failure.ToString();
     }
 
     // Own StartAsync and disposal separately so the startup exception is not racing Program.Run's host disposal.

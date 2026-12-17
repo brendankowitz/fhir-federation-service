@@ -50,6 +50,10 @@ internal static class PrimarySearchEndpoints
                 : builder;
         }
 
+        // The policy rules need no backend profile, so they fail startup before any view, admission or shard call. The shard
+        // rules need the view's profiles and are checked when a view is prepared (in PrototypeCatalog mode the backend
+        // composition checks them at startup, too).
+        FederationPolicy.AddStartupCheck(builder.Services);
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);
         builder.Services.AddDataProtection().SetApplicationName(ApplicationName);
         builder.Services.TryAddSingleton(TimeProvider.System);

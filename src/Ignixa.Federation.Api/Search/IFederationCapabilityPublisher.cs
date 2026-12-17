@@ -20,8 +20,9 @@ namespace Ignixa.Federation.Api.Search;
 /// </para>
 /// <para>
 /// The replacement is built and validated before it is installed, using startup settings. If it cannot be built, the
-/// call throws and leaves the previous view in force. Invalid search options are reported when a warm view is built,
-/// not while an unseeded host starts cold. Publishing a view does not apply configuration reloads.
+/// call throws and leaves the previous view in force. An invalid limit, timeout, token or chain-resolution setting fails
+/// the host start, even on an unseeded host; shards that do not match a view's profiles are reported when that view is
+/// built. Publishing a view does not apply configuration reloads.
 /// </para>
 /// <para>
 /// Thread-safe. Calls are serialized, but concurrent calls have no guaranteed order. A source must order its own updates.
