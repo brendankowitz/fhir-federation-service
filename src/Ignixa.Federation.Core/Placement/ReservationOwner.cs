@@ -4,11 +4,19 @@ using System.Text.RegularExpressions;
 namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
-/// The opaque token naming the admission attempt that reserved an identity. Exactly 32 random bytes, written as 64
-/// lowercase hex characters.
+/// The deterministic owner of a reserved identity, derived from the admission ledger entry that reserved it. Exactly
+/// 32 bytes, written as 64 lowercase hex characters.
 /// </summary>
 /// <remarks>
-/// The owner lets a retry recognise its own reservation; it is a capability, so <see cref="ToString"/> never reveals it.
+/// <para>
+/// The owner is the SHA-256 of the framed ledger kind and opaque ledger key bytes, never a raw caller key and never
+/// random, so a replay of the same ledger entry derives the same owner and recognises its own reservation. A batch
+/// child derives its owner from its stable child key; census rows use domain-separated deterministic census owners.
+/// This type only carries and parses the owner; the derivation belongs to the ledger.
+/// </para>
+/// <para>
+/// The owner is derived from caller-supplied keys, so <see cref="ToString"/> never reveals it.
+/// </para>
 /// </remarks>
 public sealed partial record ReservationOwner
 {
