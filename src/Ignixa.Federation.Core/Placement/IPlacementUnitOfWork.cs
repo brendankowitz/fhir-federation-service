@@ -104,11 +104,19 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <b>Caller-supplied facts.</b> The caller must reference certified, attributable proof for the exact qualified
     /// identity: create proof for <c>Committed</c>, delete proof for <c>Retired</c>. For <c>Completed</c> the
     /// caller must supply the sanitized outcome and a sanitized ledger receipt attributing it to the same ledger key
-    /// and operation, not the <see cref="EvidenceReceipt"/> returned by the writer. Before any append, the unit
-    /// verifies each reference and receipt against the frozen transition, including its target and <see cref="ActivationId"/>.
-    /// The ledger receipt, completion and any corresponding identity transition commit together. <c>Unknown</c>
-    /// requires neither a receipt nor a reason. Any other fact must be on the codec's allowlist for the stream and
-    /// transition and must not contradict the change.
+    /// and operation, not the <see cref="EvidenceReceipt"/> returned by the writer. The ledger receipt, completion
+    /// and any corresponding identity transition commit together. <c>Unknown</c> requires neither a receipt nor a
+    /// reason. Only <c>Resolved</c> can follow it. Even for a ledger-only change, <c>Resolved</c> requires the
+    /// sanitized outcome and a reference to attributable proof of that outcome for the same ledger key and operation.
+    /// Any other fact must be on the codec's allowlist for the stream and transition and must not contradict the change.
+    /// </para>
+    /// <para>
+    /// <b>Proof origin.</b> Before any append, the unit verifies each proof reference, ledger receipt and outcome
+    /// against the frozen transition and its target. Every proof reference and attributed ledger receipt must carry
+    /// the proof's origin activation. The record's <see cref="EvidenceRecord.ActivationId"/> always identifies the
+    /// current writing activation. Proof may originate under that activation or a predecessor in its verified
+    /// activation lineage: the predecessor chain that reconciliation established and recorded as evidence before
+    /// the one-time administrative activation.
     /// </para>
     /// <para>
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt
@@ -132,10 +140,11 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <exception cref="ArgumentException">
     /// <paramref name="evidence"/> holds a <see langword="null"/> record or one whose
     /// <see cref="EvidenceRecord.ActivationId"/> is not <see cref="ActivationId"/>, or does not match the frozen
-    /// effective changes one to one. Or a required caller-supplied fact (including a proof reference or ledger
-    /// receipt) is missing or does not belong to its frozen transition, a supplied value conflicts with a derived
-    /// fact, or a fact is outside the allowlist or contradicts the change. Omitted derived facts are filled, not
-    /// rejected. Rejected evidence dooms the unit before any append; it rolls back without sending COMMIT.
+    /// effective changes one to one. A required caller-supplied fact (including a proof reference, ledger receipt
+    /// or outcome) is missing or does not belong to its frozen transition. A proof origin is missing, is neither
+    /// current nor a verified predecessor, or was fenced without reconciliation. A supplied fact conflicts with
+    /// a derived value, is outside the allowlist or contradicts the change. Any such error dooms the unit before
+    /// any append; it rolls back without sending COMMIT. Omitted derived facts are filled, not rejected.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The unit was already committed, disposed or doomed. The rejected call initiates no further commit, but proves

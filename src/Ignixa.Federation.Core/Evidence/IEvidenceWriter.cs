@@ -16,8 +16,11 @@ namespace Ignixa.Federation.Core.Evidence;
 /// that commit is confirmed. A caller never appends a unit-owned decision itself; it passes the records to
 /// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>. Before the first append, the unit fills omitted derived
 /// facts and validates supplied facts against the frozen changes, including the caller's required create or delete
-/// proof reference for <c>Committed</c> or <c>Retired</c> and sanitized outcome and attributed ledger receipt for
-/// <c>Completed</c>. Missing or mismatched required caller evidence or conflicting derived values doom the unit
+/// proof reference for <c>Committed</c> or <c>Retired</c>, sanitized outcome and attributed ledger receipt for
+/// <c>Completed</c>, and sanitized outcome and attributable proof reference for <c>Resolved</c>. The record carries
+/// the current writing activation. Each proof reference and attributed ledger receipt must carry its origin
+/// activation, either the current activation or a predecessor in its verified activation lineage.
+/// Missing or mismatched required caller evidence or conflicting derived values doom the unit
 /// with <see cref="ArgumentException"/> before this writer is called.
 /// </para>
 /// <para>
@@ -29,8 +32,8 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <para>
 /// When the store reports the sequence already exists (a create-only conflict, 412), an implementation reads the
 /// existing record and adopts it only if it is the same decision: same stream, key, sequence, predecessor, transition,
-/// full target and activation, the same unit binding, and equal decoded, allowlisted semantic facts. An existing
-/// record missing a required fact never adopts; the writer does not fill it in. Adoption does not
+/// full target and writing activation, the same unit binding, and equal decoded, allowlisted semantic facts
+/// including any proof origin. The writer never adopts or fills in a record missing a required fact. Adoption does not
 /// require equal <see cref="EvidenceRecord.Utc"/> or equal raw fact strings, so a retry whose timestamp or randomized
 /// ciphertext differs is still the same decision. For the ledger stream the fingerprint, caller-scope hash and
 /// interaction kind must also be identical; a missing or different one never adopts. Adoption keeps the original

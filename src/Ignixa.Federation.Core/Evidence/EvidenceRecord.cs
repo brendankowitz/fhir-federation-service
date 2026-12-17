@@ -5,7 +5,7 @@ namespace Ignixa.Federation.Core.Evidence;
 
 /// <summary>
 /// One link of an evidence chain: a single named transition of a placement or ledger key, bound to the target it was
-/// decided for and to the activation that decided it.
+/// decided for and to the activation that wrote the record.
 /// </summary>
 /// <remarks>
 /// The record is an immutable, validated value. It carries no bodies, raw caller or ledger keys, credentials, signed
@@ -15,7 +15,11 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <param name="RecordKey">The stable federation-keyed digest of the framed identity, as nonempty even-length lowercase hex.</param>
 /// <param name="Transition">A transition name known to <paramref name="Stream"/>; see <see cref="EvidenceTransitions"/>.</param>
 /// <param name="Target">The shard, generation and epoch the decision was made for.</param>
-/// <param name="ActivationId">The nonempty activation that wrote the record.</param>
+/// <param name="ActivationId">
+/// The nonempty writing activation, always the current unit's activation for a unit-owned record. Each proof
+/// reference and attributed ledger receipt in <paramref name="Facts"/> carries its own origin activation, which
+/// <see cref="IPlacementUnitOfWork.CommitAsync"/> checks against the current activation and its verified lineage.
+/// </param>
 /// <param name="Sequence">The positive position of the record in its chain.</param>
 /// <param name="PrevHash">
 /// The previous receipt's content hash as 64 lowercase hex characters: 64 zeroes at sequence 1 and never otherwise.

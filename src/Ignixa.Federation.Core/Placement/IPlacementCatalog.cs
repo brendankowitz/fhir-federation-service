@@ -215,7 +215,9 @@ public interface IPlacementCatalog
     /// not to this call. The unit fills or validates the identity and original owner from the frozen row, but cannot
     /// derive proof. It verifies that the reference identifies certified, attributable create proof for
     /// <see cref="IdentityState.Committed"/> or delete proof for <see cref="IdentityState.Retired"/> for that exact
-    /// identity, target and activation. A missing or mismatched reference dooms the unit and makes commit throw
+    /// identity and target. The reference must carry the proof's origin activation: the current activation or a
+    /// predecessor in its verified activation lineage. The record itself always carries the current activation.
+    /// A missing or mismatched reference or invalid origin dooms the unit and makes commit throw
     /// <see cref="ArgumentException"/> before any append.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
