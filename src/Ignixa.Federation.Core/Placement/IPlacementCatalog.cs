@@ -89,6 +89,13 @@ public interface IPlacementCatalog
     /// <see cref="Assignment.Version"/> 1 and <see cref="Assignment.PlacementEpoch"/> 1. A win is not permission to
     /// dispatch: the caller re-reads a snapshot and resolves again.
     /// </returns>
+    /// <remarks>
+    /// A committed claim is sticky and outlives any later rejection of the write that made it, so admission must pass
+    /// both gates before calling this: <see cref="PlacementPolicy.Screen"/> before any catalog read, and, before the
+    /// claim, a check that the caller is authorized for <paramref name="proposedShard"/> and that a qualified create's
+    /// requested shard equals it. A requested shard other than the proposal is rejected with
+    /// <see cref="PlacementRejectReason.ShardMismatch"/> without claiming.
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="expectedVersion"/> is negative.</exception>
     /// <exception cref="PlacementUnavailableException">
     /// <paramref name="expectedVersion"/> is positive but the key has no assignment; the catalog never inserts on it.

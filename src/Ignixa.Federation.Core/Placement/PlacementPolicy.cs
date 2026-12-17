@@ -62,4 +62,42 @@ public sealed class PlacementPolicy
     /// <param name="rule">The rule, when <paramref name="type"/> is allowlisted.</param>
     /// <returns><see langword="true"/> when <paramref name="type"/> is allowlisted.</returns>
     public bool TryGetRule(ResourceType type, out PlacementRule rule) => _rules.TryGetValue(type, out rule);
+
+    /// <summary>
+    /// The first admission gate: checks a write against the allowlist using only the input, before any catalog I/O.
+    /// </summary>
+    /// <remarks>
+    /// Admission must call this before reading the placement catalog, so an unsupported type or a key of the wrong
+    /// kind is refused without a directory read, a seed, or a claim. <see cref="ShardRouter"/> applies the same checks
+    /// first, so a snapshot read in error can never turn a screened-out write into a decision.
+    /// </remarks>
+    /// <param name="input">The write being admitted.</param>
+    /// <returns>
+    /// <see langword="null"/> when the input passes. Otherwise, a rejection with
+    /// <see cref="PlacementRejectReason.UnsupportedType"/> for a type outside the allowlist, or with
+    /// <see cref="PlacementRejectReason.KeyKindMismatch"/> for a create or replace key whose kind is not the one the
+    /// type's rule derives.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="input"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="input"/> is not a create, replace or delete.</exception>
+    public Reject? Screen(PlacementInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        (ResourceType type, PlacementKey? key) = input switch
+        {
+            CreatePlacement create => (create.Type, create.Key),
+            ReplacePlacement replace => (replace.Identity.Type, replace.Key),
+            DeletePlacement delete => (delete.Identity.Type, (PlacementKey?)null),
+            _ => throw new ArgumentException("Unknown placement input.", nameof(input)),
+        };
+
+        if (!TryGetRule(type, out PlacementRule rule))
+        {
+            return new Reject(PlacementRejectReason.UnsupportedType);
+        }
+
+        PlacementKeyKind expected = rule == PlacementRule.Partition ? PlacementKeyKind.Partition : PlacementKeyKind.Resource;
+        return key is not null && key.Kind != expected ? new Reject(PlacementRejectReason.KeyKindMismatch) : null;
+    }
 }

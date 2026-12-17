@@ -41,22 +41,10 @@ public sealed class ShardRouter : IShardRouter
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(snapshot);
 
-        (ResourceType type, PlacementKey? key) = input switch
+        // The same pre-I/O gate admission applies before reading the catalog; repeated so no snapshot can bypass it.
+        if (_policy.Screen(input) is { } screened)
         {
-            CreatePlacement create => (create.Type, create.Key),
-            ReplacePlacement replace => (replace.Identity.Type, replace.Key),
-            DeletePlacement delete => (delete.Identity.Type, (PlacementKey?)null),
-            _ => throw new ArgumentException("Unknown placement input.", nameof(input)),
-        };
-
-        if (!_policy.TryGetRule(type, out PlacementRule rule))
-        {
-            return Rejected(PlacementRejectReason.UnsupportedType);
-        }
-
-        if (key is not null && key.Kind != KindOf(rule))
-        {
-            return Rejected(PlacementRejectReason.KeyKindMismatch);
+            return screened;
         }
 
         if (snapshot.Query != input
@@ -75,9 +63,6 @@ public sealed class ShardRouter : IShardRouter
             _ => throw new ArgumentException("Unknown placement input.", nameof(input)),
         };
     }
-
-    private static PlacementKeyKind KindOf(PlacementRule rule) =>
-        rule == PlacementRule.Partition ? PlacementKeyKind.Partition : PlacementKeyKind.Resource;
 
     private static Reject Rejected(PlacementRejectReason reason) => new(reason);
 
