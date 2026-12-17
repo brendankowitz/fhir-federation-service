@@ -373,7 +373,7 @@ internal static class AuthoritativeCopyDetector
             string? mode = Text(search?["mode"]);
             if (mode is not ("match" or "include"))
             {
-                Reject(page.Number, null, $"Entry {position} has search mode '{mode ?? "(none)"}', not match or include.");
+                Reject(page.Number, null, $"Entry {position} has a search mode other than match or include.");
                 return;
             }
 

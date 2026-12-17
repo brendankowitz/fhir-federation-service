@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Ignixa.Federation.Tests.Placement.Fixtures;
 using Shouldly;
 using static Ignixa.Federation.Tests.Placement.Fixtures.WireBaselines;
@@ -10,13 +11,16 @@ namespace Ignixa.Federation.Tests.Placement;
 /// The detector refuses malformed or incomplete walks as <see cref="FindingReason.InvalidArtifact"/> before any
 /// comparison. Each row mutates the <c>offline.search.mixed</c> baseline once; the untouched baseline is the twin.
 /// </summary>
-public sealed class AuthoritativeCopyDetectorNormalizationTests
+public sealed partial class AuthoritativeCopyDetectorNormalizationTests
 {
     private const string Root = PlacementFixtures.GatewayRoot;
 
     private const string MalformedToken = "The next link token is not a percent-encoded UTF-8 query value.";
 
     private const string MalformedText = "The page body is not well-formed Unicode text.";
+
+    /// <summary>The body values a detail names by design: the structure it checks, never a value the server chose.</summary>
+    private static readonly string[] Structural = ["Bundle", "searchset", "self", "next", "match", "include", "Patient"];
 
     private static readonly Dictionary<string, (Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
@@ -69,8 +73,8 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["escaped lone surrogate in the family marker"] = (() => Spliced(1, "\"family\":\"Orchid\"", "\"family\":\"Orchid\\uDFFF\""), [Invalid(1, null, MalformedText)]),
         ["raw lone surrogate in an ignored string value"] = (() => Spliced(2, "\"active\":true", "\"active\":\"\uD800\""), [Invalid(2, null, MalformedText)]),
         ["raw lone surrogate in an ignored property name"] = (() => Spliced(1, "\"type\":\"searchset\"", "\"type\":\"searchset\",\"\uDC00\":1"), [Invalid(1, null, MalformedText)]),
-        ["outcome entry"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"]!["mode"] = "outcome"), [Invalid(1, null, "Entry 1 has search mode 'outcome', not match or include.")]),
-        ["no mode"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!.AsObject().Remove("search")), [Invalid(1, null, "Entry 1 has search mode '(none)', not match or include.")]),
+        ["outcome entry"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"]!["mode"] = "outcome"), [Invalid(1, null, "Entry 1 has a search mode other than match or include.")]),
+        ["no mode"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!.AsObject().Remove("search")), [Invalid(1, null, "Entry 1 has a search mode other than match or include.")]),
         ["relative fullUrl"] = (() => Walk("Patient", [EastDup with { FullUrl = "Patient/dup" }], [WestDup], [EastOwner]), [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
         ["unknown base"] = (
             () => Walk("Patient", [EastDup with { FullUrl = "https://north.placement.test/tenant-a/Patient/dup" }], [WestDup], [EastOwner]),
@@ -185,15 +189,26 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         Judge(walk).ShouldBe([Invalid(3, "east:Patient/dup", "Entry 1 versionId differs from its physical row.")]);
     }
 
-    [Fact]
-    public void Details_NameNoContinuationTokenOrBody()
+    [Theory]
+    [MemberData(nameof(MutationNames))]
+    public void Details_NameNoContinuationTokenOrBody(string mutation)
     {
-        IReadOnlyList<ObservedPage> walk = SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1");
+        IReadOnlyList<ObservedPage> walk = Mutations[mutation].Walk();
+        string[] served =
+        [
+            .. walk.SelectMany(page => StringLiteral().Matches(page.Body)).Where(literal => !literal.Groups["name"].Success)
+                .Select(literal => literal.Groups["text"].Value).Where(value => value.Length >= 3).Except(Structural, StringComparer.Ordinal),
+        ];
 
         IReadOnlyList<Finding> findings = Judge(walk);
 
         findings.ShouldNotBeEmpty();
-        findings.ShouldAllBe(finding => !finding.Detail!.Contains("ct=", StringComparison.Ordinal) && !finding.Detail.Contains("Orchid", StringComparison.Ordinal));
+        foreach (Finding finding in findings)
+        {
+            string detail = finding.Detail.ShouldNotBeNull();
+            detail.ShouldNotContain("ct=", Case.Sensitive);
+            served.Where(value => detail.Contains(value, StringComparison.Ordinal)).ShouldBeEmpty(detail);
+        }
     }
 
     [Theory]
@@ -222,6 +237,13 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         new(Surface.Search, FindingReason.InvalidArtifact, page, key is null ? null : ResourceKey.Parse(key), null, 0, 0, detail);
 
     private static JsonObject Link(string relation, string url) => new() { ["relation"] = relation, ["url"] = url };
+
+    /// <summary>
+    /// Every JSON string literal in order, as its raw text between the quotes; <c>name</c> succeeds when it is a property
+    /// name. Matching every literal keeps each match aligned on an opening quote.
+    /// </summary>
+    [GeneratedRegex(@"""(?<text>(?:[^""\\]|\\.)*)""(?<name>\s*:)?", RegexOptions.CultureInvariant)]
+    private static partial Regex StringLiteral();
 
     private static WireEntry Ghost() =>
         new(
