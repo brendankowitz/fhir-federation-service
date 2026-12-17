@@ -49,10 +49,27 @@ public interface IPlacementCatalog
     /// <param name="unit">The unit to borrow, or <see langword="null"/> for a short transaction of its own.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>
-    /// A snapshot holding only the requested records, including both sides of every relevant mapping: the exact
-    /// identity rows the input names and the assignments for their keys and the input key. An empty collection is a
-    /// proven miss, never "not loaded".
+    /// A snapshot holding only the requested records, all read in one consistent snapshot, including both sides of
+    /// every relevant mapping. An empty collection is a proven miss, never "not loaded".
     /// </returns>
+    /// <remarks>
+    /// <para>The records a snapshot must hold depend on the input:</para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// <see cref="CreatePlacement"/>: every assignment of the input key. When the key has an assignment, the catalog
+    /// resolves its owner and also reads the exact destination identity <c>(owner alias, type, id)</c>. A routed
+    /// create with no requested shard names no destination itself, so this owner-resolved lookup is mandatory: without
+    /// it an occupied or retired destination would look absent and resolve to a false <see cref="Target"/>. When a
+    /// shard is requested, the catalog also reads <c>(requested alias, type, id)</c>, whether or not the key has an
+    /// assignment. The same rules apply to the re-read after <see cref="ClaimAsync"/>, which resolves the winning
+    /// owner.
+    /// </description></item>
+    /// <item><description>
+    /// <see cref="ReplacePlacement"/> and <see cref="DeletePlacement"/>: every row of the exact input identity, and
+    /// every assignment of each such row's key. A replace also reads every assignment of its input key.
+    /// </description></item>
+    /// </list>
+    /// </remarks>
     Task<RoutingSnapshot> ReadAsync(
         PlacementInput input,
         IPlacementUnitOfWork? unit = null,
