@@ -8,8 +8,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Created by <see cref="IPlacementCatalog.BeginAsync"/>. Every call that receives the unit borrows the same connection
-/// and transaction and never commits or disposes it. Reads inside the unit see its own provisional changes. Every
+/// Created by <see cref="IPlacementCatalog.BeginAsync"/>, which verifies the provider's bound activation and database
+/// against the persisted control state inside the unit's transaction before returning it; a mismatch or missing value
+/// fails closed with <see cref="PlacementUnavailableException"/> and yields no unit. Every call that receives the unit
+/// borrows the same connection and transaction and never commits or disposes it. Reads inside the unit see its own provisional changes. Every
 /// catalog mutation requires a unit, and its result is provisional and private to the unit until
 /// <see cref="CommitAsync"/> succeeds.
 /// </para>
@@ -33,6 +35,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// </remarks>
 public interface IPlacementUnitOfWork : IAsyncDisposable
 {
+    /// <summary>Gets the activation this unit's transaction verified; every record it commits must carry it.</summary>
+    /// <remarks>
+    /// The provider's externally configured expectation, never read from the store and never <see cref="Guid.Empty"/>.
+    /// It is the <see cref="EvidenceRecord.ActivationId"/> of each record passed to <see cref="CommitAsync"/>.
+    /// </remarks>
+    Guid ActivationId { get; }
+
     /// <summary>
     /// Freezes the unit, durably appends <paramref name="evidence"/>, then commits the transaction. A unit commits at
     /// most once.
@@ -54,8 +63,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="evidence"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="evidence"/> holds a <see langword="null"/> record, or is empty although the unit made an effective
-    /// change. Rejected before any append; the unit is doomed.
+    /// <paramref name="evidence"/> holds a <see langword="null"/> record or one whose
+    /// <see cref="EvidenceRecord.ActivationId"/> is not <see cref="ActivationId"/>, or is empty although the unit made
+    /// an effective change. Rejected before any append; the unit is doomed.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The unit was already committed, disposed or doomed. The rejected call initiates no further commit, but proves

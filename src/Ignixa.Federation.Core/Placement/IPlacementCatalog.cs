@@ -27,9 +27,17 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
 /// </para>
 /// <para>
+/// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and
+/// expected database name; neither is ever read from the store. Every transaction it opens, whether a unit from
+/// <see cref="BeginAsync"/> or a standalone short read, first verifies both against the persisted control state inside
+/// that transaction, before any other work, and holds that state stable until the transaction ends. A mismatch, or a
+/// missing or null persisted value, fails closed with <see cref="PlacementUnavailableException"/>: nothing is read,
+/// claimed, reserved or transitioned. The verified activation is <see cref="IPlacementUnitOfWork.ActivationId"/>.
+/// </para>
+/// <para>
 /// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw
-/// <see cref="PlacementConflictException"/>. Provider failure, inconsistent persisted data, a lost fence or an unknown
-/// commit outcome throw <see cref="PlacementUnavailableException"/>, which callers must never treat as "absent".
+/// <see cref="PlacementConflictException"/>. Provider failure, inconsistent persisted data, an activation or database
+/// mismatch, a lost fence or an unknown commit outcome throw <see cref="PlacementUnavailableException"/>, which callers must never treat as "absent".
 /// Caller cancellation surfaces as <see cref="OperationCanceledException"/> and is not proof of rollback.
 /// </para>
 /// </remarks>
@@ -38,9 +46,13 @@ public interface IPlacementCatalog
     /// <summary>Opens a unit of work for a sequence of calls that must commit together.</summary>
     /// <param name="cancellationToken">Cancels opening the unit.</param>
     /// <returns>
-    /// An open unit. Disposing it rolls back only while it is known not to have committed; see
-    /// <see cref="IPlacementUnitOfWork"/>.
+    /// An open unit whose transaction has already verified the bound activation and database. Disposing it rolls back
+    /// only while it is known not to have committed; see <see cref="IPlacementUnitOfWork"/>.
     /// </returns>
+    /// <exception cref="PlacementUnavailableException">
+    /// The persisted activation or database does not match the bound expectation, or is missing. The transaction is
+    /// rolled back and no unit is returned.
+    /// </exception>
     Task<IPlacementUnitOfWork> BeginAsync(CancellationToken cancellationToken = default);
 
     /// <summary>Reads the row for one exact identity, for example to resolve a dependency before a routed read.</summary>
