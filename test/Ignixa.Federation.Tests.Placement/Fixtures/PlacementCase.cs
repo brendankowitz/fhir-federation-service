@@ -141,7 +141,7 @@ internal sealed class PlacementCase
         {
             throw new ArgumentException(
                 $"Case '{id}' pins matches [{string.Join(", ", pinnedMatches)}] and edges [{string.Join(", ", pinnedEdges)}], "
-                + $"but the resolver answers [{string.Join(", ", resolvedMatches)}] and [{string.Join(", ", resolvedEdges)}] over snapshot '{snapshot.Generation}'.",
+                + $"but the resolver answers [{string.Join(", ", resolvedMatches)}] and [{string.Join(", ", resolvedEdges)}].",
                 nameof(expected));
         }
     }

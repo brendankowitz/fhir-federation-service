@@ -17,9 +17,6 @@ internal enum FindingReason
     /// <summary>An expected identity is absent while another identity with the same type and id is present.</summary>
     SameIdConflation,
 
-    /// <summary>A key a move retired is served.</summary>
-    RetiredIdentityLive,
-
     /// <summary>A live identity the predicate does not select appears.</summary>
     UnexpectedMatch,
 
@@ -36,7 +33,7 @@ internal enum FindingReason
 /// </summary>
 /// <param name="Page">The 1-based page, for findings judged per page; null for search and chain rows, tallied over the whole walk.</param>
 /// <param name="Key">The identity observed or missing; null for totals and malformed pages.</param>
-/// <param name="Authoritative">The authoritative identity a copy or retired key stands for, when one does.</param>
+/// <param name="Authoritative">The authoritative identity a copy stands for, when one does.</param>
 /// <param name="Expected">The multiplicity or total the authoritative answer requires.</param>
 /// <param name="Actual">The multiplicity or total observed.</param>
 /// <param name="Detail">Why an artifact is invalid; null otherwise.</param>

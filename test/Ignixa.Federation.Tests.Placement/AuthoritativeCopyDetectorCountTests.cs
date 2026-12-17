@@ -15,7 +15,7 @@ namespace Ignixa.Federation.Tests.Placement;
 /// </summary>
 public sealed class AuthoritativeCopyDetectorCountTests
 {
-    private const string Moved = "offline.count.moved";
+    private const string Owner = "offline.count.owner";
     private const string Collisions = "offline.count.collisions";
     private const string Paged = "offline.count.paged";
 
@@ -27,9 +27,9 @@ public sealed class AuthoritativeCopyDetectorCountTests
             () => Companion(Collisions),
             [Total(CountDeficit, 1, 2, 1)]),
         ["count-only total one over"] = (
-            Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["total"] = 2),
-            () => Companion(Moved),
+            Owner,
+            () => CountOwner.EditPage(1, bundle => bundle["total"] = 2),
+            () => Companion(Owner),
             [Total(CountExcess, 1, 1, 2)]),
         ["count-only total missing"] = (
             Collisions,
@@ -37,19 +37,19 @@ public sealed class AuthoritativeCopyDetectorCountTests
             () => Companion(Collisions),
             [Invalid(1, "The page has no total, but one was requested.")]),
         ["count-only total fractional"] = (
-            Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["total"] = 1.5),
-            () => Companion(Moved),
+            Owner,
+            () => CountOwner.EditPage(1, bundle => bundle["total"] = 1.5),
+            () => Companion(Owner),
             [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only total a string"] = (
-            Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["total"] = "1"),
-            () => Companion(Moved),
+            Owner,
+            () => CountOwner.EditPage(1, bundle => bundle["total"] = "1"),
+            () => Companion(Owner),
             [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only total negative"] = (
-            Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["total"] = -1),
-            () => Companion(Moved),
+            Owner,
+            () => CountOwner.EditPage(1, bundle => bundle["total"] = -1),
+            () => Companion(Owner),
             [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only stray entry"] = (
             Collisions,
@@ -57,19 +57,19 @@ public sealed class AuthoritativeCopyDetectorCountTests
             () => Companion(Collisions),
             [Invalid(1, "The count-only page carries entries.")]),
         ["count-only entry null"] = (
-            Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["entry"] = null),
-            () => Companion(Moved),
+            Owner,
+            () => CountOwner.EditPage(1, bundle => bundle["entry"] = null),
+            () => Companion(Owner),
             [Invalid(1, "The entry element is not an array of objects.")]),
         ["count-only total null"] = (
-            Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["total"] = null),
-            () => Companion(Moved),
+            Owner,
+            () => CountOwner.EditPage(1, bundle => bundle["total"] = null),
+            () => Companion(Owner),
             [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only stray next"] = (
-            Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["link"]!.AsArray().Add(new JsonObject { ["relation"] = "next", ["url"] = PlacementFixtures.GatewayRoot + "/Patient?ct=1" })),
-            () => Companion(Moved),
+            Owner,
+            () => CountOwner.EditPage(1, bundle => bundle["link"]!.AsArray().Add(new JsonObject { ["relation"] = "next", ["url"] = PlacementFixtures.GatewayRoot + "/Patient?ct=1" })),
+            () => Companion(Owner),
             [Invalid(1, "The count-only page has a next link.")]),
         ["count-only second page"] = (
             Collisions,
@@ -77,13 +77,13 @@ public sealed class AuthoritativeCopyDetectorCountTests
             () => Companion(Collisions),
             [Invalid(null, "A count-only answer is 2 pages, not one.")]),
         ["count-only without its companion walk"] = (
-            Moved,
-            () => CountMoved,
+            Owner,
+            () => CountOwner,
             () => null,
             [Invalid(null, "The count requires its companion walk 'placement.search.owner'.")]),
         ["equal total over a substituted owner"] = (
-            Moved,
-            () => CountMoved,
+            Owner,
+            () => CountOwner,
             () => Walk("Patient", [StageOwner]),
             [
                 Row(NonAuthoritativeCopy, "stage:Patient/tok-pat-east", "east:Patient/tok-pat-east", 0, 1),
@@ -119,7 +119,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
 
-    public static TheoryData<string> BaselineCases => [Moved, Collisions, Paged];
+    public static TheoryData<string> BaselineCases => [Owner, Collisions, Paged];
 
     [Theory]
     [MemberData(nameof(BaselineCases))]
@@ -150,23 +150,23 @@ public sealed class AuthoritativeCopyDetectorCountTests
     [Fact]
     public void ExpectationsEmptiedAfterConstruction_StillRequireTheAuthoritativeCopy()
     {
-        PlacementCase moved = PlacementCases.Get(Moved);
+        PlacementCase ownerCount = PlacementCases.Get(Owner);
         PlacementCase owner = PlacementCases.Get("placement.search.owner");
         List<ResourceKey> ownerMatches = [.. owner.Expected.Matches];
-        List<ResourceKey> countMatches = [.. moved.Expected.Matches];
+        List<ResourceKey> countMatches = [.. ownerCount.Expected.Matches];
         var companion = new PlacementCase(owner.Id, owner.Host, owner.Query, owner.Snapshot, new ExpectedAnswer(ownerMatches, []), [], null);
-        var count = new PlacementCase(moved.Id, moved.Host, moved.Query, moved.Snapshot, new ExpectedAnswer(countMatches, []), [], companion);
+        var count = new PlacementCase(ownerCount.Id, ownerCount.Host, ownerCount.Query, ownerCount.Snapshot, new ExpectedAnswer(countMatches, []), [], companion);
 
         ownerMatches.Clear();
         countMatches.Clear();
 
-        AuthoritativeCopyDetector.Judge(count, PlacementFixtures.GatewayRoot, CountMoved, Walk("Patient", [[]]))
+        AuthoritativeCopyDetector.Judge(count, PlacementFixtures.GatewayRoot, CountOwner, Walk("Patient", [[]]))
             .ShouldBe([Row(MissingAuthoritativeCopy, "east:Patient/tok-pat-east", null, 1, 0)]);
     }
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
-        Moved => CountMoved,
+        Owner => CountOwner,
         Collisions => WalkWithTotal("Patient", 2, [[]]),
         Paged => WalkWithTotal("Patient", 2, [EastDup], [WestDup]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
@@ -175,7 +175,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
     /// <summary>The corrected row walk a count-only case is paired with, or null when the case needs none.</summary>
     private static IReadOnlyList<ObservedPage>? Companion(string caseId) => caseId switch
     {
-        Moved => Walk("Patient", [EastOwner]),
+        Owner => Walk("Patient", [EastOwner]),
         Collisions => Walk("Patient", [EastDup], [WestDup]),
         _ => null,
     };

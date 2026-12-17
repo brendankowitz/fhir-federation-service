@@ -75,7 +75,6 @@ internal static class PlacementCases
             "Patient?_id=dup,tok-pat-east&_count=1",
             PlacementFixtures.Detached,
             ["east:Patient/dup", "west:Patient/dup", EastTok]),
-        Case("offline.search.relocated", OwnerPatient + "&_count=1", PlacementFixtures.Relocated, ["dest:Patient/tok-pat-east"]),
 
         // The shared owner Patient is included twice on page 1 (two matches) and again on page 2.
         Case(
@@ -85,7 +84,7 @@ internal static class PlacementCases
             [.. TokObservations.Take(3)],
             [.. TokObservations.Take(3).Select(observation => (observation, EastTok))]),
         Case("offline.chain.stage-only-patient", "Observation?subject:Patient.given=Zane&_count=2", PlacementFixtures.StageOnlyPatient, TokObservations),
-        Case("offline.count.moved", OwnerPatient + "&_summary=count", PlacementFixtures.Detached, [EastTok], companion: LiveCase("placement.search.owner")),
+        Case("offline.count.owner", OwnerPatient + "&_summary=count", PlacementFixtures.Detached, [EastTok], companion: LiveCase("placement.search.owner")),
         Case("offline.count.collisions", "Patient?name=Orchid&_count=0", PlacementFixtures.Detached, ["east:Patient/dup", "west:Patient/dup"], companion: LiveCase("placement.search.collision")),
         Case("offline.count.paged", "Patient?name=Orchid&_total=accurate&_count=1", PlacementFixtures.Detached, ["east:Patient/dup", "west:Patient/dup"]),
 

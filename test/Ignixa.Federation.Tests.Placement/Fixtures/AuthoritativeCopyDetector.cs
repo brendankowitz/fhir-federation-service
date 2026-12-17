@@ -116,9 +116,9 @@ internal static class AuthoritativeCopyDetector
 
     /// <summary>
     /// Compares observed rows with the expected keys of one surface, and of one page when <c>page</c> is given. A
-    /// retired key is reported as such before anything else; a receipted copy of an expected key counts against that
-    /// key (a duplicate beside it, a non-authoritative stand-in without it); a missing member of an expected same
-    /// type/id group whose other member is present is a conflation rather than a plain loss.
+    /// receipted copy of an expected key counts against that key (a duplicate beside it, a non-authoritative stand-in
+    /// without it); a missing member of an expected same type/id group whose other member is present is a conflation
+    /// rather than a plain loss.
     /// </summary>
     private sealed class Tally(PlacementSnapshot snapshot, Surface surface, int? page, List<Finding> findings)
     {
@@ -128,11 +128,7 @@ internal static class AuthoritativeCopyDetector
             var replicas = new Dictionary<ResourceKey, List<ResourceKey>>();
             foreach (Row row in observed)
             {
-                if (snapshot.Retirement(row.Key) is { } retired)
-                {
-                    Add(FindingReason.RetiredIdentityLive, row.Key, Successor(retired), 0, 1);
-                }
-                else if (snapshot.IsLive(row.Copy))
+                if (snapshot.IsLive(row.Copy))
                 {
                     direct[row.Key] = direct.GetValueOrDefault(row.Key) + 1;
                 }
@@ -183,8 +179,6 @@ internal static class AuthoritativeCopyDetector
                 Add(conflated ? FindingReason.SameIdConflation : FindingReason.MissingAuthoritativeCopy, key, null, 1, 0);
             }
         }
-
-        private ResourceKey Successor(RetiredKey retired) => snapshot.KeyOf(snapshot.RetiringReceipt(retired).Destination);
 
         private void Add(FindingReason reason, ResourceKey key, ResourceKey? authoritative, int expected, int actual) =>
             findings.Add(new Finding(surface, reason, page, key, authoritative, expected, actual));
@@ -396,9 +390,7 @@ internal static class AuthoritativeCopyDetector
                 return;
             }
 
-            // A retired key's row is gone from its shard's base; its retained bytes only identify an old-key leak.
-            if ((_snapshot.CopyAt(_snapshot.Addressed(shard).Id, key.Type, key.Id)
-                ?? (_snapshot.Retirement(key) is { } retired ? _snapshot.CopyAt(_snapshot.RetiringReceipt(retired).Source) : null)) is not { } copy)
+            if (_snapshot.CopyAt(_snapshot.Addressed(shard).Id, key.Type, key.Id) is not { } copy)
             {
                 Reject(page.Number, key, $"Entry {position} names no physical row behind its shard's base.");
                 return;

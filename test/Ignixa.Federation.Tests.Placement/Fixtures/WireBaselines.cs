@@ -62,12 +62,6 @@ internal static class WireBaselines
         "s3t9",
         """{"resourceType":"Patient","id":"tok-pat-east","meta":{"versionId":"1","lastUpdated":"2026-12-02T00:00:00.000Z"},"active":true,"name":[{"family":"Quince","given":["Zane"]}]}""");
 
-    /// <summary>The relocated owner on the dest shard.</summary>
-    public static readonly WireEntry DestOwner = new(
-        "https://dest.placement.test/tenant-d/Patient/tok-pat-east",
-        "d4n6",
-        """{"resourceType":"Patient","id":"tok-pat-east","meta":{"versionId":"1","lastUpdated":"2026-12-03T00:00:00.000Z"},"active":true,"name":[{"family":"Quince","given":["Zane"]}]}""");
-
     public static readonly WireEntry EastTok1 = new(
         "https://east.placement.test/tenant-a/Observation/tok-e-1",
         "k7q2",
@@ -118,8 +112,8 @@ internal static class WireBaselines
     /// <summary>Gets <c>offline.search.mixed</c>: the two unrelated <c>dup</c>s and the owner, one per page.</summary>
     public static IReadOnlyList<ObservedPage> SearchMixed => Walk("Patient", [EastDup], [WestDup], [EastOwner]);
 
-    /// <summary>Gets <c>offline.count.moved</c> as a fully literal count-only Bundle: one owner, no entries, no paging.</summary>
-    public static IReadOnlyList<ObservedPage> CountMoved =>
+    /// <summary>Gets <c>offline.count.owner</c> as a fully literal count-only Bundle: one owner, no entries, no paging.</summary>
+    public static IReadOnlyList<ObservedPage> CountOwner =>
     [
         new(200, """
             {"resourceType":"Bundle","type":"searchset","total":1,

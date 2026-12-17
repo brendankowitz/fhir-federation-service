@@ -40,7 +40,7 @@ public sealed class PlacementCasesTests
     [InlineData("placement.include.collision", "Include", "Include", "None", 3, 3)]
     [InlineData("placement.revinclude.owner", "RevInclude", "RevInclude", "None", 1, 1)]
     [InlineData("placement.chain.local", "Chain", "Chain", "None", 2, 4)]
-    [InlineData("offline.count.moved", "Count", "Search", "CountOnly", 20, 1)]
+    [InlineData("offline.count.owner", "Count", "Search", "CountOnly", 20, 1)]
     [InlineData("offline.count.collisions", "Count", "Search", "CountOnly", 0, 2)]
     [InlineData("offline.count.paged", "Count", "Search", "Total", 1, 2)]
     [InlineData("offline.count.include-paged", "Count", "Include", "Total", 1, 2)]
@@ -69,9 +69,9 @@ public sealed class PlacementCasesTests
     [Fact]
     public void CountCases_ArePairedWithTheirRowWalks()
     {
-        PlacementCases.Get("offline.count.moved").Companion!.Id.ShouldBe("placement.search.owner");
+        PlacementCases.Get("offline.count.owner").Companion!.Id.ShouldBe("placement.search.owner");
         PlacementCases.Get("offline.count.collisions").Companion!.Id.ShouldBe("placement.search.collision");
-        PlacementCases.Get("offline.count.moved").Expected.Matches.ShouldBe(PlacementCases.Get("placement.search.owner").Expected.Matches);
+        PlacementCases.Get("offline.count.owner").Expected.Matches.ShouldBe(PlacementCases.Get("placement.search.owner").Expected.Matches);
     }
 
     private static readonly Dictionary<string, (Func<PlacementCase> Build, string Fragment)> Mispaired = new(StringComparer.Ordinal)
@@ -79,8 +79,8 @@ public sealed class PlacementCasesTests
         ["count-only without a companion"] = (
             () => Pair("Patient?_id=tok-pat-east&_summary=count", PlacementFixtures.Detached, "east:Patient/tok-pat-east", null),
             "Count-only case 'paired' has no companion row walk"),
-        ["relocated count over the detached walk"] = (
-            () => Pair("Patient?_id=tok-pat-east&_summary=count", PlacementFixtures.Relocated, "dest:Patient/tok-pat-east", PlacementCases.Get("placement.search.owner")),
+        ["count over another snapshot's walk"] = (
+            () => Pair("Patient?_id=tok-pat-east&_summary=count", PlacementFixtures.StageOnlyPatient, "east:Patient/tok-pat-east", PlacementCases.Get("placement.search.owner")),
             "companion 'placement.search.owner' runs over another snapshot"),
         ["public count over the leak-host walk"] = (
             () => Pair("Patient?_id=tok-pat-east&_summary=count", PlacementFixtures.Detached, "east:Patient/tok-pat-east", PlacementCases.Get("placement.search.leak")),
@@ -89,8 +89,8 @@ public sealed class PlacementCasesTests
             () => Pair("Patient?name=Orchid&_summary=count", PlacementFixtures.Detached, "east:Patient/dup,west:Patient/dup", PlacementCases.Get("placement.search.owner")),
             "companion 'placement.search.owner' selects by another predicate"),
         ["count over a count"] = (
-            () => Pair("Patient?_id=tok-pat-east&_count=0", PlacementFixtures.Detached, "east:Patient/tok-pat-east", PlacementCases.Get("offline.count.moved")),
-            "companion 'offline.count.moved' is not a row walk"),
+            () => Pair("Patient?_id=tok-pat-east&_count=0", PlacementFixtures.Detached, "east:Patient/tok-pat-east", PlacementCases.Get("offline.count.owner")),
+            "companion 'offline.count.owner' is not a row walk"),
         ["row walk with a companion"] = (
             () => Pair("Patient?_id=tok-pat-east&_count=1", PlacementFixtures.Detached, "east:Patient/tok-pat-east", PlacementCases.Get("placement.search.owner")),
             "Case 'paired' is not count-only, so it pairs with no companion"),

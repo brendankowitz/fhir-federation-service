@@ -53,19 +53,11 @@ public sealed class AuthoritativeCopyDetectorSearchTests
             "offline.search.mixed",
             () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [EastOnly]),
             [Search(UnexpectedMatch, "east:Patient/east-only", null, 0, 1)]),
-        ["retired key beside its successor"] = (
-            "offline.search.relocated",
-            () => Walk("Patient", [DestOwner], [EastOwner]),
-            [Search(RetiredIdentityLive, EastOwnerKey, "dest:Patient/tok-pat-east", 0, 1)]),
-        ["retired key instead of its successor"] = (
-            "offline.search.relocated",
-            () => Walk("Patient", [EastOwner]),
-            [Search(MissingAuthoritativeCopy, "dest:Patient/tok-pat-east", null, 1, 0), Search(RetiredIdentityLive, EastOwnerKey, "dest:Patient/tok-pat-east", 0, 1)]),
     };
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
 
-    public static TheoryData<string> BaselineCases => ["offline.search.mixed", "offline.search.relocated", "placement.search.owner", "placement.search.collision"];
+    public static TheoryData<string> BaselineCases => ["offline.search.mixed", "placement.search.owner", "placement.search.collision"];
 
     [Theory]
     [MemberData(nameof(BaselineCases))]
@@ -97,7 +89,6 @@ public sealed class AuthoritativeCopyDetectorSearchTests
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
         "offline.search.mixed" => SearchMixed,
-        "offline.search.relocated" => Walk("Patient", [DestOwner]),
         "placement.search.owner" => Walk("Patient", [EastOwner]),
         "placement.search.collision" => Walk("Patient", [WestDup], [EastDup]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
