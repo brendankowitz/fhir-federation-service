@@ -60,15 +60,7 @@ internal static class PrimarySearchEndpoints
 
         if (settings.WritesEnabled)
         {
-            // A cold host builds no registry until a view is prepared, so check every write-credential pair now, from
-            // configuration alone; no credential is acquired.
-            var shards = new List<ShardOptions>();
-            builder.Configuration.GetSection($"{FederationOptions.SectionName}:Shards").Bind(shards);
-            if (ShardRegistry.ValidateWriteAuth(shards) is { Count: > 0 } errors)
-            {
-                throw new InvalidOperationException(
-                    "The Federation write credentials are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));
-            }
+            ValidateWriteCredentials(builder.Configuration);
         }
 
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);
@@ -110,6 +102,42 @@ internal static class PrimarySearchEndpoints
 
         builder.Services.AddHealthChecks().AddCheck<PrimarySearchState>(PrimarySearchState.HealthCheckName, tags: ["ready"]);
         return builder;
+    }
+
+    /// <summary>
+    /// Checks every configured write credential at startup, from configuration alone and without acquiring one: a cold host
+    /// builds no registry until a view is prepared. The raw shape comes first, because binding silently drops a
+    /// <c>WriteAuth</c> that is a scalar, an explicit JSON <c>null</c> or an empty object, which would leave the shard looking
+    /// as if it had none; then each bound pair is checked as the registry checks it.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A write credential is malformed or names the read principal; the message carries configuration paths only.</exception>
+    private static void ValidateWriteCredentials(ConfigurationManager configuration)
+    {
+        const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
+        var errors = new List<string>();
+        foreach (IConfigurationSection row in configuration.GetSection(ShardsPath).GetChildren())
+        {
+            // Presence among the row's children: a null or empty object neither exists nor has a value, but was written.
+            IConfigurationSection? writeAuth = row.GetChildren()
+                .FirstOrDefault(child => string.Equals(child.Key, nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase));
+            if (writeAuth is not null && (!string.IsNullOrEmpty(writeAuth.Value) || !writeAuth.GetChildren().Any()))
+            {
+                errors.Add($"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}: must be an object holding the write credential's settings.");
+            }
+        }
+
+        if (errors.Count == 0)
+        {
+            var shards = new List<ShardOptions>();
+            configuration.GetSection(ShardsPath).Bind(shards);
+            errors.AddRange(ShardRegistry.ValidateWriteAuth(shards));
+        }
+
+        if (errors.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "The Federation write credentials are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));
+        }
     }
 
     /// <summary>Starts the single search budget after routing but before the explicit authentication middleware.</summary>

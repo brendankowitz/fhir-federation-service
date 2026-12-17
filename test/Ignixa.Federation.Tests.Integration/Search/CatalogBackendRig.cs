@@ -63,6 +63,12 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
 
     public SyntheticCredentials Credentials { get; } = new();
 
+    /// <summary>
+    /// Gets or sets a last edit of the <c>Federation</c> JSON before it is written to <c>appsettings.json</c>, for shapes a
+    /// key/value setting cannot express: an explicit <see langword="null"/>, an empty object, or a scalar where an object belongs.
+    /// </summary>
+    public Action<JsonObject>? EditSettingsFile { get; set; }
+
     /// <summary>Gets the write identities configured on the owners; none may ever be acquired while writes cannot dispatch.</summary>
     public IReadOnlySet<ShardAuth> WriteIdentities =>
         ShardRegistry.Create(
@@ -244,6 +250,7 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
             setup.Settings.Remove(key);
         }
 
+        EditSettingsFile?.Invoke(root);
         File.WriteAllText(Path.Combine(_contentRoot.FullName, "appsettings.json"), root.ToJsonString());
         setup.Settings[WebHostDefaults.ContentRootKey] = _contentRoot.FullName;
         setup.Settings["hostBuilder:reloadConfigOnChange"] = "false";

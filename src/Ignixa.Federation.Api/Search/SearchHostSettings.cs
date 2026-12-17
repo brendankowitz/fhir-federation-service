@@ -18,7 +18,10 @@ internal sealed class SearchHostSettings
     public const string SectionName = "Federation:Host";
 
     /// <summary>The switch that admits owner-qualified writes; off unless set to <c>true</c>.</summary>
-    public const string WritesEnabledPath = "Federation:Writes:Enabled";
+    public const string WritesEnabledPath = $"{WritesPath}:{WritesEnabledKey}";
+
+    private const string WritesPath = "Federation:Writes";
+    private const string WritesEnabledKey = "Enabled";
 
     private const int MaxPublicBaseLength = 2048;
 
@@ -65,23 +68,34 @@ internal sealed class SearchHostSettings
     public bool WritesEnabled { get; }
 
     /// <summary>
-    /// Reads <see cref="WritesEnabledPath"/> strictly: absent is off; otherwise it must be one scalar that
+    /// Reads <see cref="WritesEnabledPath"/> strictly: only omitting it means off; otherwise it must be one scalar that
     /// <see cref="bool.TryParse(string, out bool)"/> accepts, <c>true</c> or <c>false</c> in any case with surrounding
-    /// whitespace ignored. Anything else, including an empty value or a section with children, fails rather than reading as off.
+    /// whitespace ignored. Anything else, including an empty value, an explicit JSON <c>null</c>, an empty object or a section
+    /// with children, fails rather than reading as off.
     /// </summary>
+    /// <remarks>
+    /// Presence is decided among the parent's children: a JSON <c>null</c> or <c>{}</c> is a key with neither a value nor
+    /// children, which <c>Exists()</c> would report as absent.
+    /// </remarks>
     /// <param name="configuration">The application configuration.</param>
     /// <returns>Whether writes are enabled.</returns>
     /// <exception cref="InvalidOperationException">The switch is present but not a boolean scalar; the message names the key only.</exception>
     public static bool ReadWritesEnabled(IConfiguration configuration)
     {
-        IConfigurationSection setting = configuration.GetSection(WritesEnabledPath);
+        IConfigurationSection? setting = configuration.GetSection(WritesPath).GetChildren()
+            .FirstOrDefault(child => string.Equals(child.Key, WritesEnabledKey, StringComparison.OrdinalIgnoreCase));
+        if (setting is null)
+        {
+            return false;
+        }
+
         if (setting.GetChildren().Any())
         {
             throw new InvalidOperationException($"{WritesEnabledPath} must be true or false, not a section.");
         }
 
         string? value = setting.Value;
-        return value is null ? false
+        return value is null ? throw new InvalidOperationException($"{WritesEnabledPath} must be true or false, not null or an empty object.")
             : bool.TryParse(value, out bool enabled) ? enabled
             : throw new InvalidOperationException($"{WritesEnabledPath} must be true or false.");
     }

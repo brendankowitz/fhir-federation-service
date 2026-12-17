@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Json.Nodes;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -125,6 +126,117 @@ public sealed class WritesDisabledReleaseCheckTests
         });
 
         failure.Message.ShouldContain("Federation:Writes:Enabled");
+    }
+
+    public static TheoryData<string, string> MalformedWriteAuth => new()
+    {
+        { "a scalar", "\"typo\"" },
+        { "an empty string", "\"\"" },
+        { "an explicit null", "null" },
+        { "an empty object", "{}" },
+        { "an object without Type", """{"Resource":"https://fhir.example","ClientId":"writer"}""" },
+    };
+
+    /// <summary>
+    /// With writes enabled, a <c>WriteAuth</c> that is present must be a complete object. Binding would silently drop a scalar,
+    /// a null or an empty object and leave the shard without a write credential, so the raw shape is checked first, on a cold
+    /// host started from a real settings file.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(MalformedWriteAuth))]
+    public async Task ColdStartupWithWritesEnabled_RefusesAMalformedWriteAuthInTheSettingsFile(string because, string json)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root => Shard(root, 0)["WriteAuth"] = JsonNode.Parse(json);
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
+            () =>
+            {
+                using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
+            },
+            because);
+
+        failure.Message.ShouldContain("Federation:Shards:0:WriteAuth", Case.Sensitive, because);
+    }
+
+    [Fact]
+    public async Task ColdStartupWithWritesDisabled_IgnoresAMalformedWriteAuthInTheSettingsFile()
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root => Shard(root, 0)["WriteAuth"] = "typo";
+
+        using SearchHost host = rig.Start();
+        await host.WaitForReadinessAsync();
+    }
+
+    public static TheoryData<string, string, bool> PresentButEmptySwitch => new()
+    {
+        { "an explicit null", "null", true },
+        { "an empty object", "{}", true },
+        { "an explicit null", "null", false },
+        { "an empty object", "{}", false },
+    };
+
+    /// <summary>
+    /// Only omitting <c>Federation:Writes:Enabled</c> means off. A JSON <see langword="null"/> or empty object has no value
+    /// and no children, but it is present, and is refused whether or not the host is a configured read host.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(PresentButEmptySwitch))]
+    public async Task ASwitchThatIsPresentButEmptyInTheSettingsFile_FailsStartup(string because, string json, bool readHost)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root =>
+        {
+            if (!readHost)
+            {
+                Unconfigure(root);
+            }
+
+            root["Federation"]!["Writes"] = new JsonObject { ["Enabled"] = JsonNode.Parse(json) };
+        };
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
+            () =>
+            {
+                using SearchHost host = rig.Start();
+            },
+            $"{because}, read host: {readHost}");
+
+        failure.Message.ShouldContain("Federation:Writes:Enabled", Case.Sensitive);
+    }
+
+    /// <summary>The controls: with <c>Enabled</c> omitted, both file-backed hosts start.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASwitchOmittedFromTheSettingsFile_IsOff(bool readHost)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root =>
+        {
+            if (!readHost)
+            {
+                Unconfigure(root);
+            }
+
+            root["Federation"]!["Writes"] = new JsonObject();
+        };
+
+        using SearchHost host = rig.Start();
+        using HttpResponseMessage live = await host.Client.GetAsync(new Uri("/health/live", UriKind.Relative), TestContext.Current.CancellationToken);
+        live.StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
+    private static JsonObject Shard(JsonObject root, int index) => (JsonObject)root["Federation"]!["Shards"]![index.ToString(System.Globalization.CultureInfo.InvariantCulture)]!;
+
+    // Leaves a host with no Federation:Host, no backend and no shards: not a read host.
+    private static void Unconfigure(JsonObject root)
+    {
+        var federation = (JsonObject)root["Federation"]!;
+        federation.Remove("Host");
+        federation.Remove("Backend");
+        federation.Remove("Shards");
     }
 
     /// <summary>Sends one admitted write of each kind; enabled, each is refused before dispatch, disabled each is the v1 405.</summary>
