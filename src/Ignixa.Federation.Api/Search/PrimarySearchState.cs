@@ -45,10 +45,13 @@ internal sealed class PrimarySearchState : IHealthCheck, IFederationCapabilityPu
         _services = services;
         _specification = services.GetRequiredService<IFederationSearchSpecification>();
         _settings = settings;
+        // With writes off, write-only settings must not reach the binder: a malformed WriteAuth field (an object, an array)
+        // would otherwise make it drop the whole shard and keep the read view from installing. Writes off is v1. With writes
+        // on, startup has already refused every malformed WriteAuth shape.
         _federation = [.. services.GetRequiredService<IConfiguration>()
             .GetSection(FederationOptions.SectionName)
             .AsEnumerable(makePathsRelative: true)
-            .Where(entry => entry.Value is not null)];
+            .Where(entry => entry.Value is not null && (settings.WritesEnabled || !IsShardWriteAuth(entry.Key)))];
     }
 
     /// <summary>
@@ -94,6 +97,15 @@ internal sealed class PrimarySearchState : IHealthCheck, IFederationCapabilityPu
         byte[] statement = MetadataEndpoints.WriteStatement(
             _settings.PublicBase, publishedAt, capabilities.Resources, search.Reads, search.ExecutesReverseIncludes, _specification);
         return new Ready(search, statement, isCurrent);
+    }
+
+    // Shards:{key}:WriteAuth and everything under it, matched case-insensitively as configuration keys are.
+    private static bool IsShardWriteAuth(string relativeKey)
+    {
+        string[] segments = relativeKey.Split(ConfigurationPath.KeyDelimiter, 4);
+        return segments.Length >= 3
+            && string.Equals(segments[0], nameof(FederationOptions.Shards), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(segments[2], nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Swaps in a bundle prepared by this state, without building, blocking or checking evidence.</summary>

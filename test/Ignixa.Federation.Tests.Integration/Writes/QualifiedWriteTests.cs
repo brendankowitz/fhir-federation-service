@@ -247,6 +247,38 @@ public sealed class QualifiedWriteTests
         result.StatusCode.ShouldBe(HttpStatusCode.UnsupportedMediaType);
     }
 
+    /// <summary>
+    /// A charset parameter is compared after RFC 9110 quoted-string unescaping (section 5.6.4): the quotes and any backslash
+    /// escapes are removed, and the value is compared ignoring case, so quoted and unquoted UTF-8 are the same parameter.
+    /// </summary>
+    [Theory]
+    [InlineData("application/fhir+json", HttpStatusCode.ServiceUnavailable)]
+    [InlineData("application/fhir+json; charset=utf-8", HttpStatusCode.ServiceUnavailable)]
+    [InlineData("application/fhir+json; charset=UTF-8", HttpStatusCode.ServiceUnavailable)]
+    [InlineData("application/fhir+json; charset=\"utf-8\"", HttpStatusCode.ServiceUnavailable)]
+    [InlineData("application/fhir+json;charset=\"UTF-8\"", HttpStatusCode.ServiceUnavailable)]
+    [InlineData("application/fhir+json; charset=\"utf\\-8\"", HttpStatusCode.ServiceUnavailable)]
+    [InlineData("application/fhir+json; charset=\"latin1\"", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("application/fhir+json; charset=\"utf-16\"", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("application/fhir+json; charset=\"utf-8 \"", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("application/fhir+json; charset=\"utf-8\"; fhirVersion=4.0", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("application/fhir+json; charset=\"\"", HttpStatusCode.UnsupportedMediaType)]
+    public async Task TheCharsetParameter_IsComparedAfterUnquoting(string contentType, HttpStatusCode status)
+    {
+        using SearchHost host = SearchHost.Start(setup => Configure(setup));
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/shards/{East}/Patient")
+        {
+            Content = new ByteArrayContent(Encoding.UTF8.GetBytes(PatientBody)),
+        };
+        request.Content.Headers.TryAddWithoutValidation("Content-Type", contentType).ShouldBeTrue();
+        request.Headers.TryAddWithoutValidation("Idempotency-Key", Key);
+
+        SearchResult result = await host.SendAsync(request, Writer(host));
+
+        result.StatusCode.ShouldBe(status, contentType);
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task AnOversizedBody_IsTooLarge()
     {
@@ -291,6 +323,9 @@ public sealed class QualifiedWriteTests
         { "a WriteAuth of an unknown type", ["Federation:Shards:0:WriteAuth:Type=Bogus", "Federation:Shards:0:WriteAuth:Resource=https://fhir.example"] },
         { "an incomplete WriteAuth", ["Federation:Shards:1:WriteAuth:Type=ClientCredentials"] },
         { "a WriteAuth naming the read principal", ["Federation:Shards:0:WriteAuth:Type=ManagedIdentity", "Federation:Shards:0:WriteAuth:Resource=https://other.example"] },
+        { "an object-shaped WriteAuth field", ["Federation:Shards:0:WriteAuth:Type=ManagedIdentity", "Federation:Shards:0:WriteAuth:ClientId:Value=writer"] },
+        { "an array-shaped WriteAuth field", ["Federation:Shards:1:WriteAuth:Type:0=ManagedIdentity", "Federation:Shards:1:WriteAuth:Resource:1=x"] },
+        { "a WriteAuth with nested sections", ["Federation:Shards:0:WriteAuth:ClientId:a:b=c", "Federation:Shards:1:WriteAuth:TenantId:x=y"] },
     };
 
     /// <summary>

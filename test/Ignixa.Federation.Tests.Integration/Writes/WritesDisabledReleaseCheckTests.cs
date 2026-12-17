@@ -192,6 +192,45 @@ public sealed class WritesDisabledReleaseCheckTests
         failure.Message.ShouldContain("Federation:Shards:0:WriteAuth:ClientId", Case.Sensitive, because);
     }
 
+    public static TheoryData<string, string, string> MalformedWriteAuthFieldShapes => new()
+    {
+        { "an object ClientId", "ClientId", """{"Value":"writer"}""" },
+        { "an array ClientId", "ClientId", """["writer"]""" },
+        { "a null ClientId", "ClientId", "null" },
+        { "an object Type", "Type", """{"Value":"ManagedIdentity"}""" },
+        { "an array Resource", "Resource", """["https://fhir.example","https://other.example"]""" },
+        { "a nested object TenantId", "TenantId", """{"a":{"b":"c"}}""" },
+    };
+
+    /// <summary>
+    /// Writes off is v1: no <c>WriteAuth</c> shape, however malformed its fields, may reach the binder that builds the read
+    /// view. The catalog host admits from the owners, becomes ready and searches, and its registry has the version of the
+    /// configuration with no <c>WriteAuth</c> at all (readiness itself proves the view's configured registry matched it).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(MalformedWriteAuthFieldShapes))]
+    public async Task WithWritesDisabled_AnyWriteAuthFieldShapeInTheSettingsFile_LeavesTheReadPathReady(string because, string field, string json)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.Owners.Override = (server, request) => request.Target != SearchTarget
+            ? null
+            : ScriptedResponse.Json(Searchsets.Page(
+                server.BaseUrl + request.Target["/fhir".Length..], null, null, Searchsets.Entry(Searchsets.Patient("dup"))));
+        rig.EditSettingsFile = root =>
+        {
+            for (int shard = 0; shard < 2; shard++)
+            {
+                ((JsonObject)Shard(root, shard)["WriteAuth"]!)[field] = JsonNode.Parse(json);
+            }
+        };
+
+        using SearchHost host = await rig.StartAdmittedAsync();
+
+        (await host.GetAsync(Search, host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, because);
+        (await host.GetAsync(Read, host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, because);
+        host.Services.GetRequiredService<ShardRegistry>().Version.ShouldBe(rig.Registry.Version, because);
+    }
+
     [Fact]
     public async Task ColdStartupWithWritesDisabled_IgnoresAMalformedWriteAuthInTheSettingsFile()
     {

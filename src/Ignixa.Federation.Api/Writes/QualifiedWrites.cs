@@ -219,11 +219,14 @@ internal sealed class QualifiedWrites
         }
     }
 
+    // The only parameter allowed is charset=utf-8, compared after RFC 9110 quoted-string unescaping (section 5.6.4), so
+    // charset="utf-8" and charset=utf-8 are the same; GetUnescapedValue removes the quotes and backslash escapes.
     private static bool IsFhirJson(string? contentType) =>
         MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? media)
         && media.MediaType.Equals(FhirJson, StringComparison.OrdinalIgnoreCase)
         && media.Parameters.All(p =>
-            p.Name.Equals("charset", StringComparison.OrdinalIgnoreCase) && p.Value.Equals("utf-8", StringComparison.OrdinalIgnoreCase));
+            p.Name.Equals("charset", StringComparison.OrdinalIgnoreCase)
+            && p.GetUnescapedValue().Equals("utf-8", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Reads at most one byte past the limit, so an unannounced oversized body is refused without buffering it.</summary>
     /// <returns>The body, or <see langword="null"/> when it exceeds the limit.</returns>
