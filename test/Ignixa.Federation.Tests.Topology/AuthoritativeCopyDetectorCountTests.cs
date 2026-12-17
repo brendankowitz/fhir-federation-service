@@ -56,6 +56,16 @@ public sealed class AuthoritativeCopyDetectorCountTests
             () => WalkWithTotal("Patient", 2, [EastDup]),
             () => Companion(Collisions),
             [Invalid(1, "The count-only page carries entries.")]),
+        ["count-only entry null"] = (
+            Moved,
+            () => CountMoved.EditPage(1, bundle => bundle["entry"] = null),
+            () => Companion(Moved),
+            [Invalid(1, "The entry element is not an array of objects.")]),
+        ["count-only total null"] = (
+            Moved,
+            () => CountMoved.EditPage(1, bundle => bundle["total"] = null),
+            () => Companion(Moved),
+            [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only stray next"] = (
             Moved,
             () => CountMoved.EditPage(1, bundle => bundle["link"]!.AsArray().Add(new JsonObject { ["relation"] = "next", ["url"] = TopologyFixtures.GatewayRoot + "/Patient?ct=1" })),

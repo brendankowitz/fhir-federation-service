@@ -379,8 +379,8 @@ internal static class ResourceMarker
             (body["name"] as JsonArray ?? []).OfType<JsonObject>().Select(name => Text(name["family"]) + "," + string.Join(",", Strings(name["given"])))),
         "Observation" => "Observation " + string.Join(
             ",",
-            (body["code"]?["coding"] as JsonArray ?? []).OfType<JsonObject>().Select(coding => Text(coding["code"])))
-            + " -> " + Text(body["subject"]?["reference"]),
+            ((body["code"] as JsonObject)?["coding"] as JsonArray ?? []).OfType<JsonObject>().Select(coding => Text(coding["code"])))
+            + " -> " + Text((body["subject"] as JsonObject)?["reference"]),
         _ => throw new ArgumentException("Only Patient and Observation bodies carry a marker.", nameof(body)),
     };
 

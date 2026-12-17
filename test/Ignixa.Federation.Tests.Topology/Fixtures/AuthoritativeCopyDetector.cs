@@ -281,8 +281,9 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, "The page repeats an earlier next link.");
             }
 
+            // A present key (null included) must have the shape its role needs; only an absent key is absence.
             int? total = null;
-            if (bundle["total"] is { } reported)
+            if (bundle.TryGetPropertyValue("total", out JsonNode? reported))
             {
                 if (@case.CountForm == CountForm.None)
                 {
@@ -302,15 +303,15 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, "The page has no total, but one was requested.");
             }
 
-            JsonNode? entries = bundle["entry"];
-            if (@case.CountForm == CountForm.CountOnly && entries is not null)
-            {
-                return Reject(number, null, "The count-only page carries entries.");
-            }
-
-            if (entries is not null && (entries is not JsonArray array || array.Any(entry => entry is not JsonObject)))
+            bool hasEntries = bundle.TryGetPropertyValue("entry", out JsonNode? entries);
+            if (hasEntries && (entries is not JsonArray array || array.Any(entry => entry is not JsonObject)))
             {
                 return Reject(number, null, "The entry element is not an array of objects.");
+            }
+
+            if (@case.CountForm == CountForm.CountOnly && hasEntries)
+            {
+                return Reject(number, null, "The count-only page carries entries.");
             }
 
             var page = new Page(number, total, [], []);
@@ -343,7 +344,13 @@ internal static class AuthoritativeCopyDetector
 
         private void Admit(Page page, int position, JsonObject entry)
         {
-            string? mode = Text(entry["search"]?["mode"]);
+            if (entry.TryGetPropertyValue("search", out JsonNode? search) && search is not JsonObject)
+            {
+                Reject(page.Number, null, $"Entry {position} search is not an object.");
+                return;
+            }
+
+            string? mode = Text(search?["mode"]);
             if (mode is not ("match" or "include"))
             {
                 Reject(page.Number, null, $"Entry {position} has search mode '{mode ?? "(none)"}', not match or include.");
@@ -379,9 +386,16 @@ internal static class AuthoritativeCopyDetector
                 return;
             }
 
+            if (resource.TryGetPropertyValue("meta", out JsonNode? metaNode) && metaNode is not JsonObject)
+            {
+                Reject(page.Number, key, $"Entry {position} resource meta is not an object.");
+                return;
+            }
+
+            JsonObject? meta = metaNode as JsonObject;
             string? drift =
-                Text(resource["meta"]?["versionId"]) != copy.VersionId ? "versionId"
-                : !(DateTimeOffset.TryParse(Text(resource["meta"]?["lastUpdated"]), CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset instant) && instant == copy.LastUpdated) ? "lastUpdated"
+                Text(meta?["versionId"]) != copy.VersionId ? "versionId"
+                : !(DateTimeOffset.TryParse(Text(meta?["lastUpdated"]), CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset instant) && instant == copy.LastUpdated) ? "lastUpdated"
                 : ResourceMarker.Of(resource) != _snapshot.Marker(copy) ? "marker"
                 : null;
             if (drift is not null)
@@ -410,11 +424,12 @@ internal static class AuthoritativeCopyDetector
             return null;
         }
 
+        // Duplicate keys are refused at parse, at any depth: JsonObject would otherwise throw on first access.
         private static JsonObject? Parse(string body)
         {
             try
             {
-                return JsonNode.Parse(body) as JsonObject;
+                return JsonNode.Parse(body, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false }) as JsonObject;
             }
             catch (JsonException)
             {

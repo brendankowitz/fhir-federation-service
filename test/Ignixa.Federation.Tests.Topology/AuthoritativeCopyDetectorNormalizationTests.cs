@@ -38,6 +38,18 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["missing next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().RemoveAt(1)), [Invalid(1, null, "The page has no next link, but another page follows.")]),
         ["cycle"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1"), [Invalid(2, null, "The page repeats an earlier next link.")]),
         ["entry object"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"] = new JsonObject()), [Invalid(1, null, "The entry element is not an array of objects.")]),
+        ["entry null"] = (() => SearchMixed.EditPage(3, bundle => bundle["entry"] = null), [Invalid(3, null, "The entry element is not an array of objects.")]),
+        ["total null on a walk that requested none"] = (() => SearchMixed.EditPage(1, bundle => bundle["total"] = null), [Invalid(1, null, "The page carries a total, but none was requested.")]),
+        ["search a scalar"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"] = "match"), [Invalid(1, null, "Entry 1 search is not an object.")]),
+        ["meta a scalar"] = (
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"] = "1")]),
+            [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 resource meta is not an object.")]),
+        ["duplicate bundle key"] = (
+            () => [SearchMixed[0] with { Body = SearchMixed[0].Body.Replace("\"type\":\"searchset\"", "\"type\":\"searchset\",\"type\":\"searchset\"", StringComparison.Ordinal) }, .. SearchMixed.Skip(1)],
+            [Invalid(1, null, "The page body is not a JSON object.")]),
+        ["duplicate resource key"] = (
+            () => [.. SearchMixed.Take(2), SearchMixed[2] with { Body = SearchMixed[2].Body.Replace("\"active\":true", "\"active\":true,\"active\":true", StringComparison.Ordinal) }],
+            [Invalid(3, null, "The page body is not a JSON object.")]),
         ["outcome entry"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"]!["mode"] = "outcome"), [Invalid(1, null, "Entry 1 has search mode 'outcome', not match or include.")]),
         ["no mode"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!.AsObject().Remove("search")), [Invalid(1, null, "Entry 1 has search mode '(none)', not match or include.")]),
         ["relative fullUrl"] = (() => Walk("Patient", [EastDup with { FullUrl = "Patient/dup" }], [WestDup], [EastOwner]), [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
@@ -111,7 +123,21 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     {
         IReadOnlyList<ObservedPage> walk = SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1");
 
-        Judge(walk).ShouldAllBe(finding => !finding.Detail!.Contains("ct=", StringComparison.Ordinal) && !finding.Detail.Contains("Orchid", StringComparison.Ordinal));
+        IReadOnlyList<Finding> findings = Judge(walk);
+
+        findings.ShouldNotBeEmpty();
+        findings.ShouldAllBe(finding => !finding.Detail!.Contains("ct=", StringComparison.Ordinal) && !finding.Detail.Contains("Orchid", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("code")]
+    [InlineData("subject")]
+    public void ObservationMarkerElementAsAScalar_IsAMarkerDrift(string element)
+    {
+        IReadOnlyList<ObservedPage> walk = Walk("Observation", [EastTok1.Edit(resource => resource[element] = "tok-amber"), EastTok2], [EastTok3, EastTok4]);
+
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get("topology.chain.local"), Root, walk).ShouldBe(
+            [new Finding(Surface.Chain, FindingReason.InvalidArtifact, 1, ResourceKey.Parse("east:Observation/tok-e-1"), null, 0, 0, "Entry 1 marker differs from its physical row.")]);
     }
 
     private static IReadOnlyList<Finding> Judge(IReadOnlyList<ObservedPage> walk) =>
