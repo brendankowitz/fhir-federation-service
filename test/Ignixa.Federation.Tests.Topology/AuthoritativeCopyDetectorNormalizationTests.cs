@@ -1,0 +1,130 @@
+using System.Text.Json.Nodes;
+using Ignixa.Federation.Tests.Topology.Fixtures;
+using Shouldly;
+using static Ignixa.Federation.Tests.Topology.Fixtures.WireBaselines;
+
+namespace Ignixa.Federation.Tests.Topology;
+
+/// <summary>
+/// The detector refuses malformed or incomplete walks as <see cref="FindingReason.InvalidArtifact"/> before any
+/// comparison. Each row mutates the <c>offline.search.mixed</c> baseline once; the untouched baseline is the twin.
+/// </summary>
+public sealed class AuthoritativeCopyDetectorNormalizationTests
+{
+    private const string Root = TopologyFixtures.GatewayRoot;
+
+    private static readonly Dictionary<string, (Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
+    {
+        ["no page"] = (() => [], [Invalid(null, null, "No page was observed.")]),
+        ["status 503"] = (() => [.. SearchMixed.Select((page, index) => index == 1 ? page with { Status = 503 } : page)], [Invalid(2, null, "The page has status 503, not 200.")]),
+        ["not json"] = (() => [new ObservedPage(200, "<html>oops</html>"), .. SearchMixed.Skip(1)], [Invalid(1, null, "The page body is not a JSON object.")]),
+        ["not a searchset"] = (() => SearchMixed.EditPage(1, bundle => bundle["type"] = "batch-response"), [Invalid(1, null, "The page is not a searchset Bundle.")]),
+        ["previous relation"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("previous", Root + "/Patient?ct=0"))), [Invalid(1, null, "A link relation is neither self nor next.")]),
+        ["upper-case next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["relation"] = "NEXT"), [Invalid(1, null, "A link relation is neither self nor next.")]),
+        ["two next links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("next", Root + "/Patient?ct=9"))), [Invalid(1, null, "The page 1 has 2 next links.")]),
+        ["foreign next"] = (
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = "https://east.topology.test/tenant-a/Patient?ct=1"),
+            [Invalid(1, null, "The page 1 has a next link that is not an absolute url under the shard base it was fetched from.")]),
+        ["next for another type"] = (
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Observation?ct=1"),
+            [Invalid(1, null, "The next link is not an opaque continuation of the gateway search for Patient.")]),
+        ["next with an empty token"] = (
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct="),
+            [Invalid(1, null, "The next link is not an opaque continuation of the gateway search for Patient.")]),
+        ["next with a second parameter"] = (
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1&_count=1"),
+            [Invalid(1, null, "The next link is not an opaque continuation of the gateway search for Patient.")]),
+        ["truncated"] = (() => [.. SearchMixed.Take(2)], [Invalid(2, null, "The last observed page has a next link, so the walk is truncated.")]),
+        ["missing next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().RemoveAt(1)), [Invalid(1, null, "The page has no next link, but another page follows.")]),
+        ["cycle"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1"), [Invalid(2, null, "The page repeats an earlier next link.")]),
+        ["entry object"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"] = new JsonObject()), [Invalid(1, null, "The entry element is not an array of objects.")]),
+        ["outcome entry"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["search"]!["mode"] = "outcome"), [Invalid(1, null, "Entry 1 has search mode 'outcome', not match or include.")]),
+        ["no mode"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!.AsObject().Remove("search")), [Invalid(1, null, "Entry 1 has search mode '(none)', not match or include.")]),
+        ["relative fullUrl"] = (() => Walk("Patient", [EastDup with { FullUrl = "Patient/dup" }], [WestDup], [EastOwner]), [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
+        ["unknown base"] = (
+            () => Walk("Patient", [EastDup with { FullUrl = "https://north.topology.test/tenant-a/Patient/dup" }], [WestDup], [EastOwner]),
+            [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
+        ["fullUrl with a query"] = (
+            () => Walk("Patient", [EastDup with { FullUrl = "https://east.topology.test/tenant-a/Patient/dup?x=1" }], [WestDup], [EastOwner]),
+            [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
+        ["body of another resource"] = (
+            () => Walk("Patient", [EastDup.WithResourceOf(EastOwner)], [WestDup], [EastOwner]),
+            [Invalid(1, "east:Patient/dup", "Entry 1 resource is not the one its fullUrl names.")]),
+        ["wrong alias"] = (
+            () => Walk("Patient", [EastDup with { Alias = "p5w8" }], [WestDup], [EastOwner]),
+            [Invalid(1, "east:Patient/dup", "Entry 1 does not carry exactly one source-shard extension with its shard's alias.")]),
+        ["two source-shard extensions"] = (
+            () => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!["extension"]!.AsArray().Add(new JsonObject { ["url"] = WireEntry.SourceShardUrl, ["valueString"] = "k7q2" })),
+            [Invalid(1, "east:Patient/dup", "Entry 1 does not carry exactly one source-shard extension with its shard's alias.")]),
+        ["no physical row"] = (
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [Ghost()]),
+            [Invalid(4, "east:Patient/ghost", "Entry 1 names no physical row behind its shard's base.")]),
+        ["changed copied version"] = (
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [StageOwner.WithVersion("2")]),
+            [Invalid(4, "stage:Patient/tok-pat-east", "Entry 1 versionId differs from its physical row.")]),
+        ["changed owner version"] = (
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.WithVersion("2")]),
+            [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 versionId differs from its physical row.")]),
+        ["copy's instant on the owner"] = (
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = "2026-12-02T00:00:00.000Z")]),
+            [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]),
+        ["unreadable instant"] = (
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = "yesterday")]),
+            [Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]),
+        ["swapped dup bodies"] = (
+            () => Walk("Patient", [EastDup.WithResourceOf(WestDup)], [WestDup.WithResourceOf(EastDup)], [EastOwner]),
+            [Invalid(1, "east:Patient/dup", "Entry 1 marker differs from its physical row."), Invalid(2, "west:Patient/dup", "Entry 1 marker differs from its physical row.")]),
+        ["short of the page size"] = (() => Walk("Patient", [], [EastDup], [WestDup, EastOwner]), [Invalid(1, null, "The page has 0 matches, not the page size 1."), Invalid(3, null, "The last page has 2 matches, more than the page size 1.")]),
+        ["over the page size"] = (() => Walk("Patient", [EastDup, WestDup], [EastOwner]), [Invalid(1, null, "The page has 2 matches, not the page size 1.")]),
+    };
+
+    public static TheoryData<string> MutationNames => [.. Mutations.Keys];
+
+    [Fact]
+    public void Baseline_HasNoFindings() =>
+        Judge(SearchMixed).ShouldBeEmpty();
+
+    [Fact]
+    public void EmptyTerminalPage_IsAccepted() =>
+        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner], [])).ShouldBeEmpty();
+
+    [Theory]
+    [MemberData(nameof(MutationNames))]
+    public void Mutation_IsAnInvalidArtifactAndNothingElse(string mutation)
+    {
+        (Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
+
+        Judge(walk()).ShouldBe(findings);
+    }
+
+    [Fact]
+    public void InvalidArtifact_HidesEveryOtherFinding()
+    {
+        // The owner is missing, which a comparison would report; the malformed later page must suppress it.
+        IReadOnlyList<ObservedPage> walk = Walk("Patient", [EastDup], [WestDup], [EastDup.WithVersion("7")]);
+
+        Judge(walk).ShouldBe([Invalid(3, "east:Patient/dup", "Entry 1 versionId differs from its physical row.")]);
+    }
+
+    [Fact]
+    public void Details_NameNoContinuationTokenOrBody()
+    {
+        IReadOnlyList<ObservedPage> walk = SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1");
+
+        Judge(walk).ShouldAllBe(finding => !finding.Detail!.Contains("ct=", StringComparison.Ordinal) && !finding.Detail.Contains("Orchid", StringComparison.Ordinal));
+    }
+
+    private static IReadOnlyList<Finding> Judge(IReadOnlyList<ObservedPage> walk) =>
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get("offline.search.mixed"), Root, walk);
+
+    private static Finding Invalid(int? page, string? key, string detail) =>
+        new(Surface.Search, FindingReason.InvalidArtifact, page, key is null ? null : ResourceKey.Parse(key), null, 0, 0, detail);
+
+    private static JsonObject Link(string relation, string url) => new() { ["relation"] = relation, ["url"] = url };
+
+    private static WireEntry Ghost() =>
+        new(
+            "https://east.topology.test/tenant-a/Patient/ghost",
+            "k7q2",
+            """{"resourceType":"Patient","id":"ghost","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"name":[{"family":"Orchid","given":["Eli"]}]}""");
+}

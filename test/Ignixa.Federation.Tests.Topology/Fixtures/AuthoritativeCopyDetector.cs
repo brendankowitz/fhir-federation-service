@@ -1,0 +1,232 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Ignixa.Federation.Tests.Integration.Oracle;
+
+namespace Ignixa.Federation.Tests.Topology.Fixtures;
+
+/// <summary>
+/// Judges an observed gateway walk against a case's authoritative answer. Returns typed findings in a stable order;
+/// exactly empty means the observation is the authoritative answer. Any malformed or incomplete page is reported as
+/// <see cref="FindingReason.InvalidArtifact"/> and nothing else is compared, so a broken walk never passes in part.
+/// </summary>
+internal static class AuthoritativeCopyDetector
+{
+    /// <param name="gatewayRoot">The gateway base every <c>next</c> link must continue under, as <c>{root}/{Type}?ct=token</c>.</param>
+    public static IReadOnlyList<Finding> Judge(TopologyCase @case, string gatewayRoot, IReadOnlyList<ObservedPage> pages)
+    {
+        var walk = new Walk(@case, gatewayRoot);
+        _ = walk.Normalize(pages);
+        return Ordered(walk.Invalid.Count > 0 ? walk.Invalid : []);
+    }
+
+    private static List<Finding> Ordered(IEnumerable<Finding> findings) =>
+    [
+        .. findings
+            .OrderBy(finding => finding.Surface)
+            .ThenBy(finding => finding.Page ?? 0)
+            .ThenBy(finding => finding.Reason)
+            .ThenBy(finding => finding.Key?.ToString(), StringComparer.Ordinal)
+            .ThenBy(finding => finding.Authoritative?.ToString(), StringComparer.Ordinal)
+            .ThenBy(finding => finding.Detail, StringComparer.Ordinal),
+    ];
+
+    private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue(out string? text) ? text : null;
+
+    /// <summary>One admitted entry: its public key and the exact physical row its shard's base serves for it.</summary>
+    private sealed record Row(ResourceKey Key, PhysicalCopy Copy);
+
+    private sealed record Page(int Number, List<Row> Matches, List<Row> Includes);
+
+    /// <summary>Normalizes the pages of one walk, collecting every malformation instead of stopping at the first.</summary>
+    private sealed class Walk(TopologyCase @case, string gatewayRoot)
+    {
+        private readonly TopologySnapshot _snapshot = @case.Snapshot;
+
+        private readonly string _continuation = $"{gatewayRoot.TrimEnd('/')}/{@case.ResourceType}?ct=";
+
+        public List<Finding> Invalid { get; } = [];
+
+        public List<Page> Normalize(IReadOnlyList<ObservedPage> pages)
+        {
+            if (pages.Count == 0)
+            {
+                Reject(null, null, "No page was observed.");
+                return [];
+            }
+
+            var result = new List<Page>();
+            var nextLinks = new HashSet<string>(StringComparer.Ordinal);
+            for (int index = 0; index < pages.Count; index++)
+            {
+                if (Normalize(index + 1, pages[index], terminal: index == pages.Count - 1, nextLinks) is { } page)
+                {
+                    result.Add(page);
+                }
+            }
+
+            return result;
+        }
+
+        private Page? Normalize(int number, ObservedPage observed, bool terminal, HashSet<string> nextLinks)
+        {
+            if (observed.Status != 200)
+            {
+                return Reject(number, null, $"The page has status {observed.Status}, not 200.");
+            }
+
+            if (Parse(observed.Body) is not { } bundle)
+            {
+                return Reject(number, null, "The page body is not a JSON object.");
+            }
+
+            if (Text(bundle["resourceType"]) != "Bundle" || Text(bundle["type"]) != "searchset")
+            {
+                return Reject(number, null, "The page is not a searchset Bundle.");
+            }
+
+            string? next;
+            try
+            {
+                next = NativeSearchsets.NextLink(bundle, gatewayRoot, $"page {number}");
+            }
+            catch (InvalidDataException malformed)
+            {
+                return Reject(number, null, malformed.Message);
+            }
+
+            if (bundle["link"] is JsonArray links && links.Any(link => Text(link?["relation"]) is not ("self" or "next")))
+            {
+                return Reject(number, null, "A link relation is neither self nor next.");
+            }
+
+            if (next is not null && !IsContinuation(next))
+            {
+                return Reject(number, null, $"The next link is not an opaque continuation of the gateway search for {@case.ResourceType}.");
+            }
+
+            if (terminal && next is not null)
+            {
+                return Reject(number, null, "The last observed page has a next link, so the walk is truncated.");
+            }
+
+            if (!terminal && next is null)
+            {
+                return Reject(number, null, "The page has no next link, but another page follows.");
+            }
+
+            if (next is not null && !nextLinks.Add(next))
+            {
+                return Reject(number, null, "The page repeats an earlier next link.");
+            }
+
+            JsonNode? entries = bundle["entry"];
+            if (entries is not null && (entries is not JsonArray array || array.Any(entry => entry is not JsonObject)))
+            {
+                return Reject(number, null, "The entry element is not an array of objects.");
+            }
+
+            var page = new Page(number, [], []);
+            int invalidBefore = Invalid.Count;
+            foreach ((JsonObject entry, int position) in (entries as JsonArray ?? []).Cast<JsonObject>().Select((entry, index) => (entry, index + 1)))
+            {
+                Admit(page, position, entry);
+            }
+
+            if (Invalid.Count > invalidBefore)
+            {
+                return null;
+            }
+
+            if (@case.PageSize is { } size && @case.CountForm != CountForm.CountOnly)
+            {
+                if (!terminal && page.Matches.Count != size)
+                {
+                    return Reject(number, null, $"The page has {page.Matches.Count} matches, not the page size {size}.");
+                }
+
+                if (terminal && page.Matches.Count > size)
+                {
+                    return Reject(number, null, $"The last page has {page.Matches.Count} matches, more than the page size {size}.");
+                }
+            }
+
+            return page;
+        }
+
+        private void Admit(Page page, int position, JsonObject entry)
+        {
+            string? mode = Text(entry["search"]?["mode"]);
+            if (mode is not ("match" or "include"))
+            {
+                Reject(page.Number, null, $"Entry {position} has search mode '{mode ?? "(none)"}', not match or include.");
+                return;
+            }
+
+            if (Text(entry["fullUrl"]) is not { } fullUrl || OracleUrl.Canonicalize(fullUrl) is not { } canonical || _snapshot.Resolve(canonical) is not { } key)
+            {
+                Reject(page.Number, null, $"Entry {position} fullUrl is not an absolute url on a known shard base.");
+                return;
+            }
+
+            if (entry["resource"] is not JsonObject resource || Text(resource["resourceType"]) != key.Type || Text(resource["id"]) != key.Id)
+            {
+                Reject(page.Number, key, $"Entry {position} resource is not the one its fullUrl names.");
+                return;
+            }
+
+            FixtureShard shard = _snapshot.Shard(key.Shard);
+            JsonObject[] sourceShards =
+            [
+                .. (entry["extension"] as JsonArray ?? []).OfType<JsonObject>().Where(extension => Text(extension["url"]) == WireEntry.SourceShardUrl),
+            ];
+            if (sourceShards is not [{ } sourceShard] || Text(sourceShard["valueString"]) != shard.Alias)
+            {
+                Reject(page.Number, key, $"Entry {position} does not carry exactly one source-shard extension with its shard's alias.");
+                return;
+            }
+
+            if (_snapshot.CopyAt(_snapshot.Addressed(shard).Id, key.Type, key.Id) is not { } copy)
+            {
+                Reject(page.Number, key, $"Entry {position} names no physical row behind its shard's base.");
+                return;
+            }
+
+            string? drift =
+                Text(resource["meta"]?["versionId"]) != copy.VersionId ? "versionId"
+                : !(DateTimeOffset.TryParse(Text(resource["meta"]?["lastUpdated"]), CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset instant) && instant == copy.LastUpdated) ? "lastUpdated"
+                : ResourceMarker.Of(resource) != _snapshot.Marker(copy) ? "marker"
+                : null;
+            if (drift is not null)
+            {
+                Reject(page.Number, key, $"Entry {position} {drift} differs from its physical row.");
+                return;
+            }
+
+            (mode == "match" ? page.Matches : page.Includes).Add(new Row(key, copy));
+        }
+
+        private bool IsContinuation(string next) =>
+            next.StartsWith(_continuation, StringComparison.Ordinal)
+            && next.Length > _continuation.Length
+            && next.IndexOfAny(['&', '#'], _continuation.Length) < 0;
+
+        private Page? Reject(int? page, ResourceKey? key, string detail)
+        {
+            Invalid.Add(new Finding(@case.Surface, FindingReason.InvalidArtifact, page, key, null, 0, 0, detail));
+            return null;
+        }
+
+        private static JsonObject? Parse(string body)
+        {
+            try
+            {
+                return JsonNode.Parse(body) as JsonObject;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+    }
+}

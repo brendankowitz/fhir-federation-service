@@ -1,0 +1,196 @@
+using System.Text.Json.Nodes;
+
+namespace Ignixa.Federation.Tests.Topology.Fixtures;
+
+/// <summary>
+/// One hand-authored gateway entry: the canonical fullUrl, the <c>source-shard</c> alias, the literal resource and
+/// its search mode. Written independently of <see cref="TopologyCase.Expected"/> and of the snapshot's stored bodies,
+/// so a baseline that passes is evidence rather than an echo.
+/// </summary>
+internal sealed record WireEntry(string FullUrl, string Alias, string Resource, string Mode = "match")
+{
+    public const string SourceShardUrl = "http://ignixa.io/federation/StructureDefinition/source-shard";
+
+    public WireEntry AsInclude() => this with { Mode = "include" };
+
+    public WireEntry WithVersion(string versionId) => Edit(resource => resource["meta"]!["versionId"] = versionId);
+
+    /// <summary>This entry's url and alias carrying another entry's resource.</summary>
+    public WireEntry WithResourceOf(WireEntry other) => this with { Resource = other.Resource };
+
+    public WireEntry Edit(Action<JsonObject> edit)
+    {
+        var resource = JsonNode.Parse(Resource)!.AsObject();
+        edit(resource);
+        return this with { Resource = resource.ToJsonString() };
+    }
+
+    public JsonObject ToJson() => new()
+    {
+        ["extension"] = new JsonArray(new JsonObject { ["url"] = SourceShardUrl, ["valueString"] = Alias }),
+        ["fullUrl"] = FullUrl,
+        ["resource"] = JsonNode.Parse(Resource),
+        ["search"] = new JsonObject { ["mode"] = Mode },
+    };
+}
+
+/// <summary>
+/// Literal wire answers for every judged case, as the gateway would serve them: canonical shard fullUrls, aliases,
+/// versions, instants and bodies written out by hand. Each named walk is a baseline the detector must accept with no
+/// findings, and the corrected twin of every mutation built from it.
+/// </summary>
+internal static class WireBaselines
+{
+    public static readonly WireEntry EastDup = new(
+        "https://east.topology.test/tenant-a/Patient/dup",
+        "k7q2",
+        """{"resourceType":"Patient","id":"dup","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"active":true,"name":[{"family":"Orchid","given":["Eli"]}]}""");
+
+    public static readonly WireEntry WestDup = new(
+        "https://west.topology.test/tenant-b/Patient/dup",
+        "p5w8",
+        """{"resourceType":"Patient","id":"dup","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"active":true,"name":[{"family":"Orchid","given":["Gus"]}]}""");
+
+    public static readonly WireEntry EastOwner = new(
+        "https://east.topology.test/tenant-a/Patient/tok-pat-east",
+        "k7q2",
+        """{"resourceType":"Patient","id":"tok-pat-east","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"active":true,"name":[{"family":"Quince","given":["Zane"]}]}""");
+
+    /// <summary>The detached stage's receipted copy of <see cref="EastOwner"/>, staged a day later.</summary>
+    public static readonly WireEntry StageOwner = new(
+        "https://stage.topology.test/tenant-c/Patient/tok-pat-east",
+        "s3t9",
+        """{"resourceType":"Patient","id":"tok-pat-east","meta":{"versionId":"1","lastUpdated":"2026-12-02T00:00:00.000Z"},"active":true,"name":[{"family":"Quince","given":["Zane"]}]}""");
+
+    /// <summary>The relocated owner on the dest shard.</summary>
+    public static readonly WireEntry DestOwner = new(
+        "https://dest.topology.test/tenant-d/Patient/tok-pat-east",
+        "d4n6",
+        """{"resourceType":"Patient","id":"tok-pat-east","meta":{"versionId":"1","lastUpdated":"2026-12-03T00:00:00.000Z"},"active":true,"name":[{"family":"Quince","given":["Zane"]}]}""");
+
+    public static readonly WireEntry EastTok1 = new(
+        "https://east.topology.test/tenant-a/Observation/tok-e-1",
+        "k7q2",
+        """{"resourceType":"Observation","id":"tok-e-1","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"tok-amber"}]},"subject":{"reference":"Patient/tok-pat-east"}}""");
+
+    public static readonly WireEntry EastTok2 = new(
+        "https://east.topology.test/tenant-a/Observation/tok-e-2",
+        "k7q2",
+        """{"resourceType":"Observation","id":"tok-e-2","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"tok-basalt"}]},"subject":{"reference":"Patient/tok-pat-east"}}""");
+
+    public static readonly WireEntry EastTok3 = new(
+        "https://east.topology.test/tenant-a/Observation/tok-e-3",
+        "k7q2",
+        """{"resourceType":"Observation","id":"tok-e-3","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"tok-coral"}]},"subject":{"reference":"Patient/tok-pat-east"}}""");
+
+    public static readonly WireEntry EastTok4 = new(
+        "https://east.topology.test/tenant-a/Observation/tok-e-4",
+        "k7q2",
+        """{"resourceType":"Observation","id":"tok-e-4","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"tok-dune"}]},"subject":{"reference":"Patient/tok-pat-east"}}""");
+
+    /// <summary>The detached stage's receipted copy of <see cref="EastTok1"/>.</summary>
+    public static readonly WireEntry StageTok1 = new(
+        "https://stage.topology.test/tenant-c/Observation/tok-e-1",
+        "s3t9",
+        """{"resourceType":"Observation","id":"tok-e-1","meta":{"versionId":"1","lastUpdated":"2026-12-02T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"tok-amber"}]},"subject":{"reference":"Patient/tok-pat-east"}}""");
+
+    public static readonly WireEntry EastObsDup = new(
+        "https://east.topology.test/tenant-a/Observation/obs-dup",
+        "k7q2",
+        """{"resourceType":"Observation","id":"obs-dup","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"Patient/dup"}}""");
+
+    public static readonly WireEntry WestObsDup = new(
+        "https://west.topology.test/tenant-b/Observation/obs-dup",
+        "p5w8",
+        """{"resourceType":"Observation","id":"obs-dup","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"Patient/dup"}}""");
+
+    public static readonly WireEntry WestObsDupXref = new(
+        "https://west.topology.test/tenant-b/Observation/obs-dup-xref",
+        "p5w8",
+        """{"resourceType":"Observation","id":"obs-dup-xref","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"https://east.topology.test/tenant-a/Patient/dup"}}""");
+
+    /// <summary>East's relative reference to its own <c>ref-a</c>, which is not the stage-only Zane.</summary>
+    public static readonly WireEntry EastRefARel = new(
+        "https://east.topology.test/tenant-a/Observation/ref-a-rel",
+        "k7q2",
+        """{"resourceType":"Observation","id":"ref-a-rel","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"Patient/ref-a"}}""");
+
+    /// <summary>Gets <c>offline.search.mixed</c>: the two unrelated <c>dup</c>s and the owner, one per page.</summary>
+    public static IReadOnlyList<ObservedPage> SearchMixed => Walk("Patient", [EastDup], [WestDup], [EastOwner]);
+
+    /// <summary>
+    /// Gets <c>topology.chain.distributed</c> as a fully literal Bundle: east's relative and absolute hits on its own Eli and
+    /// west's absolute hit on east's Eli, on one page with no next.
+    /// </summary>
+    public static IReadOnlyList<ObservedPage> ChainDistributed =>
+    [
+        new(200, """
+            {"resourceType":"Bundle","type":"searchset",
+             "link":[{"relation":"self","url":"https://gateway.topology.test/fhir/Observation?subject:Patient.given=Eli"}],
+             "entry":[
+              {"extension":[{"url":"http://ignixa.io/federation/StructureDefinition/source-shard","valueString":"k7q2"}],
+               "fullUrl":"https://east.topology.test/tenant-a/Observation/obs-dup",
+               "resource":{"resourceType":"Observation","id":"obs-dup","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"Patient/dup"}},
+               "search":{"mode":"match"}},
+              {"extension":[{"url":"http://ignixa.io/federation/StructureDefinition/source-shard","valueString":"k7q2"}],
+               "fullUrl":"https://east.topology.test/tenant-a/Observation/ref-dup-own",
+               "resource":{"resourceType":"Observation","id":"ref-dup-own","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"https://east.topology.test/tenant-a/Patient/dup"}},
+               "search":{"mode":"match"}},
+              {"extension":[{"url":"http://ignixa.io/federation/StructureDefinition/source-shard","valueString":"p5w8"}],
+               "fullUrl":"https://west.topology.test/tenant-b/Observation/obs-dup-xref",
+               "resource":{"resourceType":"Observation","id":"obs-dup-xref","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"status":"final","code":{"coding":[{"system":"https://example.org/fhir/CodeSystem/oracle","code":"oracle-code"}]},"subject":{"reference":"https://east.topology.test/tenant-a/Patient/dup"}},
+               "search":{"mode":"match"}}
+             ]}
+            """),
+    ];
+
+    /// <summary>
+    /// The gateway pages for <paramref name="pages"/> in order: each nonterminal page links <c>next</c> to
+    /// <c>{root}/{type}?ct=N</c>, the last has none, and <paramref name="total"/> is written on every page when given.
+    /// </summary>
+    public static IReadOnlyList<ObservedPage> Walk(string type, params WireEntry[][] pages) => WalkWithTotal(type, null, pages);
+
+    public static IReadOnlyList<ObservedPage> WalkWithTotal(string type, long? total, params WireEntry[][] pages) =>
+    [
+        .. pages.Select((entries, index) =>
+        {
+            var links = new JsonArray(Link("self", $"{TopologyFixtures.GatewayRoot}/{type}?page={index + 1}"));
+            if (index < pages.Length - 1)
+            {
+                links.Add(Link("next", $"{TopologyFixtures.GatewayRoot}/{type}?ct={index + 1}"));
+            }
+
+            var bundle = new JsonObject { ["resourceType"] = "Bundle", ["type"] = "searchset" };
+            if (total is { } count)
+            {
+                bundle["total"] = count;
+            }
+
+            bundle["link"] = links;
+            if (entries.Length > 0)
+            {
+                bundle["entry"] = new JsonArray([.. entries.Select(entry => entry.ToJson())]);
+            }
+
+            return new ObservedPage(200, bundle.ToJsonString());
+        }),
+    ];
+
+    /// <summary>A copy of the walk with page <paramref name="page"/> (1-based) parsed, edited and re-serialized.</summary>
+    public static IReadOnlyList<ObservedPage> EditPage(this IReadOnlyList<ObservedPage> pages, int page, Action<JsonObject> edit) =>
+    [
+        .. pages.Select((observed, index) =>
+        {
+            if (index != page - 1)
+            {
+                return observed;
+            }
+
+            var bundle = JsonNode.Parse(observed.Body)!.AsObject();
+            edit(bundle);
+            return observed with { Body = bundle.ToJsonString() };
+        }),
+    ];
+
+    private static JsonObject Link(string relation, string url) => new() { ["relation"] = relation, ["url"] = url };
+}
