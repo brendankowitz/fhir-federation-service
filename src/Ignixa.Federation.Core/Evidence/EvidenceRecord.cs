@@ -24,7 +24,8 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <param name="Utc">The time of the decision; its offset is zero.</param>
 /// <param name="Facts">
 /// The sanitized replay facts. Copied on construction into an immutable map with ordinal key comparison. At most 64
-/// entries; each key is 1 to 64 characters; each value is at most 2048 characters and never null.
+/// entries; each key is 1 to 64 characters and unique under ordinal comparison; each value is at most 2048
+/// characters and never null. A violation, including two keys with the same text, is rejected rather than merged.
 /// </param>
 public sealed record EvidenceRecord(
     EvidenceStream Stream,
@@ -142,6 +143,9 @@ public sealed record EvidenceRecord(
             throw new ArgumentException($"At most {MaxFactCount} facts are allowed.", nameof(facts));
         }
 
+        // One pass over the caller's map: validate each pair and copy it, so the frozen map is built from exactly
+        // what was checked and a caller comparer that distinguishes ordinally identical keys cannot drop a fact.
+        var copy = new Dictionary<string, string>(facts.Count, StringComparer.Ordinal);
         foreach (KeyValuePair<string, string> fact in facts)
         {
             if (string.IsNullOrEmpty(fact.Key) || fact.Key.Length > MaxFactKeyLength)
@@ -153,8 +157,13 @@ public sealed record EvidenceRecord(
             {
                 throw new ArgumentException($"A fact value must be non-null and at most {MaxFactValueLength} characters.", nameof(facts));
             }
+
+            if (!copy.TryAdd(fact.Key, fact.Value) || copy.Count > MaxFactCount)
+            {
+                throw new ArgumentException("Fact keys must be unique under ordinal comparison, and at most " + MaxFactCount + " are allowed.", nameof(facts));
+            }
         }
 
-        return facts.ToFrozenDictionary(StringComparer.Ordinal);
+        return copy.ToFrozenDictionary(StringComparer.Ordinal);
     }
 }

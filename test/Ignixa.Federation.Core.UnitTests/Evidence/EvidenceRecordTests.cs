@@ -176,6 +176,18 @@ public sealed class EvidenceRecordTests
     }
 
     [Fact]
+    public void Constructor_RejectsFactKeysThatCollideUnderOrdinalComparison()
+    {
+        // A comparer that never matches lets the caller's map hold two keys with identical text.
+        var source = new Dictionary<string, string>(new NeverEqual());
+        source.Add("policy", "p1");
+        source.Add(new string("policy".AsSpan()), "p2");
+        source.Count.ShouldBe(2);
+
+        Should.Throw<ArgumentException>(() => Make(facts: source));
+    }
+
+    [Fact]
     public void FactLimits_AreNotPartOfThePublicApi()
     {
         typeof(EvidenceRecord).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance).ShouldBeEmpty();
@@ -207,5 +219,12 @@ public sealed class EvidenceRecordTests
         a.ShouldNotBe(different);
         a.ShouldNotBe(fewer);
         a.ShouldNotBe(Make(sequence: 2, facts: new Dictionary<string, string> { ["a"] = "1", ["b"] = "2" }));
+    }
+
+    private sealed class NeverEqual : IEqualityComparer<string>
+    {
+        public bool Equals(string? x, string? y) => false;
+
+        public int GetHashCode(string obj) => StringComparer.Ordinal.GetHashCode(obj);
     }
 }
