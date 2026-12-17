@@ -32,6 +32,12 @@ public sealed class TopologySnapshotInvariantTests
         ["unaccounted serving copy"] = (() => Rebuild(TopologyFixtures.Detached, copies: [.. TopologyFixtures.Detached.Copies, Row("w0", "east", "Patient/east-only")]), "w0:Patient/east-only@1 on serving backing 'w0' is unaccounted"),
         ["retired row left on the serving backing"] = (() => Rebuild(TopologyFixtures.Relocated, copies: [.. TopologyFixtures.Relocated.Copies, Row("e1", "east", "Patient/tok-pat-east")]), "Copy e1:Patient/tok-pat-east@1 on serving backing 'e1' is unaccounted: unit 'tok-east' is owned by 'dest'."),
         ["published unit without live row"] = (() => WithoutEastOnly(), "Unit 'east/Patient/east-only' of published shard 'east' has no live row"),
+        ["declared live row deleted with its receipt and tombstone"] = (() => WithoutTokE4(), "Declared live row dest:Observation/tok-e-4@1 has no physical row on backing 'd0'."),
+        ["live row declared at another version"] = (() => Rebuild(TopologyFixtures.Detached, live: TopologyFixtures.Detached.LiveRows.Select(r => r.Key.Id == "east-only" ? r with { VersionId = "2" } : r)), "Declared live row east:Patient/east-only@2 has no physical row on backing 'e0'."),
+        ["live row declared twice"] = (() => Rebuild(TopologyFixtures.Detached, live: [.. TopologyFixtures.Detached.LiveRows, TopologyFixtures.Detached.LiveRows[0]]), "is declared live twice"),
+        ["live row on an unpublished shard"] = (() => Rebuild(TopologyFixtures.Detached, live: [.. TopologyFixtures.Detached.LiveRows, new LiveRow(ResourceKey.Parse("stage:Patient/tok-pat-east"), "1")]), "Declared live row stage:Patient/tok-pat-east@1 is not on a published shard."),
+        ["retired key declared live"] = (() => Rebuild(TopologyFixtures.Relocated, live: [.. TopologyFixtures.Relocated.LiveRows, new LiveRow(ResourceKey.Parse("east:Patient/tok-pat-east"), "1")]), "Retired key east:Patient/tok-pat-east is declared live."),
+        ["undeclared serving row"] = (() => Rebuild(TopologyFixtures.Detached, live: TopologyFixtures.Detached.LiveRows.Where(r => r.Key.ToString() != "east:Patient/dup")), "Copy e0:Patient/dup@1 on serving backing 'e0' is unaccounted: no live row is declared for it."),
         ["mismatched destination version"] = (() => Rebuild(TopologyFixtures.Relocated, copies: Copies(TopologyFixtures.Relocated, c => c.Backing == "d0" && c.Id == "tok-pat-east" ? c with { VersionId = "2" } : c)), "destination d0:Patient/tok-pat-east@1 is not a stored row"),
         ["occupied target"] = (() => OccupiedTarget(), "copies d0:Patient/tok-pat-east@1 in unit 'dest/Patient/tok-pat-east' from e0:Patient/tok-pat-east@1 in unit 'tok-east'"),
         ["receipt source missing"] = (() => Rebuild(TopologyFixtures.Detached, receipts: Receipts(TopologyFixtures.Detached, r => r.Source.Id == "east-only" ? r with { Source = r.Source with { VersionId = "2" } } : r)), "source e0:Patient/east-only@2 is not a stored row"),
@@ -79,7 +85,19 @@ public sealed class TopologySnapshotInvariantTests
         return Rebuild(
             detached,
             copies: detached.Copies.Where(c => c.Id != "east-only"),
+            live: detached.LiveRows.Where(r => r.Key.Id != "east-only"),
             receipts: detached.Receipts.Where(r => r.Source.Id != "east-only"));
+    }
+
+    // tok-e-4 vanishes from both backings with its receipt and tombstone; the unit still has four live rows.
+    private static TopologySnapshot WithoutTokE4()
+    {
+        TopologySnapshot relocated = TopologyFixtures.Relocated;
+        return Rebuild(
+            relocated,
+            copies: relocated.Copies.Where(c => c.Id != "tok-e-4"),
+            receipts: relocated.Receipts.Where(r => r.Source.Id != "tok-e-4"),
+            retired: relocated.Retired.Where(r => r.Key.Id != "tok-e-4"));
     }
 
     // Dest already holds its own Patient/tok-pat-east when the move claims to have copied east's there.
@@ -113,6 +131,7 @@ public sealed class TopologySnapshotInvariantTests
             copies: relocated.Copies
                 .Where(c => !(c.Backing == "d0" && c.Type == "Observation"))
                 .Concat(staying.Select(c => c with { Backing = "e1", Unit = "east/tok-observations" })),
+            live: relocated.LiveRows.Select(r => r.Key is { Shard: "dest", Type: "Observation" } ? r with { Key = r.Key with { Shard = "east" } } : r),
             receipts: relocated.Receipts.Where(r => !(r.Destination.Backing == "d0" && r.Destination.Type == "Observation")),
             retired: relocated.Retired.Where(r => r.Key.Type == "Patient"));
     }
@@ -126,7 +145,8 @@ public sealed class TopologySnapshotInvariantTests
             shards: before.Shards.Where(s => s.Id != "west"),
             backings: before.Backings.Where(b => b.ShardId != "west"),
             units: before.Units.Where(u => u.Value != "west").ToDictionary(StringComparer.Ordinal),
-            copies: before.Copies.Where(c => c.Backing != "w0"));
+            copies: before.Copies.Where(c => c.Backing != "w0"),
+            live: before.LiveRows.Where(r => r.Key.Shard != "west"));
     }
 
     private static PhysicalCopy Row(string backing, string owner, string key)
@@ -168,6 +188,7 @@ public sealed class TopologySnapshotInvariantTests
         IEnumerable<PhysicalBacking>? backings = null,
         IReadOnlyDictionary<string, string>? units = null,
         IEnumerable<PhysicalCopy>? copies = null,
+        IEnumerable<LiveRow>? live = null,
         IEnumerable<CopyReceipt>? receipts = null,
         IEnumerable<RetiredKey>? retired = null) =>
         new(
@@ -176,6 +197,7 @@ public sealed class TopologySnapshotInvariantTests
             [.. backings ?? s.Backings],
             units ?? s.Units,
             [.. copies ?? s.Copies],
+            [.. live ?? s.LiveRows],
             [.. receipts ?? s.Receipts],
             [.. retired ?? s.Retired]);
 }

@@ -31,7 +31,9 @@ public sealed class TopologySnapshotTests
         TopologySnapshot snapshot = TopologyFixtures.Detached;
 
         PhysicalCopy[] staged = [.. snapshot.Copies.Where(copy => copy.Backing == "s0")];
-        staged.Select(copy => copy.Seed.Key).ShouldBe(TopologyFixtures.StageCopied, ignoreOrder: true);
+        staged.Select(copy => copy.Seed.Key).ShouldBe(
+            ["Patient/east-only", "Patient/tok-pat-east", "Observation/tok-e-1", "Observation/tok-e-2", "Observation/tok-e-3", "Observation/tok-e-4"],
+            ignoreOrder: true);
         staged.ShouldAllBe(copy => !snapshot.IsLive(copy));
         foreach (PhysicalCopy copy in staged)
         {
@@ -138,7 +140,13 @@ public sealed class TopologySnapshotTests
 
         snapshot.Units[TopologyFixtures.TokEastUnit].ShouldBe("dest");
         snapshot.Shard("dest").ClientBase.ShouldNotBe(snapshot.Shard("east").ClientBase);
-        foreach (string key in TopologyFixtures.StageCopied.Skip(1))
+        snapshot.LiveRows.Where(row => row.Key.Shard == "dest").Select(row => row.ToString()).ShouldBe(
+            [
+                "dest:Patient/tok-pat-east@1", "dest:Observation/tok-e-1@1", "dest:Observation/tok-e-2@1", "dest:Observation/tok-e-3@1",
+                "dest:Observation/tok-e-4@1",
+            ],
+            ignoreOrder: true);
+        foreach (string key in (string[])["Patient/tok-pat-east", "Observation/tok-e-1", "Observation/tok-e-2", "Observation/tok-e-3", "Observation/tok-e-4"])
         {
             ResourceKey old = ResourceKey.Parse("east:" + key);
             ResourceKey moved = ResourceKey.Parse("dest:" + key);

@@ -70,7 +70,7 @@ internal static class TopologyFixtures
 
     /// <summary>Gets east served by backing e0 and west, before a same-URL replacement.</summary>
     public static TopologySnapshot SameUrlBefore { get; } = new(
-        "g1", [East, West], [E0, W0], Units(), [.. CopiesOf(E0, "east", SeededAt), .. CopiesOf(W0, "west", SeededAt)], [], []);
+        "g1", [East, West], [E0, W0], Units(), [.. CopiesOf(E0, "east", SeededAt), .. CopiesOf(W0, "west", SeededAt)], EastAndWest(), [], []);
 
     /// <summary>
     /// Gets the same public shard after its backing is replaced: e1 (epoch +1) serves, e0 is retained and unreachable,
@@ -92,6 +92,7 @@ internal static class TopologyFixtures
         [E0, W0, new("d1s", CandidateOne.Id, "https://d1s.native.test/", 1, BackingRole.Staged), new("d2s", CandidateTwo.Id, "https://d2s.native.test/", 1, BackingRole.Staged)],
         Units(),
         [.. CopiesOf(E0, "east", SeededAt), .. CopiesOf(W0, "west", SeededAt)],
+        EastAndWest(),
         [],
         []);
 
@@ -122,6 +123,7 @@ internal static class TopologyFixtures
             [E0, W0, S0],
             units,
             copies,
+            EastAndWest(),
             [.. Receipts(StageCopyMove, stage, east)],
             []);
     }
@@ -137,6 +139,7 @@ internal static class TopologyFixtures
             [E0 with { Role = BackingRole.Retained }, e1, W0],
             Units(),
             [.. old, .. current, .. CopiesOf(W0, "west", SeededAt)],
+            EastAndWest(),
             [.. Receipts(SameUrlMove, current, old)],
             []);
     }
@@ -156,12 +159,19 @@ internal static class TopologyFixtures
             [retained, e1, W0, D0],
             units,
             [.. old, .. staying, .. CopiesOf(W0, "west", SeededAt), .. moved],
+            [.. Declared(East.Id, "east", key => !TokEastKeys.Contains(key)), .. Declared(West.Id, "west"), .. Declared(Dest.Id, "east", TokEastKeys.Contains)],
             [.. Receipts(RelocateMove, staying, old), .. Receipts(RelocateMove, moved, old)],
             [.. moved.Select(copy => new RetiredKey(new ResourceKey(East.Id, copy.Type, copy.Id), RelocateMove))]);
     }
 
     private static IEnumerable<PhysicalCopy> CopiesOf(PhysicalBacking backing, string owner, DateTimeOffset at, Func<string, bool>? where = null) =>
         Seeds.Owners[owner].Where(seed => where?.Invoke(seed.Key) ?? true).Select(seed => new PhysicalCopy(backing.Id, seed, "1", at, UnitOf(seed)));
+
+    /// <summary>Declares the owner's committed seed rows live at version 1 under <paramref name="shard"/>, independently of any physical row.</summary>
+    private static IEnumerable<LiveRow> Declared(string shard, string owner, Func<string, bool>? where = null) =>
+        Seeds.Owners[owner].Where(seed => where?.Invoke(seed.Key) ?? true).Select(seed => new LiveRow(new ResourceKey(shard, seed.Type, seed.Id), "1"));
+
+    private static LiveRow[] EastAndWest() => [.. Declared(East.Id, "east"), .. Declared(West.Id, "west")];
 
     private static IEnumerable<CopyReceipt> Receipts(string moveId, IEnumerable<PhysicalCopy> destinations, IReadOnlyList<PhysicalCopy> sources) =>
         destinations.Select(destination => new CopyReceipt(

@@ -66,9 +66,18 @@ internal sealed record CopyReceipt(string MoveId, CopyLocator Destination, CopyL
 internal sealed record RetiredKey(ResourceKey Key, string MoveId);
 
 /// <summary>
+/// A declared authoritative selection: the public key a correct answer serves, and the exact version it serves. Declared
+/// apart from the physical rows so that a row lost from every backing is a broken fixture, not a smaller expectation.
+/// </summary>
+internal sealed record LiveRow(ResourceKey Key, string VersionId)
+{
+    public override string ToString() => $"{Key}@{VersionId}";
+}
+
+/// <summary>
 /// One fixed topology a case is judged against, for its whole walk: shards, the backing each publishes, placement units
-/// and their owners, every physical row, copy receipts and retired keys. Expected answers are computed only over the
-/// live projection (<see cref="IsLive"/>); every other row is staged, retained or retired.
+/// and their owners, every physical row, the declared live rows, copy receipts and retired keys. Expected answers are
+/// computed only over the declared live rows (<see cref="IsLive"/>); every other row is staged or retained.
 /// </summary>
 internal sealed class TopologySnapshot
 {
@@ -77,12 +86,14 @@ internal sealed class TopologySnapshot
     private readonly Dictionary<(string Backing, string Type, string Id), PhysicalCopy> _copies;
     private readonly Dictionary<CopyLocator, CopyReceipt> _receiptsByDestination;
     private readonly Dictionary<ResourceKey, RetiredKey> _retired;
+    private readonly Dictionary<ResourceKey, PhysicalCopy> _live = [];
 
     /// <exception cref="ArgumentException">
     /// The topology is not one a deployment could be in: shard or backing identities collide, a base is not canonical,
-    /// a shard does not publish exactly one backing of its role, a row is unaccounted for or reuses a retired key, a
-    /// live reference dangles, a receipt names no stored row or joins rows of different units or content, receipts
-    /// cycle, or a key is retired without a receipt moving it elsewhere. The message names the broken fact.
+    /// a shard does not publish exactly one backing of its role, a declared live row is not exactly one physical row on
+    /// its published shard's serving backing, a serving row is undeclared, misplaced or reuses a retired key, a live
+    /// reference dangles, a receipt names no stored row or joins rows of different units or content, receipts cycle,
+    /// or a key is retired without a receipt moving it elsewhere. The message names the broken fact.
     /// </exception>
     public TopologySnapshot(
         string generation,
@@ -90,6 +101,7 @@ internal sealed class TopologySnapshot
         IReadOnlyList<PhysicalBacking> backings,
         IReadOnlyDictionary<string, string> units,
         IReadOnlyList<PhysicalCopy> copies,
+        IReadOnlyList<LiveRow> live,
         IReadOnlyList<CopyReceipt> receipts,
         IReadOnlyList<RetiredKey> retired)
     {
@@ -153,6 +165,7 @@ internal sealed class TopologySnapshot
         Backings = backings;
         Units = units;
         Copies = copies;
+        LiveRows = live;
         Receipts = receipts;
         Retired = retired;
 
@@ -184,6 +197,9 @@ internal sealed class TopologySnapshot
 
     public IReadOnlyList<PhysicalCopy> Copies { get; }
 
+    /// <summary>Gets the declared authoritative selections, one per live public key.</summary>
+    public IReadOnlyList<LiveRow> LiveRows { get; }
+
     public IReadOnlyList<CopyReceipt> Receipts { get; }
 
     public IReadOnlyList<RetiredKey> Retired { get; }
@@ -208,18 +224,12 @@ internal sealed class TopologySnapshot
     public PhysicalCopy? CopyAt(CopyLocator locator) =>
         CopyAt(locator.Backing, locator.Type, locator.Id) is { } copy && copy.VersionId == locator.VersionId ? copy : null;
 
-    /// <summary>Whether the row is the one authoritative selection for its key: on its unit owner's serving backing, which construction keeps free of retired keys.</summary>
-    public bool IsLive(PhysicalCopy copy)
-    {
-        PhysicalBacking backing = _backings[copy.Backing];
-        return backing.Role == BackingRole.Serving && Units[copy.Unit] == backing.ShardId;
-    }
+    /// <summary>Whether the row is the physical row of a declared live selection, which construction keeps one per key on its owner's serving backing.</summary>
+    public bool IsLive(PhysicalCopy copy) => _live.GetValueOrDefault(KeyOf(copy)) == copy;
 
     public IEnumerable<PhysicalCopy> Live => Copies.Where(IsLive);
 
-    public PhysicalCopy? LiveAt(ResourceKey key) =>
-        _shards.TryGetValue(key.Shard, out FixtureShard? shard) && shard.Published
-        && CopyAt(Addressed(shard).Id, key.Type, key.Id) is { } copy && IsLive(copy) ? copy : null;
+    public PhysicalCopy? LiveAt(ResourceKey key) => _live.GetValueOrDefault(key);
 
     public RetiredKey? Retirement(ResourceKey key) => _retired.GetValueOrDefault(key);
 
@@ -291,10 +301,23 @@ internal sealed class TopologySnapshot
         }
     }
 
-    // A serving backing holds only rows of units its shard owns, never a retired key: a move publishes a replacement
-    // backing rather than hiding the moved rows; and every unit a public shard owns is reachable through a live row.
+    // Each declared live row is exactly one physical row, at its version, on its published shard's serving backing, at a
+    // key no move retired. A serving backing holds only declared rows of units its shard owns, never a retired key: a
+    // move publishes a replacement backing rather than hiding the moved rows. Every unit a public shard owns is live.
     private void ValidatePlacement()
     {
+        Unique(LiveRows, row => row.Key.ToString(), key => $"Key {key} is declared live twice.");
+        foreach (LiveRow row in LiveRows)
+        {
+            Require(
+                _shards.TryGetValue(row.Key.Shard, out FixtureShard? shard) && shard.Published,
+                $"Declared live row {row} is not on a published shard.");
+            Require(!_retired.ContainsKey(row.Key), $"Retired key {row.Key} is declared live.");
+            PhysicalBacking serving = Addressed(shard!);
+            _live[row.Key] = CopyAt(new CopyLocator(serving.Id, row.Key.Type, row.Key.Id, row.VersionId))
+                ?? throw new ArgumentException($"Declared live row {row} has no physical row on backing '{serving.Id}'.");
+        }
+
         foreach (PhysicalCopy copy in Copies.Where(copy => _backings[copy.Backing].Role == BackingRole.Serving))
         {
             PhysicalBacking backing = _backings[copy.Backing];
@@ -302,6 +325,7 @@ internal sealed class TopologySnapshot
                 Units[copy.Unit] == backing.ShardId,
                 $"Copy {copy.Locator} on serving backing '{backing.Id}' is unaccounted: unit '{copy.Unit}' is owned by '{Units[copy.Unit]}'.");
             Require(!_retired.ContainsKey(KeyOf(copy)), $"Retired key {KeyOf(copy)} is live again on backing '{backing.Id}'.");
+            Require(IsLive(copy), $"Copy {copy.Locator} on serving backing '{backing.Id}' is unaccounted: no live row is declared for it.");
         }
 
         foreach ((string unit, string owner) in Units.Where(unit => _shards[unit.Value].Published))
