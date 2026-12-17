@@ -22,23 +22,42 @@ namespace Ignixa.Federation.Core.Placement;
 /// caller can observe a claimed assignment or a reservation that committed before its evidence was durable. Only the
 /// reads (<see cref="FindIdentityAsync"/> and <see cref="ReadAsync"/>) accept <see langword="null"/>, which runs them in
 /// a standalone short read transaction. A call with a unit borrows the unit's connection and transaction, sees its
-/// provisional changes, and never commits or disposes it. A unit from another catalog, provider or database, or one
+/// provisional changes, and never commits or disposes it. Everything derived inside a unit is private to it until
+/// that commit succeeds: mutation results, read results, routing decisions and conflicts alike, so no success is
+/// published before it. A conflict, whether a <see cref="PlacementConflictException"/> or a <c>409</c> or <c>410</c>
+/// reject reason resolved from an in-unit snapshot, was decided from committed rows only if the unit had made no
+/// earlier mutation call when it arose; otherwise it can come from the unit's own provisional state (a second reserve
+/// of an identity the unit already reserved reports <see cref="PlacementRejectReason.Occupied"/>). Once a unit rolls
+/// back or fails, the caller publishes a <c>409</c> or <c>410</c> from it only if that conflict was decided from
+/// committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
+/// <c>503</c>. A standalone read sees committed rows only. A unit from another catalog, provider or database, or one
 /// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
 /// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
 /// </para>
 /// <para>
 /// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and
 /// expected database name; neither is ever read from the store. Every transaction it opens, whether a unit from
-/// <see cref="BeginAsync"/> or a standalone short read, first verifies both against the persisted control state inside
-/// that transaction, before any other work, and holds that state stable until the transaction ends. A mismatch, or a
-/// missing or null persisted value, fails closed with <see cref="PlacementUnavailableException"/>: nothing is read,
-/// claimed, reserved or transitioned. The verified activation is <see cref="IPlacementUnitOfWork.ActivationId"/>.
+/// <see cref="BeginAsync"/> or a standalone short read, first, before any other work, locks the singleton control row
+/// and holds that lock until the transaction ends: exclusive for a unit, shared for a standalone read. Both modes
+/// conflict with every activation, closure and recovery change, so the verified state cannot change underneath the
+/// transaction; a stable snapshot alone is not enough. Under that lock the transaction requires the persisted
+/// database name, the name of the database the connection is actually in (<c>DB_NAME()</c> on SQL Server) and the
+/// expected database name to be equal, and the persisted activation to equal the expected activation. Names compare
+/// exactly, by binary ordinal (<c>BIN2</c>) with equal byte lengths, so collation, case and trailing spaces never
+/// make two names equal; a control row copied into another database therefore fails. A mismatch, a missing control
+/// row, or a missing or null persisted value fails closed with <see cref="PlacementUnavailableException"/>: nothing is
+/// read, claimed, reserved or transitioned. The verified activation is
+/// <see cref="IPlacementUnitOfWork.ActivationId"/>.
 /// </para>
 /// <para>
 /// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw
 /// <see cref="PlacementConflictException"/>. Provider failure, inconsistent persisted data, an activation or database
-/// mismatch, a lost fence or an unknown commit outcome throw <see cref="PlacementUnavailableException"/>, which callers must never treat as "absent".
-/// Caller cancellation surfaces as <see cref="OperationCanceledException"/> and is not proof of rollback.
+/// mismatch, a lost fence or an unknown commit outcome throw <see cref="PlacementUnavailableException"/>, which callers
+/// must never treat as "absent". Cancelling <see cref="BeginAsync"/>, a read or a mutation surfaces as
+/// <see cref="OperationCanceledException"/>; none of them commits anything, and a unit it was cancelled in is doomed
+/// and rolls back. Cancellation inside <see cref="IPlacementUnitOfWork.CommitAsync"/> follows that method's phases
+/// instead: before COMMIT is sent it rolls back and surfaces as <see cref="PlacementUnavailableException"/>, and after
+/// COMMIT is sent the outcome is unknown, never proof of rollback.
 /// </para>
 /// </remarks>
 public interface IPlacementCatalog
@@ -46,8 +65,9 @@ public interface IPlacementCatalog
     /// <summary>Opens a unit of work for a sequence of calls that must commit together.</summary>
     /// <param name="cancellationToken">Cancels opening the unit.</param>
     /// <returns>
-    /// An open unit whose transaction has already verified the bound activation and database. Disposing it rolls back
-    /// only while it is known not to have committed; see <see cref="IPlacementUnitOfWork"/>.
+    /// An open unit whose transaction already holds the exclusive control-row lock and has verified the bound
+    /// activation and database under it. Disposing it rolls back only while it is known not to have committed; see
+    /// <see cref="IPlacementUnitOfWork"/>.
     /// </returns>
     /// <exception cref="PlacementUnavailableException">
     /// The persisted activation or database does not match the bound expectation, or is missing. The transaction is
@@ -159,7 +179,8 @@ public interface IPlacementCatalog
     /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
     /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise
     /// <see cref="PlacementRejectReason.Occupied"/>), or <paramref name="placementKey"/>'s assignment names another shard
-    /// (<see cref="PlacementRejectReason.ShardMismatch"/>).
+    /// (<see cref="PlacementRejectReason.ShardMismatch"/>). The check sees the unit's own provisional rows, so the
+    /// conflict is publishable only under the rule in the Units remarks.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// The key has no assignment. Admission reserves only after resolving a <see cref="Target"/> from that assignment,
@@ -193,7 +214,8 @@ public interface IPlacementCatalog
     /// <exception cref="ArgumentException"><paramref name="nextState"/> is not the one legal successor of the expected state.</exception>
     /// <exception cref="PlacementConflictException">
     /// The current row differs from <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
-    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>.
+    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>. The comparison sees the unit's own provisional
+    /// rows, so the conflict is publishable only under the rule in the Units remarks.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The row is absent; identity rows are never deleted.</exception>
     Task<IdentityRecord> TransitionAsync(

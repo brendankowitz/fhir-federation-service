@@ -14,7 +14,8 @@ namespace Ignixa.Federation.Core.Evidence;
 /// and the commit: it freezes the unit, appends the unit's evidence through this writer in dependency order, and only
 /// then commits. Evidence for every change is durable before the single SQL commit, and nothing is dispatched until
 /// that commit is confirmed. A caller never appends a unit-owned decision itself; it passes the records to
-/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>. A failed or uncertain append dooms the unit: the commit
+/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>, which also binds each record's predecessor hash to the
+/// durable receipt this writer returned for its predecessor and records every receipt in the same SQL transaction. A failed or uncertain append dooms the unit: the commit
 /// rolls back and throws <see cref="Placement.PlacementUnavailableException"/>, the write fails with 503 before any
 /// dispatch, and no other owner is chosen.
 /// </para>
@@ -26,7 +27,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// ciphertext differs is still the same decision. For the ledger stream the fingerprint, caller-scope hash and
 /// interaction kind must also be identical; a missing or different one never adopts. Adoption keeps the original
 /// UTC and bytes and returns the existing record's receipt, not the candidate's. It proves durability only, not that
-/// SQL committed or that a resend is permitted.
+/// SQL committed or that a resend is permitted. Because the adopted record's time can differ from the candidate's, its
+/// content hash can too, so a successor's predecessor hash is never fixed before its predecessor is durable: the next
+/// record names the returned receipt's content hash, which a placement unit binds at commit.
 /// </para>
 /// </remarks>
 public interface IEvidenceWriter

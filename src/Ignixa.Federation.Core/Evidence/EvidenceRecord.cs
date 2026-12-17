@@ -19,7 +19,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <param name="Sequence">The positive position of the record in its chain.</param>
 /// <param name="PrevHash">
 /// The previous receipt's content hash as 64 lowercase hex characters: 64 zeroes at sequence 1 and never otherwise.
-/// That the hash matches the actual previous receipt is checked where the chain is read, not here.
+/// That the hash matches the actual previous receipt is checked where the chain is read, not here. For a record
+/// committed through a placement unit, <see cref="IPlacementUnitOfWork.CommitAsync"/> owns this value and replaces it
+/// with the content hash of the predecessor's actual durable receipt before the append.
 /// </param>
 /// <param name="Utc">The time of the decision; its offset is zero.</param>
 /// <param name="Facts">
