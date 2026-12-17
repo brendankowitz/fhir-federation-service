@@ -46,6 +46,12 @@ the release to reconcile them: it reuses `:<version>` and decides the aliases ag
 To run a version that has no published image, build it yourself from the [Dockerfile][dockerfile]; see
 [run a local gateway](quickstart.md).
 
+## Platforms
+
+The release workflow targets only linux/amd64; no 1.0.0 image has been published. A release would be an index of exactly one `linux/amd64` image and its attestation. The
+Dockerfile's base images are multi-platform, so a local build on another architecture may succeed, but that image is
+not tested.
+
 [releases]: https://github.com/brendankowitz/fhir-federation-service/releases
 [deploy]: ../../deploy/README.md
 [changelog]: ../../CHANGELOG.md
