@@ -29,7 +29,10 @@ version label leaves them unchanged. A re-run or slow older release therefore do
 push to the registry from outside the workflow can still race it. Only stable versions are published; prereleases are
 not. The
 workflow refuses to publish from a fork, from any other ref, or a version that `Directory.Build.props` does not
-build. Pull requests that change the image get a dry run, which builds the same image without pushing it.
+build. Pull requests that change the image get a dry run. It builds the same image and pushes it only to a
+registry that exists on the CI runner for that job, never to GHCR. There, the release's reuse check must accept the
+real build and refuse altered copies of it. The reuse check reads the registry directly, by digest, within size
+limits, and checks each manifest and blob against its digest.
 
 The workflow also refuses to publish if the `v<version>` tag no longer points at the commit the run started from. It
 checks right before each registry write, but a tag moved during the build itself is caught only afterwards. The

@@ -12,12 +12,13 @@ import json  # noqa: E402
 import re  # noqa: E402
 import subprocess  # noqa: E402
 import threading  # noqa: E402
+import urllib.parse  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import release_version as release_module  # noqa: E402
 
 from release_version import (  # noqa: E402
-    REPOSITORY, VersionError, created_label, exact_action, floating_decision, image_labels, image_version,
+    REPOSITORY, VersionError, created_label, dry_run_reuse, exact_action, floating_decision, image_labels, image_version,
     fetch_blob, live_tag_commit, manifest, moves_floating_tags, release_labels, tag_refusal,
     publish_refusal, registry_version, release_request, release_version)
 
@@ -212,90 +213,88 @@ MANIFEST_URL = 'https://ghcr.io/v2/brendankowitz/fhir-federation-service/manifes
 
 class RegistryVersionTests(unittest.TestCase):
     """The inspection boundary: only a 404 for the named tag's own manifest proves it absent. Anything else, including a
-    "not found" while reading an existing image's child manifest or config, is unreadable and keeps the tags."""
+    missing child manifest or config of an existing tag, is unreadable and keeps the tags."""
 
     VALID = object()
 
-    def inspect(self, manifest_status, run_result=None, token_status=200, digest=VALID):
+    def inspect(self, manifest_status, digest=VALID, token_status=200):
+        """registry_version over the fake registry: the tag lookup answers `manifest_status` with `digest` (the
+        published release's, unless given); every read by digest is served from STORE."""
         calls = []
-        digest = DIGEST if digest is self.VALID else digest
+        if digest is self.VALID:
+            digest = publish(buildx_index(config_with({'org.opencontainers.image.version': '1.0.1'})))
 
-        def http(method, url, headers):
+        def http(method, url, headers, **_):
             calls.append((method, url))
             if url == TOKEN_URL:
                 return token_status, json.dumps({'token': 'registry-token'}).encode(), {}
-            self.assertEqual(url, MANIFEST_URL)
             self.assertEqual(headers['Authorization'], 'Bearer registry-token')
-            if isinstance(manifest_status, Exception):
-                raise manifest_status
-            return manifest_status, b'', {} if digest is None else {'Docker-Content-Digest': digest}
+            if url == MANIFEST_URL:
+                if isinstance(manifest_status, Exception):
+                    raise manifest_status
+                return manifest_status, b'', {} if digest is None else {'Docker-Content-Digest': digest}
+            return registry_http(method, url, headers)
 
-        def run(arguments, **_):
-            calls.append(('run', ' '.join(arguments)))
-            return run_result
-
-        return registry_version(IMAGE, 'latest', http=http, run=run, credentials=('actor', 'job-token')), calls
+        return registry_version(IMAGE, 'latest', http=http, credentials=('actor', 'job-token')), calls
 
     @staticmethod
-    def inspected(returncode=0, stdout='', stderr=''):
-        return subprocess.CompletedProcess([], returncode, stdout, stderr)
-
-    @staticmethod
-    def image(labels):
-        """buildx's `{{json .}}` for a release as buildx pushes it: one linux/amd64 image and its attestation."""
-        return json.dumps(buildx_index(config_with(labels)))
+    def reads(calls):
+        return [url for method, url in calls if method == 'GET' and '/token?' not in url]
 
     def test_a_404_for_the_tag_manifest_is_absent_and_reads_nothing_else(self):
         version, calls = self.inspect(404)
         self.assertEqual(version, '')
-        self.assertFalse([call for call in calls if call[0] == 'run'])
+        self.assertEqual(self.reads(calls), [])
 
-    def test_an_existing_tag_is_inspected_by_the_digest_its_manifest_lookup_returned(self):
-        # The tag is mutable: inspecting it by name could read another index than the one the lookup saw.
-        version, calls = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})))
+    def test_an_existing_tag_is_read_by_the_digest_its_manifest_lookup_returned(self):
+        # The tag is mutable: reading it by name could read another index than the one the lookup saw.
+        digest = publish(buildx_index(config_with({'org.opencontainers.image.version': '1.0.1'})))
+        version, calls = self.inspect(200, digest)
 
         self.assertEqual(version, '1.0.1')
-        inspections = [call[1] for call in calls if call[0] == 'run']
-        self.assertEqual(len(inspections), 1)
-        self.assertIn(f'{IMAGE}@{DIGEST}', inspections[0].split())
-        self.assertNotIn(f'{IMAGE}:latest', inspections[0])
+        self.assertEqual(self.reads(calls)[0], f'{REGISTRY_URL}/manifests/{digest}')
+        self.assertNotIn(MANIFEST_URL, self.reads(calls))
 
-    def test_an_existing_tag_without_a_valid_digest_is_unreadable_and_not_inspected(self):
+    def test_an_existing_tag_without_a_valid_digest_is_unreadable_and_not_read(self):
         for digest in (None, '', 'sha256:' + 'A' * 64, 'sha256:' + 'a' * 63, 'sha512:' + 'a' * 128, 'sha256:' + 'g' * 64,
                        DIGEST + '\n', ' ' + DIGEST):
             with self.subTest(digest=digest):
-                version, calls = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})),
-                                              digest=digest)
+                version, calls = self.inspect(200, digest)
                 self.assertIsNone(version)
-                self.assertFalse([call for call in calls if call[0] == 'run'])
+                self.assertEqual(self.reads(calls), [])
 
     def test_floating_label_reads_check_structure_but_not_attestations(self):
         # The aliases only ever move to a digest just pushed or validated for reuse; these reads only compare versions.
-        standalone_image = json.dumps(standalone(config_with({'org.opencontainers.image.version': '1.0.1'})))
-        self.assertEqual(self.inspect(200, self.inspected(stdout=standalone_image))[0], '1.0.1')
+        standalone_image = publish(standalone(config_with({'org.opencontainers.image.version': '1.0.1'})))
+        self.assertEqual(self.inspect(200, standalone_image)[0], '1.0.1')
 
-    def test_an_existing_tag_reports_its_version_label(self):
-        version, _ = self.inspect(200, self.inspected(stdout=self.image({'org.opencontainers.image.version': '1.0.1'})))
-        self.assertEqual(version, '1.0.1')
-
-    def test_an_existing_tag_whose_label_read_says_not_found_is_unreadable(self):
-        # A missing child manifest or config blob of an existing tag: buildx says "not found", but the tag is there.
-        failed = self.inspected(1, stderr='ERROR: ghcr.io/brendankowitz/fhir-federation-service@sha256:abc: not found')
-        version, _ = self.inspect(200, failed)
-        self.assertIsNone(version)
-        self.assertFalse(floating_decision('1.0.0', ['v1.0.0'], {'latest': version, '1.0': ''})[0])
+    def test_an_existing_tag_whose_child_manifest_or_config_is_missing_is_unreadable(self):
+        for missing in ('child', 'config'):
+            with self.subTest(missing=missing):
+                digest = publish(buildx_index(config_with({'org.opencontainers.image.version': '1.0.1'})))
+                child = json.loads(STORE[digest])['manifests'][0]['digest']
+                STORE.pop(child if missing == 'child' else json.loads(STORE[child])['config']['digest'])
+                version, _ = self.inspect(200, digest)
+                self.assertIsNone(version)
+                self.assertFalse(floating_decision('1.0.0', ['v1.0.0'], {'latest': version, '1.0': ''})[0])
 
     def test_an_existing_tag_without_a_readable_label_is_unreadable(self):
-        for stdout in (self.image({}), self.image(None), 'not json', json.dumps({'linux/arm64': {}}), '[]'):
-            with self.subTest(stdout=stdout):
-                self.assertIsNone(self.inspect(200, self.inspected(stdout=stdout))[0])
+        cases = {
+            'no labels': publish(buildx_index(config_with({}))),
+            'labels not an object': publish(buildx_index(config_with(None))),
+            'config not JSON': publish(buildx_index(b'not json')),
+            'index not an object': put(b'[]'),
+        }
+        for name, digest in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.inspect(200, digest)[0])
 
     def test_any_other_manifest_answer_is_unreadable(self):
         for status in (401, 403, 500, 502, 301, 204):
             with self.subTest(status=status):
                 version, calls = self.inspect(status)
                 self.assertIsNone(version)
-                self.assertFalse([call for call in calls if call[0] == 'run'])
+                self.assertEqual(self.reads(calls), [])
 
     def test_a_failed_token_or_lookup_is_unreadable(self):
         self.assertIsNone(self.inspect(404, token_status=401)[0])
@@ -316,7 +315,7 @@ class _Registry:
                 registry.requests.append((self.command, self.path, self.headers.get('Authorization')))
                 answer(self)
 
-            do_GET = do_HEAD = handle_one
+            do_GET = do_HEAD = do_PUT = handle_one
 
             def log_message(self, *_):
                 pass
@@ -361,10 +360,7 @@ class RegistryRedirectTests(unittest.TestCase):
         return registry
 
     def inspect(self, registry):
-        def run(*_, **__):
-            raise AssertionError('a redirected lookup must not go on to read a label')
-
-        return registry_version(IMAGE, 'latest', run=run, credentials=('actor', 'job-token'), registry=registry.url)
+        return registry_version(IMAGE, 'latest', credentials=('actor', 'job-token'), registry=registry.url)
 
     def test_a_redirected_token_request_is_unreadable_and_not_followed(self):
         registry = self.registry(redirect_token=True)
@@ -436,15 +432,15 @@ class ExactTagTests(unittest.TestCase):
 
     @classmethod
     def labelled(cls, version, revision=COMMIT):
-        """A release-labels reader backed by the real release_labels, over injected buildx answers for the digest."""
+        """A release-labels reader backed by the real release_labels, over a release published to the fake registry."""
         if version is cls.UNREADABLE:
-            return lambda digest: release_labels(IMAGE, digest, run=release_run(None), fetch=fetch_stored)
+            return reads_published(None)
         labels = {}
         if version is not None:
             labels['org.opencontainers.image.version'] = version
         if revision is not None:
             labels['org.opencontainers.image.revision'] = revision
-        return lambda digest: release_labels(IMAGE, digest, run=release_run(buildx_index(config_with(labels))), fetch=fetch_stored)
+        return reads_published(buildx_index(config_with(labels)))
 
     def test_absent_is_pushed(self):
         self.assertEqual(exact_action(('absent', None), EXPECTED, self.labelled('2.0.0')), ('push', None))
@@ -491,9 +487,9 @@ class ExactTagTests(unittest.TestCase):
 
     @staticmethod
     def inspected_as(document, attestation=None):
-        """A release-labels reader backed by the real release_labels, over a buildx `{{json .}}` document for the digest
-        and the raw attestation manifest (a complete SBOM and provenance attestation unless given)."""
-        return lambda digest: release_labels(IMAGE, digest, run=release_run(document, attestation), fetch=fetch_stored)
+        """A release-labels reader backed by the real release_labels, over `document` and its raw attestation manifest
+        (a complete SBOM and provenance attestation unless given) published to the fake registry."""
+        return reads_published(document, attestation)
 
     def reuse(self, document, attestation=None):
         return exact_action(('present', DIGEST), EXPECTED, self.inspected_as(document, attestation))[0]
@@ -591,6 +587,19 @@ class ExactTagTests(unittest.TestCase):
             'SPDXID empty': without(SBOM, 'SPDXID', value='', drop=False),
             'no name': without(SBOM, 'name'),
             'name not a string': without(SBOM, 'name', value=['sbom'], drop=False),
+            'no dataLicense': without(SBOM, 'dataLicense'),
+            'dataLicense empty': without(SBOM, 'dataLicense', value='', drop=False),
+            'no documentNamespace': without(SBOM, 'documentNamespace'),
+            'documentNamespace not a string': without(SBOM, 'documentNamespace', value={}, drop=False),
+            'no creationInfo': without(SBOM, 'creationInfo'),
+            'creationInfo not an object': without(SBOM, 'creationInfo', value='2026', drop=False),
+            'no created': without(SBOM, 'creationInfo', 'created'),
+            'created empty': without(SBOM, 'creationInfo', 'created', value='', drop=False),
+            'no creators': without(SBOM, 'creationInfo', 'creators'),
+            'creators empty': without(SBOM, 'creationInfo', 'creators', value=[], drop=False),
+            'creators not a list': without(SBOM, 'creationInfo', 'creators', value='Tool: syft', drop=False),
+            'a creator not a string': without(SBOM, 'creationInfo', 'creators', value=['Tool: syft', 7], drop=False),
+            'a creator empty': without(SBOM, 'creationInfo', 'creators', value=[''], drop=False),
         }
         for name, predicate in sbom_cases.items():
             with self.subTest(name):
@@ -634,7 +643,7 @@ class ExactTagTests(unittest.TestCase):
             'an index': {**attestation_manifest(SBOM, PROVENANCE_V1), 'mediaType': INDEX_TYPE},
             'layers not a list': {**attestation_manifest(), 'layers': {}},
             'not JSON': 'not json',
-            'buildx fails': RAW_FAILS,
+            'missing': RAW_FAILS,
         }
         for name, attestation_answer in cases.items():
             with self.subTest(name):
@@ -748,8 +757,10 @@ def fetch_stored(image, digest):
 # A realistic minimal predicate for each accepted type, as buildx writes them.
 PREDICATES = {
     'https://spdx.dev/Document': {
-        'spdxVersion': 'SPDX-2.3', 'dataLicense': 'CC0-1.0', 'SPDXID': 'SPDXRef-DOCUMENT',
-        'name': 'sbom', 'packages': []},
+        'spdxVersion': 'SPDX-2.3', 'dataLicense': 'CC0-1.0', 'SPDXID': 'SPDXRef-DOCUMENT', 'name': 'sbom',
+        'documentNamespace': 'https://mobyproject.org/sbom-0b5e2c4b',
+        'creationInfo': {'created': '2026-12-16T00:00:00Z', 'creators': ['Organization: Anchore, Inc', 'Tool: syft-v1.0.0']},
+        'packages': []},
     'https://slsa.dev/provenance/v0.2': {
         'builder': {'id': 'https://github.com/actions/runner'}, 'buildType': 'https://mobyproject.org/buildkit@v1',
         'invocation': {}},
@@ -791,30 +802,263 @@ def attestation_manifest(*predicates):
     return attestation_with(*(layer(predicate, statement(predicate)) for predicate in predicates))
 
 
-def release_run(document, attestation=None):
-    """A buildx runner: the index document for `{{json .}}` on IMAGE@DIGEST, and the raw attestation manifest for
-    `--raw` on IMAGE@ATTESTATION_DIGEST (complete unless given; RAW_FAILS fails). Anything else is a test error."""
-    attestation = attestation_manifest(SBOM, PROVENANCE_V1) if attestation is None else attestation
+STORE = {}
+REGISTRY_URL = 'https://ghcr.io/v2/brendankowitz/fhir-federation-service'
+_PATH = re.compile(r'/v2/brendankowitz/fhir-federation-service/(manifests|blobs)/(.+)')
 
-    def run(arguments, **_):
-        if arguments[-1] == '--raw':
-            assert arguments[-2] == f'{IMAGE}@{ATTESTATION_DIGEST}', arguments
-            if attestation is RAW_FAILS:
-                return subprocess.CompletedProcess(arguments, 1, '', 'ERROR: not found')
-            body = attestation if isinstance(attestation, str) else json.dumps(attestation)
-            return subprocess.CompletedProcess(arguments, 0, body, '')
-        assert arguments[-3:] == [f'{IMAGE}@{DIGEST}', '--format', '{{json .}}'], arguments
-        if document is None:
-            return subprocess.CompletedProcess(arguments, 1, '', 'ERROR: not found')
-        return subprocess.CompletedProcess(arguments, 0, json.dumps(document), '')
 
-    return run
+def put(content):
+    """Stores `content` (an object, as JSON, or raw bytes) in the fake registry under its sha256 digest; the digest."""
+    body = content if isinstance(content, bytes) else json.dumps(content).encode()
+    digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+    STORE[digest] = body
+    return digest
+
+
+def registry_http(method, url, headers, **_):
+    """The fake registry's HTTP API: a token, and every manifest or blob in STORE by digest (404 otherwise)."""
+    if '/token?' in url:
+        return 200, json.dumps({'token': 'registry-token'}).encode(), {}
+    found = _PATH.fullmatch(urllib.parse.urlsplit(url).path)
+    assert found and method in ('GET', 'HEAD'), (method, url)
+    body = STORE.get(found.group(2))
+    if body is None:
+        return 404, b'', {}
+    return 200, b'' if method == 'HEAD' else body, {'Docker-Content-Digest': found.group(2)}
+
+
+def _image_manifest(config):
+    """Stores `config` and a raw image manifest for it; the manifest's digest."""
+    return put({'schemaVersion': 2, 'mediaType': MANIFEST_TYPE,
+                'config': {'mediaType': 'application/vnd.oci.image.config.v1+json', 'digest': put(config), 'size': 0},
+                'layers': []})
+
+
+def _substitute(value, mapping):
+    """`value` with every placeholder digest (or its bare hex) replaced by the real digest it stands for."""
+    if isinstance(value, dict):
+        return {key: _substitute(item, mapping) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_substitute(item, mapping) for item in value]
+    if isinstance(value, str):
+        bare = {key.removeprefix('sha256:'): real.removeprefix('sha256:') for key, real in mapping.items()}
+        return mapping.get(value, bare.get(value, value))
+    return value
+
+
+def publish(document, attestation=None):
+    """Publishes to the fake registry the raw content a buildx-shaped `document` describes; its top manifest's digest.
+
+    `document` is {'manifest': ..., 'image': config} with the fixture's placeholder digests: AMD64_DIGEST and
+    ARM64_DIGEST become real image manifests for their configs ('image' is one config, or a map of 'os/architecture' to
+    config), ATTESTATION_DIGEST the stored `attestation` (complete unless given; RAW_FAILS stores none, a str is raw
+    bytes), and the statements its layers name are re-stored about the real image digests. A layer whose digest did not
+    match its blob still does not; a missing one stays missing. None publishes nothing (an unreadable digest).
+    """
+    if document is None:
+        return 'sha256:' + '9' * 64
+    top, configs = document['manifest'], document.get('image')
+    per_platform = configs if isinstance(configs, dict) and 'config' not in configs and configs else None
+    mapping = {}
+    if top.get('mediaType') == INDEX_TYPE:
+        named = {entry.get('digest') for entry in top.get('manifests', [])}
+        for placeholder, platform in ((AMD64_DIGEST, 'linux/amd64'), (ARM64_DIGEST, 'linux/arm64')):
+            if placeholder in named:
+                mapping[placeholder] = _image_manifest(per_platform[platform] if per_platform else configs)
+        attestation = attestation_manifest(SBOM, PROVENANCE_V1) if attestation is None else attestation
+        if isinstance(attestation, dict):
+            restored = []
+            for entry in attestation.get('layers', []) if isinstance(attestation.get('layers'), list) else []:
+                blob = BLOBS.get(entry.get('digest')) if isinstance(entry, dict) else None
+                if blob is None:
+                    restored.append(entry)
+                    continue
+                honest = 'sha256:' + hashlib.sha256(blob).hexdigest() == entry['digest']
+                try:
+                    blob = json.dumps(_substitute(json.loads(blob), mapping)).encode()
+                except ValueError:
+                    pass
+                if honest:
+                    restored.append({**entry, 'digest': put(blob)})
+                else:
+                    STORE[entry['digest']] = blob
+                    restored.append(entry)
+            attestation = {**attestation, 'layers': restored} if isinstance(attestation.get('layers'), list) else attestation
+        if attestation is not RAW_FAILS:
+            mapping[ATTESTATION_DIGEST] = put(attestation.encode() if isinstance(attestation, str) else attestation)
+        return put(_substitute(top, mapping))
+    if top.get('mediaType') == MANIFEST_TYPE:
+        return put({**top, 'config': {**top.get('config', {}), 'digest': put(configs)}})
+    return put(top)
+
+
+def reads_published(document, attestation=None):
+    """A labels_of for exact_action: the real release_labels over `document` published to the fake registry, read for
+    the lookup's DIGEST (the published top manifest stands in for it)."""
+    published = publish(document, attestation)
+
+    def labels_of(digest):
+        assert digest == DIGEST, digest
+        return release_labels(IMAGE, published, http=registry_http)
+
+    return labels_of
 
 
 def standalone(image):
-    """buildx's `{{json .}}` for a single image manifest that is not in an index."""
+    """A single image manifest that is not in an index, with config `image`."""
     return {'name': IMAGE, 'manifest': {'mediaType': MANIFEST_TYPE, 'config': {'digest': 'sha256:' + 'd' * 64}},
             'image': image}
+
+
+class RawReadTests(unittest.TestCase):
+    """Every registry read behind reuse and promotion is raw: a manifest or blob by digest over the registry HTTP API,
+    bounded, and checked against the digest it was asked for. No process (buildx or any other) renders anything."""
+
+    def test_no_process_is_started_for_any_registry_read(self):
+        digest = publish(buildx_index(release_config()))
+        with mock.patch.object(release_module.subprocess, 'run', side_effect=AssertionError('a process was started')):
+            self.assertEqual(release_labels(IMAGE, digest, http=registry_http)['org.opencontainers.image.version'], '2.0.0')
+            self.assertEqual(image_version(IMAGE, digest, release_module._Reader(IMAGE, registry_http)), '2.0.0')
+
+    def test_every_body_must_hash_to_the_digest_it_was_asked_for(self):
+        for target in ('index', 'child', 'config', 'attestation'):
+            with self.subTest(target=target):
+                index = publish(buildx_index(release_config()))
+                entries = json.loads(STORE[index])['manifests']
+                child, attested = entries[0]['digest'], entries[1]['digest']
+                digest = {'index': index, 'child': child, 'attestation': attested,
+                          'config': json.loads(STORE[child])['config']['digest']}[target]
+                original = STORE[digest]
+                STORE[digest] = original + b' '
+                self.assertIsNone(release_labels(IMAGE, index, http=registry_http))
+                STORE[digest] = original
+                self.assertIsNotNone(release_labels(IMAGE, index, http=registry_http))
+
+    def test_an_anonymous_session_asks_for_no_token_and_sends_no_authorization(self):
+        digest = publish(buildx_index(release_config()))
+        seen = []
+
+        def http(method, url, headers, **_):
+            seen.append((url, headers.get('Authorization')))
+            return registry_http(method, url, headers)
+
+        self.assertIsNotNone(release_labels(IMAGE, digest, http=http, anonymous=True))
+        self.assertFalse([url for url, _ in seen if '/token?' in url])
+        self.assertEqual({authorization for _, authorization in seen}, {None})
+
+    def test_a_manifest_over_the_response_cap_is_refused_without_reading_it_all(self):
+        large, chunk, sent, done = 32 * 1024 * 1024, 64 * 1024, {'bytes': 0}, threading.Event()
+
+        def answer(handler):
+            if handler.path.startswith('/token'):
+                _respond(handler, 200, json.dumps({'token': 'registry-token'}).encode())
+                return
+            try:
+                handler.send_response(200)
+                handler.end_headers()
+                while sent['bytes'] < large:
+                    handler.wfile.write(b' ' * chunk)
+                    sent['bytes'] += chunk
+            except OSError:
+                pass  # the client stopped reading
+            finally:
+                done.set()
+
+        registry = _Registry(answer)
+        self.addCleanup(registry.close)
+        with mock.patch.object(release_module, '_MAX_RESPONSE', 64):
+            self.assertIsNone(release_labels(IMAGE, DIGEST, credentials=('actor', 'job-token'), registry=registry.url))
+        self.assertTrue(done.wait(30), 'the server never finished sending')
+        self.assertLess(sent['bytes'], large, 'the whole manifest was read')
+
+
+class _LocalRegistry:
+    """A runner-local registry like the dry run's registry:2: no token service, manifests and blobs by digest, tags,
+    and manifest PUTs. `writes` records each PUT's path."""
+
+    def __init__(self, content, tags):
+        self.content, self.tags, self.writes = dict(content), dict(tags), []
+
+        def answer(handler):
+            found = re.fullmatch(r'/v2/fhir-federation-service/(manifests|blobs)/(.+)', handler.path)
+            if found is None:
+                _respond(handler, 404)
+                return
+            kind, reference = found.groups()
+            if handler.command == 'PUT':
+                body = handler.rfile.read(int(handler.headers['Content-Length']))
+                digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+                self.content[digest] = body
+                self.writes.append(handler.path)
+                if not reference.startswith('sha256:'):
+                    self.tags[reference] = digest
+                handler.send_response(201)
+                handler.send_header('Docker-Content-Digest', digest)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+                return
+            digest = self.tags.get(reference, reference) if kind == 'manifests' else reference
+            body = self.content.get(digest)
+            if body is None:
+                _respond(handler, 404)
+                return
+            handler.send_response(200)
+            handler.send_header('Docker-Content-Digest', digest)
+            handler.send_header('Content-Length', str(len(body)))
+            handler.end_headers()
+            if handler.command != 'HEAD':
+                handler.wfile.write(body)
+
+        self.server = _Registry(answer)
+        self.url = self.server.url
+        self.image = self.url.removeprefix('http://') + '/fhir-federation-service'
+
+    def close(self):
+        self.server.close()
+
+
+class DryRunReuseTests(unittest.TestCase):
+    """The dry run's check of the reuse validator against a real build in a runner-local registry: the real :X.Y.Z
+    must be accepted, and mutated copies of it, written beside it, must be refused. Both sides are required."""
+
+    def local(self, document=None, attestation=None):
+        index = publish(document or buildx_index(release_config()), attestation)
+        registry = _LocalRegistry(STORE, {'2.0.0': index})
+        self.addCleanup(registry.close)
+        return registry
+
+    def test_the_real_build_is_accepted_and_every_mutated_copy_refused(self):
+        registry = self.local()
+
+        self.assertEqual(dry_run_reuse(registry.image, '2.0.0', COMMIT, registry.url), [])
+        self.assertEqual(len(registry.writes), 3, 'two mutated indexes and one mutated attestation')
+        self.assertTrue(all('/manifests/sha256:' in path for path in registry.writes), 'no tag was written')
+
+    def test_a_build_the_reuse_check_refuses_fails_the_dry_run(self):
+        cases = {
+            'no SBOM': self.local(attestation=attestation_manifest(PROVENANCE_V1)),
+            'another commit': self.local(buildx_index(release_config(revision=OTHER_COMMIT))),
+            'another version': self.local(buildx_index(release_config(version='1.9.0'))),
+        }
+        for name, registry in cases.items():
+            with self.subTest(name):
+                problems = dry_run_reuse(registry.image, '2.0.0', COMMIT, registry.url)
+                self.assertEqual(len(problems), 1)
+                self.assertIn('not accepted for reuse', problems[0])
+
+    def test_a_check_that_accepted_the_mutated_copies_fails_the_dry_run(self):
+        registry = self.local()
+        accepting = {'org.opencontainers.image.version': '2.0.0', 'org.opencontainers.image.revision': COMMIT}
+        with mock.patch.object(release_module, 'release_labels', lambda *_, **__: dict(accepting)):
+            problems = dry_run_reuse(registry.image, '2.0.0', COMMIT, registry.url)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(all('is accepted for reuse' in problem for problem in problems), problems)
+
+    def test_only_a_runner_local_registry_is_read_or_written(self):
+        with self.assertRaises(ValueError):
+            dry_run_reuse(IMAGE, '2.0.0', COMMIT, 'https://ghcr.io')
+        with self.assertRaises(ValueError):
+            release_module._put_manifest(release_module._Reader(IMAGE, registry_http, registry='https://ghcr.io'), {})
 
 
 class ManifestTests(unittest.TestCase):
@@ -961,8 +1205,8 @@ class LiveTagTests(unittest.TestCase):
 class PublishStepOrderTests(unittest.TestCase):
     """The live tag is checked after the eligibility recheck, again in the step right before the build pushes, again
     after :X.Y.Z is pushed or reused (whether or not promotion follows, so a tag moved during the build fails the run),
-    and in the same step as the alias move, right before it writes. Every registry read that uses buildx runs after
-    Buildx is set up and GHCR is logged in, and every tag write after the exact-version lookup. Keyed on each step's id
+    and in the same step as the alias move, right before it writes. Every registry read runs after Buildx is set up and
+    GHCR is logged in, and every tag write after the exact-version lookup. Keyed on each step's id
     and what it runs, not its display name, so swapping two steps' commands fails it."""
 
     def test_the_publish_job_checks_the_tag_and_logs_in_before_any_read_and_looks_up_before_any_write(self):

@@ -32,6 +32,15 @@
       only if the version is at least all of them. A floating tag counts as absent only on a 404 for its own manifest;
       anything else that stops its label being read keeps both where they are.
 
+  release_version.py dry-run-reuse
+      In the pull request dry run, after the build is pushed to a runner-local registry (LOCAL_REGISTRY, an http
+      localhost URL; IMAGE is the local image): runs the exact step's reuse check against that real build of
+      RELEASE_VERSION and GITHUB_SHA and requires it to be accepted, then requires mutated copies (written beside it in
+      the local registry) to be refused. Fails on any other outcome.
+
+Every registry read is raw: manifests and blobs over the registry HTTP API by digest, bounded and digest-verified;
+buildx renders nothing that is checked.
+
 The gate reads GITHUB_REPOSITORY, GITHUB_REF, GITHUB_EVENT_NAME and REQUESTED_VERSION (the dispatch input) from the
 environment, and its refusal never repeats the requested value. RELEASE_VERSION and IMAGE name the version and image;
 floating also reads GITHUB_ACTOR and GH_TOKEN (the job token) for the registry.
@@ -269,9 +278,9 @@ _MAX_RESPONSE = 1024 * 1024
 _MAX_BLOB = 16 * 1024 * 1024
 
 
-def _http(method, url, headers, limit=None):
+def _http(method, url, headers, limit=None, data=None):
     """(status, body, headers) of one registry request, never following a redirect; an HTTP error or redirect status
-    is returned, and a transport failure raises OSError.
+    is returned, and a transport failure raises OSError. `data` is a request body (only the dry run's local writes).
 
     The read itself is bounded by `limit` bytes (_MAX_RESPONSE by default): a declared Content-Length over it is refused
     before anything is read, and otherwise at most limit + 1 bytes are read; either way a body over the limit raises
@@ -279,7 +288,7 @@ def _http(method, url, headers, limit=None):
     """
     limit = _MAX_RESPONSE if limit is None else limit
     try:
-        with _OPENER.open(urllib.request.Request(url, method=method, headers=headers), timeout=30) as response:
+        with _OPENER.open(urllib.request.Request(url, data=data, method=method, headers=headers), timeout=30) as response:
             declared = response.headers.get('Content-Length')
             if method != 'HEAD' and declared is not None and int(declared) > limit:
                 raise ValueError(f'The registry declared a {declared}-byte answer, over the {limit}-byte limit.')
@@ -302,20 +311,21 @@ _VERSION_LABEL = 'org.opencontainers.image.version'
 _REVISION_LABEL = 'org.opencontainers.image.revision'
 
 
-def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pull'):
+def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pull', anonymous=False):
     """('absent', None), ('present', digest or None) or ('unreadable', None) for image:tag.
 
     Absent only on a 404 for the named tag's own manifest (the registry HTTP API, with a token for `credentials`, a
-    (user, token) pair, and `scope`). Any other answer, or a failed token request or lookup, is unreadable. The digest
-    is the manifest's Docker-Content-Digest, when the registry sends a well-formed one.
+    (user, token) pair, and `scope`; no token at all when `anonymous`, for the dry run's runner-local registry). Any
+    other answer, or a failed token request or lookup, is unreadable. The digest is the manifest's
+    Docker-Content-Digest, when the registry sends a well-formed one.
     """
-    session = _registry_session(image, http, credentials, registry, scope)
+    session = _registry_session(image, http, credentials, registry, scope, anonymous)
     if session is None:
         return 'unreadable', None
     registry, repository, token = session
     try:
         status, _, answer = http('HEAD', f'{registry}/v2/{repository}/manifests/{tag}',
-                                 {'Authorization': f'Bearer {token}', 'Accept': _MANIFEST_TYPES})
+                                 {**_authorization(token), 'Accept': _MANIFEST_TYPES})
     except (OSError, ValueError, KeyError, TypeError):
         return 'unreadable', None
     if status == 404:
@@ -326,10 +336,13 @@ def manifest(image, tag, http=_http, credentials=None, registry=None, scope='pul
     return 'present', digest if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
 
 
-def _registry_session(image, http, credentials, registry, scope):
-    """(registry base URL, repository, bearer token) for image's registry, or None if no token was issued."""
+def _registry_session(image, http, credentials, registry, scope, anonymous=False):
+    """(registry base URL, repository, bearer token) for image's registry, or None if no token was issued. An
+    `anonymous` session asks for no token (None), for a runner-local registry without a token service."""
     host, _, repository = image.partition('/')
     registry = registry or f'https://{host}'
+    if anonymous:
+        return registry, repository, None
     try:
         headers = {}
         if credentials:
@@ -346,7 +359,12 @@ def _registry_session(image, http, credentials, registry, scope):
 _BLOB_HOSTS = ('pkg-containers.githubusercontent.com',)
 
 
-def fetch_blob(image, digest, http=_blob_http, credentials=None, registry=None):
+def _authorization(token):
+    """The registry request's Authorization header: the bearer token, or none for an anonymous session."""
+    return {'Authorization': f'Bearer {token}'} if token is not None else {}
+
+
+def fetch_blob(image, digest, http=_blob_http, credentials=None, registry=None, anonymous=False):
     """The bytes of blob `digest` in image's repository, or None. The caller must check them against `digest`.
 
     A GET with the registry token, never following redirects itself. A registry that redirects to blob storage (GHCR
@@ -355,12 +373,12 @@ def fetch_blob(image, digest, http=_blob_http, credentials=None, registry=None):
     authenticated manifest named. Any other answer, a second redirect, or a blob over _MAX_BLOB (16 MiB, bounded in
     the read itself) is None.
     """
-    session = _registry_session(image, http, credentials, registry, 'pull')
+    session = _registry_session(image, http, credentials, registry, 'pull', anonymous)
     if session is None:
         return None
     registry, repository, token = session
     try:
-        status, body, headers = http('GET', f'{registry}/v2/{repository}/blobs/{digest}', {'Authorization': f'Bearer {token}'})
+        status, body, headers = http('GET', f'{registry}/v2/{repository}/blobs/{digest}', _authorization(token))
         if status in (301, 302, 303, 307, 308):
             location = next((value for name, value in headers.items() if name.lower() == 'location'), None)
             target = urllib.parse.urlsplit(location) if isinstance(location, str) else None
@@ -396,9 +414,10 @@ def _statement_valid(blob, digest, predicate_type, subject):
 
 
 def _predicate_valid(predicate_type, predicate):
-    """Whether `predicate` has the minimal required fields of its type's schema: an SPDX document (spdxVersion
-    SPDX-..., SPDXID, name), SLSA provenance v0.2 (builder.id, buildType) or v1 (buildDefinition.buildType,
-    runDetails.builder.id), each a non-empty string. Any other type is not valid."""
+    """Whether `predicate` has the required fields of its type's schema, each a non-empty string: an SPDX 2.3 document
+    (spdxVersion SPDX-..., SPDXID, name, dataLicense, documentNamespace, and creationInfo with created and a non-empty
+    creators list of non-empty strings), SLSA provenance v0.2 (builder.id, buildType) or v1
+    (buildDefinition.buildType, runDetails.builder.id). Any other type is not valid."""
     def text(*path):
         value = predicate
         for key in path:
@@ -406,7 +425,11 @@ def _predicate_valid(predicate_type, predicate):
         return value if isinstance(value, str) and value else None
 
     if predicate_type == _SBOM:
-        return bool((text('spdxVersion') or '').startswith('SPDX-') and text('SPDXID') and text('name'))
+        creators = predicate.get('creationInfo', {}).get('creators') if isinstance(predicate.get('creationInfo'), dict) else None
+        return bool((text('spdxVersion') or '').startswith('SPDX-') and text('SPDXID') and text('name')
+                    and text('dataLicense') and text('documentNamespace') and text('creationInfo', 'created')
+                    and isinstance(creators, list) and creators
+                    and all(isinstance(creator, str) and creator for creator in creators))
     if predicate_type == 'https://slsa.dev/provenance/v0.2':
         return bool(text('builder', 'id') and text('buildType'))
     if predicate_type == 'https://slsa.dev/provenance/v1':
@@ -442,29 +465,28 @@ def exact_action(state, expected, labels_of):
     return 'reuse', digest
 
 
-def registry_version(image, tag, http=_http, run=subprocess.run, credentials=None, registry=None):
+def registry_version(image, tag, http=_http, credentials=None, registry=None, blob_http=None):
     """The OCI version label of image:tag in its registry: '' if the tag is absent, None if that cannot be established.
 
     Absence is proved only by a 404 for the named tag's own manifest (the registry HTTP API, with a pull token for
     `credentials`, a (user, token) pair). Any other answer, or a failed token or lookup, is unreadable. When the tag
-    exists, its label is read with buildx by the digest that lookup returned (Docker-Content-Digest, sha256 and 64
-    lowercase hex), never by the mutable tag, so the labels compared are those of the manifest found; a missing or
-    invalid digest is unreadable. Any failure reading the labels, including a "not found" for a child manifest or
-    config blob, is unreadable too. `http` and `run` are the injectable network and process boundaries, and `registry`
-    the registry's base URL (https://<the image's host> by default).
+    exists, its label is read by the digest that lookup returned (Docker-Content-Digest, sha256 and 64 lowercase hex),
+    never by the mutable tag, so the labels compared are those of the manifest found; a missing or invalid digest is
+    unreadable. Any failure reading the labels, including a missing child manifest or config blob, is unreadable too.
+    `http` (manifests) and `blob_http` (blobs, `http` too when given alone) are the injectable network boundary, and
+    `registry` the registry's base URL (https://<the image's host> by default).
     """
     found, digest = manifest(image, tag, http=http, credentials=credentials, registry=registry)
     if found == 'absent':
         return ''
     if found != 'present' or not digest or not _DIGEST.fullmatch(digest):
         return None
-    return image_version(f'{image}@{digest}', run=run)
+    return image_version(image, digest, _Reader(image, http, credentials, registry, blob_http=blob_http))
 
 
-def image_version(reference, run=subprocess.run):
-    """The OCI version label of the image `reference` names (a tag or a digest), or None if it cannot be read: buildx
-    failing for any reason, including a "not found" for a child manifest or config blob, or a missing label."""
-    labels = image_labels(reference, run=run)
+def image_version(image, digest, reader=None):
+    """The OCI version label of image@digest, or None if it cannot be read (see image_labels) or is missing."""
+    labels = image_labels(image, digest, reader)
     label = labels.get(_VERSION_LABEL) if labels else None
     return label if isinstance(label, str) and label else None
 
@@ -472,20 +494,99 @@ def image_version(reference, run=subprocess.run):
 _INDEX_TYPES = ('application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json')
 _IMAGE_TYPES = ('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json')
 _LINUX_AMD64 = {'architecture': 'amd64', 'os': 'linux'}
+_UNKNOWN_PLATFORM = {'architecture': 'unknown', 'os': 'unknown'}
+
+
+class _Reader:
+    """Raw reads of one image repository's manifests and blobs, by digest, over the registry HTTP API.
+
+    Nothing else reads a registry for these checks: no buildx (or any other) loader renders or fetches anything, so no
+    tool's behaviour, now or in a later version, can fetch an SBOM or provenance payload outside the bounds. A manifest
+    is one bounded read (_http, _MAX_RESPONSE); a blob (a config, or an attestation's in-toto statement) is fetch_blob's
+    bounded read (_MAX_BLOB). Every body must hash to the digest it was asked for, so what is checked is exactly what the
+    digest names. `anonymous` is for a runner-local registry with no token service (the dry run's).
+    """
+
+    def __init__(self, image, http=None, credentials=None, registry=None, anonymous=False, blob_http=None):
+        self.image, self.credentials, self.registry, self.anonymous = image, credentials, registry, anonymous
+        self.http = http or _http
+        self.blob_http = blob_http or http or _blob_http
+
+    def manifest(self, digest):
+        """The JSON object stored as manifest `digest`, or None (unreadable, over the bound, or not that digest)."""
+        session = _registry_session(self.image, self.http, self.credentials, self.registry, 'pull', self.anonymous)
+        if session is None or not _DIGEST.fullmatch(str(digest)):
+            return None
+        registry, repository, token = session
+        try:
+            status, body, _ = self.http('GET', f'{registry}/v2/{repository}/manifests/{digest}',
+                                        {**_authorization(token), 'Accept': _MANIFEST_TYPES})
+        except (OSError, ValueError):
+            return None
+        return _json_object(body, digest) if status == 200 else None
+
+    def blob(self, digest):
+        """The bytes of blob `digest`, or None (unreadable, over the bound, or not that digest)."""
+        if not _DIGEST.fullmatch(str(digest)):
+            return None
+        body = fetch_blob(self.image, digest, http=self.blob_http, credentials=self.credentials, registry=self.registry,
+                          anonymous=self.anonymous)
+        return body if _hashes_to(body, digest) else None
+
+    def config(self, image_manifest):
+        """The config object of an image manifest, read by its digest, or None."""
+        descriptor = image_manifest.get('config') if isinstance(image_manifest, dict) else None
+        body = self.blob(descriptor.get('digest')) if isinstance(descriptor, dict) else None
+        return _json_object(body) if body is not None else None
+
+
+def _hashes_to(body, digest):
+    return isinstance(body, bytes) and 'sha256:' + hashlib.sha256(body).hexdigest() == digest
+
+
+def _json_object(body, digest=None):
+    """`body` parsed as a JSON object, or None; when `digest` is given, the body must hash to it."""
+    if digest is not None and not _hashes_to(body, digest):
+        return None
+    try:
+        document = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _document(reader, digest):
+    """{'manifest': the manifest at `digest`, 'image': the config of its one runnable image (None if there is not exactly
+    one)}, read raw, or None if the manifest itself cannot be read. For an index the runnable image is its one entry
+    whose platform is not unknown/unknown, read by its digest; a standalone image manifest is its own runnable image."""
+    top = reader.manifest(digest)
+    if top is None:
+        return None
+    kind, child = top.get('mediaType'), None
+    if kind in _INDEX_TYPES:
+        entries = top.get('manifests')
+        runnable = [entry for entry in entries if isinstance(entry, dict) and entry.get('platform') != _UNKNOWN_PLATFORM] \
+            if isinstance(entries, list) else []
+        if len(runnable) == 1 and runnable[0].get('mediaType') in _IMAGE_TYPES:
+            child = reader.manifest(runnable[0].get('digest'))
+    elif kind in _IMAGE_TYPES:
+        child = top
+    image_manifest = child if isinstance(child, dict) and child.get('mediaType') in _IMAGE_TYPES else None
+    return {'manifest': top, 'image': reader.config(image_manifest) if image_manifest else None}
 
 
 def _is_attestation_of(entry, image_digest):
     """Whether an index entry is exactly buildx's attestation manifest for the image `image_digest`."""
     annotations = entry.get('annotations')
     return (entry.get('mediaType') in _IMAGE_TYPES
-            and entry.get('platform') == {'architecture': 'unknown', 'os': 'unknown'}
+            and entry.get('platform') == _UNKNOWN_PLATFORM
             and isinstance(annotations, dict)
             and annotations.get('vnd.docker.reference.type') == 'attestation-manifest'
             and annotations.get('vnd.docker.reference.digest') == image_digest)
 
 
 def _single_linux_amd64(whole):
-    """The config of the one runnable linux/amd64 image in buildx's `{{json .}}` document, or None (see image_labels)."""
+    """The config of the one runnable linux/amd64 image in a raw _document, or None (see image_labels)."""
     if not isinstance(whole, dict) or not isinstance(whole.get('manifest'), dict):
         return None
     manifest, config = whole['manifest'], whole.get('image')
@@ -494,7 +595,7 @@ def _single_linux_amd64(whole):
         entries = manifest.get('manifests')
         if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
             return None
-        images = [entry for entry in entries if entry.get('platform') != {'architecture': 'unknown', 'os': 'unknown'}]
+        images = [entry for entry in entries if entry.get('platform') != _UNKNOWN_PLATFORM]
         if len(images) != 1 or images[0].get('platform') != _LINUX_AMD64 or images[0].get('mediaType') not in _IMAGE_TYPES:
             return None
         if not all(_is_attestation_of(entry, images[0].get('digest')) for entry in entries if entry is not images[0]):
@@ -506,31 +607,19 @@ def _single_linux_amd64(whole):
     return config
 
 
-def image_labels(reference, run=subprocess.run):
-    """The OCI labels of the one linux/amd64 image `reference` names (a tag or a digest), or None if they cannot be read.
+def image_labels(image, digest, reader=None):
+    """The OCI labels of the one linux/amd64 image at image@digest, or None if they cannot be read.
     The floating tags' label reads use this structure check alone; reuse uses release_labels, which adds the release
     shape and its attestations.
 
-    Read from one `buildx imagetools inspect --format '{{json .}}'`, so the structure and the labels are the same
-    snapshot. Promotion moves the whole manifest, so it must hold exactly one runnable image, linux/amd64 (no variant):
-    a standalone image manifest, or an index of that one image plus only attestation manifests exactly as buildx writes
-    them (platform unknown/unknown, annotated as the attestation-manifest of that image). Any other entry, a second
-    image of any platform or version, an unknown manifest type, a config that is not linux/amd64, or buildx failing
-    (including a "not found" for a child manifest or config blob) is None.
+    Read raw (_Reader: bounded, digest-verified registry reads). Promotion moves the whole manifest, so it must hold
+    exactly one runnable image, linux/amd64 (no variant): a standalone image manifest, or an index of that one image plus
+    only attestation manifests exactly as buildx writes them (platform unknown/unknown, annotated as the
+    attestation-manifest of that image). Any other entry, a second image of any platform or version, an unknown manifest
+    type, a config that is not linux/amd64, or any unreadable manifest or config is None.
     """
-    return _labels(_single_linux_amd64(_inspect(reference, run)))
-
-
-def _inspect(reference, run):
-    """buildx's `{{json .}}` for `reference`, or None if buildx fails or answers something other than JSON."""
-    inspected = run(['docker', 'buildx', 'imagetools', 'inspect', reference, '--format', '{{json .}}'],
-                    capture_output=True, text=True)
-    if inspected.returncode != 0:
-        return None
-    try:
-        return json.loads(inspected.stdout)
-    except ValueError:
-        return None
+    reader = reader or _Reader(image)
+    return _labels(_single_linux_amd64(_document(reader, digest)))
 
 
 def _labels(config):
@@ -542,52 +631,44 @@ def _labels(config):
 
 _SBOM = 'https://spdx.dev/Document'
 _PROVENANCE = ('https://slsa.dev/provenance/v0.2', 'https://slsa.dev/provenance/v1')
+_IN_TOTO_LAYER = 'application/vnd.in-toto+json'
+_PREDICATE_TYPE = 'in-toto.io/predicate-type'
 
 
-def release_labels(image, digest, run=subprocess.run, fetch=None):
+def release_labels(image, digest, http=None, credentials=None, registry=None, anonymous=False, blob_http=None):
     """The OCI labels of the release image@digest, or None unless it is a release exactly as this workflow publishes it.
 
     image_labels' checks, and more, because reuse promotes this digest: it must be an OCI index (never a standalone
     image manifest, such as the index's runnable child) of exactly one runnable linux/amd64 image and exactly one buildx
     attestation manifest for that image, and that attestation (read raw, by its digest) must carry an in-toto layer with
-    an SPDX SBOM and one with SLSA provenance (v0.2 or v1). Each of those layers' blobs is fetched by its digest
-    (`fetch(image, digest)`, fetch_blob by default) and must be exactly that blob and an in-toto Statement (v0.1 or v1)
-    whose predicateType is the layer's annotation, whose predicate has its schema's required fields (_predicate_valid),
-    and whose subject names the runnable image's digest. The `{{json .}}` inspection fetches the attestation manifest
-    but never these payloads; they come only through `fetch`, which bounds the read. Anything missing or unreadable is None.
+    an SPDX SBOM and one with SLSA provenance (v0.2 or v1). Each of those layers' blobs is read by its digest and must be
+    exactly that blob and an in-toto Statement (v0.1 or v1) whose predicateType is the layer's annotation, whose
+    predicate has its schema's required fields (_predicate_valid), and whose subject names the runnable image's digest.
+    Every read is raw, bounded and digest-verified (_Reader). Anything missing or unreadable is None.
 
     This establishes matching labels, platform and a self-consistent attestation, not who produced them: the provenance
     is not verified against a trusted signer.
     """
-    fetch = fetch or fetch_blob
-    whole = _inspect(f'{image}@{digest}', run)
-    if not isinstance(whole, dict) or not isinstance(whole.get('manifest'), dict):
-        return None
-    if whole['manifest'].get('mediaType') not in _INDEX_TYPES or _single_linux_amd64(whole) is None:
+    reader = _Reader(image, http, credentials, registry, anonymous, blob_http)
+    whole = _document(reader, digest)
+    if whole is None or whole['manifest'].get('mediaType') not in _INDEX_TYPES or _single_linux_amd64(whole) is None:
         return None
     entries = whole['manifest']['manifests']
-    attestations = [entry for entry in entries if entry.get('platform') == {'architecture': 'unknown', 'os': 'unknown'}]
-    if len(entries) != 2 or len(attestations) != 1 or not _DIGEST.fullmatch(str(attestations[0].get('digest', ''))):
+    attestations = [entry for entry in entries if entry.get('platform') == _UNKNOWN_PLATFORM]
+    if len(entries) != 2 or len(attestations) != 1:
         return None
-    raw = run(['docker', 'buildx', 'imagetools', 'inspect', f"{image}@{attestations[0]['digest']}", '--raw'],
-              capture_output=True, text=True)
-    if raw.returncode != 0:
-        return None
-    try:
-        attestation = json.loads(raw.stdout)
-    except ValueError:
-        return None
-    if not isinstance(attestation, dict) or attestation.get('mediaType') not in _IMAGE_TYPES:
+    attestation = reader.manifest(attestations[0].get('digest'))
+    if attestation is None or attestation.get('mediaType') not in _IMAGE_TYPES:
         return None
     layers = attestation.get('layers')
     if not isinstance(layers, list):
         return None
     statements = [
-        (layer.get('digest'), layer['annotations'].get('in-toto.io/predicate-type'))
+        (layer.get('digest'), layer['annotations'].get(_PREDICATE_TYPE))
         for layer in layers
-        if isinstance(layer, dict) and layer.get('mediaType') == 'application/vnd.in-toto+json'
+        if isinstance(layer, dict) and layer.get('mediaType') == _IN_TOTO_LAYER
         and isinstance(layer.get('annotations'), dict)
-        and layer['annotations'].get('in-toto.io/predicate-type') in (_SBOM, *_PROVENANCE)]
+        and layer['annotations'].get(_PREDICATE_TYPE) in (_SBOM, *_PROVENANCE)]
     predicates = {predicate for _, predicate in statements}
     if _SBOM not in predicates or not predicates.intersection(_PROVENANCE):
         return None
@@ -595,9 +676,77 @@ def release_labels(image, digest, run=subprocess.run, fetch=None):
     for layer_digest, predicate in statements:
         if not isinstance(layer_digest, str) or not _DIGEST.fullmatch(layer_digest):
             return None
-        if not _statement_valid(fetch(image, layer_digest), layer_digest, predicate, child):
+        if not _statement_valid(reader.blob(layer_digest), layer_digest, predicate, child):
             return None
     return _labels(_single_linux_amd64(whole))
+
+
+_LOCAL_HOSTS = ('localhost', '127.0.0.1')
+
+
+def _put_manifest(reader, document, tag=None):
+    """Writes `document` as a manifest to the runner-local registry (by its digest, or under `tag`); its digest, or
+    None. Only ever a local registry: the dry run's mutated copies."""
+    if urllib.parse.urlsplit(reader.registry or '').hostname not in _LOCAL_HOSTS:
+        raise ValueError('Only a runner-local registry is written to.')
+    body = json.dumps(document).encode()
+    digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+    _, _, repository = reader.image.partition('/')
+    try:
+        status, _, _ = reader.http('PUT', f'{reader.registry}/v2/{repository}/manifests/{tag or digest}',
+                                   {'Content-Type': document.get('mediaType', '')}, data=body)
+    except (OSError, ValueError):
+        return None
+    return digest if status in (200, 201) else None
+
+
+def dry_run_reuse(image, version, commit, registry, http=None):
+    """Problems found running the reuse check against a real build in a runner-local registry; empty when it holds.
+
+    The real :version, as the pinned builder pushed it, must be accepted for reuse (exact_action and release_labels,
+    exactly as a rerun of a release would run them). The same check must refuse mutated copies of it, each written to
+    the local registry beside it: the index without its attestation, an attestation whose SBOM and provenance layers
+    carry each other's predicate type, and the real index read against another commit. `registry` must be local.
+    """
+    if urllib.parse.urlsplit(registry).hostname not in _LOCAL_HOSTS:
+        raise ValueError('The dry run reads only a runner-local registry.')
+    reader = _Reader(image, http, registry=registry, anonymous=True)
+
+    def labels_of(digest):
+        return release_labels(image, digest, http=http, registry=registry, anonymous=True)
+
+    state = manifest(image, version, http=reader.http, registry=registry, anonymous=True)
+    action, detail = exact_action(state, (version, commit), labels_of)
+    if action != 'reuse':
+        return [f'The real build of :{version} is not accepted for reuse ({detail or action}).']
+    problems = []
+    if exact_action(state, (version, '0' * 40), labels_of)[0] != 'fail':
+        problems.append('The real build is accepted for reuse against another commit.')
+    index = reader.manifest(detail)
+    entries = index.get('manifests', []) if index else []
+    attested = next((entry for entry in entries if entry.get('platform') == _UNKNOWN_PLATFORM), None)
+    attestation = reader.manifest(attested.get('digest')) if attested else None
+    if attestation is None:
+        return problems + ['The real build\'s attestation manifest could not be read to mutate it.']
+    mutations = {'the index without its attestation': {**index, 'manifests': [e for e in entries if e is not attested]}}
+    swapped = json.loads(json.dumps(attestation))
+    in_toto = [layer for layer in swapped.get('layers', []) if layer.get('mediaType') == _IN_TOTO_LAYER]
+    types = [layer.get('annotations', {}).get(_PREDICATE_TYPE) for layer in in_toto]
+    if _SBOM in types and any(kind in _PROVENANCE for kind in types):
+        for layer in in_toto:
+            kind = layer['annotations'][_PREDICATE_TYPE]
+            layer['annotations'][_PREDICATE_TYPE] = next(other for other in types if (other == _SBOM) != (kind == _SBOM))
+        swapped_digest = _put_manifest(reader, swapped)
+        size = len(json.dumps(swapped).encode())
+        mutations['an attestation whose SBOM and provenance layers are swapped'] = {**index, 'manifests': [
+            {**entry, 'digest': swapped_digest, 'size': size} if entry is attested else entry for entry in entries]}
+    for name, document in mutations.items():
+        mutated = _put_manifest(reader, document)
+        if mutated is None:
+            problems.append(f'{name} could not be written to the local registry.')
+        elif exact_action(('present', mutated), (version, commit), labels_of)[0] != 'fail':
+            problems.append(f'{name} is accepted for reuse.')
+    return problems
 
 
 def _floating():
@@ -626,13 +775,24 @@ def _exact():
     if checked_out != commit:
         return _refuse('The checked-out commit is not the run\'s commit, so an existing image cannot be checked against it.')
     credentials = (os.environ['GITHUB_ACTOR'], os.environ['GH_TOKEN'])
-    action, detail = exact_action(state, (version, commit), lambda digest: release_labels(
-        image, digest, fetch=lambda repository, blob: fetch_blob(repository, blob, credentials=credentials)))
+    action, detail = exact_action(state, (version, commit),
+                                  lambda digest: release_labels(image, digest, credentials=credentials))
     if action == 'fail':
         return _refuse(detail)
     _output(exists=str(action == 'reuse').lower(), digest=detail or '')
     print(f':{version} exists as {detail}; it is not rebuilt, and only promotion is re-evaluated.' if action == 'reuse'
           else f':{version} does not exist yet; it is built and pushed.')
+    return 0
+
+
+def _dry_run_reuse():
+    version, image, registry = os.environ['RELEASE_VERSION'], os.environ['IMAGE'], os.environ['LOCAL_REGISTRY']
+    problems = dry_run_reuse(image, version, os.environ['GITHUB_SHA'], registry)
+    for problem in problems:
+        _refuse(problem)
+    if problems:
+        return 1
+    print(f'The reuse check accepts the real {image}:{version} and refuses each mutated copy.')
     return 0
 
 
@@ -661,6 +821,8 @@ def main(argv):
         return _exact()
     if len(argv) == 2 and argv[1] == 'floating':
         return _floating()
+    if len(argv) == 2 and argv[1] == 'dry-run-reuse':
+        return _dry_run_reuse()
     print(__doc__, file=sys.stderr)
     return 2
 
