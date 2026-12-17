@@ -45,8 +45,7 @@ To run a version that has no published image, build it yourself from the [Docker
 
 ## Platforms
 
-The image is built and published for **`linux/amd64` only**. No other platform, such as `linux/arm64`, is built,
-published or tested, and a published release is an index of exactly one `linux/amd64` image and its attestation. The
+The release workflow targets only linux/amd64; no 1.0.0 image has been published. A release would be an index of exactly one `linux/amd64` image and its attestation. The
 Dockerfile's base images are multi-platform, so a local build on another architecture may succeed, but that image is
 not tested.
 

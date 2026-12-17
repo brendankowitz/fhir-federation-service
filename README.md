@@ -158,8 +158,7 @@ the run fails), then re-reads the repository's `v*` tags and the registry's curr
 only if `X.Y.Z` is at least all of them (if a current version label can't be read, they stay where they are). So a
 re-run or slow older release does not move them backwards; only a push to the registry from outside this workflow can
 still race it. Only the tag `v<version>` in this repository can publish, and a manual dispatch must name the same
-version. The image is built and published for **`linux/amd64` only**; no other platform (such as `linux/arm64`) is
-built, published or tested. Until a
+version. The release workflow targets only linux/amd64; no 1.0.0 image has been published. Until a
 version is tagged, build the image locally as described in [deploy/README.md](deploy/README.md).
 
 ## Configuration
