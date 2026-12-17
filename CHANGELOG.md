@@ -124,7 +124,8 @@ These are documented in the [search support](docs/site/status.md), [limits](docs
 - **Include declarations must be explicit.** An owner that declares only a wildcard include (`*` or `Observation:*`),
   rather than the typed or untyped `Observation:subject` one, keeps the host at the reference view: token lists,
   `_include` and `_has` get 400 `not-supported`.
-- **Deployment.** The container serves plain HTTP on port 8080, so terminate TLS at ingress. Only the release image is
+- **Deployment.** The image is `linux/amd64` only; no other platform is built, published or tested. The container
+  serves plain HTTP on port 8080, so terminate TLS at ingress. Only the release image is
   pinned: the Compose placeholder shards use the `busybox:stable` tag, and the test projects have no lock files. The
   stock host does not configure Data Protection key persistence; operators must persist and protect the key ring
   shared by replicas.

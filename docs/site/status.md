@@ -101,7 +101,7 @@ The [container oracle][container-oracle] runs the stock host (`PrototypeCatalog`
 |---|---|---|---|
 | `unique-id-colocated`, `unique-id-cross-shard` | the oracle placements | Patient view: ids are unique across owners, so nothing witnesses a reference path | Patient `name`, `given` and `_id` compared with the oracle server; chains and includes `400 not-supported`; the shards' own chain searches, merged as a Passthrough federation, still meet the manifest, and the cross-shard one misses exactly `obs-orchid-2` |
 | `collision` | the collision corpus | Patient view | `Patient?name=` compared; chains and includes `400 not-supported` |
-| `reference` | the native corpora (collision, then reference) | full view (observed in a local run; see below) | chains, `_revinclude`, token lists of two and three, `_include` and `_has` compared; a four-value token list `400 too-costly` and a Passthrough chain `400 not-supported` |
+| `reference` | the native corpora (collision, then reference) | full view (observed in CI on main at `2069fc0`, the merge of #67, and in a local run; see below) | chains, `_revinclude`, token lists of two and three, `_include` and `_has` compared; a four-value token list `400 too-costly` and a Passthrough chain `400 not-supported` |
 
 The gateway now accepts the untyped `Observation:subject` declaration that both pinned images make, so the real-container oracle expects token-OR arities 2–3, `_include` and `_has` to be positive comparisons and arity 4 to be the over-cap refusal. Three runs of the `reference` scenario are on record, on different gateway builds:
 
