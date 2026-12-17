@@ -108,8 +108,12 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
     public void Mutation_YieldsExactlyItsFindings(string mutation)
     {
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
+        IReadOnlyList<ObservedPage> observed = walk();
 
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk()).ShouldBe(findings);
+        IReadOnlyList<Finding> judged = AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, observed);
+
+        judged.ShouldBe(findings);
+        ServedText.ShouldNotBeEchoedBy(judged, observed);
     }
 
     [Theory]
@@ -117,8 +121,12 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
     public void IncludeTheQueryDidNotRequest_IsAnInvalidArtifact(string surface)
     {
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding finding) = Unrequested[surface];
+        IReadOnlyList<ObservedPage> observed = walk();
 
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk()).ShouldBe([finding]);
+        IReadOnlyList<Finding> judged = AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, observed);
+
+        judged.ShouldBe([finding]);
+        ServedText.ShouldNotBeEchoedBy(judged, observed);
     }
 
     [Fact]

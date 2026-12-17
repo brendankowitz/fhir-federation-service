@@ -68,7 +68,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
             [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only stray next"] = (
             Owner,
-            () => CountOwner.EditPage(1, bundle => bundle["link"]!.AsArray().Add(new JsonObject { ["relation"] = "next", ["url"] = PlacementFixtures.GatewayRoot + "/Patient?ct=1" })),
+            () => CountOwner.EditPage(1, bundle => bundle["link"]!.AsArray().Add(new JsonObject { ["relation"] = "next", ["url"] = PlacementFixtures.GatewayRoot + "/Patient?ct=" + Cursor(1) })),
             () => Companion(Owner),
             [Invalid(1, "The count-only page has a next link.")]),
         ["count-only second page"] = (
@@ -131,14 +131,24 @@ public sealed class AuthoritativeCopyDetectorCountTests
     public void Mutation_YieldsExactlyItsFindings(string mutation)
     {
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Func<IReadOnlyList<ObservedPage>?> companion, Finding[] findings) = Mutations[mutation];
+        (IReadOnlyList<ObservedPage> observed, IReadOnlyList<ObservedPage>? observedCompanion) = (walk(), companion());
 
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk(), companion()).ShouldBe(findings);
+        IReadOnlyList<Finding> judged = AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, observed, observedCompanion);
+
+        judged.ShouldBe(findings);
+        ServedText.ShouldNotBeEchoedBy(judged, observed, observedCompanion);
     }
 
     [Fact]
-    public void TotalOnASearchThatRequestedNone_IsInvalid() =>
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.search.owner"), PlacementFixtures.GatewayRoot, WalkWithTotal("Patient", 1, [EastOwner]))
-            .ShouldBe([new Finding(Surface.Search, InvalidArtifact, 1, null, null, 0, 0, "The page carries a total, but none was requested.")]);
+    public void TotalOnASearchThatRequestedNone_IsInvalid()
+    {
+        IReadOnlyList<ObservedPage> walk = WalkWithTotal("Patient", 1, [EastOwner]);
+
+        IReadOnlyList<Finding> findings = AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.search.owner"), PlacementFixtures.GatewayRoot, walk);
+
+        findings.ShouldBe([new Finding(Surface.Search, InvalidArtifact, 1, null, null, 0, 0, "The page carries a total, but none was requested.")]);
+        ServedText.ShouldNotBeEchoedBy(findings, walk);
+    }
 
     [Fact]
     public void CompanionForACaseWithoutOne_IsRefused() =>

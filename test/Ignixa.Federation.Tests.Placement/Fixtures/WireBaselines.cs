@@ -148,8 +148,14 @@ internal static class WireBaselines
     ];
 
     /// <summary>
-    /// The gateway pages for <paramref name="pages"/> in order: each nonterminal page links <c>next</c> to
-    /// <c>{root}/{type}?ct=N</c>, the last has none, and <paramref name="total"/> is written on every page when given.
+    /// The continuation token a walk's page <paramref name="page"/> serves in its <c>next</c> link. It is distinctive, so
+    /// a finding detail that echoes a token is caught even without the <c>ct=</c> around it.
+    /// </summary>
+    public static string Cursor(int page) => $"zq7k{page}";
+
+    /// <summary>
+    /// The gateway pages for <paramref name="pages"/> in order: each nonterminal page N links <c>next</c> to
+    /// <c>{root}/{type}?ct=</c><see cref="Cursor"/>(N), the last has none, and <paramref name="total"/> is written on every page when given.
     /// </summary>
     public static IReadOnlyList<ObservedPage> Walk(string type, params WireEntry[][] pages) => WalkWithTotal(type, null, pages);
 
@@ -160,7 +166,7 @@ internal static class WireBaselines
             var links = new JsonArray(Link("self", $"{PlacementFixtures.GatewayRoot}/{type}?page={index + 1}"));
             if (index < pages.Length - 1)
             {
-                links.Add(Link("next", $"{PlacementFixtures.GatewayRoot}/{type}?ct={index + 1}"));
+                links.Add(Link("next", $"{PlacementFixtures.GatewayRoot}/{type}?ct={Cursor(index + 1)}"));
             }
 
             var bundle = new JsonObject { ["resourceType"] = "Bundle", ["type"] = "searchset" };

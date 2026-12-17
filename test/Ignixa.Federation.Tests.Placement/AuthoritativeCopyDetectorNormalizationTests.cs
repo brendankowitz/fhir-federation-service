@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Ignixa.Federation.Tests.Placement.Fixtures;
 using Shouldly;
 using static Ignixa.Federation.Tests.Placement.Fixtures.WireBaselines;
@@ -11,7 +10,7 @@ namespace Ignixa.Federation.Tests.Placement;
 /// The detector refuses malformed or incomplete walks as <see cref="FindingReason.InvalidArtifact"/> before any
 /// comparison. Each row mutates the <c>offline.search.mixed</c> baseline once; the untouched baseline is the twin.
 /// </summary>
-public sealed partial class AuthoritativeCopyDetectorNormalizationTests
+public sealed class AuthoritativeCopyDetectorNormalizationTests
 {
     private const string Root = PlacementFixtures.GatewayRoot;
 
@@ -19,40 +18,37 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
 
     private const string MalformedText = "The page body is not well-formed Unicode text.";
 
-    /// <summary>The body values a detail names by design: the structure it checks, never a value the server chose.</summary>
-    private static readonly string[] Structural = ["Bundle", "searchset", "self", "next", "match", "include", "Patient"];
-
     private static readonly Dictionary<string, (Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
         ["no page"] = (() => [], [Invalid(null, null, "No page was observed.")]),
         ["status 503"] = (() => [.. SearchMixed.Select((page, index) => index == 1 ? page with { Status = 503 } : page)], [Invalid(2, null, "The page has status 503, not 200.")]),
         ["not json"] = (() => [new ObservedPage(200, "<html>oops</html>"), .. SearchMixed.Skip(1)], [Invalid(1, null, "The page body is not a JSON object.")]),
         ["not a searchset"] = (() => SearchMixed.EditPage(1, bundle => bundle["type"] = "batch-response"), [Invalid(1, null, "The page is not a searchset Bundle.")]),
-        ["previous relation"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("previous", Root + "/Patient?ct=0"))), [Invalid(1, null, "A link relation is neither self nor next.")]),
+        ["previous relation"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("previous", Root + "/Patient?ct=" + Cursor(0)))), [Invalid(1, null, "A link relation is neither self nor next.")]),
         ["upper-case next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["relation"] = "NEXT"), [Invalid(1, null, "A link relation is neither self nor next.")]),
-        ["two next links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("next", Root + "/Patient?ct=9"))), [Invalid(1, null, "The page 1 has 2 next links.")]),
+        ["two next links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("next", Root + "/Patient?ct=" + Cursor(9)))), [Invalid(1, null, "The page 1 has 2 next links.")]),
         ["foreign next"] = (
-            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = "https://east.placement.test/tenant-a/Patient?ct=1"),
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = "https://east.placement.test/tenant-a/Patient?ct=" + Cursor(1)),
             [Invalid(1, null, "The page 1 has a next link that is not an absolute url under the shard base it was fetched from.")]),
         ["next for another type"] = (
-            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Observation?ct=1"),
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Observation?ct=" + Cursor(1)),
             [Invalid(1, null, "The next link is not an opaque continuation of the gateway search for Patient.")]),
         ["next with an empty token"] = (
             () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct="),
             [Invalid(1, null, "The next link is not an opaque continuation of the gateway search for Patient.")]),
         ["next with a second parameter"] = (
-            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1&_count=1"),
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(1) + "&_count=1"),
             [Invalid(1, null, "The next link is not an opaque continuation of the gateway search for Patient.")]),
         ["truncated"] = (() => [.. SearchMixed.Take(2)], [Invalid(2, null, "The last observed page has a next link, so the walk is truncated.")]),
         ["missing next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().RemoveAt(1)), [Invalid(1, null, "The page has no next link, but another page follows.")]),
-        ["cycle"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1"), [Invalid(2, null, "The page repeats an earlier next link.")]),
-        ["cycle through an escaped token"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%31"), [Invalid(2, null, "The page repeats an earlier next link.")]),
-        ["next token with a lone percent"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1%"), [Invalid(1, null, MalformedToken)]),
-        ["next token with a truncated escape"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=1%3"), [Invalid(1, null, MalformedToken)]),
-        ["next token with a non-hex escape"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%G2"), [Invalid(2, null, MalformedToken)]),
-        ["next token escaping invalid UTF-8"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%FF"), [Invalid(1, null, MalformedToken)]),
-        ["next token escaping an encoded surrogate"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=%ED%A0%80"), [Invalid(1, null, MalformedToken)]),
-        ["next token with a non-ASCII character"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=\u00e9"), [Invalid(1, null, MalformedToken)]),
+        ["cycle"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(1)), [Invalid(2, null, "The page repeats an earlier next link.")]),
+        ["cycle through an escaped token"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Uri.HexEscape(Cursor(1)[0]) + Cursor(1)[1..]), [Invalid(2, null, "The page repeats an earlier next link.")]),
+        ["next token with a lone percent"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(1) + "%"), [Invalid(1, null, MalformedToken)]),
+        ["next token with a truncated escape"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(1) + "%3"), [Invalid(1, null, MalformedToken)]),
+        ["next token with a non-hex escape"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(2) + "%G2"), [Invalid(2, null, MalformedToken)]),
+        ["next token escaping invalid UTF-8"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(1) + "%FF"), [Invalid(1, null, MalformedToken)]),
+        ["next token escaping an encoded surrogate"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(1) + "%ED%A0%80"), [Invalid(1, null, MalformedToken)]),
+        ["next token with a non-ASCII character"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Patient?ct=" + Cursor(1) + "\u00e9"), [Invalid(1, null, MalformedToken)]),
         ["entry object"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"] = new JsonObject()), [Invalid(1, null, "The entry element is not an array of objects.")]),
         ["entry null"] = (() => SearchMixed.EditPage(3, bundle => bundle["entry"] = null), [Invalid(3, null, "The entry element is not an array of objects.")]),
         ["total null on a walk that requested none"] = (() => SearchMixed.EditPage(1, bundle => bundle["total"] = null), [Invalid(1, null, "The page carries a total, but none was requested.")]),
@@ -184,15 +180,11 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
     [InlineData("2026-12-01T00:00:00.0000001Z")]
     [InlineData("2026-11-30T23:59:59.9999999Z")]
     [InlineData("2026-12-01T00:00:00.00000010+00:00")]
-    public void NeighbouringInstant_IsALastUpdatedDrift(string instant) =>
-        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)]))
-            .ShouldBe([Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]);
+    public void NeighbouringInstant_IsALastUpdatedDrift(string instant) => LastUpdatedShouldDrift(instant);
 
     [Theory]
     [MemberData(nameof(NonInstants))]
-    public void NonInstant_IsALastUpdatedDrift(string instant) =>
-        Judge(Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)]))
-            .ShouldBe([Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]);
+    public void NonInstant_IsALastUpdatedDrift(string instant) => LastUpdatedShouldDrift(instant);
 
     [Theory]
     [MemberData(nameof(MutationNames))]
@@ -209,7 +201,10 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
         // The owner is missing, which a comparison would report; the malformed later page must suppress it.
         IReadOnlyList<ObservedPage> walk = Walk("Patient", [EastDup], [WestDup], [EastDup.WithVersion("7")]);
 
-        Judge(walk).ShouldBe([Invalid(3, "east:Patient/dup", "Entry 1 versionId differs from its physical row.")]);
+        IReadOnlyList<Finding> findings = Judge(walk);
+
+        findings.ShouldBe([Invalid(3, "east:Patient/dup", "Entry 1 versionId differs from its physical row.")]);
+        ServedText.ShouldNotBeEchoedBy(findings, walk);
     }
 
     [Theory]
@@ -217,21 +212,12 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
     public void Details_NameNoContinuationTokenOrBody(string mutation)
     {
         IReadOnlyList<ObservedPage> walk = Mutations[mutation].Walk();
-        string[] served =
-        [
-            .. walk.SelectMany(page => StringLiteral().Matches(page.Body)).Where(literal => !literal.Groups["name"].Success)
-                .Select(literal => literal.Groups["text"].Value).Where(value => value.Length >= 3).Except(Structural, StringComparer.Ordinal),
-        ];
 
         IReadOnlyList<Finding> findings = Judge(walk);
 
         findings.ShouldNotBeEmpty();
-        foreach (Finding finding in findings)
-        {
-            string detail = finding.Detail.ShouldNotBeNull();
-            detail.ShouldNotContain("ct=", Case.Sensitive);
-            served.Where(value => detail.Contains(value, StringComparison.Ordinal)).ShouldBeEmpty(detail);
-        }
+        findings.ShouldAllBe(finding => finding.Detail != null);
+        ServedText.ShouldNotBeEchoedBy(findings, walk);
     }
 
     [Theory]
@@ -241,8 +227,21 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
     {
         IReadOnlyList<ObservedPage> walk = Walk("Observation", [EastTok1.Edit(resource => resource[element] = "tok-amber"), EastTok2], [EastTok3, EastTok4]);
 
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.local"), Root, walk).ShouldBe(
+        IReadOnlyList<Finding> findings = AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.local"), Root, walk);
+
+        findings.ShouldBe(
             [new Finding(Surface.Chain, FindingReason.InvalidArtifact, 1, ResourceKey.Parse("east:Observation/tok-e-1"), null, 0, 0, "Entry 1 marker differs from its physical row.")]);
+        ServedText.ShouldNotBeEchoedBy(findings, walk);
+    }
+
+    private static void LastUpdatedShouldDrift(string instant)
+    {
+        IReadOnlyList<ObservedPage> walk = Walk("Patient", [EastDup], [WestDup], [EastOwner.Edit(resource => resource["meta"]!["lastUpdated"] = instant)]);
+
+        IReadOnlyList<Finding> findings = Judge(walk);
+
+        findings.ShouldBe([Invalid(3, "east:Patient/tok-pat-east", "Entry 1 lastUpdated differs from its physical row.")]);
+        ServedText.ShouldNotBeEchoedBy(findings, walk);
     }
 
     private static IReadOnlyList<Finding> Judge(IReadOnlyList<ObservedPage> walk) =>
@@ -260,13 +259,6 @@ public sealed partial class AuthoritativeCopyDetectorNormalizationTests
         new(Surface.Search, FindingReason.InvalidArtifact, page, key is null ? null : ResourceKey.Parse(key), null, 0, 0, detail);
 
     private static JsonObject Link(string relation, string url) => new() { ["relation"] = relation, ["url"] = url };
-
-    /// <summary>
-    /// Every JSON string literal in order, as its raw text between the quotes; <c>name</c> succeeds when it is a property
-    /// name. Matching every literal keeps each match aligned on an opening quote.
-    /// </summary>
-    [GeneratedRegex(@"""(?<text>(?:[^""\\]|\\.)*)""(?<name>\s*:)?", RegexOptions.CultureInvariant)]
-    private static partial Regex StringLiteral();
 
     private static WireEntry Ghost() =>
         new(

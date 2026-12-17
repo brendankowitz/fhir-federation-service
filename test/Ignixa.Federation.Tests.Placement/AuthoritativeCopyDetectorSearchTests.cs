@@ -108,8 +108,12 @@ public sealed class AuthoritativeCopyDetectorSearchTests
     public void Mutation_YieldsExactlyItsFindings(string mutation)
     {
         (PlacementCase @case, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
+        IReadOnlyList<ObservedPage> observed = walk();
 
-        AuthoritativeCopyDetector.Judge(@case, PlacementFixtures.GatewayRoot, walk()).ShouldBe(findings);
+        IReadOnlyList<Finding> judged = AuthoritativeCopyDetector.Judge(@case, PlacementFixtures.GatewayRoot, observed);
+
+        judged.ShouldBe(findings);
+        ServedText.ShouldNotBeEchoedBy(judged, observed);
     }
 
     [Fact]

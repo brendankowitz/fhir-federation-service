@@ -51,8 +51,12 @@ public sealed class AuthoritativeCopyDetectorChainTests
     public void Mutation_YieldsExactlyItsFindings(string mutation)
     {
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
+        IReadOnlyList<ObservedPage> observed = walk();
 
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk()).ShouldBe(findings);
+        IReadOnlyList<Finding> judged = AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, observed);
+
+        judged.ShouldBe(findings);
+        ServedText.ShouldNotBeEchoedBy(judged, observed);
     }
 
     [Fact]
@@ -77,12 +81,14 @@ public sealed class AuthoritativeCopyDetectorChainTests
         JsonObject[] entries = [.. bundle["entry"]!.AsArray().Select(entry => entry!.DeepClone().AsObject())];
         IReadOnlyList<ObservedPage> split =
         [
-            Page(entries[..1], next: PlacementFixtures.GatewayRoot + "/Observation?ct=1"),
+            Page(entries[..1], next: PlacementFixtures.GatewayRoot + "/Observation?ct=" + Cursor(1)),
             Page(entries[1..], next: null),
         ];
 
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.distributed"), PlacementFixtures.GatewayRoot, split).ShouldBe(
-            [new Finding(Surface.Chain, FindingReason.InvalidArtifact, 1, null, null, 0, 0, "The page has 1 matches, not the page size 20.")]);
+        IReadOnlyList<Finding> findings = AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.distributed"), PlacementFixtures.GatewayRoot, split);
+
+        findings.ShouldBe([new Finding(Surface.Chain, FindingReason.InvalidArtifact, 1, null, null, 0, 0, "The page has 1 matches, not the page size 20.")]);
+        ServedText.ShouldNotBeEchoedBy(findings, split);
 
         ObservedPage Page(JsonObject[] rows, string? next)
         {
