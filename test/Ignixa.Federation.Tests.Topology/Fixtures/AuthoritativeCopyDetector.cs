@@ -16,8 +16,16 @@ internal static class AuthoritativeCopyDetector
     public static IReadOnlyList<Finding> Judge(TopologyCase @case, string gatewayRoot, IReadOnlyList<ObservedPage> pages)
     {
         var walk = new Walk(@case, gatewayRoot);
-        _ = walk.Normalize(pages);
-        return Ordered(walk.Invalid.Count > 0 ? walk.Invalid : []);
+        List<Page> normal = walk.Normalize(pages);
+        if (walk.Invalid.Count > 0)
+        {
+            return Ordered(walk.Invalid);
+        }
+
+        var findings = new List<Finding>();
+        new Tally(@case.Snapshot, @case.Surface == Surface.Chain ? Surface.Chain : Surface.Search, null, findings)
+            .Compare(@case.Expected.Matches, [.. normal.SelectMany(page => page.Matches)]);
+        return Ordered(findings);
     }
 
     private static List<Finding> Ordered(IEnumerable<Finding> findings) =>
@@ -37,6 +45,83 @@ internal static class AuthoritativeCopyDetector
     private sealed record Row(ResourceKey Key, PhysicalCopy Copy);
 
     private sealed record Page(int Number, List<Row> Matches, List<Row> Includes);
+
+    /// <summary>
+    /// Compares observed rows with the expected keys of one surface, and of one page when <c>page</c> is given. A
+    /// retired key is reported as such before anything else; a receipted copy of an expected key counts against that
+    /// key (a duplicate beside it, a non-authoritative stand-in without it); a missing member of an expected same
+    /// type/id group whose other member is present is a conflation rather than a plain loss.
+    /// </summary>
+    private sealed class Tally(TopologySnapshot snapshot, Surface surface, int? page, List<Finding> findings)
+    {
+        public void Compare(IReadOnlyCollection<ResourceKey> expected, IReadOnlyList<Row> observed)
+        {
+            var direct = new Dictionary<ResourceKey, int>();
+            var replicas = new Dictionary<ResourceKey, List<ResourceKey>>();
+            foreach (Row row in observed)
+            {
+                if (snapshot.Retirement(row.Key) is { } retired)
+                {
+                    Add(FindingReason.RetiredIdentityLive, row.Key, Successor(retired), 0, 1);
+                }
+                else if (snapshot.IsLive(row.Copy))
+                {
+                    direct[row.Key] = direct.GetValueOrDefault(row.Key) + 1;
+                }
+                else
+                {
+                    ResourceKey? source = snapshot.ReceiptFor(row.Copy) is { } receipt ? snapshot.KeyOf(receipt.Source) : null;
+                    if (source is null || !expected.Contains(source))
+                    {
+                        Add(FindingReason.NonAuthoritativeCopy, row.Key, source, 0, 1);
+                    }
+                    else if (replicas.TryGetValue(source, out List<ResourceKey>? copies))
+                    {
+                        copies.Add(row.Key);
+                    }
+                    else
+                    {
+                        replicas[source] = [row.Key];
+                    }
+                }
+            }
+
+            foreach ((ResourceKey key, int count) in direct.Where(pair => !expected.Contains(pair.Key)))
+            {
+                Add(FindingReason.UnexpectedMatch, key, null, 0, count);
+            }
+
+            foreach (ResourceKey key in expected)
+            {
+                int count = direct.GetValueOrDefault(key);
+                List<ResourceKey> copies = replicas.GetValueOrDefault(key) ?? [];
+                if (count > 0)
+                {
+                    int actual = count + copies.Count;
+                    foreach (ResourceKey excess in Enumerable.Repeat(key, count - 1).Concat(copies))
+                    {
+                        Add(FindingReason.DuplicateAuthoritativeCopy, excess, key, 1, actual);
+                    }
+
+                    continue;
+                }
+
+                foreach (ResourceKey copy in copies)
+                {
+                    Add(FindingReason.NonAuthoritativeCopy, copy, key, 0, 1);
+                }
+
+                bool conflated = expected.Any(other => other != key && other.Type == key.Type && other.Id == key.Id && direct.ContainsKey(other));
+                Add(conflated ? FindingReason.SameIdConflation : FindingReason.MissingAuthoritativeCopy, key, null, 1, 0);
+            }
+        }
+
+        private ResourceKey Successor(RetiredKey retired) =>
+            snapshot.KeyOf(snapshot.Receipts.First(receipt => receipt.MoveId == retired.MoveId && snapshot.KeyOf(receipt.Source) == retired.Key).Destination);
+
+        private void Add(FindingReason reason, ResourceKey key, ResourceKey? authoritative, int expected, int actual) =>
+            findings.Add(new Finding(surface, reason, page, key, authoritative, expected, actual));
+    }
 
     /// <summary>Normalizes the pages of one walk, collecting every malformation instead of stopping at the first.</summary>
     private sealed class Walk(TopologyCase @case, string gatewayRoot)

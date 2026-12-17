@@ -1,0 +1,108 @@
+using Ignixa.Federation.Tests.Topology.Fixtures;
+using Shouldly;
+using static Ignixa.Federation.Tests.Topology.Fixtures.FindingReason;
+using static Ignixa.Federation.Tests.Topology.Fixtures.WireBaselines;
+
+namespace Ignixa.Federation.Tests.Topology;
+
+/// <summary>
+/// Search matches are tallied across every page by public key, regardless of order: one occurrence of each expected
+/// key and nothing else. Each mutation pins its exact findings; each untouched baseline is its corrected twin.
+/// </summary>
+public sealed class AuthoritativeCopyDetectorSearchTests
+{
+    private const string EastOwnerKey = "east:Patient/tok-pat-east";
+
+    private const string StageOwnerKey = "stage:Patient/tok-pat-east";
+
+    private static readonly WireEntry EastOnly = new(
+        "https://east.topology.test/tenant-a/Patient/east-only",
+        "k7q2",
+        """{"resourceType":"Patient","id":"east-only","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"active":true,"name":[{"family":"Cedar","given":["Fay"]}]}""");
+
+    private static readonly Dictionary<string, (string Case, Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
+    {
+        ["drop owner"] = ("offline.search.mixed", () => Walk("Patient", [EastDup], [WestDup]), [Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+        ["repeat owner across pages"] = (
+            "offline.search.mixed",
+            () => Walk("Patient", [EastOwner], [EastDup], [WestDup], [EastOwner]),
+            [Search(DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 2)]),
+        ["dup three times"] = (
+            "offline.search.mixed",
+            () => Walk("Patient", [EastDup], [WestDup], [EastDup], [EastOwner], [EastDup]),
+            [Search(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 3), Search(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 3)]),
+        ["add mapped stage copy"] = (
+            "offline.search.mixed",
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [StageOwner]),
+            [Search(DuplicateAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 1, 2)]),
+        ["stage copy and a repeated owner"] = (
+            "offline.search.mixed",
+            () => Walk("Patient", [StageOwner], [EastDup], [EastOwner], [WestDup], [EastOwner]),
+            [Search(DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 3), Search(DuplicateAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 1, 3)]),
+        ["substitute stage only"] = (
+            "offline.search.mixed",
+            () => Walk("Patient", [EastDup], [WestDup], [StageOwner]),
+            [Search(NonAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 0, 1), Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+        ["collapse dup to east"] = ("offline.search.mixed", () => Walk("Patient", [EastDup], [EastOwner]), [Search(SameIdConflation, "west:Patient/dup", null, 1, 0)]),
+        ["collapse dup to west"] = ("offline.search.mixed", () => Walk("Patient", [WestDup], [EastOwner]), [Search(SameIdConflation, "east:Patient/dup", null, 1, 0)]),
+        ["both dups missing"] = (
+            "offline.search.mixed",
+            () => Walk("Patient", [EastOwner]),
+            [Search(MissingAuthoritativeCopy, "east:Patient/dup", null, 1, 0), Search(MissingAuthoritativeCopy, "west:Patient/dup", null, 1, 0)]),
+        ["wrong-predicate row"] = (
+            "offline.search.mixed",
+            () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [EastOnly]),
+            [Search(UnexpectedMatch, "east:Patient/east-only", null, 0, 1)]),
+        ["retired key beside its successor"] = (
+            "offline.search.relocated",
+            () => Walk("Patient", [DestOwner], [EastOwner]),
+            [Search(RetiredIdentityLive, EastOwnerKey, "dest:Patient/tok-pat-east", 0, 1)]),
+        ["retired key instead of its successor"] = (
+            "offline.search.relocated",
+            () => Walk("Patient", [EastOwner]),
+            [Search(MissingAuthoritativeCopy, "dest:Patient/tok-pat-east", null, 1, 0), Search(RetiredIdentityLive, EastOwnerKey, "dest:Patient/tok-pat-east", 0, 1)]),
+    };
+
+    public static TheoryData<string> MutationNames => [.. Mutations.Keys];
+
+    public static TheoryData<string> BaselineCases => ["offline.search.mixed", "offline.search.relocated", "topology.search.owner", "topology.search.collision"];
+
+    [Theory]
+    [MemberData(nameof(BaselineCases))]
+    public void Baseline_HasNoFindings(string caseId) =>
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, Baseline(caseId)).ShouldBeEmpty();
+
+    [Fact]
+    public void Baseline_InAnotherPageOrder_HasNoFindings() =>
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get("offline.search.mixed"), TopologyFixtures.GatewayRoot, Walk("Patient", [EastOwner], [WestDup], [EastDup]))
+            .ShouldBeEmpty();
+
+    [Theory]
+    [MemberData(nameof(MutationNames))]
+    public void Mutation_YieldsExactlyItsFindings(string mutation)
+    {
+        (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
+
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, walk()).ShouldBe(findings);
+    }
+
+    [Fact]
+    public void LeakRow_ObservedThroughAStageHost_YieldsItsPinnedFinding()
+    {
+        TopologyCase leak = TopologyCases.Get("topology.search.leak");
+
+        AuthoritativeCopyDetector.Judge(leak, TopologyFixtures.GatewayRoot, Walk("Patient", [EastOwner], [StageOwner])).ShouldBe(leak.ExpectedFindings);
+    }
+
+    private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
+    {
+        "offline.search.mixed" => SearchMixed,
+        "offline.search.relocated" => Walk("Patient", [DestOwner]),
+        "topology.search.owner" => Walk("Patient", [EastOwner]),
+        "topology.search.collision" => Walk("Patient", [WestDup], [EastDup]),
+        _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
+    };
+
+    private static Finding Search(FindingReason reason, string key, string? authoritative, int expected, int actual) =>
+        new(Surface.Search, reason, null, ResourceKey.Parse(key), authoritative is null ? null : ResourceKey.Parse(authoritative), expected, actual);
+}
