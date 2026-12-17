@@ -269,7 +269,7 @@ Live, not estimated: a per-request counter decremented on every backend call (in
 
 Deadlines: request 30 s; backend call 10 s; chain sub-query 15 s — all within the request deadline. Cancellation propagates. Resilience via `Microsoft.Extensions.Http.Resilience`: per-shard circuit breaker, one retry on idempotent GET within budget, no hedging, no redirect following. Partial results are not offered in v1.
 
-**Shared breaker (accepted v1 risk).** Each shard's breaker is shared by every caller. A timed-out call, or a 408, 429 or 5xx response, counts against it whoever caused it. One authorised caller can therefore trip a shard's circuit, so other callers get 503 for that shard. That needs admitted searches that outlast the backend-call deadline, or enough volume that the shard throttles the federation's credential. The first attempt after the break, from any caller, is the single recovery probe. Only a probe failure that counts against the backend extends the break. A probe that proves nothing, because its caller cancelled or the request's meter or credential refused it, makes the next attempt the probe. Results stay fail-closed, and no data is exposed. v1 keeps timeout and 429 counting for fast-fail, and requires per-principal rate and concurrency limits at ingress (docs/site/security.md). Built-in per-caller limits are v2 work. See the security audit, [docs/security/v1-audit.md](../../security/v1-audit.md), finding M-1.
+**Shared breaker (accepted v1 risk).** Each shard's breaker is shared by every caller. A timed-out call, or a 408, 429 or 5xx response, counts against it whoever caused it. One authorised caller can therefore trip a shard's circuit, so other callers get 503 for that shard. That needs admitted searches that outlast the backend-call deadline, or enough volume that the shard throttles the federation's credential. The first attempt after the break, from any caller, is the single recovery probe. Only a probe failure that counts against the backend extends the break. A probe that proves nothing, because its caller cancelled or the request's meter or credential refused it, makes the next attempt the probe. Results stay fail-closed, and no data is exposed. v1 keeps timeout and 429 counting for fast-fail. The gateway's caller admission limits (§10.4) bound how much of that load one principal, and one replica, can generate; they mitigate the risk but do not remove it, because a principal within its limits can still trip a breaker. See the security audit, [docs/security/v1-audit.md](../../security/v1-audit.md), finding M-1.
 
 ## 9. Capabilities
 
@@ -301,6 +301,16 @@ A `BackendProfile` per certified server type declares: `self`-link normalisation
 - **Confused-deputy rule:** backends see only the federation's read-only credential. A role mapped to a type means "may read all data of that type on all shards"; operators must only grant such roles to callers entitled to that.
 - Enforced at every stage: primary search, chain sub-queries and their witnesses, include/revinclude types, proxied reads, every continuation. A chain or `_has` through an unauthorised type → 403; an include of an unauthorised type is omitted with an outcome.
 - v2: SMART support via backend compartment search (`Patient/{id}/[type]`) plus local membership verification with Ignixa's compartment definitions.
+
+### 10.4 Caller admission limits
+
+Every search and proxied read is admitted only after authentication and the caller's type authorisation succeed, and before any body read, continuation, store or shard work. `/metadata` and the health probes are not limited.
+
+- **Principal:** the pinned issuer plus the token's single `oid`, or its single `sub` when it has no `oid`. Roles and client ids are not part of the key, so changing them never widens a budget. The key is a SHA-256 digest; no claim value is kept or emitted.
+- **Limits** (`Federation:Limits:Callers`, all positive, validated at startup): `MaxConcurrentRequests` per principal (default 4); a continuously refilled token bucket per principal of `RequestsPerMinute` (default 120) with `Burst` (default 8); and `MaxConcurrentRequestsTotal` across all callers (default 16). Search and read share one budget.
+- **Order and refusal:** principal concurrency, then process concurrency, then one rate token. A refusal is immediate (no queueing), keeps no permit, spends no token and never touches a breaker: 429 `throttled` when the principal is over a limit, with `Retry-After` in whole seconds (rounded up) for the rate limit; 503 `transient` when the replica is full. An admitted request holds its permits until it completes, fails or is cancelled.
+- **Scope:** limits are in memory and per replica, so N replicas admit up to N times each limit, and a restart resets them. Idle principals are evicted, but a bucket that is still refilling is kept, so eviction never restores a spent budget.
+- **Telemetry:** the counter `federation.caller.rejections`, tagged only by `reason` (`principal_rate`, `principal_concurrency`, `process_concurrency`).
 
 ### 10.2 Backend credentials
 
