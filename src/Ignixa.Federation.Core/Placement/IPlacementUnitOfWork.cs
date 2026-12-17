@@ -11,8 +11,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// Disposing rolls back only a transaction known not to have committed: one on which <see cref="CommitAsync"/> was
-/// never called, or which was doomed before commit. Once <see cref="CommitAsync"/> has been called and has not
-/// completed successfully (it failed, was cancelled or its outcome is unknown), the transaction may have committed
+/// never called, or which was doomed before any call to it. Once <see cref="CommitAsync"/> has been called and has
+/// not completed successfully (it failed, was cancelled or its outcome is unknown), the transaction may have committed
 /// durably, and disposal does not establish rollback. The caller must not dispatch and must re-read its original
 /// ledger key to learn the outcome.
 /// </para>
@@ -29,7 +29,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </param>
     /// <returns>A task that completes once the commit is durable.</returns>
     /// <exception cref="InvalidOperationException">
-    /// The unit was already committed, disposed or doomed. Nothing was sent, so the unit is known not to have committed.
+    /// The unit was already committed, disposed or doomed. The rejected call initiates no further commit, but proves
+    /// nothing about any earlier <see cref="CommitAsync"/>: if that call's outcome is uncertain, the caller still must
+    /// not dispatch and must re-read its original ledger key.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// The commit outcome is unknown. Disposal does not roll it back; the caller must not dispatch and must re-read its
