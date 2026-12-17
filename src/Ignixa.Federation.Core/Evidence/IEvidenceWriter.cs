@@ -9,10 +9,14 @@ namespace Ignixa.Federation.Core.Evidence;
 /// durability. Appends are create-only: a record at an existing (stream, key, sequence) is never overwritten.
 /// </para>
 /// <para>
-/// Caller order, inside one placement unit of work: gate, decision, append, COMMIT, act. Evidence for every change is
-/// durable before the single SQL commit, and nothing is dispatched until that commit is confirmed. A failed or
-/// uncertain append dooms the unit: the caller rolls back and fails the write with 503 before any dispatch, and never
-/// chooses another owner.
+/// For catalog and ledger state held in a <see cref="Placement.IPlacementUnitOfWork"/>, the order is gate, decision,
+/// durable append, SQL commit, then act, and <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/> owns the append
+/// and the commit: it freezes the unit, appends the unit's evidence through this writer in dependency order, and only
+/// then commits. Evidence for every change is durable before the single SQL commit, and nothing is dispatched until
+/// that commit is confirmed. A caller never appends a unit-owned decision itself; it passes the records to
+/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>. A failed or uncertain append dooms the unit: the commit
+/// rolls back and throws <see cref="Placement.PlacementUnavailableException"/>, the write fails with 503 before any
+/// dispatch, and no other owner is chosen.
 /// </para>
 /// <para>
 /// When the store reports the sequence already exists (a create-only conflict, 412), an implementation reads the
