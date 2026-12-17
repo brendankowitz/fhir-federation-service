@@ -31,6 +31,7 @@ public sealed class ShardRouterTests
     private static readonly QualifiedIdentity PatientOnEast = new(East, Patient, A1);
     private static readonly QualifiedIdentity PatientOnWest = new(West, Patient, A1);
     private static readonly QualifiedIdentity OrganizationOnEast = new(East, Organization, O1);
+    private static readonly QualifiedIdentity OrganizationOnWest = new(West, Organization, O1);
 
     private readonly ShardRouter _router = new(Registry, Policy);
 
@@ -400,6 +401,38 @@ public sealed class ShardRouterTests
             [Committed(OrganizationOnEast, WestPartition)]);
 
         Resolve(input, snapshot).ShouldBe(new Reject(PlacementRejectReason.AssignmentShardDrift));
+    }
+
+    [Theory]
+    [InlineData("drift")]
+    [InlineData("missing")]
+    [InlineData("epoch")]
+    public void Create_RequestedOnANonOwner_WithAFreeRequestAndAnUntrustedOwnerRow_FailsClosed_NotShardMismatch(string fault)
+    {
+        // East is free, but the owner's exact row on West disagrees with its own key's assignment. That inconsistency
+        // is in the snapshot and must not be masked by the request's wrong shard.
+        var input = new CreatePlacement(Organization, O1, EastPartition, East);
+        (Assignment[] ownerRowKey, IdentityRecord ownerRow, PlacementRejectReason reason) = fault switch
+        {
+            "drift" => ([Assigned(WestPartition, East)], Committed(OrganizationOnWest, WestPartition), PlacementRejectReason.AssignmentShardDrift),
+            "missing" => (Array.Empty<Assignment>(), Committed(OrganizationOnWest, WestPartition), PlacementRejectReason.MissingAssignment),
+            _ => ([Assigned(WestPartition, West, epoch: 2)], Committed(OrganizationOnWest, WestPartition), PlacementRejectReason.EpochMismatch),
+        };
+        RoutingSnapshot snapshot = Snapshot(input, [Assigned(EastPartition, West), .. ownerRowKey], [ownerRow]);
+
+        Resolve(input, snapshot).ShouldBe(new Reject(reason));
+    }
+
+    [Fact]
+    public void Create_RequestedOnANonOwner_WithAFreeRequestAndAConsistentOwnerRow_IsShardMismatch()
+    {
+        var input = new CreatePlacement(Organization, O1, EastPartition, East);
+        RoutingSnapshot snapshot = Snapshot(
+            input,
+            [Assigned(EastPartition, West), Assigned(WestPartition, West)],
+            [Committed(OrganizationOnWest, WestPartition)]);
+
+        Resolve(input, snapshot).ShouldBe(new Reject(PlacementRejectReason.ShardMismatch));
     }
 
     [Fact]
