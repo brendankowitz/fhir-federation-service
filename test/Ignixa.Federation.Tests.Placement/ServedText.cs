@@ -6,8 +6,8 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.Placement;
 
 /// <summary>
-/// The text a server chose for a walk. That covers every string value in the page bodies, and every continuation
-/// token, both as served and as decoded. A finding detail names structure, never served text, so a detail can be
+/// The text a server chose for a walk. That covers every string value in the page bodies, both as written and
+/// JSON-decoded, and every continuation token, both as served and as decoded. A finding detail names structure, never served text, so a detail can be
 /// logged without leaking a resource or a cursor.
 /// </summary>
 internal static partial class ServedText
@@ -17,7 +17,8 @@ internal static partial class ServedText
 
     /// <summary>
     /// Asserts that no detail in <paramref name="findings"/> contains a continuation token or a served value from any
-    /// page of <paramref name="walks"/>. Each token is checked on its own, raw and decoded as the detector decodes a query
+    /// page of <paramref name="walks"/>. Each body value is checked raw and JSON-decoded, so an escaped form such as
+    /// <c>\u0069</c> cannot hide it. Each token is checked on its own, raw and decoded as the detector decodes a query
     /// value, so the check does not depend on the detail also echoing <c>ct=</c> or the whole link around it.
     /// </summary>
     public static void ShouldNotBeEchoedBy(IReadOnlyList<Finding> findings, params IReadOnlyList<ObservedPage>?[] walks)
@@ -27,10 +28,11 @@ internal static partial class ServedText
             .. walks.SelectMany(walk => walk ?? []).SelectMany(page => StringLiteral().Matches(page.Body))
                 .Where(literal => !literal.Groups["name"].Success).Select(literal => literal.Groups["text"].Value),
         ];
-        string[] values = [.. literals.Where(value => value.Length >= 3).Except(Structural, StringComparer.Ordinal)];
+        string[] decoded = [.. literals.Select(Unescaped)];
+        string[] values = [.. literals.Concat(decoded).Where(value => value.Length >= 3).Except(Structural, StringComparer.Ordinal)];
         string[] tokens =
         [
-            .. literals.Select(Unescaped).SelectMany(url => ContinuationToken().Matches(url)).Select(match => match.Groups["token"].Value)
+            .. decoded.SelectMany(url => ContinuationToken().Matches(url)).Select(match => match.Groups["token"].Value)
                 .SelectMany(token => new[] { token, QueryDecoded(token) }).Where(token => token.Length > 0).Distinct(StringComparer.Ordinal),
         ];
 
