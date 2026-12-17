@@ -1,10 +1,10 @@
 using System.Text.Json.Nodes;
-using Ignixa.Federation.Tests.Topology.Fixtures;
+using Ignixa.Federation.Tests.Placement.Fixtures;
 using Shouldly;
-using static Ignixa.Federation.Tests.Topology.Fixtures.FindingReason;
-using static Ignixa.Federation.Tests.Topology.Fixtures.WireBaselines;
+using static Ignixa.Federation.Tests.Placement.Fixtures.FindingReason;
+using static Ignixa.Federation.Tests.Placement.Fixtures.WireBaselines;
 
-namespace Ignixa.Federation.Tests.Topology;
+namespace Ignixa.Federation.Tests.Placement;
 
 /// <summary>
 /// Forward chains are judged on the Observations they return, not on the Patient witnesses. The judged set includes
@@ -16,19 +16,19 @@ public sealed class AuthoritativeCopyDetectorChainTests
     private static readonly Dictionary<string, (string Case, Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
         ["remote absolute hit omitted"] = (
-            "topology.chain.distributed",
+            "placement.chain.distributed",
             () => ChainDistributed.EditPage(1, bundle => bundle["entry"]!.AsArray().RemoveAt(2)),
             [Chain(MissingAuthoritativeCopy, "west:Observation/obs-dup-xref", null, 1, 0)]),
         ["local same-id non-hit added"] = (
-            "topology.chain.distributed",
+            "placement.chain.distributed",
             () => ChainDistributed.EditPage(1, bundle => bundle["entry"]!.AsArray().Add(WestObsDup.ToJson())),
             [Chain(UnexpectedMatch, "west:Observation/obs-dup", null, 0, 1)]),
         ["staged Observation beside its owner"] = (
-            "topology.chain.local",
+            "placement.chain.local",
             () => Walk("Observation", [EastTok1, EastTok2], [EastTok3, EastTok4], [StageTok1]),
             [Chain(DuplicateAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
         ["staged Observation instead of its owner"] = (
-            "topology.chain.local",
+            "placement.chain.local",
             () => Walk("Observation", [StageTok1, EastTok2], [EastTok3, EastTok4]),
             [Chain(NonAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 0, 1), Chain(MissingAuthoritativeCopy, "east:Observation/tok-e-1", null, 1, 0)]),
         ["resolved through the staged-only Patient"] = (
@@ -39,12 +39,12 @@ public sealed class AuthoritativeCopyDetectorChainTests
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
 
-    public static TheoryData<string> BaselineCases => ["topology.chain.distributed", "topology.chain.local", "offline.chain.stage-only-patient"];
+    public static TheoryData<string> BaselineCases => ["placement.chain.distributed", "placement.chain.local", "offline.chain.stage-only-patient"];
 
     [Theory]
     [MemberData(nameof(BaselineCases))]
     public void Baseline_HasNoFindings(string caseId) =>
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, Baseline(caseId)).ShouldBeEmpty();
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, Baseline(caseId)).ShouldBeEmpty();
 
     [Theory]
     [MemberData(nameof(MutationNames))]
@@ -52,7 +52,7 @@ public sealed class AuthoritativeCopyDetectorChainTests
     {
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
 
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, walk()).ShouldBe(findings);
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk()).ShouldBe(findings);
     }
 
     [Fact]
@@ -66,7 +66,7 @@ public sealed class AuthoritativeCopyDetectorChainTests
             copies.ForEach(entries.Add);
         });
 
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get("topology.chain.distributed"), TopologyFixtures.GatewayRoot, reversed).ShouldBeEmpty();
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.distributed"), PlacementFixtures.GatewayRoot, reversed).ShouldBeEmpty();
     }
 
     [Fact]
@@ -77,11 +77,11 @@ public sealed class AuthoritativeCopyDetectorChainTests
         JsonObject[] entries = [.. bundle["entry"]!.AsArray().Select(entry => entry!.DeepClone().AsObject())];
         IReadOnlyList<ObservedPage> split =
         [
-            Page(entries[..1], next: TopologyFixtures.GatewayRoot + "/Observation?ct=1"),
+            Page(entries[..1], next: PlacementFixtures.GatewayRoot + "/Observation?ct=1"),
             Page(entries[1..], next: null),
         ];
 
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get("topology.chain.distributed"), TopologyFixtures.GatewayRoot, split).ShouldBe(
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.distributed"), PlacementFixtures.GatewayRoot, split).ShouldBe(
             [new Finding(Surface.Chain, FindingReason.InvalidArtifact, 1, null, null, 0, 0, "The page has 1 matches, not the page size 20.")]);
 
         ObservedPage Page(JsonObject[] rows, string? next)
@@ -99,8 +99,8 @@ public sealed class AuthoritativeCopyDetectorChainTests
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
-        "topology.chain.distributed" => ChainDistributed,
-        "topology.chain.local" or "offline.chain.stage-only-patient" => Walk("Observation", [EastTok1, EastTok2], [EastTok3, EastTok4]),
+        "placement.chain.distributed" => ChainDistributed,
+        "placement.chain.local" or "offline.chain.stage-only-patient" => Walk("Observation", [EastTok1, EastTok2], [EastTok3, EastTok4]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
     };
 

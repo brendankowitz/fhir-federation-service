@@ -1,9 +1,9 @@
-using Ignixa.Federation.Tests.Topology.Fixtures;
+using Ignixa.Federation.Tests.Placement.Fixtures;
 using Shouldly;
-using static Ignixa.Federation.Tests.Topology.Fixtures.FindingReason;
-using static Ignixa.Federation.Tests.Topology.Fixtures.WireBaselines;
+using static Ignixa.Federation.Tests.Placement.Fixtures.FindingReason;
+using static Ignixa.Federation.Tests.Placement.Fixtures.WireBaselines;
 
-namespace Ignixa.Federation.Tests.Topology;
+namespace Ignixa.Federation.Tests.Placement;
 
 /// <summary>
 /// Search matches are tallied across every page by public key, regardless of order: one occurrence of each expected
@@ -16,7 +16,7 @@ public sealed class AuthoritativeCopyDetectorSearchTests
     private const string StageOwnerKey = "stage:Patient/tok-pat-east";
 
     private static readonly WireEntry EastOnly = new(
-        "https://east.topology.test/tenant-a/Patient/east-only",
+        "https://east.placement.test/tenant-a/Patient/east-only",
         "k7q2",
         """{"resourceType":"Patient","id":"east-only","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"active":true,"name":[{"family":"Cedar","given":["Fay"]}]}""");
 
@@ -65,16 +65,16 @@ public sealed class AuthoritativeCopyDetectorSearchTests
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
 
-    public static TheoryData<string> BaselineCases => ["offline.search.mixed", "offline.search.relocated", "topology.search.owner", "topology.search.collision"];
+    public static TheoryData<string> BaselineCases => ["offline.search.mixed", "offline.search.relocated", "placement.search.owner", "placement.search.collision"];
 
     [Theory]
     [MemberData(nameof(BaselineCases))]
     public void Baseline_HasNoFindings(string caseId) =>
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, Baseline(caseId)).ShouldBeEmpty();
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, Baseline(caseId)).ShouldBeEmpty();
 
     [Fact]
     public void Baseline_InAnotherPageOrder_HasNoFindings() =>
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get("offline.search.mixed"), TopologyFixtures.GatewayRoot, Walk("Patient", [EastOwner], [WestDup], [EastDup]))
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get("offline.search.mixed"), PlacementFixtures.GatewayRoot, Walk("Patient", [EastOwner], [WestDup], [EastDup]))
             .ShouldBeEmpty();
 
     [Theory]
@@ -83,23 +83,23 @@ public sealed class AuthoritativeCopyDetectorSearchTests
     {
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
 
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, walk()).ShouldBe(findings);
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk()).ShouldBe(findings);
     }
 
     [Fact]
     public void LeakRow_ObservedThroughAStageHost_YieldsItsPinnedFinding()
     {
-        TopologyCase leak = TopologyCases.Get("topology.search.leak");
+        PlacementCase leak = PlacementCases.Get("placement.search.leak");
 
-        AuthoritativeCopyDetector.Judge(leak, TopologyFixtures.GatewayRoot, Walk("Patient", [EastOwner], [StageOwner])).ShouldBe(leak.ExpectedFindings);
+        AuthoritativeCopyDetector.Judge(leak, PlacementFixtures.GatewayRoot, Walk("Patient", [EastOwner], [StageOwner])).ShouldBe(leak.ExpectedFindings);
     }
 
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
         "offline.search.mixed" => SearchMixed,
         "offline.search.relocated" => Walk("Patient", [DestOwner]),
-        "topology.search.owner" => Walk("Patient", [EastOwner]),
-        "topology.search.collision" => Walk("Patient", [WestDup], [EastDup]),
+        "placement.search.owner" => Walk("Patient", [EastOwner]),
+        "placement.search.collision" => Walk("Patient", [WestDup], [EastDup]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
     };
 

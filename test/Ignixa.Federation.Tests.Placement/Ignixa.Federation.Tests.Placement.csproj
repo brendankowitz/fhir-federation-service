@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    The offline topology oracle: fixture truth for detached, replaced, relocated and overlapping shards, and the detector
+    The offline placement oracle: fixture truth for detached, replaced, relocated and overlapping shards, and the detector
     that judges observed searchset pages against it. Deliberately no ProjectReference and no product package, so a
     product type reaching the shared fixture code breaks this build.
   -->

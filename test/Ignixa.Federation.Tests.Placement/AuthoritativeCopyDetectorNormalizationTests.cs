@@ -1,9 +1,9 @@
 using System.Text.Json.Nodes;
-using Ignixa.Federation.Tests.Topology.Fixtures;
+using Ignixa.Federation.Tests.Placement.Fixtures;
 using Shouldly;
-using static Ignixa.Federation.Tests.Topology.Fixtures.WireBaselines;
+using static Ignixa.Federation.Tests.Placement.Fixtures.WireBaselines;
 
-namespace Ignixa.Federation.Tests.Topology;
+namespace Ignixa.Federation.Tests.Placement;
 
 /// <summary>
 /// The detector refuses malformed or incomplete walks as <see cref="FindingReason.InvalidArtifact"/> before any
@@ -11,7 +11,7 @@ namespace Ignixa.Federation.Tests.Topology;
 /// </summary>
 public sealed class AuthoritativeCopyDetectorNormalizationTests
 {
-    private const string Root = TopologyFixtures.GatewayRoot;
+    private const string Root = PlacementFixtures.GatewayRoot;
 
     private const string MalformedToken = "The next link token is not a percent-encoded UTF-8 query value.";
 
@@ -27,7 +27,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["upper-case next"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["relation"] = "NEXT"), [Invalid(1, null, "A link relation is neither self nor next.")]),
         ["two next links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("next", Root + "/Patient?ct=9"))), [Invalid(1, null, "The page 1 has 2 next links.")]),
         ["foreign next"] = (
-            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = "https://east.topology.test/tenant-a/Patient?ct=1"),
+            () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = "https://east.placement.test/tenant-a/Patient?ct=1"),
             [Invalid(1, null, "The page 1 has a next link that is not an absolute url under the shard base it was fetched from.")]),
         ["next for another type"] = (
             () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = Root + "/Observation?ct=1"),
@@ -72,10 +72,10 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["no mode"] = (() => SearchMixed.EditPage(1, bundle => bundle["entry"]![0]!.AsObject().Remove("search")), [Invalid(1, null, "Entry 1 has search mode '(none)', not match or include.")]),
         ["relative fullUrl"] = (() => Walk("Patient", [EastDup with { FullUrl = "Patient/dup" }], [WestDup], [EastOwner]), [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
         ["unknown base"] = (
-            () => Walk("Patient", [EastDup with { FullUrl = "https://north.topology.test/tenant-a/Patient/dup" }], [WestDup], [EastOwner]),
+            () => Walk("Patient", [EastDup with { FullUrl = "https://north.placement.test/tenant-a/Patient/dup" }], [WestDup], [EastOwner]),
             [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
         ["fullUrl with a query"] = (
-            () => Walk("Patient", [EastDup with { FullUrl = "https://east.topology.test/tenant-a/Patient/dup?x=1" }], [WestDup], [EastOwner]),
+            () => Walk("Patient", [EastDup with { FullUrl = "https://east.placement.test/tenant-a/Patient/dup?x=1" }], [WestDup], [EastOwner]),
             [Invalid(1, null, "Entry 1 fullUrl is not an absolute url on a known shard base.")]),
         ["body of another resource"] = (
             () => Walk("Patient", [EastDup.WithResourceOf(EastOwner)], [WestDup], [EastOwner]),
@@ -167,12 +167,12 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
     {
         IReadOnlyList<ObservedPage> walk = Walk("Observation", [EastTok1.Edit(resource => resource[element] = "tok-amber"), EastTok2], [EastTok3, EastTok4]);
 
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get("topology.chain.local"), Root, walk).ShouldBe(
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.chain.local"), Root, walk).ShouldBe(
             [new Finding(Surface.Chain, FindingReason.InvalidArtifact, 1, ResourceKey.Parse("east:Observation/tok-e-1"), null, 0, 0, "Entry 1 marker differs from its physical row.")]);
     }
 
     private static IReadOnlyList<Finding> Judge(IReadOnlyList<ObservedPage> walk) =>
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get("offline.search.mixed"), Root, walk);
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get("offline.search.mixed"), Root, walk);
 
     /// <summary>The baseline with one exact text splice on one page's raw body, so malformed text survives to the detector.</summary>
     private static IReadOnlyList<ObservedPage> Spliced(int page, string from, string to) =>
@@ -189,7 +189,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     private static WireEntry Ghost() =>
         new(
-            "https://east.topology.test/tenant-a/Patient/ghost",
+            "https://east.placement.test/tenant-a/Patient/ghost",
             "k7q2",
             """{"resourceType":"Patient","id":"ghost","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"name":[{"family":"Orchid","given":["Eli"]}]}""");
 }

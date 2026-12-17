@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Oracle;
 
-namespace Ignixa.Federation.Tests.Topology.Fixtures;
+namespace Ignixa.Federation.Tests.Placement.Fixtures;
 
 /// <summary>A shard's public identity: what a client sees, never which physical server answers.</summary>
 /// <param name="ClientBase">The registered base in <see cref="OracleUrl"/> canonical form, tenant path included, ending with one '/'.</param>
@@ -91,11 +91,11 @@ internal sealed record LiveRow(ResourceKey Key, string VersionId)
 }
 
 /// <summary>
-/// One fixed topology a case is judged against, for its whole walk: shards, the backing each publishes, placement units
+/// One fixed placement a case is judged against, for its whole walk: shards, the backing each publishes, placement units
 /// and their owners, every physical row, the declared live rows, copy receipts and retired keys. Expected answers are
 /// computed only over the declared live rows (<see cref="IsLive"/>); every other row is staged or retained.
 /// </summary>
-internal sealed class TopologySnapshot
+internal sealed class PlacementSnapshot
 {
     private readonly Dictionary<string, FixtureShard> _shards;
     private readonly Dictionary<string, PhysicalBacking> _backings;
@@ -105,13 +105,13 @@ internal sealed class TopologySnapshot
     private readonly Dictionary<ResourceKey, PhysicalCopy> _live = [];
 
     /// <exception cref="ArgumentException">
-    /// The topology is not one a deployment could be in: shard or backing identities collide, a base is not canonical,
+    /// The placement is not one a deployment could be in: shard or backing identities collide, a base is not canonical,
     /// a shard does not publish exactly one backing of its role, a declared live row is not exactly one physical row on
     /// its published shard's serving backing, a serving row is undeclared, misplaced or reuses a retired key, a live
     /// reference dangles, a receipt names no stored row or joins rows of different units or content, receipts cycle,
     /// or a key is retired without a receipt moving it elsewhere. The message names the broken fact.
     /// </exception>
-    public TopologySnapshot(
+    public PlacementSnapshot(
         string generation,
         IReadOnlyList<FixtureShard> shards,
         IReadOnlyList<PhysicalBacking> backings,
@@ -122,7 +122,7 @@ internal sealed class TopologySnapshot
         IReadOnlyList<RetiredKey> retired)
     {
         // The snapshot owns private copies, so a caller that keeps and later changes its collections cannot change a
-        // topology that has already been validated. Every element is an immutable record.
+        // placement that has already been validated. Every element is an immutable record.
         shards = [.. shards];
         backings = [.. backings];
         units = units.ToFrozenDictionary(StringComparer.Ordinal);

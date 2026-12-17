@@ -1,6 +1,6 @@
 using Ignixa.Federation.Tests.Integration.Oracle;
 
-namespace Ignixa.Federation.Tests.Topology.Fixtures;
+namespace Ignixa.Federation.Tests.Placement.Fixtures;
 
 /// <summary>The observable surface a case exercises and a finding is reported under.</summary>
 internal enum Surface
@@ -58,7 +58,7 @@ internal sealed record RefusalCase(string Id, string Request, int Status, string
 /// One fixed case: a query judged against one snapshot for its whole walk, with an explicitly pinned answer.
 /// The surface, count form and page size follow from the query, so they cannot disagree with it.
 /// </summary>
-internal sealed class TopologyCase
+internal sealed class PlacementCase
 {
     // The stock LimitOptions.DefaultPageSize (src/Ignixa.Federation.Core/Configuration/LimitOptions.cs:7); no fixture host overrides it.
     private const int StockDefaultPageSize = 20;
@@ -70,14 +70,14 @@ internal sealed class TopologyCase
     /// The query is outside the resolver grammar or carries an unsupported result control, or the pinned answer
     /// disagrees with <see cref="SeedResolver"/> over the snapshot's live projection.
     /// </exception>
-    public TopologyCase(
+    public PlacementCase(
         string id,
         Host host,
         string query,
-        TopologySnapshot snapshot,
+        PlacementSnapshot snapshot,
         ExpectedAnswer expected,
         IReadOnlyList<Finding> expectedFindings,
-        TopologyCase? companion)
+        PlacementCase? companion)
     {
         Id = id;
         Host = host;
@@ -153,13 +153,13 @@ internal sealed class TopologyCase
     /// <summary>Gets the search, relative to the gateway root, exactly as sent.</summary>
     public string Query { get; }
 
-    public TopologySnapshot Snapshot { get; }
+    public PlacementSnapshot Snapshot { get; }
 
     public ExpectedAnswer Expected { get; }
 
     public IReadOnlyList<Finding> ExpectedFindings { get; }
 
-    public TopologyCase? Companion { get; }
+    public PlacementCase? Companion { get; }
 
     /// <summary>Gets the surface the case is reported under: <see cref="Surface.Count"/> whenever a total is requested, otherwise <see cref="RowSurface"/>.</summary>
     public Surface Surface { get; }
@@ -189,7 +189,7 @@ internal sealed class TopologyCase
 
     // A count-only answer has no rows, so a missing row and a leaked one cancel in its total; only a row walk of the
     // same selection, over the same snapshot on the same host, can expose them.
-    private void RequirePairing(TopologyCase? companion)
+    private void RequirePairing(PlacementCase? companion)
     {
         if (CountForm != CountForm.CountOnly)
         {

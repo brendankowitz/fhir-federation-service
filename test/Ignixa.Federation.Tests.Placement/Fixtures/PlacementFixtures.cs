@@ -1,17 +1,17 @@
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Oracle;
 
-namespace Ignixa.Federation.Tests.Topology.Fixtures;
+namespace Ignixa.Federation.Tests.Placement.Fixtures;
 
 /// <summary>
-/// The named topologies, each an explicit decision over the committed reference scenario (collision then reference, per
+/// The named placements, each an explicit decision over the committed reference scenario (collision then reference, per
 /// owner, <see cref="OracleScenario.Reference"/>): which shard is public, which backing it publishes, where each unit
 /// lives and which receipts and retirements exist. A wrong host is an observation judged against these, never a state.
 /// </summary>
-internal static class TopologyFixtures
+internal static class PlacementFixtures
 {
     /// <summary>The offline gateway root every judged page's next link must stay under.</summary>
-    public const string GatewayRoot = "https://gateway.topology.test/fhir";
+    public const string GatewayRoot = "https://gateway.placement.test/fhir";
 
     /// <summary>The migrating unit: east's Quince Patient and its four relative Observations.</summary>
     public const string TokEastUnit = "tok-east";
@@ -28,19 +28,19 @@ internal static class TopologyFixtures
 
     public static readonly DateTimeOffset RelocatedAt = new(2026, 12, 3, 0, 0, 0, TimeSpan.Zero);
 
-    public static readonly FixtureShard East = new("east", "k7q2", "https://east.topology.test/tenant-a/", 0, Published: true);
+    public static readonly FixtureShard East = new("east", "k7q2", "https://east.placement.test/tenant-a/", 0, Published: true);
 
-    public static readonly FixtureShard West = new("west", "p5w8", "https://west.topology.test/tenant-b/", 1, Published: true);
+    public static readonly FixtureShard West = new("west", "p5w8", "https://west.placement.test/tenant-b/", 1, Published: true);
 
     /// <summary>The detached candidate: populated, ordinal reserved, absent from public membership.</summary>
-    public static readonly FixtureShard Stage = new("stage", "s3t9", "https://stage.topology.test/tenant-c/", 2, Published: false);
+    public static readonly FixtureShard Stage = new("stage", "s3t9", "https://stage.placement.test/tenant-c/", 2, Published: false);
 
     /// <summary>The fresh shard the relocated unit moves to.</summary>
-    public static readonly FixtureShard Dest = new("dest", "d4n6", "https://dest.topology.test/tenant-d/", 3, Published: true);
+    public static readonly FixtureShard Dest = new("dest", "d4n6", "https://dest.placement.test/tenant-d/", 3, Published: true);
 
-    public static readonly FixtureShard CandidateOne = new("d1", "c1x4", "https://d1.topology.test/tenant-e/", 2, Published: false);
+    public static readonly FixtureShard CandidateOne = new("d1", "c1x4", "https://d1.placement.test/tenant-e/", 2, Published: false);
 
-    public static readonly FixtureShard CandidateTwo = new("d2", "c2x5", "https://d2.topology.test/tenant-f/", 3, Published: false);
+    public static readonly FixtureShard CandidateTwo = new("d2", "c2x5", "https://d2.placement.test/tenant-f/", 3, Published: false);
 
     /// <summary>The overlap units: U is the migrating unit, V and W two single-Patient units on east.</summary>
     public static readonly (string U, string V, string W) OverlapUnits = (TokEastUnit, "east/Patient/east-only", "east/Patient/ref-a");
@@ -63,30 +63,30 @@ internal static class TopologyFixtures
     private static readonly PhysicalBacking D0 = new("d0", Dest.Id, "https://d0.native.test/", 1, BackingRole.Serving);
 
     /// <summary>Gets east and west public with every committed row live, and stage populated with six receipted copies but unpublished. Both <c>Patient/dup</c> keys stay live.</summary>
-    public static TopologySnapshot Detached { get; } = BuildDetached(stageOnlyPatient: false);
+    public static PlacementSnapshot Detached { get; } = BuildDetached(stageOnlyPatient: false);
 
     /// <summary>Gets <see cref="Detached"/> plus a stage-only Patient <c>ref-a</c> named Zane, with no receipt: a chain resolved through it is wrong.</summary>
-    public static TopologySnapshot StageOnlyPatient { get; } = BuildDetached(stageOnlyPatient: true);
+    public static PlacementSnapshot StageOnlyPatient { get; } = BuildDetached(stageOnlyPatient: true);
 
     /// <summary>Gets east served by backing e0 and west, before a same-URL replacement.</summary>
-    public static TopologySnapshot SameUrlBefore { get; } = new(
+    public static PlacementSnapshot SameUrlBefore { get; } = new(
         "g1", [East, West], [E0, W0], Units(), [.. CopiesOf(E0, "east", SeededAt), .. CopiesOf(W0, "west", SeededAt)], EastAndWest(), [], []);
 
     /// <summary>
     /// Gets the same public shard after its backing is replaced: e1 (epoch +1) serves, e0 is retained and unreachable,
     /// alias, base, ordinal, versions, instants and markers unchanged; receipts map each e1 row to e0 at the same key, no retired keys.
     /// </summary>
-    public static TopologySnapshot SameUrlAfter { get; } = BuildSameUrlAfter();
+    public static PlacementSnapshot SameUrlAfter { get; } = BuildSameUrlAfter();
 
     /// <summary>
     /// Gets the migrating unit moved whole to the fresh dest shard. East's base now publishes e1 (epoch +1), holding only
     /// the staying rows, each receipted from e0 at the same key; e0 is retained, unreachable, and still holds the old
     /// bytes of the retired east keys, which only diagnose an old-key leak. The unrelated collision pair is untouched.
     /// </summary>
-    public static TopologySnapshot Relocated { get; } = BuildRelocated();
+    public static PlacementSnapshot Relocated { get; } = BuildRelocated();
 
     /// <summary>Gets east and west public with two unpublished candidates reserving ordinals 2 and 3 and empty staged backings; move requests are judged later.</summary>
-    public static TopologySnapshot Overlap { get; } = new(
+    public static PlacementSnapshot Overlap { get; } = new(
         "o1",
         [East, West, CandidateOne, CandidateTwo],
         [E0, W0, new("d1s", CandidateOne.Id, "https://d1s.native.test/", 1, BackingRole.Staged), new("d2s", CandidateTwo.Id, "https://d2s.native.test/", 1, BackingRole.Staged)],
@@ -100,7 +100,7 @@ internal static class TopologyFixtures
     public static string UnitOf(SeedResource seed) =>
         seed.Owner == East.Id && TokEastKeys.Contains(seed.Key) ? TokEastUnit : $"{seed.Owner}/{seed.Key}";
 
-    private static TopologySnapshot BuildDetached(bool stageOnlyPatient)
+    private static PlacementSnapshot BuildDetached(bool stageOnlyPatient)
     {
         PhysicalCopy[] east = [.. CopiesOf(E0, "east", SeededAt)];
         PhysicalCopy[] stage = [.. CopiesOf(S0, "east", StagedAt, StageCopied.Contains)];
@@ -117,7 +117,7 @@ internal static class TopologyFixtures
             copies.Add(new PhysicalCopy(S0.Id, ghost, "1", StagedAt, UnitOf(ghost)));
         }
 
-        return new TopologySnapshot(
+        return new PlacementSnapshot(
             stageOnlyPatient ? "g1-adversarial" : "g1",
             [East, West, Stage],
             [E0, W0, S0],
@@ -128,12 +128,12 @@ internal static class TopologyFixtures
             []);
     }
 
-    private static TopologySnapshot BuildSameUrlAfter()
+    private static PlacementSnapshot BuildSameUrlAfter()
     {
         var e1 = new PhysicalBacking("e1", East.Id, "https://e1.native.test/", E0.Epoch + 1, BackingRole.Serving);
         PhysicalCopy[] old = [.. CopiesOf(E0 with { Role = BackingRole.Retained }, "east", SeededAt)];
         PhysicalCopy[] current = [.. CopiesOf(e1, "east", SeededAt)];
-        return new TopologySnapshot(
+        return new PlacementSnapshot(
             "g2",
             [East, West],
             [E0 with { Role = BackingRole.Retained }, e1, W0],
@@ -144,7 +144,7 @@ internal static class TopologyFixtures
             []);
     }
 
-    private static TopologySnapshot BuildRelocated()
+    private static PlacementSnapshot BuildRelocated()
     {
         PhysicalBacking retained = E0 with { Role = BackingRole.Retained };
         var e1 = new PhysicalBacking("e1", East.Id, "https://e1.native.test/", E0.Epoch + 1, BackingRole.Serving);
@@ -153,7 +153,7 @@ internal static class TopologyFixtures
         PhysicalCopy[] moved = [.. CopiesOf(D0, "east", RelocatedAt, TokEastKeys.Contains)];
         var units = Units();
         units[TokEastUnit] = Dest.Id;
-        return new TopologySnapshot(
+        return new PlacementSnapshot(
             "r1",
             [East, West, Dest],
             [retained, e1, W0, D0],

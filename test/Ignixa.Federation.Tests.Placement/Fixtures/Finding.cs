@@ -1,4 +1,4 @@
-namespace Ignixa.Federation.Tests.Topology.Fixtures;
+namespace Ignixa.Federation.Tests.Placement.Fixtures;
 
 internal enum FindingReason
 {

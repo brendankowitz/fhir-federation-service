@@ -6,7 +6,7 @@ using System.Text.Json.Nodes;
 using System.Text.Unicode;
 using Ignixa.Federation.Tests.Integration.Oracle;
 
-namespace Ignixa.Federation.Tests.Topology.Fixtures;
+namespace Ignixa.Federation.Tests.Placement.Fixtures;
 
 /// <summary>
 /// Judges an observed gateway walk against a case's authoritative answer. Returns typed findings in a stable order;
@@ -17,11 +17,11 @@ internal static class AuthoritativeCopyDetector
 {
     /// <param name="gatewayRoot">The gateway base every <c>next</c> link must continue under, as <c>{root}/{Type}?ct=token</c>.</param>
     /// <param name="companion">
-    /// The observed row walk of <see cref="TopologyCase.Companion"/>, judged with the count because a missing row
+    /// The observed row walk of <see cref="PlacementCase.Companion"/>, judged with the count because a missing row
     /// and a leaked one can cancel in a total. Its absence, when the case has a companion, is an invalid artifact.
     /// </param>
     /// <exception cref="ArgumentException">A companion walk is supplied for a case that has none.</exception>
-    public static IReadOnlyList<Finding> Judge(TopologyCase @case, string gatewayRoot, IReadOnlyList<ObservedPage> pages, IReadOnlyList<ObservedPage>? companion = null)
+    public static IReadOnlyList<Finding> Judge(PlacementCase @case, string gatewayRoot, IReadOnlyList<ObservedPage> pages, IReadOnlyList<ObservedPage>? companion = null)
     {
         if (companion is not null && @case.Companion is null)
         {
@@ -81,7 +81,7 @@ internal static class AuthoritativeCopyDetector
     /// The page's due includes are the fixture edges of its actual matches minus those matches, each once. An include
     /// that repeats one of the page's own matches is a duplicate of that match, not an extra identity.
     /// </summary>
-    private static void CompareIncludes(TopologyCase @case, Page page, List<Finding> findings)
+    private static void CompareIncludes(PlacementCase @case, Page page, List<Finding> findings)
     {
         HashSet<ResourceKey> matched = [.. page.Matches.Select(row => row.Key)];
         ResourceKey[] due =
@@ -120,7 +120,7 @@ internal static class AuthoritativeCopyDetector
     /// key (a duplicate beside it, a non-authoritative stand-in without it); a missing member of an expected same
     /// type/id group whose other member is present is a conflation rather than a plain loss.
     /// </summary>
-    private sealed class Tally(TopologySnapshot snapshot, Surface surface, int? page, List<Finding> findings)
+    private sealed class Tally(PlacementSnapshot snapshot, Surface surface, int? page, List<Finding> findings)
     {
         public void Compare(IReadOnlyCollection<ResourceKey> expected, IReadOnlyList<Row> observed)
         {
@@ -191,12 +191,12 @@ internal static class AuthoritativeCopyDetector
     }
 
     /// <summary>Normalizes the pages of one walk, collecting every malformation instead of stopping at the first.</summary>
-    private sealed class Walk(TopologyCase @case, string gatewayRoot)
+    private sealed class Walk(PlacementCase @case, string gatewayRoot)
     {
         // Throws rather than substituting U+FFFD, so a raw lone surrogate in a page body is caught, not laundered.
         private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
-        private readonly TopologySnapshot _snapshot = @case.Snapshot;
+        private readonly PlacementSnapshot _snapshot = @case.Snapshot;
 
         private readonly string _continuation = $"{gatewayRoot.TrimEnd('/')}/{@case.ResourceType}?ct=";
 

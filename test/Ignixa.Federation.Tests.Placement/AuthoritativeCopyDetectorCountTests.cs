@@ -1,10 +1,10 @@
 using System.Text.Json.Nodes;
-using Ignixa.Federation.Tests.Topology.Fixtures;
+using Ignixa.Federation.Tests.Placement.Fixtures;
 using Shouldly;
-using static Ignixa.Federation.Tests.Topology.Fixtures.FindingReason;
-using static Ignixa.Federation.Tests.Topology.Fixtures.WireBaselines;
+using static Ignixa.Federation.Tests.Placement.Fixtures.FindingReason;
+using static Ignixa.Federation.Tests.Placement.Fixtures.WireBaselines;
 
-namespace Ignixa.Federation.Tests.Topology;
+namespace Ignixa.Federation.Tests.Placement;
 
 /// <summary>
 /// Totals are compared with the authoritative predicate cardinality, never with the observed length. A count-only
@@ -68,7 +68,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
             [Invalid(1, "The page total is not a nonnegative integer.")]),
         ["count-only stray next"] = (
             Moved,
-            () => CountMoved.EditPage(1, bundle => bundle["link"]!.AsArray().Add(new JsonObject { ["relation"] = "next", ["url"] = TopologyFixtures.GatewayRoot + "/Patient?ct=1" })),
+            () => CountMoved.EditPage(1, bundle => bundle["link"]!.AsArray().Add(new JsonObject { ["relation"] = "next", ["url"] = PlacementFixtures.GatewayRoot + "/Patient?ct=1" })),
             () => Companion(Moved),
             [Invalid(1, "The count-only page has a next link.")]),
         ["count-only second page"] = (
@@ -80,7 +80,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
             Moved,
             () => CountMoved,
             () => null,
-            [Invalid(null, "The count requires its companion walk 'topology.search.owner'.")]),
+            [Invalid(null, "The count requires its companion walk 'placement.search.owner'.")]),
         ["equal total over a substituted owner"] = (
             Moved,
             () => CountMoved,
@@ -124,7 +124,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
     [Theory]
     [MemberData(nameof(BaselineCases))]
     public void Baseline_HasNoFindings(string caseId) =>
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, Baseline(caseId), Companion(caseId)).ShouldBeEmpty();
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, Baseline(caseId), Companion(caseId)).ShouldBeEmpty();
 
     [Theory]
     [MemberData(nameof(MutationNames))]
@@ -132,35 +132,35 @@ public sealed class AuthoritativeCopyDetectorCountTests
     {
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Func<IReadOnlyList<ObservedPage>?> companion, Finding[] findings) = Mutations[mutation];
 
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, walk(), companion()).ShouldBe(findings);
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk(), companion()).ShouldBe(findings);
     }
 
     [Fact]
     public void TotalOnASearchThatRequestedNone_IsInvalid() =>
-        AuthoritativeCopyDetector.Judge(TopologyCases.Get("topology.search.owner"), TopologyFixtures.GatewayRoot, WalkWithTotal("Patient", 1, [EastOwner]))
+        AuthoritativeCopyDetector.Judge(PlacementCases.Get("placement.search.owner"), PlacementFixtures.GatewayRoot, WalkWithTotal("Patient", 1, [EastOwner]))
             .ShouldBe([new Finding(Surface.Search, InvalidArtifact, 1, null, null, 0, 0, "The page carries a total, but none was requested.")]);
 
     [Fact]
     public void CompanionForACaseWithoutOne_IsRefused() =>
         Should.Throw<ArgumentException>(() =>
-            AuthoritativeCopyDetector.Judge(TopologyCases.Get(Paged), TopologyFixtures.GatewayRoot, Baseline(Paged), Walk("Patient", [EastDup], [WestDup])));
+            AuthoritativeCopyDetector.Judge(PlacementCases.Get(Paged), PlacementFixtures.GatewayRoot, Baseline(Paged), Walk("Patient", [EastDup], [WestDup])));
 
     // A case pins its answer at construction: emptying the caller's lists afterwards must not let an empty companion
     // walk and a count of zero pass for an answer of one.
     [Fact]
     public void ExpectationsEmptiedAfterConstruction_StillRequireTheAuthoritativeCopy()
     {
-        TopologyCase moved = TopologyCases.Get(Moved);
-        TopologyCase owner = TopologyCases.Get("topology.search.owner");
+        PlacementCase moved = PlacementCases.Get(Moved);
+        PlacementCase owner = PlacementCases.Get("placement.search.owner");
         List<ResourceKey> ownerMatches = [.. owner.Expected.Matches];
         List<ResourceKey> countMatches = [.. moved.Expected.Matches];
-        var companion = new TopologyCase(owner.Id, owner.Host, owner.Query, owner.Snapshot, new ExpectedAnswer(ownerMatches, []), [], null);
-        var count = new TopologyCase(moved.Id, moved.Host, moved.Query, moved.Snapshot, new ExpectedAnswer(countMatches, []), [], companion);
+        var companion = new PlacementCase(owner.Id, owner.Host, owner.Query, owner.Snapshot, new ExpectedAnswer(ownerMatches, []), [], null);
+        var count = new PlacementCase(moved.Id, moved.Host, moved.Query, moved.Snapshot, new ExpectedAnswer(countMatches, []), [], companion);
 
         ownerMatches.Clear();
         countMatches.Clear();
 
-        AuthoritativeCopyDetector.Judge(count, TopologyFixtures.GatewayRoot, CountMoved, Walk("Patient", [[]]))
+        AuthoritativeCopyDetector.Judge(count, PlacementFixtures.GatewayRoot, CountMoved, Walk("Patient", [[]]))
             .ShouldBe([Row(MissingAuthoritativeCopy, "east:Patient/tok-pat-east", null, 1, 0)]);
     }
 
