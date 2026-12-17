@@ -1,5 +1,7 @@
-# Builds the gateway image from deploy/Dockerfile. Pull requests get a dry run: the same version, tags, labels,
-# provenance and SBOM as a release, written to a local OCI archive, never pushed. Publishing happens only from a v*
+# Builds the gateway image from deploy/Dockerfile. Pull requests get a dry run: the same version, labels, provenance and
+# SBOM as a release (the tags it would push are previewed in the summary), written to a local OCI archive and to a
+# runner-local registry (never to GHCR), where the publish job's reuse check must accept the real build and refuse
+# mutated copies of it. Publishing happens only from a v*
 # tag, pushed or re-run by manual dispatch, whose version equals the one Directory.Build.props builds.
 #
 # Stable versions only: tools/release_version.py refuses a VersionSuffix, so prereleases are not published here. In this
@@ -101,6 +103,15 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    # A runner-local registry for the reuse check below: plain HTTP on localhost, no auth, nothing leaves the runner.
+    services:
+      registry:
+        image: registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    env:
+      LOCAL_REGISTRY: http://localhost:5000
+      LOCAL_IMAGE: localhost:5000/fhir-federation-service
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,14 +131,20 @@ jobs:
             type=raw,value=latest,enable=${{ needs.version.outputs.floating == 'true' }}
           labels: org.opencontainers.image.created=${{ needs.version.outputs.created }}
 
-      # Buildx, the BuildKit image and (below) the SBOM scanner are pinned, so a release tag fixes the builder too.
+      # Buildx, the BuildKit image and (below) the SBOM scanner are pinned, so a release tag fixes the builder too. The
+      # builder shares the runner's network only so it can push the dry run to the local registry.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.39.1
-          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          driver-opts: |
+            image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+            network=host
 
-      - name: Build without pushing
+      # One build, two exports of the same result: the OCI archive, and the runner-local registry for the reuse check.
+      # No tags: buildx would write them over every export's name and push to ghcr.io. Each export is named
+      # explicitly instead; the ghcr.io tags a release would push are only previewed in the summary.
+      - name: Build without pushing to GHCR
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
@@ -136,12 +153,24 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/amd64
           build-args: RELEASE_VERSION=${{ needs.version.outputs.version }}
-          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           push: false
-          outputs: type=oci,dest=${{ runner.temp }}/image.oci.tar
+          outputs: |
+            type=oci,dest=${{ runner.temp }}/image.oci.tar,name=${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+            type=registry,name=${{ env.LOCAL_IMAGE }}:${{ needs.version.outputs.version }},registry.insecure=true
+
+      # The publish job's reuse check (release_version.py exact, through the same exact_action and release_labels) on
+      # what the pinned builder actually emitted: the real :X.Y.Z must be accepted against this run's commit (the
+      # revision label metadata-action wrote), and mutated copies of it, written beside it in the local registry, must
+      # be refused. So the check can neither stay green on mocks while a real release could not be reused, nor accept
+      # what it should refuse.
+      - name: Check the reuse validator against the real build
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          IMAGE: ${{ env.LOCAL_IMAGE }}
+        run: python3 -B tools/release_version.py dry-run-reuse
 
       - name: Summarise
         env:
@@ -214,9 +243,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B tools/release_version.py verify-tag
 
-      # Buildx (pinned, with the BuildKit image) and the GHCR login come before every registry read: the exact tag's
-      # label is read by digest with buildx, and the floating tags' labels later, so a private package (as GHCR creates
-      # it on the first publish) is readable. No tag is written until the exact-version lookup below decides.
+      # Buildx (pinned, with the BuildKit image) builds, pushes and moves the aliases; the GHCR login lets docker push
+      # and gives the registry reads below their credentials. Every registry read is raw (tools/release_version.py: the
+      # registry HTTP API, by digest, bounded, digest-verified), never a buildx rendering. No tag is written until the
+      # exact-version lookup below decides.
       - name: Set up Docker Buildx
         id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

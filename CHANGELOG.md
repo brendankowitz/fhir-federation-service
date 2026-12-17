@@ -71,6 +71,10 @@ has proved it can answer it.
   point at in the registry. A release tag fixes the image's build inputs: both .NET base images are pinned by digest,
   and the shipped projects restore in locked mode from committed `packages.lock.json` files. Byte-for-byte identical
   image digests across rebuilds (which also carry provenance and an SBOM) are not verified.
+  When a release run is repeated, it reuses an already published `:X.Y.Z` only after checking it first. The check
+  reads the registry directly, by digest, within size limits, and verifies each manifest and blob against its digest.
+  It also requires the SPDX 2.3 document fields. A pull request's dry run must show that the check accepts the real
+  build and refuses altered copies of it (#70).
 
 ### Security
 
