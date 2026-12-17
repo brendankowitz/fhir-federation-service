@@ -64,11 +64,39 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
             "topology.revinclude.owner",
             () => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude(), StageTok1.AsInclude()]),
             [RevInclude(DuplicateAuthoritativeCopy, "stage:Observation/tok-e-1", "east:Observation/tok-e-1", 1, 2)]),
+        ["staged target on a total-bearing page"] = (
+            "offline.count.include-paged",
+            () => WalkWithTotal("Observation", 2, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude(), StageOwner.AsInclude()]),
+            [Include(2, DuplicateAuthoritativeCopy, "stage:Patient/tok-pat-east", EastOwnerKey, 1, 2)]),
+        ["include omitted from a total-bearing page"] = (
+            "offline.count.include-paged",
+            () => WalkWithTotal("Observation", 2, [EastTok1], [EastTok2, EastOwner.AsInclude()]),
+            [Include(1, MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+    };
+
+    /// <summary>A staged row relabeled as an include, on surfaces whose query requests none: the walk is refused, never tallied around.</summary>
+    private static readonly Dictionary<string, (string Case, Func<IReadOnlyList<ObservedPage>> Walk, Finding Finding)> Unrequested = new(StringComparer.Ordinal)
+    {
+        ["search"] = (
+            "topology.search.owner",
+            () => Walk("Patient", [EastOwner, StageOwner.AsInclude()]),
+            new Finding(Surface.Search, InvalidArtifact, 1, ResourceKey.Parse("stage:Patient/tok-pat-east"), null, 0, 0, "Entry 2 is an include, but the query requested none.")),
+        ["chain"] = (
+            "topology.chain.local",
+            () => Walk("Observation", [EastTok1, EastTok2, StageTok1.AsInclude()], [EastTok3, EastTok4]),
+            new Finding(Surface.Chain, InvalidArtifact, 1, ResourceKey.Parse("stage:Observation/tok-e-1"), null, 0, 0, "Entry 3 is an include, but the query requested none.")),
+        ["total-bearing walk"] = (
+            "offline.count.paged",
+            () => WalkWithTotal("Patient", 2, [EastDup], [WestDup, StageOwner.AsInclude()]),
+            new Finding(Surface.Count, InvalidArtifact, 2, ResourceKey.Parse("stage:Patient/tok-pat-east"), null, 0, 0, "Entry 2 is an include, but the query requested none.")),
     };
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
 
-    public static TheoryData<string> BaselineCases => ["offline.include.shared", "topology.include.paged", "topology.include.collision", "topology.revinclude.owner"];
+    public static TheoryData<string> UnrequestedNames => [.. Unrequested.Keys];
+
+    public static TheoryData<string> BaselineCases =>
+        ["offline.include.shared", "topology.include.paged", "topology.include.collision", "topology.revinclude.owner", "offline.count.include-paged"];
 
     [Theory]
     [MemberData(nameof(BaselineCases))]
@@ -82,6 +110,15 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
         (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
 
         AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, walk()).ShouldBe(findings);
+    }
+
+    [Theory]
+    [MemberData(nameof(UnrequestedNames))]
+    public void IncludeTheQueryDidNotRequest_IsAnInvalidArtifact(string surface)
+    {
+        (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding finding) = Unrequested[surface];
+
+        AuthoritativeCopyDetector.Judge(TopologyCases.Get(caseId), TopologyFixtures.GatewayRoot, walk()).ShouldBe([finding]);
     }
 
     [Fact]
@@ -100,6 +137,7 @@ public sealed class AuthoritativeCopyDetectorIncludeTests
         "topology.include.paged" => Walk("Observation", [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude()]),
         "topology.include.collision" => Walk("Observation", [WestObsDupXref, EastDup.AsInclude(), EastObsDup, WestDup.AsInclude(), WestObsDup]),
         "topology.revinclude.owner" => Walk("Patient", [EastOwner, EastTok1.AsInclude(), EastTok2.AsInclude(), EastTok3.AsInclude(), EastTok4.AsInclude()]),
+        "offline.count.include-paged" => WalkWithTotal("Observation", 2, [EastTok1, EastOwner.AsInclude()], [EastTok2, EastOwner.AsInclude()]),
         _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "No baseline."),
     };
 

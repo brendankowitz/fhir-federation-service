@@ -99,11 +99,11 @@ internal sealed class TopologyCase
         SeedQuery parsed = SeedQuery.Parse(parts[0] + "?" + string.Join("&", predicate));
         ResourceType = parsed.ResourceType;
         PageSize = parsed.Count;
-        Surface = CountForm != CountForm.None ? Surface.Count
-            : parsed.Inclusion == SeedInclusion.Forward ? Surface.Include
+        RowSurface = parsed.Inclusion == SeedInclusion.Forward ? Surface.Include
             : parsed.Inclusion == SeedInclusion.Reverse ? Surface.RevInclude
             : parsed.Chained ? Surface.Chain
             : Surface.Search;
+        Surface = CountForm != CountForm.None ? Surface.Count : RowSurface;
 
         SeedAnswer answer = new SeedResolver(snapshot.AuthoritativeSeeds(), snapshot.Bases.Shards, shardLocal: false).Resolve(parsed);
         string[] resolvedMatches = [.. answer.Matches.Select(url => snapshot.Resolve(url)!.ToString()).Order(StringComparer.Ordinal)];
@@ -139,7 +139,15 @@ internal sealed class TopologyCase
 
     public string? CompanionWalk { get; }
 
+    /// <summary>Gets the surface the case is reported under: <see cref="Surface.Count"/> whenever a total is requested, otherwise <see cref="RowSurface"/>.</summary>
     public Surface Surface { get; }
+
+    /// <summary>
+    /// Gets the surface the rows are judged under, whatever the count form: <see cref="Surface.Include"/> or
+    /// <see cref="Surface.RevInclude"/> exactly when the query requests inclusion, so per-page edges are checked on a
+    /// total-bearing walk too and an include on any other walk is refused.
+    /// </summary>
+    public Surface RowSurface { get; }
 
     public CountForm CountForm { get; }
 

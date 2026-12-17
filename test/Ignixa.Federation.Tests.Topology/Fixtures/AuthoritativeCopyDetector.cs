@@ -50,11 +50,11 @@ internal static class AuthoritativeCopyDetector
         var findings = new List<Finding>(paired);
         if (@case.CountForm != CountForm.CountOnly)
         {
-            new Tally(@case.Snapshot, @case.Surface == Surface.Chain ? Surface.Chain : Surface.Search, null, findings)
+            new Tally(@case.Snapshot, @case.RowSurface == Surface.Chain ? Surface.Chain : Surface.Search, null, findings)
                 .Compare(@case.Expected.Matches, [.. normal.SelectMany(page => page.Matches)]);
         }
 
-        if (@case.Surface is Surface.Include or Surface.RevInclude)
+        if (@case.RowSurface is Surface.Include or Surface.RevInclude)
         {
             foreach (Page page in normal)
             {
@@ -85,10 +85,10 @@ internal static class AuthoritativeCopyDetector
         [
             .. @case.Expected.Edges.Where(edge => matched.Contains(edge.Match)).Select(edge => edge.Target).Distinct().Where(target => !matched.Contains(target)),
         ];
-        new Tally(@case.Snapshot, @case.Surface, page.Number, findings).Compare(due, [.. page.Includes.Where(row => !matched.Contains(row.Key))]);
+        new Tally(@case.Snapshot, @case.RowSurface, page.Number, findings).Compare(due, [.. page.Includes.Where(row => !matched.Contains(row.Key))]);
         foreach (IGrouping<ResourceKey, Row> repeated in page.Includes.Where(row => matched.Contains(row.Key)).GroupBy(row => row.Key))
         {
-            findings.AddRange(repeated.Select(row => new Finding(@case.Surface, FindingReason.DuplicateAuthoritativeCopy, page.Number, row.Key, row.Key, 1, 1 + repeated.Count())));
+            findings.AddRange(repeated.Select(row => new Finding(@case.RowSurface, FindingReason.DuplicateAuthoritativeCopy, page.Number, row.Key, row.Key, 1, 1 + repeated.Count())));
         }
     }
 
@@ -387,6 +387,12 @@ internal static class AuthoritativeCopyDetector
             if (drift is not null)
             {
                 Reject(page.Number, key, $"Entry {position} {drift} differs from its physical row.");
+                return;
+            }
+
+            if (mode == "include" && @case.RowSurface is not (Surface.Include or Surface.RevInclude))
+            {
+                Reject(page.Number, key, $"Entry {position} is an include, but the query requested none.");
                 return;
             }
 

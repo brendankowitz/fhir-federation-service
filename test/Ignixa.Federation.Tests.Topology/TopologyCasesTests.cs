@@ -36,18 +36,20 @@ public sealed class TopologyCasesTests
     }
 
     [Theory]
-    [InlineData("topology.search.owner", "Search", "None", 1, 1)]
-    [InlineData("topology.include.collision", "Include", "None", 3, 3)]
-    [InlineData("topology.revinclude.owner", "RevInclude", "None", 1, 1)]
-    [InlineData("topology.chain.local", "Chain", "None", 2, 4)]
-    [InlineData("offline.count.moved", "Count", "CountOnly", null, 1)]
-    [InlineData("offline.count.collisions", "Count", "CountOnly", 0, 2)]
-    [InlineData("offline.count.paged", "Count", "Total", 1, 2)]
-    public void Case_DerivesItsSurfaceAndControlsFromItsQuery(string id, string surface, string form, int? pageSize, int total)
+    [InlineData("topology.search.owner", "Search", "Search", "None", 1, 1)]
+    [InlineData("topology.include.collision", "Include", "Include", "None", 3, 3)]
+    [InlineData("topology.revinclude.owner", "RevInclude", "RevInclude", "None", 1, 1)]
+    [InlineData("topology.chain.local", "Chain", "Chain", "None", 2, 4)]
+    [InlineData("offline.count.moved", "Count", "Search", "CountOnly", null, 1)]
+    [InlineData("offline.count.collisions", "Count", "Search", "CountOnly", 0, 2)]
+    [InlineData("offline.count.paged", "Count", "Search", "Total", 1, 2)]
+    [InlineData("offline.count.include-paged", "Count", "Include", "Total", 1, 2)]
+    public void Case_DerivesItsSurfaceAndControlsFromItsQuery(string id, string surface, string rowSurface, string form, int? pageSize, int total)
     {
         TopologyCase @case = TopologyCases.Get(id);
 
         @case.Surface.ShouldBe(Enum.Parse<Surface>(surface));
+        @case.RowSurface.ShouldBe(Enum.Parse<Surface>(rowSurface));
         @case.CountForm.ShouldBe(Enum.Parse<CountForm>(form));
         @case.PageSize.ShouldBe(pageSize);
         @case.ExpectedTotal.ShouldBe(total);

@@ -88,6 +88,14 @@ internal static class TopologyCases
         Case("offline.count.moved", OwnerPatient + "&_summary=count", TopologyFixtures.Detached, [EastTok], companion: "topology.search.owner"),
         Case("offline.count.collisions", "Patient?name=Orchid&_count=0", TopologyFixtures.Detached, ["east:Patient/dup", "west:Patient/dup"], companion: "topology.search.collision"),
         Case("offline.count.paged", "Patient?name=Orchid&_total=accurate&_count=1", TopologyFixtures.Detached, ["east:Patient/dup", "west:Patient/dup"]),
+
+        // A total-bearing walk that also requests includes: the total and each page's edges are both judged.
+        Case(
+            "offline.count.include-paged",
+            "Observation?_id=tok-e-1,tok-e-2&_include=Observation:subject:Patient&_total=accurate&_count=1",
+            TopologyFixtures.Detached,
+            ["east:Observation/tok-e-1", "east:Observation/tok-e-2"],
+            [("east:Observation/tok-e-1", EastTok), ("east:Observation/tok-e-2", EastTok)]),
     ];
 
     public static TopologyCase Get(string id) => Live.Concat(Offline).Single(@case => @case.Id == id);
