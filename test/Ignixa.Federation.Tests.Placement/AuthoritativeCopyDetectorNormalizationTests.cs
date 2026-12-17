@@ -18,7 +18,7 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
 
     private const string MalformedText = "The page body is not well-formed Unicode text.";
 
-    private const string SelfLink = "The first page does not carry exactly one self link naming the case's request.";
+    private const string SelfLink = "The page does not carry exactly one self link naming the case's request.";
 
     private static readonly Dictionary<string, (Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
@@ -32,6 +32,8 @@ public sealed class AuthoritativeCopyDetectorNormalizationTests
         ["self link under another root"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]![0]!["url"] = "https://east.placement.test/tenant-a/Patient?_id=dup,tok-pat-east&_count=1"), [Invalid(1, null, SelfLink)]),
         ["no self link"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().RemoveAt(0)), [Invalid(1, null, SelfLink)]),
         ["two self links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(bundle["link"]![0]!.DeepClone())), [Invalid(1, null, SelfLink)]),
+        ["later self link for another search"] = (() => SearchMixed.EditPage(2, bundle => bundle["link"]![0]!["url"] = Root + "/Patient?_id=dup,east-only&_count=1"), [Invalid(2, null, SelfLink)]),
+        ["no self link on the last page"] = (() => SearchMixed.EditPage(3, bundle => bundle["link"]!.AsArray().RemoveAt(0)), [Invalid(3, null, SelfLink)]),
         ["two next links"] = (() => SearchMixed.EditPage(1, bundle => bundle["link"]!.AsArray().Add(Link("next", Root + "/Patient?ct=" + Cursor(9)))), [Invalid(1, null, "The page 1 has 2 next links.")]),
         ["foreign next"] = (
             () => SearchMixed.EditPage(1, bundle => bundle["link"]![1]!["url"] = "https://east.placement.test/tenant-a/Patient?ct=" + Cursor(1)),

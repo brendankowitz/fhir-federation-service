@@ -96,11 +96,13 @@ public sealed class AuthoritativeCopyDetectorChainTests
             {
                 ["resourceType"] = "Bundle",
                 ["type"] = "searchset",
-                ["link"] = next is null ? new JsonArray() : new JsonArray(Link("self", PlacementFixtures.GatewayRoot + "/Observation?subject:Patient.given=Eli"), Link("next", next)),
+                ["link"] = next is null ? new JsonArray(Self()) : new JsonArray(Self(), Link("next", next)),
                 ["entry"] = new JsonArray(rows),
             };
             return new ObservedPage(200, page.ToJsonString());
         }
+
+        static JsonObject Self() => Link("self", PlacementFixtures.GatewayRoot + "/Observation?subject:Patient.given=Eli");
 
         static JsonObject Link(string relation, string url) => new() { ["relation"] = relation, ["url"] = url };
     }

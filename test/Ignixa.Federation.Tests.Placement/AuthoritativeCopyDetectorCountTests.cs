@@ -19,7 +19,7 @@ public sealed class AuthoritativeCopyDetectorCountTests
     private const string Collisions = "offline.count.collisions";
     private const string Paged = "offline.count.paged";
 
-    private const string SelfLink = "The first page does not carry exactly one self link naming the case's request.";
+    private const string SelfLink = "The page does not carry exactly one self link naming the case's request.";
 
     private static readonly Dictionary<string, (string Case, Func<IReadOnlyList<ObservedPage>> Walk, Func<IReadOnlyList<ObservedPage>?> Companion, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
@@ -109,6 +109,16 @@ public sealed class AuthoritativeCopyDetectorCountTests
             () => Baseline(Collisions),
             () => Companion(Collisions)!.EditPage(1, bundle => bundle["link"]![0]!["url"] = PlacementFixtures.GatewayRoot + "/Patient?_id=dup&_count=1"),
             [new Finding(Surface.Search, InvalidArtifact, 1, null, null, 0, 0, SelfLink)]),
+        ["companion whose later page names another predicate"] = (
+            Collisions,
+            () => Baseline(Collisions),
+            () => Companion(Collisions)!.EditPage(2, bundle => bundle["link"]![0]!["url"] = PlacementFixtures.GatewayRoot + "/Patient?_id=dup&_count=1"),
+            [new Finding(Surface.Search, InvalidArtifact, 2, null, null, 0, 0, SelfLink)]),
+        ["paged total whose later page names another predicate"] = (
+            Paged,
+            () => WalkWithTotal(PagedCount, 2, [EastDup], [WestDup]).EditPage(2, bundle => bundle["link"]![0]!["url"] = PlacementFixtures.GatewayRoot + "/Patient?_id=dup&_total=accurate&_count=1"),
+            () => null,
+            [Invalid(2, SelfLink)]),
         ["paged total inconsistent on a later page"] = (
             Paged,
             () => WalkWithTotal(PagedCount, 2, [EastDup], [WestDup]).EditPage(2, bundle => bundle["total"] = 3),

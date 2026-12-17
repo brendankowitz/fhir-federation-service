@@ -17,7 +17,7 @@ internal static class AuthoritativeCopyDetector
 {
     /// <param name="gatewayRoot">
     /// The gateway base every <c>next</c> link must continue under, as <c>{root}/{Type}?ct=token</c>, and under which the
-    /// first page's self link names the case's request, as <c>{root}/{Query}</c>.
+    /// self link of every page names the case's request, as <c>{root}/{Query}</c>.
     /// </param>
     /// <param name="companion">
     /// The observed row walk of <see cref="PlacementCase.Companion"/>, judged with the count because a missing row
@@ -266,12 +266,12 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, "A link relation is neither self nor next.");
             }
 
-            // The gateway echoes the request it answers as the self link. Without binding it, a count or a companion walk
-            // of another predicate with the same cardinality would vouch for this case. Later pages are bound by their
-            // cursors instead.
-            if (number == 1 && !NamesTheRequest(bundle))
+            // The gateway echoes the request it answers as the self link of every page, continuations included. Without
+            // binding each page, a count or a companion walk (or any later page of one) of another predicate with the
+            // same cardinality would vouch for this case.
+            if (!NamesTheRequest(bundle))
             {
-                return Reject(number, null, "The first page does not carry exactly one self link naming the case's request.");
+                return Reject(number, null, "The page does not carry exactly one self link naming the case's request.");
             }
 
             if (next is not null && !IsContinuation(next))
