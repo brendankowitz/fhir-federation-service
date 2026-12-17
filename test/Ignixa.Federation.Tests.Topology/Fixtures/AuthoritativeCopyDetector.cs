@@ -181,8 +181,7 @@ internal static class AuthoritativeCopyDetector
             }
         }
 
-        private ResourceKey Successor(RetiredKey retired) =>
-            snapshot.KeyOf(snapshot.Receipts.First(receipt => receipt.MoveId == retired.MoveId && snapshot.KeyOf(receipt.Source) == retired.Key).Destination);
+        private ResourceKey Successor(RetiredKey retired) => snapshot.KeyOf(snapshot.RetiringReceipt(retired).Destination);
 
         private void Add(FindingReason reason, ResourceKey key, ResourceKey? authoritative, int expected, int actual) =>
             findings.Add(new Finding(surface, reason, page, key, authoritative, expected, actual));
@@ -382,7 +381,9 @@ internal static class AuthoritativeCopyDetector
                 return;
             }
 
-            if (_snapshot.CopyAt(_snapshot.Addressed(shard).Id, key.Type, key.Id) is not { } copy)
+            // A retired key's row is gone from its shard's base; its retained bytes only identify an old-key leak.
+            if ((_snapshot.CopyAt(_snapshot.Addressed(shard).Id, key.Type, key.Id)
+                ?? (_snapshot.Retirement(key) is { } retired ? _snapshot.CopyAt(_snapshot.RetiringReceipt(retired).Source) : null)) is not { } copy)
             {
                 Reject(page.Number, key, $"Entry {position} names no physical row behind its shard's base.");
                 return;

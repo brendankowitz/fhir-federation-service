@@ -156,6 +156,31 @@ public sealed class TopologySnapshotTests
     }
 
     [Fact]
+    public void Relocated_PublishesAReplacementEastBacking_HoldingOnlyTheStayingRows_AndRetainsTheOldOne()
+    {
+        TopologySnapshot snapshot = TopologyFixtures.Relocated;
+        string[] relocated = ["Patient/tok-pat-east", "Observation/tok-e-1", "Observation/tok-e-2", "Observation/tok-e-3", "Observation/tok-e-4"];
+        string[] staying =
+        [
+            "Patient/dup", "Patient/east-only", "Observation/obs-dup", "Patient/ref-a", "Patient/ref-b", "Observation/ref-dup-own",
+            "Observation/ref-dup-west", "Observation/ref-a-rel", "Observation/ref-a-own", "Observation/ref-a-west", "Observation/ref-b-rel",
+            "Observation/ref-b-own", "Observation/ref-b-west",
+        ];
+
+        PhysicalBacking serving = snapshot.Addressed(snapshot.Shard("east"));
+        (serving.Id, serving.Epoch, serving.Role).ShouldBe(("e1", 2, BackingRole.Serving));
+        snapshot.Backing("e0").Role.ShouldBe(BackingRole.Retained);
+        snapshot.Copies.Where(copy => copy.Backing == "e1").Select(copy => $"{copy.Type}/{copy.Id}").ShouldBe(staying, ignoreOrder: true);
+        snapshot.Copies.Where(copy => copy.Backing == "e0").Select(copy => $"{copy.Type}/{copy.Id}").ShouldBe([.. staying, .. relocated], ignoreOrder: true);
+        snapshot.Copies.Where(copy => copy.Backing == "e0").ShouldAllBe(copy => !snapshot.IsLive(copy));
+        foreach (PhysicalCopy copy in snapshot.Copies.Where(copy => copy.Backing == "e1"))
+        {
+            snapshot.IsLive(copy).ShouldBeTrue();
+            snapshot.ReceiptFor(copy).ShouldBe(new CopyReceipt(TopologyFixtures.RelocateMove, copy.Locator, new CopyLocator("e0", copy.Type, copy.Id, "1")));
+        }
+    }
+
+    [Fact]
     public void Overlap_HasTwoUnpublishedCandidatesWithReservedOrdinals_AndThreeDistinctEastUnits()
     {
         TopologySnapshot snapshot = TopologyFixtures.Overlap;

@@ -30,6 +30,7 @@ public sealed class TopologySnapshotInvariantTests
         ["undeclared unit"] = (() => Rebuild(TopologyFixtures.Detached, copies: Copies(TopologyFixtures.Detached, c => c.Backing == "e0" && c.Id == "dup" ? c with { Unit = "nowhere" } : c)), "undeclared unit 'nowhere'"),
         ["unit owned by unknown shard"] = (() => Rebuild(TopologyFixtures.Detached, units: Units(TopologyFixtures.Detached, ("east/Patient/dup", "nowhere"))), "unknown shard 'nowhere'"),
         ["unaccounted serving copy"] = (() => Rebuild(TopologyFixtures.Detached, copies: [.. TopologyFixtures.Detached.Copies, Row("w0", "east", "Patient/east-only")]), "w0:Patient/east-only@1 on serving backing 'w0' is unaccounted"),
+        ["retired row left on the serving backing"] = (() => Rebuild(TopologyFixtures.Relocated, copies: [.. TopologyFixtures.Relocated.Copies, Row("e1", "east", "Patient/tok-pat-east")]), "Copy e1:Patient/tok-pat-east@1 on serving backing 'e1' is unaccounted: unit 'tok-east' is owned by 'dest'."),
         ["published unit without live row"] = (() => WithoutEastOnly(), "Unit 'east/Patient/east-only' of published shard 'east' has no live row"),
         ["mismatched destination version"] = (() => Rebuild(TopologyFixtures.Relocated, copies: Copies(TopologyFixtures.Relocated, c => c.Backing == "d0" && c.Id == "tok-pat-east" ? c with { VersionId = "2" } : c)), "destination d0:Patient/tok-pat-east@1 is not a stored row"),
         ["occupied target"] = (() => OccupiedTarget(), "copies d0:Patient/tok-pat-east@1 in unit 'dest/Patient/tok-pat-east' from e0:Patient/tok-pat-east@1 in unit 'tok-east'"),
@@ -91,27 +92,28 @@ public sealed class TopologySnapshotInvariantTests
             copies: Copies(relocated, c => c.Backing == "d0" && c.Id == "tok-pat-east" ? c with { Unit = "dest/Patient/tok-pat-east" } : c));
     }
 
-    // The retained east copy is put back in a unit east owns, so the retired key would be served again.
+    // The replacement east backing serves the retired key again, in a unit east owns.
     private static TopologySnapshot RetiredReuse()
     {
         TopologySnapshot relocated = TopologyFixtures.Relocated;
         return Rebuild(
             relocated,
             units: Units(relocated, ("east/Patient/tok-pat-east", "east")),
-            copies: Copies(relocated, c => c.Backing == "e0" && c.Id == "tok-pat-east" ? c with { Unit = "east/Patient/tok-pat-east" } : c));
+            copies: [.. relocated.Copies, Row("e1", "east", "Patient/tok-pat-east") with { Unit = "east/Patient/tok-pat-east" }]);
     }
 
-    // Only the Patient moves; its relative Observations stay on east and name a key that is no longer live.
+    // Only the Patient moves; its relative Observations stay on east's replacement backing and name a key that is no longer live.
     private static TopologySnapshot SplitUnit()
     {
         TopologySnapshot relocated = TopologyFixtures.Relocated;
+        PhysicalCopy[] staying = [.. relocated.Copies.Where(c => c.Backing == "e0" && c.Unit == TopologyFixtures.TokEastUnit && c.Type == "Observation")];
         return Rebuild(
             relocated,
             units: Units(relocated, ("east/tok-observations", "east")),
             copies: relocated.Copies
                 .Where(c => !(c.Backing == "d0" && c.Type == "Observation"))
-                .Select(c => c.Backing == "e0" && c.Unit == TopologyFixtures.TokEastUnit && c.Type == "Observation" ? c with { Unit = "east/tok-observations" } : c),
-            receipts: relocated.Receipts.Where(r => r.Source.Type == "Patient"),
+                .Concat(staying.Select(c => c with { Backing = "e1", Unit = "east/tok-observations" })),
+            receipts: relocated.Receipts.Where(r => !(r.Destination.Backing == "d0" && r.Destination.Type == "Observation")),
             retired: relocated.Retired.Where(r => r.Key.Type == "Patient"));
     }
 

@@ -79,8 +79,9 @@ internal static class TopologyFixtures
     public static TopologySnapshot SameUrlAfter { get; } = BuildSameUrlAfter();
 
     /// <summary>
-    /// Gets the migrating unit moved whole to the fresh dest shard: dest keys live, the old east keys retired while their
-    /// bytes stay on e0, and the unrelated collision pair untouched.
+    /// Gets the migrating unit moved whole to the fresh dest shard. East's base now publishes e1 (epoch +1), holding only
+    /// the staying rows, each receipted from e0 at the same key; e0 is retained, unreachable, and still holds the old
+    /// bytes of the retired east keys, which only diagnose an old-key leak. The unrelated collision pair is untouched.
     /// </summary>
     public static TopologySnapshot Relocated { get; } = BuildRelocated();
 
@@ -142,17 +143,20 @@ internal static class TopologyFixtures
 
     private static TopologySnapshot BuildRelocated()
     {
-        PhysicalCopy[] east = [.. CopiesOf(E0, "east", SeededAt)];
+        PhysicalBacking retained = E0 with { Role = BackingRole.Retained };
+        var e1 = new PhysicalBacking("e1", East.Id, "https://e1.native.test/", E0.Epoch + 1, BackingRole.Serving);
+        PhysicalCopy[] old = [.. CopiesOf(retained, "east", SeededAt)];
+        PhysicalCopy[] staying = [.. CopiesOf(e1, "east", SeededAt, key => !TokEastKeys.Contains(key))];
         PhysicalCopy[] moved = [.. CopiesOf(D0, "east", RelocatedAt, TokEastKeys.Contains)];
         var units = Units();
         units[TokEastUnit] = Dest.Id;
         return new TopologySnapshot(
             "r1",
             [East, West, Dest],
-            [E0, W0, D0],
+            [retained, e1, W0, D0],
             units,
-            [.. east, .. CopiesOf(W0, "west", SeededAt), .. moved],
-            [.. Receipts(RelocateMove, moved, east)],
+            [.. old, .. staying, .. CopiesOf(W0, "west", SeededAt), .. moved],
+            [.. Receipts(RelocateMove, staying, old), .. Receipts(RelocateMove, moved, old)],
             [.. moved.Select(copy => new RetiredKey(new ResourceKey(East.Id, copy.Type, copy.Id), RelocateMove))]);
     }
 

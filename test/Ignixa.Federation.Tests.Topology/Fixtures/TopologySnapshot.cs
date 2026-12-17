@@ -208,11 +208,11 @@ internal sealed class TopologySnapshot
     public PhysicalCopy? CopyAt(CopyLocator locator) =>
         CopyAt(locator.Backing, locator.Type, locator.Id) is { } copy && copy.VersionId == locator.VersionId ? copy : null;
 
-    /// <summary>Whether the row is the one authoritative selection for its key: its unit owner's serving backing, at a key not retired.</summary>
+    /// <summary>Whether the row is the one authoritative selection for its key: on its unit owner's serving backing, which construction keeps free of retired keys.</summary>
     public bool IsLive(PhysicalCopy copy)
     {
         PhysicalBacking backing = _backings[copy.Backing];
-        return backing.Role == BackingRole.Serving && Units[copy.Unit] == backing.ShardId && !_retired.ContainsKey(KeyOf(copy));
+        return backing.Role == BackingRole.Serving && Units[copy.Unit] == backing.ShardId;
     }
 
     public IEnumerable<PhysicalCopy> Live => Copies.Where(IsLive);
@@ -222,6 +222,10 @@ internal sealed class TopologySnapshot
         && CopyAt(Addressed(shard).Id, key.Type, key.Id) is { } copy && IsLive(copy) ? copy : null;
 
     public RetiredKey? Retirement(ResourceKey key) => _retired.GetValueOrDefault(key);
+
+    /// <summary>The receipt that moved a retired key's row to its successor key; construction guarantees one exists.</summary>
+    public CopyReceipt RetiringReceipt(RetiredKey retired) =>
+        Receipts.First(receipt => receipt.MoveId == retired.MoveId && KeyOf(receipt.Source) == retired.Key && KeyOf(receipt.Destination) != retired.Key);
 
     /// <summary>The receipt proving where this exact row (backing and version) was copied from, or null when none does.</summary>
     public CopyReceipt? ReceiptFor(PhysicalCopy copy) => _receiptsByDestination.GetValueOrDefault(copy.Locator);
@@ -287,19 +291,17 @@ internal sealed class TopologySnapshot
         }
     }
 
-    // Every row on a serving backing is either live, retired, or owned elsewhere only because its key was retired by a
-    // move; and every unit a public shard owns is reachable through at least one live row.
+    // A serving backing holds only rows of units its shard owns, never a retired key: a move publishes a replacement
+    // backing rather than hiding the moved rows; and every unit a public shard owns is reachable through a live row.
     private void ValidatePlacement()
     {
         foreach (PhysicalCopy copy in Copies.Where(copy => _backings[copy.Backing].Role == BackingRole.Serving))
         {
             PhysicalBacking backing = _backings[copy.Backing];
-            bool retired = _retired.ContainsKey(KeyOf(copy));
-            bool owned = Units[copy.Unit] == backing.ShardId;
             Require(
-                owned || retired,
-                $"Copy {copy.Locator} on serving backing '{backing.Id}' is unaccounted: unit '{copy.Unit}' is owned by '{Units[copy.Unit]}' and {KeyOf(copy)} is not retired.");
-            Require(!(owned && retired), $"Retired key {KeyOf(copy)} is live again on backing '{backing.Id}'.");
+                Units[copy.Unit] == backing.ShardId,
+                $"Copy {copy.Locator} on serving backing '{backing.Id}' is unaccounted: unit '{copy.Unit}' is owned by '{Units[copy.Unit]}'.");
+            Require(!_retired.ContainsKey(KeyOf(copy)), $"Retired key {KeyOf(copy)} is live again on backing '{backing.Id}'.");
         }
 
         foreach ((string unit, string owner) in Units.Where(unit => _shards[unit.Value].Published))
