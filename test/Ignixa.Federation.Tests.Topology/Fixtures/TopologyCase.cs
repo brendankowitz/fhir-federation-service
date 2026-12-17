@@ -34,8 +34,22 @@ internal enum CountForm
 /// <summary>A match and one resource it includes (forward) or that references it (reverse).</summary>
 internal sealed record IncludeEdge(ResourceKey Match, ResourceKey Target);
 
-/// <summary>The pinned authoritative answer: match identities and, for inclusion cases, every edge from a match.</summary>
-internal sealed record ExpectedAnswer(IReadOnlyList<ResourceKey> Matches, IReadOnlyList<IncludeEdge> Edges);
+/// <summary>
+/// The pinned authoritative answer: match identities and, for inclusion cases, every edge from a match. Both lists are
+/// copied at construction, so a caller that keeps and later mutates its own lists cannot change a validated case.
+/// </summary>
+internal sealed record ExpectedAnswer
+{
+    public ExpectedAnswer(IEnumerable<ResourceKey> matches, IEnumerable<IncludeEdge> edges)
+    {
+        Matches = [.. matches];
+        Edges = [.. edges];
+    }
+
+    public IReadOnlyList<ResourceKey> Matches { get; }
+
+    public IReadOnlyList<IncludeEdge> Edges { get; }
+}
 
 /// <summary>A live request that must be refused with exactly this OperationOutcome status and code, before any shard send.</summary>
 internal sealed record RefusalCase(string Id, string Request, int Status, string Code);
@@ -70,7 +84,7 @@ internal sealed class TopologyCase
         Query = query;
         Snapshot = snapshot;
         Expected = expected;
-        ExpectedFindings = expectedFindings;
+        ExpectedFindings = [.. expectedFindings];
         Companion = companion;
 
         string[] parts = query.Split('?', 2);

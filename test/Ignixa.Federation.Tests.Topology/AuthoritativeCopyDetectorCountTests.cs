@@ -145,6 +145,25 @@ public sealed class AuthoritativeCopyDetectorCountTests
         Should.Throw<ArgumentException>(() =>
             AuthoritativeCopyDetector.Judge(TopologyCases.Get(Paged), TopologyFixtures.GatewayRoot, Baseline(Paged), Walk("Patient", [EastDup], [WestDup])));
 
+    // A case pins its answer at construction: emptying the caller's lists afterwards must not let an empty companion
+    // walk and a count of zero pass for an answer of one.
+    [Fact]
+    public void ExpectationsEmptiedAfterConstruction_StillRequireTheAuthoritativeCopy()
+    {
+        TopologyCase moved = TopologyCases.Get(Moved);
+        TopologyCase owner = TopologyCases.Get("topology.search.owner");
+        List<ResourceKey> ownerMatches = [.. owner.Expected.Matches];
+        List<ResourceKey> countMatches = [.. moved.Expected.Matches];
+        var companion = new TopologyCase(owner.Id, owner.Host, owner.Query, owner.Snapshot, new ExpectedAnswer(ownerMatches, []), [], null);
+        var count = new TopologyCase(moved.Id, moved.Host, moved.Query, moved.Snapshot, new ExpectedAnswer(countMatches, []), [], companion);
+
+        ownerMatches.Clear();
+        countMatches.Clear();
+
+        AuthoritativeCopyDetector.Judge(count, TopologyFixtures.GatewayRoot, CountMoved, Walk("Patient", [[]]))
+            .ShouldBe([Row(MissingAuthoritativeCopy, "east:Patient/tok-pat-east", null, 1, 0)]);
+    }
+
     private static IReadOnlyList<ObservedPage> Baseline(string caseId) => caseId switch
     {
         Moved => CountMoved,
