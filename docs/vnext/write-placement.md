@@ -86,20 +86,27 @@ A status is published only from committed state. Everything derived inside a uni
 4. Record each returned receipt, its blob name and content hash, in the same SQL transaction, so receipts commit with the rows or not at all.
 5. Send COMMIT.
 
-**Replay facts.** The unit, not the caller, is the authority for each record's required replay facts. Before any append, it derives them from the frozen change itself. The record it encodes carries every derived fact with exactly the derived value, compared ordinally; a protected fact compares by its decoded value. A provider may validate the supplied facts, rejecting a missing or differing one with `ArgumentException` and dooming the unit, or it may overwrite them from the change. Even when it overwrites, a supplied value that differs is rejected, never silently replaced. Any other fact must be on the codec's allowlist for the record's stream and transition and must not contradict the change. So SQL never commits one reservation owner while the immutable evidence names another.
+**Replay facts.** Before any append, `CommitAsync` checks every record's facts against the frozen changes. The unit fills each omitted required fact it can derive by rebuilding the immutable record. This reruns validation, just as rebinding `PrevHash` does. If the caller supplies a derived fact, the unit compares it ordinally with the derived value (after decoding protected facts). It never overwrites a conflict. The caller must supply the required facts the unit cannot derive. Transition-specific rows add to the requirements for every record and, for ledger records, every ledger transition.
 
-| Record | Facts the unit derives from the change | Other replay facts (allowlisted, consistent with the change) |
-|---|---|---|
-| Every record | `unitBinding`: the unit's stable ID, the digest of its ordered expected (stream, key, sequence, transition) set | None |
-| Placement `Assigned` | The placement key (protected), the policy and registry pins the unit verified, and the catalog watermark after the claim | Allocation source |
-| Placement `Reserved` | The exact identity and placement key (protected), the reservation owner (protected), the assignment link (version and epoch), and the catalog watermark | None |
-| Placement `Committed`, `Retired` | As for `Reserved`, with the original reservation owner, which the transition keeps | Proof reference for the commit or retirement |
-| Ledger, every transition | `fingerprint`, `callerScopeHash`, and `interactionKind`, each nonempty, and the grant digest | Owner and child links |
-| Ledger `Claimed` | Also the fresh admission ID | None |
-| Ledger `Dispatched` | Also the one-use permit ID | None |
-| Ledger `Completed`, `Unknown`, `Resolved` | Nothing beyond every ledger transition | Sanitized outcome and attributed receipt |
+| Record | Required: unit fills or validates | Required: caller supplies, unit validates | Other allowlisted facts |
+|---|---|---|---|
+| Every record | `unitBinding`: the unit's stable ID, the digest of its ordered expected (stream, key, sequence, transition) set | None | None |
+| Placement `Assigned` | The placement key (protected), the policy and registry pins the unit verified, and the catalog watermark after the claim | None | Allocation source |
+| Placement `Reserved` | The exact identity and placement key (protected), the reservation owner (protected), the assignment link (version and epoch), and the catalog watermark | None | None |
+| Placement `Committed` | As for `Reserved`, keeping the original reservation owner | Reference to attributable create proof | None |
+| Placement `Retired` | As for `Reserved`, keeping the original reservation owner | Reference to attributable delete proof | None |
+| Ledger, every transition | `fingerprint`, `callerScopeHash`, and `interactionKind`, each nonempty, and the grant digest | None | Owner and child links |
+| Ledger `Claimed` | The fresh admission ID | None | None |
+| Ledger `Dispatched` | The one-use permit ID | None | None |
+| Ledger `Completed` | No additional facts | Sanitized outcome and sanitized, attributed ledger receipt | None |
+| Ledger `Unknown` | No additional facts | None | Sanitized outcome and any available attributed receipt |
+| Ledger `Resolved` | No additional facts | No additional facts specified by A2 | Sanitized outcome and attributed receipt |
 
-This matches the codec's adoption rule. `unitBinding` on every record, and `fingerprint`, `callerScopeHash`, and `interactionKind` on every ledger record, are required and nonempty, and a record missing one never adopts. The ledger rows are the minimum that A2 fixes; the ledger provider defines how it derives the rest of its facts.
+The unit verifies that each reference identifies certified proof of the corresponding create or delete for the exact qualified identity, and that the ledger receipt attributes the recorded outcome to the same ledger key and operation. Each must match the frozen transition's target and activation. The ledger receipt, completion, and any corresponding identity transition commit together. This ledger receipt is distinct from the blob receipt returned by `IEvidenceWriter`. `Unknown` preserves uncertainty after a possible send; it requires neither a receipt nor a reason. Only a proven resolution can follow it.
+
+If the caller omits a required caller-supplied fact, supplies one that does not belong to the transition, or contradicts a derived value, `CommitAsync` throws `ArgumentException` before any append. The same applies to any fact outside the codec's allowlist for the stream and transition or inconsistent with the change. The unit rolls back without sending COMMIT and is doomed.
+
+An existing record missing any required fact never adopts. In particular, `unitBinding` on every record, and `fingerprint`, `callerScopeHash`, and `interactionKind` on every ledger record, must be nonempty. The ledger rows are the minimum that A2 fixes; the ledger provider defines the remaining facts.
 
 The commit has two phases. Before COMMIT is sent, every failure, including cancellation, invalid evidence, a broken chain, and a failed or uncertain append, rolls back without sending COMMIT. The rollback ignores the caller's cancellation, and the failure surfaces as `PlacementUnavailableException` (`503`), or `ArgumentException` for invalid evidence. After COMMIT is sent, an unconfirmed outcome is unknown, not a rollback, and also surfaces as `PlacementUnavailableException`. The exception is payload-free, so the caller treats both phases as possibly committed. It does not dispatch from the failed attempt, and recovery reads the original ledger key and its receipts in a fresh gated transaction. Evidence already appended stays durable and proves a decision, never a commit. Disposing a unit rolls back a transaction known not to have committed: one on which `CommitAsync` was never called, or a doomed one. After a failure before sending, the commit has already rolled back. After an unconfirmed COMMIT, disposal proves nothing. Cancelling a read, a mutation, or `BeginAsync` raises `OperationCanceledException`; those calls never commit, and the unit is doomed. Expected conflicts raise `PlacementConflictException` with a reject reason. Provider failure, inconsistent data, a lost fence, or an unknown commit raise a payload-free `PlacementUnavailableException`, which is `503` and is never treated as absent. A reservation whose key has no assignment is inconsistent data, not a conflict. The caller aborts the unit and does not retry the reservation. So is an existing row at the reserved identity that disagrees with its own stored key's assignment: the provider checks it before reporting any conflict, and it takes precedence over `Occupied`, `Retired`, and `ShardMismatch`.
 

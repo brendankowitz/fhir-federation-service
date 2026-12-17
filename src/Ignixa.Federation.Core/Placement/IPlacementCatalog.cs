@@ -210,6 +210,14 @@ public interface IPlacementCatalog
     /// The row in its new state, provisional and private to <paramref name="unit"/> until it commits. The key, epoch and
     /// original reservation owner are unchanged.
     /// </returns>
+    /// <remarks>
+    /// The caller supplies the proof reference in the evidence passed to <see cref="IPlacementUnitOfWork.CommitAsync"/>,
+    /// not to this call. The unit fills or validates the identity and original owner from the frozen row, but cannot
+    /// derive proof. It verifies that the reference identifies certified, attributable create proof for
+    /// <see cref="IdentityState.Committed"/> or delete proof for <see cref="IdentityState.Retired"/> for that exact
+    /// identity, target and activation. A missing or mismatched reference dooms the unit and makes commit throw
+    /// <see cref="ArgumentException"/> before any append.
+    /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="nextState"/> is not the one legal successor of the expected state.</exception>
     /// <exception cref="PlacementConflictException">

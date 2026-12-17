@@ -14,16 +14,23 @@ namespace Ignixa.Federation.Core.Evidence;
 /// and the commit: it freezes the unit, appends the unit's evidence through this writer in dependency order, and only
 /// then commits. Evidence for every change is durable before the single SQL commit, and nothing is dispatched until
 /// that commit is confirmed. A caller never appends a unit-owned decision itself; it passes the records to
-/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>, which is the authority for each record's required replay
-/// facts, binds each record's predecessor hash to the durable receipt this writer returned for its predecessor, and
-/// records every receipt in the same SQL transaction. A failed or uncertain append dooms the unit: the commit
+/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>. Before the first append, the unit fills omitted derived
+/// facts and validates supplied facts against the frozen changes, including the caller's required create or delete
+/// proof reference for <c>Committed</c> or <c>Retired</c> and sanitized outcome and attributed ledger receipt for
+/// <c>Completed</c>. Missing or mismatched required caller evidence or conflicting derived values doom the unit
+/// with <see cref="ArgumentException"/> before this writer is called.
+/// </para>
+/// <para>
+/// The unit binds each record's predecessor hash to the durable receipt this writer returned for its predecessor
+/// and records every receipt in the same SQL transaction. A failed or uncertain append dooms the unit: the commit
 /// rolls back and throws <see cref="Placement.PlacementUnavailableException"/>, the write fails with 503 before any
 /// dispatch, and no other owner is chosen.
 /// </para>
 /// <para>
 /// When the store reports the sequence already exists (a create-only conflict, 412), an implementation reads the
 /// existing record and adopts it only if it is the same decision: same stream, key, sequence, predecessor, transition,
-/// full target and activation, the same unit binding, and equal decoded, allowlisted semantic facts. It does not
+/// full target and activation, the same unit binding, and equal decoded, allowlisted semantic facts. An existing
+/// record missing a required fact never adopts; the writer does not fill it in. Adoption does not
 /// require equal <see cref="EvidenceRecord.Utc"/> or equal raw fact strings, so a retry whose timestamp or randomized
 /// ciphertext differs is still the same decision. For the ledger stream the fingerprint, caller-scope hash and
 /// interaction kind must also be identical; a missing or different one never adopts. Adoption keeps the original

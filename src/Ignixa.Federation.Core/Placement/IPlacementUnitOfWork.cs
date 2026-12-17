@@ -64,9 +64,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </summary>
     /// <param name="evidence">
     /// Exactly one record for each effective change the unit made, and nothing else, in dependency order: a record
-    /// follows any record it depends on, including its chain predecessor. The caller supplies each record's content and
-    /// its chain position (stream, key and sequence); the unit owns the <see cref="EvidenceRecord.PrevHash"/> value and
-    /// is the authority for each record's required replay facts.
+    /// follows any record it depends on, including its chain predecessor. The caller supplies each record's chain
+    /// position (stream, key and sequence) and all required facts the unit cannot derive. The unit owns
+    /// <see cref="EvidenceRecord.PrevHash"/> and fills or validates the facts it derives from the frozen changes.
     /// The list is copied when the call starts, so later changes to it have no effect.
     /// </param>
     /// <param name="cancellationToken">
@@ -90,17 +90,25 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// reservation while submitting only its ledger record. The list is empty only for a unit with no effective change.
     /// </para>
     /// <para>
-    /// <b>Facts.</b> The unit, not the caller, is the authority for each record's required replay facts. Before any
-    /// append it derives them from the frozen change itself: <c>unitBinding</c>, the unit's stable binding, on every
-    /// record; the placement key a claim assigned; the identity and reservation owner of a reservation, and the
-    /// original owner a later transition keeps; and the nonempty <c>fingerprint</c>, <c>callerScopeHash</c> and
-    /// <c>interactionKind</c> of a ledger change. The full set per transition is listed in
-    /// <c>docs/vnext/write-placement.md</c>. The record the unit encodes carries every derived fact with exactly the
-    /// derived value, compared ordinally (for a protected fact, its decoded value). A provider may get there by
-    /// validating the supplied facts, where a missing or differing required fact is rejected, or by overwriting them
-    /// from the change; even then a supplied value that differs is rejected, never silently replaced. Any other fact
-    /// must be in the codec's allowlist for the record's stream and transition and must not contradict the change. So
-    /// SQL never commits one reservation owner while the immutable evidence names another.
+    /// <b>Derived facts.</b> The unit is the authority for each record's required replay facts. Before any append,
+    /// it derives from the frozen changes the stable <c>unitBinding</c> on every record, the placement key a claim
+    /// assigned, and the exact identity and original reservation owner on reservation and later transitions.
+    /// For every ledger record it derives the nonempty <c>fingerprint</c>, <c>callerScopeHash</c> and
+    /// <c>interactionKind</c>, plus the provider's fresh admission ID for <c>Claimed</c> or one-use permit ID for
+    /// <c>Dispatched</c>. See <c>docs/vnext/write-placement.md</c> for the full set per transition.
+    /// The unit fills every omitted derived fact by rebuilding the record, rerunning validation
+    /// as it does when rebinding <see cref="EvidenceRecord.PrevHash"/>. It compares supplied values ordinally with
+    /// the derived values (after decoding protected facts) and rejects conflicts rather than overwriting them.
+    /// </para>
+    /// <para>
+    /// <b>Caller-supplied facts.</b> The caller must reference certified, attributable proof for the exact qualified
+    /// identity: create proof for <c>Committed</c>, delete proof for <c>Retired</c>. For <c>Completed</c> the
+    /// caller must supply the sanitized outcome and a sanitized ledger receipt attributing it to the same ledger key
+    /// and operation, not the <see cref="EvidenceReceipt"/> returned by the writer. Before any append, the unit
+    /// verifies each reference and receipt against the frozen transition, including its target and <see cref="ActivationId"/>.
+    /// The ledger receipt, completion and any corresponding identity transition commit together. <c>Unknown</c>
+    /// requires neither a receipt nor a reason. Any other fact must be on the codec's allowlist for the stream and
+    /// transition and must not contradict the change.
     /// </para>
     /// <para>
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt
@@ -124,9 +132,10 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <exception cref="ArgumentException">
     /// <paramref name="evidence"/> holds a <see langword="null"/> record or one whose
     /// <see cref="EvidenceRecord.ActivationId"/> is not <see cref="ActivationId"/>, or does not match the frozen
-    /// effective changes one to one; or a record's required replay facts are missing or differ from the values derived
-    /// from its change, or it carries a fact outside the allowlist or one that contradicts the change. Rejected before
-    /// any append; the unit rolls back without sending COMMIT and is doomed.
+    /// effective changes one to one. Or a required caller-supplied fact (including a proof reference or ledger
+    /// receipt) is missing or does not belong to its frozen transition, a supplied value conflicts with a derived
+    /// fact, or a fact is outside the allowlist or contradicts the change. Omitted derived facts are filled, not
+    /// rejected. Rejected evidence dooms the unit before any append; it rolls back without sending COMMIT.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The unit was already committed, disposed or doomed. The rejected call initiates no further commit, but proves
