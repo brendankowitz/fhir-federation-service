@@ -17,8 +17,8 @@ internal static partial class ServedText
 
     /// <summary>
     /// Asserts that no detail in <paramref name="findings"/> contains a continuation token or a served value from any
-    /// page of <paramref name="walks"/>. Each token is checked on its own, raw and percent-decoded, so the check does
-    /// not depend on the detail also echoing <c>ct=</c> or the whole link around it.
+    /// page of <paramref name="walks"/>. Each token is checked on its own, raw and decoded as the detector decodes a query
+    /// value, so the check does not depend on the detail also echoing <c>ct=</c> or the whole link around it.
     /// </summary>
     public static void ShouldNotBeEchoedBy(IReadOnlyList<Finding> findings, params IReadOnlyList<ObservedPage>?[] walks)
     {
@@ -31,7 +31,7 @@ internal static partial class ServedText
         string[] tokens =
         [
             .. literals.Select(Unescaped).SelectMany(url => ContinuationToken().Matches(url)).Select(match => match.Groups["token"].Value)
-                .SelectMany(token => new[] { token, Uri.UnescapeDataString(token) }).Where(token => token.Length > 0).Distinct(StringComparer.Ordinal),
+                .SelectMany(token => new[] { token, QueryDecoded(token) }).Where(token => token.Length > 0).Distinct(StringComparer.Ordinal),
         ];
 
         foreach (string detail in findings.Select(finding => finding.Detail).OfType<string>())
@@ -41,6 +41,9 @@ internal static partial class ServedText
             values.Where(value => detail.Contains(value, StringComparison.Ordinal)).ShouldBeEmpty(detail);
         }
     }
+
+    // '+' is a space in a query value; it is replaced before percent-decoding, so an escaped %2B stays a literal plus.
+    private static string QueryDecoded(string token) => Uri.UnescapeDataString(token.Replace('+', ' '));
 
     // A literal that cannot be decoded is searched as written: the reader refuses an escaped lone surrogate
     // (JsonException), and a raw one cannot even be transcoded to UTF-8 for the reader (ArgumentException).
