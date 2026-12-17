@@ -89,20 +89,22 @@ internal sealed class PlacementCase
 
         string[] parts = query.Split('?', 2);
         var predicate = new List<string>();
+        bool countOnly = false;
+        bool total = false;
         foreach (string parameter in parts.Length == 2 ? parts[1].Split('&') : [])
         {
             switch (parameter)
             {
                 case "_summary=count":
-                    CountForm = CountForm.CountOnly;
+                    countOnly = true;
                     break;
                 case "_total=none":
                     break;
                 case "_total=accurate" or "_total=estimate":
-                    CountForm = CountForm.Total;
+                    total = true;
                     break;
                 case "_count=0":
-                    CountForm = CountForm.CountOnly;
+                    countOnly = true;
                     predicate.Add(parameter);
                     break;
                 case var other when other.StartsWith("_summary=", StringComparison.Ordinal) || other.StartsWith("_total=", StringComparison.Ordinal):
@@ -112,6 +114,9 @@ internal sealed class PlacementCase
                     break;
             }
         }
+
+        // Count-only is one plan whatever its position (spec §7.2): an ordinary _total beside it asks for nothing more.
+        CountForm = countOnly ? CountForm.CountOnly : total ? CountForm.Total : CountForm.None;
 
         // The resolver parses the predicate only; result controls change the shape of the answer, not its members.
         SeedQuery parsed = SeedQuery.Parse(parts[0] + "?" + string.Join("&", predicate));

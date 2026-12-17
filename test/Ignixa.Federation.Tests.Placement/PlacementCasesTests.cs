@@ -74,6 +74,23 @@ public sealed class PlacementCasesTests
         PlacementCases.Get("offline.count.owner").Expected.Matches.ShouldBe(PlacementCases.Get("placement.search.owner").Expected.Matches);
     }
 
+    // Count-only (_summary=count or _count=0) is one plan (spec §7.2); an ordinary _total beside it, in either order,
+    // does not turn the case back into a row walk.
+    [Theory]
+    [InlineData("Patient?_id=tok-pat-east&_summary=count&_total=accurate")]
+    [InlineData("Patient?_id=tok-pat-east&_total=accurate&_summary=count")]
+    [InlineData("Patient?_id=tok-pat-east&_summary=count&_total=estimate")]
+    [InlineData("Patient?_id=tok-pat-east&_total=estimate&_summary=count")]
+    [InlineData("Patient?_id=tok-pat-east&_count=0&_total=accurate")]
+    [InlineData("Patient?_id=tok-pat-east&_total=accurate&_count=0")]
+    public void CountOnly_BesideAnOrdinaryTotal_StaysCountOnly(string query)
+    {
+        PlacementCase @case = Pair(query, PlacementFixtures.Detached, "east:Patient/tok-pat-east", PlacementCases.Get("placement.search.owner"));
+
+        @case.CountForm.ShouldBe(CountForm.CountOnly);
+        @case.Surface.ShouldBe(Surface.Count);
+    }
+
     private static readonly Dictionary<string, (Func<PlacementCase> Build, string Fragment)> Mispaired = new(StringComparer.Ordinal)
     {
         ["count-only without a companion"] = (
