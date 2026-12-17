@@ -1,3 +1,4 @@
+using System.Reflection;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
@@ -172,6 +173,12 @@ public sealed class EvidenceRecordTests
             .ToDictionary(i => i == 0 ? new string('k', EvidenceRecord.MaxFactKeyLength) : $"k{i}", _ => new string('v', EvidenceRecord.MaxFactValueLength));
 
         Make(facts: facts).Facts.Count.ShouldBe(EvidenceRecord.MaxFactCount);
+    }
+
+    [Fact]
+    public void FactLimits_AreNotPartOfThePublicApi()
+    {
+        typeof(EvidenceRecord).GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance).ShouldBeEmpty();
     }
 
     [Fact]

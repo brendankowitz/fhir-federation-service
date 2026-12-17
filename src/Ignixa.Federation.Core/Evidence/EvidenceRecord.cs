@@ -23,9 +23,8 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </param>
 /// <param name="Utc">The time of the decision; its offset is zero.</param>
 /// <param name="Facts">
-/// The sanitized replay facts. Copied on construction into an immutable map with ordinal key comparison; at most
-/// <see cref="MaxFactCount"/> entries, keys of 1 to <see cref="MaxFactKeyLength"/> characters, values of at most
-/// <see cref="MaxFactValueLength"/> characters and never null.
+/// The sanitized replay facts. Copied on construction into an immutable map with ordinal key comparison. At most 64
+/// entries; each key is 1 to 64 characters; each value is at most 2048 characters and never null.
 /// </param>
 public sealed record EvidenceRecord(
     EvidenceStream Stream,
@@ -38,14 +37,11 @@ public sealed record EvidenceRecord(
     DateTimeOffset Utc,
     IReadOnlyDictionary<string, string> Facts)
 {
-    /// <summary>The most facts a record may carry.</summary>
-    public const int MaxFactCount = 64;
+    internal const int MaxFactCount = 64;
 
-    /// <summary>The longest fact key, in characters.</summary>
-    public const int MaxFactKeyLength = 64;
+    internal const int MaxFactKeyLength = 64;
 
-    /// <summary>The longest fact value, in characters.</summary>
-    public const int MaxFactValueLength = 2048;
+    internal const int MaxFactValueLength = 2048;
 
     /// <summary>Gets the chain the record belongs to.</summary>
     public EvidenceStream Stream { get; } = Enum.IsDefined(Stream) ? Stream : throw new ArgumentOutOfRangeException(nameof(Stream));
