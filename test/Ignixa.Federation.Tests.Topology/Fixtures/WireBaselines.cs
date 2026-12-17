@@ -118,6 +118,15 @@ internal static class WireBaselines
     /// <summary>Gets <c>offline.search.mixed</c>: the two unrelated <c>dup</c>s and the owner, one per page.</summary>
     public static IReadOnlyList<ObservedPage> SearchMixed => Walk("Patient", [EastDup], [WestDup], [EastOwner]);
 
+    /// <summary>Gets <c>offline.count.moved</c> as a fully literal count-only Bundle: one owner, no entries, no paging.</summary>
+    public static IReadOnlyList<ObservedPage> CountMoved =>
+    [
+        new(200, """
+            {"resourceType":"Bundle","type":"searchset","total":1,
+             "link":[{"relation":"self","url":"https://gateway.topology.test/fhir/Patient?_id=tok-pat-east&_summary=count"}]}
+            """),
+    ];
+
     /// <summary>
     /// Gets <c>topology.chain.distributed</c> as a fully literal Bundle: east's relative and absolute hits on its own Eli and
     /// west's absolute hit on east's Eli, on one page with no next.

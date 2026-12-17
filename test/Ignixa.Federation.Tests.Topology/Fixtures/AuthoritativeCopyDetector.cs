@@ -13,23 +13,61 @@ namespace Ignixa.Federation.Tests.Topology.Fixtures;
 internal static class AuthoritativeCopyDetector
 {
     /// <param name="gatewayRoot">The gateway base every <c>next</c> link must continue under, as <c>{root}/{Type}?ct=token</c>.</param>
-    public static IReadOnlyList<Finding> Judge(TopologyCase @case, string gatewayRoot, IReadOnlyList<ObservedPage> pages)
+    /// <param name="companion">
+    /// The observed row walk of <see cref="TopologyCase.CompanionWalk"/>, judged with the count because a missing row
+    /// and a leaked one can cancel in a total. Its absence, when the case names one, is an invalid artifact.
+    /// </param>
+    /// <exception cref="ArgumentException">A companion walk is supplied for a case that names none.</exception>
+    public static IReadOnlyList<Finding> Judge(TopologyCase @case, string gatewayRoot, IReadOnlyList<ObservedPage> pages, IReadOnlyList<ObservedPage>? companion = null)
     {
-        var walk = new Walk(@case, gatewayRoot);
-        List<Page> normal = walk.Normalize(pages);
-        if (walk.Invalid.Count > 0)
+        if (companion is not null && @case.CompanionWalk is null)
         {
-            return Ordered(walk.Invalid);
+            throw new ArgumentException($"Case '{@case.Id}' pairs with no companion walk.", nameof(companion));
         }
 
-        var findings = new List<Finding>();
-        new Tally(@case.Snapshot, @case.Surface == Surface.Chain ? Surface.Chain : Surface.Search, null, findings)
-            .Compare(@case.Expected.Matches, [.. normal.SelectMany(page => page.Matches)]);
+        var walk = new Walk(@case, gatewayRoot);
+        List<Page> normal = walk.Normalize(pages);
+        List<Finding> invalid = [.. walk.Invalid];
+        IReadOnlyList<Finding> paired = [];
+        if (@case.CompanionWalk is { } companionId)
+        {
+            if (companion is null)
+            {
+                invalid.Add(new Finding(@case.Surface, FindingReason.InvalidArtifact, null, null, null, 0, 0, $"The count requires its companion walk '{companionId}'."));
+            }
+            else
+            {
+                paired = Judge(TopologyCases.Get(companionId), gatewayRoot, companion);
+                invalid.AddRange(paired.Where(finding => finding.Reason == FindingReason.InvalidArtifact));
+            }
+        }
+
+        if (invalid.Count > 0)
+        {
+            return Ordered(invalid);
+        }
+
+        var findings = new List<Finding>(paired);
+        if (@case.CountForm != CountForm.CountOnly)
+        {
+            new Tally(@case.Snapshot, @case.Surface == Surface.Chain ? Surface.Chain : Surface.Search, null, findings)
+                .Compare(@case.Expected.Matches, [.. normal.SelectMany(page => page.Matches)]);
+        }
+
         if (@case.Surface is Surface.Include or Surface.RevInclude)
         {
             foreach (Page page in normal)
             {
                 CompareIncludes(@case, page, findings);
+            }
+        }
+
+        foreach (Page page in normal)
+        {
+            if (page.Total is { } total && total != @case.ExpectedTotal)
+            {
+                FindingReason reason = total < @case.ExpectedTotal ? FindingReason.CountDeficit : FindingReason.CountExcess;
+                findings.Add(new Finding(Surface.Count, reason, page.Number, null, null, @case.ExpectedTotal, total));
             }
         }
 
@@ -70,7 +108,8 @@ internal static class AuthoritativeCopyDetector
     /// <summary>One admitted entry: its public key and the exact physical row its shard's base serves for it.</summary>
     private sealed record Row(ResourceKey Key, PhysicalCopy Copy);
 
-    private sealed record Page(int Number, List<Row> Matches, List<Row> Includes);
+    /// <param name="Total">The page's <c>Bundle.total</c>, present exactly when the case's count form requests one.</param>
+    private sealed record Page(int Number, int? Total, List<Row> Matches, List<Row> Includes);
 
     /// <summary>
     /// Compares observed rows with the expected keys of one surface, and of one page when <c>page</c> is given. A
@@ -166,6 +205,12 @@ internal static class AuthoritativeCopyDetector
                 return [];
             }
 
+            if (@case.CountForm == CountForm.CountOnly && pages.Count != 1)
+            {
+                Reject(null, null, $"A count-only answer is {pages.Count} pages, not one.");
+                return [];
+            }
+
             var result = new List<Page>();
             var nextLinks = new HashSet<string>(StringComparer.Ordinal);
             for (int index = 0; index < pages.Count; index++)
@@ -216,6 +261,11 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, $"The next link is not an opaque continuation of the gateway search for {@case.ResourceType}.");
             }
 
+            if (@case.CountForm == CountForm.CountOnly && next is not null)
+            {
+                return Reject(number, null, "The count-only page has a next link.");
+            }
+
             if (terminal && next is not null)
             {
                 return Reject(number, null, "The last observed page has a next link, so the walk is truncated.");
@@ -231,13 +281,39 @@ internal static class AuthoritativeCopyDetector
                 return Reject(number, null, "The page repeats an earlier next link.");
             }
 
+            int? total = null;
+            if (bundle["total"] is { } reported)
+            {
+                if (@case.CountForm == CountForm.None)
+                {
+                    return Reject(number, null, "The page carries a total, but none was requested.");
+                }
+
+                // R4 Bundle.total is an unsignedInt: a JSON string, fraction or negative is not one.
+                if (reported is not JsonValue value || !value.TryGetValue(out int count) || count < 0)
+                {
+                    return Reject(number, null, "The page total is not a nonnegative integer.");
+                }
+
+                total = count;
+            }
+            else if (@case.CountForm != CountForm.None)
+            {
+                return Reject(number, null, "The page has no total, but one was requested.");
+            }
+
             JsonNode? entries = bundle["entry"];
+            if (@case.CountForm == CountForm.CountOnly && entries is not null)
+            {
+                return Reject(number, null, "The count-only page carries entries.");
+            }
+
             if (entries is not null && (entries is not JsonArray array || array.Any(entry => entry is not JsonObject)))
             {
                 return Reject(number, null, "The entry element is not an array of objects.");
             }
 
-            var page = new Page(number, [], []);
+            var page = new Page(number, total, [], []);
             int invalidBefore = Invalid.Count;
             foreach ((JsonObject entry, int position) in (entries as JsonArray ?? []).Cast<JsonObject>().Select((entry, index) => (entry, index + 1)))
             {
