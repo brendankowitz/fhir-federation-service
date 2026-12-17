@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Api.Search;
@@ -8,6 +9,13 @@ namespace Ignixa.Federation.Api.Metadata;
 
 internal static class MetadataEndpoints
 {
+    private const string SoftwareName = "Ignixa Federation";
+
+    // The host build's version as every assembly reports it: Directory.Build.props, plus +<commit> only when the build saw a
+    // git checkout (the container image is built without .git, so it reports the plain version).
+    private static readonly string? SoftwareVersion = typeof(MetadataEndpoints).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+
     public static void MapFederatedMetadata(this WebApplication app)
     {
         if (app.Services.GetService<SearchHostSettings>() is null)
@@ -67,8 +75,16 @@ internal static class MetadataEndpoints
             json.WriteString("status", "active");
             json.WriteString("date", publishedAt);
             json.WriteString("kind", "instance");
+            json.WriteStartObject("software");
+            json.WriteString("name", SoftwareName);
+            if (SoftwareVersion is { } version)
+            {
+                json.WriteString("version", version);
+            }
+
+            json.WriteEndObject();
             json.WriteStartObject("implementation");
-            json.WriteString("description", "Ignixa Federation");
+            json.WriteString("description", SoftwareName);
             json.WriteString("url", publicBase);
             json.WriteEndObject();
             json.WriteString("fhirVersion", specification.PublishedVersion);

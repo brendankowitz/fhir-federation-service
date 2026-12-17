@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Identity;
@@ -54,6 +55,28 @@ public sealed class MetadataEndpointTests
         }
 
         host.Shards.Views.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task SoftwareIdentifiesTheFederationAndTheHostBuildVersion()
+    {
+        using var host = SearchHost.Start();
+
+        using HttpResponseMessage response = await GetAsync(host, "/metadata");
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using JsonDocument document = await ReadAsync(response);
+        JsonElement statement = document.RootElement;
+        string? built = typeof(Program).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        built.ShouldNotBeNullOrWhiteSpace();
+
+        JsonElement software = statement.GetProperty("software");
+        software.GetProperty("name").GetString().ShouldBe("Ignixa Federation");
+        software.GetProperty("version").GetString().ShouldBe(built);
+
+        // FHIR R4 orders CapabilityStatement.software before implementation and fhirVersion.
+        statement.EnumerateObject().Select(p => p.Name).Where(name => name is "kind" or "software" or "implementation" or "fhirVersion")
+            .ShouldBe(["kind", "software", "implementation", "fhirVersion"]);
     }
 
     [Fact]
