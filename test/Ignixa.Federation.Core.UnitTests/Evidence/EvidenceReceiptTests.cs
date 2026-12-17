@@ -39,6 +39,29 @@ public sealed class EvidenceReceiptTests
         Should.Throw<ArgumentException>(() => new EvidenceReceipt(name, Hash));
     }
 
+    [Fact]
+    public void Constructor_AcceptsAnyPositiveLongSequenceInItsCanonicalD10Form()
+    {
+        foreach (string sequence in new[] { "0000000001", "0000000042", "9999999999", "10000000000", "9223372036854775807" })
+        {
+            string name = $"placement/{new string('0', 64)}/{sequence}.json";
+            new EvidenceReceipt(name, Hash).BlobName.ShouldBe(name);
+        }
+    }
+
+    [Theory]
+    [InlineData("0000000000")]
+    [InlineData("00000000001")]
+    [InlineData("000000000000000000001")]
+    [InlineData("9223372036854775808")]
+    [InlineData("99999999999999999999")]
+    [InlineData("-000000001")]
+    [InlineData("+000000001")]
+    public void Constructor_RejectsANonCanonicalOrOutOfRangeSequence(string sequence)
+    {
+        Should.Throw<ArgumentException>(() => new EvidenceReceipt($"ledger/{new string('0', 64)}/{sequence}.json", Hash));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("abc")]
