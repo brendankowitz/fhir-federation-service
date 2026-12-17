@@ -20,39 +20,73 @@ public sealed class AuthoritativeCopyDetectorSearchTests
         "k7q2",
         """{"resourceType":"Patient","id":"east-only","meta":{"versionId":"1","lastUpdated":"2026-12-01T00:00:00.000Z"},"active":true,"name":[{"family":"Cedar","given":["Fay"]}]}""");
 
-    private static readonly Dictionary<string, (string Case, Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
+    /// <summary>The stage's receipted copy of <see cref="EastOnly"/>, which no Orchid search expects.</summary>
+    private static readonly WireEntry StageEastOnly = new(
+        "https://stage.placement.test/tenant-c/Patient/east-only",
+        "s3t9",
+        """{"resourceType":"Patient","id":"east-only","meta":{"versionId":"1","lastUpdated":"2026-12-02T00:00:00.000Z"},"active":true,"name":[{"family":"Cedar","given":["Fay"]}]}""");
+
+    /// <summary>The stage-only Zane, a staged row that no receipt explains.</summary>
+    private static readonly WireEntry StageRefA = new(
+        "https://stage.placement.test/tenant-c/Patient/ref-a",
+        "s3t9",
+        """{"resourceType":"Patient","id":"ref-a","meta":{"versionId":"1","lastUpdated":"2026-12-02T00:00:00.000Z"},"active":true,"name":[{"family":"Birch","given":["Zane"]}]}""");
+
+    private static readonly PlacementCase Mixed = PlacementCases.Get("offline.search.mixed");
+
+    private static readonly PlacementCase Collision = PlacementCases.Get("placement.search.collision");
+
+    /// <summary>The owner search over the placement whose stage also holds an unreceipted Patient.</summary>
+    private static readonly PlacementCase OwnerBesideStageOnlyPatient = new(
+        "offline.search.owner-beside-stage-only-patient",
+        Host.Public,
+        "Patient?_id=tok-pat-east&_count=1",
+        PlacementFixtures.StageOnlyPatient,
+        new ExpectedAnswer([ResourceKey.Parse(EastOwnerKey)], []),
+        [],
+        companion: null);
+
+    private static readonly Dictionary<string, (PlacementCase Case, Func<IReadOnlyList<ObservedPage>> Walk, Finding[] Findings)> Mutations = new(StringComparer.Ordinal)
     {
-        ["drop owner"] = ("offline.search.mixed", () => Walk("Patient", [EastDup], [WestDup]), [Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
+        ["drop owner"] = (Mixed, () => Walk("Patient", [EastDup], [WestDup]), [Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
         ["repeat owner across pages"] = (
-            "offline.search.mixed",
+            Mixed,
             () => Walk("Patient", [EastOwner], [EastDup], [WestDup], [EastOwner]),
             [Search(DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 2)]),
         ["dup three times"] = (
-            "offline.search.mixed",
+            Mixed,
             () => Walk("Patient", [EastDup], [WestDup], [EastDup], [EastOwner], [EastDup]),
             [Search(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 3), Search(DuplicateAuthoritativeCopy, "east:Patient/dup", "east:Patient/dup", 1, 3)]),
         ["add mapped stage copy"] = (
-            "offline.search.mixed",
+            Mixed,
             () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [StageOwner]),
             [Search(DuplicateAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 1, 2)]),
         ["stage copy and a repeated owner"] = (
-            "offline.search.mixed",
+            Mixed,
             () => Walk("Patient", [StageOwner], [EastDup], [EastOwner], [WestDup], [EastOwner]),
             [Search(DuplicateAuthoritativeCopy, EastOwnerKey, EastOwnerKey, 1, 3), Search(DuplicateAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 1, 3)]),
         ["substitute stage only"] = (
-            "offline.search.mixed",
+            Mixed,
             () => Walk("Patient", [EastDup], [WestDup], [StageOwner]),
             [Search(NonAuthoritativeCopy, StageOwnerKey, EastOwnerKey, 0, 1), Search(MissingAuthoritativeCopy, EastOwnerKey, null, 1, 0)]),
-        ["collapse dup to east"] = ("offline.search.mixed", () => Walk("Patient", [EastDup], [EastOwner]), [Search(SameIdConflation, "west:Patient/dup", null, 1, 0)]),
-        ["collapse dup to west"] = ("offline.search.mixed", () => Walk("Patient", [WestDup], [EastOwner]), [Search(SameIdConflation, "east:Patient/dup", null, 1, 0)]),
+        ["collapse dup to east"] = (Mixed, () => Walk("Patient", [EastDup], [EastOwner]), [Search(SameIdConflation, "west:Patient/dup", null, 1, 0)]),
+        ["collapse dup to west"] = (Mixed, () => Walk("Patient", [WestDup], [EastOwner]), [Search(SameIdConflation, "east:Patient/dup", null, 1, 0)]),
         ["both dups missing"] = (
-            "offline.search.mixed",
+            Mixed,
             () => Walk("Patient", [EastOwner]),
             [Search(MissingAuthoritativeCopy, "east:Patient/dup", null, 1, 0), Search(MissingAuthoritativeCopy, "west:Patient/dup", null, 1, 0)]),
         ["wrong-predicate row"] = (
-            "offline.search.mixed",
+            Mixed,
             () => Walk("Patient", [EastDup], [WestDup], [EastOwner], [EastOnly]),
             [Search(UnexpectedMatch, "east:Patient/east-only", null, 0, 1)]),
+        ["receipted copy of an unexpected row"] = (
+            Collision,
+            () => Walk("Patient", [WestDup], [EastDup], [StageEastOnly]),
+            [Search(NonAuthoritativeCopy, "stage:Patient/east-only", "east:Patient/east-only", 0, 1)]),
+        ["staged row without a receipt"] = (
+            OwnerBesideStageOnlyPatient,
+            () => Walk("Patient", [EastOwner], [StageRefA]),
+            [Search(NonAuthoritativeCopy, "stage:Patient/ref-a", null, 0, 1)]),
     };
 
     public static TheoryData<string> MutationNames => [.. Mutations.Keys];
@@ -73,9 +107,9 @@ public sealed class AuthoritativeCopyDetectorSearchTests
     [MemberData(nameof(MutationNames))]
     public void Mutation_YieldsExactlyItsFindings(string mutation)
     {
-        (string caseId, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
+        (PlacementCase @case, Func<IReadOnlyList<ObservedPage>> walk, Finding[] findings) = Mutations[mutation];
 
-        AuthoritativeCopyDetector.Judge(PlacementCases.Get(caseId), PlacementFixtures.GatewayRoot, walk()).ShouldBe(findings);
+        AuthoritativeCopyDetector.Judge(@case, PlacementFixtures.GatewayRoot, walk()).ShouldBe(findings);
     }
 
     [Fact]
