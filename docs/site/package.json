@@ -10,7 +10,7 @@
   "dependencies": {
     "@astrojs/markdown-remark": "7.3.10",
     "@astrojs/starlight": "0.43.3",
-    "astro": "7.4.13",
+    "astro": "7.5.2",
     "micromark": "4.0.3",
     "micromark-extension-gfm": "3.0.0",
     "micromark-util-decode-string": "2.0.1",
