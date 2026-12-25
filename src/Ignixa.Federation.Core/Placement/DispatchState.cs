@@ -450,6 +450,13 @@ public sealed class DispatchState
     /// attestation is audit-only and the state remains Unknown. Operator resolution stays disabled until its audit
     /// transition and verification are defined.
     /// </summary>
+    /// <remarks>
+    /// Call this on a freshly locked read of the <c>Unknown</c> row, in the unit that commits the transition. Unlike a
+    /// claim authorization or holder proof, <paramref name="proof"/> is not bound to a read instance: a fence is
+    /// irreversible for the whole operation, so it may come from an earlier unit and outlive a reread. The comparison
+    /// is of scopes only, so before calling this the same unit must reverify the proof through
+    /// <see cref="IDispatchFence.VerifyAsync"/>; a well-formed proof is not evidence of drain.
+    /// </remarks>
     public DispatchState Resolve(DispatchFenceProof? proof, DispatchEvidence outcome)
     {
         ArgumentNullException.ThrowIfNull(outcome);

@@ -116,6 +116,11 @@ public interface IDispatchFence
     /// Revalidate the durable records by digest, original scope, complete egress membership and backend
     /// quiescence against the fence authority. A well-formed reference is not evidence of drain.
     /// </summary>
+    /// <remarks>
+    /// A fence is irreversible for the whole operation, so its proof is not bound to one locked read and may outlive a
+    /// reread or come from an earlier unit. Before <see cref="DispatchState.Resolve"/>, the resolving unit freshly locks
+    /// and reads the <c>Unknown</c> row and calls this in that same unit; the proof's scope must match that row.
+    /// </remarks>
     /// <exception cref="PlacementUnavailableException">Any required evidence cannot be authenticated.</exception>
     Task VerifyAsync(DispatchFenceProof proof, CancellationToken cancellationToken = default);
 
