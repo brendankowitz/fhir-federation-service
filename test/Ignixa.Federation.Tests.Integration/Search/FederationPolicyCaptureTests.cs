@@ -89,12 +89,63 @@ public sealed class FederationPolicyCaptureTests
     [Fact]
     public async Task AHostWhoseSettingsNeverSettle_FailsStartup()
     {
-        var setup = new SearchHostSetup();
-        var settled = setup.Settings.ToDictionary(StringComparer.OrdinalIgnoreCase);
+        var settled = new SearchHostSetup().Settings.ToDictionary(StringComparer.OrdinalIgnoreCase);
         var withValue = new Dictionary<string, string?>(settled, StringComparer.OrdinalIgnoreCase) { ["Federation"] = string.Empty };
-        var provider = new ShiftingSettings([settled, withValue], trigger: "Federation", once: false, armed: false);
 
-        OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(async () =>
+        Exception? failure = await StartAsync(settled, withValue, trigger: "Federation");
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(Unsettled);
+    }
+
+    /// <summary>
+    /// With writes off in every read, the write-only settings are not part of the effective configuration, so a change only
+    /// to them (on every read) is not a change: the copy settles and a read-only host starts, as v1 would.
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Shards:0:WriteAuth:ClientId", "federation-writer", "federation-writer-rotated")]
+    [InlineData("Federation:Writes:Comment", "first", "second")]
+    public async Task WithWritesOff_AChangeOnlyToIgnoredWriteSettings_StillSettles(string key, string first, string second)
+    {
+        Dictionary<string, string?> one = WritesOff();
+        one[key] = first;
+        Dictionary<string, string?> two = new(one, StringComparer.OrdinalIgnoreCase) { [key] = second };
+
+        Exception? failure = await StartAsync(one, two, trigger: key);
+
+        failure.ShouldBeNull();
+    }
+
+    /// <summary>The switch itself is never ignored: a host whose switch keeps flipping between reads does not settle.</summary>
+    [Fact]
+    public async Task AWriteSwitchThatFlipsBetweenReads_FailsStartup()
+    {
+        Dictionary<string, string?> off = WritesOff();
+        Dictionary<string, string?> on = new(off, StringComparer.OrdinalIgnoreCase) { ["Federation:Writes:Enabled"] = "true" };
+
+        Exception? failure = await StartAsync(off, on, trigger: "Federation:Writes:Enabled");
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(Unsettled);
+    }
+
+    // A valid seeded host with a write role and shard 0's write identity configured, and writes off.
+    private static Dictionary<string, string?> WritesOff()
+    {
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, enabled: false);
+        setup.Settings["Federation:Writes:Enabled"] = "false";
+        return setup.Settings.ToDictionary(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Starts a seeded host whose settings move to the other generation each time <paramref name="trigger"/> is read,
+    /// from the policy capture on (the builder reads the first generation undisturbed).
+    /// </summary>
+    /// <returns>The startup failure, or <see langword="null"/> when the host started with a valid policy.</returns>
+    private static async Task<Exception?> StartAsync(Dictionary<string, string?> first, Dictionary<string, string?> second, string trigger)
+    {
+        var setup = new SearchHostSetup();
+        var provider = new ShiftingSettings([first, second], trigger, once: false, armed: false);
+        try
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
@@ -108,9 +159,15 @@ public sealed class FederationPolicyCaptureTests
             host.UseRouting();
             host.UsePrimarySearchBudget();
             await host.StartAsync(TestContext.Current.CancellationToken);
-        });
-
-        failure.Message.ShouldBe(Unsettled);
+            host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
+            provider.Shifts.ShouldBeGreaterThan(1, "the trigger was read, and changed, on more than one read");
+            await host.StopAsync(TestContext.Current.CancellationToken);
+            return null;
+        }
+        catch (OptionsValidationException failure)
+        {
+            return failure;
+        }
     }
 
     private static FederationPolicy Capture(ShiftingSettings provider) =>

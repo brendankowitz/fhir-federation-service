@@ -16,7 +16,8 @@ namespace Ignixa.Federation.Api.Search;
 /// The copy is taken when it is first resolved, after the builder's own checks (such as the Redis continuation section).
 /// It is one generation of the section, including the section's own value: a provider can swap its data in the middle of
 /// a walk before it signals the reload, so the section is read in full until two consecutive reads agree (at most
-/// <see cref="SettleAttempts"/> comparisons; otherwise startup fails), and every check, including the section's own shape,
+/// <see cref="SettleAttempts"/> comparisons; otherwise startup fails; with writes off in both, ignoring the write-only
+/// settings), and every check, including the section's own shape,
 /// is derived from that copy without reading live configuration again. Startup validates it, and the search state builds every publication from it, so a configuration reload between the two
 /// cannot make them disagree. The write switch and grants and every write credential check (vNext V1,
 /// <see cref="WriteSettings"/>) are read from the same copy. With writes off, the write-only settings are removed before its
@@ -116,8 +117,11 @@ internal sealed partial class FederationPolicy
     }
 
     /// <summary>
-    /// Reads the whole section until two consecutive reads are identical, comparing at most <see cref="SettleAttempts"/>
-    /// pairs. The reload token alone cannot detect a change under a walk: a provider swaps its data before raising it.
+    /// Reads the whole section until two consecutive reads are the same effective configuration, comparing at most
+    /// <see cref="SettleAttempts"/> pairs. The reload token alone cannot detect a change under a walk: a provider swaps its
+    /// data before raising it. When the write switch reads off in both reads, they are compared without their write-only
+    /// settings (as <see cref="WithoutWriteSettings"/> removes them), which a read-only host ignores, so a change only to
+    /// those cannot stop it starting; a change to the switch itself is always a change.
     /// </summary>
     /// <returns>The settled copy, or <see langword="null"/> when the section kept changing.</returns>
     private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration)
@@ -126,8 +130,10 @@ internal sealed partial class FederationPolicy
         for (int attempt = 0; attempt < SettleAttempts; attempt++)
         {
             (string? SectionValue, KeyValuePair<string, string?>[] Settings) current = PrimarySearchState.Snapshot(configuration);
+            bool readOnly = WritesReadOff(previous.Settings) && WritesReadOff(current.Settings);
             if (string.Equals(previous.SectionValue, current.SectionValue, StringComparison.Ordinal)
-                && previous.Settings.AsSpan().SequenceEqual(current.Settings, SettingComparer.Instance))
+                && (readOnly ? WithoutWriteSettings(previous.Settings) : previous.Settings).AsSpan()
+                    .SequenceEqual(readOnly ? WithoutWriteSettings(current.Settings) : current.Settings, SettingComparer.Instance))
             {
                 return current;
             }
@@ -136,6 +142,14 @@ internal sealed partial class FederationPolicy
         }
 
         return null;
+    }
+
+    /// <summary>True when the write switch in <paramref name="settings"/> is valid and off, as the policy reads it.</summary>
+    private static bool WritesReadOff(KeyValuePair<string, string?>[] settings)
+    {
+        using var copy = new ConfigurationManager();
+        copy.AddInMemoryCollection(settings.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
+        return WriteSettings.TryReadEnabled(copy, out bool enabled, out _) && !enabled;
     }
 
     /// <summary>
