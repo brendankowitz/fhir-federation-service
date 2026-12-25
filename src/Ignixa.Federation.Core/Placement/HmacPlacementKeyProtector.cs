@@ -65,6 +65,10 @@ public sealed class HmacPlacementKeyProtector : IPlacementKeyProtector
     public string ProtectLedgerLookup(ReadOnlySpan<byte> framedLedgerIdentity) =>
         Protect(PlacementKeyPurpose.LedgerLookup, null, framedLedgerIdentity, nameof(framedLedgerIdentity));
 
+    /// <inheritdoc/>
+    public string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey) =>
+        Protect(PlacementKeyPurpose.IdempotencyKey, null, idempotencyKey, nameof(idempotencyKey));
+
     private string Protect(PlacementKeyPurpose purpose, byte[]? lockClass, ReadOnlySpan<byte> input, string name)
     {
         if (input.IsEmpty)
@@ -78,6 +82,7 @@ public sealed class HmacPlacementKeyProtector : IPlacementKeyProtector
             PlacementKeyPurpose.RecordId => "Ignixa.Federation/recordId/v1"u8.ToArray(),
             PlacementKeyPurpose.Fingerprint => "Ignixa.Federation/fingerprint/v1"u8.ToArray(),
             PlacementKeyPurpose.LedgerLookup => "Ignixa.Federation/ledgerLookup/v1"u8.ToArray(),
+            PlacementKeyPurpose.IdempotencyKey => "Ignixa.Federation/idempotencyKey/v1"u8.ToArray(),
             _ => throw new ArgumentOutOfRangeException(nameof(purpose)),
         };
         byte[] frame = lockClass is null

@@ -33,9 +33,11 @@ public interface IPlacementKeyProtector
 
     /// <summary>Computes the evidence record key that names one chain.</summary>
     /// <param name="framedChainIdentity">
-    /// The nonempty canonical framed identity of the chain: the stream and the chain subject's canonical framed
-    /// identity. It identifies the chain only, so it excludes activation, attempt, sequence and transition; every record
-    /// in the chain shares the key across attempts and activations.
+    /// The nonempty canonical chain frame, built by <c>PlacementIdentityFrames.Chain</c>: the stream, the chain kind
+    /// (assignment, identity or ledger) and the chain subject's canonical framed identity, in that order. The
+    /// <see cref="PlacementLockClass.EvidenceHead"/> lock is <see cref="ProtectLock"/> over the same frame. It identifies
+    /// the chain only, so it excludes activation, attempt, sequence and transition; every record in the chain shares
+    /// the key across attempts and activations.
     /// </param>
     /// <returns>64 lowercase hex characters.</returns>
     /// <exception cref="ArgumentException"><paramref name="framedChainIdentity"/> is empty.</exception>
@@ -49,7 +51,8 @@ public interface IPlacementKeyProtector
 
     /// <summary>Computes the persisted ledger lookup L for a canonical framed ledger identity.</summary>
     /// <param name="framedLedgerIdentity">
-    /// The nonempty canonical ledger frame: federation, stable caller, interaction kind and idempotency key.
+    /// The nonempty canonical ledger frame, built by <c>PlacementIdentityFrames.Ledger</c>: federation, stable caller,
+    /// interaction kind and the idempotency token from <see cref="ProtectIdempotencyKey"/>, never the raw header.
     /// </param>
     /// <returns>64 lowercase hex characters, stored as <see cref="AdmissionBinding.LedgerKey"/>.</returns>
     /// <remarks>
@@ -58,4 +61,15 @@ public interface IPlacementKeyProtector
     /// </remarks>
     /// <exception cref="ArgumentException"><paramref name="framedLedgerIdentity"/> is empty.</exception>
     string ProtectLedgerLookup(ReadOnlySpan<byte> framedLedgerIdentity);
+
+    /// <summary>Computes the idempotency token that stands in for a raw <c>Idempotency-Key</c> header.</summary>
+    /// <param name="idempotencyKey">The nonempty raw header value as UTF-8, or a V6 import's deterministic chunk ID.</param>
+    /// <returns>64 lowercase hex characters.</returns>
+    /// <remarks>
+    /// The token, not the raw header, is the last field of the ledger frame, and it is retained in the authenticated
+    /// replay facts. Recovery recomputes the ledger lookup and the ledger lock from the token alone; the raw header is
+    /// seen only at admission and never retained.
+    /// </remarks>
+    /// <exception cref="ArgumentException"><paramref name="idempotencyKey"/> is empty.</exception>
+    string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey);
 }

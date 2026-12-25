@@ -34,6 +34,22 @@ public sealed class PlacementKeyProtectorTests
         protector.ProtectRecordKey(Identity).ShouldBe(Vector("Ignixa.Federation/recordId/v1", null, Identity));
         protector.ProtectFingerprint(Identity).ShouldBe(Vector("Ignixa.Federation/fingerprint/v1", null, Identity));
         protector.ProtectLedgerLookup(Identity).ShouldBe(Vector("Ignixa.Federation/ledgerLookup/v1", null, Identity));
+        protector.ProtectIdempotencyKey(Identity).ShouldBe(Vector("Ignixa.Federation/idempotencyKey/v1", null, Identity));
+    }
+
+    [Fact]
+    public void IdempotencyToken_IsSeparateFromEveryOtherPurposeOverTheSameHeaderBytes()
+    {
+        var protector = new HmacPlacementKeyProtector(Key, KeyId);
+        byte[] header = "order-2026-12-26/patient-42"u8.ToArray();
+
+        string token = protector.ProtectIdempotencyKey(header);
+
+        token.ShouldNotBe(protector.ProtectLedgerLookup(header));
+        token.ShouldNotBe(protector.ProtectFingerprint(header));
+        token.ShouldNotBe(protector.ProtectRecordKey(header));
+        Enum.GetValues<PlacementLockClass>().ShouldAllBe(c => protector.ProtectLock(c, header).Keyed != token);
+        token.ShouldNotContain(Convert.ToHexStringLower(header));
     }
 
     [Fact]
@@ -71,6 +87,7 @@ public sealed class PlacementKeyProtectorTests
             protector.ProtectRecordKey(Identity),
             protector.ProtectFingerprint(Identity),
             protector.ProtectLedgerLookup(Identity),
+            protector.ProtectIdempotencyKey(Identity),
         ];
 
         values.Distinct(StringComparer.Ordinal).Count().ShouldBe(values.Length);
@@ -133,6 +150,7 @@ public sealed class PlacementKeyProtectorTests
         Should.Throw<ArgumentException>(() => protector.ProtectRecordKey([]));
         Should.Throw<ArgumentException>(() => protector.ProtectFingerprint([]));
         Should.Throw<ArgumentException>(() => protector.ProtectLedgerLookup([]));
+        Should.Throw<ArgumentException>(() => protector.ProtectIdempotencyKey([]));
         Should.Throw<ArgumentOutOfRangeException>(() => protector.ProtectLock((PlacementLockClass)0, Identity));
         Should.Throw<ArgumentOutOfRangeException>(() => protector.ProtectLock((PlacementLockClass)5, Identity));
     }
