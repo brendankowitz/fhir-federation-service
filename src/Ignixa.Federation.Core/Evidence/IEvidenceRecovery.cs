@@ -7,13 +7,16 @@ public interface IEvidenceRecovery
 {
     /// <summary>Settles a single attempt on the intact primary, never by exclusion.</summary>
     /// <remarks>
+    /// <para>
     /// Release the entire discovering transaction before settlement. Source K from the verified durable
     /// <see cref="EvidenceManifest.AffectedKeys"/> returned by <see cref="IEvidenceWriter.GetManifestAsync"/>
-    /// or the original committer's own frozen set, never from a possibly missing SQL row. Require the matching
+    /// or the original committer's own frozen <see cref="IPlacementUnitOfWork.Locks"/>, never from a possibly
+    /// missing SQL row: the manifest and the pending-seal obligation persist the same complete keyed set, and
+    /// recovery reacquires exactly those locks. Require the matching
     /// manifest even with a frozen set; absent, unreadable, unavailable or inconsistent means only Uncertain.
     /// Fail closed before inferring absence. In a fresh transaction acquire shared F and the same transaction-owned
     /// exclusive K as the writer over every affected key, including absences, in canonical order. Never widen or
-    /// recurse: end the transaction and release every lock before discovering or restarting a wider settlement.
+    /// recurse under held locks; a settlement that needs more locks restarts as <see cref="PlacementUnitRunner"/> does.
     /// Read attempt, pending membership and preconditions latest-committed after K; restart a stale snapshot even
     /// if taken under F. Only absence after the original transaction ended on the intact primary proves rollback;
     /// timeout, failover and restore never do. Uncertainty blocks conflicts. Leave rolled-back bytes noncanonical.
@@ -21,6 +24,12 @@ public interface IEvidenceRecovery
     /// seal, persist its receipt and clear pending atomically. Concurrent settlers serialize on the full set:
     /// the second sees the cleared obligation or adopts the identical seal. Bound Blob I/O, abort SQL on timeout,
     /// never take C. No dispatch, even when settling a committed authorization.
+    /// </para>
+    /// <para>
+    /// Keyed identifiers cannot rebuild SQL rows. Rebuilding from zero surviving SQL decrypts the replay facts,
+    /// recomputes every keyed identifier and rejects any disagreement; see "Identifiers and recovery" in
+    /// <c>docs/vnext/write-placement.md</c>.
+    /// </para>
     /// </remarks>
     Task SettleAsync(Guid attemptId, CancellationToken cancellationToken = default);
 

@@ -1,5 +1,6 @@
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.UnitTests.Placement;
 using Shouldly;
 
 namespace Ignixa.Federation.Core.UnitTests.Evidence;
@@ -9,6 +10,7 @@ public sealed class CommitProtocolTests
     private static readonly Guid Activation = Guid.NewGuid();
     private static readonly Guid Attempt = Guid.NewGuid();
     private static readonly string Hash = new('a', 64);
+    private static readonly PlacementLockKey[] Locks = [PlacementKeyProtectorTests.Parse(PlacementLockClass.Placement, 'a')];
     private static readonly ManifestReceipt Receipt = new(Attempt, Hash);
     private static readonly EvidenceManifest Unit = Manifest(new ManifestMember(Member("ledger", 1), null));
     private static readonly ActivationFenceProof Fence = new(Activation, Hash, Hash, Hash, Hash);
@@ -54,7 +56,7 @@ public sealed class CommitProtocolTests
     [Fact]
     public void Exclusion_CannotBorrowACutFromAnotherActivation()
     {
-        var foreign = new EvidenceManifest(Attempt, Guid.NewGuid(), Hash, Unit.Members, [Hash], []);
+        var foreign = new EvidenceManifest(Attempt, Guid.NewGuid(), Hash, Unit.Members, Locks, []);
         AttemptSettlement.Classify(Attempt, foreign, SqlAttempt.MissingAfterRestore, SealStatus.Absent, Complete)
             .ShouldBe(AttemptOutcome.Uncertain);
     }
@@ -68,7 +70,7 @@ public sealed class CommitProtocolTests
         Should.Throw<ArgumentException>(() => new RecoveryCut(Fence, "", [Attempt], [], [], Prefix, Prefix.Position));
         Guid next = Guid.NewGuid();
         var dependent = new EvidenceManifest(next, Activation, Hash,
-            [new ManifestMember(Member("ledger", 2, next), Unit.Members.Single().Receipt)], [Hash], [Receipt]);
+            [new ManifestMember(Member("ledger", 2, next), Unit.Members.Single().Receipt)], Locks, [Receipt]);
         var otherFence = new ActivationFenceProof(Guid.NewGuid(), Hash, Hash, Hash, Hash);
         RecoveryCut?[] incomplete =
         [
@@ -96,7 +98,7 @@ public sealed class CommitProtocolTests
         string otherKey = new('b', 64);
         var entry = new EvidenceReceipt($"attempts/{repaired:D}/ledger/{otherKey}/0000000001.json", Hash);
         var manifest = new EvidenceManifest(repaired, Activation, Hash,
-            [new ManifestMember(entry, null)], [otherKey], []);
+            [new ManifestMember(entry, null)], [PlacementKeyProtectorTests.Parse(PlacementLockClass.Ledger, 'b')], []);
         var cut = new RecoveryCut(Fence, Hash, [Attempt], [repaired], [manifest], Prefix, Prefix.Position);
         AttemptSettlement.Classify(Attempt, Unit, SqlAttempt.MissingAfterRestore, SealStatus.Absent, cut)
             .ShouldBe(AttemptOutcome.ExcludedAfterFence);
@@ -185,7 +187,7 @@ public sealed class CommitProtocolTests
         var member = new ManifestMember(Member("ledger", 2), Member("ledger", 1, previous));
         Should.Throw<ArgumentException>(() => Manifest(member));
         ManifestReceipt[] dependencies = [new(previous, Hash)];
-        var manifest = new EvidenceManifest(Attempt, Activation, Hash, [member], [Hash], dependencies);
+        var manifest = new EvidenceManifest(Attempt, Activation, Hash, [member], Locks, dependencies);
         dependencies[0] = Receipt;
         manifest.Dependencies.Single().AttemptId.ShouldBe(previous);
         var seal = new CommitSeal(manifest, Receipt, VersionRange.Empty(Activation));
@@ -205,6 +207,28 @@ public sealed class CommitProtocolTests
         Should.Throw<ArgumentException>(() => Manifest(new ManifestMember(Member("ledger", 1, Guid.NewGuid()), null)));
     }
 
+    [Fact]
+    public void Manifest_HoldsOnlyTheCanonicalKeyedLockSet()
+    {
+        PlacementLockKey ledger = PlacementKeyProtectorTests.Parse(PlacementLockClass.Ledger, 'f');
+        PlacementLockKey identity = PlacementKeyProtectorTests.Parse(PlacementLockClass.Identity, '0');
+        PlacementLockKey head = PlacementKeyProtectorTests.Parse(PlacementLockClass.EvidenceHead, '1');
+        ManifestMember[] members = [new(Member("ledger", 1), null)];
+        PlacementLockKey[] keys = [ledger, identity, head];
+
+        var manifest = new EvidenceManifest(Attempt, Activation, Hash, members, keys, []);
+        keys[0] = head;
+
+        typeof(EvidenceManifest).GetProperty(nameof(EvidenceManifest.AffectedKeys))!.PropertyType.ShouldBe(typeof(PlacementLockSet));
+        manifest.AffectedKeys.ShouldBe(PlacementLockSet.Create([head, identity, ledger]));
+        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Hash, members, [], []));
+        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Hash, members, [ledger, ledger], []));
+        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Hash, members, [identity, ledger], []));
+        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Hash, members, [ledger, null!], []));
+        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Hash, members,
+            [ledger, PlacementKeyProtectorTests.Parse(PlacementLockClass.Identity, '0', "other-lineage")], []));
+    }
+
     private static SealReceipt SealedRange(Guid activation, long first, int count)
     {
         Guid attempt = Guid.NewGuid();
@@ -217,13 +241,13 @@ public sealed class CommitProtocolTests
             previous = member;
         }
 
-        var manifest = new EvidenceManifest(attempt, activation, Hash, members, [Hash], []);
+        var manifest = new EvidenceManifest(attempt, activation, Hash, members, Locks, []);
         var seal = new CommitSeal(manifest, new ManifestReceipt(attempt, Hash), new VersionRange(activation, first, count));
         return new SealReceipt(seal, Hash);
     }
 
     private static EvidenceManifest Manifest(params ManifestMember[] members) =>
-        new(Attempt, Activation, Hash, members, [Hash], []);
+        new(Attempt, Activation, Hash, members, Locks, []);
 
     private static EvidenceReceipt Member(string stream, int sequence, Guid? attempt = null) =>
         new(FormattableString.Invariant($"attempts/{attempt ?? Attempt:D}/{stream}/{Hash}/{sequence:D10}.json"), Hash);

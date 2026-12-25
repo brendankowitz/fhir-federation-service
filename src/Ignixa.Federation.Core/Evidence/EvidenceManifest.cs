@@ -32,26 +32,27 @@ public sealed record ManifestMember
 /// <summary>The complete dependency-ordered frozen unit before final version allocation.</summary>
 public sealed class EvidenceManifest
 {
-    /// <summary>Captures actual durable members, all affected lock keys and prior manifest dependencies.</summary>
+    /// <summary>Captures actual durable members, the complete frozen lock set and prior manifest dependencies.</summary>
+    /// <param name="attemptId">The physical attempt.</param>
+    /// <param name="activationId">The writing activation.</param>
+    /// <param name="unitBinding">The unit binding; see <see cref="ComputeUnitBinding"/>.</param>
+    /// <param name="members">Every durable member in dependency order; copied.</param>
+    /// <param name="affectedKeys">
+    /// The unit's complete frozen <see cref="IPlacementUnitOfWork.Locks"/>, already canonical: nonempty, distinct,
+    /// in canonical lock order and from one identity-key lineage. It is checked, never normalized, so a persisted
+    /// manifest that is not canonical is rejected rather than repaired. Copied.
+    /// </param>
+    /// <param name="dependencies">The exact prior manifests this unit relies on; copied.</param>
+    /// <exception cref="ArgumentException">An argument breaks one of the invariants above.</exception>
     public EvidenceManifest(Guid attemptId, Guid activationId, string unitBinding, IReadOnlyList<ManifestMember> members,
-        IReadOnlyList<string> affectedKeys, IReadOnlyList<ManifestReceipt> dependencies)
+        IReadOnlyList<PlacementLockKey> affectedKeys, IReadOnlyList<ManifestReceipt> dependencies)
     {
         AttemptId = EvidenceGuard.Nonempty(attemptId, nameof(attemptId));
         ActivationId = EvidenceGuard.Nonempty(activationId, nameof(activationId));
         UnitBinding = EvidenceGuard.Sha256Hex(unitBinding, nameof(unitBinding));
         Members = Array.AsReadOnly(members.ToArray());
-        AffectedKeys = Array.AsReadOnly(affectedKeys.ToArray());
+        AffectedKeys = PlacementLockSet.FromCanonical(affectedKeys, nameof(affectedKeys));
         Dependencies = Array.AsReadOnly(dependencies.ToArray());
-        if (AffectedKeys.Count == 0 || AffectedKeys.Distinct(StringComparer.Ordinal).Count() != AffectedKeys.Count)
-        {
-            throw new ArgumentException("Expected the complete distinct affected key set.", nameof(affectedKeys));
-        }
-
-        foreach (string key in AffectedKeys)
-        {
-            EvidenceGuard.EvenLowerHex(key, nameof(affectedKeys));
-        }
-
         if (Dependencies.Any(d => d is null || d.AttemptId == attemptId)
             || Dependencies.DistinctBy(d => d.AttemptId).Count() != Dependencies.Count)
         {
@@ -95,8 +96,12 @@ public sealed class EvidenceManifest
     /// <summary>Gets every change, including ledger-only changes, in dependency order.</summary>
     public IReadOnlyList<ManifestMember> Members { get; }
 
-    /// <summary>Gets all canonical framed lock identifiers as lowercase hex, including absent keys and heads.</summary>
-    public IReadOnlyList<string> AffectedKeys { get; }
+    /// <summary>
+    /// Gets the complete frozen lock set K: keyed lock identifiers only, including absent keys, every transaction
+    /// entry and every evidence head. It holds no reversible bytes. Pending-seal obligations persist the same set, and
+    /// recovery reacquires exactly it.
+    /// </summary>
+    public PlacementLockSet AffectedKeys { get; }
 
     /// <summary>Gets the exact prior manifests this unit relies on.</summary>
     public IReadOnlyList<ManifestReceipt> Dependencies { get; }

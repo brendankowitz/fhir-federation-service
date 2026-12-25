@@ -1,5 +1,6 @@
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.UnitTests.Placement;
 using Shouldly;
 
 namespace Ignixa.Federation.Core.UnitTests.Evidence;
@@ -76,7 +77,8 @@ public sealed class SealEqualityTests
         return new SealReceipt(seal, contentHash ?? Hash);
     }
 
-    private static EvidenceManifest Manifest(ManifestMember[] members) => new(Attempt, Activation, Hash, members, [Hash], []);
+    private static EvidenceManifest Manifest(ManifestMember[] members) =>
+        new(Attempt, Activation, Hash, members, [PlacementKeyProtectorTests.Parse(PlacementLockClass.Placement, 'a')], []);
 
     private static EvidenceReceipt Member(int sequence, string contentHash, string? key = null) =>
         new(FormattableString.Invariant($"attempts/{Attempt:D}/placement/{key ?? Hash}/{sequence:D10}.json"), contentHash);
