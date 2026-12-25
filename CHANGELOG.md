@@ -87,7 +87,9 @@ has proved it can answer it.
   `Federation:Limits:Callers` before deployment. The principal is the issuer plus the token's `oid`, or `sub`; a token
   with neither is refused with 403. Over a principal limit the gateway answers 429 `throttled` (with `Retry-After` for
   the rate limit); a full replica answers 503 `transient`. Limits are per replica and in memory, and the counter
-  `federation.caller.rejections` reports refusals by reason. This mitigates, but does not eliminate, M-1.
+  `federation.caller.rejections` reports refusals by reason. A replica tracks at most 10,000 principals; a new principal beyond that
+  gets 503 `transient` (reason `principal_capacity`). Proxied reads now read the caller as search does, so a token with
+  several or empty `oid` claims gets 403 there too. This mitigates, but does not eliminate, M-1.
 
 - Whole-product v1 audit ([docs/security/v1-audit.md](docs/security/v1-audit.md)): no Critical or High findings. The
   Medium finding M-1 (one caller can open a shard's shared circuit breaker) is partly fixed: a probe that proves

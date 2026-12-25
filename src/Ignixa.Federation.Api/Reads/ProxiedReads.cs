@@ -141,7 +141,13 @@ internal sealed class ProxiedReads
             return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not read this resource type.");
         }
 
-        if (_admission.Admit(http, _settings.Issuer, authentication.Principal!.Identities.Single()) is { } throttled)
+        // The same reading of the caller as search and continuation binding; a token it does not identify is refused.
+        if (CallerIdentity.Read(_settings.Issuer, authentication.Principal!.Identities.Single()) is not { } caller)
+        {
+            return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not read this resource type.");
+        }
+
+        if (_admission.Admit(http, caller) is { } throttled)
         {
             return throttled;
         }

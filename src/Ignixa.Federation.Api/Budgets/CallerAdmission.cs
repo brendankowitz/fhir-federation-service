@@ -1,10 +1,6 @@
-using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
-using System.Security.Claims;
-using System.Security.Cryptography;
-using System.Text;
-using System.Threading.RateLimiting;
+using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Diagnostics;
@@ -14,182 +10,251 @@ using Microsoft.Net.Http.Headers;
 namespace Ignixa.Federation.Api.Budgets;
 
 /// <summary>
-/// Admits authorised search and read requests under per-principal and process-wide limits (design spec §8, §10; security
-/// audit M-1). One instance serves the process for its lifetime, so the limits survive capability view publications.
+/// Admits authorised search, continuation and read requests under per-principal and replica-wide limits (design spec §8,
+/// §10.4; security audit M-1). One instance serves the process for its lifetime, so the limits survive capability view
+/// publications.
 /// </summary>
 /// <remarks>
 /// <para>
-/// A principal is the pinned issuer and the token's single <c>oid</c>, or its single <c>sub</c> when it carries no
-/// <c>oid</c>; roles and client identifiers are not part of the key, so a caller cannot widen its budget by changing them.
-/// A token that identifies neither is refused with 403, as search refuses it, rather than sharing one partition.
+/// A principal is <see cref="CallerIdentity.PrincipalKey"/>: the issuer and the <c>oid</c>, or the <c>sub</c> without one.
+/// Each holds an in-flight count and a token bucket that refills continuously at exactly the configured rate (a fraction
+/// of a token accrues as time passes; nothing is rounded up), up to the burst.
 /// </para>
 /// <para>
-/// Order: the principal's concurrency, then the process concurrency, then a rate token. A refusal never queues, releases
-/// whatever it already held and spends no rate token; an admitted request holds its permits until the response completes,
-/// fails or is aborted. A depleted bucket is kept while it refills, so evicting idle callers never restores a budget.
-/// The limits are in memory and per replica.
+/// One decision, under one lock, makes the checks in order: for a principal not yet tracked, room in the table of at most
+/// <see cref="MaxTrackedPrincipals"/>; the principal's concurrency; the replica's concurrency; then one token. Nothing is
+/// allocated or held until all pass, so a refusal queues nothing, holds nothing and spends no token. An admitted request
+/// holds one <see cref="Permit"/>, released exactly once when the response is disposed; until it is handed to the response
+/// it is released in a <see langword="finally"/>, so no failure can strand it.
+/// </para>
+/// <para>
+/// A tracked principal is forgotten only when the table is full and it has nothing in flight and a full bucket, which is
+/// exactly the state of a principal never seen; an active or depleted principal is never evicted, so forgetting never
+/// restores a budget. A new principal that finds the table full of such principals is refused with 503. The limits are in
+/// memory and per replica.
 /// </para>
 /// </remarks>
-internal sealed class CallerAdmission : IDisposable
+internal sealed class CallerAdmission
 {
+    /// <summary>The most principals one replica tracks; a documented constant, not a setting.</summary>
+    internal const int MaxTrackedPrincipals = 10_000;
+
     private const string RejectionsName = "federation.caller.rejections";
 
-    private static readonly Counter<long> Rejections = FederationTelemetry.Meter.CreateCounter<long>(
-        RejectionsName, "{request}", "Search and read requests refused by the caller admission limits, by reason.");
+    // Absorbs floating-point drift, so a caller that waits exactly the advertised Retry-After is admitted.
+    private const double Tolerance = 1e-9;
 
-    private readonly PartitionedRateLimiter<string> _concurrency;
-    private readonly PartitionedRateLimiter<string> _rate;
-    private readonly ConcurrencyLimiter _total;
+    private static readonly Counter<long> Rejections = FederationTelemetry.Meter.CreateCounter<long>(
+        RejectionsName, "{request}", "Search, continuation and read requests refused by the caller admission limits, by reason.");
+
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, Principal> _principals = new(StringComparer.Ordinal);
+    private readonly TimeProvider _clock;
+    private readonly int _perPrincipal;
+    private readonly int _total;
+    private readonly double _burst;
+    private readonly double _tokensPerSecond;
+    private readonly int _maxPrincipals;
+    private int _inFlight;
 
     /// <summary>Initializes a new instance of the <see cref="CallerAdmission"/> class.</summary>
     /// <param name="limits">The validated <c>Federation:Limits:Callers</c> options.</param>
-    public CallerAdmission(CallerLimitOptions limits)
+    /// <param name="clock">The clock the buckets refill by.</param>
+    /// <param name="maxPrincipals">The most principals tracked; tests lower it.</param>
+    public CallerAdmission(CallerLimitOptions limits, TimeProvider clock, int maxPrincipals = MaxTrackedPrincipals)
     {
         ArgumentNullException.ThrowIfNull(limits);
-        int perCaller = limits.MaxConcurrentRequests;
-        _concurrency = PartitionedRateLimiter.Create<string, string>(key => RateLimitPartition.GetConcurrencyLimiter(
-            key, _ => new ConcurrencyLimiterOptions { PermitLimit = perCaller, QueueLimit = 0 }));
+        ArgumentNullException.ThrowIfNull(clock);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPrincipals);
+        _clock = clock;
+        _perPrincipal = limits.MaxConcurrentRequests;
+        _total = limits.MaxConcurrentRequestsTotal;
+        _burst = limits.Burst;
+        _tokensPerSecond = limits.RequestsPerMinute / 60d;
+        _maxPrincipals = maxPrincipals;
+    }
 
-        (TimeSpan period, int tokens) = Replenishment(limits.RequestsPerMinute);
-        int burst = limits.Burst;
-        _rate = PartitionedRateLimiter.Create<string, string>(key => RateLimitPartition.GetTokenBucketLimiter(
-            key,
-            _ => new TokenBucketRateLimiterOptions
+    private enum Refusal
+    {
+        None,
+        PrincipalCapacity,
+        PrincipalConcurrency,
+        ProcessConcurrency,
+        PrincipalRate,
+    }
+
+    /// <summary>Gets the number of principals tracked now.</summary>
+    internal int TrackedPrincipals
+    {
+        get
+        {
+            lock (_gate)
             {
-                TokenLimit = burst,
-                TokensPerPeriod = tokens,
-                ReplenishmentPeriod = period,
-                QueueLimit = 0,
-
-                // The partitioned limiter replenishes its buckets from one timer.
-                AutoReplenishment = false,
-            }));
-
-        _total = new ConcurrencyLimiter(new ConcurrencyLimiterOptions { PermitLimit = limits.MaxConcurrentRequestsTotal, QueueLimit = 0 });
+                return _principals.Count;
+            }
+        }
     }
 
     /// <summary>
-    /// Admits an authorised request, holding its permits until the response is disposed, or returns the refusal: 429
+    /// Admits an authorised request, holding its permit until the response is disposed, or returns the refusal: 429
     /// <c>throttled</c> when the principal is over a limit (with <c>Retry-After</c> for the rate limit), or 503
-    /// <c>transient</c> when the replica is full.
+    /// <c>transient</c> when the replica is full or tracks as many principals as it can.
     /// </summary>
     /// <param name="http">The request.</param>
-    /// <param name="issuer">The pinned issuer the caller's token was validated against.</param>
-    /// <param name="identity">The authenticated caller.</param>
+    /// <param name="caller">The identified caller.</param>
     /// <returns><see langword="null"/> when admitted; otherwise the refusal.</returns>
-    public IResult? Admit(HttpContext http, string issuer, ClaimsIdentity identity)
+    public IResult? Admit(HttpContext http, CallerIdentity caller)
     {
         ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(issuer);
-        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(caller);
+        return Admit(caller.PrincipalKey, http.Response.Headers, http.Response.RegisterForDispose);
+    }
 
-        // Search already refuses such a caller; a read must not pool it with every other caller that has no subject.
-        if (PartitionKey(issuer, identity) is not { } key)
+    /// <summary>Admits the principal <paramref name="key"/>, handing an admitted permit to <paramref name="handOver"/>.</summary>
+    internal IResult? Admit(string key, IHeaderDictionary headers, Action<IDisposable> handOver)
+    {
+        Permit? permit = null;
+        try
         {
-            return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller token must identify one subject.");
-        }
-
-        RateLimitLease concurrency = _concurrency.AttemptAcquire(key);
-        if (!concurrency.IsAcquired)
-        {
-            concurrency.Dispose();
-            return Refuse("principal_concurrency", "The caller has too many requests in progress.");
-        }
-
-        RateLimitLease total = _total.AttemptAcquire();
-        if (!total.IsAcquired)
-        {
-            total.Dispose();
-            concurrency.Dispose();
-            Rejections.Add(1, new KeyValuePair<string, object?>("reason", "process_concurrency"));
-            return SearchOutcome.Unavailable("The gateway is at capacity; retry later.");
-        }
-
-        RateLimitLease rate = _rate.AttemptAcquire(key);
-        if (!rate.IsAcquired)
-        {
-            if (rate.TryGetMetadata(MetadataName.RetryAfter, out TimeSpan retryAfter))
+            Refusal refusal = Decide(key, out permit, out TimeSpan retryAfter);
+            if (permit is null)
             {
-                long seconds = Math.Max(1, (long)Math.Ceiling(retryAfter.TotalSeconds));
-                http.Response.Headers[HeaderNames.RetryAfter] = seconds.ToString(CultureInfo.InvariantCulture);
+                Rejections.Add(1, new KeyValuePair<string, object?>("reason", Reason(refusal)));
+                return refusal switch
+                {
+                    Refusal.PrincipalCapacity or Refusal.ProcessConcurrency => SearchOutcome.Unavailable("The gateway is at capacity; retry later."),
+                    Refusal.PrincipalConcurrency => Throttled("The caller has too many requests in progress."),
+                    _ => RateRefusal(headers, retryAfter),
+                };
             }
 
-            rate.Dispose();
-            total.Dispose();
-            concurrency.Dispose();
-            return Refuse("principal_rate", "The caller has exceeded its request rate.");
-        }
-
-        rate.Dispose();
-        http.Response.RegisterForDispose(total);
-        http.Response.RegisterForDispose(concurrency);
-        return null;
-    }
-
-    /// <inheritdoc/>
-    public void Dispose()
-    {
-        _concurrency.Dispose();
-        _rate.Dispose();
-        _total.Dispose();
-    }
-
-    /// <summary>
-    /// Derives the partition key: a digest of the issuer and the caller's single <c>oid</c> or, without one, its single
-    /// <c>sub</c>; <see langword="null"/> when the token identifies neither.
-    /// </summary>
-    internal static string? PartitionKey(string issuer, ClaimsIdentity identity)
-    {
-        string? subject = Single(identity, "oid") is { } oid ? "oid:" + oid
-            : Single(identity, "sub") is { } sub ? "sub:" + sub
-            : null;
-        if (subject is null)
-        {
+            handOver(permit);
+            permit = null;
             return null;
         }
-
-        // Length-prefixed so that no issuer and subject pair can collide with another.
-        string material = string.Create(CultureInfo.InvariantCulture, $"{issuer.Length}:{issuer}|{subject}");
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
+        finally
+        {
+            // Until the response owns it, the permit is this method's to release, whatever failed.
+            permit?.Dispose();
+        }
     }
 
-    private static string? Single(ClaimsIdentity identity, string type)
+    private static IResult RateRefusal(IHeaderDictionary headers, TimeSpan retryAfter)
     {
-        string? value = null;
-        foreach (Claim claim in identity.FindAll(type))
+        long seconds = Math.Max(1, (long)Math.Ceiling(retryAfter.TotalSeconds));
+        headers[HeaderNames.RetryAfter] = seconds.ToString(CultureInfo.InvariantCulture);
+        return Throttled("The caller has exceeded its request rate.");
+    }
+
+    private static IResult Throttled(string diagnostics) =>
+        SearchOutcome.Error(StatusCodes.Status429TooManyRequests, "throttled", diagnostics);
+
+    private static string Reason(Refusal refusal) => refusal switch
+    {
+        Refusal.PrincipalCapacity => "principal_capacity",
+        Refusal.PrincipalConcurrency => "principal_concurrency",
+        Refusal.ProcessConcurrency => "process_concurrency",
+        _ => "principal_rate",
+    };
+
+    private Refusal Decide(string key, out Permit? permit, out TimeSpan retryAfter)
+    {
+        permit = null;
+        retryAfter = TimeSpan.Zero;
+        DateTimeOffset now = _clock.GetUtcNow();
+        lock (_gate)
         {
-            if (value is not null)
+            if (!_principals.TryGetValue(key, out Principal? principal) && _principals.Count >= _maxPrincipals && !ForgetOne(now))
             {
-                return null;
+                return Refusal.PrincipalCapacity;
             }
 
-            value = claim.Value;
-        }
+            if (principal?.InFlight >= _perPrincipal)
+            {
+                return Refusal.PrincipalConcurrency;
+            }
 
-        return string.IsNullOrEmpty(value) ? null : value;
+            if (_inFlight >= _total)
+            {
+                return Refusal.ProcessConcurrency;
+            }
+
+            double tokens = principal is null ? _burst : Refill(principal, now);
+            if (tokens < 1 - Tolerance)
+            {
+                retryAfter = TimeSpan.FromSeconds(((1 - tokens) / _tokensPerSecond) + Tolerance);
+                return Refusal.PrincipalRate;
+            }
+
+            if (principal is null)
+            {
+                principal = new Principal { Refilled = now };
+                _principals.Add(key, principal);
+            }
+
+            principal.Tokens = tokens - 1;
+            principal.Refilled = now;
+            principal.InFlight++;
+            _inFlight++;
+            permit = new Permit(this, principal);
+            return Refusal.None;
+        }
     }
 
-    private static (TimeSpan Period, int Tokens) Replenishment(int requestsPerMinute)
+    // Needs _gate. A principal with nothing in flight and a full bucket is indistinguishable from one never seen.
+    private bool ForgetOne(DateTimeOffset now)
     {
-        // One token per interval when the interval is at least the partitioned limiter's 100 ms tick; otherwise several
-        // tokens per tick, so the sustained rate is never below the configured one.
-        var minute = TimeSpan.FromMinutes(1);
-        var tick = TimeSpan.FromMilliseconds(100);
-        TimeSpan interval = minute / requestsPerMinute;
-        if (interval >= tick)
+        foreach ((string key, Principal principal) in _principals)
         {
-            return (interval, 1);
+            if (principal.InFlight == 0 && Refill(principal, now) >= _burst - Tolerance)
+            {
+                _principals.Remove(key);
+                return true;
+            }
         }
 
-        int tokens = (int)Math.Ceiling(requestsPerMinute * tick.TotalMilliseconds / minute.TotalMilliseconds);
-        Debug.Assert(tokens >= 1, "A positive rate yields at least one token per tick.");
-        return (tick, tokens);
+        return false;
     }
 
-    private static IResult Refuse(string reason, string diagnostics)
+    // Needs _gate. Accrues exactly the elapsed time's tokens, capped at the burst; a clock that steps back accrues nothing.
+    private double Refill(Principal principal, DateTimeOffset now)
     {
-        Rejections.Add(1, new KeyValuePair<string, object?>("reason", reason));
-        return SearchOutcome.Error(StatusCodes.Status429TooManyRequests, "throttled", diagnostics);
+        double elapsed = Math.Max(0, (now - principal.Refilled).TotalSeconds);
+        principal.Tokens = Math.Min(_burst, principal.Tokens + (elapsed * _tokensPerSecond));
+        principal.Refilled = now;
+        return principal.Tokens;
+    }
+
+    private void Release(Principal principal)
+    {
+        lock (_gate)
+        {
+            principal.InFlight--;
+            _inFlight--;
+        }
+    }
+
+    private sealed class Principal
+    {
+        public int InFlight { get; set; }
+
+        public double Tokens { get; set; }
+
+        public DateTimeOffset Refilled { get; set; }
+    }
+
+    /// <summary>One admitted request's hold on its principal's and the replica's concurrency; released exactly once.</summary>
+    private sealed class Permit(CallerAdmission owner, Principal principal) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                owner.Release(principal);
+            }
+        }
     }
 }
 
@@ -197,31 +262,22 @@ internal sealed class CallerAdmission : IDisposable
 /// The process's one <see cref="CallerAdmission"/>. Every search built from a view publication binds the same startup options,
 /// so the first build creates the instance and later builds share it, keeping budgets across publications.
 /// </summary>
-internal sealed class CallerAdmissions : IDisposable
+internal sealed class CallerAdmissions
 {
     private CallerAdmission? _instance;
 
     /// <summary>Gets the shared admission, creating it from <paramref name="limits"/> on first use.</summary>
     /// <param name="limits">The validated startup options.</param>
+    /// <param name="clock">The host clock.</param>
     /// <returns>The shared admission.</returns>
-    public CallerAdmission Get(CallerLimitOptions limits)
+    public CallerAdmission Get(CallerLimitOptions limits, TimeProvider clock)
     {
         if (Volatile.Read(ref _instance) is { } existing)
         {
             return existing;
         }
 
-        var created = new CallerAdmission(limits);
-        CallerAdmission? raced = Interlocked.CompareExchange(ref _instance, created, null);
-        if (raced is null)
-        {
-            return created;
-        }
-
-        created.Dispose();
-        return raced;
+        CallerAdmission? raced = Interlocked.CompareExchange(ref _instance, new CallerAdmission(limits, clock), null);
+        return raced ?? _instance!;
     }
-
-    /// <inheritdoc/>
-    public void Dispose() => _instance?.Dispose();
 }

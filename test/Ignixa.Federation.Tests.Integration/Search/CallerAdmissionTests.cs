@@ -121,6 +121,27 @@ public sealed class CallerAdmissionTests
         host.Shards.Calls.Count.ShouldBe(calls);
     }
 
+    // Admission reads the caller with the one function continuation binding uses, so a token that binding refuses (several
+    // or empty oid claims) is refused for a read as well as a search, and never shares another caller's budget.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DuplicateOrEmptyObjectIds_AreForbidden_ForSearchAndRead(bool duplicate)
+    {
+        using SearchHost host = Start();
+        string token = duplicate
+            ? host.Token(new SyntheticTokenRequest
+            {
+                Roles = [SearchWorld.ReaderRole], Subject = "dup-sub", ExtraClaims = new Dictionary<string, string[]> { ["oid"] = ["oid-x", "oid-y"] },
+            })
+            : host.Token(new SyntheticTokenRequest { Roles = [SearchWorld.ReaderRole], Subject = "empty-sub", ObjectId = string.Empty });
+        int calls = host.Shards.Calls.Count;
+
+        (await host.GetAsync(Query, token)).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        (await host.GetAsync("/shards/k7q2/Patient/p1", token)).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        host.Shards.Calls.Count.ShouldBe(calls);
+    }
+
     [Fact]
     public async Task UnauthenticatedOrForbiddenCallersAreRefusedFirst_AndSpendNoBudget()
     {
