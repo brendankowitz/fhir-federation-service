@@ -75,7 +75,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// <b>Cross-key barrier.</b> The ledger, not <see cref="IdentityRecord"/>, persists the immutable
-/// <c>OperationIdentity</c> set frozen at admission under (ledger key hash, admissionId), one member per
+/// <c>OperationIdentity</c> set frozen at admission under (L, admissionId), where L is the keyed
+/// <see cref="IPlacementKeyProtector.ProtectLedgerLookup"/> digest, one member per
 /// exact (shard, type, id). Index by identity for a single seek for any Dispatched or Unknown owner.
 /// <see cref="DispatchState.Blocks"/> is active exactly in those states, not Claimed. Only the owning
 /// operation's Completed unit (the original live holder's <see cref="DispatchState.Complete"/>) or Resolved unit

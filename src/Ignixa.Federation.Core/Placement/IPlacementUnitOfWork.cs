@@ -114,7 +114,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// it derives from the frozen changes the stable <c>unitBinding</c> on every record, the placement key a claim
     /// assigned, and the exact identity and original reservation owner on reservation and later transitions.
     /// For every ledger record it derives the nonempty <c>fingerprint</c>, <c>callerScopeHash</c> and
-    /// <c>interactionKind</c>, plus the provider's fresh admission ID, fixed IDs and mappings for <c>Claimed</c>
+    /// <c>interactionKind</c>. The fingerprint and caller scope are keyed HMACs from
+    /// <see cref="IPlacementKeyProtector"/>, each under its own versioned purpose domain, never plain hashes. It also
+    /// derives the provider's fresh admission ID, fixed IDs and mappings for <c>Claimed</c>
     /// or the exact <see cref="DispatchScope"/>, <c>permitCommitment</c> and sealed UTC <c>sendDeadline</c>
     /// for <c>Dispatched</c>. At issuance generate a fresh cryptographically random 32-byte holder nonce.
     /// Persist only its scope-bound <see cref="DispatchState.PermitCommitment"/>. The nonce stays in the live
@@ -170,9 +172,12 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// no SQL state change. The audit record alone does not resolve the ledger key.
     /// </para>
     /// <para>
-    /// The audit record contains the admin principal hash, claimed outcome, ledger key hash and permit ID.
-    /// The key hash and permit ID must match that exact ledger key and operation, so one attestation cannot
-    /// resolve another key. The record carries the current writing activation,
+    /// The audit record contains the admin principal digest, claimed outcome, ledger lookup L and permit ID. The
+    /// principal digest is a keyed HMAC from <see cref="IPlacementKeyProtector"/> under its own versioned
+    /// <c>principal</c> domain; if audit must read the principal back, it is also carried encrypted. L is the
+    /// <see cref="IPlacementKeyProtector.ProtectLedgerLookup"/> digest. L and the permit ID must match that exact
+    /// ledger key and operation, so one attestation cannot resolve another key. The record carries the current
+    /// writing activation,
     /// while the attested dispatch may come from a verified predecessor activation. For an
     /// <c>operatorAttestation</c> the unit verifies only that an authorized operator attested the supplied outcome
     /// for that ledger key and permit, not that the backend produced it. Its proof kind remains in evidence and the
