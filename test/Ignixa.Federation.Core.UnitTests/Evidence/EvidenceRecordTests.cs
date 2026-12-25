@@ -10,9 +10,23 @@ public sealed class EvidenceRecordTests
 {
     private static readonly Target Target = new(ShardAlias.Parse("k7q2"), 1, 1);
     private static readonly Guid Activation = Guid.Parse("11111111-2222-3333-4444-555555555555");
+    private static readonly Guid Attempt = Guid.NewGuid();
     private static readonly string Zeroes = new('0', 64);
     private static readonly string Chained = new('a', 64);
     private static readonly DateTimeOffset Now = new(2026, 12, 17, 1, 2, 3, TimeSpan.Zero);
+
+    [Fact]
+    public void Commit_TakesDraftsWithoutPredecessorAndWriterTakesBoundRecords()
+    {
+        Type input = typeof(IPlacementUnitOfWork).GetMethod("CommitAsync")!.GetParameters()[0].ParameterType;
+        input.ShouldBe(typeof(IReadOnlyList<EvidenceDraft>));
+        typeof(EvidenceDraft).GetProperty("PrevHash").ShouldBeNull();
+        typeof(IEvidenceWriter).GetMethod("AppendAsync")!.GetParameters()[0].ParameterType.ShouldBe(typeof(EvidenceRecord));
+        EvidenceRecord record = Make();
+        record.AttemptId.ShouldBe(Attempt);
+        Should.Throw<ArgumentException>(() => new EvidenceRecord(record.Draft, Guid.Empty, Zeroes));
+        new EvidenceRecord(record.Draft, Guid.NewGuid(), Zeroes).ShouldNotBe(record);
+    }
 
     private static EvidenceRecord Make(
         EvidenceStream stream = EvidenceStream.Placement,
@@ -23,8 +37,8 @@ public sealed class EvidenceRecordTests
         string? prevHash = null,
         DateTimeOffset? utc = null,
         IReadOnlyDictionary<string, string>? facts = null) =>
-        new(stream, recordKey, transition, Target, activation ?? Activation, sequence, prevHash ?? (sequence == 1 ? Zeroes : Chained), utc ?? Now,
-            facts ?? new Dictionary<string, string>());
+        new(new EvidenceDraft(stream, recordKey, transition, Target, activation ?? Activation, sequence, utc ?? Now,
+            facts ?? new Dictionary<string, string>()), Attempt, prevHash ?? (sequence == 1 ? Zeroes : Chained));
 
     [Fact]
     public void Constructor_AcceptsEveryKnownTransitionOfItsStream()
@@ -66,12 +80,12 @@ public sealed class EvidenceRecordTests
     {
         Should.Throw<ArgumentNullException>(() => Make(recordKey: null!));
         Should.Throw<ArgumentNullException>(() => Make(transition: null!));
-        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(
-            EvidenceStream.Placement, "ab", "Assigned", Target, Activation, 1, null!, Now, new Dictionary<string, string>()));
-        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(
-            EvidenceStream.Placement, "ab", "Assigned", null!, Activation, 1, Zeroes, Now, new Dictionary<string, string>()));
-        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(
-            EvidenceStream.Placement, "ab", "Assigned", Target, Activation, 1, Zeroes, Now, null!));
+        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(Make().Draft, Attempt, null!));
+        Should.Throw<ArgumentNullException>(() => new EvidenceRecord(null!, Attempt, Zeroes));
+        Should.Throw<ArgumentNullException>(() => new EvidenceDraft(
+            EvidenceStream.Placement, "ab", "Assigned", null!, Activation, 1, Now, new Dictionary<string, string>()));
+        Should.Throw<ArgumentNullException>(() => new EvidenceDraft(
+            EvidenceStream.Placement, "ab", "Assigned", Target, Activation, 1, Now, null!));
     }
 
     [Theory]
@@ -159,20 +173,20 @@ public sealed class EvidenceRecordTests
     {
         Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { [""] = "v" }));
         Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { ["k"] = null! }));
-        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { [new string('k', EvidenceRecord.MaxFactKeyLength + 1)] = "v" }));
-        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { ["k"] = new string('v', EvidenceRecord.MaxFactValueLength + 1) }));
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { [new string('k', EvidenceDraft.MaxFactKeyLength + 1)] = "v" }));
+        Should.Throw<ArgumentException>(() => Make(facts: new Dictionary<string, string> { ["k"] = new string('v', EvidenceDraft.MaxFactValueLength + 1) }));
 
-        Dictionary<string, string> tooMany = Enumerable.Range(0, EvidenceRecord.MaxFactCount + 1).ToDictionary(i => $"k{i}", _ => "v");
+        Dictionary<string, string> tooMany = Enumerable.Range(0, EvidenceDraft.MaxFactCount + 1).ToDictionary(i => $"k{i}", _ => "v");
         Should.Throw<ArgumentException>(() => Make(facts: tooMany));
     }
 
     [Fact]
     public void Constructor_AcceptsFactsAtTheBounds()
     {
-        Dictionary<string, string> facts = Enumerable.Range(0, EvidenceRecord.MaxFactCount)
-            .ToDictionary(i => i == 0 ? new string('k', EvidenceRecord.MaxFactKeyLength) : $"k{i}", _ => new string('v', EvidenceRecord.MaxFactValueLength));
+        Dictionary<string, string> facts = Enumerable.Range(0, EvidenceDraft.MaxFactCount)
+            .ToDictionary(i => i == 0 ? new string('k', EvidenceDraft.MaxFactKeyLength) : $"k{i}", _ => new string('v', EvidenceDraft.MaxFactValueLength));
 
-        Make(facts: facts).Facts.Count.ShouldBe(EvidenceRecord.MaxFactCount);
+        Make(facts: facts).Facts.Count.ShouldBe(EvidenceDraft.MaxFactCount);
     }
 
     [Fact]

@@ -6,7 +6,17 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 public sealed class EvidenceReceiptTests
 {
     private static readonly string Hash = new('a', 64);
-    private static readonly string Name = $"ledger/{new string('b', 64)}/0000000001.json";
+    private const string Prefix = "attempts/abcdefab-2222-3333-4444-555555555555/";
+    private static readonly string Name = $"{Prefix}ledger/{new string('b', 64)}/0000000001.json";
+
+    [Fact]
+    public void Constructor_RejectsUnscopedOrNoncanonicalAttempts()
+    {
+        string suffix = Name[Prefix.Length..];
+        Should.Throw<ArgumentException>(() => new EvidenceReceipt(suffix, Hash));
+        Should.Throw<ArgumentException>(() => new EvidenceReceipt($"attempts/{Guid.Empty:D}/{suffix}", Hash));
+        Should.Throw<ArgumentException>(() => new EvidenceReceipt(Prefix.Replace('b', 'B') + suffix, Hash));
+    }
 
     [Fact]
     public void Constructor_AcceptsAWellFormedReceipt()
@@ -14,6 +24,7 @@ public sealed class EvidenceReceiptTests
         var receipt = new EvidenceReceipt(Name, Hash);
 
         receipt.BlobName.ShouldBe(Name);
+        receipt.AttemptId.ShouldBe(Guid.Parse("abcdefab-2222-3333-4444-555555555555"));
         receipt.ContentHash.ShouldBe(Hash);
     }
 
@@ -36,7 +47,7 @@ public sealed class EvidenceReceiptTests
     [InlineData("placement/AA00000000000000000000000000000000000000000000000000000000000000/0000000001.json")]
     public void Constructor_RejectsAMalformedBlobName(string name)
     {
-        Should.Throw<ArgumentException>(() => new EvidenceReceipt(name, Hash));
+        Should.Throw<ArgumentException>(() => new EvidenceReceipt(Prefix + name, Hash));
     }
 
     [Fact]
@@ -44,7 +55,7 @@ public sealed class EvidenceReceiptTests
     {
         foreach (string sequence in new[] { "0000000001", "0000000042", "9999999999", "10000000000", "9223372036854775807" })
         {
-            string name = $"placement/{new string('0', 64)}/{sequence}.json";
+            string name = $"{Prefix}placement/{new string('0', 64)}/{sequence}.json";
             new EvidenceReceipt(name, Hash).BlobName.ShouldBe(name);
         }
     }
@@ -59,7 +70,7 @@ public sealed class EvidenceReceiptTests
     [InlineData("+000000001")]
     public void Constructor_RejectsANonCanonicalOrOutOfRangeSequence(string sequence)
     {
-        Should.Throw<ArgumentException>(() => new EvidenceReceipt($"ledger/{new string('0', 64)}/{sequence}.json", Hash));
+        Should.Throw<ArgumentException>(() => new EvidenceReceipt($"{Prefix}ledger/{new string('0', 64)}/{sequence}.json", Hash));
     }
 
     [Theory]

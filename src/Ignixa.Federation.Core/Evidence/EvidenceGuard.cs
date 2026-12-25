@@ -5,6 +5,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <summary>Construction checks shared by the evidence values.</summary>
 internal static partial class EvidenceGuard
 {
+    internal static Guid Nonempty(Guid value, string name) =>
+        value != Guid.Empty ? value : throw new ArgumentException("Must not be empty.", name);
+
     /// <summary>Requires a nonempty, even-length string of lowercase hex characters.</summary>
     public static string EvenLowerHex(string value, string name)
     {

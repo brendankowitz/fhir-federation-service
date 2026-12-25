@@ -63,7 +63,7 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// the transaction. A unit commits at most once.
     /// </summary>
     /// <param name="evidence">
-    /// Exactly one record for each effective change the unit made, and nothing else, in dependency order: a record
+    /// Exactly one immutable draft for each effective change and nothing else, in dependency order: a draft
     /// follows any record it depends on, including its chain predecessor. The caller supplies each record's chain
     /// position (stream, key and sequence) and all required facts the unit cannot derive. The unit owns
     /// <see cref="EvidenceRecord.PrevHash"/> and fills or validates the facts it derives from the frozen changes.
@@ -78,7 +78,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <remarks>
     /// <para>
     /// <b>Freeze.</b> From the moment the call starts, the unit rejects every further operation and its set of
-    /// effective changes is fixed. An effective change is a row the unit inserted or changed: a winning claim, a
+    /// effective changes is fixed. Assign one fresh, nonempty attempt GUID for the entire frozen set, independent
+    /// of admission and permit IDs. An effective change is a row the unit inserted or changed: a winning claim, a
     /// reservation, each transition, and each change made through the unit by another provider that shares it, such
     /// as the ledger. A claim that returned an existing assignment is not one.
     /// </para>
@@ -154,7 +155,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt
     /// returned for an earlier record in this call, whether appended or adopted, or else the receipt recorded for that
     /// key and the previous sequence, read under the unit's lock. At sequence 1 the key must have no recorded receipt.
-    /// The unit then reconstructs the record with <see cref="EvidenceRecord.PrevHash"/> set to that receipt's
+    /// The unit constructs a bound record with that attempt and <see cref="EvidenceRecord.PrevHash"/> set to 64
+    /// zeroes at genesis and otherwise to that receipt's
     /// <see cref="EvidenceReceipt.ContentHash"/>, which reruns the record's validation, and only then encodes and appends
     /// it. A predecessor fixed before its own append cannot be trusted, because an adopted record keeps its original
     /// bytes and time, so its hash can differ from the candidate's. A missing predecessor, a sequence that does not
@@ -194,5 +196,5 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// apart; in every case it must not dispatch from this attempt and recovers by reading its original ledger key and
     /// receipts in a fresh gated transaction.
     /// </exception>
-    Task CommitAsync(IReadOnlyList<EvidenceRecord> evidence, CancellationToken cancellationToken = default);
+    Task CommitAsync(IReadOnlyList<EvidenceDraft> evidence, CancellationToken cancellationToken = default);
 }
