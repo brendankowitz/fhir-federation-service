@@ -26,8 +26,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="CommitAsync"/> is the only place a unit's evidence is appended and its transaction committed, always in
 /// this order: freeze the unit, validate the evidence against the unit's effective changes, durably append it through
 /// the provider's <see cref="IEvidenceWriter"/> in the order given while binding each record to its predecessor's
-/// durable receipt, record the receipts in the transaction, then send COMMIT. So evidence for every change is durable
-/// before the change itself is, and nothing the unit did is visible outside it while evidence is missing.
+/// durable receipt, append the complete manifest, persist receipts and pending obligations, allocate the counter
+/// range and send COMMIT. Confirmed COMMIT selects the canonical attempt; only verified sealing permits publication.
 /// </para>
 /// <para>
 /// <b>Commit phases.</b> Before COMMIT is sent, every failure, including cancellation, invalid evidence, a broken
@@ -54,13 +54,12 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <summary>Gets the activation this unit's transaction verified; every record it commits must carry it.</summary>
     /// <remarks>
     /// The provider's externally configured expectation, never read from the store and never <see cref="Guid.Empty"/>.
-    /// It is the <see cref="EvidenceRecord.ActivationId"/> of each record passed to <see cref="CommitAsync"/>.
+    /// It is the <see cref="EvidenceDraft.ActivationId"/> of each draft passed to <see cref="CommitAsync"/>.
     /// </remarks>
     Guid ActivationId { get; }
 
     /// <summary>
-    /// Freezes the unit, validates and durably appends <paramref name="evidence"/>, records the receipts, then commits
-    /// the transaction. A unit commits at most once.
+    /// Freezes, validates and binds <paramref name="evidence"/>, commits once and settles its seal.
     /// </summary>
     /// <param name="evidence">
     /// Exactly one immutable draft for each effective change and nothing else, in dependency order: a draft
@@ -74,7 +73,7 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <see cref="PlacementUnavailableException"/>; it never cancels that rollback. After COMMIT is sent, cancellation
     /// is not proof of rollback.
     /// </param>
-    /// <returns>A task that completes once every record, every receipt and then the commit are durable.</returns>
+    /// <returns>Success only after confirmed commit, verified seal and pending cleanup. No changes need no seal.</returns>
     /// <remarks>
     /// <para>
     /// <b>Freeze.</b> From the moment the call starts, the unit rejects every further operation and its set of
@@ -164,18 +163,19 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// back without sending COMMIT rather than commit it.
     /// </para>
     /// <para>
-    /// <b>Receipts.</b> Each returned receipt, its blob name and content hash, is written in the unit's transaction,
-    /// so the receipts commit with the rows or not at all. COMMIT is sent only after every record is durable and every
-    /// receipt is recorded. Records already appended stay durable even if the unit rolls back; they prove a decision,
-    /// never a commit. Recovery adopts a durable <c>Resolved</c> with no corresponding SQL commit only for an
-    /// identical decision under the <see cref="IEvidenceWriter"/> rules, including a matching fingerprint,
-    /// caller-scope hash and interaction kind.
+    /// <b>Receipts.</b> Append the complete manifest after all members. Persist the attempt, exact manifest
+    /// receipt, member receipts, canonical heads and a pending-seal obligation indexed by every affected key in
+    /// this same transaction. Neither members nor manifest carry final watermarks. Persist the contiguous range
+    /// and ordered catalog member map just before COMMIT. After confirmed commit release transaction locks and
+    /// settle as in <see cref="IEvidenceRecovery.SettleAsync"/>. A seal or cleanup failure leaves recoverable
+    /// committed work, not rollback. Unsealed bytes alone prove neither commit nor authorization. Even a durable
+    /// Resolved from a proven rollback remains noncanonical; retry with fresh attempt paths.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="evidence"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="evidence"/> holds a <see langword="null"/> record or one whose
-    /// <see cref="EvidenceRecord.ActivationId"/> is not <see cref="ActivationId"/>, or does not match the frozen
+    /// <see cref="EvidenceDraft.ActivationId"/> is not <see cref="ActivationId"/>, or does not match the frozen
     /// effective changes one to one. A required caller-supplied fact (including a proof reference, ledger receipt
     /// or outcome) is missing or does not belong to its frozen transition. A proof origin is missing, is neither
     /// current nor a verified predecessor, or was fenced without reconciliation. A supplied fact conflicts with
@@ -192,7 +192,7 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <exception cref="PlacementUnavailableException">
     /// Before COMMIT was sent: the call was cancelled, an append failed or was uncertain, the chain was broken, a
     /// receipt could not be recorded or the provider failed, and the unit rolled back without committing. Or COMMIT was
-    /// sent and its outcome was not confirmed, which is unknown rather than a rollback. The caller cannot tell these
+    /// sent and its outcome was not confirmed, or sealing or bookkeeping failed after commit. The caller cannot tell these
     /// apart; in every case it must not dispatch from this attempt and recovers by reading its original ledger key and
     /// receipts in a fresh gated transaction.
     /// </exception>

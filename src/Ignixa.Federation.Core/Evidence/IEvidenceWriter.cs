@@ -5,15 +5,17 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="AppendAsync"/> completes only after the record is durably committed; a returned receipt is proof of
-/// durability. Appends are create-only: a record at an existing (stream, key, sequence) is never overwritten.
+/// All appends are durable, create-only (If-None-Match: *) under <c>attempts/{attemptId:D}/</c>. On conflict
+/// verify primary bytes, canonical path and SHA-256. Adopt only within that attempt; never overwrite or adopt
+/// another attempt at the same logical position. Invalid or unavailable evidence fails closed with
+/// <see cref="Placement.PlacementUnavailableException"/>, never as absence. Cancellation proves no absence.
 /// </para>
 /// <para>
 /// For catalog and ledger state held in a <see cref="Placement.IPlacementUnitOfWork"/>, the order is gate, decision,
-/// durable append, SQL commit, then act, and <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/> owns the append
+/// durable members and manifest, SQL commit, verified seal, then act. <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/> owns the append
 /// and the commit: it freezes the unit, appends the unit's evidence through this writer in dependency order, and only
 /// then commits. Evidence for every change is durable before the single SQL commit, and nothing is dispatched until
-/// that commit is confirmed. A caller never appends a unit-owned decision itself; it passes the records to
+/// that commit is confirmed and sealed. A caller never appends a unit-owned decision itself; it passes drafts to
 /// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>. Except for the audit receipt described below, the unit
 /// fills omitted derived facts and validates supplied facts against the frozen changes before the first append.
 /// The unit checks the caller's required create or delete proof reference for <c>Committed</c> or
@@ -35,7 +37,7 @@ namespace Ignixa.Federation.Core.Evidence;
 /// dispatch, and no other owner is chosen.
 /// </para>
 /// <para>
-/// When the store reports the sequence already exists (a create-only conflict, 412), an implementation reads the
+/// When the store reports the attempt path already exists (a create-only conflict, 412), an implementation reads the
 /// existing record and adopts it only if it is the same decision: same stream, key, sequence, predecessor, transition,
 /// full target and writing activation, the same unit binding, and equal decoded, allowlisted semantic facts
 /// including any proof origin. The writer never adopts or fills in a record missing a required fact. Adoption does not
@@ -55,7 +57,32 @@ public interface IEvidenceWriter
     /// <param name="cancellationToken">Cancels the append. Cancellation is not proof that nothing was written.</param>
     /// <returns>The receipt of the durable record.</returns>
     /// <exception cref="Placement.PlacementUnavailableException">
-    /// The append failed or its outcome is uncertain, or a different record already holds the sequence.
+    /// The append failed or its outcome is uncertain, or a different record already holds this attempt path.
     /// </exception>
     Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Writes manifest.json before COMMIT. Adoption requires identical attempt, activation, binding, ordered
+    /// members and predecessors, affected keys and dependencies. Return the actual durable receipt.
+    /// </summary>
+    Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads and validates the complete primary manifest against its exact receipt or fails closed.</summary>
+    Task<EvidenceManifest> GetManifestAsync(ManifestReceipt receipt, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads canonical bytes, verifies hash, attempt and logical position against the receipt, and decodes facts.</summary>
+    Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// After confirmed COMMIT only, creates seal.json or adopts an identical activation, attempt, manifest
+    /// name/hash, range and ordered mutation map. Returns the verified durable seal receipt.
+    /// </summary>
+    Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Verifies seal.json and its manifest and mapping. Only definitive primary absence returns null;
+    /// invalid or unavailable evidence throws <see cref="Placement.PlacementUnavailableException"/>.
+    /// Settlement must additionally compare the receipt and allocation with surviving canonical SQL.
+    /// </summary>
+    Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default);
 }
