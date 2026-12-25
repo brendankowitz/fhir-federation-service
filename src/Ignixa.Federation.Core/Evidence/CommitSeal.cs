@@ -16,7 +16,12 @@ public sealed record ManifestReceipt(Guid AttemptId, string ContentHash)
 }
 
 /// <summary>Post-COMMIT binding of one complete manifest to the counter allocation persisted with it.</summary>
-public sealed class CommitSeal
+/// <remarks>
+/// Equality is structural: the manifest receipt, the range and the ordered mutation receipts. A seal decoded from
+/// storage equals the seal built from the same manifest and range, so adoption and settlement compare content, not
+/// object identity.
+/// </remarks>
+public sealed class CommitSeal : IEquatable<CommitSeal>
 {
     /// <summary>Derives the only legal mapping from the verified manifest and committed SQL range.</summary>
     public CommitSeal(EvidenceManifest manifest, ManifestReceipt receipt, VersionRange range)
@@ -49,9 +54,36 @@ public sealed class CommitSeal
 
     /// <summary>Gets the ordered mapping: version First + i belongs to mutation i.</summary>
     public IReadOnlyList<EvidenceReceipt> Mutations { get; }
+
+    /// <summary>Determines whether another seal has the same manifest receipt, range and ordered mutations.</summary>
+    /// <param name="other">The seal to compare.</param>
+    /// <returns><see langword="true"/> when every component is equal and the mutations are in the same order.</returns>
+    public bool Equals(CommitSeal? other) =>
+        other is not null
+        && (ReferenceEquals(this, other)
+            || (Manifest == other.Manifest && Range == other.Range && Mutations.SequenceEqual(other.Mutations)));
+
+    /// <inheritdoc/>
+    public override bool Equals(object? obj) => Equals(obj as CommitSeal);
+
+    /// <summary>Returns a hash code consistent with <see cref="Equals(CommitSeal)"/>.</summary>
+    /// <returns>The hash code.</returns>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Manifest);
+        hash.Add(Range);
+        foreach (EvidenceReceipt mutation in Mutations)
+        {
+            hash.Add(mutation);
+        }
+
+        return hash.ToHashCode();
+    }
 }
 
 /// <summary>Verified seal and hash of the actual create-only bytes. Never a send capability.</summary>
+/// <remarks>Equality is structural through <see cref="CommitSeal"/> and the content hash.</remarks>
 public sealed record SealReceipt(CommitSeal Seal, string ContentHash)
 {
     /// <summary>Gets the verified seal, including the original activation and mapping.</summary>
