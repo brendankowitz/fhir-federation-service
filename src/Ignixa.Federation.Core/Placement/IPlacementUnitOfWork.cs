@@ -117,6 +117,13 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// reservation, expectation and cross-key barrier without fencing. Every resolution, even Applied or attested,
     /// requires matching <see cref="IDispatchFence"/> proof plus drain or the original live holder's certified
     /// final Applied proof for this exact consumed and finished dispatch. Never overwrite another resolution.
+    /// Before any append the unit itself obtains and verifies these proofs, never accepting them from the caller.
+    /// Treat outcome references only as locators. Authenticate the records and match the locked original scope,
+    /// binding and whole operation. For fence-backed Resolved call <see cref="IDispatchFence.VerifyAsync"/>;
+    /// until a fence implementation exists this path fails closed, as does declaring holder loss. For late Applied
+    /// verify the live execution's consumed capability and durable consumption, dispatch-finished and certified
+    /// success records independently. Until that guarantee exists this exception also fails closed. Neither
+    /// stored IDs nor a recovery actor with copies of the records can stand in for the original live holder.
     /// </para>
     /// <para>
     /// An <c>operatorAttestation</c> is attributable proof for <c>Resolved</c> only once A3 defines the

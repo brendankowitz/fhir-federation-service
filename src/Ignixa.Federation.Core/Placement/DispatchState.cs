@@ -37,28 +37,75 @@ public sealed class AdmissionBinding
     public FrozenSet<QualifiedIdentity> Identities { get; }
 }
 
-/// <summary>Verified observations for the sole operation-specific exception, never inferred from stored IDs.</summary>
-public sealed record LateAppliedProof(
-    DispatchScope Scope,
-    bool OriginalLiveHolder,
-    bool IrrevocablyConsumed,
-    bool DispatchFinished,
-    bool CertifiedAttributableFinalSuccess)
+/// <summary>
+/// Unit-local authorization for one locked read. Issue only after fencing any previous claimant under L,
+/// checking barriers under identity K and reauthorizing the original binding. Discard when locks are released.
+/// </summary>
+public sealed class ClaimAuthorization
 {
-    /// <summary>Gets the original dispatch to which the proof is attributed.</summary>
-    public DispatchScope Scope { get; } = Scope ?? throw new ArgumentNullException(nameof(Scope));
+    internal ClaimAuthorization(DispatchState claim, DispatchScope scope, string fingerprint)
+    {
+        Claim = claim ?? throw new ArgumentNullException(nameof(claim));
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Fingerprint = EvidenceGuard.EvenLowerHex(fingerprint, nameof(fingerprint));
+    }
 
-    /// <summary>Gets whether the live holder itself is settling its original operation.</summary>
-    public bool OriginalLiveHolder { get; } = OriginalLiveHolder;
+    internal DispatchState Claim { get; }
+    internal DispatchScope Scope { get; }
+    internal string Fingerprint { get; }
+}
 
-    /// <summary>Gets whether the capability is irrevocably consumed.</summary>
-    public bool IrrevocablyConsumed { get; } = IrrevocablyConsumed;
+/// <summary>
+/// Non-transferable witness retained only by the original live execution after irreversible consumption.
+/// Never reconstruct it from the durable record, even for a matching dispatch. It cannot send.
+/// </summary>
+public sealed class ConsumedCapability
+{
+    internal ConsumedCapability(DispatchScope scope, string consumptionHash)
+    {
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        ConsumptionHash = EvidenceGuard.Sha256Hex(consumptionHash, nameof(consumptionHash));
+    }
 
-    /// <summary>Gets whether the exact dispatch is conclusively finished.</summary>
-    public bool DispatchFinished { get; } = DispatchFinished;
+    internal DispatchScope Scope { get; }
+    internal string ConsumptionHash { get; }
+}
 
-    /// <summary>Gets whether certified evidence proves final success for the entire operation.</summary>
-    public bool CertifiedAttributableFinalSuccess { get; } = CertifiedAttributableFinalSuccess;
+internal enum DispatchFact
+{
+    Finished,
+    FinalApplied,
+    OtherOutcome,
+}
+
+/// <summary>Unit-verified reference to a durable dispatch-finished record or attributable whole-operation outcome.</summary>
+public sealed class DispatchEvidence
+{
+    internal DispatchEvidence(DispatchScope scope, DispatchFact fact, string contentHash)
+    {
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Fact = fact;
+        ContentHash = EvidenceGuard.Sha256Hex(contentHash, nameof(contentHash));
+    }
+
+    internal DispatchScope Scope { get; }
+    internal DispatchFact Fact { get; }
+    internal string ContentHash { get; }
+}
+
+/// <summary>Unit-owned evidence for the original live holder only, never accepted from the caller or recovery.</summary>
+public sealed class LateAppliedProof
+{
+    internal LateAppliedProof(ConsumedCapability consumed, DispatchEvidence finished, DispatchEvidence success)
+    {
+        Consumed = consumed ?? throw new ArgumentNullException(nameof(consumed));
+        Finished = finished ?? throw new ArgumentNullException(nameof(finished));
+        Success = success ?? throw new ArgumentNullException(nameof(success));
+    }
+
+    internal ConsumedCapability Consumed { get; }
+    internal DispatchEvidence Finished { get; }
+    internal DispatchEvidence Success { get; }
 }
 
 /// <summary>
@@ -106,19 +153,18 @@ public sealed class DispatchState
     /// claimant under L; reauthorize the original grant, profile, epoch, target, exact reservations, frozen
     /// mappings and conditions. Active duplicates return 409. Never reclaim or reissue a dispatched permit.
     /// </summary>
-    public DispatchState Authorize(DispatchScope scope, DateTimeOffset sendDeadline, string fingerprint,
-        bool exclusiveClaim, bool reauthorized)
+    public DispatchState Authorize(ClaimAuthorization authorization, DateTimeOffset sendDeadline)
     {
-        ArgumentNullException.ThrowIfNull(scope);
-        if (Transition != EvidenceTransitions.Claimed || !exclusiveClaim || !reauthorized
-            || scope.AdmissionId != Binding.AdmissionId || fingerprint != Binding.Fingerprint)
+        ArgumentNullException.ThrowIfNull(authorization);
+        if (Transition != EvidenceTransitions.Claimed || authorization.Claim != this
+            || authorization.Scope.AdmissionId != Binding.AdmissionId || authorization.Fingerprint != Binding.Fingerprint)
         {
             throw new InvalidOperationException("Authorization requires the exclusively held original claim.");
         }
 
         return new DispatchState(this, EvidenceTransitions.Dispatched)
         {
-            Scope = scope,
+            Scope = authorization.Scope,
             SendDeadline = sendDeadline.ToUniversalTime(),
         };
     }
@@ -143,9 +189,11 @@ public sealed class DispatchState
     /// the fence, an attestation is audit-only and the state remains Unknown. Operator resolution stays
     /// disabled until its audit transition and verification are defined.
     /// </summary>
-    public DispatchState Resolve(DispatchFenceProof? proof, bool attributableOutcome)
+    public DispatchState Resolve(DispatchFenceProof? proof, DispatchEvidence outcome)
     {
-        if (Transition != EvidenceTransitions.Unknown || proof is null || proof.Scope != Scope || !attributableOutcome)
+        ArgumentNullException.ThrowIfNull(outcome);
+        if (Transition != EvidenceTransitions.Unknown || proof is null || proof.Scope != Scope
+            || outcome.Scope != Scope || outcome.Fact is not (DispatchFact.FinalApplied or DispatchFact.OtherOutcome))
         {
             throw new InvalidOperationException("Resolution requires matching drain and outcome evidence.");
         }
@@ -160,8 +208,9 @@ public sealed class DispatchState
     public DispatchState ResolveLateApplied(LateAppliedProof proof)
     {
         ArgumentNullException.ThrowIfNull(proof);
-        if (Transition != EvidenceTransitions.Unknown || proof.Scope != Scope || !proof.OriginalLiveHolder
-            || !proof.IrrevocablyConsumed || !proof.DispatchFinished || !proof.CertifiedAttributableFinalSuccess)
+        if (Transition != EvidenceTransitions.Unknown || proof.Consumed.Scope != Scope
+            || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
+            || proof.Success.Scope != Scope || proof.Success.Fact != DispatchFact.FinalApplied)
         {
             throw new InvalidOperationException("Late result cannot settle this dispatch.");
         }

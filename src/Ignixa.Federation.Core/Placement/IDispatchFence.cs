@@ -21,28 +21,27 @@ public sealed record DispatchScope(Guid ActivationId, Guid AdmissionId, Guid Per
 /// <summary>Verified evidence references, not raw credentials. Only the fence can establish their truth.</summary>
 public sealed class DispatchFenceProof
 {
-    /// <summary>Captures both halves of a successful fence. The provider verifies completeness and attribution.</summary>
-    public DispatchFenceProof(DispatchScope scope, IReadOnlyList<string> localAcknowledgements, string backendDrainEvidence)
+    internal DispatchFenceProof(DispatchScope scope, IReadOnlyList<string> localAcknowledgements, string backendDrainEvidence)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        ArgumentException.ThrowIfNullOrWhiteSpace(backendDrainEvidence);
         Scope = scope;
-        LocalAcknowledgements = Array.AsReadOnly(localAcknowledgements.ToArray());
-        if (LocalAcknowledgements.Count == 0 || LocalAcknowledgements.Any(string.IsNullOrWhiteSpace))
+        LocalAcknowledgements = Array.AsReadOnly(localAcknowledgements
+            .Select(hash => EvidenceGuard.Sha256Hex(hash, nameof(localAcknowledgements))).ToArray());
+        if (LocalAcknowledgements.Count == 0)
         {
             throw new ArgumentException("Local egress drain must be evidenced.", nameof(localAcknowledgements));
         }
 
-        BackendDrainEvidence = backendDrainEvidence;
+        BackendDrainEvidence = EvidenceGuard.Sha256Hex(backendDrainEvidence, nameof(backendDrainEvidence));
     }
 
     /// <summary>Gets the activation-qualified operation covered by both proofs.</summary>
     public DispatchScope Scope { get; }
 
-    /// <summary>Gets the complete set of installed-and-zero acknowledgements or platform termination proofs.</summary>
+    /// <summary>Gets content hashes of all durable installed-and-zero acknowledgements or termination proofs.</summary>
     public IReadOnlyList<string> LocalAcknowledgements { get; }
 
-    /// <summary>Gets separate proof of backend revocation and drain, including queued execution.</summary>
+    /// <summary>Gets the durable backend revocation and drain record's content hash, including queued execution.</summary>
     public string BackendDrainEvidence { get; }
 }
 
@@ -73,4 +72,11 @@ public interface IDispatchFence
     /// <returns>Verified proof for this scope only. Without proof remain blocked (409/503), including on cancellation.</returns>
     /// <exception cref="PlacementUnavailableException">Revocation or either drain cannot be proved.</exception>
     Task<DispatchFenceProof> FenceAndDrainAsync(DispatchScope scope, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Revalidate the durable records by digest, original scope, complete egress membership and backend
+    /// quiescence against the fence authority. A well-formed reference is not evidence of drain.
+    /// </summary>
+    /// <exception cref="PlacementUnavailableException">Any required evidence cannot be authenticated.</exception>
+    Task VerifyAsync(DispatchFenceProof proof, CancellationToken cancellationToken = default);
 }
