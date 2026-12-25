@@ -35,16 +35,58 @@ public sealed class FederationPolicyCaptureTests
         ["Federation:Omega:Value"] = "o2",
     };
 
-    [Fact]
-    public void AChangeDuringTheWalk_SettlesOnTheNewGeneration_NeverAMixture()
+    private const string Request = "Federation:Timeouts:Request";
+
+    private const string MaxResponseBytes = "Federation:Limits:MaxResponseBytes";
+
+    private static readonly Dictionary<string, string?> Slow = new(StringComparer.OrdinalIgnoreCase)
     {
-        var provider = new ShiftingSettings([First, Second], trigger: "Federation:Middle:Value", once: true);
+        [Request] = "00:01:00",
+        [MaxResponseBytes] = "1048576",
+    };
+
+    private static readonly Dictionary<string, string?> Large = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [Request] = "00:00:30",
+        [MaxResponseBytes] = "104857600",
+    };
+
+    /// <summary>A single change under the walk settles on the new generation, whether or not the provider raises a reload.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AChangeDuringTheWalk_SettlesOnTheNewGeneration_NeverAMixture(bool raiseReload)
+    {
+        var provider = new ShiftingSettings([First, Second], trigger: "Federation:Middle:Value", once: true, raiseReload: raiseReload);
 
         FederationPolicy policy = Capture(provider);
 
         provider.Shifts.ShouldBe(1, "the walk crossed the change");
         policy.Settings.OrderBy(s => s.Key, StringComparer.Ordinal).ShouldBe(
             [KeyValuePair.Create("Alpha:Value", (string?)"a2"), KeyValuePair.Create("Middle:Value", (string?)"m2"), KeyValuePair.Create("Omega:Value", (string?)"o2")]);
+    }
+
+    /// <summary>
+    /// Reloads that alternate two generations field by field can make two whole walks equal while each holds a combination
+    /// that never existed (here a 60 s request deadline with a 100 MiB response limit). The provider raises its reload
+    /// token as <see cref="ConfigurationProvider"/> does on a reload, so the capture never takes that combination: it
+    /// settles on one real generation or fails.
+    /// </summary>
+    [Fact]
+    public void FieldByFieldReloads_NeverCaptureACombinationThatNeverExisted()
+    {
+        var provider = new AlternatingSettings([Slow, Large], [Request, MaxResponseBytes]);
+
+        FederationPolicy policy = Capture(provider);
+
+        provider.Reloads.ShouldBeGreaterThan(0);
+        Dictionary<string, string?> captured = policy.Settings.ToDictionary(s => $"Federation:{s.Key}", s => s.Value, StringComparer.OrdinalIgnoreCase);
+        bool real = Same(captured, Slow) || Same(captured, Large);
+        (real || policy.Failures.SequenceEqual([Unsettled])).ShouldBeTrue(
+            $"the capture must be one real generation or fail; it took Request={captured.GetValueOrDefault(Request)}, MaxResponseBytes={captured.GetValueOrDefault(MaxResponseBytes)}");
+
+        static bool Same(Dictionary<string, string?> captured, Dictionary<string, string?> generation) =>
+            captured.Count == generation.Count && generation.All(g => captured.TryGetValue(g.Key, out string? value) && value == g.Value);
     }
 
     [Fact]
@@ -218,7 +260,7 @@ public sealed class FederationPolicyCaptureTests
         }
     }
 
-    private static FederationPolicy Capture(ShiftingSettings provider) =>
+    private static FederationPolicy Capture(IConfigurationSource provider) =>
         FederationPolicy.Capture(new ConfigurationBuilder().Add(provider).Build(), [], readTransport: () => null);
 
     /// <summary>
@@ -226,9 +268,10 @@ public sealed class FederationPolicyCaptureTests
     /// data under a walk in progress, as a provider does before it signals a reload.
     /// </summary>
     private sealed class ShiftingSettings(
-        IReadOnlyList<Dictionary<string, string?>> generations, string trigger, bool once, bool armed = true) : IConfigurationSource
+        IReadOnlyList<Dictionary<string, string?>> generations, string trigger, bool once, bool armed = true, bool raiseReload = false)
+        : IConfigurationSource
     {
-        private readonly Provider _provider = new(generations, trigger, once, armed);
+        private readonly Provider _provider = new(generations, trigger, once, armed, raiseReload);
 
         public int Shifts => _provider.Shifts;
 
@@ -236,7 +279,8 @@ public sealed class FederationPolicyCaptureTests
 
         public void Arm() => _provider.Armed = true;
 
-        private sealed class Provider(IReadOnlyList<Dictionary<string, string?>> generations, string trigger, bool once, bool armed)
+        private sealed class Provider(
+            IReadOnlyList<Dictionary<string, string?>> generations, string trigger, bool once, bool armed, bool raiseReload)
             : ConfigurationProvider
         {
             private int _generation;
@@ -255,6 +299,48 @@ public sealed class FederationPolicyCaptureTests
                     Shifts++;
                     _generation = (_generation + 1) % generations.Count;
                     Load();
+                    if (raiseReload)
+                    {
+                        OnReload();
+                    }
+                }
+
+                return found;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Two generations that alternate each time one of <c>fields</c> is read, as reloads landing between field reads would:
+    /// the data is swapped, then the reload token is raised, as <see cref="ConfigurationProvider"/> reloads do.
+    /// </summary>
+    private sealed class AlternatingSettings(IReadOnlyList<Dictionary<string, string?>> generations, IReadOnlyCollection<string> fields)
+        : IConfigurationSource
+    {
+        private readonly Provider _provider = new(generations, fields);
+
+        public int Reloads => _provider.Reloads;
+
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => _provider;
+
+        private sealed class Provider(IReadOnlyList<Dictionary<string, string?>> generations, IReadOnlyCollection<string> fields)
+            : ConfigurationProvider
+        {
+            private int _generation;
+
+            public int Reloads { get; private set; }
+
+            public override void Load() => Data = new Dictionary<string, string?>(generations[_generation], StringComparer.OrdinalIgnoreCase);
+
+            public override bool TryGet(string key, out string? value)
+            {
+                bool found = base.TryGet(key, out value);
+                if (fields.Contains(key, StringComparer.OrdinalIgnoreCase))
+                {
+                    _generation = (_generation + 1) % generations.Count;
+                    Load();
+                    Reloads++;
+                    OnReload();
                 }
 
                 return found;

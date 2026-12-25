@@ -279,10 +279,20 @@ internal sealed class WriteSettings
             {
                 string index = position.ToString(CultureInfo.InvariantCulture);
                 pairs.AddRange(ShardRegistry.ValidateWriteAuth(shards[position], index));
-                if (readTransport is not null && ShardId.TryParse(shards[position].Id, out ShardId? id)
-                    && readTransport.TryGetById(id, out ShardDescriptor? read))
+                if (readTransport is null)
+                {
+                    continue;
+                }
+
+                // A shard the transport does not know by id could not be compared with the identity the transport reads it
+                // as, so it fails rather than being skipped. The id is never echoed.
+                if (ShardId.TryParse(shards[position].Id, out ShardId? id) && readTransport.TryGetById(id, out ShardDescriptor? read))
                 {
                     pairs.AddRange(ShardRegistry.ValidateWriteAuth(shards[position], index, read.Auth));
+                }
+                else
+                {
+                    pairs.Add($"{ShardsPath}:{index}:{nameof(ShardOptions.Id)}: must name a shard the read transport was built with.");
                 }
             }
 

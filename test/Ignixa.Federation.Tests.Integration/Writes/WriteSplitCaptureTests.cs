@@ -76,6 +76,31 @@ public sealed class WriteSplitCaptureTests
         failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe("Federation:Shards:0:WriteAuth: must name a different principal from Auth.");
     }
 
+    /// <summary>
+    /// As above, but the reload also renames shard 0, so the policy copy's shard is not in the transport by id and its
+    /// credential cannot be compared with the transport's: a configured shard the transport was not built with fails
+    /// startup, path-only, before the transport can contact that owner as the write identity.
+    /// </summary>
+    [Fact]
+    public async Task AReloadThatRenamesAShardAndHidesItsReadIdentity_FailsStartup_AgainstTheReadTransport()
+    {
+        await using var rig = new CatalogBackendRig();
+        var overlay = new ReloadableSettings([KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)"federation-writer-0")]);
+
+        Exception failure = await rig.StartFailureAsync(
+            setup => setup.Settings["Federation:Writes:Enabled"] = "true",
+            overlay,
+            () => overlay.Replace(
+            [
+                KeyValuePair.Create("Federation:Shards:0:Id", (string?)"renamed-owner"),
+                KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)"other-reader"),
+            ]));
+
+        string message = failure.ShouldBeOfType<OptionsValidationException>().Message;
+        message.ShouldBe("Federation:Shards:0:Id: must name a shard the read transport was built with.");
+        message.ShouldNotContain("renamed-owner");
+    }
+
     [Fact]
     public async Task WithoutAReload_DistinctReadAndWriteIdentities_Start()
     {

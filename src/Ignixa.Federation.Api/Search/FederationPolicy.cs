@@ -4,6 +4,7 @@ using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 
 namespace Ignixa.Federation.Api.Search;
 
@@ -14,18 +15,22 @@ namespace Ignixa.Federation.Api.Search;
 /// </summary>
 /// <remarks>
 /// The copy is taken when it is first resolved, after the builder's own checks (such as the Redis continuation section).
-/// It is one generation of the section, including the section's own value: a provider can swap its data in the middle of
-/// a walk before it signals the reload, so the section is read in full until two consecutive reads agree (at most
-/// <see cref="SettleAttempts"/> comparisons; otherwise startup fails; with writes off in both, ignoring the write-only
-/// settings), and every check, including the section's own shape,
-/// is derived from that copy without reading live configuration again. Startup validates it, and the search state builds every publication from it, so a configuration reload between the two
+/// <see cref="IConfiguration"/> has no atomic snapshot, so a copy (the section, including its own value) is accepted only
+/// when two consecutive full reads are equal (with writes off in both, ignoring the write-only settings) and no reload was
+/// signalled from before the first read until after the second; otherwise it is read again, at most
+/// <see cref="SettleAttempts"/> times, and then startup fails. That detects a reload signalled during the capture. It does
+/// not detect a provider that changes its data repeatedly without signalling, in step with both reads (or one whose change
+/// lands between swapping its data and signalling): equality is the only guard there. The security rules do not depend
+/// on the copy being one generation (see below). Every check, including the section's own shape, is derived from the
+/// accepted copy without reading live configuration again. Startup validates it, and the search state builds every publication from it, so a configuration reload between the two
 /// cannot make them disagree. The write switch and grants and every write credential check (vNext V1,
 /// <see cref="WriteSettings"/>) are read from the same copy. With writes off, the write-only settings are removed before its
 /// shape check and binding, as v1 ignored them: <c>Writes</c> is dropped, and each shard's <c>WriteAuth</c> becomes unset
 /// while its row stays present, so no write-only shape can affect the read path and a row that held only <c>WriteAuth</c>
-/// is reported as v1 reports a row with no settings it knows. The write roles are compared with the read grants read
-/// admission actually registered (<see cref="SearchHostSettings"/>, captured when the host was built), not with this later
-/// copy, so a reload between the two captures cannot let a role read and write. Each write credential is checked here
+/// is reported as v1 reports a row with no settings it knows. The separation rules are checked against the values each
+/// path actually uses, never against two parts of this copy, so they hold even if the copy mixed generations: the write
+/// roles (from this copy, as write admission uses them) against the read grants read admission actually registered
+/// (<see cref="SearchHostSettings"/>, captured when the host was built), so no role can read and write. Each write credential is checked here
 /// against the copy's <c>Auth</c> and, when a read transport is registered (catalog mode), against the <c>Auth</c> that
 /// transport was built with, so the transport never sends a request, not even an admission probe, as a write identity.
 /// The authoritative check is against the read credential of every view before it is installed
@@ -117,28 +122,30 @@ internal sealed partial class FederationPolicy
     }
 
     /// <summary>
-    /// Reads the whole section until two consecutive reads are the same effective configuration, comparing at most
-    /// <see cref="SettleAttempts"/> pairs. The reload token alone cannot detect a change under a walk: a provider swaps its
-    /// data before raising it. When the write switch reads off in both reads, they are compared as a read-only host sees
-    /// them (<see cref="ReadOnlyProjection"/>), so a change only to settings it ignores cannot stop it starting; a change to
-    /// the switch itself is always a change. The copy returned is the read itself, not the projection.
+    /// Reads the whole section twice per attempt, at most <see cref="SettleAttempts"/> attempts, and accepts the second
+    /// read only when the two are the same effective configuration and the configuration's reload token, taken before the
+    /// first read, has not fired by the end of the second. Equality alone is not enough: reloads that alternate between
+    /// field reads can make two walks equal while each holds a combination that never existed. When the write switch reads
+    /// off in both reads, they are compared as a read-only host sees them (<see cref="ReadOnlyProjection"/>), so a change
+    /// only to settings it ignores is no change; a change to the switch itself always is. The copy returned is the read
+    /// itself, not the projection.
     /// </summary>
-    /// <returns>The settled copy, or <see langword="null"/> when the section kept changing.</returns>
+    /// <returns>The accepted copy, or <see langword="null"/> when no attempt was accepted.</returns>
     private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration)
     {
-        (string? SectionValue, KeyValuePair<string, string?>[] Settings) previous = PrimarySearchState.Snapshot(configuration);
         for (int attempt = 0; attempt < SettleAttempts; attempt++)
         {
-            (string? SectionValue, KeyValuePair<string, string?>[] Settings) current = PrimarySearchState.Snapshot(configuration);
-            bool readOnly = WritesReadOff(previous.Settings) && WritesReadOff(current.Settings);
-            if (string.Equals(previous.SectionValue, current.SectionValue, StringComparison.Ordinal)
-                && (readOnly ? ReadOnlyProjection(previous.Settings) : previous.Settings).AsSpan()
-                    .SequenceEqual(readOnly ? ReadOnlyProjection(current.Settings) : current.Settings, SettingComparer.Instance))
+            IChangeToken reload = configuration.GetReloadToken();
+            (string? SectionValue, KeyValuePair<string, string?>[] Settings) first = PrimarySearchState.Snapshot(configuration);
+            (string? SectionValue, KeyValuePair<string, string?>[] Settings) second = PrimarySearchState.Snapshot(configuration);
+            bool readOnly = WritesReadOff(first.Settings) && WritesReadOff(second.Settings);
+            bool equal = string.Equals(first.SectionValue, second.SectionValue, StringComparison.Ordinal)
+                && (readOnly ? ReadOnlyProjection(first.Settings) : first.Settings).AsSpan()
+                    .SequenceEqual(readOnly ? ReadOnlyProjection(second.Settings) : second.Settings, SettingComparer.Instance);
+            if (equal && !reload.HasChanged)
             {
-                return current;
+                return second;
             }
-
-            previous = current;
         }
 
         return null;
