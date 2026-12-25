@@ -15,6 +15,7 @@ public sealed class DispatchStateTests
     private static readonly QualifiedIdentity Z = Patient("z");
     private static readonly string Fingerprint = new('a', 64);
     private static readonly string LedgerKey = new('b', 64);
+    private static readonly string ConsumptionHash = new('d', 64);
     private static readonly DispatchScope Scope = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
     private static readonly DateTimeOffset Deadline = DateTimeOffset.UnixEpoch.AddHours(1);
     private static readonly TimeSpan Skew = TimeSpan.FromSeconds(10);
@@ -33,13 +34,13 @@ public sealed class DispatchStateTests
     [Fact]
     public void Resolution_CannotMixEvidenceFromDifferentDispatches()
     {
-        DispatchState unknown = Dispatch(X).RecordUnknown(After, Skew);
+        (DispatchState unknown, ConsumedCapability consumed) = LateDispatch();
         DispatchScope other = OtherScope(3);
         Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Scope), Success(other)));
         Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
-            new LateAppliedProof(Consumed(Scope), Finished(other), Success(Scope))));
+            new LateAppliedProof(unknown, consumed, Finished(other), Success(Scope))));
         Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
-            new LateAppliedProof(Consumed(Scope), Finished(Scope), Success(other))));
+            new LateAppliedProof(unknown, consumed, Finished(Scope), Success(other))));
         unknown.Blocks([X]).ShouldBeTrue();
     }
 
@@ -75,6 +76,7 @@ public sealed class DispatchStateTests
         unknown.Transition.ShouldBe(EvidenceTransitions.Unknown);
         unknown.Binding.ShouldBeSameAs(dispatched.Binding);
         unknown.Scope.ShouldBe(Scope);
+        unknown.PermitCommitment.ShouldBe(dispatched.PermitCommitment);
         unknown.Blocks([X]).ShouldBeTrue();
         Should.Throw<InvalidOperationException>(() => unknown.Authorize(new(unknown, OtherScope(2), Fingerprint), Deadline));
         Should.Throw<InvalidOperationException>(() => unknown.RecordUnknown(After, Skew));
@@ -95,15 +97,67 @@ public sealed class DispatchStateTests
     }
 
     [Fact]
-    public void LateApplied_OnlyOriginalFinishedConsumedCertifiedSuccessAndFirstResolutionWins()
+    public void LateApplied_DurableRecordsAloneCannotReleaseTheBarrier()
     {
         DispatchState unknown = Dispatch(X).RecordUnknown(After, Skew);
-        var proof = new LateAppliedProof(Consumed(Scope), Finished(Scope), Success(Scope));
-        Should.Throw<ArgumentNullException>(() => new LateAppliedProof(null!, Finished(Scope), Success(Scope)));
+        Should.Throw<ArgumentException>(() => new ConsumedCapability(unknown.Scope!, ConsumptionHash, []));
+        var reconstructed = new ConsumedCapability(unknown.Scope!, ConsumptionHash,
+            Convert.FromHexString(unknown.PermitCommitment!));
+        Should.Throw<InvalidOperationException>(() =>
+            new LateAppliedProof(unknown, reconstructed, Finished(Scope), Success(Scope)));
+        unknown.Blocks([X]).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void LateApplied_AnotherIssuanceForIdenticalIdsCannotStandInForTheHolder()
+    {
+        (DispatchState original, ConsumedCapability holder) = LateDispatch();
+        (DispatchState another, ConsumedCapability different) = LateDispatch();
+        original.PermitCommitment.ShouldNotBe(another.PermitCommitment);
+        Should.Throw<InvalidOperationException>(() =>
+            new LateAppliedProof(original, different, Finished(Scope), Success(Scope)));
+        var otherProof = new LateAppliedProof(another, different, Finished(Scope), Success(Scope));
+        Should.Throw<InvalidOperationException>(() => original.ResolveLateApplied(otherProof));
+        original.Blocks([X]).ShouldBeTrue();
+        original.ResolveLateApplied(new LateAppliedProof(original, holder, Finished(Scope), Success(Scope)))
+            .Transition.ShouldBe(EvidenceTransitions.Resolved);
+    }
+
+    [Fact]
+    public void Consumption_CannotIssueASecondWitness()
+    {
+        DispatchState claimed = Claim(X);
+        var authorization = new ClaimAuthorization(claimed, Scope, Fingerprint);
+        DispatchState dispatched = claimed.Authorize(authorization, Deadline);
+        authorization.Permit.Consume(ConsumptionHash).Matches(dispatched.PermitCommitment!).ShouldBeTrue();
+        Should.Throw<InvalidOperationException>(() => authorization.Permit.Consume(ConsumptionHash));
+    }
+
+    [Fact]
+    public void PermitCommitment_MatchesCanonicalV1VectorOnlyForTheExactScope()
+    {
+        var scope = new DispatchScope(
+            Guid.Parse("00010203-0405-0607-0809-0a0b0c0d0e0f"),
+            Guid.Parse("10111213-1415-1617-1819-1a1b1c1d1e1f"),
+            Guid.Parse("20212223-2425-2627-2829-2a2b2c2d2e2f"),
+            Guid.Parse("30313233-3435-3637-3839-3a3b3c3d3e3f"));
+        byte[] nonce = Enumerable.Range(64, 32).Select(i => (byte)i).ToArray();
+        const string Expected = "df3faadaa58235e90c90a0aec5ba21b0533e7188f55cbb6a434d5fbca1268380";
+        new ConsumedCapability(scope, ConsumptionHash, nonce).Matches(Expected).ShouldBeTrue();
+        var other = new DispatchScope(scope.ActivationId, scope.AdmissionId, scope.DispatchId, scope.PermitId);
+        new ConsumedCapability(other, ConsumptionHash, nonce).Matches(Expected).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void LateApplied_OnlyOriginalFinishedConsumedCertifiedSuccessAndFirstResolutionWins()
+    {
+        (DispatchState unknown, ConsumedCapability consumed) = LateDispatch();
+        var proof = new LateAppliedProof(unknown, consumed, Finished(Scope), Success(Scope));
+        Should.Throw<ArgumentNullException>(() => new LateAppliedProof(unknown, null!, Finished(Scope), Success(Scope)));
         Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
-            new LateAppliedProof(Consumed(Scope), Success(Scope), Success(Scope))));
+            new LateAppliedProof(unknown, consumed, Success(Scope), Success(Scope))));
         Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
-            new LateAppliedProof(Consumed(Scope), Finished(Scope), new(Scope, DispatchFact.OtherOutcome, Fingerprint))));
+            new LateAppliedProof(unknown, consumed, Finished(Scope), new(Scope, DispatchFact.OtherOutcome, Fingerprint))));
         DispatchState resolved = unknown.ResolveLateApplied(proof);
         resolved.Transition.ShouldBe(EvidenceTransitions.Resolved);
         resolved.Blocks([X]).ShouldBeFalse();
@@ -118,9 +172,11 @@ public sealed class DispatchStateTests
     [InlineData(3)]
     public void LateApplied_RejectsAnyScopeMismatch(int changed)
     {
-        DispatchState unknown = Dispatch(X).RecordUnknown(After, Skew);
-        var proof = new LateAppliedProof(Consumed(OtherScope(changed)), Finished(Scope), Success(Scope));
-        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(proof));
+        (DispatchState unknown, ConsumedCapability holder) = LateDispatch();
+        DispatchScope other = OtherScope(changed);
+        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
+            new LateAppliedProof(unknown, holder, Finished(other), Success(other))));
+        unknown.Blocks([X]).ShouldBeTrue();
     }
 
     [Theory]
@@ -153,7 +209,14 @@ public sealed class DispatchStateTests
 
     private static DispatchFenceProof Fence(DispatchScope scope) => new(scope, [LedgerKey], Fingerprint);
 
-    private static ConsumedCapability Consumed(DispatchScope scope) => new(scope, new string('d', 64));
+    private static (DispatchState Unknown, ConsumedCapability Consumed) LateDispatch()
+    {
+        DispatchState claimed = Claim(X);
+        var authorization = new ClaimAuthorization(claimed, Scope, Fingerprint);
+        DispatchState dispatched = claimed.Authorize(authorization, Deadline);
+        ConsumedCapability consumed = authorization.Permit.Consume(ConsumptionHash);
+        return (dispatched.RecordUnknown(After, Skew), consumed);
+    }
 
     private static DispatchEvidence Finished(DispatchScope scope) => new(scope, DispatchFact.Finished, LedgerKey);
 

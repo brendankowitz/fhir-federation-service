@@ -97,7 +97,10 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// assigned, and the exact identity and original reservation owner on reservation and later transitions.
     /// For every ledger record it derives the nonempty <c>fingerprint</c>, <c>callerScopeHash</c> and
     /// <c>interactionKind</c>, plus the provider's fresh admission ID, fixed IDs and mappings for <c>Claimed</c>
-    /// or the exact <see cref="DispatchScope"/> and sealed UTC <c>sendDeadline</c> for <c>Dispatched</c>.
+    /// or the exact <see cref="DispatchScope"/>, <c>permitCommitment</c> and sealed UTC <c>sendDeadline</c>
+    /// for <c>Dispatched</c>. At issuance generate a fresh cryptographically random 32-byte holder nonce.
+    /// Persist only its scope-bound <see cref="DispatchState.PermitCommitment"/>. The nonce stays in the live
+    /// holder's memory; never log, transmit or include it in ledger, evidence or any other durable state.
     /// Admission, authorization and outcome each use separate attempts and seals. Only the original live
     /// authorization execution may consume the one-use capability after successful commit and seal.
     /// The unit fills every omitted derived fact by rebuilding the record, rerunning validation
@@ -121,9 +124,12 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// Treat outcome references only as locators. Authenticate the records and match the locked original scope,
     /// binding and whole operation. For fence-backed Resolved call <see cref="IDispatchFence.VerifyAsync"/>;
     /// until a fence implementation exists this path fails closed, as does declaring holder loss. For late Applied
-    /// verify the live execution's consumed capability and durable consumption, dispatch-finished and certified
-    /// success records independently. Until that guarantee exists this exception also fails closed. Neither
-    /// stored IDs nor a recovery actor with copies of the records can stand in for the original live holder.
+    /// independently authenticate durable consumption, conclusive dispatch finish and certified final success.
+    /// Under F+K recompute the commitment from the exact original scope and consumed capability's private
+    /// nonce and compare in fixed time with the original sealed Dispatched value on the locked read. Missing
+    /// or mismatched commitment or nonce refuses late Applied. Loss of the live holder permanently loses this
+    /// exception: recovery has only the commitment and requires fence plus drain. Until these guarantees
+    /// exist the exception fails closed.
     /// </para>
     /// <para>
     /// An <c>operatorAttestation</c> is attributable proof for <c>Resolved</c> only once A3 defines the

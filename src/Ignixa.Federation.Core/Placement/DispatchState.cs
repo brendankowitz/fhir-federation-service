@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
 
 namespace Ignixa.Federation.Core.Placement;
@@ -39,7 +40,8 @@ public sealed class AdmissionBinding
 
 /// <summary>
 /// Unit-local authorization for one locked read. Issue only after fencing any previous claimant under L,
-/// checking barriers under identity K and reauthorizing the original binding. Discard when locks are released.
+/// checking barriers under identity K and reauthorizing the original binding. Discard when locks are released;
+/// only the original execution retains the in-memory permit secret, inert until confirmed commit and seal.
 /// </summary>
 public sealed class ClaimAuthorization
 {
@@ -48,27 +50,81 @@ public sealed class ClaimAuthorization
         Claim = claim ?? throw new ArgumentNullException(nameof(claim));
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         Fingerprint = EvidenceGuard.EvenLowerHex(fingerprint, nameof(fingerprint));
+        Permit = new PermitSecret(scope);
     }
 
     internal DispatchState Claim { get; }
     internal DispatchScope Scope { get; }
     internal string Fingerprint { get; }
+    internal PermitSecret Permit { get; }
+}
+
+/// <summary>Holder-only nonce for one issuance. Never serialize, log or send it to a backend.</summary>
+internal sealed class PermitSecret
+{
+    internal const int NonceSize = 32;
+    private readonly DispatchScope _scope;
+    private byte[]? _nonce;
+
+    internal PermitSecret(DispatchScope scope)
+    {
+        _scope = scope;
+        _nonce = RandomNumberGenerator.GetBytes(NonceSize);
+        Commitment = Convert.ToHexStringLower(Compute(scope, _nonce));
+    }
+
+    internal string Commitment { get; }
+
+    /// <summary>Transfer the secret once, only after verifying irreversible consumption of this sealed permit.</summary>
+    internal ConsumedCapability Consume(string consumptionHash)
+    {
+        byte[] nonce = Interlocked.Exchange(ref _nonce, null)
+            ?? throw new InvalidOperationException("Permit already consumed.");
+        return new ConsumedCapability(_scope, consumptionHash, nonce);
+    }
+
+    internal static byte[] Compute(DispatchScope scope, byte[] nonce)
+    {
+        byte[] frame = PlacementFraming.Frame(
+            "Ignixa.Federation/permitCommitment/v1"u8.ToArray(),
+            scope.ActivationId.ToByteArray(bigEndian: true),
+            scope.AdmissionId.ToByteArray(bigEndian: true),
+            scope.PermitId.ToByteArray(bigEndian: true),
+            scope.DispatchId.ToByteArray(bigEndian: true),
+            nonce);
+        try
+        {
+            return SHA256.HashData(frame);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(frame);
+        }
+    }
 }
 
 /// <summary>
 /// Non-transferable witness retained only by the original live execution after irreversible consumption.
-/// Never reconstruct it from the durable record, even for a matching dispatch. It cannot send.
+/// It cannot send. Neither the consumption record nor the sealed commitment contains the private nonce.
+/// Losing it permanently closes the holder-only path; recovery needs a fence and drain.
 /// </summary>
 public sealed class ConsumedCapability
 {
-    internal ConsumedCapability(DispatchScope scope, string consumptionHash)
+    private readonly byte[] _nonce;
+
+    internal ConsumedCapability(DispatchScope scope, string consumptionHash, byte[] nonce)
     {
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         ConsumptionHash = EvidenceGuard.Sha256Hex(consumptionHash, nameof(consumptionHash));
+        _nonce = nonce is { Length: PermitSecret.NonceSize } ? nonce
+            : throw new ArgumentException("Expected the holder's 32-byte nonce.", nameof(nonce));
     }
 
     internal DispatchScope Scope { get; }
     internal string ConsumptionHash { get; }
+
+    internal bool Matches(string commitment) =>
+        CryptographicOperations.FixedTimeEquals(PermitSecret.Compute(Scope, _nonce), Convert.FromHexString(commitment));
 }
 
 internal enum DispatchFact
@@ -96,13 +152,20 @@ public sealed class DispatchEvidence
 /// <summary>Unit-owned evidence for the original live holder only, never accepted from the caller or recovery.</summary>
 public sealed class LateAppliedProof
 {
-    internal LateAppliedProof(ConsumedCapability consumed, DispatchEvidence finished, DispatchEvidence success)
+    internal LateAppliedProof(DispatchState locked, ConsumedCapability consumed, DispatchEvidence finished, DispatchEvidence success)
     {
+        Locked = locked ?? throw new ArgumentNullException(nameof(locked));
         Consumed = consumed ?? throw new ArgumentNullException(nameof(consumed));
         Finished = finished ?? throw new ArgumentNullException(nameof(finished));
         Success = success ?? throw new ArgumentNullException(nameof(success));
+        if (locked.Transition != EvidenceTransitions.Unknown || locked.Scope != consumed.Scope
+            || locked.PermitCommitment is not { } commitment || !consumed.Matches(commitment))
+        {
+            throw new InvalidOperationException("Missing or mismatched live holder proof.");
+        }
     }
 
+    internal DispatchState Locked { get; }
     internal ConsumedCapability Consumed { get; }
     internal DispatchEvidence Finished { get; }
     internal DispatchEvidence Success { get; }
@@ -134,6 +197,7 @@ public sealed class DispatchState
         Transition = transition;
         Scope = prior.Scope;
         SendDeadline = prior.SendDeadline;
+        PermitCommitment = prior.PermitCommitment;
     }
 
     /// <summary>Gets the original immutable admission.</summary>
@@ -147,6 +211,12 @@ public sealed class DispatchState
 
     /// <summary>Gets the sealed UTC deadline after authorization, never proof of revocation.</summary>
     public DateTimeOffset? SendDeadline { get; private init; }
+
+    /// <summary>
+    /// Gets the sealed Dispatched <c>permitCommitment</c>, retained through Unknown and recovery, never the nonce.
+    /// Lowercase SHA-256 of the framed v1 domain, four original network-order scope GUIDs and holder nonce.
+    /// </summary>
+    public string? PermitCommitment { get; private init; }
 
     /// <summary>
     /// Proposes the only Claimed → Dispatched transition. For an abandoned claim exclusively fence the prior
@@ -166,6 +236,7 @@ public sealed class DispatchState
         {
             Scope = authorization.Scope,
             SendDeadline = sendDeadline.ToUniversalTime(),
+            PermitCommitment = authorization.Permit.Commitment,
         };
     }
 
@@ -203,12 +274,13 @@ public sealed class DispatchState
 
     /// <summary>
     /// Allows only the original live holder's certified final Applied outcome as operation-specific fence
-    /// and drain. A competing resolution wins; other late results are evidence for the operator path only.
+    /// and drain. The unit must verify the holder nonce against the sealed commitment on this exact locked
+    /// read before constructing the proof. A competing resolution wins; durable records alone never suffice.
     /// </summary>
     public DispatchState ResolveLateApplied(LateAppliedProof proof)
     {
         ArgumentNullException.ThrowIfNull(proof);
-        if (Transition != EvidenceTransitions.Unknown || proof.Consumed.Scope != Scope
+        if (Transition != EvidenceTransitions.Unknown || proof.Locked != this
             || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
             || proof.Success.Scope != Scope || proof.Success.Fact != DispatchFact.FinalApplied)
         {
