@@ -162,7 +162,8 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     //   Options object (also the Federation section): unset or named children; never a non-empty value, never indexes,
     //   and "" only alongside named children (a provider such as the command line can report "" for a parent key; alone,
     //   "" is an empty array or string that binds nothing).
-    //   Collection: unset, "" (an empty array) or indexed children; never a non-empty value, never named children.
+    //   Collection: unset, "" (an empty array) or indexed children; never a non-empty value, never named children (which
+    //   are reported at the collection's path, without the key).
     //   Collection element: as its kind, except that it must be present (null and {} are refused).
     // FederationOptions has no dictionary. Unknown named children are ignored, as the binder ignores them.
     private static void CheckScalarShapes(IEnumerable<IConfigurationSection> sections, Type type, List<string> failures)
@@ -211,17 +212,17 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
                 return;
             }
 
+            // A named key is reported at the collection, never by name: the key itself is not a setting the binder knows.
+            if (children.Any(child => !IsIndex(child)))
+            {
+                failures.Add(Invalid(section.Path));
+                return;
+            }
+
             Type item = enumerable.GetGenericArguments()[0];
             foreach (IConfigurationSection child in children)
             {
-                if (IsIndex(child))
-                {
-                    CheckShape(child, item, element: true, failures);
-                }
-                else
-                {
-                    failures.Add(Invalid(child.Path));
-                }
+                CheckShape(child, item, element: true, failures);
             }
 
             return;

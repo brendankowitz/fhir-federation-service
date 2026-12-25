@@ -229,14 +229,14 @@ internal sealed class PrimarySearch
         if (validation.Failed)
         {
             throw new InvalidOperationException(
-                "The Federation options are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, validation.Failures));
+                "The Federation options are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, ConfiguredPaths(services, validation.Failures)));
         }
 
         // The view was certified against one registry; the configured shards must describe exactly that registry.
         if (!ShardRegistry.TryCreate(options.Shards, profiles, out ShardRegistry? configured, out IReadOnlyList<string> errors))
         {
             throw new InvalidOperationException(
-                "The Federation shards are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));
+                "The Federation shards are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, ConfiguredPaths(services, errors)));
         }
 
         if (!string.Equals(configured.Version, capabilities.Registry.Version, StringComparison.Ordinal))
@@ -259,6 +259,10 @@ internal sealed class PrimarySearch
             services.GetRequiredService<TimeProvider>(),
             services.GetRequiredService<IOptions<KestrelServerOptions>>().Value.Limits.MaxRequestLineSize);
     }
+
+    // The options were bound from the host's one policy copy, so its positions map back to the configured keys.
+    private static IEnumerable<string> ConfiguredPaths(IServiceProvider services, IEnumerable<string> failures) =>
+        services.GetService<FederationPolicy>() is { } policy ? FederationPolicy.ConfiguredPaths(failures, policy.Settings) : failures;
 
     /// <summary>Serves one search request.</summary>
     /// <param name="http">The request.</param>

@@ -356,8 +356,7 @@ public sealed class CatalogBackendHostTests
             string[] values = ["null", "\"\"", scalar, "{ }", "[ ]", obj, array];
             for (int i = 0; i < values.Length; i++)
             {
-                // A rejected key under a collection is reported at that key.
-                string reported = kind == "collection" && names[i] == "object" ? path + ":A" : path;
+                string reported = path;
                 string? failure = expected[i] == 'A' ? null : reported.Length == 0 ? "Federation" : "Federation:" + reported;
                 data.Add(kind, names[i], path, Nest(path, values[i]), failure);
             }
@@ -401,6 +400,75 @@ public sealed class CatalogBackendHostTests
         }
 
         return $$"""{ "Federation": {{json}} }""";
+    }
+
+    [Theory]
+    [InlineData(new[] { "5", "Observation" }, "Federation:ChainResolution:Passthrough:5: must have the form")]
+    [InlineData(new[] { "3", "Observation.subject:Patient", "7", "Observation.subject:Patient" }, "Federation:ChainResolution:Passthrough:7: repeats")]
+    [InlineData(new[] { "10", "Observation.subject:Patient", "2", "bad" }, "Federation:ChainResolution:Passthrough:2: must have the form")]
+    public async Task ConfiguredColdHost_WithSparseCollectionIndexes_ReportsTheConfiguredIndex(string[] entries, string expected)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        var setup = new SearchHostSetup();
+        for (int i = 0; i < entries.Length; i += 2)
+        {
+            setup.Settings[$"Federation:ChainResolution:Passthrough:{entries[i]}"] = entries[i + 1];
+        }
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+
+        failure.ToString().ShouldContain(expected);
+        failure.ToString().ShouldNotContain("Passthrough:0:");
+        failure.ToString().ShouldNotContain("Passthrough:1:");
+    }
+
+    [Theory]
+    [InlineData("Federation:Shards:5:Id", "z9z9", "Federation:Shards:5:", "Federation:Shards:2:")]
+    [InlineData("Federation:Shards:0:LinkBaseAliases:4", "not a url", "Federation:Shards:0:LinkBaseAliases:4:", "Federation:Shards:0:LinkBaseAliases:0:")]
+    public async Task SeededHost_WithASparseShardIndex_ReportsTheConfiguredIndex(string key, string value, string expected, string compacted)
+    {
+        var setup = new SearchHostSetup();
+        setup.Settings[key] = value;
+        WebApplicationBuilder builder = CreateSeededBuilder(setup, services => services.AddSingleton(setup.Capabilities!));
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(async () =>
+        {
+            host.UseRouting();
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        });
+
+        failure.ToString().ShouldContain(expected);
+        failure.ToString().ShouldNotContain(compacted);
+        failure.ToString().ShouldNotContain(value);
+    }
+
+    [Fact]
+    public async Task ConfiguredColdHost_WithANamedKeyUnderACollection_ReportsTheCollectionNotTheKey()
+    {
+        var setup = new SearchHostSetup();
+        setup.Settings["Federation:ChainResolution:Passthrough:PrivateKeyName73"] = "Observation.subject:Patient";
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+
+        failure.ToString().ShouldContain("Federation:ChainResolution:Passthrough: is not a valid value.");
+        failure.ToString().ShouldNotContain("PrivateKeyName73");
     }
 
     [Fact]

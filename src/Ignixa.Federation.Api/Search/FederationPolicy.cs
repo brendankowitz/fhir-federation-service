@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using Ignixa.Federation.Core.Configuration;
 using Microsoft.Extensions.Options;
 
@@ -15,7 +17,7 @@ namespace Ignixa.Federation.Api.Search;
 /// before any seed factory, capability view, admission or shard call. Each failure names its configuration path and never
 /// a configured value.
 /// </remarks>
-internal sealed class FederationPolicy
+internal sealed partial class FederationPolicy
 {
     private FederationPolicy(KeyValuePair<string, string?>[] settings, IReadOnlyList<string> failures)
     {
@@ -57,8 +59,53 @@ internal sealed class FederationPolicy
             return new FederationPolicy(settings, malformed.Message.Split(Environment.NewLine));
         }
 
-        return new FederationPolicy(settings, [.. FederationOptionsValidator.ValidatePolicy(options)]);
+        return new FederationPolicy(settings, ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings));
     }
+
+    /// <summary>
+    /// Maps every <c>Federation</c> path in <paramref name="failures"/> to the configured keys. Validators name a collection
+    /// entry by its position in the bound list, which compacts sparse configured indexes (<c>Passthrough:5</c> alone binds
+    /// as element 0); each position becomes the configured numeric key at that position, in the binder's order. The shape
+    /// check has already refused any non-numeric key under a collection, so no other key can be echoed.
+    /// </summary>
+    /// <param name="failures">Failures from validating options bound from <paramref name="settings"/>.</param>
+    /// <param name="settings">The settings the options were bound from, relative to the section.</param>
+    /// <returns>The failures, naming configured paths.</returns>
+    internal static string[] ConfiguredPaths(IEnumerable<string> failures, IEnumerable<KeyValuePair<string, string?>> settings)
+    {
+        using var snapshot = new ConfigurationManager();
+        snapshot.AddInMemoryCollection(settings);
+        return [.. failures.Select(failure => FederationPath().Replace(failure, match => ConfiguredPath(match.Value, snapshot)))];
+    }
+
+    private static string ConfiguredPath(string path, IConfiguration snapshot)
+    {
+        string[] segments = path.Split(':');
+        IConfiguration node = snapshot;
+        for (int i = 1; i < segments.Length; i++)
+        {
+            if (int.TryParse(segments[i], NumberStyles.None, CultureInfo.InvariantCulture, out int position))
+            {
+                IConfigurationSection[] entries = [.. node.GetChildren()];
+                if (position >= entries.Length)
+                {
+                    return path;
+                }
+
+                node = entries[position];
+                segments[i] = entries[position].Key;
+            }
+            else
+            {
+                node = node.GetSection(segments[i]);
+            }
+        }
+
+        return string.Join(':', segments);
+    }
+
+    [GeneratedRegex(@"\bFederation(?::[A-Za-z0-9_]+)+", RegexOptions.CultureInvariant)]
+    private static partial Regex FederationPath();
 
     /// <summary>Fails exactly as the startup check does when the copy is invalid.</summary>
     /// <exception cref="OptionsValidationException">The copy is invalid.</exception>
