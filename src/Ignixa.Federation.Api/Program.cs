@@ -18,7 +18,7 @@ using Microsoft.Extensions.Options;
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddHealthChecks();
-// Other federation settings are bound when a capability view is prepared, including on cold hosts.
+// Other federation settings are checked when the host starts (FederationPolicy) and bound again when a view is prepared.
 builder.Services.AddOptions<FederationOptions>()
     .Configure(options => options.Version = builder.Configuration[$"{FederationOptions.SectionName}:Version"] ?? options.Version)
     .Validate(options =>
