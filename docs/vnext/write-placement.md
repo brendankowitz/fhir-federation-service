@@ -77,7 +77,7 @@ The host maps each reject reason to one status before any dispatch. The mapping 
 
 A status is published only from sealed committed state. Read results, routing decisions, conflicts and mutations remain private until `CommitAsync` succeeds. A conflict after a mutation call might reflect provisional rows, for example a second reservation by the same unit. After failure publish `409` or `410` only from sealed committed rows; otherwise re-check in a fresh gated transaction or return `503`.
 
-**Catalog.** `IPlacementCatalog` reads snapshots, claims assignments, reserves identities, and moves them from reserved to committed to retired. A claim with expected version `0` asserts absence. A present row always wins, and a positive expected version without a row is unavailable rather than an insert. A reservation owner is deterministic: the SHA-256 of the framed ledger kind and opaque ledger key, never random and never a raw caller key. A reservation is insert-only, even for the same owner. A transition compares the full expected row and keeps the original owner. Under the mutation locks, before that comparison, the provider validates the persisted state itself, not only its counts. It requires exactly one current identity row for the expected identity, well formed (a defined lifecycle state, key, owner and epoch), and exactly one assignment for that row's stored key, also well formed, on a registered shard, whose alias and `placementEpoch` match the row. A missing, ambiguous, malformed or inconsistent row or assignment raises `PlacementUnavailableException` (`503`) before any comparison with the expected row, whether or not it matches, and never yields `Retired` or `Occupied`. Only a trusted row that differs from the expected row yields `Retired` (`410`) or `Occupied` (`409`). The catalog version is a watermark, not a compare-and-swap token.
+**Catalog.** `IPlacementCatalog` reads snapshots, claims assignments, reserves identities, and moves them from reserved to committed to retired. A claim with expected version `0` asserts absence. A present row always wins, and a positive expected version without a row is unavailable rather than an insert. A reservation owner is deterministic: the SHA-256 of the framed ledger kind and the keyed ledger identifier L (see [Identifiers and recovery](#identifiers-and-recovery)), never random and never a raw caller key. A reservation is insert-only, even for the same owner. A transition compares the full expected row and keeps the original owner. Under the mutation locks, before that comparison, the provider validates the persisted state itself, not only its counts. It requires exactly one current identity row for the expected identity, well formed (a defined lifecycle state, key, owner and epoch), and exactly one assignment for that row's stored key, also well formed, on a registered shard, whose alias and `placementEpoch` match the row. A missing, ambiguous, malformed or inconsistent row or assignment raises `PlacementUnavailableException` (`503`) before any comparison with the expected row, whether or not it matches, and never yields `Retired` or `Occupied`. Only a trusted row that differs from the expected row yields `Retired` (`410`) or `Occupied` (`409`). The catalog version is a watermark, not a compare-and-swap token.
 
 ## Commit
 
@@ -86,8 +86,25 @@ A status is published only from sealed committed state. Read results, routing de
 ### Lock order: F → K → C
 
 1. **F, activation fence.** Every ordinary transaction, including reads, probes and single-attempt settlement, first takes shared F through transaction end. Require open, reconciled state and pinned registry, policy and generation. Require `Control.DatabaseName = DB_NAME() = external name` (binary ordinal `BIN2` and equal byte lengths) and `Control.Activation = external GUID`. Bind both expectations outside the store at provider construction. Missing values, a missing control row or a mismatch fail closed (`503`), even for an apparently open restored copy. Activation, closure and incarnation-wide recovery take exclusive F and check authorized source/destination pairs and gate state. A snapshot alone is not a fence.
-2. **K, affected keys.** Take transaction-owned exclusive mutation locks, including absent keys, in canonical order: ledger, placement, exact identity, evidence head; then ordinal framed bytes within each class. Immutable assignment lookups need no exclusive lock. Read attempts, pending membership and preconditions **latest committed after acquiring K**. Restart a stale snapshot even if taken under F. On discovery release every lock and end the transaction before discovering or restarting a widened set. On pending membership release the entire transaction, settle the whole predecessor independently, then restart and revalidate before use or publication. Never widen held locks or settle recursively. Disjoint keys proceed.
-3. **C, transactional catalog counter.** Take exclusively only after durable precommit evidence and only for effective catalog mutations. Hold through immediate COMMIT. Never do Blob I/O under C. Bound all Blob operations under SQL locks; abort the SQL transaction on timeout. No shard I/O under any SQL lock.
+2. **K, affected keys.** Take transaction-owned exclusive mutation locks over the unit's declared `PlacementLockSet`, including absent keys and every transaction entry, in canonical order: class (ledger, placement, exact identity, evidence head), then ordinal on the keyed identifier `Keyed` within each class. The applock name is `{class}:{Keyed}`; no raw or reversible identifier names a lock. Immutable assignment lookups need no exclusive lock. Read attempts, pending membership and preconditions **latest committed after acquiring K**. Restart a stale snapshot even if taken under F. Discovery of an undeclared key or pending membership restarts the whole unit through `PlacementUnitRunner` (see [Lock sets and restart](#lock-sets-and-restart)); never widen held locks or settle recursively. Disjoint keys proceed.
+3. **C, transactional catalog counter.** Take exclusively only after durable precommit evidence and only for effective catalog mutations. C is always last. Hold through immediate COMMIT. Never do Blob I/O under C. Bound all Blob operations under SQL locks; abort the SQL transaction on timeout. No shard I/O under any SQL lock.
+
+### Lock sets and restart
+
+A mutation unit begins with `IPlacementCatalog.BeginAsync(PlacementLockSet locks, ...)`. `PlacementLockSet.Create` normalizes its keys: distinct, in canonical order, one identity-key lineage. The contract:
+
+1. An empty set cannot authorize mutation; `Create` refuses it, as it refuses a null key or mixed `KeyId`s.
+2. Lock order is class (ledger → placement → exact identity → evidence head), then ordinal on `Keyed`, replacing the old ordinal framed bytes. The immutable-assignment exemption stays. C is always last.
+3. `BeginAsync` returns only after it has taken shared F, validated the activation and database, and taken all of K. A set whose `KeyId` does not match the configured identity-key lineage gets `503`.
+4. The provider verifies coverage (`PlacementLockSet.Covers`) before every operation that needs a lock.
+5. An undeclared dependency dooms the whole unit and rolls it back. `PlacementLockWideningRequiredException` carries `Locks ∪ discovered` and is raised before any write under the missing key. Discovery reads may run; under `READCOMMITTEDLOCK` they take only statement-duration row locks and never a K applock.
+6. On restart `PlacementUnitRunner` disposes the unit (rollback and release of every lock), calls `BeginAsync` with the union and reruns the whole body. Every read, decision, authorization and provisional mutation runs again.
+7. Caller-frozen values captured outside the body survive a restart: the fingerprint, allocated POST IDs and frozen transaction mappings. Snapshots, provisional results, locked-read proofs and attempt GUIDs never survive; each unit gets a new attempt GUID.
+8. At most three restarts follow the first attempt, within the caller's deadline and cancellation; beyond that the runner throws payload-free `PlacementUnavailableException` (`503`). Only the widening exception restarts. Any other exception propagates without restart, and an uncertain COMMIT goes to [settlement](#single-attempt-settlement), never to restart.
+9. Pending-seal discovery releases everything, settles the predecessor in a separate unit, then restarts.
+10. The body does SQL and Blob evidence work only: no shard I/O, dispatch, publication or acknowledgement. Results leave the body only after the unit reports confirmed commit and seal.
+
+The manifest and pending-seal membership persist the complete frozen `Locks` as `EvidenceManifest.AffectedKeys`, and settlement reacquires exactly that set.
 
 ### Freeze, append, commit, seal
 
@@ -101,8 +118,8 @@ Immutable WORM names under `attempts/{attemptId:D}/` (lowercase GUID):
 
 | Object | Binding |
 |---|---|
-| `{stream}/{sha256hex(recordKeyBytes)}/{sequence:D10}.json` | Bound transition, attempt, writing activation, full target, predecessor hash, UTC and protected reversible replay facts. The logical position `(stream, recordKey, sequence)` survives attempts and activations. |
-| `manifest.json` | Attempt, activation, unit binding, complete ordered changes with actual member and predecessor receipts binding semantic facts, prior manifest dependencies and immutable affected keys. |
+| `{stream}/{sha256hex(recordKeyBytes)}/{sequence:D10}.json` | Bound transition, attempt, writing activation, full target, predecessor hash, UTC and protected reversible replay facts. The logical position `(stream, recordKey, sequence)` survives attempts and activations. The record key is already keyed, so hashing it reveals nothing guessable; never hash a raw placement key or resource ID into a path. |
+| `manifest.json` | Attempt, activation, unit binding, complete ordered changes with actual member and predecessor receipts binding semantic facts, prior manifest dependencies and the complete frozen keyed lock set. |
 | `seal.json` | Attempt, activation, exact manifest name and SHA-256, committed interval and ordered mapping, both empty for ledger-only units. |
 
 Use create-only `If-None-Match: *`. On `412` verify primary bytes, path and hash. Adopt **only within the same attempt** for identical position, predecessor, transition, target, activation, binding and decoded allowlisted facts (including proof origins and ledger scope), exact manifest membership and dependencies, or exact seal binding and mapping respectively. Keep the original UTC, canonical bytes and receipt even if candidate time or randomized protection differs. Otherwise fail closed. Never persist bodies, credentials or raw caller keys.
@@ -113,7 +130,7 @@ Before any append, `CommitAsync` checks facts against frozen changes, except the
 
 | Record | Required: unit fills or validates | Required: caller supplies, unit validates | Other allowlisted facts |
 |---|---|---|---|
-| Every record | `unitBinding`: the unit's stable ID, the digest of its ordered expected (stream, key, sequence, transition) set | None | None |
+| Every record | `unitBinding`: the unit's stable ID, `EvidenceManifest.ComputeUnitBinding` over its ordered (stream, keyed record key, sequence, transition) membership | None | None |
 | Placement `Assigned` | The placement key (protected), verified policy and registry pins | None | Allocation source |
 | Placement `Reserved` | The exact identity, placement key and original reservation owner (protected), assignment link (per-key version and epoch) | None | None |
 | Placement `Committed` | As for `Reserved`, keeping the original reservation owner | Reference to attributable create proof | None |
@@ -137,7 +154,7 @@ Before any append, the unit validates the audit record with every other change a
 
 If a caller-supplied value conflicts with the returned receipt, `CommitAsync` throws `ArgumentException` and the doomed unit rolls back without sending COMMIT. This attempt appends no `Resolved` and makes no SQL state change. The audit record alone does not resolve the ledger key. Even an identical `Resolved` from a rolled-back attempt remains noncanonical.
 
-For an `operatorAttestation`, the unit verifies only that an authorized operator attested the supplied outcome for that ledger key and permit, not that the backend produced it. Its proof kind remains in evidence, and the outcome is never reported as backend-confirmed. It never substitutes for the certified create or delete proof required for placement `Committed` or `Retired`, and it leaves the placement row unchanged: an unproven create stays `Reserved`, and an existing identity with an unproven delete stays `Committed`. It never makes the identity reusable or reassignable. When independently certified proof produces an identity transition, that transition commits in the same unit as `Resolved`. `backendIdempotencyLookup` and `certifiedReadBack` are reserved; neither is accepted under this contract until a later certified profile enables it. A3 defines the field names.
+For an `operatorAttestation`, the unit verifies only that an authorized operator attested the supplied outcome for that ledger key and permit, not that the backend produced it. Its proof kind remains in evidence, and the outcome is never reported as backend-confirmed. It never substitutes for the certified create or delete proof required for placement `Committed` or `Retired`, and it leaves the placement row unchanged: an unproven create stays `Reserved`, and an existing identity with an unproven delete stays `Committed`. It never makes the identity reusable or reassignable. When independently certified proof produces an identity transition, that transition commits in the same unit as `Resolved`. `backendIdempotencyLookup` and `certifiedReadBack` are reserved and stay disabled; neither is accepted under this contract until a later certified profile enables it, and a plain read-back never establishes an outcome. A3 defines the field names.
 
 Every proof reference and attributed ledger receipt must match the frozen transition's target and carry the proof's origin activation. The record's `ActivationId` always identifies the current writing activation. The unit accepts proof originating under that activation or a predecessor in its verified activation lineage (see [Recovery](#recovery)).
 
@@ -145,13 +162,36 @@ If the caller omits a required caller-supplied fact, supplies one that does not 
 
 An existing record missing any required fact never adopts. In particular, `unitBinding` on every record, and `fingerprint`, `callerScopeHash`, and `interactionKind` on every ledger record, must be nonempty. The ledger rows are the minimum that A2 fixes; the ledger provider defines the remaining facts.
 
+## Identifiers and recovery
+
+Evidence and SQL indexes use stable keyed identifiers for lookup and authenticated encryption for anything recovery must reverse. Both are required.
+
+**Keyed identifiers.** `IPlacementKeyProtector` derives every guessable identifier from the one federation identity key as `HMAC-SHA-256(key, frame(domain, keyId, [class,] input))`, 64 lowercase hex. Each purpose has its own versioned domain (`Ignixa.Federation/lockId/v1`, `/recordId/v1`, `/fingerprint/v1`), so purposes and lock classes never coincide over the same input. `HmacPlacementKeyProtector` is the pure reference implementation; it holds no custody logic.
+
+- `PlacementLockKey.Keyed` is the single persisted index key everywhere: evidence heads, attempt keys, `OperationIdentity` and the identity record indexes. The ledger key L is the `Ledger`-class lock identifier.
+- The evidence record key is a keyed `recordId` identifier. Providers derive or verify it against the frozen change; a length check alone does not prove provenance.
+- The admission fingerprint is a keyed `fingerprint` identifier over the canonical request before substitutions.
+- Identifiers carry an authenticated key ID and format version, never key material.
+
+There is exactly one identity key, shared by every host and every activation in the recovery lineage. It is not per activation, database, process or deployment. There are never two active lock namespaces.
+
+**Recovery.** HMACs cannot rebuild SQL rows. Encrypted replay facts must carry the qualified identities, placement keys, reservation owners, allocated IDs, mappings and expectations needed to recover from zero surviving SQL. Recovery decrypts them, recomputes the identifiers and rejects any disagreement. Replay facts never contain resource bodies, raw idempotency keys, credentials or permit nonces. The encrypted replay envelope is not defined yet; until it is, write profiles that depend on it stay disabled.
+
+**Custody.** Keys and recoverable backups live outside SQL. Wrapping keys may rotate. Replay encryption keys use separate keys and may rotate, with old versions kept for the recovery lifetime. Replacing the identity key is not an online rotation and is prohibited until a migration protocol exists: closure, fence, drain, verified index migration and reactivation.
+
+**Fail closed.** A missing or unreadable key fails closed. Never generate a key at startup, treat unreadable evidence as absent, or skip old evidence. A key ID that does not match the configured lineage is a configuration fault (`503` and the startup gate), not a rotation.
+
+**Erasure.** FHIR DELETE is retirement, not erasure. Privacy erasure uses independently destroyable subject-scoped encryption keys, with an external destruction record. Different subjects in a multi-patient unit are encrypted separately. Do not destroy a key needed for mandatory recovery without a verified replacement baseline and an approved residual-tombstone policy; otherwise that deployment profile stays disabled. Stable HMACs are pseudonymous, not anonymous.
+
+**Accepted costs:** correlation of opaque IDs, visible metadata, key-management cost, an outage while keys are unavailable, and possibly permanent inability to reactivate after unrecoverable key loss.
+
 ## Recovery
 
 Before sending COMMIT, failure (including cancellation, broken chain or uncertain append) rolls back without observing caller cancellation. Invalid evidence raises `ArgumentException`. Cancellation outside commit raises `OperationCanceledException` and dooms any unit. Dispose rolls back an uncommitted unit, but cannot establish a sent COMMIT's outcome. Provider failure, lost fence, inconsistent data, uncertain COMMIT and failed sealing or cleanup surface as payload-free `PlacementUnavailableException` (`503`), never a miss. Never dispatch from a failed `CommitAsync`. A reservation without an assignment or a destination inconsistent with its own stored assignment aborts before occupancy or shard conflicts; do not retry the reservation.
 
 ### Single-attempt settlement
 
-After releasing the discovering transaction, obtain K from the verified durable manifest's `AffectedKeys` via `GetManifestAsync(attemptId)` or the original committer's own frozen set. Never derive K from the SQL attempt row: it may still be invisible mid-COMMIT. `GetManifestAsync` returns null only for definitive primary absence; invalid, unreadable or unavailable manifests raise `PlacementUnavailableException`. Without a matching verified manifest, even with a frozen set, the only classification is `Uncertain`. Block conflicts; never lock an empty set and infer rollback.
+After releasing the discovering transaction, obtain K from the verified durable manifest's `AffectedKeys`, the complete frozen keyed `PlacementLockSet`, via `GetManifestAsync(attemptId)` or the original committer's own frozen set, and reacquire exactly that set. Never derive K from the SQL attempt row: it may still be invisible mid-COMMIT. `GetManifestAsync` returns null only for definitive primary absence; invalid, unreadable or unavailable manifests raise `PlacementUnavailableException`. Without a matching verified manifest, even with a frozen set, the only classification is `Uncertain`. Block conflicts; never lock an empty set and infer rollback.
 
 `SettleAsync` acquires fresh shared F and the writer's transaction-owned exclusive K over the **entire immutable affected set** in canonical order, never C. If settler S took a snapshot under F before writer T committed X and released K, S must observe X after taking K or restart. Its earlier snapshot cannot prove absence. Release every lock before discovering or restarting wider settlement. Bound Blob operations and abort SQL on timeout.
 
@@ -200,11 +240,13 @@ Every mutation unit, regardless of interaction or ledger key, takes identity-cla
 
 The certified profile classifies each response for the exact activation, admission, permit and dispatch. Only a definite outcome ends the operation: from `Dispatched` as the live holder's `Completed`, from `Unknown` as a fenced `Resolved`.
 
-- **Applied.** Certified attributable success, for example create-if-absent `201` with a validated `Location`, or `200`/`204` on a managed update or delete. Placement transitions use their existing certified proofs in the same unit: a create commits `Reserved → Committed`, a delete moves to `Retired`. The barrier lifts.
-- **DefinitelyNotApplied.** A response the certified profile guarantees had no effect: `412` on `If-Match`, a certified `4xx` rejection that happens before any effect, or `409` from create-if-absent because the ID already exists. The operation ends, the barrier lifts and same-key retries get the sanitized outcome replayed. A `Reserved` identity stays `Reserved`: it is never released, reallocated or committed without certified create or delete proof, and a new key gets a new ID. A create-if-absent `409` at our own reserved ID means the ID is occupied out of band; it goes to the operator path and the identity is never committed.
-- **Indeterminate.** Anything else: `5xx`, timeout, transport error, torn write or a status the profile does not certify. It never ends the operation. The operation stays `Dispatched` and moves to `Unknown` strictly after `sendDeadline` plus skew.
+- **Applied.** Certified attributable success, for example create-if-absent `201` with a validated `Location`, or `200`/`204` on a managed update or delete. `202` is not completed success. Placement transitions use their existing certified proofs in the same unit: a create commits `Reserved → Committed`, a delete moves to `Retired`. The barrier lifts.
+- **DefinitelyNotApplied.** An authenticated **whole-dispatch** fact, never a status alone. It needs a `WholeDispatchCertification` for the exact scope, on one of two bases: a certified end-to-end at-most-once guarantee (client library, intermediaries, proxies, queues and backend) plus an attributable rejection that precedes every effect, or independent certified evidence that no copy applied and none still can. The operation ends, the barrier lifts and same-key retries get the sanitized outcome replayed. A `Reserved` identity stays `Reserved`: it is never released, reallocated or committed without certified create or delete proof, and a new key gets a new ID.
+- **Indeterminate.** Anything else, including every rejection without that certification: create `409` or `412` at our reserved ID, update `412`, delete `404`, `410` or `412`, and any transaction rejection not established for the whole transaction. A retried, proxied or queued copy may have applied first, and a plain read-back does not exclude it. So are `5xx`, timeout, transport error, torn write and any status the profile does not certify. An indeterminate result never ends the operation. The operation stays `Dispatched`, keeps every reservation and barrier, is never resent, and moves to `Unknown` strictly after `sendDeadline` plus skew.
 
-A fenced `Resolve` accepts either definite outcome. Late Applied (step 7) accepts only Applied; a late DefinitelyNotApplied is refused and goes to the operator path like any other late result.
+`DispatchOutcomeClassifier` maps (interaction, status, certification) to these three results, and `DispatchEvidence` refuses DefinitelyNotApplied without a matching certification. Write profiles that cannot prevent uncontrolled replay of a dispatch stay disabled.
+
+A fenced `Resolve` accepts either definite outcome; a negative resolution still needs fence, drain and the certified whole-dispatch proof. Late Applied (step 7) accepts only Applied; a late DefinitelyNotApplied is refused and goes to the operator path like any other late result.
 
 ### Dispatch state machine
 
@@ -214,14 +256,14 @@ This table is the contract for `DispatchState`; `DispatchStateMachineTests` chec
 |---|---|---|---|---|---|---|
 | `Claimed` | `Dispatched` | `Authorize` | The claimant, or a fenced continuation of an abandoned claim under L | Unit-issued `ClaimAuthorization` for this exact locked `Claimed` read, with the original admission ID and fingerprint. Reauthorized grant, profile, epoch, target and reservations. No overlapping `Dispatched` or `Unknown` operation under K. | Active | All retained. Seals the permit ID, dispatch ID, `permitCommitment` and UTC `sendDeadline`. |
 | `Dispatched` | `Completed` | `Complete` | The original live holder only | `CompletionProof`: the consumed nonce matches the sealed `permitCommitment` on this exact locked read (fixed time), a `Finished` record and a certified **Applied** outcome, all for the exact scope | Lifted | Certified create proof commits `Reserved → Committed`; certified delete proof moves to `Retired`, in the same unit. |
-| `Dispatched` | `Completed` | `Complete` | The original live holder only | As above, with a certified **DefinitelyNotApplied** outcome | Lifted | No placement transition. A `Reserved` identity stays `Reserved`; never released, reallocated or committed. A create-if-absent `409` at our own reserved ID goes to the operator path. |
+| `Dispatched` | `Completed` | `Complete` | The original live holder only | As above, with a **DefinitelyNotApplied** outcome backed by a `WholeDispatchCertification` for the exact scope. A rejection status alone (create `409`/`412`, update `412`, delete `404`/`410`/`412`, a transaction rejection) is indeterminate and cannot complete. | Lifted | No placement transition. A `Reserved` identity stays `Reserved`; never released, reallocated or committed. |
 | `Dispatched` | `Unknown` | `RecordUnknown` | Any unit or recovery | Strictly after the sealed `sendDeadline` plus skew. No fence and no holder proof. | Active | All retained. No release, resend or replacement permit. |
-| `Unknown` | `Resolved` | `Resolve` | A fenced resolver | `DispatchFenceProof` for the exact scope plus attributable **Applied** or **DefinitelyNotApplied** outcome for that scope | Lifted | Applied: certified create or delete proof gives `Committed` or `Retired` in the same unit. Otherwise unchanged; a `Reserved` identity stays `Reserved`. |
+| `Unknown` | `Resolved` | `Resolve` | A fenced resolver | `DispatchFenceProof` for the exact scope plus attributable **Applied** or certified whole-dispatch **DefinitelyNotApplied** outcome for that scope | Lifted | Applied: certified create or delete proof gives `Committed` or `Retired` in the same unit. Otherwise unchanged; a `Reserved` identity stays `Reserved`. |
 | `Unknown` | `Resolved` | `ResolveLateApplied` | The original live holder only | `LateAppliedProof`: the consumed nonce matches the sealed `permitCommitment` on this exact locked read, a `Finished` record and a certified **Applied** outcome for the exact scope | Lifted | As Applied above. |
 | `Completed` | — | — | — | Terminal | Lifted | Unchanged. |
 | `Resolved` | — | — | — | Terminal | Lifted | Unchanged. |
 
-An indeterminate result is not a transition: the operation stays `Dispatched` until `RecordUnknown` is due. The barrier is active exactly in `Dispatched` and `Unknown`.
+An indeterminate result, including an uncertified rejection, is not a transition: the operation stays `Dispatched` until `RecordUnknown` is due. The barrier is active exactly in `Dispatched` and `Unknown`.
 
 Explicitly illegal; each throws and changes nothing:
 
@@ -310,7 +352,7 @@ Keep v1 read-only per-shard credentials unchanged. Use separate per-shard identi
 | Route disabled or operation unsupported | `405` with `Allow` where applicable, or `501` for an unimplemented operation. Do not fetch mutation credentials. |
 | Collision, placement mismatch, or same-key request still in flight | `409`, `conflict`. |
 | Key reused with a different request fingerprint | `422`, `invalid`. |
-| Backend version precondition or conditional cardinality fails | `412`, `conflict` or `multiple-matches`. |
+| Backend version precondition or conditional cardinality fails | `412`, `conflict` or `multiple-matches`, only for a certified whole-dispatch DefinitelyNotApplied. Without that certification a post-dispatch `412` is indeterminate and handled as uncertain below. |
 | Ownership fenced, dependency unavailable, or ledger unavailable before dispatch | `503`, `transient`. Return `Retry-After` when known. |
 | Post-dispatch deadline or uncertain transport | First response `504` or `502`, with a sanitized unknown-outcome diagnostic. The federation returns `409` for same-request, same-key attempts until it reconciles the result. |
 | Backend authentication or profile drift | `502`, `exception`. Alert for the shard. Do not return caller `401` or `403`. |
