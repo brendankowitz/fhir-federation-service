@@ -48,6 +48,8 @@ internal sealed class CallerAdmission
     /// <summary>The most idle entries one admission inspects for eviction.</summary>
     internal const int MaxEvictionInspections = 1;
 
+    private const double TwoToThe63 = 9223372036854775808d;
+
     // Absorbs floating-point drift, so a caller that waits exactly the advertised Retry-After is admitted.
     private const double Tolerance = 1e-9;
 
@@ -132,7 +134,7 @@ internal sealed class CallerAdmission
         Permit? permit = null;
         try
         {
-            Refusal refusal = Decide(key, out permit, out TimeSpan retryAfter);
+            Refusal refusal = Decide(key, out permit, out long retryAfter);
             if (permit is null)
             {
                 Rejections.Add(1, new KeyValuePair<string, object?>("reason", Reason(refusal)));
@@ -155,10 +157,9 @@ internal sealed class CallerAdmission
         }
     }
 
-    private static IResult RateRefusal(IHeaderDictionary headers, TimeSpan retryAfter)
+    private static IResult RateRefusal(IHeaderDictionary headers, long retryAfterSeconds)
     {
-        long seconds = Math.Max(1, (long)Math.Ceiling(retryAfter.TotalSeconds));
-        headers[HeaderNames.RetryAfter] = seconds.ToString(CultureInfo.InvariantCulture);
+        headers[HeaderNames.RetryAfter] = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
         return Throttled("The caller has exceeded its request rate.");
     }
 
@@ -173,10 +174,10 @@ internal sealed class CallerAdmission
         _ => "principal_rate",
     };
 
-    private Refusal Decide(string key, out Permit? permit, out TimeSpan retryAfter)
+    private Refusal Decide(string key, out Permit? permit, out long retryAfterSeconds)
     {
         permit = null;
-        retryAfter = TimeSpan.Zero;
+        retryAfterSeconds = 0;
         lock (_gate)
         {
             long now = _clock.GetTimestamp();
@@ -198,7 +199,9 @@ internal sealed class CallerAdmission
             double tokens = principal is null ? _burst : TokensAt(principal, now);
             if (tokens < 1 - Tolerance)
             {
-                retryAfter = TimeSpan.FromSeconds(((1 - tokens) / _tokensPerSecond) + Tolerance);
+                // Whole seconds straight from the exact wait, never via a TimeSpan, whose 100 ns ticks would truncate it.
+                long seconds = Math.Max(1, (long)Math.Ceiling((1 - tokens) / _tokensPerSecond));
+                retryAfterSeconds = tokens + (seconds * _tokensPerSecond) >= 1 - Tolerance ? seconds : seconds + 1;
                 return Refusal.PrincipalRate;
             }
 
@@ -248,8 +251,11 @@ internal sealed class CallerAdmission
     // Needs _gate. The bucket's tokens at now, without changing it.
     private double TokensAt(Principal principal, long now)
     {
-        // In the clock's own units, as FullAt computes when a bucket becomes full, so the two always agree.
-        double elapsed = now > principal.Refilled ? (now - principal.Refilled) / (double)_clock.TimestampFrequency : 0;
+        // In the clock's own units, as FullAt computes when a bucket becomes full, so the two always agree. The difference
+        // of two longs with now ahead always fits an unsigned long, even from a negative mark to a positive one.
+        double elapsed = now > principal.Refilled
+            ? unchecked((ulong)now - (ulong)principal.Refilled) / (double)_clock.TimestampFrequency
+            : 0;
         return Math.Min(_burst, principal.Tokens + (elapsed * _tokensPerSecond));
     }
 
@@ -276,14 +282,16 @@ internal sealed class CallerAdmission
     {
         double units = Math.Ceiling(missing / tokensPerSecond * frequency);
 
-        // Below 2^63 by a margin wide enough for the double's rounding, so the cast is exact and in range.
-        if (double.IsNaN(units) || units >= 9.2e18)
+        // 2^63 exactly: every double below it converts to a long exactly and in range.
+        if (double.IsNaN(units) || units >= TwoToThe63)
         {
             return long.MaxValue;
         }
 
         long wait = Math.Max(0, (long)units);
-        return wait > long.MaxValue - refilled ? long.MaxValue : refilled + wait;
+
+        // wait is not negative, so long.MaxValue - wait cannot overflow, whatever the sign of refilled.
+        return refilled > long.MaxValue - wait ? long.MaxValue : refilled + wait;
     }
 
     private sealed record IdleEntry(long FullAt, long Sequence, string Key);

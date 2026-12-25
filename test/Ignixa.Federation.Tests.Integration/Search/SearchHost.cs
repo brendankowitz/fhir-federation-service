@@ -36,6 +36,7 @@ internal sealed class SearchHost : IDisposable
         {
             IDataProtectionProvider protection = setup.Protection ?? _ownedRing!.CreateProvider();
             _root = new WebApplicationFactory<Program>();
+
             _factory = _root.WithWebHostBuilder(builder =>
             {
                 foreach ((string key, string? value) in setup.Settings)
@@ -44,6 +45,12 @@ internal sealed class SearchHost : IDisposable
                 }
 
                 builder.ConfigureLogging(logging => logging.ClearProviders());
+                if (setup.UseKestrel)
+                {
+                    // The OS picks the port when Kestrel binds, so nothing can take it first.
+                    builder.UseUrls("http://127.0.0.1:0");
+                }
+
                 builder.ConfigureTestServices(services =>
                 {
                     services.AddSingleton(protection);
@@ -78,8 +85,21 @@ internal sealed class SearchHost : IDisposable
                     setup.ConfigureServices?.Invoke(services);
                 });
             });
-            // Creating the client starts the host, running the test's services; that and readiness can fail.
-            Client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            if (setup.UseKestrel)
+            {
+                // A real socket listener on loopback, so a client that reads slowly applies real backpressure. A
+                // Kestrel-backed factory is started explicitly and reached at the address it actually bound.
+                _factory.UseKestrel();
+                _factory.StartServer();
+                string address = _factory.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
+                    .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.Single();
+                Client = new HttpClient { BaseAddress = new Uri(address) };
+            }
+            else
+            {
+                // Creating the client starts the host, running the test's services; that and readiness can fail.
+                Client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            }
             if (setup.WaitForReadiness)
             {
                 WaitForReadinessAsync().GetAwaiter().GetResult();
@@ -214,6 +234,9 @@ internal sealed class SearchHostSetup
     public Action<IServiceCollection>? ConfigureServices { get; set; }
 
     public bool WaitForReadiness { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether the host listens on a real loopback Kestrel socket rather than the test server.</summary>
+    public bool UseKestrel { get; set; }
 
     /// <summary>Gets or sets a shared Data Protection provider; when unset the host gets its own isolated key ring.</summary>
     public IDataProtectionProvider? Protection { get; set; }

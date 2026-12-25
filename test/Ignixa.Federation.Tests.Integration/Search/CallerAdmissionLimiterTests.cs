@@ -254,6 +254,88 @@ public sealed class CallerAdmissionLimiterTests
         admission.TrackedPrincipals.ShouldBe(tableSize);
     }
 
+    [Fact]
+    public void TheFullTime_IsExact_FromANegativeOrigin()
+    {
+        CallerAdmission.FullAt(-10, 1, 1, 5).ShouldBe(-5);
+        CallerAdmission.FullAt(long.MinValue, 1, 1, 5).ShouldBe(long.MinValue + 5);
+    }
+
+    [Fact]
+    public void TheFullTime_IsExact_JustBelowTheInt64Boundary()
+    {
+        // The largest double below 2^63 is 2^63 - 1024, which still converts exactly.
+        double largest = Math.BitDecrement(9223372036854775808d);
+        CallerAdmission.FullAt(0, largest, 1, 1).ShouldBe((long)largest);
+        CallerAdmission.FullAt(0, 9223372036854775808d, 1, 1).ShouldBe(long.MaxValue);
+    }
+
+    [Fact]
+    public void ABucketRefills_AcrossTheZeroTimestamp_FromANegativeMark()
+    {
+        _clock.SetRaw(-5 * TimeSpan.TicksPerSecond);
+        CallerAdmission admission = Create(requestsPerMinute: 60, burst: 1);
+        Admit(admission, "origin").ShouldBeNull();
+        ReleaseAll();
+        Status(Admit(admission, "origin").ShouldNotBeNull()).ShouldBe(StatusCodes.Status429TooManyRequests);
+
+        _clock.SetRaw(long.MaxValue - 1);
+        Admit(admission, "origin").ShouldBeNull();
+    }
+
+    // On a nanosecond clock at 7 a minute the exact wait is just above whole seconds that a 100 ns tick would round down.
+    [Fact]
+    public void OnANanosecondClock_RetryAfterIsLongEnough_AtSevenAMinute()
+    {
+        _clock.Frequency = 1_000_000_000;
+
+        // One token takes 8,571,428,571.4 ns; after this offset the wait is 8 s and 50 ns, which a 100 ns TimeSpan reads as
+        // exactly 8 s, a Retry-After 50 ns too short.
+        AssertRetryAfterSuffices(7, 571_428_521);
+    }
+
+    // A retry after Retry-After is always admitted when nothing else used the bucket, whatever the rate or phase.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(59)]
+    [InlineData(61)]
+    [InlineData(601)]
+    [InlineData(1200)]
+    [InlineData(7777)]
+    public void ARetryAfterRetryAfter_IsAlwaysAdmitted(int perMinute)
+    {
+        _clock.Frequency = 1_000_000_000;
+        long period = (long)(60e9 / perMinute);
+
+        // Includes, per rate, the offset that leaves the wait 50 ns above a whole second.
+        foreach (long offset in new long[] { 0, 1, 99, 100, 101, 123_456_789, 999_999_999, (period % 1_000_000_000) - 50 })
+        {
+            AssertRetryAfterSuffices(perMinute, offset);
+        }
+    }
+
+    private void AssertRetryAfterSuffices(int perMinute, long offsetNanoseconds)
+    {
+        CallerAdmission admission = Create(requestsPerMinute: perMinute, burst: 1);
+        string key = $"retry-{perMinute}-{offsetNanoseconds}";
+        Admit(admission, key).ShouldBeNull();
+        ReleaseAll();
+        _clock.AdvanceRaw(offsetNanoseconds % (long)(60e9 / perMinute));
+
+        var headers = new HeaderDictionary();
+        if (admission.Admit(key, headers, _held.Add) is null)
+        {
+            ReleaseAll();
+            return;
+        }
+
+        long seconds = long.Parse(headers["Retry-After"].ToString(), System.Globalization.CultureInfo.InvariantCulture);
+        _clock.AdvanceRaw(seconds * 1_000_000_000);
+        admission.Admit(key, new HeaderDictionary(), _held.Add).ShouldBeNull($"{perMinute}/min, offset {offsetNanoseconds} ns, Retry-After {seconds}");
+        ReleaseAll();
+    }
+
     private static int Status(IResult result) => ((IStatusCodeHttpResult)result).StatusCode ?? 0;
 
     private CallerAdmission Create(int concurrency = 100, int total = 100, int requestsPerMinute = 6000, int burst = 1000, int maxPrincipals = CallerAdmission.MaxTrackedPrincipals) =>
@@ -350,5 +432,7 @@ public sealed class CallerAdmissionLimiterTests
         }
 
         public void AdvanceRaw(long units) => _raw += units;
+
+        public void SetRaw(long units) => _raw = units;
     }
 }

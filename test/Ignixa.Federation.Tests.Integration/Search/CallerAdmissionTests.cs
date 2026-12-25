@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using Ignixa.Federation.Core.Diagnostics;
 using Ignixa.Federation.Tests.Integration.Authentication;
+using Ignixa.Federation.Tests.Integration.Reads;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
@@ -15,6 +16,7 @@ public sealed class CallerAdmissionTests
 {
     private const string Query = "/Patient?name=Orchid";
     private const string Callers = "Federation:Limits:Callers";
+    private const string Read = "/shards/k7q2/Patient/dup";
 
     [Fact]
     public async Task PerPrincipalConcurrency_RefusesTheSameCallerWith429_AdmitsAnotherCaller_AndReleasesOnCompletion()
@@ -95,12 +97,18 @@ public sealed class CallerAdmissionTests
     [Fact]
     public async Task ReadsAndSearchesShareOneBudget()
     {
-        using SearchHost host = Start(requestsPerMinute: 1, burst: 1);
+        var binding = new ScriptedReadBinding();
+        using SearchHost host = Start(requestsPerMinute: 1, burst: 1, binding: binding);
         string alice = Caller(host, "alice");
 
-        (await host.GetAsync("/shards/k7q2/Patient/p1", alice)).StatusCode.ShouldNotBe(HttpStatusCode.TooManyRequests);
-
+        // A successful read spends the token a search would.
+        (await host.GetAsync(Read, alice)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        binding.Calls.Count.ShouldBe(1);
         (await host.GetAsync(Query, alice)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+
+        // And a throttled read reaches no owner.
+        (await host.GetAsync(Read, alice)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        binding.Calls.Count.ShouldBe(1);
     }
 
     [Fact]
@@ -111,8 +119,8 @@ public sealed class CallerAdmissionTests
         string anonymousB = host.Token(new SyntheticTokenRequest { Roles = [SearchWorld.ReaderRole], Subject = string.Empty, ClientId = "app-b" });
         int calls = host.Shards.Calls.Count;
 
-        SearchResult read = await host.GetAsync("/shards/k7q2/Patient/p1", anonymousA);
-        SearchResult other = await host.GetAsync("/shards/k7q2/Patient/p1", anonymousB);
+        SearchResult read = await host.GetAsync(Read, anonymousA);
+        SearchResult other = await host.GetAsync(Read, anonymousB);
 
         read.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
         read.IssueCode.ShouldBe("forbidden");
@@ -139,7 +147,8 @@ public sealed class CallerAdmissionTests
     [InlineData("no oid and no sub", false)]
     public async Task AReadNeedsOnlyTheAdmissionKey(string shape, bool served)
     {
-        using SearchHost host = Start();
+        var binding = new ScriptedReadBinding();
+        using SearchHost host = Start(binding: binding);
         string token = host.Token(shape switch
         {
             "oid with a blank sub" => Shaped(subject: string.Empty, objectId: "oid-1"),
@@ -154,20 +163,19 @@ public sealed class CallerAdmissionTests
             "no oid and a repeated sub" => Shaped(extra: new() { ["sub"] = ["s1", "s2"] }),
             _ => Shaped(extra: new() { ["sub"] = [] }),
         });
-        int calls = host.Shards.Calls.Count;
 
-        SearchResult read = await host.GetAsync("/shards/k7q2/Patient/p1", token);
+        SearchResult read = await host.GetAsync(Read, token);
 
         if (served)
         {
-            read.StatusCode.ShouldNotBe(HttpStatusCode.Forbidden);
-            read.StatusCode.ShouldNotBe(HttpStatusCode.Unauthorized);
+            read.StatusCode.ShouldBe(HttpStatusCode.OK);
+            binding.Calls.Count.ShouldBe(1);
         }
         else
         {
             // Token validation itself rejects some shapes (401) before admission is reached; either way no owner is called.
             read.StatusCode.ShouldBeOneOf(HttpStatusCode.Forbidden, HttpStatusCode.Unauthorized);
-            host.Shards.Calls.Count.ShouldBe(calls);
+            binding.Calls.ShouldBeEmpty();
         }
     }
 
@@ -308,11 +316,12 @@ public sealed class CallerAdmissionTests
     public async Task SearchesContinuationsAndReads_ShareOneBucket_AndTheSameNextLinkSucceedsAfterRetryAfter()
     {
         var clock = new Continuations.SettableClock(DateTimeOffset.UtcNow) { FreezeTimestamps = true };
-        using SearchHost host = Start(requestsPerMinute: 60, burst: 4, clock: clock);
+        var binding = new ScriptedReadBinding();
+        using SearchHost host = Start(requestsPerMinute: 60, burst: 4, clock: clock, binding: binding);
         string caller = Caller(host, "mixed");
         SearchResult first = await host.GetAsync(Query + "&_count=1", caller);
         string next = first.Link("next").ShouldNotBeNull();
-        (await host.GetAsync("/shards/k7q2/Patient/p1", caller)).StatusCode.ShouldNotBe(HttpStatusCode.TooManyRequests);
+        (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
         SearchResult followed = await host.FollowAsync(next, caller);
         followed.StatusCode.ShouldBe(HttpStatusCode.OK);
         (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -323,6 +332,8 @@ public sealed class CallerAdmissionTests
         refused.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
         int seconds = int.Parse(refused.RetryAfter.ShouldNotBeNull(), System.Globalization.CultureInfo.InvariantCulture);
         host.Shards.Calls.Count.ShouldBe(calls);
+        (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        binding.Calls.Count.ShouldBe(1);
         clock.Now = clock.Now.AddSeconds(seconds);
         SearchResult retried = await host.FollowAsync(next, caller);
         retried.StatusCode.ShouldBe(HttpStatusCode.OK, retried.Body);
@@ -449,10 +460,16 @@ public sealed class CallerAdmissionTests
         }
     }
 
-    private static SearchHost Start(int concurrency = 100, int requestsPerMinute = 6000, int burst = 1000, int total = 100, TimeProvider? clock = null) =>
+    private static SearchHost Start(
+        int concurrency = 100, int requestsPerMinute = 6000, int burst = 1000, int total = 100, TimeProvider? clock = null, ScriptedReadBinding? binding = null) =>
         SearchHost.Start(setup =>
         {
             setup.Time = clock;
+            if (binding is not null)
+            {
+                setup.ConfigureServices = services => services.AddSingleton<Ignixa.Federation.Api.Reads.IShardReadBinding>(binding);
+            }
+
             setup.Settings[$"{Callers}:MaxConcurrentRequests"] = $"{concurrency}";
             setup.Settings[$"{Callers}:RequestsPerMinute"] = $"{requestsPerMinute}";
             setup.Settings[$"{Callers}:Burst"] = $"{burst}";

@@ -188,6 +188,9 @@ internal sealed class PrimarySearch
             .ToFrozenDictionary(s => s.Id.Value, s => _registry.ComputeVersion([s.Id]), StringComparer.Ordinal);
     }
 
+    /// <summary>Gets the request deadline, which also bounds sending a response once it has started.</summary>
+    internal TimeSpan RequestTimeout => _timeouts.Request;
+
     /// <summary>Creates the budget owned by the search middleware for this request.</summary>
     public RequestBudget StartBudget(CancellationToken caller) =>
         new(_limits, _timeouts, _registry.Shards.Count, _time, caller);
