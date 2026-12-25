@@ -68,9 +68,19 @@ public sealed record RecoveryCut(
 /// <summary>Pure decision after settlement or incarnation recovery has collected authoritative evidence.</summary>
 public static class AttemptSettlement
 {
-    /// <summary>Classifies an attempt; a cut can justify exclusion only after lossy restore.</summary>
-    public static AttemptOutcome Classify(SqlAttempt sql, SealStatus seal, RecoveryCut? cut = null) =>
-        (sql, seal) switch
+    /// <summary>
+    /// Requires the verified durable manifest for this attempt. Pass null if it could not be verified.
+    /// Only the provider can establish post-lock SQL observations; no cut justifies ordinary rollback.
+    /// </summary>
+    public static AttemptOutcome Classify(
+        Guid attemptId, EvidenceManifest? manifest, SqlAttempt sql, SealStatus seal, RecoveryCut? cut = null)
+    {
+        if (manifest is null || manifest.AttemptId != attemptId)
+        {
+            return AttemptOutcome.Uncertain;
+        }
+
+        return (sql, seal) switch
         {
             (SqlAttempt.Committed or SqlAttempt.MissingAfterRestore, SealStatus.Verified) => AttemptOutcome.CommittedSealed,
             (SqlAttempt.Committed, SealStatus.Absent) => AttemptOutcome.CommittedPending,
@@ -85,4 +95,5 @@ public static class AttemptSettlement
             } => AttemptOutcome.ExcludedAfterFence,
             _ => AttemptOutcome.Uncertain,
         };
+    }
 }

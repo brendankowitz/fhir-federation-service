@@ -69,9 +69,11 @@ public interface IEvidenceWriter
 
     /// <summary>
     /// Reads the complete primary manifest by attempt, even when the SQL receipt is missing. Verify path and
-    /// bytes or fail closed; compare the returned receipt to any surviving SQL or sealed binding before use.
+    /// bytes; compare the returned receipt to any surviving SQL or sealed binding before use. Only definitive
+    /// primary absence returns null. Unreadable, invalid or unavailable manifests throw
+    /// <see cref="Placement.PlacementUnavailableException"/>. Neither null nor failure proves rollback.
     /// </summary>
-    Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default);
+    Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default);
 
     /// <summary>Reads canonical bytes, verifies hash, attempt and logical position against the receipt, and decodes facts.</summary>
     Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default);

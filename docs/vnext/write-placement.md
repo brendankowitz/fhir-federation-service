@@ -149,6 +149,8 @@ Before sending COMMIT, failure (including cancellation, broken chain or uncertai
 
 ### Single-attempt settlement
 
+After releasing the discovering transaction, obtain K from the verified durable manifest's `AffectedKeys` via `GetManifestAsync(attemptId)` or the original committer's own frozen set. Never derive K from the SQL attempt row: it may still be invisible mid-COMMIT. `GetManifestAsync` returns null only for definitive primary absence; invalid, unreadable or unavailable manifests raise `PlacementUnavailableException`. Without a matching verified manifest, even with a frozen set, the only classification is `Uncertain`. Block conflicts; never lock an empty set and infer rollback.
+
 `SettleAsync` acquires fresh shared F and the writer's transaction-owned exclusive K over the **entire immutable affected set** in canonical order, never C. If settler S took a snapshot under F before writer T committed X and released K, S must observe X after taking K or restart. Its earlier snapshot cannot prove absence. Release every lock before discovering or restarting wider settlement. Bound Blob operations and abort SQL on timeout.
 
 | Observation | Action |

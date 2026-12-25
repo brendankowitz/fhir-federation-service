@@ -11,6 +11,19 @@ public sealed class CommitProtocolTests
     private static readonly string Hash = new('a', 64);
     private static readonly ManifestReceipt Receipt = new(Attempt, Hash);
     private static readonly RecoveryCut Complete = new(true, true, true, true, true);
+    private static readonly EvidenceManifest Unit = Manifest(new ManifestMember(Member("ledger", 1), null));
+
+    [Fact]
+    public void Settlement_WithoutTheMatchingManifestCannotInferRollbackOrCommit()
+    {
+        foreach (SqlAttempt sql in Enum.GetValues<SqlAttempt>())
+        {
+            AttemptSettlement.Classify(Attempt, null, sql, SealStatus.Absent, Complete).ShouldBe(AttemptOutcome.Uncertain);
+            AttemptSettlement.Classify(Guid.NewGuid(), Unit, sql, SealStatus.Absent, Complete).ShouldBe(AttemptOutcome.Uncertain);
+        }
+
+        AttemptSettlement.Classify(Attempt, null, SqlAttempt.Committed, SealStatus.Verified).ShouldBe(AttemptOutcome.Uncertain);
+    }
 
     [Fact]
     public void Recovery_CannotReturnACapability()
@@ -33,7 +46,7 @@ public sealed class CommitProtocolTests
     [InlineData(SqlAttempt.MissingAfterRestore, SealStatus.Invalid, AttemptOutcome.Uncertain)]
     public void Classify_OnlyAuthoritativeEvidenceDeterminesOutcome(SqlAttempt sql, SealStatus seal, AttemptOutcome expected)
     {
-        AttemptSettlement.Classify(sql, seal, Complete).ShouldBe(expected);
+        AttemptSettlement.Classify(Attempt, Unit, sql, seal, Complete).ShouldBe(expected);
     }
 
     [Fact]
@@ -50,7 +63,8 @@ public sealed class CommitProtocolTests
         ];
         foreach (RecoveryCut? cut in incomplete)
         {
-            AttemptSettlement.Classify(SqlAttempt.MissingAfterRestore, SealStatus.Absent, cut).ShouldBe(AttemptOutcome.Uncertain);
+            AttemptSettlement.Classify(Attempt, Unit, SqlAttempt.MissingAfterRestore, SealStatus.Absent, cut)
+                .ShouldBe(AttemptOutcome.Uncertain);
         }
     }
 

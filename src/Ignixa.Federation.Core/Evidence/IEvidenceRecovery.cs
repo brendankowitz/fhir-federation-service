@@ -5,8 +5,11 @@ public interface IEvidenceRecovery
 {
     /// <summary>Settles a single attempt on the intact primary, never by exclusion.</summary>
     /// <remarks>
-    /// Release the entire discovering transaction before settlement. Discover the immutable set without holding
-    /// other locks. In a fresh transaction acquire shared activation fence F and the same transaction-owned
+    /// Release the entire discovering transaction before settlement. Source K from the verified durable
+    /// <see cref="EvidenceManifest.AffectedKeys"/> returned by <see cref="IEvidenceWriter.GetManifestAsync"/>
+    /// or the original committer's own frozen set, never from a possibly missing SQL row. Require the matching
+    /// manifest even with a frozen set; absent, unreadable, unavailable or inconsistent means only Uncertain.
+    /// Fail closed before inferring absence. In a fresh transaction acquire shared F and the same transaction-owned
     /// exclusive K as the writer over every affected key, including absences, in canonical order. Never widen or
     /// recurse: end the transaction and release every lock before discovering or restarting a wider settlement.
     /// Read attempt, pending membership and preconditions latest-committed after K; restart a stale snapshot even
