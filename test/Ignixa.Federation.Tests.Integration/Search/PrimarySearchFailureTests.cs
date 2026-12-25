@@ -158,6 +158,9 @@ public sealed class PrimarySearchFailureTests
     [InlineData("application/json")]
     [InlineData("multipart/form-data; boundary=x")]
     [InlineData("application/x-www-form-urlencoded; charset=iso-8859-1")]
+    [InlineData("application/x-www-form-urlencoded; charset=\"iso-8859-1\"")]
+    [InlineData("application/x-www-form-urlencoded; charset=utf-16")]
+    [InlineData("application/x-www-form-urlencoded; charset=\"utf-8x\"")]
     [InlineData("text/plain")]
     public async Task PostWithAnotherContentType_IsUnsupportedMediaType(string mediaType)
     {

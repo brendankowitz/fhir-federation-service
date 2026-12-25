@@ -95,6 +95,8 @@ public sealed class PrimarySearchTests
     [Theory]
     [InlineData("application/x-www-form-urlencoded; charset=utf-8")]
     [InlineData("application/x-www-form-urlencoded; charset=UTF-8")]
+    [InlineData("application/x-www-form-urlencoded; charset=\"utf-8\"")]
+    [InlineData("application/x-www-form-urlencoded; charset=\"UTF-8\"")]
     [InlineData("Application/X-WWW-Form-UrlEncoded")]
     public async Task Post_AcceptsFormUrlEncodedUtf8(string mediaType)
     {
