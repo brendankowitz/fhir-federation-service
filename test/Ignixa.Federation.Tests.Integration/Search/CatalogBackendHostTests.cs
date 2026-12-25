@@ -328,6 +328,9 @@ public sealed class CatalogBackendHostTests
     [InlineData("""{ "Federation": { "Limits": { "MaxPageSize": null } } }""", "Federation:Limits:MaxPageSize")]
     [InlineData("""{ "Federation": { "Limits": { "MaxPageSize": { "Value": 50 } } } }""", "Federation:Limits:MaxPageSize")]
     [InlineData("""{ "Federation": { "Timeouts": { "Request": [ "00:00:30" ] } } }""", "Federation:Timeouts:Request")]
+    [InlineData("""{ "Federation": { "Limits": [ { "MaxPageSize": 5 } ] } }""", "Federation:Limits")]
+    [InlineData("""{ "Federation": { "Tokens": "short" } }""", "Federation:Tokens")]
+    [InlineData("""{ "Federation": { "Shards": [ { "Auth": [ { "Type": "None" } ] } ] } }""", "Federation:Shards:0:Auth")]
     public async Task ConfiguredColdHost_WithAFileBackedScalarOfTheWrongShape_FailsStartupNamingOnlyThePath(string json, string expected)
     {
         string path = WriteJson(json);

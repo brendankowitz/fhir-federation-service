@@ -194,6 +194,13 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
             return;
         }
 
+        // An options object written as a scalar or an array binds nothing, leaving every default in place.
+        if (!string.IsNullOrEmpty(section.Value) || section.GetChildren().Any(child => int.TryParse(child.Key, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _)))
+        {
+            failures.Add(Invalid(section.Path));
+            return;
+        }
+
         CheckScalarShapes(section.GetChildren(), member, failures);
     }
 
