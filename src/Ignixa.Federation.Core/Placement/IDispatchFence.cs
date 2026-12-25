@@ -86,6 +86,13 @@ public sealed class ActivationFenceProof
 /// the installed revocations, then write once. Deregister only after writing and receiving a response or after
 /// connection teardown. Mid-write teardown is possibly sent: retain the barrier and record Unknown when due.
 /// Installation prevents new sends, not execution of accepted work.
+/// <para>
+/// Every proof and evidence constructor (<see cref="DispatchFenceProof"/>, <see cref="ActivationFenceProof"/>,
+/// <see cref="CompletionProof"/>, <see cref="LateAppliedProof"/>, <see cref="ClaimAuthorization"/> and
+/// <see cref="DispatchEvidence"/>) stays internal, so code outside Core cannot fabricate one. When the provider
+/// assemblies exist, Core grants <c>InternalsVisibleTo</c> only to those named assemblies. There are no public
+/// factories.
+/// </para>
 /// </remarks>
 public interface IDispatchFence
 {
