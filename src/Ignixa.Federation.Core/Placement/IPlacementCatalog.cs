@@ -76,8 +76,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="DispatchState.Blocks"/> is active exactly in those states, not Claimed. Only the owning
 /// operation's Completed or Resolved unit lifts it. Recovery never deletes it. Ledger-only changes therefore
 /// consume no catalog versions and have an empty range. A POST's barrier member is its gateway-allocated identity
-/// (allocated shard, type and assigned id)—the same identity row and identity-class lock as its Reserved identity—and,
-/// because the ID is freshly allocated, it can overlap only with a transaction entry that references that ID.
+/// (allocated shard, type and assigned id)—the same identity row and the same identity-class lock as its Reserved
+/// identity. The barrier applies to any mutation that resolves to that exact (shard, type, id), regardless of
+/// interaction, including a PUT, DELETE, explicit-ID import or transaction entry.
 /// </para>
 /// <para>
 /// Every mutation, regardless of interaction or ledger key, takes identity-class K over all its canonical

@@ -40,9 +40,11 @@ public sealed class AdmissionBinding
 
 /// <summary>
 /// Unit-local authorization for one locked read. Issue only after fencing any previous claimant under L,
-/// checking barriers under identity K and reauthorizing the original binding. The holder keeps the permit secret only
-/// in memory until it is consumed by the send; discard this authorization after the send is authorized or the unit
-/// ends, and never persist it.
+/// checking barriers under identity K and reauthorizing the original binding. Discard this authorization when its
+/// unit's work ends, and never persist it. The permit nonce exists only in the original holder's memory and is never
+/// persisted or logged. It remains inert until COMMIT is confirmed and the seal is verified. When the send consumes
+/// the permit, the nonce transfers to <see cref="ConsumedCapability"/>; the holder keeps it there for late Applied
+/// verification.
 /// </summary>
 public sealed class ClaimAuthorization
 {
