@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
+using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
@@ -54,6 +56,73 @@ public sealed class MetadataEndpointTests
         }
 
         host.Shards.Views.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task SoftwareIdentifiesTheFederationAndTheHostReleaseVersionWithoutBuildMetadata()
+    {
+        using var host = SearchHost.Start();
+
+        using HttpResponseMessage response = await GetAsync(host, "/metadata");
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using JsonDocument document = await ReadAsync(response);
+        JsonElement statement = document.RootElement;
+        string? built = typeof(Program).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        built.ShouldNotBeNullOrWhiteSpace();
+
+        JsonElement software = statement.GetProperty("software");
+        software.GetProperty("name").GetString().ShouldBe("Ignixa Federation");
+        string? published = software.GetProperty("version").GetString();
+        published.ShouldBe(built.Split('+')[0]);
+        published!.ShouldNotContain('+');
+
+        // FHIR R4 orders CapabilityStatement.software before implementation and fhirVersion.
+        statement.EnumerateObject().Select(p => p.Name).Where(name => name is "kind" or "software" or "implementation" or "fhirVersion")
+            .ShouldBe(["kind", "software", "implementation", "fhirVersion"]);
+    }
+
+    [Theory]
+    [InlineData("1.0.0+private-build", "1.0.0")]
+    [InlineData("1.0.0+0123456789abcdef0123456789abcdef01234567", "1.0.0")]
+    [InlineData("1.0.0", "1.0.0")]
+    [InlineData("1.2.3-rc.1+build.7", "1.2.3-rc.1")]
+    [InlineData("10.20.30-alpha-1.0", "10.20.30-alpha-1.0")]
+    public void PublishedVersionIsTheReleaseComponentOfAValidSemVer(string informational, string expected) =>
+        MetadataEndpoints.PublishedVersion(informational).ShouldBe(expected);
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("1.0")]
+    [InlineData("v1.0.0")]
+    [InlineData("01.0.0")]
+    [InlineData("1.0.0-")]
+    [InlineData("1.0.0-01")]
+    [InlineData("1.0.0+")]
+    [InlineData("1.0.0+private build")]
+    [InlineData("1.0.0+a..b")]
+    [InlineData("1.0.0 ")]
+    [InlineData("１.0.0")]
+    [InlineData("custom-build-of-the-gateway")]
+    public void UnrecognisedVersionTextIsNotPublished(string? informational) =>
+        MetadataEndpoints.PublishedVersion(informational).ShouldBeNull();
+
+    [Fact]
+    public void SoftwareWithoutAPublishableVersionOmitsTheVersion()
+    {
+        using var buffer = new MemoryStream();
+        using (var json = new Utf8JsonWriter(buffer))
+        {
+            json.WriteStartObject();
+            MetadataEndpoints.WriteSoftware(json, version: null);
+            json.WriteEndObject();
+        }
+
+        using JsonDocument document = JsonDocument.Parse(buffer.ToArray());
+        JsonElement software = document.RootElement.GetProperty("software");
+        software.GetProperty("name").GetString().ShouldBe("Ignixa Federation");
+        software.TryGetProperty("version", out _).ShouldBeFalse();
     }
 
     [Fact]
