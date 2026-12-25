@@ -42,7 +42,8 @@ namespace Ignixa.Federation.Core.Evidence;
 /// full target and writing activation, the same unit binding, and equal decoded, allowlisted semantic facts
 /// including any proof origin. The writer never adopts or fills in a record missing a required fact. Adoption does not
 /// require equal <see cref="EvidenceRecord.Utc"/> or equal raw fact strings, so a retry whose timestamp or randomized
-/// ciphertext differs is still the same decision. For the ledger stream the fingerprint, caller-scope hash and
+/// ciphertext differs is still the same decision. For the ledger stream the keyed fingerprint, the caller-scope HMAC under
+/// <c>Ignixa.Federation/callerScope/v1</c>, the keyed grant digest under <c>Ignixa.Federation/grant/v1</c> and the
 /// interaction kind must also be identical; a missing or different one never adopts. Adoption keeps the original
 /// UTC and bytes and returns the existing record's receipt, not the candidate's. It proves durability only, not that
 /// SQL committed or that a resend is permitted. Because the adopted record's time can differ from the candidate's, its
