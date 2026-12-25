@@ -95,6 +95,8 @@ public sealed class ShardRegistryTests
     [InlineData(" 1")]
     [InlineData("1\nFederation:Shards:0:WriteAuth: forged")]
     [InlineData("\u0661")]
+    [InlineData("1\u0000")]
+    [InlineData("\u00001")]
     public void ValidateWriteAuth_RefusesAnIndexThatIsNotDecimal_WithoutEchoingIt(string index)
     {
         ArgumentException failure = Should.Throw<ArgumentException>(() => ShardRegistry.ValidateWriteAuth(East(), index));

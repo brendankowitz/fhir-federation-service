@@ -377,6 +377,8 @@ public sealed class WritesDisabledReleaseCheckTests
     [InlineData("1\r\nFederation:Shards:0:WriteAuth: forged", "Federation:Shards: every entry key must be a non-negative decimal index.")]
     [InlineData("-1", "Federation:Shards: every entry key must be a non-negative decimal index.")]
     [InlineData("00", "Federation:Shards: must not repeat an index.")]
+    [InlineData("1\u0000", "Federation:Shards: every entry key must be a non-negative decimal index.")]
+    [InlineData("\u00001", "Federation:Shards: every entry key must be a non-negative decimal index.")]
     public async Task AShardKeyThatIsNotADecimalIndex_IsRefusedWithoutBeingEchoed(string key, string expected)
     {
         await using var rig = new CatalogBackendRig();
@@ -411,6 +413,9 @@ public sealed class WritesDisabledReleaseCheckTests
         { "an empty object", "{}" },
         { "absent", null },
         { "an array of types instead of an object of roles", """["Patient"]""" },
+        { "an array of type arrays, which would grant a role named 0", """[["Patient"]]""" },
+        { "a role named with digits only", """{"0":["Patient"]}""" },
+        { "a role named with a zero-padded number", """{"007":["Patient"]}""" },
         { "a role whose types are an object, not an array", """{"Federation.Writer":{"first":"Patient"}}""" },
         { "a role whose types are a scalar", """{"Federation.Writer":"Patient"}""" },
         { "a role whose types are empty", """{"Federation.Writer":[]}""" },

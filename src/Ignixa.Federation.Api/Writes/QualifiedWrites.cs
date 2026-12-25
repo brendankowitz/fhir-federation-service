@@ -192,8 +192,12 @@ internal sealed class QualifiedWrites
     /// path decodes (every top-level member name, and the <c>resourceType</c> and <c>id</c> values) must also be valid
     /// UTF-16; an escaped lone surrogate cannot be decoded, which <see cref="JsonProperty.Name"/> and
     /// <see cref="JsonElement.GetString"/> report as <see cref="InvalidOperationException"/>. The value kind is checked
-    /// before each value is read, so that exception has no other cause here. Strings this path does not read, such as
-    /// nested values, are the backend's to judge.
+    /// before each value is read, so that exception has no other cause here.
+    /// <para>
+    /// Strings this path does not read, such as nested values, are not validated: an escaped lone surrogate there passes
+    /// admission. That is safe only because nothing decodes or reserializes the body and no write is dispatched (A1). Any
+    /// later code that decodes, rewrites or reserializes nested content, including dispatch (A3), must revalidate it first.
+    /// </para>
     /// </remarks>
     private static bool IsResource(byte[] body, ResourceType type, string? id)
     {

@@ -37,6 +37,17 @@ public sealed class WriteRolesSettingsTests
         failure.Message.ShouldBe("Federation:Host:WriteRoles is missing or invalid.");
     }
 
+    /// <summary>A type index is ASCII digits only: one with a NUL before or after the digits is not an index.</summary>
+    [Theory]
+    [InlineData("0\u0000")]
+    [InlineData("\u00000")]
+    [InlineData("\u0660")]
+    public void WithWritesEnabled_ATypeIndexThatIsNotAsciiDigits_IsRefused(string index)
+    {
+        Should.Throw<InvalidOperationException>(() => Read(writes: true, ($"{Role}:{index}", "Patient")))
+            .Message.ShouldBe("Federation:Host:WriteRoles is missing or invalid.");
+    }
+
     [Fact]
     public void WithWritesEnabled_ANestedEntryAmongValidOnes_IsRefused()
     {
