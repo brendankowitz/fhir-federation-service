@@ -104,8 +104,9 @@ internal sealed class WriteSettings
     /// the two captures must not let a role read and write.
     /// </param>
     /// <param name="readTransport">
-    /// The registry the read transport was built from, or <see langword="null"/> when none is registered. Each write
-    /// credential must also name a different principal from that shard's read credential there, for the same reason.
+    /// Resolves the registry the read transport was built from, or <see langword="null"/> when none is registered. Each
+    /// write credential must also name a different principal from that shard's read credential there, for the same reason.
+    /// It is called once, and only when the switch is valid and on: with writes off nothing is resolved, as in v1.
     /// </param>
     /// <param name="failures">Receives each path-only failure.</param>
     /// <returns>The settings; <see cref="Disabled"/> when writes are off or any write setting is invalid.</returns>
@@ -113,7 +114,7 @@ internal sealed class WriteSettings
         IConfiguration configuration,
         IReadOnlyList<KeyValuePair<string, string?>> settings,
         IEnumerable<string> readRoles,
-        ShardRegistry? readTransport,
+        Func<ShardRegistry?> readTransport,
         List<string> failures)
     {
         if (!TryReadEnabled(configuration, out bool enabled, out string? switchFailure))
@@ -139,7 +140,7 @@ internal sealed class WriteSettings
             failures.Add($"{HostPath}:{WriteRolesKey} must not name a role that {HostPath}:Roles also names.");
         }
 
-        ValidateCredentials(configuration, settings, readTransport, failures);
+        ValidateCredentials(configuration, settings, readTransport(), failures);
         return failures.Count == before ? new WriteSettings(true, grants!.AsReadOnly()) : Disabled;
     }
 

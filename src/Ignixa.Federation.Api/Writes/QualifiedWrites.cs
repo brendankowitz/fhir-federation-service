@@ -163,7 +163,7 @@ internal sealed class QualifiedWrites
             : await AdmitBodyAsync(http, type, id, request.Budget.Token);
     }
 
-    private static async Task<IResult> AdmitBodyAsync(HttpContext http, ResourceType type, string? id, CancellationToken cancellationToken)
+    internal static async Task<IResult> AdmitBodyAsync(HttpContext http, ResourceType type, string? id, CancellationToken cancellationToken)
     {
         if (!IsFhirJson(http.Request.ContentType))
         {
@@ -171,17 +171,26 @@ internal sealed class QualifiedWrites
         }
 
         long? declared = http.Request.ContentLength;
-        byte[]? body = declared > MaxBodyBytes ? null : await ReadBodyAsync(http.Request.Body, declared, cancellationToken);
-        if (body is null)
+        (byte[] Buffer, int Length)? read = declared > MaxBodyBytes ? null : await ReadBodyAsync(http.Request.Body, declared, cancellationToken);
+        if (read is not { } body)
         {
             return SearchOutcome.Error(StatusCodes.Status413PayloadTooLarge, "too-long", "The write body is larger than this host accepts.");
         }
 
-        return IsResource(body, type, id)
-            ? SearchOutcome.Unavailable(LedgerNotConfigured)
-            : SearchOutcome.Invalid(id is null
-                ? $"The body must be a {type.Value} resource."
-                : $"The body must be a {type.Value} resource whose id is the id in the URL.");
+        // Admission owns the only copy of the body's bytes (ReadBodyAsync hands over its working buffer) and clears it on
+        // every outcome, because a body may hold PHI.
+        try
+        {
+            return IsResource(body.Buffer.AsMemory(0, body.Length), type, id)
+                ? SearchOutcome.Unavailable(LedgerNotConfigured)
+                : SearchOutcome.Invalid(id is null
+                    ? $"The body must be a {type.Value} resource."
+                    : $"The body must be a {type.Value} resource whose id is the id in the URL.");
+        }
+        finally
+        {
+            Array.Clear(body.Buffer);
+        }
     }
 
     /// <summary>
@@ -203,15 +212,16 @@ internal sealed class QualifiedWrites
     /// later code that decodes, rewrites or reserializes nested content, including dispatch (A3), must revalidate it first.
     /// </para>
     /// </remarks>
-    private static bool IsResource(byte[] body, ResourceType type, string? id)
+    private static bool IsResource(ReadOnlyMemory<byte> body, ResourceType type, string? id)
     {
-        if (!Utf8.IsValid(body))
+        if (!Utf8.IsValid(body.Span))
         {
             return false;
         }
 
         try
         {
+            // Parsed in place over the caller's buffer: a document over ReadOnlyMemory makes no copy of the body.
             using var document = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 64 });
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
@@ -269,16 +279,21 @@ internal sealed class QualifiedWrites
     /// Reads at most one byte past the limit, so an unannounced oversized body is refused without buffering it. The buffer
     /// starts at the declared length plus one byte (to see the end in the same read) or, when the length is unknown, at
     /// <see cref="InitialBodyBytes"/>, and doubles only as the body arrives, so a small or slow body never holds the whole
-    /// limit. Every working buffer is cleared before it is released, because a body may hold PHI.
+    /// limit. Because a body may hold PHI, every buffer the read outgrows is cleared, and so is the last one unless it is
+    /// handed back: on a refusal, an exception or cancellation nothing of the body remains.
     /// </summary>
     /// <param name="body">The request body.</param>
     /// <param name="declaredLength">The declared <c>Content-Length</c>, or <see langword="null"/> when it is unknown.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
-    /// <returns>The body, or <see langword="null"/> when it exceeds the limit.</returns>
-    internal static async Task<byte[]?> ReadBodyAsync(Stream body, long? declaredLength, CancellationToken cancellationToken)
+    /// <returns>
+    /// The working buffer itself and the body's length in it, not a copy: the caller owns the only plaintext and must clear
+    /// the buffer. <see langword="null"/> when the body exceeds the limit.
+    /// </returns>
+    internal static async Task<(byte[] Buffer, int Length)?> ReadBodyAsync(Stream body, long? declaredLength, CancellationToken cancellationToken)
     {
         byte[] buffer = new byte[declaredLength is >= 0 and <= MaxBodyBytes ? (int)declaredLength.Value + 1 : InitialBodyBytes];
         int total = 0;
+        bool handedOver = false;
         try
         {
             while (true)
@@ -299,7 +314,8 @@ internal sealed class QualifiedWrites
                 int read = await body.ReadAsync(buffer.AsMemory(total), cancellationToken);
                 if (read == 0)
                 {
-                    return buffer[..total];
+                    handedOver = true;
+                    return (buffer, total);
                 }
 
                 total += read;
@@ -307,7 +323,10 @@ internal sealed class QualifiedWrites
         }
         finally
         {
-            Array.Clear(buffer);
+            if (!handedOver)
+            {
+                Array.Clear(buffer);
+            }
         }
     }
 }

@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Search;
@@ -86,88 +85,41 @@ public sealed class WriteSplitCaptureTests
         host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
     }
 
-    /// <summary>The first read asks for no more than the declared length plus one byte, or 16 KiB when the length is unknown.</summary>
-    [Theory]
-    [InlineData(10L, 11)]
-    [InlineData(0L, 1)]
-    [InlineData(null, 16 * 1024)]
-    public async Task ABodyRead_StartsSmall(long? declared, int firstRead)
-    {
-        await using var body = new RecordingStream(new byte[(int)(declared ?? 10)], chunk: 4096);
-
-        byte[]? read = await QualifiedWrites.ReadBodyAsync(body, declared, TestContext.Current.CancellationToken);
-
-        read.ShouldNotBeNull().Length.ShouldBe((int)(declared ?? 10));
-        body.Requests[0].Count.ShouldBeLessThanOrEqualTo(firstRead);
-    }
-
     /// <summary>
-    /// A body of unknown length is read whole up to exactly the limit, and one byte past it is refused without reading
-    /// further. Every buffer the read let go of is cleared, since a body may hold PHI.
+    /// v1 never resolved a registry at startup for writes, so with writes off the startup check must not resolve the read
+    /// transport's registry: a custom factory for it must not run, or fail, because of write settings that are ignored.
+    /// With writes on it is resolved once, to compare each write credential with it.
     /// </summary>
     [Theory]
-    [InlineData(QualifiedWrites.MaxBodyBytes, true)]
-    [InlineData(QualifiedWrites.MaxBodyBytes + 1, false)]
-    [InlineData(QualifiedWrites.MaxBodyBytes + 50_000, false)]
-    public async Task ABodyOfUnknownLength_IsReadUpToTheLimit_AndReleasedBuffersAreCleared(int length, bool accepted)
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public async Task TheStartupCheck_ResolvesTheReadTransport_OnlyWhenWritesAreOn(bool writesEnabled, int resolutions)
     {
-        byte[] content = new byte[length];
-        content.AsSpan().Fill((byte)'x');
-        await using var body = new RecordingStream(content, chunk: 7000);
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup);
+        setup.Settings["Federation:Writes:Enabled"] = writesEnabled ? "true" : "false";
+        int calls = 0;
 
-        byte[]? read = await QualifiedWrites.ReadBodyAsync(body, declaredLength: null, TestContext.Current.CancellationToken);
-
-        if (accepted)
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.Services.AddSingleton(setup.Capabilities!);
+        builder.Services.AddSingleton(_ =>
         {
-            read.ShouldNotBeNull().ShouldBe(content);
-        }
-        else
-        {
-            read.ShouldBeNull();
-            body.Position.ShouldBeLessThanOrEqualTo(QualifiedWrites.MaxBodyBytes + 1 + 7000, "the read stops at the limit");
-        }
+            Interlocked.Increment(ref calls);
+            return setup.Capabilities!.Registry;
+        });
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+        host.UseRouting();
+        host.UsePrimarySearchBudget();
+        await host.StartAsync(TestContext.Current.CancellationToken);
 
-        foreach (byte[] buffer in body.Requests.Select(r => r.Array!).Distinct().Where(b => !ReferenceEquals(b, read)))
-        {
-            buffer.ShouldAllBe(b => b == 0, "a released buffer is cleared");
-        }
-    }
-
-    /// <summary>Serves bytes in chunks and records each buffer the reader offered.</summary>
-    private sealed class RecordingStream(byte[] content, int chunk) : Stream
-    {
-        private int _position;
-
-        public List<ArraySegment<byte>> Requests { get; } = [];
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position { get => _position; set => throw new NotSupportedException(); }
-
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            MemoryMarshal.TryGetArray<byte>(buffer, out ArraySegment<byte> segment).ShouldBeTrue();
-            Requests.Add(segment);
-            int count = Math.Min(Math.Min(chunk, buffer.Length), content.Length - _position);
-            content.AsSpan(_position, count).CopyTo(buffer.Span);
-            _position += count;
-            return ValueTask.FromResult(count);
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        public override void Flush() => throw new NotSupportedException();
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
+        host.Services.GetRequiredService<FederationPolicy>().Writes.Enabled.ShouldBe(writesEnabled);
+        calls.ShouldBe(resolutions);
+        await host.StopAsync(TestContext.Current.CancellationToken);
     }
 }

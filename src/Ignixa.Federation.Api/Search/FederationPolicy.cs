@@ -51,7 +51,7 @@ internal sealed partial class FederationPolicy
     public static void AddStartupCheck(IServiceCollection services, SearchHostSettings host)
     {
         services.AddSingleton(services => Capture(
-            services.GetRequiredService<IConfiguration>(), host.RoleGrants.Keys, services.GetService<ShardRegistry>()));
+            services.GetRequiredService<IConfiguration>(), host.RoleGrants.Keys, services.GetService<ShardRegistry>));
         services.AddSingleton<IValidateOptions<StartupCheck>, Validator>();
         services.AddOptions<StartupCheck>().ValidateOnStart();
     }
@@ -60,10 +60,11 @@ internal sealed partial class FederationPolicy
     /// <param name="configuration">The live configuration.</param>
     /// <param name="readRoles">The roles read admission grants; no write role may be one of them.</param>
     /// <param name="readTransport">
-    /// The registry the read transport was built from, or <see langword="null"/> when the host registers none; each write
-    /// credential must name a different principal from its shard's read credential there.
+    /// Resolves the registry the read transport was built from, or <see langword="null"/> when the host registers none; each
+    /// write credential must name a different principal from its shard's read credential there. Called only when the
+    /// captured write switch is valid and on, so with writes off no registry is resolved at startup, as in v1.
     /// </param>
-    internal static FederationPolicy Capture(IConfiguration configuration, IEnumerable<string> readRoles, ShardRegistry? readTransport)
+    internal static FederationPolicy Capture(IConfiguration configuration, IEnumerable<string> readRoles, Func<ShardRegistry?> readTransport)
     {
         KeyValuePair<string, string?>[] snapshot = PrimarySearchState.Snapshot(configuration);
         if (PrimarySearchState.CheckSectionShape(configuration) is { } section)
