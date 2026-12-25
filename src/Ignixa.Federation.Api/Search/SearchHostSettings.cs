@@ -157,8 +157,8 @@ internal sealed class SearchHostSettings
     /// Presence is decided among the host section's children: a JSON <c>null</c> or <c>{}</c> has neither a value nor
     /// children, and the JSON provider reads <c>[]</c> as an empty value. So the shape test is that the section and each
     /// role have children and carry no non-empty value of their own (some providers give a parent an empty value). A type
-    /// list must use decimal indexes, as an array does; an object of named types is refused. The read <c>Roles</c> keep
-    /// their v1 parsing.
+    /// list must use decimal indexes, as an array does, and each entry must be a single value with no nested settings; an
+    /// object of named types, or an entry that is also a section, is refused. The read <c>Roles</c> keep their v1 parsing.
     /// </remarks>
     private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadWriteGrants(IConfigurationSection section)
     {
@@ -172,7 +172,10 @@ internal sealed class SearchHostSettings
 
         foreach (IConfigurationSection role in roles.GetChildren())
         {
-            if (!IsGroup(role) || role.GetChildren().Any(type => type.Key.Length == 0 || !type.Key.All(char.IsAsciiDigit)))
+            // Each type entry is a single value at a decimal index: one that also had nested settings would grant its value
+            // and silently ignore the rest.
+            if (!IsGroup(role) || role.GetChildren().Any(type =>
+                    type.Key.Length == 0 || !type.Key.All(char.IsAsciiDigit) || type.GetChildren().Any()))
             {
                 throw Invalid(Key);
             }
