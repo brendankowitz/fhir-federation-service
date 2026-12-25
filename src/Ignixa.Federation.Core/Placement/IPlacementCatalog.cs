@@ -8,13 +8,15 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// <para>
 /// <b>Versions.</b> <see cref="RoutingSnapshot.Generation"/> is fixed at 1 and <see cref="RoutingSnapshot.PolicyVersion"/>
-/// starts at 1; neither changes with writes. <see cref="RoutingSnapshot.CatalogVersion"/> starts at 0 and increments
-/// transactionally once per effective directory row mutation; it does not move on a miss, a losing claim, a rollback,
-/// a probe or a ledger-only change. It is a snapshot watermark, comparable only within one recovery incarnation, and
-/// never a compare-and-swap token for unrelated keys. This SQL committed base can include pending units; the
-/// published prefix advances only through contiguous fully verified seal ranges. Disjoint sealed effects can
-/// be used locally, but sealing 12 cannot certify 12 while 11 is pending. An irrecoverable gap keeps writes
-/// closed. Verify ledger-only and cross-key membership separately. Restore fully accounted H, next H+1.
+/// starts at 1; neither changes with writes. <see cref="RoutingSnapshot.CatalogVersion"/> is an activation-qualified
+/// SQL committed base and increments transactionally once per effective directory row mutation; it does not move on
+/// a miss, a losing claim, a rollback, a probe or a ledger-only change. Catalog versions are comparable only within
+/// one <see cref="ActivationVersion.ActivationId"/>; the published contiguous prefix is tracked separately by
+/// <see cref="PublishedWatermark"/>. A catalog version is never a compare-and-swap token for unrelated keys. This SQL
+/// committed base can include pending units; the published prefix advances only through contiguous fully verified
+/// seal ranges. Disjoint sealed effects can be used locally, but sealing 12 cannot certify 12 while 11 is pending.
+/// An irrecoverable gap keeps writes closed. Verify ledger-only and cross-key membership separately. After a restore
+/// to fully accounted H, the next allocated catalog version is H+1.
 /// Qualify snapshots, cache entries, external watermarks and version/continuation tokens by activation GUID;
 /// reject old generations before use. Assignment.Version remains a per-key expectation inside that activation.
 /// </para>
@@ -35,7 +37,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// of an identity the unit already reserved reports <see cref="PlacementRejectReason.Occupied"/>). Once a unit rolls
 /// back or fails, the caller publishes a <c>409</c> or <c>410</c> from it only if that conflict was decided from
 /// sealed committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
-/// <c>503</c>. A standalone read sees committed rows only. A unit from another catalog, provider or database, or one
+/// <c>503</c>. A standalone read sees committed rows only but must still apply the pending-seal barrier; it never
+/// publishes status from an unsealed row. A unit from another catalog, provider or database, or one
 /// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
 /// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
 /// </para>
@@ -72,7 +75,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// exact (shard, type, id). Index by identity for a single seek for any Dispatched or Unknown owner.
 /// <see cref="DispatchState.Blocks"/> is active exactly in those states, not Claimed. Only the owning
 /// operation's Completed or Resolved unit lifts it. Recovery never deletes it. Ledger-only changes therefore
-/// consume no catalog versions and have an empty range.
+/// consume no catalog versions and have an empty range. A POST's barrier member is its gateway-allocated identity
+/// (allocated shard, type and assigned id)—the same identity row and identity-class lock as its Reserved identity—and,
+/// because the ID is freshly allocated, it can overlap only with a transaction entry that references that ID.
 /// </para>
 /// <para>
 /// Every mutation, regardless of interaction or ledger key, takes identity-class K over all its canonical

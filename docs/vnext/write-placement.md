@@ -192,6 +192,8 @@ Restore the highest contiguous fully accounted **H** without a synthetic bump. T
 
 **Cross-key barrier.** At admission the ledger persists an immutable `OperationIdentity` set as part of the binding, keyed by `(ledger key hash, admissionId)`, one member per affected exact `(shard, type, id)`. Index it by identity so one seek finds any `Dispatched` or `Unknown` operation on that identity. The barrier is active exactly while its owner is in either state, not `Claimed`. Only the unit recording `Completed` or `Resolved` for that operation lifts it. Recovery never deletes it. Keeping operation state off `IdentityRecord` avoids bumping the catalog version on ledger transitions: ledger-only units have an empty version range.
 
+A POST's barrier member is its gateway-allocated identity (allocated shard, type and assigned id)—the same identity row and identity-class lock as its Reserved identity—and, because the ID is freshly allocated, it can overlap only with a transaction entry that references that ID.
+
 Every mutation unit, regardless of interaction or ledger key, takes identity-class K over all its canonical exact identities before reading the barrier latest-committed. Follow ledger → placement → identity → evidence head, ordinal within each class. This includes ledger-only units, placement transitions, V6 import and transaction entries. Lock a transaction's entire identity set together. `Claimed → Dispatched` checks under that same K: if another `Dispatched` or `Unknown` operation overlaps any identity, refuse authorization with `409` for the whole transaction. Disjoint mutations proceed.
 
 ### Permit commitment

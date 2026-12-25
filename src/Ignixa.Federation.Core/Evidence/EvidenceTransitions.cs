@@ -34,8 +34,9 @@ public static class EvidenceTransitions
     public const string Unknown = "Unknown";
 
     /// <summary>
-    /// Ledger: a proven resolution of <see cref="Unknown"/>. It appends at sequence 4 and never overwrites the
-    /// <see cref="Unknown"/> link.
+    /// Ledger: a proven resolution of <see cref="Unknown"/>. It appends after the <see cref="Unknown"/> record on
+    /// that ledger chain, possibly after intervening audit records. Readers must not infer meaning from the sequence
+    /// number alone; it never overwrites the <see cref="Unknown"/> link.
     /// </summary>
     public const string Resolved = "Resolved";
 

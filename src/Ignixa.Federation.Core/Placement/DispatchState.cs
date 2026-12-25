@@ -40,8 +40,9 @@ public sealed class AdmissionBinding
 
 /// <summary>
 /// Unit-local authorization for one locked read. Issue only after fencing any previous claimant under L,
-/// checking barriers under identity K and reauthorizing the original binding. Discard when locks are released;
-/// only the original execution retains the in-memory permit secret, inert until confirmed commit and seal.
+/// checking barriers under identity K and reauthorizing the original binding. The holder keeps the permit secret only
+/// in memory until it is consumed by the send; discard this authorization after the send is authorized or the unit
+/// ends, and never persist it.
 /// </summary>
 public sealed class ClaimAuthorization
 {
