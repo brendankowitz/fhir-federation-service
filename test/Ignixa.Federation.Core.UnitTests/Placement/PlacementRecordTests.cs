@@ -16,6 +16,7 @@ public sealed class PlacementRecordTests
     private static readonly ReservationOwner Owner = ReservationOwner.Parse(new string('a', 64));
     private static readonly QualifiedIdentity Identity = new(East, Patient, A1);
     private static readonly string RegistryVersion = new('0', 64);
+    private static readonly ActivationVersion Baseline = new(Guid.NewGuid(), 0);
 
     [Fact]
     public void QualifiedIdentity_IncludesTheShardInEquality()
@@ -125,7 +126,8 @@ public sealed class PlacementRecordTests
     {
         var assignments = new List<Assignment> { new(Key, East, 1, 1) };
         var identities = new List<IdentityRecord> { new(Identity, Key, 1, IdentityState.Committed, Owner) };
-        var snapshot = new RoutingSnapshot(RegistryVersion, 1, 1, 0, new DeletePlacement(Identity), assignments, identities);
+        var snapshot = new RoutingSnapshot(RegistryVersion, 1, 1, Baseline, new DeletePlacement(Identity), assignments, identities);
+        snapshot.CatalogVersion.ShouldBe(Baseline);
 
         assignments.Clear();
         identities.Clear();
@@ -144,7 +146,8 @@ public sealed class PlacementRecordTests
     public void Snapshot_RejectsOutOfRangeVersions(string registryVersion, long generation, int policyVersion, long catalogVersion)
     {
         Should.Throw<ArgumentOutOfRangeException>(() =>
-            new RoutingSnapshot(registryVersion, generation, policyVersion, catalogVersion, new DeletePlacement(Identity), [], []));
+            new RoutingSnapshot(registryVersion, generation, policyVersion, new ActivationVersion(Baseline.ActivationId, catalogVersion),
+                new DeletePlacement(Identity), [], []));
     }
 
     [Theory]
@@ -154,19 +157,20 @@ public sealed class PlacementRecordTests
     public void Snapshot_RejectsANonCanonicalRegistryVersion(string registryVersion)
     {
         Should.Throw<ArgumentException>(() =>
-            new RoutingSnapshot(registryVersion, 1, 1, 0, new DeletePlacement(Identity), [], []));
+            new RoutingSnapshot(registryVersion, 1, 1, Baseline, new DeletePlacement(Identity), [], []));
     }
 
     [Fact]
     public void Snapshot_RejectsNullsAndNullElements()
     {
         var query = new DeletePlacement(Identity);
-        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(null!, 1, 1, 0, query, [], []));
-        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, 0, null!, [], []));
-        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, 0, query, null!, []));
-        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, 0, query, [], null!));
-        Should.Throw<ArgumentException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, 0, query, [null!], []));
-        Should.Throw<ArgumentException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, 0, query, [], [null!]));
+        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(null!, 1, 1, Baseline, query, [], []));
+        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, null!, query, [], []));
+        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, Baseline, null!, [], []));
+        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, Baseline, query, null!, []));
+        Should.Throw<ArgumentNullException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, Baseline, query, [], null!));
+        Should.Throw<ArgumentException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, Baseline, query, [null!], []));
+        Should.Throw<ArgumentException>(() => new RoutingSnapshot(RegistryVersion, 1, 1, Baseline, query, [], [null!]));
     }
 
     [Theory]

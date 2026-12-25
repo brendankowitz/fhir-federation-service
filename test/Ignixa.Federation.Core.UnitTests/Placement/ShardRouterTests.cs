@@ -8,6 +8,7 @@ namespace Ignixa.Federation.Core.UnitTests.Placement;
 public sealed class ShardRouterTests
 {
     private static readonly ShardRegistry Registry = PlacementSeedTests.ThreeShards();
+    private static readonly ActivationVersion CatalogBase = new(Guid.NewGuid(), 7);
     private static readonly ShardAlias East = ShardAlias.Parse("k7q2");
     private static readonly ShardAlias West = ShardAlias.Parse("p9xm");
     private static readonly ShardAlias Unknown = ShardAlias.Parse("zzzz");
@@ -561,7 +562,7 @@ public sealed class ShardRouterTests
         string? registryVersion = null,
         long generation = 1,
         int policyVersion = 1) =>
-        new(registryVersion ?? Registry.Version, generation, policyVersion, CatalogVersion: 7, query, [.. assignments ?? []], [.. identities ?? []]);
+        new(registryVersion ?? Registry.Version, generation, policyVersion, CatalogBase, query, [.. assignments ?? []], [.. identities ?? []]);
 
     private static Assignment Assigned(PlacementKey key, ShardAlias alias, long epoch = 1) => new(key, alias, epoch, Version: 1);
 

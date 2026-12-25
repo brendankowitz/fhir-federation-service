@@ -11,14 +11,19 @@ namespace Ignixa.Federation.Core.Placement;
 /// starts at 1; neither changes with writes. <see cref="RoutingSnapshot.CatalogVersion"/> starts at 0 and increments
 /// transactionally once per effective directory row mutation; it does not move on a miss, a losing claim, a rollback,
 /// a probe or a ledger-only change. It is a snapshot watermark, comparable only within one recovery incarnation, and
-/// never a compare-and-swap token for unrelated keys.
+/// never a compare-and-swap token for unrelated keys. This SQL committed base can include pending units; the
+/// published prefix advances only through contiguous fully verified seal ranges. Disjoint sealed effects can
+/// be used locally, but sealing 12 cannot certify 12 while 11 is pending. An irrecoverable gap keeps writes
+/// closed. Verify ledger-only and cross-key membership separately. Restore fully accounted H, next H+1.
+/// Qualify snapshots, cache entries, external watermarks and version/continuation tokens by activation GUID;
+/// reject old generations before use. Assignment.Version remains a per-key expectation inside that activation.
 /// </para>
 /// <para>
 /// <b>Units.</b> Every mutation (<see cref="ClaimAsync"/>, <see cref="ReserveIdentityAsync"/> and
 /// <see cref="TransitionAsync"/>) requires a live <see cref="IPlacementUnitOfWork"/> and never runs in a transaction of
 /// its own: a <see langword="null"/> unit throws <see cref="ArgumentNullException"/> before any work. A mutation's
 /// result is provisional and private to its unit until <see cref="IPlacementUnitOfWork.CommitAsync"/> succeeds, and
-/// that commit is the only place its evidence is appended and its SQL transaction committed, in that order. So no
+/// that commit owns member and manifest appends, SQL commit and verified seal, in that order. So no
 /// caller can observe a claimed assignment or a reservation that committed before its evidence was durable. Only the
 /// reads (<see cref="FindIdentityAsync"/> and <see cref="ReadAsync"/>) accept <see langword="null"/>, which runs them in
 /// a standalone short read transaction. A call with a unit borrows the unit's connection and transaction, sees its
@@ -29,7 +34,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// earlier mutation call when it arose; otherwise it can come from the unit's own provisional state (a second reserve
 /// of an identity the unit already reserved reports <see cref="PlacementRejectReason.Occupied"/>). Once a unit rolls
 /// back or fails, the caller publishes a <c>409</c> or <c>410</c> from it only if that conflict was decided from
-/// committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
+/// sealed committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
 /// <c>503</c>. A standalone read sees committed rows only. A unit from another catalog, provider or database, or one
 /// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
 /// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
@@ -38,9 +43,11 @@ namespace Ignixa.Federation.Core.Placement;
 /// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and
 /// expected database name; neither is ever read from the store. Every transaction it opens, whether a unit from
 /// <see cref="BeginAsync"/> or a standalone short read, first, before any other work, locks the singleton control row
-/// and holds that lock until the transaction ends: exclusive for a unit, shared for a standalone read. Both modes
-/// conflict with every activation, closure and recovery change, so the verified state cannot change underneath the
-/// transaction; a stable snapshot alone is not enough. Under that lock the transaction requires the persisted
+/// and holds that activation fence (F) until transaction end. Ordinary units, standalone reads, probes and
+/// single-attempt settlement take shared F. Activation, closure and incarnation-wide recovery require exclusive
+/// F and check authorized source/destination pairs and gate state instead of requiring an open gate. Ordinary
+/// work requires open, reconciled state and verified registry, policy and generation pins. A snapshot alone
+/// cannot fence activation. Under F the transaction requires the persisted
 /// database name, the name of the database the connection is actually in (<c>DB_NAME()</c> on SQL Server) and the
 /// expected database name to be equal, and the persisted activation to equal the expected activation. Names compare
 /// exactly, by binary ordinal (<c>BIN2</c>) with equal byte lengths, so collation, case and trailing spaces never
@@ -48,6 +55,25 @@ namespace Ignixa.Federation.Core.Placement;
 /// row, or a missing or null persisted value fails closed with <see cref="PlacementUnavailableException"/>: nothing is
 /// read, claimed, reserved or transitioned. The verified activation is
 /// <see cref="IPlacementUnitOfWork.ActivationId"/>.
+/// </para>
+/// <para>
+/// <b>F → K → C.</b> Under F take transaction-owned exclusive mutation locks K on the full affected set,
+/// including absent keys: ledger, placement, exact identities, evidence heads, then ordinal framed bytes
+/// within class. Existing immutable assignment lookups need no exclusive lock. Require consistent committed
+/// reads plus own changes. Read attempts, pending membership and preconditions latest-committed after lock
+/// acquisition; restart stale snapshots. On a new dependency release every lock before discovering or
+/// restarting with a wider set. On pending membership end the entire transaction, independently settle the
+/// whole predecessor under fresh F and all its K, then restart and revalidate before use or publication.
+/// Never widen or recursively settle under held locks. Disjoint work proceeds.
+/// </para>
+/// <para>
+/// Bound Blob I/O and abort the SQL transaction on timeout. After all precommit evidence is durable, acquire
+/// the transactional counter C last only for effective catalog changes. From the current counter v, not the
+/// snapshot, persist v+n and map v+i to catalog member i in manifest order. Hold C through immediate COMMIT,
+/// never during Blob I/O. No shard I/O under SQL locks. Pending SQL is not publishable until seal verification
+/// and cleanup. Concurrent settlers serialize on the same full K; the second sees cleanup or adopts the same
+/// seal. Absence proves rollback only after the transaction ended on the intact primary, never on timeout,
+/// failover or restore.
 /// </para>
 /// <para>
 /// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw
@@ -65,7 +91,7 @@ public interface IPlacementCatalog
     /// <summary>Opens a unit of work for a sequence of calls that must commit together.</summary>
     /// <param name="cancellationToken">Cancels opening the unit.</param>
     /// <returns>
-    /// An open unit whose transaction already holds the exclusive control-row lock and has verified the bound
+    /// An open unit whose transaction already holds shared F through transaction end and has verified the bound
     /// activation and database under it. Disposing it rolls back only while it is known not to have committed; see
     /// <see cref="IPlacementUnitOfWork"/>.
     /// </returns>

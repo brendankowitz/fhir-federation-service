@@ -8,18 +8,20 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Created by <see cref="IPlacementCatalog.BeginAsync"/>, which takes the exclusive control-row lock and verifies the
+/// Created by <see cref="IPlacementCatalog.BeginAsync"/>, which takes shared activation fence F and verifies the
 /// provider's bound activation and database under it, inside the unit's transaction, before returning the unit; the
 /// lock is held until the transaction ends (see the Activation remarks on <see cref="IPlacementCatalog"/>). A mismatch
 /// or missing value fails closed with <see cref="PlacementUnavailableException"/> and yields no unit. Every call that
 /// receives the unit borrows the same connection and transaction and never commits or disposes it. Reads inside the
-/// unit see its own provisional changes.
+/// unit see its own provisional changes. Follow F → K → C as specified by <see cref="IPlacementCatalog"/>:
+/// latest committed after canonical affected-key locks, restart stale snapshots, end the whole transaction
+/// before settlement or widening. Bound Blob I/O and abort SQL on timeout. No Blob I/O under counter lock C.
 /// </para>
 /// <para>
 /// Everything derived inside the unit is private to it until <see cref="CommitAsync"/> succeeds: mutation results,
 /// read results, routing decisions and conflicts. No success is published before then. A conflict that arose after
 /// the unit's first mutation call can come from the unit's own provisional rows, so after a rollback or failure the
-/// caller publishes a <c>409</c> or <c>410</c> only for a conflict decided from committed rows, and otherwise re-checks
+/// caller publishes a <c>409</c> or <c>410</c> only for a conflict decided from sealed committed rows, otherwise re-checks
 /// in a fresh gated transaction or returns <c>503</c> (see the Units remarks on <see cref="IPlacementCatalog"/>).
 /// </para>
 /// <para>
@@ -42,7 +44,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// called, or a doomed one. A <see cref="CommitAsync"/> that failed before sending COMMIT has already rolled back, so
 /// disposal only releases the connection. After an unconfirmed COMMIT, disposal releases the connection and establishes
 /// nothing about the outcome. <see cref="PlacementUnavailableException"/> is payload-free, so a caller cannot tell the
-/// two failed-commit phases apart and treats either as possibly committed: it does not dispatch and recovers as above.
+/// failure phases apart and treats failure as possibly committed: it does not dispatch and recovers as above.
 /// </para>
 /// <para>
 /// The unit has a single sequential caller: no concurrent use, no nesting, no ambient enlistment, and no network calls
