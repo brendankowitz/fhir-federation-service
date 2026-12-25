@@ -117,18 +117,19 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// itself one of the unit's frozen effective ledger-stream changes: the unit validates it with every other
     /// change before any append and appends it before <c>Resolved</c> in the same <see cref="CommitAsync"/>, so
     /// <c>Resolved</c> references its durable receipt. Before any append, the unit checks the caller's proof
-    /// reference against the stable identity of that frozen record, its ledger key and ledger-stream sequence,
-    /// never against a blob receipt, which does not exist yet. The persisted proof reference in <c>Resolved</c>
-    /// also carries the audit record's receipt, blob name and content hash. As with
+    /// reference against the frozen record's ledger key and ledger-stream sequence. The persisted proof reference
+    /// in <c>Resolved</c> also carries the audit record's receipt (blob name and content hash). As with
     /// <see cref="EvidenceRecord.PrevHash"/>, the unit binds it only after the audit append or adoption returns: it
     /// rebuilds <c>Resolved</c> with that returned receipt before appending it. An adopted record's hash can differ
-    /// from the candidate's, so no check before the first append can compare it. A caller-supplied receipt value
-    /// that conflicts with the returned receipt throws <see cref="ArgumentException"/> before <c>Resolved</c> is
-    /// appended; the unit rolls back without sending COMMIT and is doomed. The audit record may already be
-    /// durable. That is safe: it is an orphan with no <c>Resolved</c> and no SQL row, recovery never treats it as
-    /// resolving the ledger key, and the key stays <c>Unknown</c>. The record contains the admin principal hash,
-    /// claimed outcome, ledger key hash and permit ID; the key hash and permit ID must match that exact ledger key
-    /// and operation, so one attestation cannot resolve another key. It carries the current writing activation,
+    /// from the candidate's, so no check before the first append can compare it. If a caller-supplied value
+    /// conflicts with the returned receipt, <see cref="CommitAsync"/> throws <see cref="ArgumentException"/>
+    /// and the doomed unit rolls back without sending COMMIT. This attempt appends no <c>Resolved</c> and makes
+    /// no SQL state change. The audit record alone does not resolve the ledger key.
+    /// </para>
+    /// <para>
+    /// The audit record contains the admin principal hash, claimed outcome, ledger key hash and permit ID.
+    /// The key hash and permit ID must match that exact ledger key and operation, so one attestation cannot
+    /// resolve another key. The record carries the current writing activation,
     /// while the attested dispatch may come from a verified predecessor activation. For an
     /// <c>operatorAttestation</c> the unit verifies only that an authorized operator attested the supplied outcome
     /// for that ledger key and permit, not that the backend produced it. Its proof kind remains in evidence and the
@@ -164,7 +165,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <b>Receipts.</b> Each returned receipt, its blob name and content hash, is written in the unit's transaction,
     /// so the receipts commit with the rows or not at all. COMMIT is sent only after every record is durable and every
     /// receipt is recorded. Records already appended stay durable even if the unit rolls back; they prove a decision,
-    /// never a commit.
+    /// never a commit. Recovery adopts a durable <c>Resolved</c> with no corresponding SQL commit only for an
+    /// identical decision under the <see cref="IEvidenceWriter"/> rules, including a matching fingerprint,
+    /// caller-scope hash and interaction kind.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="evidence"/> is <see langword="null"/>.</exception>

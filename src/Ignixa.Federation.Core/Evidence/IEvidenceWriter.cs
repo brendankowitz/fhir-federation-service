@@ -14,14 +14,19 @@ namespace Ignixa.Federation.Core.Evidence;
 /// and the commit: it freezes the unit, appends the unit's evidence through this writer in dependency order, and only
 /// then commits. Evidence for every change is durable before the single SQL commit, and nothing is dispatched until
 /// that commit is confirmed. A caller never appends a unit-owned decision itself; it passes the records to
-/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>. Before the first append, the unit fills omitted derived
-/// facts and validates supplied facts against the frozen changes, including the caller's required create or delete
-/// proof reference for <c>Committed</c> or <c>Retired</c>, sanitized outcome and attributed ledger receipt for
+/// <see cref="Placement.IPlacementUnitOfWork.CommitAsync"/>. Except for the audit receipt described below, the unit
+/// fills omitted derived facts and validates supplied facts against the frozen changes before the first append.
+/// The unit checks the caller's required create or delete proof reference for <c>Committed</c> or
+/// <c>Retired</c>, sanitized outcome and attributed ledger receipt for
 /// <c>Completed</c>, and sanitized outcome and attributable proof reference for <c>Resolved</c>. The record carries
 /// the current writing activation. Each proof reference and attributed ledger receipt must carry its origin
 /// activation, either the current activation or a predecessor in its verified activation lineage.
-/// Missing or mismatched required caller evidence or conflicting derived values doom the unit
-/// with <see cref="ArgumentException"/> before this writer is called.
+/// Missing or mismatched required caller evidence or conflicting derived values doom the unit with
+/// <see cref="ArgumentException"/>. All such errors are rejected before this writer is called except a conflict
+/// with the audit receipt bound into an attestation-backed <c>Resolved</c>. The unit checks the proof reference
+/// against the audit record's ledger key and ledger-stream sequence before the first append, but compares any
+/// caller-supplied receipt with the returned receipt only after this writer appends or adopts the audit record.
+/// On a receipt conflict, the unit rolls back without appending <c>Resolved</c> or sending COMMIT.
 /// </para>
 /// <para>
 /// The unit binds each record's predecessor hash to the durable receipt this writer returned for its predecessor
