@@ -369,3 +369,13 @@ Keep v1 read-only per-shard credentials unchanged. Use separate per-shard identi
 | Post-dispatch deadline or uncertain transport | First response `504` or `502`, with a sanitized unknown-outcome diagnostic. The federation returns `409` for same-request, same-key attempts until it reconciles the result. |
 | Backend authentication or profile drift | `502`, `exception`. Alert for the shard. Do not return caller `401` or `403`. |
 | Retired qualified identity | Authorized federation callers receive `410`, never a redirect. |
+
+## Provider obligations not yet demonstrated
+
+Nothing in #76 demonstrates any of the following. Each is evidence required before writes are enabled, tracked by [#88](https://github.com/brendankowitz/fhir-federation-service/issues/88):
+
+- **Key custody.** `IPlacementKeyProtector` keys held, versioned and rotated by a custodian outside the store.
+- **Encrypted replay, and rebuild from zero SQL.** The encrypted replay envelope, and rebuilding the catalog and ledger from sealed evidence with no surviving SQL.
+- **Physical locking.** F, K and C taken by a real provider with the ordering, coverage and restart behaviour specified in [Commit](#commit).
+- **Certified drain.** An `IDispatchFence` implementation whose revocation and local and backend drain are certified (see [Dispatch fence and drain](#dispatch-fence-and-drain)).
+- **Seal-before-send.** No dispatch, publication or acknowledgement before confirmed COMMIT and a verified seal.
