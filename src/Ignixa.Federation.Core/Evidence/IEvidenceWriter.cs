@@ -32,9 +32,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </para>
 /// <para>
 /// The unit binds each record's predecessor hash to the durable receipt this writer returned for its predecessor
-/// and records every receipt in the same SQL transaction. A failed or uncertain append dooms the unit: the commit
-/// rolls back and throws <see cref="Placement.PlacementUnavailableException"/>, the write fails with 503 before any
-/// dispatch, and no other owner is chosen.
+/// and records every receipt in the same SQL transaction. A failed or uncertain precommit append dooms the unit:
+/// roll back and throw <see cref="Placement.PlacementUnavailableException"/>. Failed sealing after COMMIT leaves
+/// the original pending obligation for settlement. Neither failure authorizes a send or a change of owner.
 /// </para>
 /// <para>
 /// When the store reports the attempt path already exists (a create-only conflict, 412), an implementation reads the
@@ -67,8 +67,11 @@ public interface IEvidenceWriter
     /// </summary>
     Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default);
 
-    /// <summary>Reads and validates the complete primary manifest against its exact receipt or fails closed.</summary>
-    Task<EvidenceManifest> GetManifestAsync(ManifestReceipt receipt, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Reads the complete primary manifest by attempt, even when the SQL receipt is missing. Verify path and
+    /// bytes or fail closed; compare the returned receipt to any surviving SQL or sealed binding before use.
+    /// </summary>
+    Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default);
 
     /// <summary>Reads canonical bytes, verifies hash, attempt and logical position against the receipt, and decodes facts.</summary>
     Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default);

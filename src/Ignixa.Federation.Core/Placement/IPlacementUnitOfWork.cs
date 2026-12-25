@@ -162,7 +162,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt
     /// returned for an earlier record in this call, whether appended or adopted, or else the receipt recorded for that
     /// key and the previous sequence, read under the unit's lock. At sequence 1 the key must have no recorded receipt.
-    /// The unit constructs a bound record with that attempt and <see cref="EvidenceRecord.PrevHash"/> set to 64
+    /// The unit calls <see cref="EvidenceDraft.Bind"/> with that attempt and actual receipt, setting
+    /// <see cref="EvidenceRecord.PrevHash"/> to 64
     /// zeroes at genesis and otherwise to that receipt's
     /// <see cref="EvidenceReceipt.ContentHash"/>, which reruns the record's validation, and only then encodes and appends
     /// it. A predecessor fixed before its own append cannot be trusted, because an adopted record keeps its original

@@ -41,6 +41,30 @@ public sealed class EvidenceRecordTests
             facts ?? new Dictionary<string, string>()), Attempt, prevHash ?? (sequence == 1 ? Zeroes : Chained));
 
     [Fact]
+    public void Bind_UsesTheActualReceiptOnlyAtTheImmediatelyPrecedingLogicalPosition()
+    {
+        const string KeyHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        var draft = new EvidenceDraft(EvidenceStream.Ledger, "616263", EvidenceTransitions.Dispatched,
+            Target, Activation, 2, Now, new Dictionary<string, string>());
+        string path = $"attempts/{Attempt:D}/ledger/{KeyHash}/0000000001.json";
+        var adopted = new EvidenceReceipt(path, new string('b', 64));
+        draft.Bind(Attempt, adopted).PrevHash.ShouldBe(adopted.ContentHash);
+        draft.Bind(Guid.NewGuid(), adopted).PrevHash.ShouldBe(adopted.ContentHash);
+        Make().Draft.Bind(Attempt, null).PrevHash.ShouldBe(Zeroes);
+        Should.Throw<ArgumentException>(() => Make().Draft.Bind(Attempt, adopted));
+        Should.Throw<ArgumentException>(() => draft.Bind(Attempt, null));
+        foreach (string wrong in new[]
+        {
+            path.Replace("ledger", "placement", StringComparison.Ordinal),
+            path.Replace(KeyHash, Chained, StringComparison.Ordinal),
+            path.Replace("0000000001", "0000000002", StringComparison.Ordinal),
+        })
+        {
+            Should.Throw<ArgumentException>(() => draft.Bind(Attempt, new EvidenceReceipt(wrong, Chained)));
+        }
+    }
+
+    [Fact]
     public void Constructor_AcceptsEveryKnownTransitionOfItsStream()
     {
         foreach (string t in new[] { "Assigned", "Reserved", "Committed", "Retired" })

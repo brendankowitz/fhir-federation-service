@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Security.Cryptography;
 using Ignixa.Federation.Core.Placement;
 
 namespace Ignixa.Federation.Core.Evidence;
@@ -71,6 +72,29 @@ public sealed record EvidenceDraft(
 
     /// <summary>Gets the immutable replay facts.</summary>
     public IReadOnlyDictionary<string, string> Facts { get; } = FreezeFacts(Facts);
+
+    /// <summary>
+    /// Binds the validated draft to the locked head or actual earlier in-unit receipt, absent only at genesis.
+    /// The unit establishes canonical membership; the logical chain crosses physical attempts.
+    /// </summary>
+    public EvidenceRecord Bind(Guid attemptId, EvidenceReceipt? predecessor)
+    {
+        if (predecessor is null)
+        {
+            return Sequence == 1
+                ? new EvidenceRecord(this, attemptId, new string('0', 64))
+                : throw new ArgumentException("Missing predecessor.", nameof(predecessor));
+        }
+
+        string stream = Stream == EvidenceStream.Placement ? "placement" : "ledger";
+        string keyHash = Convert.ToHexStringLower(SHA256.HashData(Convert.FromHexString(RecordKey)));
+        if (predecessor.Sequence != Sequence - 1 || predecessor.Chain != $"{stream}/{keyHash}")
+        {
+            throw new ArgumentException("Receipt does not precede this position.", nameof(predecessor));
+        }
+
+        return new EvidenceRecord(this, attemptId, predecessor.ContentHash);
+    }
 
     /// <summary>
     /// Determines whether another record is equal in every field. Facts compare by exact content, and so does

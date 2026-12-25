@@ -15,10 +15,9 @@ public sealed class CommitProtocolTests
     [Fact]
     public void Recovery_CannotReturnACapability()
     {
-        Type? recovery = typeof(IEvidenceWriter).Assembly.GetType("Ignixa.Federation.Core.Evidence.IEvidenceRecovery");
-        recovery.ShouldNotBeNull();
-        recovery.GetMethod("SettleAsync")!.ReturnType.ShouldBe(typeof(Task));
-        recovery.GetMethod("ReconcileAsync")!.ReturnType.ShouldBe(typeof(Task));
+        Type recovery = typeof(IEvidenceRecovery);
+        recovery.GetMethod(nameof(IEvidenceRecovery.SettleAsync))!.ReturnType.ShouldBe(typeof(Task));
+        recovery.GetMethod(nameof(IEvidenceRecovery.ReconcileAsync))!.ReturnType.ShouldBe(typeof(Task));
     }
 
     [Theory]
@@ -111,6 +110,20 @@ public sealed class CommitProtocolTests
         seal.Range.First.ShouldBeNull();
         seal.Mutations.ShouldBeEmpty();
         Should.Throw<ArgumentException>(() => new CommitSeal(manifest, Receipt, new VersionRange(Activation, 1, 1)));
+    }
+
+    [Fact]
+    public void Manifest_RequiresExternalPredecessorDependencyAcrossAttempts()
+    {
+        Guid previous = Guid.NewGuid();
+        var member = new ManifestMember(Member("ledger", 2), Member("ledger", 1, previous));
+        Should.Throw<ArgumentException>(() => Manifest(member));
+        ManifestReceipt[] dependencies = [new(previous, Hash)];
+        var manifest = new EvidenceManifest(Attempt, Activation, Hash, [member], [Hash], dependencies);
+        dependencies[0] = Receipt;
+        manifest.Dependencies.Single().AttemptId.ShouldBe(previous);
+        var seal = new CommitSeal(manifest, Receipt, VersionRange.Empty(Activation));
+        new SealReceipt(seal, Hash).BlobName.ShouldBe($"attempts/{Attempt:D}/seal.json");
     }
 
     [Fact]
