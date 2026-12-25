@@ -69,6 +69,15 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </remarks>
     PlacementLockSet Locks { get; }
 
+    /// <summary>Gets a value indicating whether <see cref="CommitAsync"/> has begun on this unit.</summary>
+    /// <remarks>
+    /// Read-only phase indicator, <see langword="true"/> from the moment <see cref="CommitAsync"/> is entered, whether
+    /// it later succeeded, failed or is still uncertain, and never reset. Once it is set the unit may have sent COMMIT,
+    /// so a failure, including a lock-widening request, goes to settlement and never to restart; see
+    /// <see cref="PlacementUnitRunner"/>.
+    /// </remarks>
+    bool CommitStarted { get; }
+
     /// <summary>
     /// Freezes, validates and binds <paramref name="evidence"/>, commits once and settles its seal.
     /// </summary>

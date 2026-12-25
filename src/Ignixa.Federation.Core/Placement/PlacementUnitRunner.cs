@@ -21,7 +21,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// <b>Bounds.</b> At most <see cref="MaxRestarts"/> restarts follow the first attempt, all under the caller's
 /// cancellation and deadline; one more widening request throws a payload-free
-/// <see cref="PlacementUnavailableException"/> (503). Only the widening exception restarts. Every other exception,
+/// <see cref="PlacementUnavailableException"/> (503). Only the widening exception restarts, and only before
+/// <see cref="IPlacementUnitOfWork.CommitStarted"/>: once commit has begun COMMIT may have been sent, so a widening
+/// request then also throws the payload-free 503 and the caller settles; it never restarts. Every other exception,
 /// including <see cref="PlacementConflictException"/>, <see cref="PlacementUnavailableException"/> from an uncertain
 /// COMMIT (which goes to settlement, never to restart) and <see cref="OperationCanceledException"/>, propagates after
 /// the unit is disposed.
@@ -50,7 +52,10 @@ public static class PlacementUnitRunner
     /// <param name="cancellationToken">Cancels before each attempt, and is passed to the catalog and the body.</param>
     /// <returns>The result of the attempt that completed.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
-    /// <exception cref="PlacementUnavailableException">The body still required widening after <see cref="MaxRestarts"/> restarts.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// The body still required widening after <see cref="MaxRestarts"/> restarts, or required it after
+    /// <see cref="IPlacementUnitOfWork.CommitStarted"/>.
+    /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static async Task<T> RunAsync<T>(
         IPlacementCatalog catalog,
@@ -66,9 +71,10 @@ public static class PlacementUnitRunner
         for (int restarts = 0; ; restarts++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            IPlacementUnitOfWork? unit = null;
             try
             {
-                IPlacementUnitOfWork unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+                unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
                 await using (unit.ConfigureAwait(false))
                 {
                     return await body(unit, cancellationToken).ConfigureAwait(false);
@@ -76,7 +82,8 @@ public static class PlacementUnitRunner
             }
             catch (PlacementLockWideningRequiredException widening)
             {
-                if (restarts == MaxRestarts)
+                // Once commit has begun, COMMIT may have been sent: the outcome is uncertain and goes to settlement.
+                if (unit is { CommitStarted: true } || restarts == MaxRestarts)
                 {
                     throw new PlacementUnavailableException();
                 }

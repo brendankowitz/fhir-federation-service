@@ -68,6 +68,23 @@ public sealed class PlacementUnitRunnerTests
     }
 
     [Fact]
+    public async Task Run_SendsAWideningAfterCommitStartedToSettlementNotRestart()
+    {
+        var catalog = new FakeCatalog();
+
+        PlacementUnavailableException error = await Should.ThrowAsync<PlacementUnavailableException>(() =>
+            PlacementUnitRunner.RunAsync<int>(catalog, Initial, async (unit, token) =>
+            {
+                await unit.CommitAsync([], token);
+                throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger]);
+            }, TestContext.Current.CancellationToken));
+
+        catalog.Begun.ShouldBe([Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+        error.InnerException.ShouldBeNull();
+    }
+
+    [Fact]
     public async Task Run_PropagatesAnyOtherFailureWithoutRestart()
     {
         var catalog = new FakeCatalog();
@@ -174,8 +191,13 @@ public sealed class PlacementUnitRunnerTests
 
         public PlacementLockSet Locks { get; } = locks;
 
-        public Task CommitAsync(IReadOnlyList<Ignixa.Federation.Core.Evidence.EvidenceDraft> evidence, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public bool CommitStarted { get; private set; }
+
+        public Task CommitAsync(IReadOnlyList<Ignixa.Federation.Core.Evidence.EvidenceDraft> evidence, CancellationToken cancellationToken = default)
+        {
+            CommitStarted = true;
+            return Task.CompletedTask;
+        }
 
         public ValueTask DisposeAsync()
         {
