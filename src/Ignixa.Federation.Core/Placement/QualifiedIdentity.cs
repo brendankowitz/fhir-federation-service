@@ -19,4 +19,9 @@ public sealed record QualifiedIdentity(ShardAlias ShardAlias, ResourceType Type,
 
     /// <summary>Gets the logical id on that shard.</summary>
     public ResourceId Id { get; } = Id ?? throw new ArgumentNullException(nameof(Id));
+
+    /// <summary>Returns a redacted description that reveals the shard and type but not the id.</summary>
+    /// <returns>A redacted description.</returns>
+    /// <remarks>The id can name a patient's resource, and this record is nested in logged placement records.</remarks>
+    public override string ToString() => $"QualifiedIdentity {{ ShardAlias = {ShardAlias}, Type = {Type}, Id = <redacted> }}";
 }

@@ -36,4 +36,9 @@ public sealed record CreatePlacement(ResourceType Type, ResourceId Id, Placement
 
     /// <summary>Gets the shard a qualified create addresses, if any.</summary>
     public ShardAlias? RequestedShard { get; } = RequestedShard;
+
+    /// <summary>Returns a redacted description that reveals the type, key kind and requested shard but not the id.</summary>
+    /// <returns>A redacted description.</returns>
+    public override string ToString() =>
+        $"CreatePlacement {{ Type = {Type}, Id = <redacted>, Key = {Key}, RequestedShard = {RequestedShard} }}";
 }
