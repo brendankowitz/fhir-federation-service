@@ -3,7 +3,7 @@
 # Both base images are pinned by digest (the multi-platform index; the tag is kept for readers), and the shipped
 # projects restore in locked mode from their committed packages.lock.json, so a release tag fixes every input. To move
 # to a newer base, resolve the tag's current digest (docker buildx imagetools inspect <image>:<tag>) and update it here.
-FROM mcr.microsoft.com/dotnet/sdk:11.0@sha256:6a14ece77c00a311b43289dd63ba7ae5aec70242374648fb9c32e629a1434f7d AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0@sha256:2a660309f71c98a08ed4f643fa97af262918c1ceb692121c05b08ad9b5e36e01 AS build
 WORKDIR /src
 
 # Restore inputs first so the restore layer is cached until a project file or build config changes.
