@@ -67,6 +67,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// Never widen or recursively settle under held locks. Disjoint work proceeds.
 /// </para>
 /// <para>
+/// Under K check the durable <see cref="DispatchState.Blocks"/> barrier across all ledger keys and interaction
+/// kinds. While Dispatched or Unknown, block competing mutations on every affected exact identity, including
+/// transaction entries. One overlap blocks the entire frozen transaction. Preserve barriers through recovery.
+/// A transaction profile must certify atomicity, exact conditions for every mutation, immutable identity and
+/// reference mappings and attributable proof for the whole single-shard operation, or stay disabled.
+/// </para>
+/// <para>
 /// Bound Blob I/O and abort the SQL transaction on timeout. After all precommit evidence is durable, acquire
 /// the transactional counter C last only for effective catalog changes. From the current counter v, not the
 /// snapshot, persist v+n and map v+i to catalog member i in manifest order. Hold C through immediate COMMIT,

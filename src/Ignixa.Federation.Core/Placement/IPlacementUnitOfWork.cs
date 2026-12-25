@@ -96,8 +96,10 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// it derives from the frozen changes the stable <c>unitBinding</c> on every record, the placement key a claim
     /// assigned, and the exact identity and original reservation owner on reservation and later transitions.
     /// For every ledger record it derives the nonempty <c>fingerprint</c>, <c>callerScopeHash</c> and
-    /// <c>interactionKind</c>, plus the provider's fresh admission ID for <c>Claimed</c> or one-use permit ID for
-    /// <c>Dispatched</c>. See <c>docs/vnext/write-placement.md</c> for the full set per transition.
+    /// <c>interactionKind</c>, plus the provider's fresh admission ID, fixed IDs and mappings for <c>Claimed</c>
+    /// or the exact <see cref="DispatchScope"/> and sealed UTC <c>sendDeadline</c> for <c>Dispatched</c>.
+    /// Admission, authorization and outcome each use separate attempts and seals. Only the original live
+    /// authorization execution may consume the one-use capability after successful commit and seal.
     /// The unit fills every omitted derived fact by rebuilding the record, rerunning validation
     /// as it does when rebinding <see cref="EvidenceRecord.PrevHash"/>. It compares supplied values ordinally with
     /// the derived values (after decoding protected facts) and rejects conflicts rather than overwriting them.
@@ -110,7 +112,11 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// and any corresponding identity transition commit together. <c>Unknown</c> requires neither a receipt nor a
     /// reason. Only <c>Resolved</c> can follow it. Even for a ledger-only change, <c>Resolved</c> requires the
     /// sanitized outcome and a reference to attributable proof of that outcome for the same ledger key and operation.
-    /// Certified proof kinds establish that outcome.
+    /// Certified proof kinds establish that outcome. Enforce <see cref="DispatchState"/> under F+K after pending
+    /// settlement and authoritative reread. Recording Unknown after deadline plus skew retains every binding,
+    /// reservation, expectation and cross-key barrier without fencing. Every resolution, even Applied or attested,
+    /// requires matching <see cref="IDispatchFence"/> proof plus drain or the original live holder's certified
+    /// final Applied proof for this exact consumed and finished dispatch. Never overwrite another resolution.
     /// </para>
     /// <para>
     /// An <c>operatorAttestation</c> is attributable proof for <c>Resolved</c> only once A3 defines the
