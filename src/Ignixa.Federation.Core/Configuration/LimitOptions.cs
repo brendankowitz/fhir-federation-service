@@ -29,4 +29,27 @@ public sealed class LimitOptions
 
     /// <summary>Gets or sets the shard count above which startup warns; a soft limit, not a cap (design spec §3, D6). Default 16.</summary>
     public int ShardCountWarningThreshold { get; set; } = 16;
+
+    /// <summary>Gets the <c>Federation:Limits:Callers</c> section: per-principal and process-wide admission limits (design spec §8, §10).</summary>
+    public CallerLimitOptions Callers { get; } = new();
+}
+
+/// <summary>
+/// The <c>Federation:Limits:Callers</c> section. A replica admits an authorised request only while the caller is under its
+/// concurrency and rate limits and the replica is under its total concurrency limit. Every value must be positive. The limits
+/// are held in memory per replica and reset on restart.
+/// </summary>
+public sealed class CallerLimitOptions
+{
+    /// <summary>Gets or sets the most concurrent requests one principal may hold on one replica. Default 4.</summary>
+    public int MaxConcurrentRequests { get; set; } = 4;
+
+    /// <summary>Gets or sets the sustained requests per minute one principal may start on one replica. Default 120.</summary>
+    public int RequestsPerMinute { get; set; } = 120;
+
+    /// <summary>Gets or sets the most requests one principal may start at once from a full bucket. Default 8.</summary>
+    public int Burst { get; set; } = 8;
+
+    /// <summary>Gets or sets the most concurrent search and read requests one replica serves across all callers. Default 16.</summary>
+    public int MaxConcurrentRequestsTotal { get; set; } = 16;
 }

@@ -92,6 +92,10 @@ public sealed partial class FederationOptionsValidator : IValidateOptions<Federa
         Positive(limits.MaxResponseBytes, $"{Path}:MaxResponseBytes", failures);
         Positive(limits.MaxParallelBackendCalls, $"{Path}:MaxParallelBackendCalls", failures);
         Positive(limits.ShardCountWarningThreshold, $"{Path}:ShardCountWarningThreshold", failures);
+        Positive(limits.Callers.MaxConcurrentRequests, $"{Path}:Callers:MaxConcurrentRequests", failures);
+        Positive(limits.Callers.RequestsPerMinute, $"{Path}:Callers:RequestsPerMinute", failures);
+        Positive(limits.Callers.Burst, $"{Path}:Callers:Burst", failures);
+        Positive(limits.Callers.MaxConcurrentRequestsTotal, $"{Path}:Callers:MaxConcurrentRequestsTotal", failures);
 
         if (limits.MaxPageSize > SpecMaxPageSize)
         {

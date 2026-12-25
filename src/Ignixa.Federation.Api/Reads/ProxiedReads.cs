@@ -44,14 +44,18 @@ internal sealed class ProxiedReads
     private readonly ShardRegistry _registry;
     private readonly IShardReadBinding? _binding;
     private readonly FrozenSet<ResourceType> _servedTypes;
+    private readonly CallerAdmission _admission;
 
     /// <summary>Initializes a new instance of the <see cref="ProxiedReads"/> class.</summary>
     /// <param name="settings">The validated host settings.</param>
     /// <param name="registry">The current tenant's registry.</param>
     /// <param name="binding">The registered binding when the proxy is enabled by configuration; otherwise <see langword="null"/>.</param>
     /// <param name="publishedTypes">The view's published types that the read serves: all of them, or only those also proven readable.</param>
-    public ProxiedReads(SearchHostSettings settings, ShardRegistry registry, IShardReadBinding? binding, IEnumerable<ResourceType> publishedTypes)
+    /// <param name="admission">The process's caller admission limits, shared with search.</param>
+    public ProxiedReads(
+        SearchHostSettings settings, ShardRegistry registry, IShardReadBinding? binding, IEnumerable<ResourceType> publishedTypes, CallerAdmission admission)
     {
+        _admission = admission;
         _settings = settings;
         _registry = registry;
         _binding = binding;
@@ -135,6 +139,11 @@ internal sealed class ProxiedReads
         if (access.FailureStatusCode is not null || !access.CanRead(type))
         {
             return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not read this resource type.");
+        }
+
+        if (_admission.Admit(http, _settings.Issuer, authentication.Principal!.Identities.Single()) is { } throttled)
+        {
+            return throttled;
         }
 
         if (!Serves(type) || _binding is null)

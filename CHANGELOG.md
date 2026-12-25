@@ -79,6 +79,14 @@ has proved it can answer it.
 
 ### Security
 
+- **Caller admission limits, on by default (M-1 mitigation).** Searches and proxied reads are limited per principal
+  (issuer plus `oid`, or `sub`) to 4 concurrent requests and 120 per minute with a burst of 8, and per replica to 16
+  concurrent requests, under `Federation:Limits:Callers`. Over a principal limit the gateway answers 429 `throttled`
+  (with `Retry-After` for the rate limit); a full replica answers 503 `transient`. **Upgrade impact:** a client that
+  previously sent more than this, such as a batch job under one identity, is now throttled; raise the limits for that
+  deployment, or split the work across identities. Limits are per replica and in memory. The counter
+  `federation.caller.rejections` reports refusals by reason.
+
 - Whole-product v1 audit ([docs/security/v1-audit.md](docs/security/v1-audit.md)): no Critical or High findings. The
   Medium finding M-1 (one caller can open a shard's shared circuit breaker) is partly fixed: a probe that proves
   nothing no longer holds the circuit open. The initial trip is an accepted v1 risk, listed under Known limitations
@@ -93,10 +101,10 @@ has proved it can answer it.
 These are documented in the [search support](docs/site/status.md), [limits](docs/site/limits.md) and
 [security](docs/site/security.md) guides and the [v1 security audit](docs/security/v1-audit.md).
 
-- **Shared circuit breaker (accepted v1 risk, M-1).** Each shard has one circuit breaker shared by every caller. One
-  authorized caller can trip it with timeouts or 429s, and other callers then get 503 for that shard until a recovery
-  probe succeeds. The gateway has no per-principal rate or concurrency limit and no process-wide concurrency gate, so
-  put per-principal limits at ingress.
+- **Shared circuit breaker (M-1, mitigated, not eliminated).** Each shard has one circuit breaker shared by every
+  caller. One authorized caller can trip it with timeouts or 429s, and other callers then get 503 for that shard until
+  a recovery probe succeeds. The built-in caller admission limits bound how much load one principal can generate, but a
+  caller within its limits can still trip a breaker. The limits are per replica and reset on restart.
 - **Token OR lists are capped at three alternatives.** Where the catalog certifies token OR lists, a list of four or
   more alternatives (a client predicate, a chain terminal or a `_has` terminal) gets 400 `too-costly` with no owner call.
   Where it does not (an owner without a qualifying include declaration, below, or without a complete token witness
