@@ -112,8 +112,15 @@ internal sealed class SearchHostSettings
     public static SearchHostSettings? Read(IConfiguration configuration)
     {
         IConfigurationSection section = configuration.GetSection(SectionName);
-        bool readHost = !string.IsNullOrEmpty(section.Value)
-            || section.GetChildren().Any(child => !string.Equals(child.Key, "WriteRoles", StringComparison.OrdinalIgnoreCase));
+
+        // As in v1, a present section configures search (Exists: a value, even an empty one, or children), so an empty
+        // string or array still fails on its missing settings. The one exception is a section whose only child is the
+        // write-only WriteRoles, which some providers report with an empty parent value: that is not a read host.
+        IConfigurationSection[] children = [.. section.GetChildren()];
+        bool readHost = children.Length == 0
+            ? section.Value is not null
+            : !string.IsNullOrEmpty(section.Value)
+                || children.Any(child => !string.Equals(child.Key, "WriteRoles", StringComparison.OrdinalIgnoreCase));
         if (!readHost)
         {
             return null;

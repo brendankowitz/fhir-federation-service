@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -231,11 +232,15 @@ public sealed class WritesDisabledReleaseCheckTests
         host.Services.GetRequiredService<ShardRegistry>().Version.ShouldBe(rig.Registry.Version, because);
     }
 
-    [Fact]
-    public async Task ColdStartupWithWritesDisabled_IgnoresAMalformedWriteAuthInTheSettingsFile()
+    [Theory]
+    [InlineData("\"typo\"")]
+    [InlineData("\"\"")]
+    [InlineData("[]")]
+    [InlineData("null")]
+    public async Task ColdStartupWithWritesDisabled_IgnoresAMalformedWriteAuthInTheSettingsFile(string json)
     {
         await using var rig = new CatalogBackendRig();
-        rig.EditSettingsFile = root => Shard(root, 0)["WriteAuth"] = "typo";
+        rig.EditSettingsFile = root => Shard(root, 0)["WriteAuth"] = JsonNode.Parse(json);
 
         using SearchHost host = rig.Start();
         await host.WaitForReadinessAsync();
@@ -462,6 +467,158 @@ public sealed class WritesDisabledReleaseCheckTests
 
         host.Services.GetRequiredService<Api.Search.SearchHostSettings>().WriteRoleGrants.ShouldBeEmpty();
     }
+
+    public static TheoryData<string, string?, bool> HostShapes => new()
+    {
+        { "an empty string", "\"\"", true },
+        { "an empty array, which the JSON provider reads as an empty string", "[]", true },
+        { "an explicit null", "null", false },
+        { "an empty object", "{}", false },
+        { "absent", null, false },
+    };
+
+    /// <summary>
+    /// Writes off is v1. In v1 (main at be49369) a <c>Federation:Host</c> section configures a read host exactly when
+    /// <c>GetSection("Federation:Host").Exists()</c>: an empty string or array is present and fails startup on its missing
+    /// <c>PublicBaseUrl</c>, while a null, an empty object or an absent section leaves search unconfigured. Each shape is
+    /// checked against that v1 predicate applied to the very file the host reads.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(HostShapes))]
+    public async Task WithWritesDisabled_EveryHostSectionShape_BehavesAsInV1(string because, string? json, bool v1ReadHost)
+    {
+        await using var rig = new CatalogBackendRig();
+        string? file = null;
+        rig.EditSettingsFile = root =>
+        {
+            Unconfigure(root);
+            if (json is not null)
+            {
+                root["Federation"]!["Host"] = JsonNode.Parse(json);
+            }
+
+            file = new JsonObject { ["Federation"] = root["Federation"]!.DeepClone() }.ToJsonString();
+        };
+
+        if (v1ReadHost)
+        {
+            Should.Throw<InvalidOperationException>(
+                () =>
+                {
+                    using SearchHost host = rig.Start();
+                },
+                because).Message.ShouldBe("Federation:Host:PublicBaseUrl is missing or invalid.", because);
+        }
+        else
+        {
+            using SearchHost host = rig.Start();
+            host.Services.GetService<Api.Search.SearchHostSettings>().ShouldBeNull(because);
+        }
+
+        V1IsReadHost(file.ShouldNotBeNull()).ShouldBe(v1ReadHost, $"{because}: the v1 predicate on the same file");
+    }
+
+    /// <summary>
+    /// With writes on, every shape that is not a read host fails startup: an empty string or array as in v1 (its
+    /// <c>PublicBaseUrl</c> is missing), and a null, empty or absent section because writes need a read host.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(HostShapes))]
+    public async Task WithWritesEnabled_EveryHostSectionShapeWithoutReadSettings_FailsStartup(string because, string? json, bool v1ReadHost)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root =>
+        {
+            Unconfigure(root);
+            if (json is not null)
+            {
+                root["Federation"]!["Host"] = JsonNode.Parse(json);
+            }
+
+            root["Federation"]!["Writes"] = new JsonObject { ["Enabled"] = "true" };
+        };
+
+        Should.Throw<InvalidOperationException>(
+            () =>
+            {
+                using SearchHost host = rig.Start();
+            },
+            because).Message.ShouldBe(
+                v1ReadHost
+                    ? "Federation:Host:PublicBaseUrl is missing or invalid."
+                    : "Federation:Writes:Enabled requires a valid Federation:Host section.",
+                because);
+    }
+
+    /// <summary>
+    /// The one intended difference from v1: a <c>Federation:Host</c> holding only <c>WriteRoles</c> is not a read host. In v1
+    /// it was present, so it failed startup.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHostSectionHoldingOnlyWriteRoles_IsNotAReadHost(bool writesEnabled)
+    {
+        await using var rig = new CatalogBackendRig();
+        string? file = null;
+        rig.EditSettingsFile = root =>
+        {
+            Unconfigure(root);
+            root["Federation"]!["Host"] = JsonNode.Parse("""{"WriteRoles":{"Federation.Writer":["Patient"]}}""");
+            if (writesEnabled)
+            {
+                root["Federation"]!["Writes"] = new JsonObject { ["Enabled"] = "true" };
+            }
+
+            file = new JsonObject { ["Federation"] = root["Federation"]!.DeepClone() }.ToJsonString();
+        };
+
+        if (writesEnabled)
+        {
+            Should.Throw<InvalidOperationException>(() =>
+            {
+                using SearchHost host = rig.Start();
+            }).Message.ShouldBe("Federation:Writes:Enabled requires a valid Federation:Host section.");
+        }
+        else
+        {
+            using SearchHost host = rig.Start();
+            host.Services.GetService<Api.Search.SearchHostSettings>().ShouldBeNull();
+        }
+
+        V1IsReadHost(file.ShouldNotBeNull()).ShouldBeTrue("v1 differs here, deliberately");
+    }
+
+    public static TheoryData<string, string> WritesSectionShapes => new()
+    {
+        { "an empty string", "\"\"" },
+        { "an empty array", "[]" },
+        { "an explicit null", "null" },
+        { "an empty object", "{}" },
+        { "an object without Enabled", """{"Other":"x"}""" },
+    };
+
+    /// <summary>
+    /// v1 had no <c>Federation:Writes</c> and ignored it. With <c>Enabled</c> omitted, any shape of the section leaves
+    /// writes off and the read host admits and searches as before.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(WritesSectionShapes))]
+    public async Task AWritesSectionWithoutEnabled_LeavesTheV1HostUnchanged(string because, string json)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root => root["Federation"]!["Writes"] = JsonNode.Parse(json);
+
+        using SearchHost host = await rig.StartAdmittedAsync();
+
+        host.Services.GetRequiredService<Api.Search.SearchHostSettings>().WritesEnabled.ShouldBeFalse(because);
+        (await host.GetAsync(Read, host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, because);
+    }
+
+    // The v1 rule (main at be49369): search is configured when the Federation:Host section exists.
+    private static bool V1IsReadHost(string file) =>
+        new ConfigurationBuilder().AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(file))).Build()
+            .GetSection("Federation:Host").Exists();
 
     /// <summary>The controls: with <c>Enabled</c> omitted, both file-backed hosts start.</summary>
     [Theory]

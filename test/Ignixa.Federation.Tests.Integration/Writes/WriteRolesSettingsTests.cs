@@ -66,6 +66,28 @@ public sealed class WriteRolesSettingsTests
         settings.WriteRoleGrants.ShouldBeEmpty();
     }
 
+    /// <summary>
+    /// A host section with an empty value and no children is present, as in v1, so its missing read settings fail startup;
+    /// a provider that also reports the parent as empty alongside a lone <c>WriteRoles</c> child is not a read host.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnEmptyHostValue_IsARequiredReadHost_UnlessItHoldsOnlyWriteRoles(bool writes)
+    {
+        IConfiguration empty = Config(writes, ("Federation:Host", ""));
+        IConfiguration onlyWriteRoles = Config(writes, ("Federation:Host", ""), (Role + ":0", "Patient"));
+
+        Should.Throw<InvalidOperationException>(() => SearchHostSettings.Read(empty))
+            .Message.ShouldBe("Federation:Host:PublicBaseUrl is missing or invalid.");
+        SearchHostSettings.Read(onlyWriteRoles).ShouldBeNull();
+    }
+
+    private static IConfiguration Config(bool writes, params (string Key, string Value)[] values) =>
+        new ConfigurationBuilder().AddInMemoryCollection(
+            values.Select(v => KeyValuePair.Create(v.Key, (string?)v.Value))
+                .Append(KeyValuePair.Create("Federation:Writes:Enabled", (string?)(writes ? "true" : "false")))).Build();
+
     private static SearchHostSettings? Read(bool writes, params (string Key, string Value)[] writeRoles)
     {
         var values = new Dictionary<string, string?>
