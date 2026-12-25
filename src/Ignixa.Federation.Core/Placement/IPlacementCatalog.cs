@@ -69,9 +69,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// stale snapshots. Before every operation that needs a lock, the provider verifies that
 /// <see cref="IPlacementUnitOfWork.Locks"/> covers it. An undeclared dependency dooms the whole unit before any write
 /// under the missing key and throws <see cref="PlacementLockWideningRequiredException"/>; discovery reads under
-/// <c>READCOMMITTEDLOCK</c> take only statement-duration row locks, never a K application lock. Restart,
-/// including on pending membership, follows <see cref="PlacementUnitRunner"/>: never widen or recursively settle
-/// under held locks. Disjoint work proceeds.
+/// <c>READCOMMITTEDLOCK</c> take only statement-duration row locks, never a K application lock. Pending membership
+/// found before any write throws <see cref="PlacementSettlementRequiredException"/> with the predecessor attempt.
+/// Restart and settlement both follow <see cref="PlacementUnitRunner"/>: never widen or recursively settle under
+/// held locks. Disjoint work proceeds.
 /// </para>
 /// <para>
 /// <b>Cross-key barrier.</b> The ledger, not <see cref="IdentityRecord"/>, persists the immutable
