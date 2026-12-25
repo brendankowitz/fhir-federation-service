@@ -130,13 +130,26 @@ public sealed class ConsumedCapability
 
     internal bool Matches(string commitment) =>
         CryptographicOperations.FixedTimeEquals(PermitSecret.Compute(Scope, _nonce), Convert.FromHexString(commitment));
+
+    /// <summary>Whether this is the witness of the permit sealed on <paramref name="locked"/>, compared in fixed time.</summary>
+    internal bool Holds(DispatchState locked) =>
+        locked.Scope == Scope && locked.PermitCommitment is { } commitment && Matches(commitment);
 }
 
+/// <summary>
+/// What a unit-verified dispatch record attests. Indeterminate results (5xx, timeout, transport error, torn write or
+/// a status the certified profile does not cover) have no fact, so they can never end the operation.
+/// </summary>
 internal enum DispatchFact
 {
+    /// <summary>The send has conclusively ended; this says nothing about its effect.</summary>
     Finished,
-    FinalApplied,
-    OtherOutcome,
+
+    /// <summary>Certified attributable success for the exact scope.</summary>
+    Applied,
+
+    /// <summary>A response the certified profile guarantees had no effect, such as 412 on <c>If-Match</c>.</summary>
+    DefinitelyNotApplied,
 }
 
 /// <summary>Unit-verified reference to a durable dispatch-finished record or attributable whole-operation outcome.</summary>
@@ -152,6 +165,32 @@ public sealed class DispatchEvidence
     internal DispatchScope Scope { get; }
     internal DispatchFact Fact { get; }
     internal string ContentHash { get; }
+
+    internal bool IsDefinite => Fact is DispatchFact.Applied or DispatchFact.DefinitelyNotApplied;
+}
+
+/// <summary>
+/// Unit-owned evidence that the original live holder's dispatch conclusively finished with a certified definite
+/// outcome. Never accepted from the caller or recovery, which have no nonce.
+/// </summary>
+public sealed class CompletionProof
+{
+    internal CompletionProof(DispatchState locked, ConsumedCapability consumed, DispatchEvidence finished, DispatchEvidence outcome)
+    {
+        Locked = locked ?? throw new ArgumentNullException(nameof(locked));
+        Consumed = consumed ?? throw new ArgumentNullException(nameof(consumed));
+        Finished = finished ?? throw new ArgumentNullException(nameof(finished));
+        Outcome = outcome ?? throw new ArgumentNullException(nameof(outcome));
+        if (locked.Transition != EvidenceTransitions.Dispatched || !consumed.Holds(locked))
+        {
+            throw new InvalidOperationException("Missing or mismatched live holder proof.");
+        }
+    }
+
+    internal DispatchState Locked { get; }
+    internal ConsumedCapability Consumed { get; }
+    internal DispatchEvidence Finished { get; }
+    internal DispatchEvidence Outcome { get; }
 }
 
 /// <summary>Unit-owned evidence for the original live holder only, never accepted from the caller or recovery.</summary>
@@ -163,8 +202,7 @@ public sealed class LateAppliedProof
         Consumed = consumed ?? throw new ArgumentNullException(nameof(consumed));
         Finished = finished ?? throw new ArgumentNullException(nameof(finished));
         Success = success ?? throw new ArgumentNullException(nameof(success));
-        if (locked.Transition != EvidenceTransitions.Unknown || locked.Scope != consumed.Scope
-            || locked.PermitCommitment is not { } commitment || !consumed.Matches(commitment))
+        if (locked.Transition != EvidenceTransitions.Unknown || !consumed.Holds(locked))
         {
             throw new InvalidOperationException("Missing or mismatched live holder proof.");
         }
@@ -246,6 +284,26 @@ public sealed class DispatchState
     }
 
     /// <summary>
+    /// Proposes the only Dispatched → Completed transition, for the original live holder's conclusively finished send
+    /// with a certified definite outcome: Applied or DefinitelyNotApplied. The unit verifies the holder nonce against
+    /// the sealed commitment on this exact locked read before constructing the proof. Indeterminate results have no
+    /// outcome evidence; the operation stays Dispatched until Unknown is due. Recovery and other actors have no nonce
+    /// and go through Unknown and a fenced resolution instead. Completion lifts the barrier.
+    /// </summary>
+    public DispatchState Complete(CompletionProof proof)
+    {
+        ArgumentNullException.ThrowIfNull(proof);
+        if (Transition != EvidenceTransitions.Dispatched || proof.Locked != this
+            || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
+            || proof.Outcome.Scope != Scope || !proof.Outcome.IsDefinite)
+        {
+            throw new InvalidOperationException("Completion requires the live holder's finished definite outcome.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Completed);
+    }
+
+    /// <summary>
     /// Records indeterminacy strictly after deadline plus skew, without revocation or declaring holder loss.
     /// The send may still execute. Release nothing, never resend, and return 409 to same-key retries.
     /// </summary>
@@ -261,15 +319,15 @@ public sealed class DispatchState
     }
 
     /// <summary>
-    /// Requires both valid attribution and fence plus drain even for Applied or attested outcomes. Without
-    /// the fence, an attestation is audit-only and the state remains Unknown. Operator resolution stays
-    /// disabled until its audit transition and verification are defined.
+    /// Requires both valid attribution of a definite outcome, Applied or DefinitelyNotApplied, and fence plus drain,
+    /// even for Applied or attested outcomes. Without the fence, an attestation is audit-only and the state remains
+    /// Unknown. Operator resolution stays disabled until its audit transition and verification are defined.
     /// </summary>
     public DispatchState Resolve(DispatchFenceProof? proof, DispatchEvidence outcome)
     {
         ArgumentNullException.ThrowIfNull(outcome);
         if (Transition != EvidenceTransitions.Unknown || proof is null || proof.Scope != Scope
-            || outcome.Scope != Scope || outcome.Fact is not (DispatchFact.FinalApplied or DispatchFact.OtherOutcome))
+            || outcome.Scope != Scope || !outcome.IsDefinite)
         {
             throw new InvalidOperationException("Resolution requires matching drain and outcome evidence.");
         }
@@ -287,7 +345,7 @@ public sealed class DispatchState
         ArgumentNullException.ThrowIfNull(proof);
         if (Transition != EvidenceTransitions.Unknown || proof.Locked != this
             || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
-            || proof.Success.Scope != Scope || proof.Success.Fact != DispatchFact.FinalApplied)
+            || proof.Success.Scope != Scope || proof.Success.Fact != DispatchFact.Applied)
         {
             throw new InvalidOperationException("Late result cannot settle this dispatch.");
         }
