@@ -452,6 +452,32 @@ public sealed class CatalogBackendHostTests
         failure.ToString().ShouldNotContain(value);
     }
 
+    // int.TryParse accepts a trailing NUL, so "5\u0000" once passed as an index and was later echoed in an item failure.
+    [Theory]
+    [InlineData("""{ "Federation": { "ChainResolution": { "Passthrough": { "5\u0000": "bad" } } } }""", "Federation:ChainResolution:Passthrough")]
+    [InlineData("""{ "Federation": { "ChainResolution": { "Passthrough": { "\u00005": "bad" } } } }""", "Federation:ChainResolution:Passthrough")]
+    [InlineData("""{ "Federation": { "ChainResolution": { "Passthrough": { " 5": "bad" } } } }""", "Federation:ChainResolution:Passthrough")]
+    public async Task ConfiguredColdHost_WithANonDigitCollectionKeyFromAFile_ReportsOnlyTheCollection(string json, string expected)
+    {
+        string file = WriteJson(json);
+        try
+        {
+            await using WebApplication host = BuildColdHost(file);
+
+            Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+
+            string text = failure.ToString();
+            text.ShouldContain(expected + ": is not a valid value.");
+            System.Text.RegularExpressions.Regex.IsMatch(text, System.Text.RegularExpressions.Regex.Escape(expected) + ":[^ ]").ShouldBeFalse();
+            text.ShouldNotContain("\0");
+            text.ShouldNotContain("bad");
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
     [Fact]
     public async Task ConfiguredColdHost_WithANamedKeyUnderACollection_ReportsTheCollectionNotTheKey()
     {

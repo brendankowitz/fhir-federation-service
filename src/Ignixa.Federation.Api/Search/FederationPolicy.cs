@@ -84,7 +84,7 @@ internal sealed partial class FederationPolicy
         IConfiguration node = snapshot;
         for (int i = 1; i < segments.Length; i++)
         {
-            if (int.TryParse(segments[i], NumberStyles.None, CultureInfo.InvariantCulture, out int position))
+            if (ConfigurationIndex.TryParse(segments[i], out int position))
             {
                 IConfigurationSection[] entries = [.. node.GetChildren()];
                 if (position >= entries.Length)

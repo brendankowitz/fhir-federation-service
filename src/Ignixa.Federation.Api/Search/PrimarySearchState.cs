@@ -241,7 +241,7 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         !string.IsNullOrEmpty(value) || children.Any(IsIndex) || (value is not null && children.Length == 0);
 
     private static bool IsIndex(IConfigurationSection section) =>
-        int.TryParse(section.Key, NumberStyles.None, CultureInfo.InvariantCulture, out _);
+        ConfigurationIndex.TryParse(section.Key, out _);
 
     private static bool IsEnumerable(Type type) => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>);
 

@@ -92,11 +92,7 @@ internal sealed partial class PrototypeShardBackendSettings
     [GeneratedRegex(@"Federation(?::Shards:(?<shard>\d+)(?::LinkBaseAliases:(?<alias>\d+))?)?", RegexOptions.CultureInvariant)]
     private static partial Regex OwnedPath();
 
-    private static bool TryIndex(string key, out int index)
-    {
-        index = 0;
-        return key.Length > 0 && key.All(char.IsAsciiDigit) && int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out index);
-    }
+    private static bool TryIndex(string key, out int index) => ConfigurationIndex.TryParse(key, out index);
 
     private string ConfiguredPath(Match match)
     {
