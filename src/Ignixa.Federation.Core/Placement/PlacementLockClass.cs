@@ -13,7 +13,7 @@ namespace Ignixa.Federation.Core.Placement;
     Justification = "Zero is deliberately undefined so a default value is never a valid lock class.")]
 public enum PlacementLockClass
 {
-    /// <summary>The scoped ledger key L.</summary>
+    /// <summary>The applock over the canonical ledger frame; the persisted ledger lookup L is a separate derivation.</summary>
     Ledger = 1,
 
     /// <summary>A placement key, including keys that are absent from the catalog.</summary>

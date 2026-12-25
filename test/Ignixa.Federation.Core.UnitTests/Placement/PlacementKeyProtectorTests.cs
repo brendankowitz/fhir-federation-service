@@ -33,6 +33,20 @@ public sealed class PlacementKeyProtectorTests
 
         protector.ProtectRecordKey(Identity).ShouldBe(Vector("Ignixa.Federation/recordId/v1", null, Identity));
         protector.ProtectFingerprint(Identity).ShouldBe(Vector("Ignixa.Federation/fingerprint/v1", null, Identity));
+        protector.ProtectLedgerLookup(Identity).ShouldBe(Vector("Ignixa.Federation/ledgerLookup/v1", null, Identity));
+    }
+
+    [Fact]
+    public void LedgerLookup_IsSeparateFromTheLedgerLockOverTheSameCanonicalLedgerFrame()
+    {
+        var protector = new HmacPlacementKeyProtector(Key, KeyId);
+
+        string lookup = protector.ProtectLedgerLookup(Identity);
+        PlacementLockKey applock = protector.ProtectLock(PlacementLockClass.Ledger, Identity);
+
+        lookup.ShouldNotBe(applock.Keyed);
+        applock.LockName.ShouldBe("Ledger:" + applock.Keyed);
+        new HmacPlacementKeyProtector(Key.ToArray(), KeyId).ProtectLedgerLookup(Identity).ShouldBe(lookup);
     }
 
     [Fact]
@@ -56,6 +70,7 @@ public sealed class PlacementKeyProtectorTests
             .. Enum.GetValues<PlacementLockClass>().Select(c => protector.ProtectLock(c, Identity).Keyed),
             protector.ProtectRecordKey(Identity),
             protector.ProtectFingerprint(Identity),
+            protector.ProtectLedgerLookup(Identity),
         ];
 
         values.Distinct(StringComparer.Ordinal).Count().ShouldBe(values.Length);
@@ -117,6 +132,7 @@ public sealed class PlacementKeyProtectorTests
         Should.Throw<ArgumentException>(() => protector.ProtectLock(PlacementLockClass.Placement, []));
         Should.Throw<ArgumentException>(() => protector.ProtectRecordKey([]));
         Should.Throw<ArgumentException>(() => protector.ProtectFingerprint([]));
+        Should.Throw<ArgumentException>(() => protector.ProtectLedgerLookup([]));
         Should.Throw<ArgumentOutOfRangeException>(() => protector.ProtectLock((PlacementLockClass)0, Identity));
         Should.Throw<ArgumentOutOfRangeException>(() => protector.ProtectLock((PlacementLockClass)5, Identity));
     }

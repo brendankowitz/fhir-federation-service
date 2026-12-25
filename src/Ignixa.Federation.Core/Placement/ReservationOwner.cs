@@ -9,9 +9,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The owner is the SHA-256 of the framed ledger kind and the keyed ledger key L (the
-/// <see cref="PlacementLockClass.Ledger"/> digest), never a raw caller key and never random, so a replay of the same
-/// ledger entry derives the same owner and recognises its own reservation. A batch
+/// The owner is the SHA-256 of the framed ledger kind and the ledger lookup L (from
+/// <see cref="IPlacementKeyProtector.ProtectLedgerLookup"/>), never a raw caller key and never random, so a replay of
+/// the same ledger entry derives the same owner and recognises its own reservation. A batch
 /// child derives its owner from its stable keyed child key; census rows use domain-separated deterministic census owners.
 /// This type only carries and parses the owner; the derivation belongs to the ledger.
 /// </para>

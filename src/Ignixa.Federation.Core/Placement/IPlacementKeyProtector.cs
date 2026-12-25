@@ -38,4 +38,15 @@ public interface IPlacementKeyProtector
     /// <param name="canonicalRequest">The nonempty canonical request bytes before substitutions.</param>
     /// <returns>64 lowercase hex characters.</returns>
     string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest);
+
+    /// <summary>Computes the persisted ledger lookup L for a canonical framed ledger identity.</summary>
+    /// <param name="framedLedgerIdentity">
+    /// The nonempty canonical ledger frame: federation, stable caller, interaction kind and idempotency key.
+    /// </param>
+    /// <returns>64 lowercase hex characters, stored as <see cref="AdmissionBinding.LedgerKey"/>.</returns>
+    /// <remarks>
+    /// The <see cref="PlacementLockClass.Ledger"/> applock is <see cref="ProtectLock"/> over the same frame, a
+    /// separate derivation under another domain, so the persisted index and the lock name never coincide.
+    /// </remarks>
+    string ProtectLedgerLookup(ReadOnlySpan<byte> framedLedgerIdentity);
 }

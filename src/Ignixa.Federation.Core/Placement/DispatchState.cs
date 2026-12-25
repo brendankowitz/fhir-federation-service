@@ -22,7 +22,10 @@ public sealed class AdmissionBinding
         }
     }
 
-    /// <summary>Gets the ledger key L: the <see cref="PlacementLockClass.Ledger"/> keyed digest, never the raw caller key.</summary>
+    /// <summary>
+    /// Gets the ledger lookup L from <see cref="IPlacementKeyProtector.ProtectLedgerLookup"/>, never the raw caller key.
+    /// The <see cref="PlacementLockClass.Ledger"/> applock over the same frame is a separate derivation.
+    /// </summary>
     public string LedgerKey { get; }
 
     /// <summary>Gets the original sealed admission ID.</summary>
