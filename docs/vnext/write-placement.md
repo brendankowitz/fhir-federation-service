@@ -206,6 +206,34 @@ The certified profile classifies each response for the exact activation, admissi
 
 A fenced `Resolve` accepts either definite outcome. Late Applied (step 7) accepts only Applied; a late DefinitelyNotApplied is refused and goes to the operator path like any other late result.
 
+### Dispatch state machine
+
+This table is the contract for `DispatchState`; `DispatchStateMachineTests` checks it. A sealed admission starts at `Claimed`. Each transition is a candidate until a unit commits it conditionally under F+K after rereading the locked row, so only one competing transition from a state can commit.
+
+| From | To | Method | Who may cause it | Evidence or proof required | Barrier after | Reservations and identities |
+|---|---|---|---|---|---|---|
+| `Claimed` | `Dispatched` | `Authorize` | The claimant, or a fenced continuation of an abandoned claim under L | Unit-issued `ClaimAuthorization` for this exact locked `Claimed` read, with the original admission ID and fingerprint. Reauthorized grant, profile, epoch, target and reservations. No overlapping `Dispatched` or `Unknown` operation under K. | Active | All retained. Seals the permit ID, dispatch ID, `permitCommitment` and UTC `sendDeadline`. |
+| `Dispatched` | `Completed` | `Complete` | The original live holder only | `CompletionProof`: the consumed nonce matches the sealed `permitCommitment` on this exact locked read (fixed time), a `Finished` record and a certified **Applied** outcome, all for the exact scope | Lifted | Certified create proof commits `Reserved → Committed`; certified delete proof moves to `Retired`, in the same unit. |
+| `Dispatched` | `Completed` | `Complete` | The original live holder only | As above, with a certified **DefinitelyNotApplied** outcome | Lifted | No placement transition. A `Reserved` identity stays `Reserved`; never released, reallocated or committed. A create-if-absent `409` at our own reserved ID goes to the operator path. |
+| `Dispatched` | `Unknown` | `RecordUnknown` | Any unit or recovery | Strictly after the sealed `sendDeadline` plus skew. No fence and no holder proof. | Active | All retained. No release, resend or replacement permit. |
+| `Unknown` | `Resolved` | `Resolve` | A fenced resolver | `DispatchFenceProof` for the exact scope plus attributable **Applied** or **DefinitelyNotApplied** outcome for that scope | Lifted | Applied: certified create or delete proof gives `Committed` or `Retired` in the same unit. Otherwise unchanged; a `Reserved` identity stays `Reserved`. |
+| `Unknown` | `Resolved` | `ResolveLateApplied` | The original live holder only | `LateAppliedProof`: the consumed nonce matches the sealed `permitCommitment` on this exact locked read, a `Finished` record and a certified **Applied** outcome for the exact scope | Lifted | As Applied above. |
+| `Completed` | — | — | — | Terminal | Lifted | Unchanged. |
+| `Resolved` | — | — | — | Terminal | Lifted | Unchanged. |
+
+An indeterminate result is not a transition: the operation stays `Dispatched` until `RecordUnknown` is due. The barrier is active exactly in `Dispatched` and `Unknown`.
+
+Explicitly illegal; each throws and changes nothing:
+
+- `Claimed → Completed`, `Unknown` or `Resolved`. No permit was sealed, so nothing can have been sent.
+- `Dispatched → Resolved`. Only `Unknown` resolves; the live holder completes instead.
+- `Dispatched → Claimed`. A dispatched permit is never reclaimed.
+- `Unknown → Completed`. The holder's only path from `Unknown` is late Applied.
+- `Unknown → Dispatched`. No replacement permit or resend.
+- Any transition out of `Completed` or `Resolved`.
+- Reissuing or taking over a permit. `Authorize` succeeds only from `Claimed`, and only one conditional `Claimed → Dispatched` commits.
+- Any transition whose proof was built on another locked read, another scope or another permit issuance.
+
 ### Permit commitment
 
 At issuance the original live holder generates a fresh 32-byte nonce with a cryptographically secure random generator. Keep it only in that execution's memory. Never persist, log, transmit or include it in evidence, ledger records or diagnostics. On irreversible consumption transfer it once to `ConsumedCapability`; the consumption record's content hash is a separate reference, not the secret.

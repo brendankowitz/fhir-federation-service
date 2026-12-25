@@ -223,6 +223,8 @@ public sealed class LateAppliedProof
 /// decision. Only this serialization makes a transition unique; constructing a candidate does not persist it.
 /// Persist and restore the entire binding, frozen reference map, reservations, expectations and conflict
 /// barriers across transactions and recovery. Invalid transitions are refused, not alternative send paths.
+/// The state table in docs/vnext/write-placement.md (Dispatch state machine) is the contract: the live holder goes
+/// Claimed → Dispatched → Completed; otherwise Dispatched → Unknown → Resolved. Completed and Resolved are terminal.
 /// </remarks>
 public sealed class DispatchState
 {
@@ -246,7 +248,7 @@ public sealed class DispatchState
     /// <summary>Gets the original immutable admission.</summary>
     public AdmissionBinding Binding { get; }
 
-    /// <summary>Gets the current ledger transition on the authorization/Unknown path.</summary>
+    /// <summary>Gets the current ledger transition: Claimed, Dispatched, Unknown, Completed or Resolved.</summary>
     public string Transition { get; }
 
     /// <summary>Gets the original dispatch identifiers after authorization.</summary>

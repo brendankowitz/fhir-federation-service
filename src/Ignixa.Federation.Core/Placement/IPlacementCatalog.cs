@@ -74,7 +74,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <c>OperationIdentity</c> set frozen at admission under (ledger key hash, admissionId), one member per
 /// exact (shard, type, id). Index by identity for a single seek for any Dispatched or Unknown owner.
 /// <see cref="DispatchState.Blocks"/> is active exactly in those states, not Claimed. Only the owning
-/// operation's Completed or Resolved unit lifts it. Recovery never deletes it. Ledger-only changes therefore
+/// operation's Completed unit (the original live holder's <see cref="DispatchState.Complete"/>) or Resolved unit
+/// lifts it. Recovery never deletes it. Ledger-only changes therefore
 /// consume no catalog versions and have an empty range. A POST's barrier member is its gateway-allocated identity
 /// (allocated shard, type and assigned id)—the same identity row and the same identity-class lock as its Reserved
 /// identity. The barrier applies to any mutation that resolves to that exact (shard, type, id), regardless of
