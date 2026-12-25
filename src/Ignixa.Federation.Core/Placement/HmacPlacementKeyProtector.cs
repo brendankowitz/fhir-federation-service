@@ -49,8 +49,8 @@ public sealed class HmacPlacementKeyProtector : IPlacementKeyProtector
     }
 
     /// <inheritdoc/>
-    public string ProtectRecordKey(ReadOnlySpan<byte> framedChange) =>
-        Protect(PlacementKeyPurpose.RecordId, null, framedChange, nameof(framedChange));
+    public string ProtectRecordKey(ReadOnlySpan<byte> framedChainIdentity) =>
+        Protect(PlacementKeyPurpose.RecordId, null, framedChainIdentity, nameof(framedChainIdentity));
 
     /// <inheritdoc/>
     public string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest) =>

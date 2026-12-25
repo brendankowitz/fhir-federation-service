@@ -29,10 +29,14 @@ public interface IPlacementKeyProtector
     /// <returns>The keyed lock identifier.</returns>
     PlacementLockKey ProtectLock(PlacementLockClass lockClass, ReadOnlySpan<byte> framedIdentity);
 
-    /// <summary>Computes the evidence record key for a canonical framed change identity.</summary>
-    /// <param name="framedChange">The nonempty canonical framed change identity.</param>
+    /// <summary>Computes the evidence record key that names one chain.</summary>
+    /// <param name="framedChainIdentity">
+    /// The nonempty canonical framed identity of the chain: the stream and the chain subject's canonical framed
+    /// identity. It identifies the chain only, so it excludes activation, attempt, sequence and transition; every record
+    /// in the chain shares the key across attempts and activations.
+    /// </param>
     /// <returns>64 lowercase hex characters.</returns>
-    string ProtectRecordKey(ReadOnlySpan<byte> framedChange);
+    string ProtectRecordKey(ReadOnlySpan<byte> framedChainIdentity);
 
     /// <summary>Computes the admission fingerprint for a canonical request encoding.</summary>
     /// <param name="canonicalRequest">The nonempty canonical request bytes before substitutions.</param>

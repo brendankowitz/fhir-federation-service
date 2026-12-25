@@ -170,9 +170,18 @@ Evidence and SQL indexes use stable keyed identifiers for lookup and authenticat
 
 - `PlacementLockKey.Keyed` is the single persisted lock index key everywhere: evidence heads, attempt keys, `OperationIdentity` and the identity record indexes.
 - The ledger lookup L is a keyed `ledgerLookup` identifier (`ProtectLedgerLookup`) over the canonical ledger frame (federation, stable caller, interaction kind, `Idempotency-Key`). It is the persisted ledger index and `AdmissionBinding.LedgerKey`. The `Ledger`-class applock `Ledger:{Keyed}` is `ProtectLock` over the same frame under `lockId`: a separate derivation, so the index value and the lock name never coincide.
-- The evidence record key is a keyed `recordId` identifier. Providers derive or verify it against the frozen change; a length check alone does not prove provenance.
+- The evidence record key is a keyed `recordId` identifier over the framed chain identity (below). It names the chain, so it excludes activation, attempt, sequence and transition, and every record in the chain shares it across attempts and activations. Providers derive or verify it against the frozen change's chain; a length check alone does not prove provenance.
 - The admission fingerprint is a keyed `fingerprint` identifier over the canonical request before substitutions.
 - Identifiers carry an authenticated key ID and format version, never key material.
+
+**Canonical framed identities.** Every input below uses the placement framing (each field a big-endian `uint32` byte count followed by strict UTF-8 or raw bytes) and holds only stable identity, never activation, attempt, sequence, transition, time or body. The class byte bound by `ProtectLock` separates the lock classes even if two frames had the same bytes.
+
+| Lock class | `ProtectLock` input | Also the input to |
+|---|---|---|
+| `Ledger` | Ledger frame: federation, stable caller, interaction kind, `Idempotency-Key`. A V6 import uses its deterministic chunk ID in place of the key. | `ProtectLedgerLookup` (L) |
+| `Placement` | `PlacementKey` canonical bytes: `IPK1`, kind, scope and, for a resource key, type and id. | — |
+| `Identity` | Exact identity frame: shard alias, resource type, resource id. | — |
+| `EvidenceHead` | Framed chain identity: stream, chain kind (assignment, identity or ledger) and that subject's frame from this table. | `ProtectRecordKey` (record key) |
 
 There is exactly one identity key, shared by every host and every activation in the recovery lineage. It is not per activation, database, process or deployment. There are never two active lock namespaces.
 
