@@ -41,8 +41,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// <b>Body.</b> The body does SQL and Blob evidence work only: no shard I/O, no dispatch, publication or
-/// acknowledgement. Its result leaves the body only after the unit reported confirmed commit and verified seal, or
-/// when the unit made no effective change.
+/// acknowledgement. It completes its unit through <see cref="IPlacementUnitOfWork.CommitAsync"/>, with an empty
+/// evidence list when it made no effective change. The runner reads <see cref="IPlacementUnitOfWork.Outcome"/> before
+/// disposing the unit and returns the body's result only for
+/// <see cref="PlacementUnitOutcome.CommittedAndSealed"/> or <see cref="PlacementUnitOutcome.NoEffectiveChange"/>.
+/// Any other outcome means the body returned with staged work that is now rolled back, or swallowed a commit failure;
+/// that is a programming error, so the runner throws <see cref="InvalidOperationException"/>, never restarts and
+/// never maps it to 503. When commit had started, the caller still treats the unit as possibly committed.
 /// </para>
 /// </remarks>
 public static class PlacementUnitRunner
@@ -72,6 +77,9 @@ public static class PlacementUnitRunner
     /// <see cref="IPlacementUnitOfWork.CommitStarted"/>, or settlement failed or stayed uncertain.
     /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The body returned while <see cref="IPlacementUnitOfWork.Outcome"/> was not terminal.
+    /// </exception>
     public static async Task<T> RunAsync<T>(
         IPlacementCatalog catalog,
         PlacementLockSet initial,
@@ -95,7 +103,13 @@ public static class PlacementUnitRunner
             {
                 try
                 {
-                    return await body(unit, cancellationToken).ConfigureAwait(false);
+                    T result = await body(unit, cancellationToken).ConfigureAwait(false);
+
+                    // Read while the unit is live. A body that returns with staged work it never committed, or that
+                    // swallowed a commit failure, has no terminal outcome: a programming error, never a restart or 503.
+                    return unit.Outcome is PlacementUnitOutcome.CommittedAndSealed or PlacementUnitOutcome.NoEffectiveChange
+                        ? result
+                        : throw new InvalidOperationException("The placement unit body returned without a committed and sealed or no-change outcome.");
                 }
                 catch (PlacementLockWideningRequiredException widening)
                 {

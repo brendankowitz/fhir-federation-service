@@ -80,6 +80,19 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </remarks>
     bool CommitStarted { get; }
 
+    /// <summary>Gets how this unit ended, as only the unit itself can report it.</summary>
+    /// <remarks>
+    /// <see cref="PlacementUnitOutcome.NotFinished"/> until <see cref="CommitAsync"/> returns successfully, which sets
+    /// <see cref="PlacementUnitOutcome.CommittedAndSealed"/> when the frozen set had an effective change and
+    /// <see cref="PlacementUnitOutcome.NoEffectiveChange"/> when it had none. <see cref="CommitAsync"/> with an empty
+    /// evidence list is the only no-change completion, so a body that made no change still calls it. A failed,
+    /// cancelled or uncertain <see cref="CommitAsync"/> leaves <see cref="PlacementUnitOutcome.NotFinished"/>; a
+    /// terminal value is never reset. A body that returns while the outcome is not terminal has staged work that is
+    /// rolled back, or swallowed a commit failure, so <see cref="PlacementUnitRunner"/> refuses its result. Callers
+    /// read it while the unit is live: after disposal an implementation may throw <see cref="ObjectDisposedException"/>.
+    /// </remarks>
+    PlacementUnitOutcome Outcome { get; }
+
     /// <summary>
     /// Freezes, validates and binds <paramref name="evidence"/>, commits once and settles its seal.
     /// </summary>
@@ -95,7 +108,10 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <see cref="PlacementUnavailableException"/>; it never cancels that rollback. After COMMIT is sent, cancellation
     /// is not proof of rollback.
     /// </param>
-    /// <returns>Success only after confirmed commit, verified seal and pending cleanup. No changes need no seal.</returns>
+    /// <returns>
+    /// Success only after confirmed commit, verified seal and pending cleanup. No changes need no seal. Success sets
+    /// <see cref="Outcome"/> to a terminal value; failure leaves it <see cref="PlacementUnitOutcome.NotFinished"/>.
+    /// </returns>
     /// <remarks>
     /// <para>
     /// <b>Freeze.</b> From the moment the call starts, the unit rejects every further operation and its set of

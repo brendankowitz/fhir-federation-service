@@ -20,7 +20,7 @@ public sealed class PlacementUnitRunnerTests
     {
         var catalog = new FakeCatalog();
 
-        int result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, _) => Task.FromResult(unit.Locks.Keys.Count), NoSettle, TestContext.Current.CancellationToken);
+        int result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) => FinishAsync(unit, unit.Locks.Keys.Count, token), NoSettle, TestContext.Current.CancellationToken);
 
         result.ShouldBe(1);
         catalog.Begun.ShouldBe([Initial]);
@@ -38,7 +38,7 @@ public sealed class PlacementUnitRunnerTests
             seen.Add(unit);
             return seen.Count == 1
                 ? throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger])
-                : Task.FromResult("done");
+                : FinishAsync(unit, "done", CancellationToken.None);
         }, NoSettle, TestContext.Current.CancellationToken);
 
         result.ShouldBe("done");
@@ -186,10 +186,10 @@ public sealed class PlacementUnitRunnerTests
         var settled = new List<Guid>();
         int calls = 0;
 
-        string result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, _) =>
+        string result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
         {
             calls++;
-            return calls == 1 ? throw new PlacementSettlementRequiredException(Predecessor) : Task.FromResult("done");
+            return calls == 1 ? throw new PlacementSettlementRequiredException(Predecessor) : FinishAsync(unit, "done", token);
         }, (attempt, token) =>
         {
             catalog.Units.ShouldAllBe(u => u.Disposed);
@@ -302,8 +302,8 @@ public sealed class PlacementUnitRunnerTests
         var catalog = new FakeCatalog { SettleOnDispose = Predecessor };
 
         PlacementSettlementRequiredException thrown = await Should.ThrowAsync<PlacementSettlementRequiredException>(() =>
-            PlacementUnitRunner.RunAsync<int>(catalog, Initial, (_, _) =>
-                bodySignals ? throw new PlacementSettlementRequiredException(Guid.NewGuid()) : Task.FromResult(0),
+            PlacementUnitRunner.RunAsync<int>(catalog, Initial, (unit, token) =>
+                bodySignals ? throw new PlacementSettlementRequiredException(Guid.NewGuid()) : FinishAsync(unit, 0, token),
                 NoSettleAsserting, TestContext.Current.CancellationToken));
 
         thrown.PredecessorAttemptId.ShouldBe(Predecessor);
@@ -320,6 +320,92 @@ public sealed class PlacementUnitRunnerTests
         signal.InnerException.ShouldBeNull();
         signal.Message.ShouldNotContain(Predecessor.ToString());
         Should.Throw<ArgumentException>(() => new PlacementSettlementRequiredException(Guid.Empty));
+    }
+
+    [Theory]
+    [InlineData(false, PlacementUnitOutcome.NoEffectiveChange)]
+    [InlineData(true, PlacementUnitOutcome.CommittedAndSealed)]
+    public async Task Run_ReturnsTheResultOnlyForATerminalOutcome(bool staged, PlacementUnitOutcome expected)
+    {
+        var catalog = new FakeCatalog();
+
+        int result = await PlacementUnitRunner.RunAsync(catalog, Initial, async (unit, token) =>
+        {
+            unit.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+            if (staged)
+            {
+                ((FakeUnit)unit).Stage();
+            }
+
+            await unit.CommitAsync([], token);
+            unit.Outcome.ShouldBe(expected);
+            return 7;
+        }, NoSettleAsserting, TestContext.Current.CancellationToken);
+
+        result.ShouldBe(7);
+        catalog.Begun.ShouldBe([Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Run_RefusesAResultFromAUnitThatReturnedWithoutCommitting(bool staged)
+    {
+        var catalog = new FakeCatalog();
+
+        InvalidOperationException error = await Should.ThrowAsync<InvalidOperationException>(() =>
+            PlacementUnitRunner.RunAsync(catalog, Initial, (unit, _) =>
+            {
+                if (staged)
+                {
+                    ((FakeUnit)unit).Stage();
+                }
+
+                return Task.FromResult(7);
+            }, NoSettleAsserting, TestContext.Current.CancellationToken));
+
+        error.ShouldNotBeOfType<ObjectDisposedException>();
+        error.InnerException.ShouldBeNull();
+        catalog.Begun.ShouldBe([Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    [Fact]
+    public async Task Run_NeverReturnsAResultWhenCommitStartedButTheUnitIsNotSealed()
+    {
+        var catalog = new FakeCatalog { FailOnCommit = true };
+        bool swallowed = false;
+
+        InvalidOperationException error = await Should.ThrowAsync<InvalidOperationException>(() =>
+            PlacementUnitRunner.RunAsync(catalog, Initial, async (unit, token) =>
+            {
+                ((FakeUnit)unit).Stage();
+                try
+                {
+                    await unit.CommitAsync([], token);
+                }
+                catch (PlacementUnavailableException)
+                {
+                    swallowed = true;
+                }
+
+                unit.CommitStarted.ShouldBeTrue();
+                unit.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+                return 7;
+            }, NoSettleAsserting, TestContext.Current.CancellationToken));
+
+        swallowed.ShouldBeTrue();
+        error.ShouldNotBeOfType<ObjectDisposedException>();
+        catalog.Begun.ShouldBe([Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    // A body completes its unit through CommitAsync, here with no effective change, before returning its result.
+    private static async Task<T> FinishAsync<T>(IPlacementUnitOfWork unit, T result, CancellationToken cancellationToken)
+    {
+        await unit.CommitAsync([], cancellationToken);
+        return result;
     }
 
     // Fails the test directly instead of letting the runner turn the failure into a 503.
@@ -346,12 +432,15 @@ public sealed class PlacementUnitRunnerTests
         /// <summary>When set, each unit's <c>DisposeAsync</c> signals settlement of this predecessor after marking itself disposed.</summary>
         public Guid? SettleOnDispose { get; init; }
 
+        /// <summary>When set, each unit's <c>CommitAsync</c> marks commit started and then fails with an uncertain outcome.</summary>
+        public bool FailOnCommit { get; init; }
+
         public Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             BegunWhileAnotherUnitWasOpen |= Units.Any(u => !u.Disposed);
             Begun.Add(locks);
-            var unit = new FakeUnit(locks, WidenOnCommit, WidenOnDispose, SettleOnDispose);
+            var unit = new FakeUnit(locks, WidenOnCommit, WidenOnDispose, SettleOnDispose, FailOnCommit);
             Units.Add(unit);
             return Task.FromResult<IPlacementUnitOfWork>(unit);
         }
@@ -372,9 +461,11 @@ public sealed class PlacementUnitRunnerTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeUnit(PlacementLockSet locks, PlacementLockKey[]? widenOnCommit, PlacementLockKey[]? widenOnDispose, Guid? settleOnDispose) : IPlacementUnitOfWork
+    private sealed class FakeUnit(PlacementLockSet locks, PlacementLockKey[]? widenOnCommit, PlacementLockKey[]? widenOnDispose, Guid? settleOnDispose, bool failOnCommit) : IPlacementUnitOfWork
     {
         private bool _commitStarted;
+        private bool _staged;
+        private PlacementUnitOutcome _outcome;
 
         public bool Disposed { get; private set; }
 
@@ -392,12 +483,33 @@ public sealed class PlacementUnitRunnerTests
             }
         }
 
+        public PlacementUnitOutcome Outcome
+        {
+            get
+            {
+                ObjectDisposedException.ThrowIf(Disposed, this);
+                return _outcome;
+            }
+        }
+
+        /// <summary>Stands in for a provisional mutation through the unit: it now has an effective change.</summary>
+        public void Stage() => _staged = true;
+
         public Task CommitAsync(IReadOnlyList<Ignixa.Federation.Core.Evidence.EvidenceDraft> evidence, CancellationToken cancellationToken = default)
         {
             _commitStarted = true;
-            return widenOnCommit is null
-                ? Task.CompletedTask
-                : throw new PlacementLockWideningRequiredException(Locks, widenOnCommit);
+            if (widenOnCommit is not null)
+            {
+                throw new PlacementLockWideningRequiredException(Locks, widenOnCommit);
+            }
+
+            if (failOnCommit)
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            _outcome = _staged ? PlacementUnitOutcome.CommittedAndSealed : PlacementUnitOutcome.NoEffectiveChange;
+            return Task.CompletedTask;
         }
 
         public ValueTask DisposeAsync()
