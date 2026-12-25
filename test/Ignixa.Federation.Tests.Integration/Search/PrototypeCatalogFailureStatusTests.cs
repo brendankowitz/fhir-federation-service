@@ -443,10 +443,12 @@ public sealed class PrototypeCatalogFailureStatusTests
         owners.Override = (_, request) => request.Target.StartsWith(SearchTarget, StringComparison.Ordinal)
             ? expected == ShardCallFailure.Timeout ? ScriptedResponse.Stall() : ScriptedResponse.Status(503)
             : null;
+        // Only the timeout case needs a short deadline (its owner stalls). The 503 cases get a generous one, so a slow loopback
+        // under a loaded suite cannot turn an expected status into a timeout.
         using MultiShardHttpClient router = PrototypeOwners.CreateRouter(
             ShardRegistry.Create(owners.ShardOptions(), PrototypeBackendCatalog.Profiles),
             new SyntheticCredentials(),
-            TimeSpan.FromSeconds(1),
+            expected == ShardCallFailure.Timeout ? TimeSpan.FromSeconds(1) : TimeSpan.FromSeconds(10),
             1 << 20,
             new ShardRequestLimits(CatalogBackendRig.WireLimit, CatalogBackendRig.WireLimit));
         var search = new ShardSearchRequest(

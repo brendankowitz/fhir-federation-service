@@ -20,7 +20,7 @@ namespace Ignixa.Federation.Api.Search;
 /// </para>
 /// <para>
 /// The <c>Allow</c> header of a <c>405</c> names the methods that FHIR path serves. With
-/// <see cref="SearchHostSettings.WritesEnabled"/> (vNext V1) the owner-qualified create, update and delete are let through
+/// <see cref="Writes.WriteSettings.Enabled"/> in the host's <see cref="FederationPolicy"/> (vNext V1) the owner-qualified create, update and delete are let through
 /// to their routes, and the other write methods on those paths name them: <c>GET, POST</c> on
 /// <c>shards/{alias}/[type]</c>, <c>GET, PUT, DELETE</c> on <c>shards/{alias}/[type]/[id]</c>. The alias is still never
 /// looked up here, so this names what the path shape serves; a shard without a write credential refuses with
@@ -42,7 +42,7 @@ internal static partial class UnsupportedInteractions
     /// <returns>The same application.</returns>
     public static WebApplication UseUnsupportedInteractions(this WebApplication app)
     {
-        bool writes = app.Services.GetService<SearchHostSettings>()?.WritesEnabled == true;
+        bool writes = app.Services.GetService<FederationPolicy>()?.Writes.Enabled == true;
         app.Use(async (http, next) =>
         {
             if (Refuse(http, writes) is { } refusal)

@@ -7,6 +7,7 @@ using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Ignixa.Federation.Tests.Integration.Search;
+using Microsoft.Extensions.Options;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Writes;
@@ -121,10 +122,7 @@ public sealed class WritesDisabledReleaseCheckTests
     {
         await using var rig = new CatalogBackendRig();
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
-        {
-            using SearchHost host = rig.Start(setup => setup.Settings[key] = "true");
-        });
+        OptionsValidationException failure = (await rig.StartFailureAsync(setup => setup.Settings[key] = "true")).ShouldBeOfType<OptionsValidationException>();
 
         failure.Message.ShouldContain("Federation:Writes:Enabled");
     }
@@ -150,12 +148,7 @@ public sealed class WritesDisabledReleaseCheckTests
         await using var rig = new CatalogBackendRig();
         rig.EditSettingsFile = root => Shard(root, 0)["WriteAuth"] = JsonNode.Parse(json);
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
-            () =>
-            {
-                using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
-            },
-            because);
+        OptionsValidationException failure = (await rig.StartFailureAsync(setup => setup.Settings["Federation:Writes:Enabled"] = "true")).ShouldBeOfType<OptionsValidationException>(because);
 
         failure.Message.ShouldContain("Federation:Shards:0:WriteAuth", Case.Sensitive, because);
     }
@@ -183,12 +176,7 @@ public sealed class WritesDisabledReleaseCheckTests
         await using var rig = new CatalogBackendRig();
         rig.EditSettingsFile = root => ((JsonObject)Shard(root, 0)["WriteAuth"]!)["ClientId"] = JsonNode.Parse(json);
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
-            () =>
-            {
-                using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
-            },
-            because);
+        OptionsValidationException failure = (await rig.StartFailureAsync(setup => setup.Settings["Federation:Writes:Enabled"] = "true")).ShouldBeOfType<OptionsValidationException>(because);
 
         failure.Message.ShouldContain("Federation:Shards:0:WriteAuth:ClientId", Case.Sensitive, because);
     }
@@ -273,12 +261,7 @@ public sealed class WritesDisabledReleaseCheckTests
             root["Federation"]!["Writes"] = new JsonObject { ["Enabled"] = JsonNode.Parse(json) };
         };
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
-            () =>
-            {
-                using SearchHost host = rig.Start();
-            },
-            $"{because}, read host: {readHost}");
+        Exception failure = await StartupFailureAsync(rig, readHost, null, $"{because}, read host: {readHost}");
 
         failure.Message.ShouldContain("Federation:Writes:Enabled", Case.Sensitive);
     }
@@ -311,12 +294,7 @@ public sealed class WritesDisabledReleaseCheckTests
             root["Federation"]!["Writes"] = new JsonObject { ["Enabled"] = value };
         };
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
-            () =>
-            {
-                using SearchHost host = rig.Start();
-            },
-            $"{Uri.EscapeDataString(value)}, read host: {readHost}");
+        Exception failure = await StartupFailureAsync(rig, readHost, null, $"{Uri.EscapeDataString(value)}, read host: {readHost}");
 
         // The switch's own refusal, not the later "writes need a host" one a value read as true would reach.
         failure.Message.ShouldBe("Federation:Writes:Enabled must be true or false.");
@@ -332,7 +310,7 @@ public sealed class WritesDisabledReleaseCheckTests
 
         (await host.Client.GetAsync(new Uri("/shards/k7q2/Patient/p1", UriKind.Relative), TestContext.Current.CancellationToken))
             .StatusCode.ShouldBe(HttpStatusCode.Unauthorized, "enabled or not, the read route needs a token");
-        host.Services.GetRequiredService<Api.Search.SearchHostSettings>().WritesEnabled.ShouldBeTrue();
+        host.Services.GetRequiredService<Api.Search.FederationPolicy>().Writes.Enabled.ShouldBeTrue();
     }
 
     /// <summary>
@@ -362,10 +340,7 @@ public sealed class WritesDisabledReleaseCheckTests
             }
         };
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
-        {
-            using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
-        });
+        OptionsValidationException failure = (await rig.StartFailureAsync(setup => setup.Settings["Federation:Writes:Enabled"] = "true")).ShouldBeOfType<OptionsValidationException>();
 
         failure.Message.ShouldContain(problem == "pair"
             ? "Federation:Shards:5:WriteAuth: must name a different principal from Auth."
@@ -396,10 +371,7 @@ public sealed class WritesDisabledReleaseCheckTests
             second["WriteAuth"] = "typo";
         };
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
-        {
-            using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
-        });
+        OptionsValidationException failure = (await rig.StartFailureAsync(setup => setup.Settings["Federation:Writes:Enabled"] = "true")).ShouldBeOfType<OptionsValidationException>();
 
         failure.Message.ShouldContain(expected, Case.Sensitive);
         if (key != "00")
@@ -447,12 +419,7 @@ public sealed class WritesDisabledReleaseCheckTests
             }
         };
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
-            () =>
-            {
-                using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
-            },
-            because);
+        OptionsValidationException failure = (await rig.StartFailureAsync(setup => setup.Settings["Federation:Writes:Enabled"] = "true")).ShouldBeOfType<OptionsValidationException>(because);
 
         failure.Message.ShouldBe("Federation:Host:WriteRoles is missing or invalid.", because);
     }
@@ -465,7 +432,7 @@ public sealed class WritesDisabledReleaseCheckTests
 
         using SearchHost host = await rig.StartAdmittedAsync();
 
-        host.Services.GetRequiredService<Api.Search.SearchHostSettings>().WriteRoleGrants.ShouldBeEmpty();
+        host.Services.GetRequiredService<Api.Search.FederationPolicy>().Writes.RoleGrants.ShouldBeEmpty();
     }
 
     public static TheoryData<string, string?, bool> HostShapes => new()
@@ -611,7 +578,7 @@ public sealed class WritesDisabledReleaseCheckTests
 
         using SearchHost host = await rig.StartAdmittedAsync();
 
-        host.Services.GetRequiredService<Api.Search.SearchHostSettings>().WritesEnabled.ShouldBeFalse(because);
+        host.Services.GetRequiredService<Api.Search.FederationPolicy>().Writes.Enabled.ShouldBeFalse(because);
         (await host.GetAsync(Read, host.Token())).StatusCode.ShouldBe(HttpStatusCode.OK, because);
     }
 
@@ -674,5 +641,14 @@ public sealed class WritesDisabledReleaseCheckTests
             SearchResult result = await host.SendAsync(request, writer);
             result.StatusCode.ShouldBe(writesEnabled ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.MethodNotAllowed, $"{method} {path}");
         }
+    }
+
+    // A host with a read host reports a startup failure through the Federation policy check (OptionsValidationException);
+    // a host without one registers no policy, so the write switch fails while the host is built.
+    private static async Task<Exception> StartupFailureAsync(
+        CatalogBackendRig rig, bool readHost, Action<SearchHostSetup>? configure, string? because = null)
+    {
+        Exception failure = await rig.StartFailureAsync(configure);
+        return readHost ? failure.ShouldBeOfType<OptionsValidationException>(because) : failure.ShouldBeOfType<InvalidOperationException>(because);
     }
 }

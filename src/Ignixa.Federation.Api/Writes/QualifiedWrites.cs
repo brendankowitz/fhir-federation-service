@@ -56,18 +56,18 @@ internal sealed class QualifiedWrites
         "If-None-Exist",
     ];
 
-    private readonly SearchHostSettings _settings;
+    private readonly WriteSettings _writes;
     private readonly ShardRegistry _configured;
 
     /// <summary>Initializes a new instance of the <see cref="QualifiedWrites"/> class.</summary>
-    /// <param name="settings">The validated host settings, holding the write grants.</param>
+    /// <param name="writes">The validated write settings from the host's policy copy, holding the write grants.</param>
     /// <param name="configured">
     /// The registry built from the configured shards, which carries each shard's write credential. It is the registry the
     /// view was certified against (the same <see cref="ShardRegistry.Version"/>), but the view's own copy carries none.
     /// </param>
-    public QualifiedWrites(SearchHostSettings settings, ShardRegistry configured)
+    public QualifiedWrites(WriteSettings writes, ShardRegistry configured)
     {
-        _settings = settings;
+        _writes = writes;
         _configured = configured;
     }
 
@@ -113,7 +113,7 @@ internal sealed class QualifiedWrites
             return unavailable;
         }
 
-        CallerAccess access = CallerAccess.EvaluateWrite(authentication, Scheme, _settings.WriteRoleGrants);
+        CallerAccess access = CallerAccess.EvaluateWrite(authentication, Scheme, _writes.RoleGrants);
         if (access.FailureStatusCode == StatusCodes.Status401Unauthorized)
         {
             await http.ChallengeAsync(Scheme);

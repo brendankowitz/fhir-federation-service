@@ -165,7 +165,7 @@ public sealed class ShardRegistry
     {
         ArgumentNullException.ThrowIfNull(shard);
         ArgumentNullException.ThrowIfNull(configurationIndex);
-        if (configurationIndex.Length == 0 || !configurationIndex.All(char.IsAsciiDigit))
+        if (!ConfigurationIndex.TryParse(configurationIndex, out _))
         {
             throw new ArgumentException("The configuration index must be a non-negative decimal index.", nameof(configurationIndex));
         }

@@ -1,6 +1,7 @@
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Api.Reads;
+using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -45,12 +46,19 @@ internal static class PrimarySearchEndpoints
         });
         // Decided first so an invalid explicit mode fails even on a host with no Federation:Host.
         bool catalog = CatalogBackendSelection.IsSelected(builder.Configuration);
+
         if (SearchHostSettings.Read(builder.Configuration) is not { } settings)
         {
-            if (SearchHostSettings.ReadWritesEnabled(builder.Configuration))
+            // No host registers no policy copy, so the switch is read here, as strictly as the policy reads it. Writes need
+            // the caller authentication and write grants only a configured host has.
+            if (!WriteSettings.TryReadEnabled(builder.Configuration, out bool writesEnabled, out string? invalidSwitch))
             {
-                // Writes need the caller authentication and write grants only a configured host has.
-                throw new InvalidOperationException($"{SearchHostSettings.WritesEnabledPath} requires a valid {SearchHostSettings.SectionName} section.");
+                throw new InvalidOperationException(invalidSwitch);
+            }
+
+            if (writesEnabled)
+            {
+                throw new InvalidOperationException($"{WriteSettings.EnabledPath} requires a valid {SearchHostSettings.SectionName} section.");
             }
 
             return catalog
@@ -58,11 +66,11 @@ internal static class PrimarySearchEndpoints
                 : builder;
         }
 
-        if (settings.WritesEnabled)
-        {
-            ValidateWriteCredentials(builder.Configuration);
-        }
-
+        // The policy rules need no backend profile, so they fail startup before any view, admission or shard call. The shard
+        // rules need the view's profiles and are checked when a view is prepared (in PrototypeCatalog mode the backend
+        // composition checks them at startup, too). The write switch, write grants and write credentials are checked with
+        // them, from the same copy (WriteSettings).
+        FederationPolicy.AddStartupCheck(builder.Services);
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);
         builder.Services.AddDataProtection().SetApplicationName(ApplicationName);
         builder.Services.TryAddSingleton(TimeProvider.System);
@@ -104,113 +112,6 @@ internal static class PrimarySearchEndpoints
         return builder;
     }
 
-    /// <summary>
-    /// Checks every configured write credential at startup, from configuration alone and without acquiring one: a cold host
-    /// builds no registry until a view is prepared. The raw shape comes first, because binding silently drops what is not
-    /// usable: a <c>WriteAuth</c> that is a scalar, an explicit JSON <c>null</c> or an empty object would leave the shard
-    /// looking as if it had none, and a dropped or blank field (a <c>ClientId</c> that is an object, an array, <c>null</c>,
-    /// empty or blank; the JSON provider reads <c>[]</c> as empty) would turn a user-assigned managed identity into the
-    /// host's system-assigned one. So a present <c>WriteAuth</c> must be an object, each of its credential fields that is
-    /// present must be one non-blank value, and only omitting a field leaves it unset. Unknown fields are ignored, as for
-    /// <c>Auth</c>. Then each pair, bound row by row, is checked as the registry checks it.
-    /// <para>
-    /// Diagnostics follow the catalog reader's contract: a shard is named by its configured key, which must be a
-    /// non-negative decimal index (sparse indexes keep their own number). A key that is not one, or repeats an index, fails as
-    /// a whole-list error that never echoes the provider-supplied key.
-    /// </para>
-    /// </summary>
-    /// <exception cref="InvalidOperationException">A write credential is malformed or names the read principal; the message carries configuration paths only.</exception>
-    private static void ValidateWriteCredentials(ConfigurationManager configuration)
-    {
-        const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
-        var errors = new List<string>();
-        var rows = new SortedDictionary<int, IConfigurationSection>();
-        bool badKey = false;
-        bool repeated = false;
-        foreach (IConfigurationSection child in configuration.GetSection(ShardsPath).GetChildren())
-        {
-            if (!TryIndex(child.Key, out int index))
-            {
-                badKey = true;
-            }
-            else if (!rows.TryAdd(index, child))
-            {
-                repeated = true;
-            }
-        }
-
-        if (badKey)
-        {
-            errors.Add($"{ShardsPath}: every entry key must be a non-negative decimal index.");
-        }
-
-        if (repeated)
-        {
-            errors.Add($"{ShardsPath}: must not repeat an index.");
-        }
-
-        foreach (IConfigurationSection row in rows.Values)
-        {
-            // Presence among the row's children: a null or empty object neither exists nor has a value, but was written.
-            IConfigurationSection? writeAuth = row.GetChildren()
-                .FirstOrDefault(child => string.Equals(child.Key, nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase));
-            if (writeAuth is null)
-            {
-                continue;
-            }
-
-            string path = $"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}";
-            if (!string.IsNullOrEmpty(writeAuth.Value) || !writeAuth.GetChildren().Any())
-            {
-                errors.Add($"{path}: must be an object holding the write credential's settings.");
-                continue;
-            }
-
-            // Only the credential's own fields, reported by their canonical names: a provider-supplied key is never echoed.
-            foreach (string field in CredentialFields)
-            {
-                if (writeAuth.GetChildren().FirstOrDefault(child => string.Equals(child.Key, field, StringComparison.OrdinalIgnoreCase)) is { } value
-                    && (value.GetChildren().Any() || string.IsNullOrWhiteSpace(value.Value)))
-                {
-                    errors.Add($"{path}:{field}: must be a single non-blank value; omit it to leave it unset.");
-                }
-            }
-        }
-
-        if (errors.Count == 0)
-        {
-            foreach (IConfigurationSection row in rows.Values)
-            {
-                var shard = new ShardOptions();
-                row.Bind(shard);
-                errors.AddRange(ShardRegistry.ValidateWriteAuth(shard, row.Key));
-            }
-        }
-
-        if (errors.Count > 0)
-        {
-            throw new InvalidOperationException(
-                "The Federation write credentials are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, errors));
-        }
-    }
-
-    // The catalog reader's index rule: ASCII digits only, so no sign, space or other numeral system, and within Int32.
-    private static bool TryIndex(string key, out int index)
-    {
-        index = 0;
-        return key.Length > 0 && key.All(char.IsAsciiDigit)
-            && int.TryParse(key, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index);
-    }
-
-    private static readonly string[] CredentialFields =
-    [
-        nameof(AuthOptions.Type),
-        nameof(AuthOptions.Resource),
-        nameof(AuthOptions.ClientId),
-        nameof(AuthOptions.TenantId),
-        nameof(AuthOptions.SecretName),
-    ];
-
     /// <summary>Starts the single search budget after routing but before the explicit authentication middleware.</summary>
     public static void UsePrimarySearchBudget(this WebApplication app)
     {
@@ -223,7 +124,7 @@ internal static class PrimarySearchEndpoints
 
     /// <summary>
     /// Maps <c>GET [type]</c>, <c>POST [type]/_search</c> and the owner-qualified read and, only when
-    /// <see cref="SearchHostSettings.WritesEnabled"/>, the owner-qualified writes.
+    /// <see cref="WriteSettings.Enabled"/> in the host's <see cref="FederationPolicy"/>, the owner-qualified writes.
     /// </summary>
     /// <param name="app">The built application.</param>
     /// <returns>The same application.</returns>
@@ -245,7 +146,7 @@ internal static class PrimarySearchEndpoints
 
         // Writes are owner-qualified only, and exist only when enabled; disabled, the pre-routing refusal answers 405 as in v1.
         // The marker gives them the search budget, the signing check and the 503 of a host without a view.
-        if (state is not null && app.Services.GetRequiredService<SearchHostSettings>().WritesEnabled)
+        if (state is not null && app.Services.GetRequiredService<FederationPolicy>().Writes.Enabled)
         {
             app.MapPost(
                 "/shards/{alias}/{type:" + ResourceTypeRouteConstraint.Name + "}",

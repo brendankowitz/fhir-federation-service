@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Tests.Integration.Authentication;
 using Ignixa.Federation.Tests.Integration.Search;
+using Microsoft.Extensions.Options;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Writes;
@@ -463,7 +464,7 @@ public sealed class QualifiedWriteTests
     [Fact]
     public void ColdStartup_WithWritesEnabledAndAWriteAuthNamingTheReadPrincipal_Fails()
     {
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(() =>
+        OptionsValidationException failure = Should.Throw<OptionsValidationException>(() =>
         {
             using SearchHost host = SearchHost.Start(setup =>
             {
@@ -580,7 +581,8 @@ public sealed class QualifiedWriteTests
     {
         foreach (bool withHost in new[] { true, false })
         {
-            Should.Throw<InvalidOperationException>(
+            StartupFailure(
+                withHost,
                 () =>
                 {
                     using SearchHost host = SearchHost.Start(setup =>
@@ -703,4 +705,11 @@ public sealed class QualifiedWriteTests
             return false;
         }
     }
+
+    // A host with a read host reports a startup failure through the Federation policy check (OptionsValidationException);
+    // a host without one registers no policy, so the write switch fails while the host is built.
+    private static Exception StartupFailure(bool readHost, Action start, string? because = null) =>
+        readHost
+            ? Should.Throw<OptionsValidationException>(start, because)
+            : Should.Throw<InvalidOperationException>(start, because);
 }

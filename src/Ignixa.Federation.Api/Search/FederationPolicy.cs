@@ -1,0 +1,163 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Ignixa.Federation.Api.Writes;
+using Ignixa.Federation.Core.Configuration;
+using Microsoft.Extensions.Options;
+
+namespace Ignixa.Federation.Api.Search;
+
+/// <summary>
+/// The host's one immutable copy of the <c>Federation</c> settings, captured once on first use, and the startup check of
+/// its policy rules that need no backend profile: the release, limits, deadlines, tokens and chain resolution
+/// (<see cref="FederationOptionsValidator.ValidatePolicy"/>), and the shape of every setting.
+/// </summary>
+/// <remarks>
+/// The copy is taken when it is first resolved, after the builder's own checks (such as the Redis continuation section).
+/// Startup validates it, and the search state builds every publication from it, so a configuration reload between the two
+/// cannot make them disagree. The write switch and grants and every write credential check (vNext V1,
+/// <see cref="WriteSettings"/>) are read from the same copy. With writes off, every write-only setting (<c>Writes</c> and
+/// each shard's <c>WriteAuth</c>) is dropped from it before its shape check and binding, so no write-only shape can affect
+/// the read path, exactly as when the settings are absent. The search state checks it before it resolves a seed view, so an invalid setting fails
+/// before any seed factory, capability view, admission or shard call. Each failure names its configuration path and never
+/// a configured value.
+/// </remarks>
+internal sealed partial class FederationPolicy
+{
+    private FederationPolicy(KeyValuePair<string, string?>[] settings, IReadOnlyList<string> failures, WriteSettings writes)
+    {
+        Settings = settings;
+        Failures = failures;
+        Writes = writes;
+    }
+
+    /// <summary>Gets the <c>Federation</c> settings, relative to the section, including explicit <see langword="null"/> leaves.</summary>
+    public IReadOnlyList<KeyValuePair<string, string?>> Settings { get; }
+
+    /// <summary>Gets the failures found in the settings; empty when they are valid.</summary>
+    public IReadOnlyList<string> Failures { get; }
+
+    /// <summary>Gets the write switch and grants; <see cref="WriteSettings.Disabled"/> when writes are off or the copy is invalid.</summary>
+    public WriteSettings Writes { get; }
+
+    /// <summary>Registers the one copy and the check to run when the host starts.</summary>
+    public static void AddStartupCheck(IServiceCollection services)
+    {
+        services.AddSingleton(services => Capture(services.GetRequiredService<IConfiguration>()));
+        services.AddSingleton<IValidateOptions<StartupCheck>, Validator>();
+        services.AddOptions<StartupCheck>().ValidateOnStart();
+    }
+
+    /// <summary>Takes the copy of the live configuration and checks it.</summary>
+    internal static FederationPolicy Capture(IConfiguration configuration)
+    {
+        KeyValuePair<string, string?>[] snapshot = PrimarySearchState.Snapshot(configuration);
+        if (PrimarySearchState.CheckSectionShape(configuration) is { } section)
+        {
+            return new FederationPolicy(snapshot, [section], WriteSettings.Disabled);
+        }
+
+        // The write settings are read from this same copy, before anything binds it.
+        var writeFailures = new List<string>();
+        WriteSettings writes;
+        using (var copy = new ConfigurationManager())
+        {
+            copy.AddInMemoryCollection(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
+            writes = WriteSettings.Read(copy, snapshot, writeFailures);
+        }
+
+        KeyValuePair<string, string?>[] settings = writes.Enabled ? snapshot : WithoutWriteSettings(snapshot);
+
+        FederationOptions options;
+        try
+        {
+            options = PrimarySearchState.Bind(settings);
+        }
+        catch (InvalidOperationException malformed)
+        {
+            // Bind's message names only the settings' paths, one per line.
+            return new FederationPolicy(settings, [.. writeFailures, .. malformed.Message.Split(Environment.NewLine)], WriteSettings.Disabled);
+        }
+
+        string[] failures = [.. writeFailures, .. ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings)];
+        return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
+    }
+
+    /// <summary>
+    /// Maps every <c>Federation</c> path in <paramref name="failures"/> to the configured keys. Validators name a collection
+    /// entry by its position in the bound list, which compacts sparse configured indexes (<c>Passthrough:5</c> alone binds
+    /// as element 0); each position becomes the configured numeric key at that position, in the binder's order. The shape
+    /// check has already refused any non-numeric key under a collection, so no other key can be echoed.
+    /// </summary>
+    /// <param name="failures">Failures from validating options bound from <paramref name="settings"/>.</param>
+    /// <param name="settings">The settings the options were bound from, relative to the section.</param>
+    /// <returns>The failures, naming configured paths.</returns>
+    internal static string[] ConfiguredPaths(IEnumerable<string> failures, IEnumerable<KeyValuePair<string, string?>> settings)
+    {
+        using var snapshot = new ConfigurationManager();
+        snapshot.AddInMemoryCollection(settings);
+        return [.. failures.Select(failure => FederationPath().Replace(failure, match => ConfiguredPath(match.Value, snapshot)))];
+    }
+
+    private static string ConfiguredPath(string path, IConfiguration snapshot)
+    {
+        string[] segments = path.Split(':');
+        IConfiguration node = snapshot;
+        for (int i = 1; i < segments.Length; i++)
+        {
+            if (ConfigurationIndex.TryParse(segments[i], out int position))
+            {
+                IConfigurationSection[] entries = [.. node.GetChildren()];
+                if (position >= entries.Length)
+                {
+                    return path;
+                }
+
+                node = entries[position];
+                segments[i] = entries[position].Key;
+            }
+            else
+            {
+                node = node.GetSection(segments[i]);
+            }
+        }
+
+        return string.Join(':', segments);
+    }
+
+    // The copy without its write-only settings, for a host with writes off: Writes and everything under it, and each shard's
+    // WriteAuth and everything under it, matched case-insensitively as configuration keys are. (Host:WriteRoles is not a
+    // Federation option, so it is never bound.)
+    private static KeyValuePair<string, string?>[] WithoutWriteSettings(IEnumerable<KeyValuePair<string, string?>> settings) =>
+        [.. settings.Where(setting => !IsWriteOnly(setting.Key))];
+
+    private static bool IsWriteOnly(string relativeKey)
+    {
+        string[] segments = relativeKey.Split(ConfigurationPath.KeyDelimiter, 4);
+        return string.Equals(segments[0], nameof(FederationOptions.Writes), StringComparison.OrdinalIgnoreCase)
+            || (segments.Length >= 3
+                && string.Equals(segments[0], nameof(FederationOptions.Shards), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(segments[2], nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase));
+    }
+
+    [GeneratedRegex(@"\bFederation(?::[A-Za-z0-9_]+)+", RegexOptions.CultureInvariant)]
+    private static partial Regex FederationPath();
+
+    /// <summary>Fails exactly as the startup check does when the copy is invalid.</summary>
+    /// <exception cref="OptionsValidationException">The copy is invalid.</exception>
+    public void ThrowIfInvalid()
+    {
+        if (Failures.Count > 0)
+        {
+            throw new OptionsValidationException(Options.DefaultName, typeof(StartupCheck), Failures);
+        }
+    }
+
+    /// <summary>The options type whose validation is the startup check; it carries nothing.</summary>
+    internal sealed class StartupCheck;
+
+    private sealed class Validator(FederationPolicy policy) : IValidateOptions<StartupCheck>
+    {
+        public ValidateOptionsResult Validate(string? name, StartupCheck options) =>
+            policy.Failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(policy.Failures);
+    }
+}

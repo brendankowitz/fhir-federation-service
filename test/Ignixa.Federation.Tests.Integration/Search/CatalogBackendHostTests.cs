@@ -20,6 +20,9 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 public sealed class CatalogBackendHostTests
 {
     private const string ModeKey = "Federation:Backend:Mode";
+    private const string HostilePassthrough = "Hostile-Passthrough-Value-73";
+    private const string HostileToken = "HostileToken73";
+    private const string MalformedPrivate = "many-private-value";
     private const string PrototypeCatalog = "PrototypeCatalog";
     private const string Query = "/Patient?name=Orchid";
     private const string NotReady =
@@ -173,6 +176,48 @@ public sealed class CatalogBackendHostTests
         AssertFailsStartup(ModeKey, mode, "Federation:Backend:Mode", setup => { });
 
     [Theory]
+    [MemberData(nameof(InvalidPolicies))]
+    public async Task CatalogMode_WithAnInvalidFederationPolicy_FailsStartupBeforeAnyAdmissionOrOwnerCall(string key, string value)
+    {
+        var source = new CapabilityPublicationWorkerTests.ScriptedAdmissions();
+        var shards = new ScriptedShards();
+
+        string text = await AssertStartFailsAsync(catalog: true, key, value, source, shards);
+
+        text.ShouldContain(key);
+        AssertNoValueEchoed(text);
+        source.Calls.ShouldBe(0);
+        shards.Calls.Count.ShouldBe(0);
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidPolicies))]
+    public async Task ConfiguredColdHost_WithAnInvalidFederationPolicy_FailsStartupInsteadOfAtPublication(string key, string value)
+    {
+        var shards = new ScriptedShards();
+
+        string text = await AssertStartFailsAsync(catalog: false, key, value, new CapabilityPublicationWorkerTests.ScriptedAdmissions(), shards);
+
+        text.ShouldContain(key);
+        AssertNoValueEchoed(text);
+        shards.Calls.Count.ShouldBe(0);
+    }
+
+    public static TheoryData<string, string> InvalidPolicies() => new()
+    {
+        { "Federation:Limits:MaxPageSize", "0" },
+        { "Federation:Limits:MaxPageSize", "101" },
+        { "Federation:Limits:MaxPageSize", MalformedPrivate },
+        { "Federation:Limits:MaxChainKeys", "-1" },
+        { "Federation:Timeouts:ChainSubquery", "00:05:00" },
+        { "Federation:Tokens:SlidingLifetime", "02:00:00" },
+        { "Federation:ChainResolution:Passthrough:0", HostilePassthrough },
+
+        // A malformed value shaped like the binder's own message: only the real path may be reported.
+        { "Federation:Limits:MaxPageSize", $"x' at '{HostileToken}' to type 'y'." },
+    };
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void CatalogMode_WithModeChildren_RejectsModeBeforeCheckingHost(bool hasScalar)
@@ -277,6 +322,308 @@ public sealed class CatalogBackendHostTests
         shards.Calls.Count.ShouldBe(0);
         source.Calls.ShouldBe(0);
         return text;
+    }
+
+    // Every node kind in FederationOptions against every JSON shape, read from a file on a cold configured host. The JSON
+    // provider cannot tell null from {} (both arrive as a null value) nor "" from [] (both arrive as ""), so those pairs
+    // share an outcome. FederationOptions has no dictionary. The in-memory shards are removed so only the file shapes them.
+    // Columns: null, "", a non-empty scalar, {}, [], an object, an array. A = starts; R = fails naming the node's path.
+    // An options object refuses "" (and []) only when nothing else gives it named settings, which is the case for every
+    // object row here; the Federation section row shows the other case.
+    private static readonly (string Kind, string Path, string Scalar, string Object, string Array, string Expected)[] Shapes =
+    [
+        ("number", "Limits:MaxPageSize", "50", """{ "A": 1 }""", "[ 50 ]", "RRARRRR"),
+        ("switch", "ProxyReads", "false", """{ "A": 1 }""", "[ false ]", "RRARRRR"),
+        ("string", "Shards:0:Profile", "\"x\"", """{ "A": 1 }""", """[ "x" ]""", "AAAAARR"),
+        ("options object", "Limits", "\"x\"", """{ "MaxPageSize": 50 }""", """[ { "MaxPageSize": 50 } ]""", "ARRARAR"),
+        ("nullable options object", "Shards:0:Auth", "\"x\"", """{ "Type": "None" }""", """[ { "Type": "None" } ]""", "ARRARAR"),
+        ("collection", "ChainResolution:Passthrough", Passthrough, $$"""{ "A": {{Passthrough}} }""", $"[ {Passthrough} ]", "AARAARA"),
+        ("string element", "ChainResolution:Passthrough:0", Passthrough, """{ "A": 1 }""", $"[ {Passthrough} ]", "RRARRRR"),
+        ("object element", "Shards:0", "\"x\"", """{ "Id": "a" }""", """[ { "Id": "a" } ]""", "RRRRRAR"),
+        // The host's own settings are named children of the section, so "" (and []) beside them binds them, as it would
+        // beside a command-line provider's empty parent value; a lone "" on an object is covered by the rows above.
+        ("the Federation section", "", "\"x\"", """{ "ProxyReads": true }""", "[ { } ]", "AARAAAR"),
+    ];
+
+    private const string Passthrough = "\"Observation.subject:Patient\"";
+
+    public static TheoryData<string, string, string, string, string?> ShapeMatrix()
+    {
+        string[] names = ["null", "\"\"", "scalar", "{}", "[]", "object", "array"];
+        var data = new TheoryData<string, string, string, string, string?>();
+        foreach ((string kind, string path, string scalar, string obj, string array, string expected) in Shapes)
+        {
+            string[] values = ["null", "\"\"", scalar, "{ }", "[ ]", obj, array];
+            for (int i = 0; i < values.Length; i++)
+            {
+                string reported = path;
+                string? failure = expected[i] == 'A' ? null : reported.Length == 0 ? "Federation" : "Federation:" + reported;
+                data.Add(kind, names[i], path, Nest(path, values[i]), failure);
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(ShapeMatrix))]
+    public async Task ConfiguredColdHost_EveryNodeKindAgainstEveryFileShape_StartsOrFailsNamingOnlyThePath(
+        string kind, string shape, string path, string json, string? failure)
+    {
+        _ = (kind, shape, path);
+        string file = WriteJson(json);
+        try
+        {
+            await using WebApplication host = BuildColdHost(file, withoutShards: true);
+            if (failure is null)
+            {
+                await host.StartAsync(TestContext.Current.CancellationToken);
+                await host.StopAsync(TestContext.Current.CancellationToken);
+                return;
+            }
+
+            Exception thrown = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+            thrown.ToString().ShouldContain(failure + ": ");
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    private static string Nest(string path, string value)
+    {
+        string json = value;
+        foreach (string segment in path.Split(':', StringSplitOptions.RemoveEmptyEntries).Reverse())
+        {
+            json = segment.All(char.IsAsciiDigit) ? $"[ {json} ]" : $$"""{ "{{segment}}": {{json}} }""";
+        }
+
+        return $$"""{ "Federation": {{json}} }""";
+    }
+
+    [Theory]
+    [InlineData(new[] { "5", "Observation" }, "Federation:ChainResolution:Passthrough:5: must have the form")]
+    [InlineData(new[] { "3", "Observation.subject:Patient", "7", "Observation.subject:Patient" }, "Federation:ChainResolution:Passthrough:7: repeats")]
+    [InlineData(new[] { "10", "Observation.subject:Patient", "2", "bad" }, "Federation:ChainResolution:Passthrough:2: must have the form")]
+    public async Task ConfiguredColdHost_WithSparseCollectionIndexes_ReportsTheConfiguredIndex(string[] entries, string expected)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        var setup = new SearchHostSetup();
+        for (int i = 0; i < entries.Length; i += 2)
+        {
+            setup.Settings[$"Federation:ChainResolution:Passthrough:{entries[i]}"] = entries[i + 1];
+        }
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+
+        failure.ToString().ShouldContain(expected);
+        failure.ToString().ShouldNotContain("Passthrough:0:");
+        failure.ToString().ShouldNotContain("Passthrough:1:");
+    }
+
+    [Theory]
+    [InlineData("Federation:Shards:5:Id", "z9z9", "Federation:Shards:5:", "Federation:Shards:2:")]
+    [InlineData("Federation:Shards:0:LinkBaseAliases:4", "not a url", "Federation:Shards:0:LinkBaseAliases:4:", "Federation:Shards:0:LinkBaseAliases:0:")]
+    public async Task SeededHost_WithASparseShardIndex_ReportsTheConfiguredIndex(string key, string value, string expected, string compacted)
+    {
+        var setup = new SearchHostSetup();
+        setup.Settings[key] = value;
+        WebApplicationBuilder builder = CreateSeededBuilder(setup, services => services.AddSingleton(setup.Capabilities!));
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(async () =>
+        {
+            host.UseRouting();
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        });
+
+        failure.ToString().ShouldContain(expected);
+        failure.ToString().ShouldNotContain(compacted);
+        failure.ToString().ShouldNotContain(value);
+    }
+
+    // int.TryParse accepts a trailing NUL, so "5\u0000" once passed as an index and was later echoed in an item failure.
+    [Theory]
+    [InlineData("""{ "Federation": { "ChainResolution": { "Passthrough": { "5\u0000": "bad" } } } }""", "Federation:ChainResolution:Passthrough")]
+    [InlineData("""{ "Federation": { "ChainResolution": { "Passthrough": { "\u00005": "bad" } } } }""", "Federation:ChainResolution:Passthrough")]
+    [InlineData("""{ "Federation": { "ChainResolution": { "Passthrough": { " 5": "bad" } } } }""", "Federation:ChainResolution:Passthrough")]
+    public async Task ConfiguredColdHost_WithANonDigitCollectionKeyFromAFile_ReportsOnlyTheCollection(string json, string expected)
+    {
+        string file = WriteJson(json);
+        try
+        {
+            await using WebApplication host = BuildColdHost(file);
+
+            Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+
+            string text = failure.ToString();
+            text.ShouldContain(expected + ": is not a valid value.");
+            System.Text.RegularExpressions.Regex.IsMatch(text, System.Text.RegularExpressions.Regex.Escape(expected) + ":[^ ]").ShouldBeFalse();
+            text.ShouldNotContain("\0");
+            text.ShouldNotContain("bad");
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    public async Task ConfiguredColdHost_WithANamedKeyUnderACollection_ReportsTheCollectionNotTheKey()
+    {
+        var setup = new SearchHostSetup();
+        setup.Settings["Federation:ChainResolution:Passthrough:PrivateKeyName73"] = "Observation.subject:Patient";
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+
+        failure.ToString().ShouldContain("Federation:ChainResolution:Passthrough: is not a valid value.");
+        failure.ToString().ShouldNotContain("PrivateKeyName73");
+    }
+
+    [Fact]
+    public async Task ConfiguredColdHost_WithTheSettingOmittedFromAFile_StartsWithTheDefault()
+    {
+        string path = WriteJson("""{ "Federation": { "Limits": { "MaxChainKeys": 500 } } }""");
+        try
+        {
+            await using WebApplication host = BuildColdHost(path);
+
+            await host.StartAsync(TestContext.Current.CancellationToken);
+            await host.StopAsync(TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task SeededHost_WithAnInvalidFederationPolicy_FailsBeforeTheSeedFactoryRuns()
+    {
+        int seedCalls = 0;
+        WebApplicationBuilder builder = CreateSeededBuilder(new SearchHostSetup { Capabilities = null }, services => services.AddSingleton<SearchCapabilities>(_ =>
+        {
+            Interlocked.Increment(ref seedCalls);
+            throw new InvalidOperationException("The seed factory ran.");
+        }));
+        builder.Configuration["Federation:Limits:MaxPageSize"] = "0";
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(async () =>
+        {
+            // In Program's order: the budget middleware resolves the search state before the host starts.
+            host.UseRouting();
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        });
+
+        failure.ToString().ShouldContain("Federation:Limits:MaxPageSize");
+        failure.ToString().ShouldNotContain("The seed factory ran.");
+        seedCalls.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task SeededHost_ValidatesTheSamePolicyCopyItPublishes_EvenIfConfigurationChangesBeforeStart()
+    {
+        var setup = new SearchHostSetup();
+        WebApplicationBuilder builder = CreateSeededBuilder(setup, services => services.AddSingleton(setup.Capabilities!));
+        await using WebApplication host = builder.Build();
+        host.UseRouting();
+        host.UsePrimarySearchBudget();
+
+        // A reload after the published search was built must not be what startup validates.
+        host.Configuration["Federation:Limits:MaxPageSize"] = "0";
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static WebApplicationBuilder CreateSeededBuilder(SearchHostSetup setup, Action<IServiceCollection> seed)
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        seed(builder.Services);
+        builder.AddPrimarySearch();
+        return builder;
+    }
+
+    private static WebApplication BuildColdHost(string jsonPath, bool withoutShards = false)
+    {
+        var setup = new SearchHostSetup();
+        if (withoutShards)
+        {
+            foreach (string key in setup.Settings.Keys.Where(k => k.StartsWith("Federation:Shards:", StringComparison.Ordinal)).ToArray())
+            {
+                setup.Settings.Remove(key);
+            }
+        }
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Configuration.AddJsonFile(jsonPath, optional: false, reloadOnChange: false);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.AddPrimarySearch();
+        return builder.Build();
+    }
+
+    private static string WriteJson(string json)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"federation-policy-{Guid.NewGuid():N}.json");
+        File.WriteAllText(path, json);
+        return path;
+    }
+
+    private static void AssertNoValueEchoed(string text)
+    {
+        text.ShouldNotContain(HostilePassthrough);
+        text.ShouldNotContain(HostileToken);
+        text.ShouldNotContain(MalformedPrivate);
+    }
+
+    // Own StartAsync and disposal, as CreateCatalogBuilder does, so the startup failure is the one observed.
+    private static async Task<string> AssertStartFailsAsync(
+        bool catalog, string key, string value, CapabilityPublicationWorkerTests.ScriptedAdmissions source, ScriptedShards shards)
+    {
+        var setup = new SearchHostSetup();
+        if (catalog)
+        {
+            setup.Settings[ModeKey] = PrototypeCatalog;
+        }
+
+        setup.Settings[key] = value;
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddPrimarySearch();
+        builder.Services.AddSingleton<ICapabilityAdmissionSource>(source);
+        builder.Services.AddSingleton<IShardClientFactory>(shards);
+        await using WebApplication host = builder.Build();
+
+        Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+        return failure.ToString();
     }
 
     // Own StartAsync and disposal separately so the startup exception is not racing Program.Run's host disposal.

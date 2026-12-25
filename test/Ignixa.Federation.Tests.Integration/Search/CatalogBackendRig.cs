@@ -1,4 +1,9 @@
 using System.Diagnostics.CodeAnalysis;
+using Shouldly;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.Builder;
+using Ignixa.Federation.Shards.UnitTests.Capabilities;
+using Ignixa.Federation.Api.Search;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
@@ -106,6 +111,34 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
                 };
             }
         });
+
+    /// <summary>
+    /// Composes the catalog host as Program does (search, then the catalog backend) over the rig's file-backed settings,
+    /// starts it and returns the failure thrown while composing or starting it.
+    /// </summary>
+    /// <remarks>
+    /// It owns the host's start and disposal, as the host start tests do, so a failure at start is not raced by the test
+    /// server's disposal: under <c>WebApplicationFactory</c> a failure inside <c>Program</c>'s run can surface as an
+    /// <see cref="ObjectDisposedException"/> instead of itself.
+    /// </remarks>
+    /// <param name="configure">The test's changes to the setup, applied after the rig's.</param>
+    public async Task<Exception> StartFailureAsync(Action<SearchHostSetup>? configure = null)
+    {
+        var setup = new SearchHostSetup();
+        Configure(setup);
+        configure?.Invoke(setup);
+        MoveFederationSettingsToContentRoot(setup);
+        return await Should.ThrowAsync<Exception>(async () =>
+        {
+            WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = _contentRoot.FullName });
+            builder.WebHost.UseTestServer();
+            builder.Services.AddSingleton(TestSpecifications.R4);
+            builder.AddPrimarySearch();
+            builder.AddPrototypeCatalogBackend();
+            await using WebApplication host = builder.Build();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        });
+    }
 
     /// <summary>
     /// Starts a configured host and waits for it to be ready. A witnessed admission makes about a hundred owner exchanges, so

@@ -36,21 +36,48 @@ public sealed partial class FederationOptionsValidator : IValidateOptions<Federa
         ArgumentNullException.ThrowIfNull(options);
 
         var failures = new List<string>();
-        if (!IsCertifiedVersion(options.Version))
-        {
-            failures.Add("Federation:Version: must be a certified release.");
-        }
-
+        ValidateVersion(options.Version, failures);
         if (!ShardRegistry.TryCreate(options.Shards, _profiles, options.Writes.Enabled, out _, out IReadOnlyList<string> shardErrors))
         {
             failures.AddRange(shardErrors);
         }
 
+        ValidateProfileFreeRules(options, failures);
+        return failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(failures);
+    }
+
+    /// <summary>
+    /// Checks every rule that needs no backend profile: the release, limits, deadlines, tokens and chain resolution. A host
+    /// can run it at startup, before any profile or capability view exists and before any shard is contacted; the shard
+    /// rules wait for the profiles (<see cref="Validate"/>).
+    /// </summary>
+    /// <param name="options">The bound options.</param>
+    /// <returns>The failures, each prefixed with its configuration path and never echoing a configured value; empty when valid.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="options"/> is <see langword="null"/>.</exception>
+    public static IReadOnlyList<string> ValidatePolicy(FederationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        var failures = new List<string>();
+        ValidateVersion(options.Version, failures);
+        ValidateProfileFreeRules(options, failures);
+        return failures;
+    }
+
+    private static void ValidateVersion(string? version, List<string> failures)
+    {
+        if (!IsCertifiedVersion(version))
+        {
+            failures.Add("Federation:Version: must be a certified release.");
+        }
+    }
+
+    private static void ValidateProfileFreeRules(FederationOptions options, List<string> failures)
+    {
         ValidateLimits(options.Limits, options.Shards.Count, failures);
         ValidateTimeouts(options.Timeouts, failures);
         ValidateTokens(options.Tokens, failures);
         ValidateChainResolution(options.ChainResolution, failures);
-        return failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(failures);
     }
 
     private static void ValidateLimits(LimitOptions limits, int shardCount, List<string> failures)

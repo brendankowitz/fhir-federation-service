@@ -6,8 +6,9 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.Integration.Writes;
 
 /// <summary>
-/// <c>Federation:Host:WriteRoles</c> read directly from an in-memory configuration, which can express shapes that neither
-/// a JSON file nor the test host's setting channel can: here, a type entry with both a value and nested settings.
+/// <c>Federation:Host:WriteRoles</c> read by the host's policy copy (<see cref="FederationPolicy.Capture"/>) from an
+/// in-memory configuration, which can express shapes that neither a JSON file nor the test host's setting channel can:
+/// here, a type entry with both a value and nested settings.
 /// </summary>
 public sealed class WriteRolesSettingsTests
 {
@@ -16,9 +17,10 @@ public sealed class WriteRolesSettingsTests
     [Fact]
     public void AWellFormedWriteRole_GrantsItsTypes()
     {
-        SearchHostSettings settings = Read(writes: true, (Role + ":0", "Patient"), (Role + ":1", "Observation")).ShouldNotBeNull();
+        FederationPolicy policy = Capture(writes: true, (Role + ":0", "Patient"), (Role + ":1", "Observation"));
 
-        settings.WriteRoleGrants["Federation.Writer"].ShouldBe([ResourceType.Parse("Patient"), ResourceType.Parse("Observation")]);
+        policy.Failures.ShouldBeEmpty();
+        policy.Writes.RoleGrants["Federation.Writer"].ShouldBe([ResourceType.Parse("Patient"), ResourceType.Parse("Observation")]);
     }
 
     /// <summary>
@@ -31,10 +33,10 @@ public sealed class WriteRolesSettingsTests
     [InlineData("resourceType", "Patient")]
     public void WithWritesEnabled_ATypeEntryWithNestedSettings_IsRefused(string nestedKey, string nestedValue)
     {
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
-            () => Read(writes: true, (Role + ":0", "Patient"), ($"{Role}:0:{nestedKey}", nestedValue)));
+        FederationPolicy policy = Capture(writes: true, (Role + ":0", "Patient"), ($"{Role}:0:{nestedKey}", nestedValue));
 
-        failure.Message.ShouldBe("Federation:Host:WriteRoles is missing or invalid.");
+        policy.Failures.ShouldBe(["Federation:Host:WriteRoles is missing or invalid."]);
+        policy.Writes.Enabled.ShouldBeFalse();
     }
 
     /// <summary>A type index is ASCII digits only: one with a NUL before or after the digits is not an index.</summary>
@@ -44,26 +46,25 @@ public sealed class WriteRolesSettingsTests
     [InlineData("\u0660")]
     public void WithWritesEnabled_ATypeIndexThatIsNotAsciiDigits_IsRefused(string index)
     {
-        Should.Throw<InvalidOperationException>(() => Read(writes: true, ($"{Role}:{index}", "Patient")))
-            .Message.ShouldBe("Federation:Host:WriteRoles is missing or invalid.");
+        Capture(writes: true, ($"{Role}:{index}", "Patient")).Failures.ShouldBe(["Federation:Host:WriteRoles is missing or invalid."]);
     }
 
     [Fact]
     public void WithWritesEnabled_ANestedEntryAmongValidOnes_IsRefused()
     {
-        Should.Throw<InvalidOperationException>(
-            () => Read(writes: true, (Role + ":0", "Patient"), (Role + ":1", "Observation"), (Role + ":1:x", "y")))
-            .Message.ShouldBe("Federation:Host:WriteRoles is missing or invalid.");
+        Capture(writes: true, (Role + ":0", "Patient"), (Role + ":1", "Observation"), (Role + ":1:x", "y"))
+            .Failures.ShouldBe(["Federation:Host:WriteRoles is missing or invalid."]);
     }
 
     /// <summary>The check is write-only: with writes off, the same shape is not read at all.</summary>
     [Fact]
     public void WithWritesDisabled_ATypeEntryWithNestedSettings_IsIgnored()
     {
-        SearchHostSettings settings = Read(writes: false, (Role + ":0", "Patient"), (Role + ":0:x", "y")).ShouldNotBeNull();
+        FederationPolicy policy = Capture(writes: false, (Role + ":0", "Patient"), (Role + ":0:x", "y"));
 
-        settings.WritesEnabled.ShouldBeFalse();
-        settings.WriteRoleGrants.ShouldBeEmpty();
+        policy.Failures.ShouldBeEmpty();
+        policy.Writes.Enabled.ShouldBeFalse();
+        policy.Writes.RoleGrants.ShouldBeEmpty();
     }
 
     /// <summary>
@@ -88,7 +89,7 @@ public sealed class WriteRolesSettingsTests
             values.Select(v => KeyValuePair.Create(v.Key, (string?)v.Value))
                 .Append(KeyValuePair.Create("Federation:Writes:Enabled", (string?)(writes ? "true" : "false")))).Build();
 
-    private static SearchHostSettings? Read(bool writes, params (string Key, string Value)[] writeRoles)
+    private static FederationPolicy Capture(bool writes, params (string Key, string Value)[] writeRoles)
     {
         var values = new Dictionary<string, string?>
         {
@@ -104,6 +105,6 @@ public sealed class WriteRolesSettingsTests
             values[key] = value;
         }
 
-        return SearchHostSettings.Read(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
+        return FederationPolicy.Capture(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
     }
 }
