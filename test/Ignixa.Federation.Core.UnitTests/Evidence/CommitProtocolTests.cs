@@ -10,8 +10,10 @@ public sealed class CommitProtocolTests
     private static readonly Guid Attempt = Guid.NewGuid();
     private static readonly string Hash = new('a', 64);
     private static readonly ManifestReceipt Receipt = new(Attempt, Hash);
-    private static readonly RecoveryCut Complete = new(true, true, true, true, true);
     private static readonly EvidenceManifest Unit = Manifest(new ManifestMember(Member("ledger", 1), null));
+    private static readonly ActivationFenceProof Fence = new(Activation, Hash, Hash, Hash, Hash);
+    private static readonly PublishedWatermark Prefix = PublishedWatermark.Genesis(Activation);
+    private static readonly RecoveryCut Complete = new(Fence, Hash, [Attempt], [], [], Prefix, Prefix.Position);
 
     [Fact]
     public void Settlement_WithoutTheMatchingManifestCannotInferRollbackOrCommit()
@@ -50,22 +52,54 @@ public sealed class CommitProtocolTests
     }
 
     [Fact]
+    public void Exclusion_CannotBorrowACutFromAnotherActivation()
+    {
+        var foreign = new EvidenceManifest(Attempt, Guid.NewGuid(), Hash, Unit.Members, [Hash], []);
+        AttemptSettlement.Classify(Attempt, foreign, SqlAttempt.MissingAfterRestore, SealStatus.Absent, Complete)
+            .ShouldBe(AttemptOutcome.Uncertain);
+    }
+
+    [Fact]
     public void Exclusion_NeedsEveryCutConditionAndIsNotRollback()
     {
+        typeof(ActivationFenceProof).GetConstructors().ShouldBeEmpty();
+        typeof(RecoveryCut).GetConstructors().ShouldBeEmpty();
+        Should.Throw<ArgumentNullException>(() => new RecoveryCut(null!, Hash, [Attempt], [], [], Prefix, Prefix.Position));
+        Should.Throw<ArgumentException>(() => new RecoveryCut(Fence, "", [Attempt], [], [], Prefix, Prefix.Position));
+        Guid next = Guid.NewGuid();
+        var dependent = new EvidenceManifest(next, Activation, Hash,
+            [new ManifestMember(Member("ledger", 2, next), Unit.Members.Single().Receipt)], [Hash], [Receipt]);
+        var otherFence = new ActivationFenceProof(Guid.NewGuid(), Hash, Hash, Hash, Hash);
         RecoveryCut?[] incomplete =
         [
             null,
-            new(false, true, true, true, true),
-            new(true, false, true, true, true),
-            new(true, true, false, true, true),
-            new(true, true, true, false, true),
-            new(true, true, true, true, false),
+            new(otherFence, Hash, [Attempt], [], [], Prefix, Prefix.Position),
+            new(Fence, Hash, [next], [], [], Prefix, Prefix.Position),
+            new(Fence, Hash, [Attempt], [next], [], Prefix, Prefix.Position),
+            new(Fence, Hash, [Attempt], [], [dependent], Prefix, Prefix.Position),
+            new(Fence, Hash, [Attempt], [], [Unit], Prefix, Prefix.Position),
+            new(Fence, Hash, [Attempt], [], [], Prefix, new ActivationVersion(Activation, 1)),
+            new(Fence, Hash, [Attempt], [], [], Prefix, new ActivationVersion(Guid.NewGuid(), 0)),
+            new(Fence, Hash, [Attempt], [], [], PublishedWatermark.Genesis(Guid.NewGuid()), Prefix.Position),
         ];
         foreach (RecoveryCut? cut in incomplete)
         {
             AttemptSettlement.Classify(Attempt, Unit, SqlAttempt.MissingAfterRestore, SealStatus.Absent, cut)
                 .ShouldBe(AttemptOutcome.Uncertain);
         }
+    }
+
+    [Fact]
+    public void Exclusion_AfterRepairOfAnIndependentSurvivingObligation_IsNotRollback()
+    {
+        Guid repaired = Guid.NewGuid();
+        string otherKey = new('b', 64);
+        var entry = new EvidenceReceipt($"attempts/{repaired:D}/ledger/{otherKey}/0000000001.json", Hash);
+        var manifest = new EvidenceManifest(repaired, Activation, Hash,
+            [new ManifestMember(entry, null)], [otherKey], []);
+        var cut = new RecoveryCut(Fence, Hash, [Attempt], [repaired], [manifest], Prefix, Prefix.Position);
+        AttemptSettlement.Classify(Attempt, Unit, SqlAttempt.MissingAfterRestore, SealStatus.Absent, cut)
+            .ShouldBe(AttemptOutcome.ExcludedAfterFence);
     }
 
     [Fact]

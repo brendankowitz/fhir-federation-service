@@ -1,3 +1,6 @@
+using System.Collections.Frozen;
+using Ignixa.Federation.Core.Placement;
+
 namespace Ignixa.Federation.Core.Evidence;
 
 /// <summary>Evidence available after authoritative post-lock reads, never a guess from a client error.</summary>
@@ -41,28 +44,46 @@ public enum AttemptOutcome
     ExcludedAfterFence,
 }
 
-/// <summary>Verified conditions for excluding one lost unsealed attempt, not a substitute for obtaining proof.</summary>
-public sealed record RecoveryCut(
-    bool IrreversiblyFencedAndDrained,
-    bool InventoryFinal,
-    bool ObligationsSettled,
-    bool NoSealedDependent,
-    bool NoRequiredGap)
+/// <summary>Audited final inventory after activation-wide drain, late seals and surviving SQL repairs.</summary>
+/// <remarks>
+/// Only reconciliation can authenticate the inventory against the fence and establish its completeness.
+/// Supply all surviving committed attempt IDs, verified sealed manifests and the highest required position
+/// from that same inventory. The published prefix must account for that position, not merely the SQL base.
+/// </remarks>
+public sealed class RecoveryCut
 {
-    /// <summary>Gets whether the old SQL, writers and dispatchers are fenced and all accepted work drained.</summary>
-    public bool IrreversiblyFencedAndDrained { get; } = IrreversiblyFencedAndDrained;
+    private readonly FrozenSet<Guid> _unsealed;
+    private readonly FrozenSet<Guid> _sealed;
+    private readonly FrozenSet<Guid> _dependencies;
+    private readonly FrozenSet<Guid> _unsettled;
+    private readonly PublishedWatermark _prefix;
+    private readonly ActivationVersion _requiredThrough;
 
-    /// <summary>Gets whether the complete final inventory includes late seals and repairs.</summary>
-    public bool InventoryFinal { get; } = InventoryFinal;
+    internal RecoveryCut(ActivationFenceProof fence, string inventoryHash, IReadOnlyList<Guid> unsealedAttempts,
+        IReadOnlyList<Guid> survivingCommits, IReadOnlyList<EvidenceManifest> sealedManifests,
+        PublishedWatermark prefix, ActivationVersion requiredThrough)
+    {
+        Fence = fence ?? throw new ArgumentNullException(nameof(fence));
+        InventoryHash = EvidenceGuard.Sha256Hex(inventoryHash, nameof(inventoryHash));
+        _unsealed = unsealedAttempts.ToFrozenSet();
+        _sealed = sealedManifests.Select(m => m.AttemptId).ToFrozenSet();
+        _dependencies = sealedManifests.SelectMany(m => m.Dependencies).Select(d => d.AttemptId).ToFrozenSet();
+        _unsettled = survivingCommits.Except(_sealed).ToFrozenSet();
+        _prefix = prefix ?? throw new ArgumentNullException(nameof(prefix));
+        _requiredThrough = requiredThrough ?? throw new ArgumentNullException(nameof(requiredThrough));
+    }
 
-    /// <summary>Gets whether all surviving committed obligations have their original seals.</summary>
-    public bool ObligationsSettled { get; } = ObligationsSettled;
+    /// <summary>Gets the verified irreversible fence that precedes this inventory.</summary>
+    public ActivationFenceProof Fence { get; }
 
-    /// <summary>Gets whether no sealed unit relies on this attempt.</summary>
-    public bool NoSealedDependent { get; } = NoSealedDependent;
+    /// <summary>Gets the content hash of the durable final inventory bound to this fence.</summary>
+    public string InventoryHash { get; }
 
-    /// <summary>Gets whether exclusion leaves the entire required prefix accounted for.</summary>
-    public bool NoRequiredGap { get; } = NoRequiredGap;
+    internal bool CanExclude(EvidenceManifest manifest) =>
+        manifest.ActivationId == Fence.ActivationId && _prefix.Position.ActivationId == Fence.ActivationId
+        && _requiredThrough.ActivationId == Fence.ActivationId && _prefix.Position.Version >= _requiredThrough.Version
+        && _unsettled.Count == 0 && _unsealed.Contains(manifest.AttemptId)
+        && !_sealed.Contains(manifest.AttemptId) && !_dependencies.Contains(manifest.AttemptId);
 }
 
 /// <summary>Pure decision after settlement or incarnation recovery has collected authoritative evidence.</summary>
@@ -85,14 +106,8 @@ public static class AttemptSettlement
             (SqlAttempt.Committed or SqlAttempt.MissingAfterRestore, SealStatus.Verified) => AttemptOutcome.CommittedSealed,
             (SqlAttempt.Committed, SealStatus.Absent) => AttemptOutcome.CommittedPending,
             (SqlAttempt.ProvenAbsent, SealStatus.Absent) => AttemptOutcome.ProvenRolledBack,
-            (SqlAttempt.MissingAfterRestore, SealStatus.Absent) when cut is
-            {
-                IrreversiblyFencedAndDrained: true,
-                InventoryFinal: true,
-                ObligationsSettled: true,
-                NoSealedDependent: true,
-                NoRequiredGap: true,
-            } => AttemptOutcome.ExcludedAfterFence,
+            (SqlAttempt.MissingAfterRestore, SealStatus.Absent) when cut?.CanExclude(manifest) == true =>
+                AttemptOutcome.ExcludedAfterFence,
             _ => AttemptOutcome.Uncertain,
         };
     }

@@ -46,6 +46,37 @@ public sealed class DispatchFenceProof
 }
 
 /// <summary>
+/// Irreversible, activation-wide revocation and drain. Each digest identifies the authority's durable
+/// evidence for this same old incarnation, not a list of dispatches discovered during recovery.
+/// </summary>
+public sealed class ActivationFenceProof
+{
+    internal ActivationFenceProof(Guid activationId, string sql, string writers, string egress, string backend)
+    {
+        ActivationId = EvidenceGuard.Nonempty(activationId, nameof(activationId));
+        Sql = EvidenceGuard.Sha256Hex(sql, nameof(sql));
+        Writers = EvidenceGuard.Sha256Hex(writers, nameof(writers));
+        Egress = EvidenceGuard.Sha256Hex(egress, nameof(egress));
+        Backend = EvidenceGuard.Sha256Hex(backend, nameof(backend));
+    }
+
+    /// <summary>Gets the old externally pinned SQL and dispatch activation.</summary>
+    public Guid ActivationId { get; }
+
+    /// <summary>Gets proof of SQL closure and transaction drain.</summary>
+    public string Sql { get; }
+
+    /// <summary>Gets proof of writer revocation and accepted Blob request drain.</summary>
+    public string Writers { get; }
+
+    /// <summary>Gets proof of all-instance egress revocation and local drain.</summary>
+    public string Egress { get; }
+
+    /// <summary>Gets proof of credential revocation and backend drain including queued execution.</summary>
+    public string Backend { get; }
+}
+
+/// <summary>
 /// Enforceable revocation plus drain for declaring holder loss, resolving Unknown or fixing a restore cut.
 /// Recording Unknown needs no fence. Only original-holder certified late success can supply its own
 /// operation-specific fence and drain for resolution. No implementation is supplied; production writes stay off.
@@ -79,4 +110,15 @@ public interface IDispatchFence
     /// </summary>
     /// <exception cref="PlacementUnavailableException">Any required evidence cannot be authenticated.</exception>
     Task VerifyAsync(DispatchFenceProof proof, CancellationToken cancellationToken = default);
+
+    /// <summary>Irreversibly close the entire old activation before fixing the recovery inventory.</summary>
+    /// <remarks>
+    /// Fence old SQL, all evidence writers and all dispatchers without enumerating known operations.
+    /// Drain outstanding transactions and accepted Blob requests. Apply every egress and backend guarantee
+    /// of <see cref="FenceAndDrainAsync"/> across the activation, including suspended, partitioned and joining
+    /// instances, stale re-entry, credential renewal and accepted queued work. A GUID change, SQL revocation
+    /// alone or a collection of per-operation proofs is insufficient. On uncertainty keep writes closed.
+    /// </remarks>
+    /// <exception cref="PlacementUnavailableException">Any part of the irreversible fence or drain is unproved.</exception>
+    Task<ActivationFenceProof> FenceActivationAsync(Guid activationId, CancellationToken cancellationToken = default);
 }
