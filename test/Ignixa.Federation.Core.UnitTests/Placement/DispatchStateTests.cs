@@ -134,6 +134,18 @@ public sealed class DispatchStateTests
     }
 
     [Fact]
+    public void Consumption_RejectsAMalformedHashWithoutLosingTheHoldersWitness()
+    {
+        DispatchState claimed = Claim(X);
+        var authorization = new ClaimAuthorization(claimed, Scope, Fingerprint);
+        DispatchState dispatched = claimed.Authorize(authorization, Deadline);
+        Should.Throw<ArgumentNullException>(() => authorization.Permit.Consume(null!));
+        Should.Throw<ArgumentException>(() => authorization.Permit.Consume(ConsumptionHash.ToUpperInvariant()));
+        Should.Throw<ArgumentException>(() => authorization.Permit.Consume(ConsumptionHash[1..]));
+        authorization.Permit.Consume(ConsumptionHash).Matches(dispatched.PermitCommitment!).ShouldBeTrue();
+    }
+
+    [Fact]
     public void PermitCommitment_MatchesCanonicalV1VectorOnlyForTheExactScope()
     {
         var scope = new DispatchScope(

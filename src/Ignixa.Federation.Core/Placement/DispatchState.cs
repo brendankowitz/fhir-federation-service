@@ -79,8 +79,10 @@ internal sealed class PermitSecret
     internal string Commitment { get; }
 
     /// <summary>Transfer the secret once, only after verifying irreversible consumption of this sealed permit.</summary>
+    /// <remarks>Validates the hash before taking the nonce, so a malformed reference never destroys the witness.</remarks>
     internal ConsumedCapability Consume(string consumptionHash)
     {
+        EvidenceGuard.Sha256Hex(consumptionHash, nameof(consumptionHash));
         byte[] nonce = Interlocked.Exchange(ref _nonce, null)
             ?? throw new InvalidOperationException("Permit already consumed.");
         return new ConsumedCapability(_scope, consumptionHash, nonce);
