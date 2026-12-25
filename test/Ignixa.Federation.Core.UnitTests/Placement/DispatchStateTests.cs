@@ -73,10 +73,10 @@ public sealed class DispatchStateTests
     {
         DispatchState unknown = Dispatch(X).RecordUnknown(After, Skew);
         var proof = new LateAppliedProof(Scope, true, true, true, true);
-        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(proof with { OriginalLiveHolder = false }));
-        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(proof with { IrrevocablyConsumed = false }));
-        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(proof with { DispatchFinished = false }));
-        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(proof with { CertifiedAttributableFinalSuccess = false }));
+        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(new LateAppliedProof(Scope, false, true, true, true)));
+        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(new LateAppliedProof(Scope, true, false, true, true)));
+        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(new LateAppliedProof(Scope, true, true, false, true)));
+        Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(new LateAppliedProof(Scope, true, true, true, false)));
         DispatchState resolved = unknown.ResolveLateApplied(proof);
         resolved.Transition.ShouldBe(EvidenceTransitions.Resolved);
         resolved.Blocks([X]).ShouldBeFalse();

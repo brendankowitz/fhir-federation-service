@@ -47,7 +47,23 @@ public sealed record RecoveryCut(
     bool InventoryFinal,
     bool ObligationsSettled,
     bool NoSealedDependent,
-    bool NoRequiredGap);
+    bool NoRequiredGap)
+{
+    /// <summary>Gets whether the old SQL, writers and dispatchers are fenced and all accepted work drained.</summary>
+    public bool IrreversiblyFencedAndDrained { get; } = IrreversiblyFencedAndDrained;
+
+    /// <summary>Gets whether the complete final inventory includes late seals and repairs.</summary>
+    public bool InventoryFinal { get; } = InventoryFinal;
+
+    /// <summary>Gets whether all surviving committed obligations have their original seals.</summary>
+    public bool ObligationsSettled { get; } = ObligationsSettled;
+
+    /// <summary>Gets whether no sealed unit relies on this attempt.</summary>
+    public bool NoSealedDependent { get; } = NoSealedDependent;
+
+    /// <summary>Gets whether exclusion leaves the entire required prefix accounted for.</summary>
+    public bool NoRequiredGap { get; } = NoRequiredGap;
+}
 
 /// <summary>Pure decision after settlement or incarnation recovery has collected authoritative evidence.</summary>
 public static class AttemptSettlement

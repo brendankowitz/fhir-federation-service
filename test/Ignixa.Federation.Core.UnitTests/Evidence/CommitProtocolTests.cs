@@ -42,11 +42,11 @@ public sealed class CommitProtocolTests
         RecoveryCut?[] incomplete =
         [
             null,
-            Complete with { IrreversiblyFencedAndDrained = false },
-            Complete with { InventoryFinal = false },
-            Complete with { ObligationsSettled = false },
-            Complete with { NoSealedDependent = false },
-            Complete with { NoRequiredGap = false },
+            new(false, true, true, true, true),
+            new(true, false, true, true, true),
+            new(true, true, false, true, true),
+            new(true, true, true, false, true),
+            new(true, true, true, true, false),
         ];
         foreach (RecoveryCut? cut in incomplete)
         {

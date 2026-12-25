@@ -43,7 +43,23 @@ public sealed record LateAppliedProof(
     bool OriginalLiveHolder,
     bool IrrevocablyConsumed,
     bool DispatchFinished,
-    bool CertifiedAttributableFinalSuccess);
+    bool CertifiedAttributableFinalSuccess)
+{
+    /// <summary>Gets the original dispatch to which the proof is attributed.</summary>
+    public DispatchScope Scope { get; } = Scope ?? throw new ArgumentNullException(nameof(Scope));
+
+    /// <summary>Gets whether the live holder itself is settling its original operation.</summary>
+    public bool OriginalLiveHolder { get; } = OriginalLiveHolder;
+
+    /// <summary>Gets whether the capability is irrevocably consumed.</summary>
+    public bool IrrevocablyConsumed { get; } = IrrevocablyConsumed;
+
+    /// <summary>Gets whether the exact dispatch is conclusively finished.</summary>
+    public bool DispatchFinished { get; } = DispatchFinished;
+
+    /// <summary>Gets whether certified evidence proves final success for the entire operation.</summary>
+    public bool CertifiedAttributableFinalSuccess { get; } = CertifiedAttributableFinalSuccess;
+}
 
 /// <summary>
 /// Pure transition decisions for a locked ledger row. No state or method here contains or returns a capability.
