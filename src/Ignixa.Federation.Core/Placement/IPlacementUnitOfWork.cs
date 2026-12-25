@@ -117,25 +117,29 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// itself one of the unit's frozen effective ledger-stream changes: the unit validates it with every other
     /// change before any append and appends it before <c>Resolved</c> in the same <see cref="CommitAsync"/>, so
     /// <c>Resolved</c> references its durable receipt. Before any append, the unit checks the caller's proof
-    /// reference against the stable identity of that frozen record, its ledger key and its position in the unit's
-    /// frozen changes, never against a blob receipt, which does not exist yet. The persisted proof reference in
-    /// <c>Resolved</c> also carries the audit record's receipt, blob name and content hash. As with
-    /// <see cref="EvidenceRecord.PrevHash"/>, the unit binds it: before appending <c>Resolved</c> it rebuilds the
-    /// record with the receipt actually returned for the audit record, appended or adopted, which can differ from
-    /// the candidate's hash. A caller-supplied receipt value that conflicts with the bound one is rejected, as any
-    /// conflicting derived fact is. The record contains the admin principal hash, claimed outcome,
-    /// ledger key hash and permit ID; the key hash and permit ID must match that exact ledger key and operation, so
-    /// one attestation cannot resolve another key. It carries the current writing activation, while the attested
-    /// dispatch may come from a verified predecessor activation. For an <c>operatorAttestation</c> the unit
-    /// verifies only that an authorized operator attested the supplied outcome for that ledger key and permit, not
-    /// that the backend produced it. Its proof kind remains in evidence and the outcome is never reported as
-    /// backend-confirmed. It cannot replace certified create or delete proof for placement <c>Committed</c> or
-    /// <c>Retired</c>, and it leaves the placement row unchanged: an unproven create stays <c>Reserved</c>, and an
-    /// existing identity with an unproven delete stays <c>Committed</c>. It never makes the identity reusable or
-    /// reassignable. When independently certified proof produces an identity transition, that transition commits
-    /// in the same unit as <c>Resolved</c>. <c>certifiedReadBack</c> and <c>backendIdempotencyLookup</c> are
-    /// reserved; neither is accepted under this contract until a later certified profile enables it. Any other
-    /// fact must be on the codec's allowlist for the stream and transition and must not contradict the change.
+    /// reference against the stable identity of that frozen record, its ledger key and ledger-stream sequence,
+    /// never against a blob receipt, which does not exist yet. The persisted proof reference in <c>Resolved</c>
+    /// also carries the audit record's receipt, blob name and content hash. As with
+    /// <see cref="EvidenceRecord.PrevHash"/>, the unit binds it only after the audit append or adoption returns: it
+    /// rebuilds <c>Resolved</c> with that returned receipt before appending it. An adopted record's hash can differ
+    /// from the candidate's, so no check before the first append can compare it. A caller-supplied receipt value
+    /// that conflicts with the returned receipt throws <see cref="ArgumentException"/> before <c>Resolved</c> is
+    /// appended; the unit rolls back without sending COMMIT and is doomed. The audit record may already be
+    /// durable. That is safe: it is an orphan with no <c>Resolved</c> and no SQL row, recovery never treats it as
+    /// resolving the ledger key, and the key stays <c>Unknown</c>. The record contains the admin principal hash,
+    /// claimed outcome, ledger key hash and permit ID; the key hash and permit ID must match that exact ledger key
+    /// and operation, so one attestation cannot resolve another key. It carries the current writing activation,
+    /// while the attested dispatch may come from a verified predecessor activation. For an
+    /// <c>operatorAttestation</c> the unit verifies only that an authorized operator attested the supplied outcome
+    /// for that ledger key and permit, not that the backend produced it. Its proof kind remains in evidence and the
+    /// outcome is never reported as backend-confirmed. It cannot replace certified create or delete proof for
+    /// placement <c>Committed</c> or <c>Retired</c>, and it leaves the placement row unchanged: an unproven create
+    /// stays <c>Reserved</c>, and an existing identity with an unproven delete stays <c>Committed</c>. It never
+    /// makes the identity reusable or reassignable. When independently certified proof produces an identity
+    /// transition, that transition commits in the same unit as <c>Resolved</c>. <c>certifiedReadBack</c> and
+    /// <c>backendIdempotencyLookup</c> are reserved; neither is accepted under this contract until a later certified
+    /// profile enables it. Any other fact must be on the codec's allowlist for the stream and transition and must
+    /// not contradict the change.
     /// </para>
     /// <para>
     /// <b>Proof origin.</b> Before any append, the unit verifies each proof reference, ledger receipt and outcome
@@ -171,7 +175,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// or outcome) is missing or does not belong to its frozen transition. A proof origin is missing, is neither
     /// current nor a verified predecessor, or was fenced without reconciliation. A supplied fact conflicts with
     /// a derived value, is outside the allowlist or contradicts the change. Any such error dooms the unit before
-    /// any append; it rolls back without sending COMMIT. Omitted derived facts are filled, not rejected.
+    /// any append, except a receipt value conflicting with the audit receipt bound into an attestation-backed
+    /// <c>Resolved</c>, which is rejected after the audit append but before <c>Resolved</c> is appended. In every
+    /// case the unit rolls back without sending COMMIT. Omitted derived facts are filled, not rejected.
     /// </exception>
     /// <exception cref="InvalidOperationException">
     /// The unit was already committed, disposed or doomed. The rejected call initiates no further commit, but proves
