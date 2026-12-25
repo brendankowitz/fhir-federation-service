@@ -42,8 +42,9 @@ public sealed class AdmissionBinding
 }
 
 /// <summary>
-/// Unit-local authorization for one locked read. Issue only after fencing any previous claimant under L,
-/// checking barriers under identity K and reauthorizing the original binding. Discard this authorization when its
+/// Unit-local authorization for one locked read. Issue only after fencing any previous claimant under the
+/// <c>Ledger:{Keyed}</c> applock (never under the lookup L, which names the row, not a lock), checking barriers
+/// under identity K and reauthorizing the original binding. Discard this authorization when its
 /// unit's work ends, and never persist it. The permit nonce exists only in the original holder's memory and is never
 /// persisted or logged. It remains inert until COMMIT is confirmed and the seal is verified. When the send consumes
 /// the permit, the nonce transfers to <see cref="ConsumedCapability"/>; the holder keeps it there for Complete and
@@ -277,8 +278,8 @@ public sealed class LateAppliedProof
 /// Pure transition decisions for a locked ledger row. No state or method here contains or returns a capability.
 /// </summary>
 /// <remarks>
-/// Settle pending obligations first. Under shared F and exclusive K including L and every exact identity,
-/// reread latest committed state, conditionally change that same row, commit and seal. Never reuse a stale
+/// Settle pending obligations first. Under shared F and exclusive K including the <c>Ledger:{Keyed}</c> applock
+/// and every exact identity, reread latest committed state, conditionally change that same row, commit and seal. Never reuse a stale
 /// decision. Only this serialization makes a transition unique; constructing a candidate does not persist it.
 /// Persist and restore the entire binding, frozen reference map, reservations, expectations and conflict
 /// barriers across transactions and recovery. Invalid transitions are refused, not alternative send paths.
@@ -386,8 +387,8 @@ public sealed class DispatchState
 
     /// <summary>
     /// Proposes the only Claimed → Dispatched transition. For an abandoned claim exclusively fence the prior
-    /// claimant under L; reauthorize the original grant, profile, epoch, target, exact reservations, frozen
-    /// mappings and conditions. Active duplicates return 409. Never reclaim or reissue a dispatched permit.
+    /// claimant under the <c>Ledger:{Keyed}</c> applock; reauthorize the original grant, profile, epoch, target,
+    /// exact reservations, frozen mappings and conditions. Active duplicates return 409. Never reclaim or reissue a dispatched permit.
     /// </summary>
     public DispatchState Authorize(ClaimAuthorization authorization, DateTimeOffset sendDeadline)
     {
