@@ -23,7 +23,8 @@ internal static class PlacementIdentityFrames
     /// <param name="interactionKind">The nonempty interaction kind.</param>
     /// <param name="idempotencyToken">
     /// The token from <see cref="IPlacementKeyProtector.ProtectIdempotencyKey"/>, 64 lowercase hex characters. The raw
-    /// header is never an input, so recovery rebuilds the frame from the retained token alone.
+    /// header is never an input. Recovery rebuilds the frame from the configured federation identity and the stable
+    /// caller, interaction kind and token carried in the authenticated replay facts.
     /// </param>
     /// <returns>The frame bytes.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>

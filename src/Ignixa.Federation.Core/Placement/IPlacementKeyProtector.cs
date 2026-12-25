@@ -66,9 +66,11 @@ public interface IPlacementKeyProtector
     /// <param name="idempotencyKey">The nonempty raw header value as UTF-8, or a V6 import's deterministic chunk ID.</param>
     /// <returns>64 lowercase hex characters.</returns>
     /// <remarks>
-    /// The token, not the raw header, is the last field of the ledger frame, and it is retained in the authenticated
-    /// replay facts. Recovery recomputes the ledger lookup and the ledger lock from the token alone; the raw header is
-    /// seen only at admission and never retained.
+    /// The token, not the raw header, is the last field of the ledger frame, and the authenticated replay facts must
+    /// carry it. Recovery rebuilds the frame without the raw header: federation from trusted configuration (the
+    /// configured federation identity, never from the facts), and stable caller, interaction kind and token from the
+    /// authenticated replay facts. It then recomputes the ledger lookup and the ledger lock and rejects a mismatch.
+    /// The raw header is seen only at admission and never retained.
     /// </remarks>
     /// <exception cref="ArgumentException"><paramref name="idempotencyKey"/> is empty.</exception>
     string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey);
