@@ -202,7 +202,10 @@ internal sealed class WriteSettings
     /// the registry checks it, and its bound position is mapped back to the configured key by
     /// <see cref="FederationPolicy.ConfiguredPaths"/>. When a read transport is registered, each credential is also checked
     /// against the read credential the transport uses for the shard with the same id, which a reload may have made differ
-    /// from the copy's <c>Auth</c>. Unknown fields are ignored, as for <c>Auth</c>.
+    /// from the copy's <c>Auth</c>: its admission probes run before any view is prepared, so this is what keeps them from
+    /// reading as a write identity. These are the early checks; the authoritative one is against the read credential of
+    /// each view before it is installed (<see cref="PrimarySearch.Create"/>). Unknown fields are ignored, as for
+    /// <c>Auth</c>.
     /// </summary>
     /// <remarks>
     /// Shard keys follow the catalog reader's contract: each must be a <see cref="ConfigurationIndex"/>, and a key that is

@@ -14,16 +14,21 @@ namespace Ignixa.Federation.Api.Search;
 /// </summary>
 /// <remarks>
 /// The copy is taken when it is first resolved, after the builder's own checks (such as the Redis continuation section).
-/// Startup validates it, and the search state builds every publication from it, so a configuration reload between the two
+/// It is one generation of the section, including the section's own value: a provider can swap its data in the middle of
+/// a walk before it signals the reload, so the section is read in full until two consecutive reads agree (at most
+/// <see cref="SettleAttempts"/> comparisons; otherwise startup fails), and every check, including the section's own shape,
+/// is derived from that copy without reading live configuration again. Startup validates it, and the search state builds every publication from it, so a configuration reload between the two
 /// cannot make them disagree. The write switch and grants and every write credential check (vNext V1,
 /// <see cref="WriteSettings"/>) are read from the same copy. With writes off, the write-only settings are removed before its
 /// shape check and binding, as v1 ignored them: <c>Writes</c> is dropped, and each shard's <c>WriteAuth</c> becomes unset
 /// while its row stays present, so no write-only shape can affect the read path and a row that held only <c>WriteAuth</c>
-/// is reported as v1 reports a row with no settings it knows. A write setting that must differ from a read setting is
-/// compared with what the read path actually uses, captured when the host was built, not with this later copy: the write
-/// roles with the read grants of the registered <see cref="SearchHostSettings"/>, and each write credential with the read
-/// credential of the registered read transport (<see cref="ShardRegistry"/>), so a reload between the two captures cannot
-/// let a role read and write or let the read identity write. The search state checks it before it resolves a seed view, so an invalid setting fails
+/// is reported as v1 reports a row with no settings it knows. The write roles are compared with the read grants read
+/// admission actually registered (<see cref="SearchHostSettings"/>, captured when the host was built), not with this later
+/// copy, so a reload between the two captures cannot let a role read and write. Each write credential is checked here
+/// against the copy's <c>Auth</c> and, when a read transport is registered (catalog mode), against the <c>Auth</c> that
+/// transport was built with, so the transport never sends a request, not even an admission probe, as a write identity.
+/// The authoritative check is against the read credential of every view before it is installed
+/// (<see cref="PrimarySearch.Create"/>), because the registry version leaves <c>Auth</c> out. The search state checks it before it resolves a seed view, so an invalid setting fails
 /// before any seed factory, capability view, admission or shard call. Each failure names its configuration path and never
 /// a configured value.
 /// </remarks>
@@ -44,6 +49,13 @@ internal sealed partial class FederationPolicy
 
     /// <summary>Gets the write switch and grants; <see cref="WriteSettings.Disabled"/> when writes are off or the copy is invalid.</summary>
     public WriteSettings Writes { get; }
+
+    /// <summary>The most consecutive full reads compared before a section that keeps changing fails startup.</summary>
+    internal const int SettleAttempts = 3;
+
+    /// <summary>The failure when the section did not settle.</summary>
+    internal static readonly string Unsettled =
+        $"{FederationOptions.SectionName}: the settings changed while they were being read and did not settle after {SettleAttempts} attempts.";
 
     /// <summary>Registers the one copy and the check to run when the host starts.</summary>
     /// <param name="services">The host's services.</param>
@@ -66,8 +78,13 @@ internal sealed partial class FederationPolicy
     /// </param>
     internal static FederationPolicy Capture(IConfiguration configuration, IEnumerable<string> readRoles, Func<ShardRegistry?> readTransport)
     {
-        KeyValuePair<string, string?>[] snapshot = PrimarySearchState.Snapshot(configuration);
-        if (PrimarySearchState.CheckSectionShape(configuration) is { } section)
+        if (ReadSettled(configuration) is not var (sectionValue, snapshot))
+        {
+            return new FederationPolicy([], [Unsettled], WriteSettings.Disabled);
+        }
+
+        // Nothing below reads the live configuration: every check is derived from this one copy.
+        if (PrimarySearchState.CheckSectionShape(sectionValue, snapshot) is { } section)
         {
             return new FederationPolicy(snapshot, [section], WriteSettings.Disabled);
         }
@@ -96,6 +113,29 @@ internal sealed partial class FederationPolicy
 
         string[] failures = [.. writeFailures, .. ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings)];
         return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
+    }
+
+    /// <summary>
+    /// Reads the whole section until two consecutive reads are identical, comparing at most <see cref="SettleAttempts"/>
+    /// pairs. The reload token alone cannot detect a change under a walk: a provider swaps its data before raising it.
+    /// </summary>
+    /// <returns>The settled copy, or <see langword="null"/> when the section kept changing.</returns>
+    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration)
+    {
+        (string? SectionValue, KeyValuePair<string, string?>[] Settings) previous = PrimarySearchState.Snapshot(configuration);
+        for (int attempt = 0; attempt < SettleAttempts; attempt++)
+        {
+            (string? SectionValue, KeyValuePair<string, string?>[] Settings) current = PrimarySearchState.Snapshot(configuration);
+            if (string.Equals(previous.SectionValue, current.SectionValue, StringComparison.Ordinal)
+                && previous.Settings.AsSpan().SequenceEqual(current.Settings, SettingComparer.Instance))
+            {
+                return current;
+            }
+
+            previous = current;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -194,5 +234,17 @@ internal sealed partial class FederationPolicy
     {
         public ValidateOptionsResult Validate(string? name, StartupCheck options) =>
             policy.Failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(policy.Failures);
+    }
+
+    /// <summary>Compares settings by key and value, ordinally: a copy is the same generation only if every byte agrees.</summary>
+    private sealed class SettingComparer : IEqualityComparer<KeyValuePair<string, string?>>
+    {
+        public static SettingComparer Instance { get; } = new();
+
+        public bool Equals(KeyValuePair<string, string?> x, KeyValuePair<string, string?> y) =>
+            string.Equals(x.Key, y.Key, StringComparison.Ordinal) && string.Equals(x.Value, y.Value, StringComparison.Ordinal);
+
+        public int GetHashCode(KeyValuePair<string, string?> obj) =>
+            HashCode.Combine(StringComparer.Ordinal.GetHashCode(obj.Key), obj.Value is null ? 0 : StringComparer.Ordinal.GetHashCode(obj.Value));
     }
 }

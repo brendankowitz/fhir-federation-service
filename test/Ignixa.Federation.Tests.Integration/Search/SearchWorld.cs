@@ -368,6 +368,17 @@ internal static class SearchWorld
     public static ShardRegistry ReverseRegistry(bool extraWitnessShard, BackendProfile? east = null, BackendProfile? west = null) =>
         ShardRegistry.Create(ShardOptions(extraWitnessShard), [east ?? PostCapable, west ?? GetOnly]);
 
+    /// <summary>
+    /// The default topology with east (configured shard 0) reading as <paramref name="eastAuth"/>. The registry version
+    /// leaves <c>Auth</c> out, so it equals <see cref="Registry"/>'s.
+    /// </summary>
+    public static ShardRegistry RegistryWithEastAuth(AuthOptions eastAuth)
+    {
+        List<ShardOptions> shards = ShardOptions();
+        shards[0].Auth = eastAuth;
+        return ShardRegistry.Create(shards, [PostCapable, GetOnly]);
+    }
+
     private static List<ShardOptions> ShardOptions(bool extraWitnessShard = false)
     {
         List<ShardOptions> shards =

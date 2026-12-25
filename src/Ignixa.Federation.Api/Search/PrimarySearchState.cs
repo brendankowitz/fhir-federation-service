@@ -94,12 +94,14 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     }
 
     /// <summary>
-    /// The <c>Federation</c> settings, relative to the section, as one immutable copy. A leaf keeps an explicit
-    /// <see langword="null"/> (such as a JSON <c>null</c>), so <see cref="Bind"/> can tell it from an omitted setting.
+    /// One full read of the <c>Federation</c> section: its own value and its settings, relative to the section, as an
+    /// immutable copy. A leaf keeps an explicit <see langword="null"/> (such as a JSON <c>null</c>), so <see cref="Bind"/>
+    /// can tell it from an omitted setting. One read is not proof of one generation; see <see cref="FederationPolicy"/>.
     /// </summary>
-    internal static KeyValuePair<string, string?>[] Snapshot(IConfiguration configuration)
+    internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(IConfiguration configuration)
     {
         IConfigurationSection federation = configuration.GetSection(FederationOptions.SectionName);
+        string? sectionValue = federation.Value;
         int prefix = federation.Path.Length + 1;
         var settings = new List<KeyValuePair<string, string?>>();
         var pending = new Stack<IConfigurationSection>(federation.GetChildren());
@@ -118,7 +120,7 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
             }
         }
 
-        return [.. settings];
+        return (sectionValue, [.. settings]);
     }
 
     /// <summary>Binds <see cref="FederationOptions"/> from a <see cref="Snapshot"/>.</summary>
@@ -180,11 +182,14 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         }
     }
 
-    /// <summary>Reports the <c>Federation</c> section itself written as a value or an array, which binds nothing.</summary>
-    internal static string? CheckSectionShape(IConfiguration configuration)
+    /// <summary>
+    /// Reports the <c>Federation</c> section itself written as a value or an array, which binds nothing, judged from a
+    /// <see cref="Snapshot"/>: the section's own value and the first key segment of each setting, its children.
+    /// </summary>
+    internal static string? CheckSectionShape(string? sectionValue, IEnumerable<KeyValuePair<string, string?>> settings)
     {
-        IConfigurationSection federation = configuration.GetSection(FederationOptions.SectionName);
-        return IsMisshapenObject(federation.Value, [.. federation.GetChildren()])
+        string[] children = [.. settings.Select(setting => setting.Key.Split(ConfigurationPath.KeyDelimiter)[0]).Distinct(StringComparer.OrdinalIgnoreCase)];
+        return IsMisshapenObject(sectionValue, children)
             ? $"{FederationOptions.SectionName}: is not a valid value."
             : null;
     }
@@ -238,7 +243,10 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     }
 
     private static bool IsMisshapenObject(string? value, IConfigurationSection[] children) =>
-        !string.IsNullOrEmpty(value) || children.Any(IsIndex) || (value is not null && children.Length == 0);
+        IsMisshapenObject(value, [.. children.Select(child => child.Key)]);
+
+    private static bool IsMisshapenObject(string? value, string[] childKeys) =>
+        !string.IsNullOrEmpty(value) || childKeys.Any(key => ConfigurationIndex.TryParse(key, out _)) || (value is not null && childKeys.Length == 0);
 
     private static bool IsIndex(IConfigurationSection section) =>
         ConfigurationIndex.TryParse(section.Key, out _);

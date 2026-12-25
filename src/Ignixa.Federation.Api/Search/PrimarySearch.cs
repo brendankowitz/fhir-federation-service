@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Net;
 using System.Security.Claims;
 using System.Text;
@@ -250,6 +251,26 @@ internal sealed class PrimarySearch
         if (!string.Equals(configured.Version, capabilities.Registry.Version, StringComparison.Ordinal))
         {
             throw new InvalidOperationException("Federation:Shards does not describe the registry the registered SearchCapabilities view was certified against.");
+        }
+
+        // The version leaves Auth out, so a view with the configured topology can still read as a shard's write identity.
+        // Every installation (the seed at startup, a manual publication, a proof-backed admission) is built here, so this is
+        // the authoritative check of each write credential against the read credential the view will use. Equal versions
+        // mean the same shards in the same order, so the view's shard at each position is the configured one.
+        if (options.Writes.Enabled)
+        {
+            var conflicts = new List<string>();
+            for (int position = 0; position < options.Shards.Count; position++)
+            {
+                conflicts.AddRange(ShardRegistry.ValidateWriteAuth(
+                    options.Shards[position], position.ToString(CultureInfo.InvariantCulture), capabilities.Registry.Shards[position].Auth));
+            }
+
+            if (conflicts.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "The view reads as a shard's write identity:" + Environment.NewLine + string.Join(Environment.NewLine, ConfiguredPaths(services, conflicts)));
+            }
         }
 
         return new PrimarySearch(
