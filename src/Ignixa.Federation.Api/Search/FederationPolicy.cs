@@ -15,9 +15,10 @@ namespace Ignixa.Federation.Api.Search;
 /// The copy is taken when it is first resolved, after the builder's own checks (such as the Redis continuation section).
 /// Startup validates it, and the search state builds every publication from it, so a configuration reload between the two
 /// cannot make them disagree. The write switch and grants and every write credential check (vNext V1,
-/// <see cref="WriteSettings"/>) are read from the same copy. With writes off, every write-only setting (<c>Writes</c> and
-/// each shard's <c>WriteAuth</c>) is dropped from it before its shape check and binding, so no write-only shape can affect
-/// the read path, exactly as when the settings are absent. The search state checks it before it resolves a seed view, so an invalid setting fails
+/// <see cref="WriteSettings"/>) are read from the same copy. With writes off, the write-only settings are removed before its
+/// shape check and binding, as v1 ignored them: <c>Writes</c> is dropped, and each shard's <c>WriteAuth</c> becomes unset
+/// while its row stays present, so no write-only shape can affect the read path and a row that held only <c>WriteAuth</c>
+/// is reported as v1 reports a row with no settings it knows. The search state checks it before it resolves a seed view, so an invalid setting fails
 /// before any seed factory, capability view, admission or shard call. Each failure names its configuration path and never
 /// a configured value.
 /// </remarks>
@@ -124,19 +125,38 @@ internal sealed partial class FederationPolicy
         return string.Join(':', segments);
     }
 
-    // The copy without its write-only settings, for a host with writes off: Writes and everything under it, and each shard's
-    // WriteAuth and everything under it, matched case-insensitively as configuration keys are. (Host:WriteRoles is not a
-    // Federation option, so it is never bound.)
-    private static KeyValuePair<string, string?>[] WithoutWriteSettings(IEnumerable<KeyValuePair<string, string?>> settings) =>
-        [.. settings.Where(setting => !IsWriteOnly(setting.Key))];
-
-    private static bool IsWriteOnly(string relativeKey)
+    // The copy without its write-only settings, for a host with writes off, as v1 saw them: a setting v1 did not know was
+    // ignored, but its parent stayed. Writes and everything under it is dropped; it is a top-level option, so nothing else
+    // depends on its presence. Each shard's WriteAuth subtree is replaced by one explicit null WriteAuth, which the shape
+    // check treats as unset and binding ignores, so a row whose only child was WriteAuth stays present as a row with no
+    // settings and its missing read settings are reported exactly as v1 reports a row with only an unknown child. Keys
+    // match case-insensitively, as configuration keys do, and keep their configured spelling.
+    private static KeyValuePair<string, string?>[] WithoutWriteSettings(IEnumerable<KeyValuePair<string, string?>> settings)
     {
-        string[] segments = relativeKey.Split(ConfigurationPath.KeyDelimiter, 4);
-        return string.Equals(segments[0], nameof(FederationOptions.Writes), StringComparison.OrdinalIgnoreCase)
-            || (segments.Length >= 3
+        var kept = new List<KeyValuePair<string, string?>>();
+        var rows = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string?> setting in settings)
+        {
+            string[] segments = setting.Key.Split(ConfigurationPath.KeyDelimiter, 4);
+            if (string.Equals(segments[0], nameof(FederationOptions.Writes), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (segments.Length >= 3
                 && string.Equals(segments[0], nameof(FederationOptions.Shards), StringComparison.OrdinalIgnoreCase)
-                && string.Equals(segments[2], nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase));
+                && string.Equals(segments[2], nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase))
+            {
+                string writeAuth = ConfigurationPath.Combine(segments[0], segments[1], segments[2]);
+                rows.TryAdd(writeAuth, writeAuth);
+                continue;
+            }
+
+            kept.Add(setting);
+        }
+
+        kept.AddRange(rows.Values.Select(writeAuth => KeyValuePair.Create(writeAuth, (string?)null)));
+        return [.. kept];
     }
 
     [GeneratedRegex(@"\bFederation(?::[A-Za-z0-9_]+)+", RegexOptions.CultureInvariant)]
