@@ -148,18 +148,66 @@ internal enum DispatchFact
     /// <summary>Certified attributable success for the exact scope.</summary>
     Applied,
 
-    /// <summary>A response the certified profile guarantees had no effect, such as 412 on <c>If-Match</c>.</summary>
+    /// <summary>
+    /// An authenticated whole-dispatch fact that no copy applied and none still can. Only a
+    /// <see cref="WholeDispatchCertification"/> establishes it; a rejection status alone never does.
+    /// </summary>
     DefinitelyNotApplied,
+}
+
+/// <summary>Why a whole dispatch is certified to have had no effect. Read-back and idempotency lookup are not bases.</summary>
+internal enum WholeDispatchBasis
+{
+    /// <summary>
+    /// A certified end-to-end at-most-once guarantee across client library, intermediaries, proxies, queues and
+    /// backend, plus an attributable rejection that precedes every effect.
+    /// </summary>
+    AtMostOnceRejection = 1,
+
+    /// <summary>Independent certified evidence that no copy of the dispatch applied and none still can.</summary>
+    IndependentNoEffect = 2,
+}
+
+/// <summary>
+/// Unit-verified certification that one whole dispatch, including every transaction entry and every copy in
+/// flight, had no effect. The only way to construct DefinitelyNotApplied evidence.
+/// </summary>
+public sealed class WholeDispatchCertification
+{
+    internal WholeDispatchCertification(DispatchScope scope, WholeDispatchBasis basis, string contentHash)
+    {
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Basis = Enum.IsDefined(basis) ? basis : throw new ArgumentOutOfRangeException(nameof(basis));
+        ContentHash = EvidenceGuard.Sha256Hex(contentHash, nameof(contentHash));
+    }
+
+    internal DispatchScope Scope { get; }
+    internal WholeDispatchBasis Basis { get; }
+    internal string ContentHash { get; }
 }
 
 /// <summary>Unit-verified reference to a durable dispatch-finished record or attributable whole-operation outcome.</summary>
 public sealed class DispatchEvidence
 {
     internal DispatchEvidence(DispatchScope scope, DispatchFact fact, string contentHash)
+        : this(scope, fact, contentHash, certification: null)
+    {
+    }
+
+    /// <exception cref="ArgumentException">
+    /// DefinitelyNotApplied lacks a certification for this exact scope, or another fact carries one.
+    /// </exception>
+    internal DispatchEvidence(DispatchScope scope, DispatchFact fact, string contentHash, WholeDispatchCertification? certification)
     {
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         Fact = fact;
         ContentHash = EvidenceGuard.Sha256Hex(contentHash, nameof(contentHash));
+        if (fact == DispatchFact.DefinitelyNotApplied ? certification?.Scope != scope : certification is not null)
+        {
+            throw new ArgumentException(
+                "DefinitelyNotApplied, and only DefinitelyNotApplied, carries a whole-dispatch certification for its scope.",
+                nameof(certification));
+        }
     }
 
     internal DispatchScope Scope { get; }
@@ -349,10 +397,12 @@ public sealed class DispatchState
 
     /// <summary>
     /// Proposes the only Dispatched → Completed transition, for the original live holder's conclusively finished send
-    /// with a certified definite outcome: Applied or DefinitelyNotApplied. The unit verifies the holder nonce against
-    /// the sealed commitment on this exact locked read before constructing the proof. Indeterminate results have no
-    /// outcome evidence; the operation stays Dispatched until Unknown is due. Recovery and other actors have no nonce
-    /// and go through Unknown and a fenced resolution instead. Completion lifts the barrier.
+    /// with a certified definite outcome: Applied, or DefinitelyNotApplied backed by a
+    /// <see cref="WholeDispatchCertification"/>. A rejection status alone is indeterminate. The unit verifies the
+    /// holder nonce against the sealed commitment on this exact locked read before constructing the proof.
+    /// Indeterminate results have no outcome evidence; the operation stays Dispatched until Unknown is due. Recovery
+    /// and other actors have no nonce and go through Unknown and a fenced resolution instead. Completion lifts the
+    /// barrier; after DefinitelyNotApplied a reserved identity stays Reserved.
     /// </summary>
     public DispatchState Complete(CompletionProof proof)
     {
@@ -383,9 +433,10 @@ public sealed class DispatchState
     }
 
     /// <summary>
-    /// Requires both valid attribution of a definite outcome, Applied or DefinitelyNotApplied, and fence plus drain,
-    /// even for Applied or attested outcomes. Without the fence, an attestation is audit-only and the state remains
-    /// Unknown. Operator resolution stays disabled until its audit transition and verification are defined.
+    /// Requires both valid attribution of a definite outcome, Applied or certified whole-dispatch
+    /// DefinitelyNotApplied, and fence plus drain, even for Applied or attested outcomes. Without the fence, an
+    /// attestation is audit-only and the state remains Unknown. Operator resolution stays disabled until its audit
+    /// transition and verification are defined.
     /// </summary>
     public DispatchState Resolve(DispatchFenceProof? proof, DispatchEvidence outcome)
     {

@@ -30,6 +30,7 @@ public sealed class DispatchStateTests
         typeof(ConsumedCapability).GetConstructors().ShouldBeEmpty();
         typeof(ClaimAuthorization).GetConstructors().ShouldBeEmpty();
         typeof(DispatchEvidence).GetConstructors().ShouldBeEmpty();
+        typeof(WholeDispatchCertification).GetConstructors().ShouldBeEmpty();
     }
 
     [Fact]
@@ -222,6 +223,24 @@ public sealed class DispatchStateTests
         var otherProof = new CompletionProof(another, different, Finished(Scope), Applied(Scope));
         Should.Throw<InvalidOperationException>(() => dispatched.Complete(otherProof));
         dispatched.Blocks([X]).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Complete_IsUnreachableFromAnUncertifiedRejection_TheOperationStaysDispatched()
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        DispatchFact? fact = DispatchOutcomeClassifier.Classify(DispatchInteraction.Update, 412, certification: null);
+
+        fact.ShouldBeNull();
+        Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Fingerprint));
+        dispatched.Blocks([X]).ShouldBeTrue();
+        dispatched.RecordUnknown(After, Skew).Blocks([X]).ShouldBeTrue();
+
+        var certification = new WholeDispatchCertification(Scope, WholeDispatchBasis.AtMostOnceRejection, Fingerprint);
+        DispatchFact certified = DispatchOutcomeClassifier.Classify(DispatchInteraction.Update, 412, certification)!.Value;
+        dispatched.Complete(new CompletionProof(dispatched, holder, Finished(Scope),
+                new DispatchEvidence(Scope, certified, Fingerprint, certification)))
+            .Blocks([X]).ShouldBeFalse();
     }
 
     [Fact]
@@ -501,7 +520,9 @@ public sealed class DispatchStateTests
 
     private static DispatchEvidence Applied(DispatchScope scope) => new(scope, DispatchFact.Applied, Fingerprint);
 
-    private static DispatchEvidence NotApplied(DispatchScope scope) => new(scope, DispatchFact.DefinitelyNotApplied, Fingerprint);
+    private static DispatchEvidence NotApplied(DispatchScope scope) => new(
+        scope, DispatchFact.DefinitelyNotApplied, Fingerprint,
+        new WholeDispatchCertification(scope, WholeDispatchBasis.AtMostOnceRejection, Fingerprint));
 
     private static DispatchState Claim(params QualifiedIdentity[] identities) =>
         new(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, identities));

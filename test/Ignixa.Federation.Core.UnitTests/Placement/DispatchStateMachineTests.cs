@@ -90,6 +90,7 @@ public sealed class DispatchStateMachineTests
         state.Transition.ShouldBe(from);
     }
 
+    /// <summary>DefinitelyNotApplied rows always carry a whole-dispatch certification; an uncertified rejection has no fact.</summary>
     [Theory]
     [InlineData(nameof(DispatchState.Complete), nameof(DispatchFact.Applied), true)]
     [InlineData(nameof(DispatchState.Complete), nameof(DispatchFact.DefinitelyNotApplied), true)]
@@ -135,7 +136,9 @@ public sealed class DispatchStateMachineTests
 
     private static DispatchFenceProof Fence() => new(Scope, [LedgerKey], Fingerprint);
 
-    private static DispatchEvidence Evidence(DispatchFact fact) => new(Scope, fact, Fingerprint);
+    private static DispatchEvidence Evidence(DispatchFact fact) => fact == DispatchFact.DefinitelyNotApplied
+        ? new(Scope, fact, Fingerprint, new WholeDispatchCertification(Scope, WholeDispatchBasis.IndependentNoEffect, Fingerprint))
+        : new(Scope, fact, Fingerprint);
 
     /// <summary>One operation driven through every state by its live holder, with each step's valid proof.</summary>
     private sealed class Run

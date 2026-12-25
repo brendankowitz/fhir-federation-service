@@ -88,8 +88,9 @@ public sealed class ActivationFenceProof
 /// Installation prevents new sends, not execution of accepted work.
 /// <para>
 /// Every proof and evidence constructor (<see cref="DispatchFenceProof"/>, <see cref="ActivationFenceProof"/>,
-/// <see cref="CompletionProof"/>, <see cref="LateAppliedProof"/>, <see cref="ClaimAuthorization"/> and
-/// <see cref="DispatchEvidence"/>) stays internal, so code outside Core cannot fabricate one. When the provider
+/// <see cref="CompletionProof"/>, <see cref="LateAppliedProof"/>, <see cref="ClaimAuthorization"/>,
+/// <see cref="DispatchEvidence"/> and <see cref="WholeDispatchCertification"/>) stays internal, so code outside Core
+/// cannot fabricate one. When the provider
 /// assemblies exist, Core grants <c>InternalsVisibleTo</c> only to those named assemblies. There are no public
 /// factories.
 /// </para>
