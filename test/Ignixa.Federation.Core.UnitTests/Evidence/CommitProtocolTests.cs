@@ -69,28 +69,46 @@ public sealed class CommitProtocolTests
     }
 
     [Fact]
+    public void PendingSqlBase_CannotAdvanceOrServeAsAPublishedPrefix()
+    {
+        Type sqlBase = typeof(RoutingSnapshot).GetProperty(nameof(RoutingSnapshot.CatalogVersion))!.PropertyType;
+        sqlBase.GetMethod("Advance").ShouldBeNull();
+        typeof(PublishedWatermark).IsAssignableFrom(sqlBase).ShouldBeFalse();
+        typeof(PublishedWatermark).GetConstructors().ShouldBeEmpty();
+
+        var pending = new ActivationVersion(Activation, 12);
+        PublishedWatermark prefix = PublishedWatermark.Genesis(Activation).Advance(SealedRange(Activation, 1, 10));
+        pending.CompareWithinActivation(prefix.Position).ShouldBeGreaterThan(0);
+        Should.Throw<InvalidOperationException>(() => prefix.Advance(SealedRange(Activation, 13, 1)));
+        prefix.Position.Version.ShouldBe(10);
+    }
+
+    [Fact]
     public void Watermark_RejectsGapsAndOverlapEvenWhenTheLaterRangeSealedFirst()
     {
-        var ten = new ActivationVersion(Activation, 10);
-        var twelve = new VersionRange(Activation, 12, 1);
+        PublishedWatermark ten = PublishedWatermark.Genesis(Activation).Advance(SealedRange(Activation, 1, 10));
+        SealReceipt twelve = SealedRange(Activation, 12, 1);
         Should.Throw<InvalidOperationException>(() => ten.Advance(twelve));
-        Should.Throw<InvalidOperationException>(() => ten.Advance(new VersionRange(Activation, 10, 2)));
-        ten.Advance(VersionRange.Empty(Activation)).ShouldBe(ten);
-        ten.Advance(new VersionRange(Activation, 11, 1)).Advance(twelve).Version.ShouldBe(12);
-        ten.Advance(new VersionRange(Activation, 11, 3)).Version.ShouldBe(13);
+        Should.Throw<InvalidOperationException>(() => ten.Advance(SealedRange(Activation, 10, 2)));
+        ten.Advance(new SealReceipt(new CommitSeal(Unit, Receipt, VersionRange.Empty(Activation)), Hash)).ShouldBe(ten);
+        ten.Advance(SealedRange(Activation, 11, 1)).Advance(twelve).Position.Version.ShouldBe(12);
+        ten.Advance(SealedRange(Activation, 11, 3)).Position.Version.ShouldBe(13);
     }
 
     [Fact]
     public void Restore_RejectsOldTokensAndComparisonsAndStartsAtHPlusOne()
     {
-        var old = new ActivationVersion(Activation, 10);
-        var restored = new ActivationVersion(Guid.NewGuid(), 10);
+        PublishedWatermark original = PublishedWatermark.Genesis(Activation).Advance(SealedRange(Activation, 1, 10));
+        PublishedWatermark prefix = original.Restore(Guid.NewGuid());
+        ActivationVersion old = original.Position;
+        ActivationVersion restored = prefix.Position;
         restored.AcceptsToken(old).ShouldBeFalse();
         restored.AcceptsToken(restored).ShouldBeTrue();
         Should.Throw<InvalidOperationException>(() => restored.CompareWithinActivation(old));
-        Should.Throw<InvalidOperationException>(() => restored.Advance(new VersionRange(Activation, 11, 1)));
-        Should.Throw<InvalidOperationException>(() => restored.Advance(VersionRange.Empty(Activation)));
-        ActivationVersion next = restored.Advance(new VersionRange(restored.ActivationId, 11, 1));
+        Should.Throw<InvalidOperationException>(() => original.Restore(Activation));
+        Should.Throw<InvalidOperationException>(() => prefix.Advance(SealedRange(Activation, 11, 1)));
+        Should.Throw<InvalidOperationException>(() => prefix.Advance(new SealReceipt(new CommitSeal(Unit, Receipt, VersionRange.Empty(Activation)), Hash)));
+        ActivationVersion next = prefix.Advance(SealedRange(restored.ActivationId, 11, 1)).Position;
         next.Version.ShouldBe(11);
         restored.CompareWithinActivation(next).ShouldBeLessThan(0);
         Should.Throw<ArgumentException>(() => new ActivationVersion(Guid.Empty, 0));
@@ -151,6 +169,23 @@ public sealed class CommitProtocolTests
         Should.Throw<ArgumentException>(() => Manifest(new ManifestMember(first, null),
             new ManifestMember(second, new EvidenceReceipt(first.BlobName, new string('b', 64)))));
         Should.Throw<ArgumentException>(() => Manifest(new ManifestMember(Member("ledger", 1, Guid.NewGuid()), null)));
+    }
+
+    private static SealReceipt SealedRange(Guid activation, long first, int count)
+    {
+        Guid attempt = Guid.NewGuid();
+        var members = new List<ManifestMember>();
+        EvidenceReceipt? previous = null;
+        for (int i = 1; i <= count; i++)
+        {
+            EvidenceReceipt member = Member("placement", i, attempt);
+            members.Add(new ManifestMember(member, previous));
+            previous = member;
+        }
+
+        var manifest = new EvidenceManifest(attempt, activation, Hash, members, [Hash], []);
+        var seal = new CommitSeal(manifest, new ManifestReceipt(attempt, Hash), new VersionRange(activation, first, count));
+        return new SealReceipt(seal, Hash);
     }
 
     private static EvidenceManifest Manifest(params ManifestMember[] members) =>

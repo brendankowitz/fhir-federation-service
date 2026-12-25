@@ -164,7 +164,7 @@ Unsealed evidence alone proves neither commit nor authorization, including ledge
 
 ### Watermarks and lossy restore
 
-The activation-qualified SQL committed base in a routing snapshot may include pending units, never projected versions. It is distinct from the global published contiguous prefix. Key-local sealed effects can proceed: if X commits 11 and stalls, disjoint Y can seal 12 but cannot certify 12 until 11 is accounted for. Require contiguous, nonoverlapping, fully verified ranges; verify ledger-only units, cross-key membership and dependencies separately. Neither per-key order nor Blob listing order proves completeness.
+`RoutingSnapshot.CatalogVersion` is an `ActivationVersion`: the comparable SQL committed base may include pending units, never projected versions. It cannot initialize or advance a `PublishedWatermark`. Only that separate prefix advances from genesis using verified seal receipts. Key-local sealed effects can proceed: if X commits 11 and stalls, disjoint Y can seal 12 but cannot certify 12 until 11 is accounted for. Require contiguous, nonoverlapping, fully verified ranges; verify ledger-only units, cross-key membership and dependencies separately. Neither per-key order nor Blob listing order proves completeness.
 
 For restore, suspected loss or forced recovery, isolate a fresh database name and fresh external activation GUID. `ReconcileAsync` runs closed under exclusive F:
 

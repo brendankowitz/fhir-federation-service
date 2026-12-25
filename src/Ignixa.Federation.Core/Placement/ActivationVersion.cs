@@ -1,3 +1,5 @@
+using Ignixa.Federation.Core.Evidence;
+
 namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>A catalog position in one externally issued activation. There is no cross-activation order.</summary>
@@ -34,15 +36,34 @@ public sealed record ActivationVersion
 
         return Version.CompareTo(other.Version);
     }
+}
+
+/// <summary>A contiguous published prefix. A SQL snapshot position cannot initialize or advance it.</summary>
+public sealed record PublishedWatermark
+{
+    private PublishedWatermark(Guid activationId, long version) => Position = new ActivationVersion(activationId, version);
+
+    /// <summary>Gets the comparable position, without a conversion in the reverse direction.</summary>
+    public ActivationVersion Position { get; }
+
+    /// <summary>Starts at zero in the verified genesis activation.</summary>
+    public static PublishedWatermark Genesis(Guid activationId) => new(activationId, 0);
+
+    /// <summary>Preserves fully accounted H under a fresh activation after successful fenced reconciliation.</summary>
+    internal PublishedWatermark Restore(Guid newActivationId) =>
+        newActivationId != Position.ActivationId
+            ? new PublishedWatermark(newActivationId, Position.Version)
+            : throw new InvalidOperationException("Restore requires a new activation.");
 
     /// <summary>
     /// Extends a published prefix by one fully verified seal range. Refuses gaps, overlap and old activations.
-    /// Ledger-only membership and dependencies must still be verified separately.
+    /// The provider must authenticate the seal, membership and dependencies before advancing.
     /// </summary>
-    public ActivationVersion Advance(VersionRange range)
+    public PublishedWatermark Advance(SealReceipt receipt)
     {
-        ArgumentNullException.ThrowIfNull(range);
-        if (range.ActivationId != ActivationId)
+        ArgumentNullException.ThrowIfNull(receipt);
+        VersionRange range = receipt.Seal.Range;
+        if (range.ActivationId != Position.ActivationId)
         {
             throw new InvalidOperationException("Incomparable activations.");
         }
@@ -52,8 +73,8 @@ public sealed record ActivationVersion
             return this;
         }
 
-        return range.First - 1 == Version
-            ? new ActivationVersion(ActivationId, last)
+        return range.First - 1 == Position.Version
+            ? new PublishedWatermark(Position.ActivationId, last)
             : throw new InvalidOperationException("Range does not immediately follow the verified prefix.");
     }
 }

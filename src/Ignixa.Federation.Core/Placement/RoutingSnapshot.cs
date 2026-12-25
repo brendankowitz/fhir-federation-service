@@ -43,7 +43,7 @@ public sealed partial record RoutingSnapshot(
     /// <summary>Gets the policy version the snapshot was read under.</summary>
     public int PolicyVersion { get; } = PolicyVersion >= 1 ? PolicyVersion : throw new ArgumentOutOfRangeException(nameof(PolicyVersion));
 
-    /// <summary>Gets the activation-qualified committed base, not a completeness certificate.</summary>
+    /// <summary>Gets the SQL base. Only a separate <see cref="PublishedWatermark"/> can advance a verified prefix.</summary>
     public ActivationVersion CatalogVersion { get; } = CatalogVersion ?? throw new ArgumentNullException(nameof(CatalogVersion));
 
     /// <summary>Gets the input the snapshot was read for.</summary>
