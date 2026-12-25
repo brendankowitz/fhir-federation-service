@@ -8,6 +8,7 @@ Test projects use xunit.v3 on Microsoft.Testing.Platform, with Shouldly.
 | `Ignixa.Federation.Shards.UnitTests` | `ShardActivity` spans for backend calls. |
 | `Ignixa.Federation.Tests.Integration` | The hosted `Api`: `/health/live` and `/health/ready`, including which checks each endpoint runs; primary search, proxied reads and `/metadata` against test-owned loopback shards; and a configured host with no capabilities view, which stays up, reports `search-capabilities` not ready and refuses every capability route with a 503 before it touches a shard. The observed-page comparator for the differential oracle harness (`Oracle/`), which checks hand-authored searchset pages against the [federation-oracle fixtures](fixtures/federation-oracle/README.md). It does not run a live backend. |
 | `Ignixa.Federation.SampleClient.UnitTests` | The [sample client](../samples/Ignixa.Federation.SampleClient/README.md) against scripted HTTPS responses from an in-memory `HttpMessageHandler`: opaque `next` paging, match, include and `OperationOutcome` entries, keeping entries that share a type and id apart by `fullUrl`, the source-shard alias, `410 Gone` surfaced as a restart, errors that hide bodies and tokens, credential confinement for `next`, alternate and direct-shard reads, transports that do not follow redirects, and the CLI. It does not run a federation, shards, or a live backend. |
+| `Ignixa.Federation.Tests.Placement` | Fixture truth for which shard holds each authoritative copy of a resource, and the detector that judges observed searchset pages against it. Snapshots of published east and west shards and an unpublished stage that holds receipted copies; construction invariants on those snapshots; and detection of missing, duplicate and non-authoritative copies across search, chained, `_include`/`_revinclude` and `_summary=count` walks, a staged copy leaking through a host that registers the stage, and malformed pages, which are reported as invalid artifacts that hide every other finding. It has no `ProjectReference` and no product package, so it runs offline and no product type can reach its fixtures. |
 
 `Ignixa.Federation.Tests.Compatibility` is deferred. The spec plans it for certified backend profile runs ([§12.1](../docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#121-projects), [§15](../docs/superpowers/specs/2026-11-19-fhir-federation-service-design.md#15-testing)), and it will arrive in a later PR.
 
@@ -18,6 +19,7 @@ Run from the repository root with the SDK pinned by `global.json`.
 ```sh
 dotnet test --solution Ignixa.Federation.slnx -c Release
 dotnet test --project test/Ignixa.Federation.Core.UnitTests/Ignixa.Federation.Core.UnitTests.csproj -c Release
+dotnet test --project test/Ignixa.Federation.Tests.Placement/Ignixa.Federation.Tests.Placement.csproj -c Release
 dotnet test --project test/Ignixa.Federation.Shards.UnitTests/Ignixa.Federation.Shards.UnitTests.csproj -c Release --filter-class Ignixa.Federation.Shards.UnitTests.Diagnostics.ShardActivityTests
 dotnet test --project <csproj> -c Release --filter-method "*TagNames_AreTheDocumentedValues"
 ```
