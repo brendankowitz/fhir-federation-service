@@ -117,8 +117,11 @@ public sealed class DispatchOutcomeClassifierTests
             new WholeDispatchCertification(other, WholeDispatchBasis.IndependentNoEffect, Hash)));
         Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.Applied, Hash, Certified(WholeDispatchBasis.IndependentNoEffect)));
         Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.Finished, Hash, Certified(WholeDispatchBasis.AtMostOnceRejection)));
-        new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Hash, Certified(WholeDispatchBasis.AtMostOnceRejection))
-            .IsDefinite.ShouldBeTrue();
+        WholeDispatchCertification certification = Certified(WholeDispatchBasis.AtMostOnceRejection);
+        var certified = new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Hash, certification);
+        certified.IsDefinite.ShouldBeTrue();
+        certified.Certification.ShouldBeSameAs(certification);
+        new DispatchEvidence(Scope, DispatchFact.Applied, Hash).Certification.ShouldBeNull();
     }
 
     private static DispatchInteraction Parse(string interaction) => Enum.Parse<DispatchInteraction>(interaction);

@@ -211,11 +211,19 @@ public sealed class DispatchEvidence
                 "DefinitelyNotApplied, and only DefinitelyNotApplied, carries a whole-dispatch certification for its scope.",
                 nameof(certification));
         }
+
+        Certification = certification;
     }
 
     internal DispatchScope Scope { get; }
     internal DispatchFact Fact { get; }
     internal string ContentHash { get; }
+
+    /// <summary>
+    /// Gets the whole-dispatch certification behind DefinitelyNotApplied, otherwise <see langword="null"/>. Kept so the
+    /// sealed Completed or Resolved record can bind its basis and content hash.
+    /// </summary>
+    internal WholeDispatchCertification? Certification { get; }
 
     internal bool IsDefinite => Fact is DispatchFact.Applied or DispatchFact.DefinitelyNotApplied;
 }
