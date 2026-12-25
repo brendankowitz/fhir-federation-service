@@ -126,6 +126,6 @@ public sealed class LinkResolverCanonicalOriginTests
     private static ShardDescriptor Rebuild(ShardDescriptor source, string canonicalBase, IReadOnlyList<string> canonicalAliases)
     {
         ConstructorInfo constructor = typeof(ShardDescriptor).GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic).Single();
-        return (ShardDescriptor)constructor.Invoke([source.Id, source.Alias, canonicalBase, canonicalAliases, source.Profile, source.Auth, source.Ordinal]);
+        return (ShardDescriptor)constructor.Invoke([source.Id, source.Alias, canonicalBase, canonicalAliases, source.Profile, source.Auth, source.WriteAuth, source.Ordinal]);
     }
 }

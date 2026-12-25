@@ -37,7 +37,8 @@ public sealed class ShardRegistry
     public string Version { get; }
 
     /// <summary>
-    /// Validates configured shards and builds a registry. Shard count above the soft limit is not an error here.
+    /// Validates configured shards and builds a registry with writes disabled: every <see cref="ShardOptions.WriteAuth"/> is
+    /// ignored. Shard count above the soft limit is not an error here.
     /// </summary>
     /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
     /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
@@ -52,6 +53,33 @@ public sealed class ShardRegistry
     public static bool TryCreate(
         IEnumerable<ShardOptions> shards,
         IEnumerable<BackendProfile> profiles,
+        [NotNullWhen(true)] out ShardRegistry? registry,
+        out IReadOnlyList<string> errors) =>
+        TryCreate(shards, profiles, writesEnabled: false, out registry, out errors);
+
+    /// <summary>
+    /// Validates configured shards and builds a registry, reading write credentials only when
+    /// <paramref name="writesEnabled"/>. Shard count above the soft limit is not an error here.
+    /// </summary>
+    /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
+    /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
+    /// <param name="writesEnabled">
+    /// Whether writes are enabled (vNext V1). Only then is each shard's <see cref="ShardOptions.WriteAuth"/> parsed and
+    /// validated, including that it names a different principal from <c>Auth</c>; otherwise it is ignored, so stale write
+    /// settings can neither fail the registry nor appear on a descriptor. The version never depends on it.
+    /// </param>
+    /// <param name="registry">The registry, when the configuration is valid.</param>
+    /// <param name="errors">
+    /// Every problem, each prefixed with its configuration path (for example <c>Federation:Shards:1:Alias: ...</c>);
+    /// empty on success. Auth values are never echoed.
+    /// </param>
+    /// <returns><see langword="true"/> when the configuration is valid.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="profiles"/> holds a <see langword="null"/> or a repeated name.</exception>
+    public static bool TryCreate(
+        IEnumerable<ShardOptions> shards,
+        IEnumerable<BackendProfile> profiles,
+        bool writesEnabled,
         [NotNullWhen(true)] out ShardRegistry? registry,
         out IReadOnlyList<string> errors)
     {
@@ -98,9 +126,19 @@ public sealed class ShardRegistry
             }
 
             ShardAuth? auth = ShardAuth.Parse(options.Auth, $"{path}:Auth", found);
-            if (id is not null && alias is not null && baseUrl is not null && profile is not null && auth is not null)
+
+            // The mutation identity (vNext V1) is read only when writes are enabled. Disabled, a stale or invalid value is
+            // inert and never reaches a descriptor.
+            ShardAuth? writeAuth = null;
+            bool writeAuthValid = true;
+            if (writesEnabled && options.WriteAuth is not null)
             {
-                descriptors[i] = new ShardDescriptor(id, alias, baseUrl, linkBaseAliases.AsReadOnly(), profile, auth, i);
+                (writeAuth, writeAuthValid) = ParseWriteAuth(options.WriteAuth, auth, path, found);
+            }
+
+            if (id is not null && alias is not null && baseUrl is not null && profile is not null && auth is not null && writeAuthValid)
+            {
+                descriptors[i] = new ShardDescriptor(id, alias, baseUrl, linkBaseAliases.AsReadOnly(), profile, auth, writeAuth, i);
             }
         }
 
@@ -109,7 +147,70 @@ public sealed class ShardRegistry
         return registry is not null;
     }
 
-    /// <summary>Validates configured shards and builds a registry.</summary>
+    /// <summary>
+    /// Validates one configured shard's <see cref="ShardOptions.WriteAuth"/> against its <see cref="ShardOptions.Auth"/>
+    /// (vNext V1) from configuration alone: it parses, and names a different principal from the read credential. Needs no
+    /// backend profile and acquires no credential, so a host with writes enabled can refuse a bad pair at startup, before any
+    /// registry is built.
+    /// </summary>
+    /// <param name="shard">The configured shard.</param>
+    /// <param name="configurationIndex">
+    /// The shard's key under <c>Federation:Shards</c> as configured: a non-negative decimal index, which may be sparse and is
+    /// reported in its configured spelling (<c>5</c>, <c>01</c>), never the shard's position in a bound list.
+    /// </param>
+    /// <returns>Every problem, each prefixed with its configuration path; empty when there is no write credential or it is valid. Auth values are never echoed.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shard"/> or <paramref name="configurationIndex"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="configurationIndex"/> is not a non-negative decimal index; it is not echoed.</exception>
+    public static IReadOnlyList<string> ValidateWriteAuth(ShardOptions shard, string configurationIndex)
+    {
+        ArgumentNullException.ThrowIfNull(shard);
+        ArgumentNullException.ThrowIfNull(configurationIndex);
+        if (!ConfigurationIndex.TryParse(configurationIndex, out _))
+        {
+            throw new ArgumentException("The configuration index must be a non-negative decimal index.", nameof(configurationIndex));
+        }
+
+        var found = new List<string>();
+        if (shard.WriteAuth is { } writeOptions)
+        {
+            string path = $"{ShardsPath}:{configurationIndex}";
+            _ = ParseWriteAuth(writeOptions, ShardAuth.Parse(shard.Auth, $"{path}:Auth", found), path, found);
+        }
+
+        return found.AsReadOnly();
+    }
+
+    /// <summary>
+    /// Checks one shard's write credential against a given read credential: the one a read transport actually uses, which
+    /// may have been captured separately from <paramref name="shard"/> (for example before a configuration reload). Each
+    /// problem is reported as <see cref="ValidateWriteAuth(ShardOptions, string)"/> reports it.
+    /// </summary>
+    /// <param name="shard">The configured shard.</param>
+    /// <param name="configurationIndex">The shard's key under <c>Federation:Shards</c>, as for <see cref="ValidateWriteAuth(ShardOptions, string)"/>.</param>
+    /// <param name="readAuth">The read credential to compare with.</param>
+    /// <returns>Every problem, each prefixed with its configuration path; empty when there is no write credential or it is valid. Auth values are never echoed.</returns>
+    /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="configurationIndex"/> is not a non-negative decimal index; it is not echoed.</exception>
+    public static IReadOnlyList<string> ValidateWriteAuth(ShardOptions shard, string configurationIndex, ShardAuth readAuth)
+    {
+        ArgumentNullException.ThrowIfNull(shard);
+        ArgumentNullException.ThrowIfNull(configurationIndex);
+        ArgumentNullException.ThrowIfNull(readAuth);
+        if (!ConfigurationIndex.TryParse(configurationIndex, out _))
+        {
+            throw new ArgumentException("The configuration index must be a non-negative decimal index.", nameof(configurationIndex));
+        }
+
+        var found = new List<string>();
+        if (shard.WriteAuth is { } writeOptions)
+        {
+            _ = ParseWriteAuth(writeOptions, readAuth, $"{ShardsPath}:{configurationIndex}", found);
+        }
+
+        return found.AsReadOnly();
+    }
+
+    /// <summary>Validates configured shards and builds a registry with writes disabled: every <see cref="ShardOptions.WriteAuth"/> is ignored.</summary>
     /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
     /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
     /// <returns>The registry.</returns>
@@ -118,13 +219,57 @@ public sealed class ShardRegistry
     /// The configuration is invalid (the message lists every error), or <paramref name="profiles"/> holds a
     /// <see langword="null"/> or a repeated name.
     /// </exception>
-    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles)
+    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles) =>
+        Create(shards, profiles, writesEnabled: false);
+
+    /// <summary>Validates configured shards and builds a registry, reading write credentials only when <paramref name="writesEnabled"/>.</summary>
+    /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
+    /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>
+    /// <param name="writesEnabled">
+    /// Whether writes are enabled; see <see cref="TryCreate(IEnumerable{ShardOptions}, IEnumerable{BackendProfile}, bool, out ShardRegistry?, out IReadOnlyList{string})"/>.
+    /// </param>
+    /// <returns>The registry.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shards"/> or <paramref name="profiles"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// The configuration is invalid (the message lists every error), or <paramref name="profiles"/> holds a
+    /// <see langword="null"/> or a repeated name.
+    /// </exception>
+    public static ShardRegistry Create(IEnumerable<ShardOptions> shards, IEnumerable<BackendProfile> profiles, bool writesEnabled)
     {
-        return TryCreate(shards, profiles, out ShardRegistry? registry, out IReadOnlyList<string> errors)
+        return TryCreate(shards, profiles, writesEnabled, out ShardRegistry? registry, out IReadOnlyList<string> errors)
             ? registry
             : throw new ArgumentException(
                 $"Invalid shard configuration:{Environment.NewLine}{string.Join(Environment.NewLine, errors)}",
                 nameof(shards));
+    }
+
+    // The mutation identity: parsed exactly like Auth, and a separate principal from it.
+    private static (ShardAuth? WriteAuth, bool Valid) ParseWriteAuth(AuthOptions writeOptions, ShardAuth? auth, string path, List<string> found)
+    {
+        int before = found.Count;
+        ShardAuth? writeAuth = ShardAuth.Parse(writeOptions, $"{path}:WriteAuth", found);
+        if (writeAuth is not null && auth is not null && writeAuth.NamesSamePrincipalAs(auth))
+        {
+            found.Add($"{path}:WriteAuth: must name a different principal from Auth.");
+        }
+
+        return (writeAuth, found.Count == before);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="other"/> describes the same shards and reads each as the same principal: an equal
+    /// <see cref="Version"/> (id, alias, canonical base URL and link aliases, profile and ordinal), and, because the version
+    /// leaves <c>Auth</c> out, each shard's read credential naming the same principal as the other's at the same ordinal.
+    /// Write credentials are not compared.
+    /// </summary>
+    /// <param name="other">The registry to compare with.</param>
+    /// <returns><see langword="true"/> when both hold.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="other"/> is <see langword="null"/>.</exception>
+    public bool HasSameShardsAndReadPrincipalsAs(ShardRegistry other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        return string.Equals(Version, other.Version, StringComparison.Ordinal)
+            && Shards.Zip(other.Shards).All(pair => pair.First.Auth.NamesSamePrincipalAs(pair.Second.Auth));
     }
 
     /// <summary>Finds a shard by its identifier (ordinal, case-sensitive).</summary>

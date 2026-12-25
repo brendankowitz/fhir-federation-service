@@ -53,6 +53,29 @@ public sealed class FederationOptionsBindingTests
         """;
 
     [Fact]
+    public void Writes_AreDisabledByDefault()
+    {
+        new FederationOptions().Writes.Enabled.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void WritesAndWriteAuth_Bind()
+    {
+        IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Federation:Writes:Enabled"] = "true",
+            ["Federation:Shards:0:WriteAuth:Type"] = "ManagedIdentity",
+            ["Federation:Shards:0:WriteAuth:Resource"] = "https://fhir.example",
+            ["Federation:Shards:0:WriteAuth:ClientId"] = "writer",
+        }).Build();
+
+        FederationOptions options = configuration.GetSection(FederationOptions.SectionName).Get<FederationOptions>()!;
+
+        options.Writes.Enabled.ShouldBeTrue();
+        options.Shards.ShouldHaveSingleItem().WriteAuth!.ClientId.ShouldBe("writer");
+    }
+
+    [Fact]
     public void SpecExample_BindsIntoTheGetOnlyCollections_AndBuildsAValidRegistry()
     {
         using var json = new MemoryStream(Encoding.UTF8.GetBytes(SpecExample));

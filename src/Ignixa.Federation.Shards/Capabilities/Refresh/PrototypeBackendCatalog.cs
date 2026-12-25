@@ -109,7 +109,7 @@ public static class PrototypeBackendCatalog
     private static readonly ImmutableArray<Pinned> AllPinned = [Ignixa, MicrosoftFhirServer, IgnixaImage, MicrosoftFhirServerImage];
 
     /// <summary>
-    /// Gets the pinned profiles to pass to <see cref="ShardRegistry.Create"/>: the Ignixa and Microsoft source builds, then
+    /// Gets the pinned profiles to pass to <see cref="ShardRegistry.Create(System.Collections.Generic.IEnumerable{Core.Configuration.ShardOptions}, System.Collections.Generic.IEnumerable{BackendProfile})"/>: the Ignixa and Microsoft source builds, then
     /// their published images. Admission recognizes these exact instances, not profiles that are equal in value or share a
     /// name.
     /// </summary>

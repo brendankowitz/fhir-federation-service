@@ -1,6 +1,6 @@
 # Shard rebalancing
 
-**Status:** Proposed. Pending maintainer review.
+**Status:** Accepted (accepted by Astra as owner proxy, 2026-12-17). Not implemented.
 
 ## Purpose and scope
 
