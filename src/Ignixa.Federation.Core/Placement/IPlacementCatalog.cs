@@ -230,12 +230,14 @@ public interface IPlacementCatalog
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// Raised before the row is compared with <paramref name="expected"/>, whether or not they match. Under the mutation
-    /// locks the provider requires exactly one current identity row for the expected identity, and exactly one
-    /// assignment for that row's stored key, on a registered shard whose alias and
+    /// locks the provider validates the persisted state itself, not only its counts: exactly one current identity row
+    /// for the expected identity, well formed (a defined <see cref="IdentityState"/>, key, owner and epoch), and exactly
+    /// one assignment for that row's stored key, well formed and on a registered shard whose alias and
     /// <see cref="Assignment.PlacementEpoch"/> match the row. An absent row (identity rows are never deleted), more than
-    /// one row, a missing or ambiguous assignment, an unregistered shard, or an alias or epoch mismatch is inconsistent
-    /// data, never a <see cref="PlacementRejectReason.Retired"/> or <see cref="PlacementRejectReason.Occupied"/>
-    /// conflict.
+    /// one row, a malformed row or assignment, a missing or ambiguous assignment, an unregistered shard, or an alias or
+    /// epoch mismatch is inconsistent data. It is never a <see cref="PlacementRejectReason.Retired"/> or
+    /// <see cref="PlacementRejectReason.Occupied"/> conflict, and no comparison with <paramref name="expected"/>
+    /// happens first.
     /// </exception>
     Task<IdentityRecord> TransitionAsync(
         IdentityRecord expected,
