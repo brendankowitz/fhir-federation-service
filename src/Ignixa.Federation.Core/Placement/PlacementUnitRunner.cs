@@ -21,10 +21,11 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// <b>Bounds.</b> At most <see cref="MaxRestarts"/> restarts follow the first attempt, all under the caller's
 /// cancellation and deadline; one more widening request throws a payload-free
-/// <see cref="PlacementUnavailableException"/> (503). Only the widening exception restarts, and only before
-/// <see cref="IPlacementUnitOfWork.CommitStarted"/>, which the runner reads before disposing the unit: once commit has
-/// begun COMMIT may have been sent, so a widening
-/// request then also throws the payload-free 503 and the caller settles; it never restarts. Every other exception,
+/// <see cref="PlacementUnavailableException"/> (503). Only a widening thrown by the live body restarts, only before
+/// <see cref="IPlacementUnitOfWork.CommitStarted"/>, which the runner reads before disposing the unit, and only after
+/// the unit's disposal succeeds. Once commit has begun COMMIT may have been sent, so a widening request then also
+/// throws the payload-free 503 and the caller settles; it never restarts. A failure from disposal, a widening
+/// included, never restarts: it propagates like any other failure. Every other exception,
 /// including <see cref="PlacementConflictException"/>, <see cref="PlacementUnavailableException"/> from an uncertain
 /// COMMIT (which goes to settlement, never to restart) and <see cref="OperationCanceledException"/>, propagates after
 /// the unit is disposed.
@@ -72,34 +73,30 @@ public static class PlacementUnitRunner
         for (int restarts = 0; ; restarts++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            bool commitStarted = false;
-            try
+            PlacementLockSet widened;
+            IPlacementUnitOfWork unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+            await using (unit.ConfigureAwait(false))
             {
-                IPlacementUnitOfWork unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
-                await using (unit.ConfigureAwait(false))
+                try
                 {
-                    try
-                    {
-                        return await body(unit, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (PlacementLockWideningRequiredException)
-                    {
-                        // Read the phase while the unit is live; a disposed provider need not answer.
-                        commitStarted = unit.CommitStarted;
-                        throw;
-                    }
+                    return await body(unit, cancellationToken).ConfigureAwait(false);
                 }
-            }
-            catch (PlacementLockWideningRequiredException widening)
-            {
-                // Once commit has begun, COMMIT may have been sent: the outcome is uncertain and goes to settlement.
-                if (commitStarted || restarts == MaxRestarts)
+                catch (PlacementLockWideningRequiredException widening)
                 {
-                    throw new PlacementUnavailableException();
-                }
+                    // Only a widening from the live body is a restart request. Read the phase while the unit is live:
+                    // once commit has begun COMMIT may have been sent, so the outcome goes to settlement.
+                    if (unit.CommitStarted || restarts == MaxRestarts)
+                    {
+                        throw new PlacementUnavailableException();
+                    }
 
-                locks = locks.Union(widening.Required);
+                    widened = locks.Union(widening.Required);
+                }
             }
+
+            // Reached only when the body asked to widen and disposal then succeeded; a disposal failure, widening
+            // included, propagated above like any other failure.
+            locks = widened;
         }
     }
 }

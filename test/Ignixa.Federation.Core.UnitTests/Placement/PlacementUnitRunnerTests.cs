@@ -84,6 +84,31 @@ public sealed class PlacementUnitRunnerTests
         error.InnerException.ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Run_NeverRestartsOnAWideningThrownByDisposal(bool bodyWidens)
+    {
+        PlacementLockKey disposalKey = PlacementKeyProtectorTests.Parse(PlacementLockClass.Identity, 'd');
+        var catalog = new FakeCatalog { WidenOnDispose = [disposalKey] };
+
+        PlacementLockWideningRequiredException thrown = await Should.ThrowAsync<PlacementLockWideningRequiredException>(() =>
+            PlacementUnitRunner.RunAsync<int>(catalog, Initial, async (unit, token) =>
+            {
+                if (bodyWidens)
+                {
+                    throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger]);
+                }
+
+                await unit.CommitAsync([], token);
+                return 0;
+            }, TestContext.Current.CancellationToken));
+
+        thrown.Required.Keys.ShouldContain(disposalKey);
+        catalog.Begun.ShouldBe([Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
     [Fact]
     public async Task Run_PropagatesAnyOtherFailureWithoutRestart()
     {
@@ -160,12 +185,15 @@ public sealed class PlacementUnitRunnerTests
         /// <summary>When set, each unit's <c>CommitAsync</c> marks commit started and then requests this widening.</summary>
         public PlacementLockKey[]? WidenOnCommit { get; init; }
 
+        /// <summary>When set, each unit's <c>DisposeAsync</c> requests this widening after marking itself disposed.</summary>
+        public PlacementLockKey[]? WidenOnDispose { get; init; }
+
         public Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             BegunWhileAnotherUnitWasOpen |= Units.Any(u => !u.Disposed);
             Begun.Add(locks);
-            var unit = new FakeUnit(locks, WidenOnCommit);
+            var unit = new FakeUnit(locks, WidenOnCommit, WidenOnDispose);
             Units.Add(unit);
             return Task.FromResult<IPlacementUnitOfWork>(unit);
         }
@@ -186,7 +214,7 @@ public sealed class PlacementUnitRunnerTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeUnit(PlacementLockSet locks, PlacementLockKey[]? widenOnCommit) : IPlacementUnitOfWork
+    private sealed class FakeUnit(PlacementLockSet locks, PlacementLockKey[]? widenOnCommit, PlacementLockKey[]? widenOnDispose) : IPlacementUnitOfWork
     {
         private bool _commitStarted;
 
@@ -217,7 +245,9 @@ public sealed class PlacementUnitRunnerTests
         public ValueTask DisposeAsync()
         {
             Disposed = true;
-            return ValueTask.CompletedTask;
+            return widenOnDispose is null
+                ? ValueTask.CompletedTask
+                : throw new PlacementLockWideningRequiredException(Locks, widenOnDispose);
         }
     }
 }
