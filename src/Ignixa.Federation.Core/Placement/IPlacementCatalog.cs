@@ -67,9 +67,19 @@ namespace Ignixa.Federation.Core.Placement;
 /// Never widen or recursively settle under held locks. Disjoint work proceeds.
 /// </para>
 /// <para>
-/// Under K check the durable <see cref="DispatchState.Blocks"/> barrier across all ledger keys and interaction
-/// kinds. While Dispatched or Unknown, block competing mutations on every affected exact identity, including
-/// transaction entries. One overlap blocks the entire frozen transaction. Preserve barriers through recovery.
+/// <b>Cross-key barrier.</b> The ledger, not <see cref="IdentityRecord"/>, persists the immutable
+/// <c>OperationIdentity</c> set frozen at admission under (ledger key hash, admissionId), one member per
+/// exact (shard, type, id). Index by identity for a single seek for any Dispatched or Unknown owner.
+/// <see cref="DispatchState.Blocks"/> is active exactly in those states, not Claimed. Only the owning
+/// operation's Completed or Resolved unit lifts it. Recovery never deletes it. Ledger-only changes therefore
+/// consume no catalog versions and have an empty range.
+/// </para>
+/// <para>
+/// Every mutation, regardless of interaction or ledger key, takes identity-class K over all its canonical
+/// exact identities in the order above before reading the barrier latest-committed. This includes ledger-only
+/// units, placement transitions, V6 imports and transaction entries. Lock a transaction's entire set together.
+/// Claimed → Dispatched checks under that same K: any overlap with another Dispatched or Unknown operation
+/// refuses authorization (409) for the whole transaction. Disjoint mutations proceed.
 /// A transaction profile must certify atomicity, exact conditions for every mutation, immutable identity and
 /// reference mappings and attributable proof for the whole single-shard operation, or stay disabled.
 /// </para>

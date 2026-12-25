@@ -24,12 +24,14 @@ public sealed class DispatchStateTests
     public void Continuation_RequiresFencedReauthorizationAndPreservesTheOriginalBindingOnce()
     {
         DispatchState claimed = Claim(X);
+        claimed.Blocks([X]).ShouldBeFalse();
         Should.Throw<InvalidOperationException>(() => claimed.Authorize(Scope, Deadline, Fingerprint, false, true));
         Should.Throw<InvalidOperationException>(() => claimed.Authorize(Scope, Deadline, Fingerprint, true, false));
         Should.Throw<InvalidOperationException>(() => claimed.Authorize(Scope, Deadline, new string('c', 64), true, true));
         Should.Throw<InvalidOperationException>(() => claimed.Authorize(OtherScope(1), Deadline, Fingerprint, true, true));
         DispatchState dispatched = claimed.Authorize(Scope, Deadline, Fingerprint, true, true);
         dispatched.Transition.ShouldBe(EvidenceTransitions.Dispatched);
+        dispatched.Blocks([X]).ShouldBeTrue();
         dispatched.Binding.ShouldBeSameAs(claimed.Binding);
         dispatched.Binding.Identities.Single().ShouldBe(X);
         dispatched.Binding.Target.ShouldBe(Owner);
