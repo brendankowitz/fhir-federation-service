@@ -324,28 +324,83 @@ public sealed class CatalogBackendHostTests
         return text;
     }
 
-    [Theory]
-    [InlineData("""{ "Federation": { "Limits": { "MaxPageSize": null } } }""", "Federation:Limits:MaxPageSize")]
-    [InlineData("""{ "Federation": { "Limits": { "MaxPageSize": { "Value": 50 } } } }""", "Federation:Limits:MaxPageSize")]
-    [InlineData("""{ "Federation": { "Timeouts": { "Request": [ "00:00:30" ] } } }""", "Federation:Timeouts:Request")]
-    [InlineData("""{ "Federation": { "Limits": [ { "MaxPageSize": 5 } ] } }""", "Federation:Limits")]
-    [InlineData("""{ "Federation": { "Tokens": "short" } }""", "Federation:Tokens")]
-    [InlineData("""{ "Federation": { "Shards": [ { "Auth": [ { "Type": "None" } ] } ] } }""", "Federation:Shards:0:Auth")]
-    public async Task ConfiguredColdHost_WithAFileBackedScalarOfTheWrongShape_FailsStartupNamingOnlyThePath(string json, string expected)
+    // Every node kind in FederationOptions against every JSON shape, read from a file on a cold configured host. The JSON
+    // provider cannot tell null from {} (both arrive as a null value) nor "" from [] (both arrive as ""), so those pairs
+    // share an outcome. FederationOptions has no dictionary. The in-memory shards are removed so only the file shapes them.
+    // Columns: null, "", a non-empty scalar, {}, [], an object, an array. A = starts; R = fails naming the node's path.
+    // An options object refuses "" (and []) only when nothing else gives it named settings, which is the case for every
+    // object row here; the Federation section row shows the other case.
+    private static readonly (string Kind, string Path, string Scalar, string Object, string Array, string Expected)[] Shapes =
+    [
+        ("number", "Limits:MaxPageSize", "50", """{ "A": 1 }""", "[ 50 ]", "RRARRRR"),
+        ("switch", "ProxyReads", "false", """{ "A": 1 }""", "[ false ]", "RRARRRR"),
+        ("string", "Shards:0:Profile", "\"x\"", """{ "A": 1 }""", """[ "x" ]""", "AAAAARR"),
+        ("options object", "Limits", "\"x\"", """{ "MaxPageSize": 50 }""", """[ { "MaxPageSize": 50 } ]""", "ARRARAR"),
+        ("nullable options object", "Shards:0:Auth", "\"x\"", """{ "Type": "None" }""", """[ { "Type": "None" } ]""", "ARRARAR"),
+        ("collection", "ChainResolution:Passthrough", Passthrough, $$"""{ "A": {{Passthrough}} }""", $"[ {Passthrough} ]", "AARAARA"),
+        ("string element", "ChainResolution:Passthrough:0", Passthrough, """{ "A": 1 }""", $"[ {Passthrough} ]", "RRARRRR"),
+        ("object element", "Shards:0", "\"x\"", """{ "Id": "a" }""", """[ { "Id": "a" } ]""", "RRRRRAR"),
+        // The host's own settings are named children of the section, so "" (and []) beside them binds them, as it would
+        // beside a command-line provider's empty parent value; a lone "" on an object is covered by the rows above.
+        ("the Federation section", "", "\"x\"", """{ "ProxyReads": true }""", "[ { } ]", "AARAAAR"),
+    ];
+
+    private const string Passthrough = "\"Observation.subject:Patient\"";
+
+    public static TheoryData<string, string, string, string, string?> ShapeMatrix()
     {
-        string path = WriteJson(json);
+        string[] names = ["null", "\"\"", "scalar", "{}", "[]", "object", "array"];
+        var data = new TheoryData<string, string, string, string, string?>();
+        foreach ((string kind, string path, string scalar, string obj, string array, string expected) in Shapes)
+        {
+            string[] values = ["null", "\"\"", scalar, "{ }", "[ ]", obj, array];
+            for (int i = 0; i < values.Length; i++)
+            {
+                // A rejected key under a collection is reported at that key.
+                string reported = kind == "collection" && names[i] == "object" ? path + ":A" : path;
+                string? failure = expected[i] == 'A' ? null : reported.Length == 0 ? "Federation" : "Federation:" + reported;
+                data.Add(kind, names[i], path, Nest(path, values[i]), failure);
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(ShapeMatrix))]
+    public async Task ConfiguredColdHost_EveryNodeKindAgainstEveryFileShape_StartsOrFailsNamingOnlyThePath(
+        string kind, string shape, string path, string json, string? failure)
+    {
+        _ = (kind, shape, path);
+        string file = WriteJson(json);
         try
         {
-            await using WebApplication host = BuildColdHost(path);
+            await using WebApplication host = BuildColdHost(file, withoutShards: true);
+            if (failure is null)
+            {
+                await host.StartAsync(TestContext.Current.CancellationToken);
+                await host.StopAsync(TestContext.Current.CancellationToken);
+                return;
+            }
 
-            Exception failure = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
-
-            failure.ToString().ShouldContain(expected + ": is not a valid value.");
+            Exception thrown = await Should.ThrowAsync<Exception>(host.StartAsync(TestContext.Current.CancellationToken));
+            thrown.ToString().ShouldContain(failure + ": ");
         }
         finally
         {
-            File.Delete(path);
+            File.Delete(file);
         }
+    }
+
+    private static string Nest(string path, string value)
+    {
+        string json = value;
+        foreach (string segment in path.Split(':', StringSplitOptions.RemoveEmptyEntries).Reverse())
+        {
+            json = segment.All(char.IsAsciiDigit) ? $"[ {json} ]" : $$"""{ "{{segment}}": {{json}} }""";
+        }
+
+        return $$"""{ "Federation": {{json}} }""";
     }
 
     [Fact]
@@ -418,9 +473,17 @@ public sealed class CatalogBackendHostTests
         return builder;
     }
 
-    private static WebApplication BuildColdHost(string jsonPath)
+    private static WebApplication BuildColdHost(string jsonPath, bool withoutShards = false)
     {
         var setup = new SearchHostSetup();
+        if (withoutShards)
+        {
+            foreach (string key in setup.Settings.Keys.Where(k => k.StartsWith("Federation:Shards:", StringComparison.Ordinal)).ToArray())
+            {
+                setup.Settings.Remove(key);
+            }
+        }
+
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Configuration.AddInMemoryCollection(setup.Settings);

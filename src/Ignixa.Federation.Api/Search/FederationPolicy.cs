@@ -41,6 +41,11 @@ internal sealed class FederationPolicy
     internal static FederationPolicy Capture(IConfiguration configuration)
     {
         KeyValuePair<string, string?>[] settings = PrimarySearchState.Snapshot(configuration);
+        if (PrimarySearchState.CheckSectionShape(configuration) is { } section)
+        {
+            return new FederationPolicy(settings, [section]);
+        }
+
         FederationOptions options;
         try
         {

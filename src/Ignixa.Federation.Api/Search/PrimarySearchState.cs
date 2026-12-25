@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using Ignixa.Federation.Api.Metadata;
@@ -154,8 +155,16 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         return options;
     }
 
-    // The binder silently skips a scalar that is null, an object or an array, leaving the default to be validated in its
-    // place. Each is reported instead. A null nullable scalar (such as an optional string) still means "not set".
+    // The binder silently skips a setting of the wrong shape, leaving the default to be validated in its place, so every
+    // shape is checked against the option's kind. The JSON provider reads null and {} as a null value, and "" and [] as "".
+    //   Non-nullable scalar (number, switch, duration, enum): only a non-empty value.
+    //   String: any value, or unset; never children.
+    //   Options object (also the Federation section): unset or named children; never a non-empty value, never indexes,
+    //   and "" only alongside named children (a provider such as the command line can report "" for a parent key; alone,
+    //   "" is an empty array or string that binds nothing).
+    //   Collection: unset, "" (an empty array) or indexed children; never a non-empty value, never named children.
+    //   Collection element: as its kind, except that it must be present (null and {} are refused).
+    // FederationOptions has no dictionary. Unknown named children are ignored, as the binder ignores them.
     private static void CheckScalarShapes(IEnumerable<IConfigurationSection> sections, Type type, List<string> failures)
     {
         foreach (IConfigurationSection section in sections)
@@ -166,16 +175,27 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
                 continue;
             }
 
-            CheckShape(section, member, failures);
+            CheckShape(section, member, element: false, failures);
         }
     }
 
-    private static void CheckShape(IConfigurationSection section, Type member, List<string> failures)
+    /// <summary>Reports the <c>Federation</c> section itself written as a value or an array, which binds nothing.</summary>
+    internal static string? CheckSectionShape(IConfiguration configuration)
     {
+        IConfigurationSection federation = configuration.GetSection(FederationOptions.SectionName);
+        return IsMisshapenObject(federation.Value, [.. federation.GetChildren()])
+            ? $"{FederationOptions.SectionName}: is not a valid value."
+            : null;
+    }
+
+    private static void CheckShape(IConfigurationSection section, Type member, bool element, List<string> failures)
+    {
+        IConfigurationSection[] children = [.. section.GetChildren()];
         if (IsScalar(member))
         {
-            bool nonNullable = member.IsValueType && Nullable.GetUnderlyingType(member) is null;
-            if (section.GetChildren().Any() || (section.Value is null && nonNullable))
+            bool valueType = member.IsValueType;
+            bool nullable = !valueType || Nullable.GetUnderlyingType(member) is not null;
+            if (children.Length > 0 || (section.Value is null && (element || !nullable)) || (section.Value is "" && valueType))
             {
                 failures.Add(Invalid(section.Path));
             }
@@ -185,24 +205,42 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
 
         if (member != typeof(string) && member.GetInterfaces().Append(member).FirstOrDefault(IsEnumerable) is { } enumerable)
         {
-            Type element = enumerable.GetGenericArguments()[0];
-            foreach (IConfigurationSection item in section.GetChildren())
+            if (!string.IsNullOrEmpty(section.Value))
             {
-                CheckShape(item, element, failures);
+                failures.Add(Invalid(section.Path));
+                return;
+            }
+
+            Type item = enumerable.GetGenericArguments()[0];
+            foreach (IConfigurationSection child in children)
+            {
+                if (IsIndex(child))
+                {
+                    CheckShape(child, item, element: true, failures);
+                }
+                else
+                {
+                    failures.Add(Invalid(child.Path));
+                }
             }
 
             return;
         }
 
-        // An options object written as a scalar or an array binds nothing, leaving every default in place.
-        if (!string.IsNullOrEmpty(section.Value) || section.GetChildren().Any(child => int.TryParse(child.Key, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _)))
+        if (IsMisshapenObject(section.Value, children) || (element && children.Length == 0))
         {
             failures.Add(Invalid(section.Path));
             return;
         }
 
-        CheckScalarShapes(section.GetChildren(), member, failures);
+        CheckScalarShapes(children, member, failures);
     }
+
+    private static bool IsMisshapenObject(string? value, IConfigurationSection[] children) =>
+        !string.IsNullOrEmpty(value) || children.Any(IsIndex) || (value is not null && children.Length == 0);
+
+    private static bool IsIndex(IConfigurationSection section) =>
+        int.TryParse(section.Key, NumberStyles.None, CultureInfo.InvariantCulture, out _);
 
     private static bool IsEnumerable(Type type) => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>);
 
