@@ -12,8 +12,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// The encoding is a compatibility contract. The bytes are the length-prefixed fields <c>"IPK1"</c>, the kind
 /// (<c>partition</c> or <c>resource</c>), the scope and, for a resource key, the type and id, each as a big-endian
-/// <c>uint32</c> byte count followed by strict UTF-8. <see cref="Value"/> is those bytes as lowercase hex; a store
-/// keeps them with <c>Convert.FromHexString(Value)</c>.
+/// <c>uint32</c> byte count followed by strict UTF-8. <see cref="Value"/> is those bytes as lowercase hex.
+/// </para>
+/// <para>
+/// The bytes are the canonical framed identity given to <see cref="IPlacementKeyProtector.ProtectLock"/>. They are
+/// reversible and guessable, so a store indexes a placement only by the keyed
+/// <see cref="PlacementLockKey.Keyed"/> and never persists <see cref="Value"/> as an index or in evidence; recovery
+/// carries the reversible key only inside the authenticated-encryption replay envelope.
 /// </para>
 /// <para>
 /// A key can name a patient's resource, so <see cref="ToString"/> reveals only the kind.

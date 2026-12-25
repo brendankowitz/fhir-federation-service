@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
@@ -13,6 +14,7 @@ public sealed class EvidenceRecordTests
     private static readonly Guid Attempt = Guid.NewGuid();
     private static readonly string Zeroes = new('0', 64);
     private static readonly string Chained = new('a', 64);
+    private static readonly string Key = new('c', 64);
     private static readonly DateTimeOffset Now = new(2026, 12, 17, 1, 2, 3, TimeSpan.Zero);
 
     [Fact]
@@ -30,23 +32,23 @@ public sealed class EvidenceRecordTests
 
     private static EvidenceRecord Make(
         EvidenceStream stream = EvidenceStream.Placement,
-        string recordKey = "ab12",
+        string? recordKey = null,
         string transition = "Assigned",
         Guid? activation = null,
         long sequence = 1,
         string? prevHash = null,
         DateTimeOffset? utc = null,
         IReadOnlyDictionary<string, string>? facts = null) =>
-        new(new EvidenceDraft(stream, recordKey, transition, Target, activation ?? Activation, sequence, utc ?? Now,
+        new(new EvidenceDraft(stream, recordKey ?? Key, transition, Target, activation ?? Activation, sequence, utc ?? Now,
             facts ?? new Dictionary<string, string>()), Attempt, prevHash ?? (sequence == 1 ? Zeroes : Chained));
 
     [Fact]
     public void Bind_UsesTheActualReceiptOnlyAtTheImmediatelyPrecedingLogicalPosition()
     {
-        const string KeyHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        var draft = new EvidenceDraft(EvidenceStream.Ledger, "616263", EvidenceTransitions.Dispatched,
+        string keyHash = Convert.ToHexStringLower(SHA256.HashData(Convert.FromHexString(Key)));
+        var draft = new EvidenceDraft(EvidenceStream.Ledger, Key, EvidenceTransitions.Dispatched,
             Target, Activation, 2, Now, new Dictionary<string, string>());
-        string path = $"attempts/{Attempt:D}/ledger/{KeyHash}/0000000001.json";
+        string path = $"attempts/{Attempt:D}/ledger/{keyHash}/0000000001.json";
         var adopted = new EvidenceReceipt(path, new string('b', 64));
         draft.Bind(Attempt, adopted).PrevHash.ShouldBe(adopted.ContentHash);
         draft.Bind(Guid.NewGuid(), adopted).PrevHash.ShouldBe(adopted.ContentHash);
@@ -56,7 +58,7 @@ public sealed class EvidenceRecordTests
         foreach (string wrong in new[]
         {
             path.Replace("ledger", "placement", StringComparison.Ordinal),
-            path.Replace(KeyHash, Chained, StringComparison.Ordinal),
+            path.Replace(keyHash, Chained, StringComparison.Ordinal),
             path.Replace("0000000001", "0000000002", StringComparison.Ordinal),
         })
         {
@@ -102,14 +104,15 @@ public sealed class EvidenceRecordTests
     [Fact]
     public void Constructor_RejectsNulls()
     {
-        Should.Throw<ArgumentNullException>(() => Make(recordKey: null!));
+        Should.Throw<ArgumentNullException>(() => new EvidenceDraft(
+            EvidenceStream.Placement, null!, "Assigned", Target, Activation, 1, Now, new Dictionary<string, string>()));
         Should.Throw<ArgumentNullException>(() => Make(transition: null!));
         Should.Throw<ArgumentNullException>(() => new EvidenceRecord(Make().Draft, Attempt, null!));
         Should.Throw<ArgumentNullException>(() => new EvidenceRecord(null!, Attempt, Zeroes));
         Should.Throw<ArgumentNullException>(() => new EvidenceDraft(
-            EvidenceStream.Placement, "ab", "Assigned", null!, Activation, 1, Now, new Dictionary<string, string>()));
+            EvidenceStream.Placement, Key, "Assigned", null!, Activation, 1, Now, new Dictionary<string, string>()));
         Should.Throw<ArgumentNullException>(() => new EvidenceDraft(
-            EvidenceStream.Placement, "ab", "Assigned", Target, Activation, 1, Now, null!));
+            EvidenceStream.Placement, Key, "Assigned", Target, Activation, 1, Now, null!));
     }
 
     [Theory]
@@ -120,7 +123,12 @@ public sealed class EvidenceRecordTests
     [InlineData("zz")]
     [InlineData("ab 1")]
     [InlineData("ab12\n")]
-    public void Constructor_RequiresANonEmptyLowercaseEvenLengthHexKey(string key)
+    [InlineData("ab12")]
+    [InlineData("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")]
+    [InlineData("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")]
+    [InlineData("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")]
+    [InlineData("zccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")]
+    public void Constructor_RequiresA64CharacterLowercaseHexKey(string key)
     {
         Should.Throw<ArgumentException>(() => Make(recordKey: key));
     }
@@ -234,7 +242,7 @@ public sealed class EvidenceRecordTests
     [Fact]
     public void ToString_RevealsNeitherTheKeyNorTheFacts()
     {
-        EvidenceRecord record = Make(recordKey: "deadbeef", facts: new Dictionary<string, string> { ["secretfact"] = "secretvalue" });
+        EvidenceRecord record = Make(recordKey: string.Concat(Enumerable.Repeat("deadbeef", 8)), facts: new Dictionary<string, string> { ["secretfact"] = "secretvalue" });
 
         string text = record.ToString();
 

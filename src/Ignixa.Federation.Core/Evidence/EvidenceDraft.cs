@@ -12,7 +12,7 @@ namespace Ignixa.Federation.Core.Evidence;
 /// URLs or free-form errors, and <see cref="ToString"/> reveals neither the key nor the facts.
 /// </remarks>
 /// <param name="Stream">The chain the record belongs to.</param>
-/// <param name="RecordKey">The stable federation-keyed digest of the framed identity, as nonempty even-length lowercase hex.</param>
+/// <param name="RecordKey">The stable keyed record identifier of the framed change, as exactly 64 lowercase hex characters.</param>
 /// <param name="Transition">A transition name known to <paramref name="Stream"/>; see <see cref="EvidenceTransitions"/>.</param>
 /// <param name="Target">The shard, generation and epoch the decision was made for.</param>
 /// <param name="ActivationId">
@@ -46,8 +46,13 @@ public sealed record EvidenceDraft(
     /// <summary>Gets the chain the record belongs to.</summary>
     public EvidenceStream Stream { get; } = Enum.IsDefined(Stream) ? Stream : throw new ArgumentOutOfRangeException(nameof(Stream));
 
-    /// <summary>Gets the hex digest that identifies the chain.</summary>
-    public string RecordKey { get; } = EvidenceGuard.EvenLowerHex(RecordKey, nameof(RecordKey));
+    /// <summary>Gets the keyed record identifier that names the chain.</summary>
+    /// <remarks>
+    /// Exactly 64 lowercase hex characters from <see cref="IPlacementKeyProtector.ProtectRecordKey"/>. The length check
+    /// does not prove provenance: providers derive the key from the frozen change, or verify it against one. The chain
+    /// and blob path use the SHA-256 of these bytes, which is acceptable only because the input is already keyed.
+    /// </remarks>
+    public string RecordKey { get; } = EvidenceGuard.Sha256Hex(RecordKey, nameof(RecordKey));
 
     /// <summary>Gets the transition name.</summary>
     public string Transition { get; } = KnownTransition(Stream, Transition);

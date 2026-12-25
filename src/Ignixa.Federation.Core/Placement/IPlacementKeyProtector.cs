@@ -1,0 +1,41 @@
+namespace Ignixa.Federation.Core.Placement;
+
+/// <summary>
+/// Derives the stable keyed identifiers from the one federation identity key. Key custody stays outside Core.
+/// </summary>
+/// <remarks>
+/// <para>
+/// There is exactly one identity key, shared by every host and every activation in the recovery lineage; it is not per
+/// activation, database, process or deployment. Each method is a separate purpose with its own versioned domain, so
+/// identifiers for different purposes never coincide. The same key and input always give the same identifier.
+/// </para>
+/// <para>
+/// A missing or unreadable key fails closed: an implementation never generates a key at startup, and callers never
+/// treat unreadable evidence as absent or skip old evidence. A key ID that does not match the configured lineage is a
+/// configuration fault (503, startup gate), not a rotation. Replacing the identity key is prohibited until a
+/// migration protocol exists (closure, fence, drain, verified index migration, reactivation); there are never two
+/// active lock namespaces. Wrapping keys and replay encryption keys may rotate independently.
+/// </para>
+/// <para>Implementations are thread-safe.</para>
+/// </remarks>
+public interface IPlacementKeyProtector
+{
+    /// <summary>Gets the identity-key lineage this protector computes under.</summary>
+    string KeyId { get; }
+
+    /// <summary>Computes the lock identifier for a canonical framed identity.</summary>
+    /// <param name="lockClass">The lock class, which is also bound into the digest.</param>
+    /// <param name="framedIdentity">The nonempty canonical framed identity.</param>
+    /// <returns>The keyed lock identifier.</returns>
+    PlacementLockKey ProtectLock(PlacementLockClass lockClass, ReadOnlySpan<byte> framedIdentity);
+
+    /// <summary>Computes the evidence record key for a canonical framed change identity.</summary>
+    /// <param name="framedChange">The nonempty canonical framed change identity.</param>
+    /// <returns>64 lowercase hex characters.</returns>
+    string ProtectRecordKey(ReadOnlySpan<byte> framedChange);
+
+    /// <summary>Computes the admission fingerprint for a canonical request encoding.</summary>
+    /// <param name="canonicalRequest">The nonempty canonical request bytes before substitutions.</param>
+    /// <returns>64 lowercase hex characters.</returns>
+    string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest);
+}

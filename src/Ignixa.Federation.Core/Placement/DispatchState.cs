@@ -11,9 +11,9 @@ public sealed class AdmissionBinding
     public AdmissionBinding(string ledgerKey, Guid admissionId, string fingerprint, Target target, IReadOnlyList<QualifiedIdentity> identities)
     {
         ArgumentNullException.ThrowIfNull(target);
-        LedgerKey = EvidenceGuard.EvenLowerHex(ledgerKey, nameof(ledgerKey));
+        LedgerKey = EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey));
         AdmissionId = EvidenceGuard.Nonempty(admissionId, nameof(admissionId));
-        Fingerprint = EvidenceGuard.EvenLowerHex(fingerprint, nameof(fingerprint));
+        Fingerprint = EvidenceGuard.Sha256Hex(fingerprint, nameof(fingerprint));
         Target = target;
         Identities = identities.ToFrozenSet();
         if (Identities.Count == 0 || Identities.Any(id => id is null || id.ShardAlias != target.ShardAlias))
@@ -22,13 +22,13 @@ public sealed class AdmissionBinding
         }
     }
 
-    /// <summary>Gets the scoped ledger digest L, never the raw caller key.</summary>
+    /// <summary>Gets the ledger key L: the <see cref="PlacementLockClass.Ledger"/> keyed digest, never the raw caller key.</summary>
     public string LedgerKey { get; }
 
     /// <summary>Gets the original sealed admission ID.</summary>
     public Guid AdmissionId { get; }
 
-    /// <summary>Gets the keyed fingerprint before substitutions.</summary>
+    /// <summary>Gets the keyed fingerprint before substitutions, from <see cref="IPlacementKeyProtector.ProtectFingerprint"/>.</summary>
     public string Fingerprint { get; }
 
     /// <summary>Gets the pinned target and epoch.</summary>
@@ -52,7 +52,7 @@ public sealed class ClaimAuthorization
     {
         Claim = claim ?? throw new ArgumentNullException(nameof(claim));
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
-        Fingerprint = EvidenceGuard.EvenLowerHex(fingerprint, nameof(fingerprint));
+        Fingerprint = EvidenceGuard.Sha256Hex(fingerprint, nameof(fingerprint));
         Permit = new PermitSecret(scope);
     }
 

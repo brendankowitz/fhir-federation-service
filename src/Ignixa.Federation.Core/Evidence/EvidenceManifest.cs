@@ -1,3 +1,8 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+using Ignixa.Federation.Core.Placement;
+
 namespace Ignixa.Federation.Core.Evidence;
 
 /// <summary>A change and the actual predecessor receipt (absent only at genesis). The hashes bind the replay facts.</summary>
@@ -84,7 +89,7 @@ public sealed class EvidenceManifest
     /// <summary>Gets the writing activation.</summary>
     public Guid ActivationId { get; }
 
-    /// <summary>Gets the digest of the ordered logical positions and transitions.</summary>
+    /// <summary>Gets the unit binding: the digest of the ordered logical membership; see <see cref="ComputeUnitBinding"/>.</summary>
     public string UnitBinding { get; }
 
     /// <summary>Gets every change, including ledger-only changes, in dependency order.</summary>
@@ -95,4 +100,42 @@ public sealed class EvidenceManifest
 
     /// <summary>Gets the exact prior manifests this unit relies on.</summary>
     public IReadOnlyList<ManifestReceipt> Dependencies { get; }
+
+    /// <summary>
+    /// Computes the unit binding that every record of a frozen unit carries: SHA-256 over the length-prefixed domain
+    /// <c>Ignixa.Federation/unitBinding/v1</c> followed, for each change in order, by its stream name, keyed record key
+    /// bytes, big-endian sequence and transition.
+    /// </summary>
+    /// <remarks>
+    /// Only the logical membership participates; the activation, time and facts do not. The inputs are already keyed
+    /// record identifiers, so the binding reveals no guessable identifier.
+    /// </remarks>
+    /// <param name="changes">The nonempty frozen changes in dependency order.</param>
+    /// <returns>64 lowercase hex characters.</returns>
+    public static string ComputeUnitBinding(IReadOnlyList<EvidenceDraft> changes)
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        if (changes.Count == 0)
+        {
+            throw new ArgumentException("An unchanged unit has no binding.", nameof(changes));
+        }
+
+        var fields = new List<byte[]>(1 + (4 * changes.Count)) { "Ignixa.Federation/unitBinding/v1"u8.ToArray() };
+        foreach (EvidenceDraft change in changes)
+        {
+            if (change is null)
+            {
+                throw new ArgumentException("Changes must not contain null.", nameof(changes));
+            }
+
+            byte[] sequence = new byte[sizeof(long)];
+            BinaryPrimitives.WriteInt64BigEndian(sequence, change.Sequence);
+            fields.Add(change.Stream == EvidenceStream.Placement ? "placement"u8.ToArray() : "ledger"u8.ToArray());
+            fields.Add(Convert.FromHexString(change.RecordKey));
+            fields.Add(sequence);
+            fields.Add(Encoding.UTF8.GetBytes(change.Transition));
+        }
+
+        return Convert.ToHexStringLower(SHA256.HashData(PlacementFraming.Frame([.. fields])));
+    }
 }
