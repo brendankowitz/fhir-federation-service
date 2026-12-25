@@ -14,8 +14,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// or missing value fails closed with <see cref="PlacementUnavailableException"/> and yields no unit. Every call that
 /// receives the unit borrows the same connection and transaction and never commits or disposes it. Reads inside the
 /// unit see its own provisional changes. Follow F → K → C as specified by <see cref="IPlacementCatalog"/>:
-/// latest committed after canonical affected-key locks, restart stale snapshots, end the whole transaction
-/// before settlement or widening. Bound Blob I/O and abort SQL on timeout. No Blob I/O under counter lock C.
+/// latest committed after the declared <see cref="Locks"/>, restart stale snapshots, and end the whole transaction
+/// before settlement or widening, as <see cref="PlacementUnitRunner"/> does. Bound Blob I/O and abort SQL on timeout.
+/// No Blob I/O under counter lock C.
 /// </para>
 /// <para>
 /// Everything derived inside the unit is private to it until <see cref="CommitAsync"/> succeeds: mutation results,
@@ -59,6 +60,14 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// It is the <see cref="EvidenceDraft.ActivationId"/> of each draft passed to <see cref="CommitAsync"/>.
     /// </remarks>
     Guid ActivationId { get; }
+
+    /// <summary>Gets the complete declared lock set K this unit holds for its whole transaction.</summary>
+    /// <remarks>
+    /// Every lock-requiring operation must be covered by it; otherwise the unit is doomed and the operation throws
+    /// <see cref="PlacementLockWideningRequiredException"/> with this set united with the discovered keys. On
+    /// commit it becomes the manifest's affected keys and the pending-seal obligation, unchanged.
+    /// </remarks>
+    PlacementLockSet Locks { get; }
 
     /// <summary>
     /// Freezes, validates and binds <paramref name="evidence"/>, commits once and settles its seal.
@@ -190,8 +199,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </para>
     /// <para>
     /// <b>Receipts.</b> Append the complete manifest after all members. Persist the attempt, exact manifest
-    /// receipt, member receipts, canonical heads and a pending-seal obligation indexed by every affected key in
-    /// this same transaction. Neither members nor manifest carry final watermarks. Persist the contiguous range
+    /// receipt, member receipts, canonical heads and a pending-seal obligation that persists the complete frozen
+    /// <see cref="Locks"/> and is indexed by every key in it, in this same transaction. Neither members nor manifest carry final watermarks. Persist the contiguous range
     /// and ordered catalog member map just before COMMIT. After confirmed commit release transaction locks and
     /// settle as in <see cref="IEvidenceRecovery.SettleAsync"/>. A seal or cleanup failure leaves recoverable
     /// committed work, not rollback. Unsealed bytes alone prove neither commit nor authorization. Even a durable

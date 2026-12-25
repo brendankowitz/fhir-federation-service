@@ -60,14 +60,18 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="IPlacementUnitOfWork.ActivationId"/>.
 /// </para>
 /// <para>
-/// <b>F → K → C.</b> Under F take transaction-owned exclusive mutation locks K on the full affected set,
-/// including absent keys: ledger, placement, exact identities, evidence heads, then ordinal framed bytes
-/// within class. Existing immutable assignment lookups need no exclusive lock. Require consistent committed
-/// reads plus own changes. Read attempts, pending membership and preconditions latest-committed after lock
-/// acquisition; restart stale snapshots. On a new dependency release every lock before discovering or
-/// restarting with a wider set. On pending membership end the entire transaction, independently settle the
-/// whole predecessor under fresh F and all its K, then restart and revalidate before use or publication.
-/// Never widen or recursively settle under held locks. Disjoint work proceeds.
+/// <b>F → K → C.</b> Under F take transaction-owned exclusive mutation locks K on the full declared
+/// <see cref="PlacementLockSet"/>, including absent keys: ledger, placement, exact identities, evidence heads, then
+/// ordinal <see cref="PlacementLockKey.Keyed"/> within class. An empty set cannot authorize mutation. Existing
+/// immutable assignment lookups need no exclusive lock. <see cref="BeginAsync"/> returns only once F is held, the
+/// activation and database are verified and all of K is held. Require consistent committed reads plus own
+/// changes. Read attempts, pending membership and preconditions latest-committed after lock acquisition; restart
+/// stale snapshots. Before every operation that needs a lock, the provider verifies that
+/// <see cref="IPlacementUnitOfWork.Locks"/> covers it. An undeclared dependency dooms the whole unit before any write
+/// under the missing key and throws <see cref="PlacementLockWideningRequiredException"/>; discovery reads under
+/// <c>READCOMMITTEDLOCK</c> take only statement-duration row locks, never a K application lock. Restart,
+/// including on pending membership, follows <see cref="PlacementUnitRunner"/>: never widen or recursively settle
+/// under held locks. Disjoint work proceeds.
 /// </para>
 /// <para>
 /// <b>Cross-key barrier.</b> The ledger, not <see cref="IdentityRecord"/>, persists the immutable
@@ -113,17 +117,24 @@ namespace Ignixa.Federation.Core.Placement;
 public interface IPlacementCatalog
 {
     /// <summary>Opens a unit of work for a sequence of calls that must commit together.</summary>
+    /// <param name="locks">
+    /// The complete declared mutation lock set K, including absent keys and every transaction entry. Run units
+    /// through <see cref="PlacementUnitRunner"/>, which restarts with a wider set when the body discovers more.
+    /// </param>
     /// <param name="cancellationToken">Cancels opening the unit.</param>
     /// <returns>
-    /// An open unit whose transaction already holds shared F through transaction end and has verified the bound
-    /// activation and database under it. Disposing it rolls back only while it is known not to have committed; see
-    /// <see cref="IPlacementUnitOfWork"/>.
+    /// An open unit whose transaction already holds shared F through transaction end, has verified the bound
+    /// activation and database under it, and holds every lock in <paramref name="locks"/> in canonical order, so
+    /// <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. Disposing it rolls back only while it
+    /// is known not to have committed; see <see cref="IPlacementUnitOfWork"/>.
     /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="locks"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
-    /// The persisted activation or database does not match the bound expectation, or is missing. The transaction is
+    /// The persisted activation or database does not match the bound expectation, or is missing, or
+    /// <paramref name="locks"/> comes from an identity-key lineage other than the configured one. The transaction is
     /// rolled back and no unit is returned.
     /// </exception>
-    Task<IPlacementUnitOfWork> BeginAsync(CancellationToken cancellationToken = default);
+    Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default);
 
     /// <summary>Reads the row for one exact identity, for example to resolve a dependency before a routed read.</summary>
     /// <param name="identity">The exact identity.</param>
