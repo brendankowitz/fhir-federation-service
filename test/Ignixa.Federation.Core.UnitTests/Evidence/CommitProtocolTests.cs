@@ -33,7 +33,7 @@ public sealed class CommitProtocolTests
     public void Recovery_CannotReturnACapability()
     {
         Type recovery = typeof(IEvidenceRecovery);
-        recovery.GetMethod(nameof(IEvidenceRecovery.SettleAsync))!.ReturnType.ShouldBe(typeof(Task));
+        recovery.GetMethod(nameof(IEvidenceRecovery.SettleAsync))!.ReturnType.ShouldBe(typeof(Task<AttemptOutcome>));
         recovery.GetMethod(nameof(IEvidenceRecovery.ReconcileAsync))!.ReturnType.ShouldBe(typeof(Task));
     }
 

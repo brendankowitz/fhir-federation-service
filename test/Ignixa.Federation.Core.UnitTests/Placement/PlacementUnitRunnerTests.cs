@@ -1,3 +1,4 @@
+using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 using Shouldly;
@@ -13,7 +14,7 @@ public sealed class PlacementUnitRunnerTests
     private static readonly Guid Predecessor = Guid.NewGuid();
 
     // Settlement must not happen in tests that never ask for it; the runner maps this failure to 503.
-    private static readonly Func<Guid, CancellationToken, Task> NoSettle = (_, _) => throw new InvalidOperationException("Unexpected settlement.");
+    private static readonly Func<Guid, CancellationToken, Task<AttemptOutcome>> NoSettle = (_, _) => throw new InvalidOperationException("Unexpected settlement.");
 
     [Fact]
     public async Task Run_ReturnsTheBodyResultFromOneUnitWhenNothingIsDiscovered()
@@ -195,7 +196,7 @@ public sealed class PlacementUnitRunnerTests
             catalog.Units.ShouldAllBe(u => u.Disposed);
             token.ShouldBe(TestContext.Current.CancellationToken);
             settled.Add(attempt);
-            return Task.CompletedTask;
+            return Task.FromResult(AttemptOutcome.CommittedSealed);
         }, TestContext.Current.CancellationToken);
 
         result.ShouldBe("done");
@@ -213,7 +214,7 @@ public sealed class PlacementUnitRunnerTests
 
         PlacementUnavailableException error = await Should.ThrowAsync<PlacementUnavailableException>(() =>
             PlacementUnitRunner.RunAsync<int>(catalog, Initial, (_, _) => throw new PlacementSettlementRequiredException(Predecessor),
-                (_, _) => { settled++; return Task.CompletedTask; }, TestContext.Current.CancellationToken));
+                (_, _) => { settled++; return Task.FromResult(AttemptOutcome.ProvenRolledBack); }, TestContext.Current.CancellationToken));
 
         settled.ShouldBe(PlacementUnitRunner.MaxRestarts);
         catalog.Begun.Count.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
@@ -236,7 +237,7 @@ public sealed class PlacementUnitRunnerTests
                 return calls % 2 == 1
                     ? throw new PlacementSettlementRequiredException(Predecessor)
                     : throw new PlacementLockWideningRequiredException(unit.Locks, [PlacementKeyProtectorTests.Parse(PlacementLockClass.Identity, (char)('a' + calls))]);
-            }, (_, _) => { settled++; return Task.CompletedTask; }, TestContext.Current.CancellationToken));
+            }, (_, _) => { settled++; return Task.FromResult(AttemptOutcome.ProvenRolledBack); }, TestContext.Current.CancellationToken));
 
         calls.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
         settled.ShouldBe(2);
@@ -272,9 +273,66 @@ public sealed class PlacementUnitRunnerTests
                 {
                     await cancelled.CancelAsync();
                     token.ThrowIfCancellationRequested();
+                    return AttemptOutcome.CommittedSealed;
                 }, cancelled.Token));
 
         catalog.Begun.ShouldBe([Initial]);
+    }
+
+    [Fact]
+    public async Task Run_NeverSettlesWhenCancelledBeforeSettlement()
+    {
+        var catalog = new FakeCatalog();
+        using var cancelled = new CancellationTokenSource();
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            PlacementUnitRunner.RunAsync<int>(catalog, Initial, async (_, _) =>
+            {
+                await cancelled.CancelAsync();
+                throw new PlacementSettlementRequiredException(Predecessor);
+            }, NoSettleAsserting, cancelled.Token));
+
+        catalog.Begun.ShouldBe([Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    [Theory]
+    [InlineData(AttemptOutcome.CommittedSealed)]
+    [InlineData(AttemptOutcome.ProvenRolledBack)]
+    public async Task Run_RestartsOnlyAfterASettledPredecessor(AttemptOutcome outcome)
+    {
+        var catalog = new FakeCatalog();
+        int calls = 0;
+
+        string result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1 ? throw new PlacementSettlementRequiredException(Predecessor) : FinishAsync(unit, "done", token);
+        }, (_, _) => Task.FromResult(outcome), TestContext.Current.CancellationToken);
+
+        result.ShouldBe("done");
+        catalog.Begun.ShouldBe([Initial, Initial]);
+    }
+
+    [Theory]
+    [InlineData(AttemptOutcome.Uncertain)]
+    [InlineData(AttemptOutcome.CommittedPending)]
+    [InlineData(AttemptOutcome.ExcludedAfterFence)]
+    [InlineData((AttemptOutcome)(-1))]
+    [InlineData((AttemptOutcome)99)]
+    public async Task Run_MapsAnUnsettledOrUndefinedSettlementOutcomeToPayloadFreeUnavailableAtOnce(AttemptOutcome outcome)
+    {
+        var catalog = new FakeCatalog();
+        int settled = 0;
+
+        PlacementUnavailableException error = await Should.ThrowAsync<PlacementUnavailableException>(() =>
+            PlacementUnitRunner.RunAsync<int>(catalog, Initial, (_, _) => throw new PlacementSettlementRequiredException(Predecessor),
+                (_, _) => { settled++; return Task.FromResult(outcome); }, TestContext.Current.CancellationToken));
+
+        settled.ShouldBe(1);
+        catalog.Begun.ShouldBe([Initial]);
+        error.InnerException.ShouldBeNull();
+        error.Message.ShouldNotContain(outcome.ToString());
     }
 
     [Fact]
@@ -409,10 +467,10 @@ public sealed class PlacementUnitRunnerTests
     }
 
     // Fails the test directly instead of letting the runner turn the failure into a 503.
-    private static readonly Func<Guid, CancellationToken, Task> NoSettleAsserting = (_, _) =>
+    private static readonly Func<Guid, CancellationToken, Task<AttemptOutcome>> NoSettleAsserting = (_, _) =>
     {
         Assert.Fail("Settlement must not be attempted.");
-        return Task.CompletedTask;
+        return Task.FromResult(AttemptOutcome.Uncertain);
     };
 
     private sealed class FakeCatalog : IPlacementCatalog

@@ -31,7 +31,17 @@ public interface IEvidenceRecovery
     /// <c>docs/vnext/write-placement.md</c>.
     /// </para>
     /// </remarks>
-    Task SettleAsync(Guid attemptId, CancellationToken cancellationToken = default);
+    /// <param name="attemptId">The attempt to settle.</param>
+    /// <param name="cancellationToken">Cancels settlement; SQL work aborts and the outcome stays unknown.</param>
+    /// <returns>
+    /// The attempt's disposition after settlement, classified by <see cref="AttemptSettlement.Classify"/>:
+    /// <see cref="AttemptOutcome.CommittedSealed"/> once the original seal is finished and pending is cleared, or
+    /// <see cref="AttemptOutcome.ProvenRolledBack"/> on proven absence. Any other value, including
+    /// <see cref="AttemptOutcome.Uncertain"/> and a <see cref="AttemptOutcome.CommittedPending"/> whose seal could not be
+    /// finished, leaves the attempt's conflicts blocked; <see cref="PlacementUnitRunner"/> then answers with the
+    /// payload-free 503 at once, as it does when this method throws. The outcome is never a send permit.
+    /// </returns>
+    Task<AttemptOutcome> SettleAsync(Guid attemptId, CancellationToken cancellationToken = default);
 
     /// <summary>Reconciles a closed, isolated destination under exclusive F before one-time administrative activation.</summary>
     /// <remarks>

@@ -18,7 +18,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// write, the runner disposes the unit first, releasing every lock, then calls the injected settle delegate (the
 /// <see cref="Evidence.IEvidenceRecovery.SettleAsync"/> path) for the predecessor attempt. Settlement takes the
 /// predecessor's complete manifest K in its own transaction, so the restart declares this unit's own lock set, never
-/// the predecessor's keys. A settle call that fails or cannot determine the outcome throws the payload-free
+/// the predecessor's keys. The runner checks cancellation before settling. It restarts only when settlement reports
+/// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> or <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>;
+/// any other outcome, an undefined value included, and a settle call that throws, end at once with the payload-free
 /// <see cref="PlacementUnavailableException"/>; cancellation propagates. Settlement never returns, reissues or uses a
 /// send permit.
 /// </para>
@@ -65,7 +67,9 @@ public static class PlacementUnitRunner
     /// <param name="body">The unit body; it receives the open unit and <paramref name="cancellationToken"/>.</param>
     /// <param name="settle">
     /// Settles a predecessor attempt in its own transaction, normally <see cref="Evidence.IEvidenceRecovery.SettleAsync"/>.
-    /// It is called only while this runner holds no unit, and throws when settlement fails or stays uncertain.
+    /// It is called only while this runner holds no unit and returns the attempt's settled disposition; only
+    /// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> and <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>
+    /// let the runner restart.
     /// </param>
     /// <param name="cancellationToken">
     /// Cancels before each attempt, and is passed to the catalog, the body and <paramref name="settle"/>.
@@ -74,7 +78,8 @@ public static class PlacementUnitRunner
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
     /// The body still required widening or settlement after <see cref="MaxRestarts"/> restarts, required either after
-    /// <see cref="IPlacementUnitOfWork.CommitStarted"/>, or settlement failed or stayed uncertain.
+    /// <see cref="IPlacementUnitOfWork.CommitStarted"/>, or settlement threw or reported any outcome other than
+    /// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> or <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>.
     /// </exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     /// <exception cref="InvalidOperationException">
@@ -84,7 +89,7 @@ public static class PlacementUnitRunner
         IPlacementCatalog catalog,
         PlacementLockSet initial,
         Func<IPlacementUnitOfWork, CancellationToken, Task<T>> body,
-        Func<Guid, CancellationToken, Task> settle,
+        Func<Guid, CancellationToken, Task<Evidence.AttemptOutcome>> settle,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
@@ -127,6 +132,7 @@ public static class PlacementUnitRunner
             // held here; a disposal failure, either request included, propagated above like any other failure.
             if (predecessor is Guid attempt)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 await SettleAsync(settle, attempt, cancellationToken).ConfigureAwait(false);
             }
 
@@ -148,13 +154,22 @@ public static class PlacementUnitRunner
         "Design",
         "CA1031:Do not catch general exception types",
         Justification = "Any settlement failure is uncertain and maps to the payload-free 503; its detail must not leak.")]
-    private static async Task SettleAsync(Func<Guid, CancellationToken, Task> settle, Guid attempt, CancellationToken cancellationToken)
+    private static async Task SettleAsync(
+        Func<Guid, CancellationToken, Task<Evidence.AttemptOutcome>> settle, Guid attempt, CancellationToken cancellationToken)
     {
+        Evidence.AttemptOutcome outcome;
         try
         {
-            await settle(attempt, cancellationToken).ConfigureAwait(false);
+            outcome = await settle(attempt, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        // Only a sealed commit or a proven rollback settles the predecessor; pending, excluded, uncertain and any
+        // undefined value leave its conflicts blocked, so the request ends now rather than spending the budget.
+        if (outcome is not (Evidence.AttemptOutcome.CommittedSealed or Evidence.AttemptOutcome.ProvenRolledBack))
         {
             throw new PlacementUnavailableException();
         }
