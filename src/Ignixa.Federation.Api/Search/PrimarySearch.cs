@@ -339,13 +339,14 @@ internal sealed class PrimarySearch
         }
 
         if (access.FailureStatusCode is not null
-            || CallerIdentity.Read(_settings.Issuer, authentication.Principal!.Identities.Single()) is not { Binding: { } binding } caller
+            || CallerIdentity.Read(_settings.Issuer, authentication.Principal!.Identities.Single()) is not { } caller
             || !access.CanRead(type))
         {
             return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not search this resource type.");
         }
 
-        if (_admission.Admit(http, caller) is { } throttled)
+        ContinuationBinding binding = caller.Binding;
+        if (_admission.Admit(http, caller.PrincipalKey) is { } throttled)
         {
             return throttled;
         }

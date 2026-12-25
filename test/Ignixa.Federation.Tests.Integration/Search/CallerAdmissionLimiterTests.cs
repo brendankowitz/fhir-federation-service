@@ -1,6 +1,5 @@
 using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Core.Configuration;
-using Ignixa.Federation.Tests.Integration.Continuations;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.Extensions.Primitives;
@@ -14,7 +13,7 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// </summary>
 public sealed class CallerAdmissionLimiterTests
 {
-    private readonly SettableClock _clock = new(new DateTimeOffset(2026, 12, 26, 0, 0, 0, TimeSpan.Zero));
+    private readonly LimiterClock _clock = new();
     private readonly List<IDisposable> _held = [];
 
     [Fact]
@@ -22,8 +21,8 @@ public sealed class CallerAdmissionLimiterTests
     {
         CallerAdmission admission = Create(requestsPerMinute: 601, burst: 1);
         int admitted = 0;
-        DateTimeOffset end = _clock.Now.AddSeconds(60);
-        while (_clock.Now <= end)
+        TimeSpan end = TimeSpan.FromSeconds(60);
+        while (_clock.Elapsed <= end)
         {
             if (Admit(admission, "steady") is null)
             {
@@ -31,7 +30,7 @@ public sealed class CallerAdmissionLimiterTests
                 ReleaseAll();
             }
 
-            _clock.Now = _clock.Now.AddMilliseconds(1);
+            _clock.Advance(TimeSpan.FromMilliseconds(1));
         }
 
         // One from the full bucket, then 601 a minute: rounding a tick's 1.0017 tokens up to 2 would admit about 1,200.
@@ -53,14 +52,14 @@ public sealed class CallerAdmissionLimiterTests
         int seconds = int.Parse(headers["Retry-After"].ToString(), System.Globalization.CultureInfo.InvariantCulture);
         seconds.ShouldBe(perMinute == 1 ? 60 : 1);
 
-        _clock.Now = _clock.Now.AddSeconds(seconds).AddMilliseconds(-1);
+        _clock.Advance(TimeSpan.FromSeconds(seconds) - TimeSpan.FromMilliseconds(1));
         if (perMinute == 1)
         {
             // At one a minute, a millisecond early is still too early: nothing is rounded up.
             Status(Admit(admission, "patient").ShouldNotBeNull()).ShouldBe(StatusCodes.Status429TooManyRequests);
         }
 
-        _clock.Now = _clock.Now.AddMilliseconds(1);
+        _clock.Advance(TimeSpan.FromMilliseconds(1));
         Admit(admission, "patient").ShouldBeNull();
     }
 
@@ -99,7 +98,7 @@ public sealed class CallerAdmissionLimiterTests
 
         Should.Throw<InvalidOperationException>(() => admission.Admit("headers", new ThrowingHeaders(), _held.Add));
 
-        _clock.Now = _clock.Now.AddSeconds(1);
+        _clock.Advance(TimeSpan.FromSeconds(1));
         Admit(admission, "headers").ShouldBeNull();
     }
 
@@ -119,9 +118,93 @@ public sealed class CallerAdmissionLimiterTests
         admission.TrackedPrincipals.ShouldBe(2);
 
         // Once b's bucket is full again it is indistinguishable from a principal never seen, and may be forgotten.
-        _clock.Now = _clock.Now.AddSeconds(2);
+        _clock.Advance(TimeSpan.FromSeconds(2));
         Admit(admission, "c").ShouldBeNull();
         admission.TrackedPrincipals.ShouldBe(2);
+    }
+
+    [Fact]
+    public void ATimestampBehindTheRefillMark_AccruesNothing_AndReturningToTheMarkGrantsNoSecondRefill()
+    {
+        CallerAdmission admission = Create(requestsPerMinute: 60, burst: 2);
+        Admit(admission, "mark").ShouldBeNull();
+        Admit(admission, "mark").ShouldBeNull();
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        Admit(admission, "mark").ShouldBeNull();
+        ReleaseAll();
+
+        _clock.Advance(TimeSpan.FromSeconds(-1));
+        Status(Admit(admission, "mark").ShouldNotBeNull()).ShouldBe(StatusCodes.Status429TooManyRequests);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        Status(Admit(admission, "mark").ShouldNotBeNull()).ShouldBe(StatusCodes.Status429TooManyRequests);
+
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        Admit(admission, "mark").ShouldBeNull();
+    }
+
+    [Fact]
+    public void AWallClockStep_GrantsAndWithholdsNothing()
+    {
+        CallerAdmission admission = Create(requestsPerMinute: 60, burst: 1);
+        Admit(admission, "wall").ShouldBeNull();
+        ReleaseAll();
+
+        _clock.Wall += TimeSpan.FromHours(1);
+        Status(Admit(admission, "wall").ShouldNotBeNull()).ShouldBe(StatusCodes.Status429TooManyRequests);
+
+        _clock.Wall -= TimeSpan.FromHours(2);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        Admit(admission, "wall").ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(16)]
+    [InlineData(4000)]
+    public void AtCapacity_ARefusalInspectsABoundedNumberOfCandidates_HoweverLargeTheTable(int tableSize)
+    {
+        CallerAdmission admission = Create(total: 100_000, requestsPerMinute: 60, burst: 2, maxPrincipals: tableSize);
+        for (int i = 0; i < tableSize; i++)
+        {
+            Admit(admission, $"p{i}").ShouldBeNull();
+        }
+
+        // Every principal goes idle with a depleted bucket, then is admitted again: the queue holds one stale candidate
+        // per principal, and every principal is active.
+        ReleaseAll();
+        for (int i = 0; i < tableSize; i++)
+        {
+            Admit(admission, $"p{i}").ShouldBeNull();
+        }
+
+        for (int refusal = 0; refusal < 20; refusal++)
+        {
+            long before = admission.EvictionInspections;
+            Status(Admit(admission, $"new{refusal}").ShouldNotBeNull()).ShouldBe(StatusCodes.Status503ServiceUnavailable);
+            (admission.EvictionInspections - before).ShouldBeLessThanOrEqualTo(CallerAdmission.MaxEvictionInspections);
+        }
+
+        // Idle but depleted principals are still never forgotten, and the earliest one bounds the search.
+        ReleaseAll();
+        long idleBefore = admission.EvictionInspections;
+        Status(Admit(admission, "late").ShouldNotBeNull()).ShouldBe(StatusCodes.Status503ServiceUnavailable);
+        (admission.EvictionInspections - idleBefore).ShouldBeLessThanOrEqualTo(CallerAdmission.MaxEvictionInspections);
+        admission.TrackedPrincipals.ShouldBe(tableSize);
+    }
+
+    // A nanosecond clock, as on Linux: the instant a bucket is due full, its principal must be evictable.
+    [Fact]
+    public void OnANanosecondClock_APrincipalDueFullIsForgotten_AtExactlyItsDueTime()
+    {
+        _clock.Frequency = 1_000_000_000;
+        CallerAdmission admission = Create(requestsPerMinute: 7, burst: 1, maxPrincipals: 1);
+        Admit(admission, "due").ShouldBeNull();
+        ReleaseAll();
+
+        // One token at 7 a minute is 8,571,428,571.4 ns away, so due at the next whole nanosecond. Measured in 100 ns ticks
+        // that instant reads as 85 ns short, a shortfall above the tolerance; it must still count as full.
+        _clock.AdvanceRaw(8_571_428_572);
+        Admit(admission, "next").ShouldBeNull();
+        admission.TrackedPrincipals.ShouldBe(1);
     }
 
     private static int Status(IResult result) => ((IStatusCodeHttpResult)result).StatusCode ?? 0;
@@ -185,5 +268,40 @@ public sealed class CallerAdmissionLimiterTests
         public bool TryGetValue(string key, out StringValues value) => _inner.TryGetValue(key, out value);
 
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class LimiterClock : TimeProvider
+    {
+        public DateTimeOffset Wall { get; set; } = new(2026, 12, 26, 0, 0, 0, TimeSpan.Zero);
+
+        public TimeSpan Elapsed { get; private set; }
+
+        private long _raw = TimeSpan.TicksPerDay;
+        private long _frequency = TimeSpan.TicksPerSecond;
+
+        // Set before the first timestamp is read; the raw count restarts at one day in the new units.
+        public long Frequency
+        {
+            get => _frequency;
+            set
+            {
+                _frequency = value;
+                _raw = 86_400 * value;
+            }
+        }
+
+        public override long TimestampFrequency => _frequency;
+
+        public override long GetTimestamp() => _raw;
+
+        public override DateTimeOffset GetUtcNow() => Wall;
+
+        public void Advance(TimeSpan by)
+        {
+            Elapsed += by;
+            _raw += (long)Math.Round(by.TotalSeconds * _frequency);
+        }
+
+        public void AdvanceRaw(long units) => _raw += units;
     }
 }

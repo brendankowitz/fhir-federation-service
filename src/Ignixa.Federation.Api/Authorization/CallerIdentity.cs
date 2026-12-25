@@ -6,50 +6,77 @@ using Ignixa.Federation.Api.Continuations;
 namespace Ignixa.Federation.Api.Authorization;
 
 /// <summary>
-/// The one reading of an authenticated caller's identity claims (design spec §7.4, §10.4), shared by continuation binding
-/// and caller admission so that they cannot accept different callers.
+/// The readings of an authenticated caller's identity claims (design spec §7.4, §10.4). Caller admission and continuation
+/// binding derive their principal from the one <see cref="ReadPrincipalKey"/>, so they cannot key the same caller apart.
 /// </summary>
 /// <remarks>
 /// <para>
-/// A caller is identified only when its token carries exactly one non-blank <c>sub</c>; at most one <c>oid</c>, which is
-/// non-blank when present; and every supplied client-identifier form (<c>client_id</c>, <c>azp</c>, <c>appid</c>) at most
-/// once and all agreeing, with well-formed text throughout. Claim names are matched ordinally against the raw claim types
-/// (inbound claim mapping is off), so an <c>OID</c> or <c>Roles</c> claim is not the <c>oid</c> or a role. Anything else (a
-/// duplicate or empty <c>oid</c>, a missing or duplicate <c>sub</c>, disagreeing client identifiers, ill-formed text)
-/// identifies no one, and the caller is refused.
+/// <b>Admission key</b> (every search and read): the pinned issuer and exactly one non-blank <c>oid</c>, or, when the token
+/// carries no <c>oid</c>, exactly one non-blank <c>sub</c>. Roles and client identifiers are not read. A repeated or blank
+/// <c>oid</c>, or no <c>oid</c> and no single usable <c>sub</c>, identifies no principal.
 /// </para>
 /// <para>
-/// A continuation additionally binds an <c>oid</c> or, without one, a client identifier (§7.4). A caller with neither is
-/// identified, so it may read, but has no <see cref="Binding"/>, so it may not search: that is the v1 behaviour of both.
+/// <b>Search binding</b> (search and continuation, unchanged from v1): additionally exactly one non-blank <c>sub</c>; every
+/// supplied client-identifier form (<c>client_id</c>, <c>azp</c>, <c>appid</c>) at most once and all agreeing; and, without an
+/// <c>oid</c>, a client identifier. Claim names are matched ordinally against the raw claim types (inbound claim mapping is
+/// off), so an <c>OID</c> or <c>Roles</c> claim is not the <c>oid</c> or a role. No identifier is rendered by
+/// <see cref="object.ToString"/>.
 /// </para>
-/// <para>No identifier is rendered by <see cref="object.ToString"/>.</para>
 /// </remarks>
 internal sealed class CallerIdentity
 {
     private static readonly string[] ClientIdClaims = ["client_id", "azp", "appid"];
 
-    private CallerIdentity(ContinuationBinding? binding, string principalKey)
+    private CallerIdentity(ContinuationBinding binding, string principalKey)
     {
         Binding = binding;
         PrincipalKey = principalKey;
     }
 
-    /// <summary>
-    /// Gets the continuation binding: issuer, subject, object id (or client id) and roles; <see langword="null"/> when the
-    /// caller has neither an object id nor a client id, which a search refuses.
-    /// </summary>
-    public ContinuationBinding? Binding { get; }
+    /// <summary>Gets the continuation binding: issuer, subject, object id (or client id) and roles.</summary>
+    public ContinuationBinding Binding { get; }
 
-    /// <summary>
-    /// Gets the caller-admission key: a digest of the issuer and the <c>oid</c>, or the <c>sub</c> when there is no
-    /// <c>oid</c>. Roles and client identifiers are not part of it, so changing them never widens a budget.
-    /// </summary>
+    /// <summary>Gets the caller-admission key (see <see cref="ReadPrincipalKey"/>).</summary>
     public string PrincipalKey { get; }
 
-    /// <summary>Reads the caller from an authenticated identity whose token was validated against <paramref name="issuer"/>.</summary>
+    /// <summary>
+    /// Reads the caller-admission key: a SHA-256 digest of the issuer and the single non-blank <c>oid</c>, or of the single
+    /// non-blank <c>sub</c> when there is no <c>oid</c>.
+    /// </summary>
     /// <param name="issuer">The pinned issuer the token was validated against.</param>
     /// <param name="identity">The authenticated identity.</param>
-    /// <returns>The caller, or <see langword="null"/> when the claims identify no one.</returns>
+    /// <returns>The key, or <see langword="null"/> when the claims identify no principal.</returns>
+    public static string? ReadPrincipalKey(string issuer, ClaimsIdentity identity)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        if (!TrySingle(identity, "oid", out string? objectId))
+        {
+            return null;
+        }
+
+        string? principal = objectId is not null
+            ? string.IsNullOrWhiteSpace(objectId) ? null : "oid:" + objectId
+            : TrySingle(identity, "sub", out string? subject) && !string.IsNullOrWhiteSpace(subject) ? "sub:" + subject : null;
+        if (principal is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            byte[] material = StrictUtf8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{issuer.Length}:{issuer}|{principal}"), nameof(identity));
+            return Convert.ToHexString(SHA256.HashData(material));
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Reads a searching caller: its continuation binding and its admission key.</summary>
+    /// <param name="issuer">The pinned issuer the token was validated against.</param>
+    /// <param name="identity">The authenticated identity.</param>
+    /// <returns>The caller, or <see langword="null"/> when the claims do not support a continuation binding.</returns>
     public static CallerIdentity? Read(string issuer, ClaimsIdentity identity)
     {
         ArgumentNullException.ThrowIfNull(identity);
@@ -60,32 +87,20 @@ internal sealed class CallerIdentity
             return null;
         }
 
-        ContinuationBinding? binding = null;
-        byte[] material;
+        ContinuationBinding binding;
         try
         {
-            // A blank oid is malformed, not absent; the key's text must be well formed, as the binding's is.
-            if (string.IsNullOrWhiteSpace(subject) || (objectId is not null && string.IsNullOrWhiteSpace(objectId)))
-            {
-                return null;
-            }
-
-            string principal = objectId is not null ? "oid:" + objectId : "sub:" + subject;
-            material = StrictUtf8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{issuer.Length}:{issuer}|{principal}"), nameof(identity));
-            if (objectId is not null || clientId is not null)
-            {
-                // The oid, when present, takes precedence over the client identifier.
-                binding = ContinuationBinding.Create(issuer, subject, objectId, clientId, Named(identity, "roles").Select(c => c.Value));
-            }
+            // The oid, when present, takes precedence over the client identifier.
+            binding = ContinuationBinding.Create(issuer, subject, objectId, clientId, Named(identity, "roles").Select(c => c.Value));
         }
         catch (ArgumentException)
         {
             return null;
         }
 
-        return new CallerIdentity(binding, Convert.ToHexString(SHA256.HashData(material)));
+        // The binding has refused a blank sub or oid, so the admission key exists.
+        return ReadPrincipalKey(issuer, identity) is { } key ? new CallerIdentity(binding, key) : null;
     }
-
     private static bool TrySingle(ClaimsIdentity identity, string type, out string? value)
     {
         value = null;

@@ -121,26 +121,70 @@ public sealed class CallerAdmissionTests
         host.Shards.Calls.Count.ShouldBe(calls);
     }
 
-    // Admission reads the caller with the one function continuation binding uses, so a token that binding refuses (several
-    // or empty oid claims) is refused for a read as well as a search, and never shares another caller's budget.
+    // A read needs only the admission key: one non-blank oid, or without one a single non-blank sub. Claims only the search
+    // binding needs (sub beside an oid, client identifiers) never refuse a read, so every shape main served is still served;
+    // a shape with no usable key is refused before any owner call.
+    [Theory]
+    [InlineData("oid with a blank sub", true)]
+    // Token validation refuses a repeated or missing sub with 401 before admission, on main as here.
+    [InlineData("oid with a repeated sub", false)]
+    [InlineData("oid with no sub", false)]
+    [InlineData("oid with conflicting client ids", true)]
+    [InlineData("oid with a repeated client_id", true)]
+    [InlineData("sub alone", true)]
+    [InlineData("repeated oid", false)]
+    [InlineData("blank oid", false)]
+    [InlineData("no oid and a blank sub", false)]
+    [InlineData("no oid and a repeated sub", false)]
+    [InlineData("no oid and no sub", false)]
+    public async Task AReadNeedsOnlyTheAdmissionKey(string shape, bool served)
+    {
+        using SearchHost host = Start();
+        string token = host.Token(shape switch
+        {
+            "oid with a blank sub" => Shaped(subject: string.Empty, objectId: "oid-1"),
+            "oid with a repeated sub" => Shaped(objectId: "oid-1", extra: new() { ["sub"] = ["s1", "s2"] }),
+            "oid with no sub" => Shaped(objectId: "oid-1", extra: new() { ["sub"] = [] }),
+            "oid with conflicting client ids" => Shaped(objectId: "oid-1", extra: new() { ["azp"] = ["app-a"], ["appid"] = ["app-b"] }),
+            "oid with a repeated client_id" => Shaped(objectId: "oid-1", extra: new() { ["client_id"] = ["app-a", "app-b"] }),
+            "sub alone" => Shaped(),
+            "repeated oid" => Shaped(extra: new() { ["oid"] = ["oid-x", "oid-y"] }),
+            "blank oid" => Shaped(objectId: string.Empty),
+            "no oid and a blank sub" => Shaped(subject: string.Empty),
+            "no oid and a repeated sub" => Shaped(extra: new() { ["sub"] = ["s1", "s2"] }),
+            _ => Shaped(extra: new() { ["sub"] = [] }),
+        });
+        int calls = host.Shards.Calls.Count;
+
+        SearchResult read = await host.GetAsync("/shards/k7q2/Patient/p1", token);
+
+        if (served)
+        {
+            read.StatusCode.ShouldNotBe(HttpStatusCode.Forbidden);
+            read.StatusCode.ShouldNotBe(HttpStatusCode.Unauthorized);
+        }
+        else
+        {
+            // Token validation itself rejects some shapes (401) before admission is reached; either way no owner is called.
+            read.StatusCode.ShouldBeOneOf(HttpStatusCode.Forbidden, HttpStatusCode.Unauthorized);
+            host.Shards.Calls.Count.ShouldBe(calls);
+        }
+    }
+
+    // Search keeps the v1 binding: a repeated or blank oid is refused, as before.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task DuplicateOrEmptyObjectIds_AreForbidden_ForSearchAndRead(bool duplicate)
+    public async Task ASearchWithARepeatedOrBlankObjectId_IsForbidden(bool repeated)
     {
         using SearchHost host = Start();
-        string token = duplicate
-            ? host.Token(new SyntheticTokenRequest
-            {
-                Roles = [SearchWorld.ReaderRole], Subject = "dup-sub", ExtraClaims = new Dictionary<string, string[]> { ["oid"] = ["oid-x", "oid-y"] },
-            })
-            : host.Token(new SyntheticTokenRequest { Roles = [SearchWorld.ReaderRole], Subject = "empty-sub", ObjectId = string.Empty });
-        int calls = host.Shards.Calls.Count;
+        string token = host.Token(repeated ? Shaped(extra: new() { ["oid"] = ["oid-x", "oid-y"] }) : Shaped(objectId: string.Empty));
 
         (await host.GetAsync(Query, token)).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
-        (await host.GetAsync("/shards/k7q2/Patient/p1", token)).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
-        host.Shards.Calls.Count.ShouldBe(calls);
     }
+
+    private static SyntheticTokenRequest Shaped(string subject = "shaped-sub", string? objectId = null, Dictionary<string, string[]>? extra = null) =>
+        new() { Roles = [SearchWorld.ReaderRole], Subject = subject, ObjectId = objectId, ExtraClaims = extra };
 
     [Fact]
     public async Task UnauthenticatedOrForbiddenCallersAreRefusedFirst_AndSpendNoBudget()

@@ -16,9 +16,11 @@ namespace Ignixa.Federation.Api.Budgets;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A principal is <see cref="CallerIdentity.PrincipalKey"/>: the issuer and the <c>oid</c>, or the <c>sub</c> without one.
-/// Each holds an in-flight count and a token bucket that refills continuously at exactly the configured rate (a fraction
-/// of a token accrues as time passes; nothing is rounded up), up to the burst.
+/// A principal is <see cref="CallerIdentity.ReadPrincipalKey"/>: the issuer and the <c>oid</c>, or the <c>sub</c> without
+/// one. Each holds an in-flight count and a token bucket that refills continuously at exactly the configured rate (a
+/// fraction of a token accrues as time passes; nothing is rounded up), up to the burst. Time is the clock's monotonic
+/// timestamp, read inside the lock, so a wall-clock step grants or withholds nothing and racing requests cannot apply their
+/// times out of order; a bucket's refill mark never moves backward.
 /// </para>
 /// <para>
 /// One decision, under one lock, makes the checks in order: for a principal not yet tracked, room in the table of at most
@@ -30,8 +32,9 @@ namespace Ignixa.Federation.Api.Budgets;
 /// <para>
 /// A tracked principal is forgotten only when the table is full and it has nothing in flight and a full bucket, which is
 /// exactly the state of a principal never seen; an active or depleted principal is never evicted, so forgetting never
-/// restores a budget. A new principal that finds the table full of such principals is refused with 503. The limits are in
-/// memory and per replica.
+/// restores a budget. Idle principals wait in a queue ordered by when their buckets become full, so finding one inspects
+/// at most <see cref="MaxEvictionInspections"/> entries, however large the table. A new principal that finds no such
+/// principal is refused with 503. The limits are in memory and per replica.
 /// </para>
 /// </remarks>
 internal sealed class CallerAdmission
@@ -41,6 +44,9 @@ internal sealed class CallerAdmission
 
     private const string RejectionsName = "federation.caller.rejections";
 
+    /// <summary>The most queued candidates one admission inspects for eviction.</summary>
+    internal const int MaxEvictionInspections = 8;
+
     // Absorbs floating-point drift, so a caller that waits exactly the advertised Retry-After is admitted.
     private const double Tolerance = 1e-9;
 
@@ -49,6 +55,10 @@ internal sealed class CallerAdmission
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Principal> _principals = new(StringComparer.Ordinal);
+
+    // Idle principals by the timestamp at which their buckets become full. An entry is current only while its principal
+    // is still tracked, idle and at the same version; anything else is skipped as stale.
+    private readonly PriorityQueue<Candidate, long> _idle = new();
     private readonly TimeProvider _clock;
     private readonly int _perPrincipal;
     private readonly int _total;
@@ -56,6 +66,7 @@ internal sealed class CallerAdmission
     private readonly double _tokensPerSecond;
     private readonly int _maxPrincipals;
     private int _inFlight;
+    private long _inspections;
 
     /// <summary>Initializes a new instance of the <see cref="CallerAdmission"/> class.</summary>
     /// <param name="limits">The validated <c>Federation:Limits:Callers</c> options.</param>
@@ -83,6 +94,9 @@ internal sealed class CallerAdmission
         PrincipalRate,
     }
 
+    /// <summary>Gets how many eviction candidates have been inspected; tests compare it, not timings.</summary>
+    internal long EvictionInspections => Interlocked.Read(ref _inspections);
+
     /// <summary>Gets the number of principals tracked now.</summary>
     internal int TrackedPrincipals
     {
@@ -101,13 +115,13 @@ internal sealed class CallerAdmission
     /// <c>transient</c> when the replica is full or tracks as many principals as it can.
     /// </summary>
     /// <param name="http">The request.</param>
-    /// <param name="caller">The identified caller.</param>
+    /// <param name="principalKey">The caller's <see cref="CallerIdentity.ReadPrincipalKey"/>.</param>
     /// <returns><see langword="null"/> when admitted; otherwise the refusal.</returns>
-    public IResult? Admit(HttpContext http, CallerIdentity caller)
+    public IResult? Admit(HttpContext http, string principalKey)
     {
         ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(caller);
-        return Admit(caller.PrincipalKey, http.Response.Headers, http.Response.RegisterForDispose);
+        ArgumentNullException.ThrowIfNull(principalKey);
+        return Admit(principalKey, http.Response.Headers, http.Response.RegisterForDispose);
     }
 
     /// <summary>Admits the principal <paramref name="key"/>, handing an admitted permit to <paramref name="handOver"/>.</summary>
@@ -161,9 +175,9 @@ internal sealed class CallerAdmission
     {
         permit = null;
         retryAfter = TimeSpan.Zero;
-        DateTimeOffset now = _clock.GetUtcNow();
         lock (_gate)
         {
+            long now = _clock.GetTimestamp();
             if (!_principals.TryGetValue(key, out Principal? principal) && _principals.Count >= _maxPrincipals && !ForgetOne(now))
             {
                 return Refusal.PrincipalCapacity;
@@ -179,7 +193,7 @@ internal sealed class CallerAdmission
                 return Refusal.ProcessConcurrency;
             }
 
-            double tokens = principal is null ? _burst : Refill(principal, now);
+            double tokens = principal is null ? _burst : TokensAt(principal, now);
             if (tokens < 1 - Tolerance)
             {
                 retryAfter = TimeSpan.FromSeconds(((1 - tokens) / _tokensPerSecond) + Tolerance);
@@ -192,47 +206,98 @@ internal sealed class CallerAdmission
                 _principals.Add(key, principal);
             }
 
+            // The refill mark only moves forward; a timestamp behind it accrued nothing and leaves the mark alone.
             principal.Tokens = tokens - 1;
-            principal.Refilled = now;
+            principal.Refilled = Math.Max(principal.Refilled, now);
             principal.InFlight++;
+            principal.Version++;
             _inFlight++;
-            permit = new Permit(this, principal);
+            permit = new Permit(this, key, principal);
             return Refusal.None;
         }
     }
 
-    // Needs _gate. A principal with nothing in flight and a full bucket is indistinguishable from one never seen.
-    private bool ForgetOne(DateTimeOffset now)
+    // Needs _gate. Inspects at most MaxEvictionInspections queued candidates and forgets the first that is idle with a full
+    // bucket; stale entries are dropped. Never modifies the bucket of a principal it only inspects.
+    private bool ForgetOne(long now)
     {
-        foreach ((string key, Principal principal) in _principals)
+        for (int inspected = 0; inspected < MaxEvictionInspections && _idle.TryPeek(out Candidate candidate, out long fullAt); inspected++)
         {
-            if (principal.InFlight == 0 && Refill(principal, now) >= _burst - Tolerance)
+            Interlocked.Increment(ref _inspections);
+            bool current = _principals.TryGetValue(candidate.Key, out Principal? principal)
+                && ReferenceEquals(principal, candidate.Principal) && principal.Version == candidate.Version && principal.InFlight == 0;
+            if (current && fullAt > now)
             {
-                _principals.Remove(key);
-                return true;
+                // The earliest candidate is not full yet, so none is.
+                return false;
+            }
+
+            _idle.Dequeue();
+            if (current)
+            {
+                if (TokensAt(principal!, now) >= _burst - Tolerance)
+                {
+                    _principals.Remove(candidate.Key);
+                    return true;
+                }
+
+                // Never drop a current candidate: one not quite full yet is queued again, so it stays evictable.
+                Enqueue(candidate.Key, principal!);
             }
         }
 
         return false;
     }
 
-    // Needs _gate. Accrues exactly the elapsed time's tokens, capped at the burst; a clock that steps back accrues nothing.
-    private double Refill(Principal principal, DateTimeOffset now)
+    // Needs _gate. The bucket's tokens at now, without changing it.
+    private double TokensAt(Principal principal, long now)
     {
-        double elapsed = Math.Max(0, (now - principal.Refilled).TotalSeconds);
-        principal.Tokens = Math.Min(_burst, principal.Tokens + (elapsed * _tokensPerSecond));
-        principal.Refilled = now;
-        return principal.Tokens;
+        // In the clock's own units, as Enqueue computes when a bucket becomes full, so the two always agree.
+        double elapsed = now > principal.Refilled ? (now - principal.Refilled) / (double)_clock.TimestampFrequency : 0;
+        return Math.Min(_burst, principal.Tokens + (elapsed * _tokensPerSecond));
     }
 
-    private void Release(Principal principal)
+    private void Release(string key, Principal principal)
     {
         lock (_gate)
         {
             principal.InFlight--;
             _inFlight--;
+            if (principal.InFlight == 0 && ReferenceEquals(_principals.GetValueOrDefault(key), principal))
+            {
+                // Stale entries are dropped as they surface; rebuilding when they outnumber the table keeps the queue bounded.
+                if (_idle.Count >= 2 * Math.Max(_maxPrincipals, 16))
+                {
+                    RebuildIdle();
+                }
+
+                Enqueue(key, principal);
+            }
         }
     }
+
+    // Needs _gate.
+    private void Enqueue(string key, Principal principal)
+    {
+        double missing = Math.Max(0, _burst - principal.Tokens);
+        long fullAt = principal.Refilled + (long)Math.Ceiling(missing / _tokensPerSecond * _clock.TimestampFrequency);
+        _idle.Enqueue(new Candidate(key, principal, principal.Version), fullAt);
+    }
+
+    // Needs _gate.
+    private void RebuildIdle()
+    {
+        _idle.Clear();
+        foreach ((string key, Principal principal) in _principals)
+        {
+            if (principal.InFlight == 0)
+            {
+                Enqueue(key, principal);
+            }
+        }
+    }
+
+    private readonly record struct Candidate(string Key, Principal Principal, long Version);
 
     private sealed class Principal
     {
@@ -240,11 +305,15 @@ internal sealed class CallerAdmission
 
         public double Tokens { get; set; }
 
-        public DateTimeOffset Refilled { get; set; }
+        // A monotonic timestamp from the clock.
+        public long Refilled { get; set; }
+
+        // Advances on every admission, so a queued eviction candidate from an earlier idle period is recognised as stale.
+        public long Version { get; set; }
     }
 
     /// <summary>One admitted request's hold on its principal's and the replica's concurrency; released exactly once.</summary>
-    private sealed class Permit(CallerAdmission owner, Principal principal) : IDisposable
+    private sealed class Permit(CallerAdmission owner, string key, Principal principal) : IDisposable
     {
         private int _released;
 
@@ -252,7 +321,7 @@ internal sealed class CallerAdmission
         {
             if (Interlocked.Exchange(ref _released, 1) == 0)
             {
-                owner.Release(principal);
+                owner.Release(key, principal);
             }
         }
     }
