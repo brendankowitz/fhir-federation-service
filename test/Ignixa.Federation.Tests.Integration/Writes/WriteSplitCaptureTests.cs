@@ -1,5 +1,6 @@
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Api.Writes;
+using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Shards.UnitTests.Capabilities;
 using Ignixa.Federation.Tests.Integration.Search;
@@ -58,47 +59,95 @@ public sealed class WriteSplitCaptureTests
     }
 
     /// <summary>
-    /// In catalog mode the read transport's registry is built while the host is built. Built with shard 0 reading as
-    /// <c>federation-writer-0</c> (its write identity), then reloaded so the policy copy reads as another client: the
-    /// transport still reads as the write identity, so startup fails.
+    /// In catalog mode the read transport's registry is built while the host is built, from the configuration then; the
+    /// policy copy is captured later, at start. With writes on, a reload in between that changes which shards there are,
+    /// where they are or who reads them fails startup with one path-only message, before any owner call or credential
+    /// acquisition: the copy's shards must be the transport's (the same registry version) read as the same principals.
     /// </summary>
-    [Fact]
-    public async Task AReloadThatHidesAReadIdentityEqualToTheWriteIdentity_FailsStartup_AgainstTheReadTransport()
+    [Theory]
+    [InlineData("swapped ids")]
+    [InlineData("a changed id")]
+    [InlineData("a removed shard")]
+    [InlineData("an added shard")]
+    [InlineData("reordered shards")]
+    [InlineData("a changed base URL")]
+    [InlineData("a changed profile")]
+    [InlineData("a changed read identity")]
+    [InlineData("an added link alias")]
+    public async Task AReloadThatChangesTheShardsTheTransportWasBuiltWith_FailsStartup_BeforeAnyOwnerCall(string change)
     {
         await using var rig = new CatalogBackendRig();
-        var overlay = new ReloadableSettings([KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)"federation-writer-0")]);
+        (Dictionary<string, string?> built, Dictionary<string, string?> reloaded) = Reload(rig, change);
+        var overlay = new ReloadableSettings(built);
 
-        Exception failure = await rig.StartFailureAsync(
-            setup => setup.Settings["Federation:Writes:Enabled"] = "true",
-            overlay,
-            () => overlay.Replace([KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)"other-reader")]));
+        Exception? failure = await rig.TryStartAsync(
+            setup => setup.Settings["Federation:Writes:Enabled"] = "true", overlay, () => overlay.Replace(reloaded));
 
-        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe("Federation:Shards:0:WriteAuth: must name a different principal from Auth.");
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(WriteSettings.TransportMismatch);
+        rig.Owners.East.Requests.ShouldBeEmpty();
+        rig.Owners.West.Requests.ShouldBeEmpty();
+        rig.Credentials.Calls.ShouldBe(0);
     }
 
-    /// <summary>
-    /// As above, but the reload also renames shard 0, so the policy copy's shard is not in the transport by id and its
-    /// credential cannot be compared with the transport's: a configured shard the transport was not built with fails
-    /// startup, path-only, before the transport can contact that owner as the write identity.
-    /// </summary>
-    [Fact]
-    public async Task AReloadThatRenamesAShardAndHidesItsReadIdentity_FailsStartup_AgainstTheReadTransport()
+    /// <summary>A reload that leaves the shards, their places and their read identities as they were starts normally.</summary>
+    [Theory]
+    [InlineData("nothing")]
+    [InlineData("an unrelated setting")]
+    [InlineData("a read identity's audience only")]
+    public async Task AReloadThatKeepsTheShardsTheTransportWasBuiltWith_Starts(string change)
     {
         await using var rig = new CatalogBackendRig();
-        var overlay = new ReloadableSettings([KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)"federation-writer-0")]);
+        Dictionary<string, string?> reloaded = change switch
+        {
+            "nothing" => [],
+            "an unrelated setting" => new() { ["Federation:Writes:Comment"] = "reloaded" },
+            _ => new() { ["Federation:Shards:0:Auth:Resource"] = "https://synthetic-elsewhere.example" },
+        };
+        var overlay = new ReloadableSettings([]);
 
-        Exception failure = await rig.StartFailureAsync(
-            setup => setup.Settings["Federation:Writes:Enabled"] = "true",
-            overlay,
-            () => overlay.Replace(
-            [
-                KeyValuePair.Create("Federation:Shards:0:Id", (string?)"renamed-owner"),
-                KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)"other-reader"),
-            ]));
+        Exception? failure = await rig.TryStartAsync(
+            setup => setup.Settings["Federation:Writes:Enabled"] = "true", overlay, () => overlay.Replace(reloaded));
 
-        string message = failure.ShouldBeOfType<OptionsValidationException>().Message;
-        message.ShouldBe("Federation:Shards:0:Id: must name a shard the read transport was built with.");
-        message.ShouldNotContain("renamed-owner");
+        failure.ShouldBeNull();
+    }
+
+    // What the builder sees (layered over the rig's settings) and what the policy copy sees after the reload.
+    private static (Dictionary<string, string?> Built, Dictionary<string, string?> Reloaded) Reload(CatalogBackendRig rig, string change)
+    {
+        IReadOnlyList<ShardOptions> shards = rig.Owners.ShardOptions();
+        Dictionary<string, string?> north = new()
+        {
+            ["Federation:Shards:2:Id"] = "north",
+            ["Federation:Shards:2:Alias"] = "n4r7",
+            ["Federation:Shards:2:BaseUrl"] = "https://fhir-north.example.org/",
+            ["Federation:Shards:2:Profile"] = shards[0].Profile,
+            ["Federation:Shards:2:Auth:Type"] = "ManagedIdentity",
+            ["Federation:Shards:2:Auth:Resource"] = "https://synthetic.example",
+            ["Federation:Shards:2:WireLimits:MaxGetTargetBytes"] = $"{CatalogBackendRig.WireLimit}",
+            ["Federation:Shards:2:WireLimits:MaxPostBodyBytes"] = $"{CatalogBackendRig.WireLimit}",
+        };
+        return change switch
+        {
+            "swapped ids" => ([], new() { ["Federation:Shards:0:Id"] = shards[1].Id, ["Federation:Shards:1:Id"] = shards[0].Id }),
+            "a changed id" => ([], new() { ["Federation:Shards:0:Id"] = "eastern" }),
+            "a removed shard" => (north, []),
+            "an added shard" => ([], north),
+            "reordered shards" => ([], new()
+            {
+                ["Federation:Shards:0:Id"] = shards[1].Id,
+                ["Federation:Shards:0:Alias"] = shards[1].Alias,
+                ["Federation:Shards:0:BaseUrl"] = shards[1].BaseUrl,
+                ["Federation:Shards:0:Profile"] = shards[1].Profile,
+                ["Federation:Shards:1:Id"] = shards[0].Id,
+                ["Federation:Shards:1:Alias"] = shards[0].Alias,
+                ["Federation:Shards:1:BaseUrl"] = shards[0].BaseUrl,
+                ["Federation:Shards:1:Profile"] = shards[0].Profile,
+            }),
+            "a changed base URL" => ([], new() { ["Federation:Shards:0:BaseUrl"] = "https://fhir-elsewhere.example.org/" }),
+            "a changed profile" => ([], new() { ["Federation:Shards:0:Profile"] = shards[1].Profile }),
+            "a changed read identity" => ([], new() { ["Federation:Shards:0:Auth:ClientId"] = "other-reader" }),
+            _ => ([], new() { ["Federation:Shards:0:LinkBaseAliases:0"] = "https://fhir-east-alias.example.org/" }),
+        };
     }
 
     [Fact]

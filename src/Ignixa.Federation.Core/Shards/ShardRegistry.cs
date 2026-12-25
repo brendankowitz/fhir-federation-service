@@ -256,6 +256,22 @@ public sealed class ShardRegistry
         return (writeAuth, found.Count == before);
     }
 
+    /// <summary>
+    /// Whether <paramref name="other"/> describes the same shards and reads each as the same principal: an equal
+    /// <see cref="Version"/> (id, alias, canonical base URL and link aliases, profile and ordinal), and, because the version
+    /// leaves <c>Auth</c> out, each shard's read credential naming the same principal as the other's at the same ordinal.
+    /// Write credentials are not compared.
+    /// </summary>
+    /// <param name="other">The registry to compare with.</param>
+    /// <returns><see langword="true"/> when both hold.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="other"/> is <see langword="null"/>.</exception>
+    public bool HasSameShardsAndReadPrincipalsAs(ShardRegistry other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        return string.Equals(Version, other.Version, StringComparison.Ordinal)
+            && Shards.Zip(other.Shards).All(pair => pair.First.Auth.NamesSamePrincipalAs(pair.Second.Auth));
+    }
+
     /// <summary>Finds a shard by its identifier (ordinal, case-sensitive).</summary>
     /// <param name="id">The shard identifier.</param>
     /// <param name="shard">The shard, when found.</param>

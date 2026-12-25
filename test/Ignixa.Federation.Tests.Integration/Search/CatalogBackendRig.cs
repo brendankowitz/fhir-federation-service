@@ -128,13 +128,25 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     /// between what the builder captured and what the host captures at start.
     /// </param>
     public async Task<Exception> StartFailureAsync(
+        Action<SearchHostSetup>? configure = null, IConfigurationSource? overlay = null, Action? afterComposition = null) =>
+        (await TryStartAsync(configure, overlay, afterComposition)).ShouldNotBeNull("the host should not start");
+
+    /// <summary>
+    /// As <see cref="StartFailureAsync"/>, over the loopback owners and the rig's <see cref="Credentials"/>, so a test can
+    /// count owner calls and credential acquisitions; a host that starts is checked to hold a valid policy and stopped.
+    /// </summary>
+    /// <returns>The failure, or <see langword="null"/> when the host started.</returns>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Any failure to compose or start the host is the result the test asserts on.")]
+    public async Task<Exception?> TryStartAsync(
         Action<SearchHostSetup>? configure = null, IConfigurationSource? overlay = null, Action? afterComposition = null)
     {
         var setup = new SearchHostSetup();
         Configure(setup);
         configure?.Invoke(setup);
         MoveFederationSettingsToContentRoot(setup);
-        return await Should.ThrowAsync<Exception>(async () =>
+        WebApplication? host = null;
+        try
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = _contentRoot.FullName });
             builder.WebHost.UseTestServer();
@@ -146,10 +158,27 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
             builder.Services.AddSingleton(TestSpecifications.R4);
             builder.AddPrimarySearch();
             builder.AddPrototypeCatalogBackend();
+            UseLoopbackRouter(builder.Services);
             afterComposition?.Invoke();
-            await using WebApplication host = builder.Build();
+            host = builder.Build();
             await host.StartAsync(TestContext.Current.CancellationToken);
-        });
+        }
+        catch (Exception failure)
+        {
+            if (host is not null)
+            {
+                await host.DisposeAsync();
+            }
+
+            return failure;
+        }
+
+        await using (host)
+        {
+            host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
+            await host.StopAsync(TestContext.Current.CancellationToken);
+            return null;
+        }
     }
 
     /// <summary>

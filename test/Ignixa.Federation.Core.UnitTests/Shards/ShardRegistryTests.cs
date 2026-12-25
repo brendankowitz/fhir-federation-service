@@ -129,6 +129,26 @@ public sealed class ShardRegistryTests
     }
 
     [Fact]
+    public void HasSameShardsAndReadPrincipalsAs_RequiresTheSameVersionAndTheSameReadPrincipalAtEachOrdinal()
+    {
+        ShardRegistry registry = ShardRegistry.Create([East(), West()], Profiles);
+        ShardOptions eastAsOther = East();
+        eastAsOther.Auth = Auth("ManagedIdentity", "other-reader", null, "https://fhir.example", "unused");
+        ShardOptions eastOtherResource = East();
+        eastOtherResource.Auth = Auth("ManagedIdentity", null, null, "https://fhir-elsewhere.example", "unused");
+        ShardOptions eastWithWrites = East();
+        eastWithWrites.WriteAuth = Auth("ManagedIdentity", "writer-mi", null, "https://fhir.example", "unused");
+
+        registry.HasSameShardsAndReadPrincipalsAs(ShardRegistry.Create([East(), West()], Profiles)).ShouldBeTrue();
+        registry.HasSameShardsAndReadPrincipalsAs(ShardRegistry.Create([eastOtherResource, West()], Profiles)).ShouldBeTrue("the same principal, whatever its audience");
+        registry.HasSameShardsAndReadPrincipalsAs(ShardRegistry.Create([eastWithWrites, West()], Profiles, writesEnabled: true)).ShouldBeTrue("write credentials are not compared");
+        registry.HasSameShardsAndReadPrincipalsAs(ShardRegistry.Create([eastAsOther, West()], Profiles)).ShouldBeFalse("another read principal");
+        registry.HasSameShardsAndReadPrincipalsAs(ShardRegistry.Create([West(), East()], Profiles)).ShouldBeFalse("another order");
+        registry.HasSameShardsAndReadPrincipalsAs(ShardRegistry.Create([East()], Profiles)).ShouldBeFalse("another set");
+        Should.Throw<ArgumentNullException>(() => registry.HasSameShardsAndReadPrincipalsAs(null!)).ParamName.ShouldBe("other");
+    }
+
+    [Fact]
     public void ValidateWriteAuth_RefusesNullArguments()
     {
         Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(null!, "0")).ParamName.ShouldBe("shard");

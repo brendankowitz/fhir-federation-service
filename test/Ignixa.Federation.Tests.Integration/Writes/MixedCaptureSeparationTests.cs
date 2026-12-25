@@ -1,4 +1,5 @@
 using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Shards.UnitTests.Capabilities;
@@ -71,12 +72,13 @@ public sealed class MixedCaptureSeparationTests
     /// <summary>
     /// In catalog mode the read transport is built from the builder's generation, in which shard 0 reads as
     /// <c>federation-writer-0</c>, its write identity. The policy copy takes shard 0's <c>Auth</c> (and, in the second case,
-    /// its <c>Id</c>) from another generation, so the copy alone would pass; the transport it will read with does not.
+    /// its <c>Id</c>) from another generation, so the copy alone would pass; it no longer describes the transport it will
+    /// read with, so startup fails.
     /// </summary>
     [Theory]
-    [InlineData(false, "Federation:Shards:0:WriteAuth: must name a different principal from Auth.")]
-    [InlineData(true, "Federation:Shards:0:Id: must name a shard the read transport was built with.")]
-    public async Task AMixedCopy_CannotWriteAsTheIdentityTheReadTransportReadsAs(bool renamed, string expected)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AMixedCopy_CannotWriteAsTheIdentityTheReadTransportReadsAs(bool renamed)
     {
         await using var rig = new CatalogBackendRig();
         var built = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["Federation:Shards:0:Auth:ClientId"] = "federation-writer-0" };
@@ -92,7 +94,7 @@ public sealed class MixedCaptureSeparationTests
 
         Exception failure = await rig.StartFailureAsync(setup => setup.Settings["Federation:Writes:Enabled"] = "true", settings, settings.Arm);
 
-        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(expected);
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(WriteSettings.TransportMismatch);
     }
 
     private static async Task StartSeededAsync(MixedSettings settings, SearchHostSetup setup, SearchCapabilities view)
