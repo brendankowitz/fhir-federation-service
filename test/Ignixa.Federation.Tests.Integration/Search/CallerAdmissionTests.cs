@@ -196,7 +196,7 @@ public sealed class CallerAdmissionTests
         (await host.GetAsync(Query, forbidden)).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
         (await host.GetAsync(Query, forbidden)).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
 
-        (await host.GetAsync(Query, Caller(host, "alice"))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await host.GetAsync(Query, Caller(host, "oid-alice"))).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     [Fact]
@@ -285,35 +285,30 @@ public sealed class CallerAdmissionTests
         }
     }
 
-    // Blocking group 1: the shipped bucket refills at 20 a second, and a rate refusal asks for one second.
+    // Blocking group 1: the shipped bucket holds 100, refills at 20 a second, and a rate refusal asks for one second. The
+    // clock is frozen, so the drain does not depend on how fast the runner is.
     [Fact]
     public async Task UnderTheDefaults_ASpentBucketRefillsAtTwentyPerSecond()
     {
-        using SearchHost host = StartWithDefaults();
+        var clock = new Continuations.SettableClock(DateTimeOffset.UtcNow) { FreezeTimestamps = true };
+        using SearchHost host = StartWithDefaults(clock);
         string caller = Caller(host, "refill");
-        SearchResult refused = await DrainUntilRefusedAsync(host, caller, limit: 1000);
+
+        (await AdmittedUntilRefusedAsync(host, caller)).ShouldBe(100);
+        SearchResult refused = await host.GetAsync(Query, caller);
         refused.IssueCode.ShouldBe("throttled");
         refused.RetryAfter.ShouldBe("1");
 
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        await Task.Delay(TimeSpan.FromSeconds(1.5), TestContext.Current.CancellationToken);
-        int admitted = 0;
-        while ((await host.GetAsync(Query, caller)).StatusCode == HttpStatusCode.OK)
-        {
-            admitted++;
-            admitted.ShouldBeLessThan(1000);
-        }
-
-        double seconds = clock.Elapsed.TotalSeconds;
-        admitted.ShouldBeGreaterThanOrEqualTo(25, $"1.5 s at 20/s refills 30 tokens; {seconds:F2} s elapsed");
-        admitted.ShouldBeLessThanOrEqualTo((int)Math.Ceiling(20 * seconds) + 2, $"{seconds:F2} s elapsed");
+        clock.Now = clock.Now.AddSeconds(1);
+        (await AdmittedUntilRefusedAsync(host, caller)).ShouldBe(20);
     }
 
     // Blocking group 3: searches, continuations and reads spend one bucket; after Retry-After the same next link succeeds.
     [Fact]
     public async Task SearchesContinuationsAndReads_ShareOneBucket_AndTheSameNextLinkSucceedsAfterRetryAfter()
     {
-        using SearchHost host = Start(requestsPerMinute: 60, burst: 4);
+        var clock = new Continuations.SettableClock(DateTimeOffset.UtcNow) { FreezeTimestamps = true };
+        using SearchHost host = Start(requestsPerMinute: 60, burst: 4, clock: clock);
         string caller = Caller(host, "mixed");
         SearchResult first = await host.GetAsync(Query + "&_count=1", caller);
         string next = first.Link("next").ShouldNotBeNull();
@@ -328,7 +323,7 @@ public sealed class CallerAdmissionTests
         refused.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
         int seconds = int.Parse(refused.RetryAfter.ShouldNotBeNull(), System.Globalization.CultureInfo.InvariantCulture);
         host.Shards.Calls.Count.ShouldBe(calls);
-        await Task.Delay(TimeSpan.FromSeconds(seconds + 0.2), TestContext.Current.CancellationToken);
+        clock.Now = clock.Now.AddSeconds(seconds);
         SearchResult retried = await host.FollowAsync(next, caller);
         retried.StatusCode.ShouldBe(HttpStatusCode.OK, retried.Body);
         retried.Entries.ShouldBe(followed.Entries);
@@ -413,27 +408,29 @@ public sealed class CallerAdmissionTests
         (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
     }
 
-    private static SearchHost StartWithDefaults() =>
+    private static SearchHost StartWithDefaults(TimeProvider? clock = null) =>
         SearchHost.Start(setup =>
         {
+            setup.Time = clock;
             foreach (string key in setup.Settings.Keys.Where(k => k.StartsWith(Callers, StringComparison.Ordinal)).ToArray())
             {
                 setup.Settings.Remove(key);
             }
         });
 
-    private static async Task<SearchResult> DrainUntilRefusedAsync(SearchHost host, string caller, int limit)
+    private static async Task<int> AdmittedUntilRefusedAsync(SearchHost host, string caller)
     {
-        for (int i = 0; i < limit; i++)
+        for (int admitted = 0; admitted <= 1000; admitted++)
         {
             SearchResult result = await host.GetAsync(Query, caller);
             if (result.StatusCode != HttpStatusCode.OK)
             {
-                return result;
+                result.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+                return admitted;
             }
         }
 
-        throw new InvalidOperationException($"No refusal in {limit} requests.");
+        throw new InvalidOperationException("No refusal in 1,000 requests.");
     }
 
     private static async Task<SearchResult> WaitForAdmissionAsync(SearchHost host, string path, string caller)
@@ -452,9 +449,10 @@ public sealed class CallerAdmissionTests
         }
     }
 
-    private static SearchHost Start(int concurrency = 100, int requestsPerMinute = 6000, int burst = 1000, int total = 100) =>
+    private static SearchHost Start(int concurrency = 100, int requestsPerMinute = 6000, int burst = 1000, int total = 100, TimeProvider? clock = null) =>
         SearchHost.Start(setup =>
         {
+            setup.Time = clock;
             setup.Settings[$"{Callers}:MaxConcurrentRequests"] = $"{concurrency}";
             setup.Settings[$"{Callers}:RequestsPerMinute"] = $"{requestsPerMinute}";
             setup.Settings[$"{Callers}:Burst"] = $"{burst}";

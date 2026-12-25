@@ -207,6 +207,53 @@ public sealed class CallerAdmissionLimiterTests
         admission.TrackedPrincipals.ShouldBe(1);
     }
 
+    [Fact]
+    public void TheFullTime_IsExact_InRange()
+    {
+        // Half a token at 1 a second on a 10 MHz clock is 5,000,000 units after the refill mark.
+        CallerAdmission.FullAt(1_000, 0.5, 1, TimeSpan.TicksPerSecond).ShouldBe(5_001_000);
+    }
+
+    [Fact]
+    public void TheFullTime_Saturates_WhenTheWaitDoesNotFitAnInt64()
+    {
+        // One token at 1 a minute on a 1e15 Hz clock is 6e16 units, then scaled past 2^63 by a slow refill.
+        CallerAdmission.FullAt(0, 1_000_000, 1.0 / 60, 1_000_000_000_000_000).ShouldBe(long.MaxValue);
+    }
+
+    [Fact]
+    public void TheFullTime_Saturates_WhenAddingTheWaitOverflows()
+    {
+        CallerAdmission.FullAt(long.MaxValue - 10, 1, 1, 1_000).ShouldBe(long.MaxValue);
+    }
+
+    // However often principals came and went, a table whose principals are all idle with full buckets admits every new
+    // principal at once: history leaves no entries behind to exhaust the inspection.
+    [Fact]
+    public void ATableOfIdleFullPrincipals_AdmitsEveryNewPrincipal_WhateverTheirHistory()
+    {
+        const int tableSize = 50;
+        CallerAdmission admission = Create(total: 100_000, requestsPerMinute: 60, burst: 2, maxPrincipals: tableSize);
+        for (int round = 0; round < 3; round++)
+        {
+            for (int i = 0; i < tableSize; i++)
+            {
+                Admit(admission, $"p{i}").ShouldBeNull();
+                ReleaseAll();
+            }
+
+            _clock.Advance(TimeSpan.FromSeconds(2));
+        }
+
+        for (int i = 0; i < tableSize; i++)
+        {
+            Admit(admission, $"new{i}").ShouldBeNull($"new principal {i}");
+            ReleaseAll();
+        }
+
+        admission.TrackedPrincipals.ShouldBe(tableSize);
+    }
+
     private static int Status(IResult result) => ((IStatusCodeHttpResult)result).StatusCode ?? 0;
 
     private CallerAdmission Create(int concurrency = 100, int total = 100, int requestsPerMinute = 6000, int burst = 1000, int maxPrincipals = CallerAdmission.MaxTrackedPrincipals) =>
