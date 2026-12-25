@@ -22,7 +22,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <b>Bounds.</b> At most <see cref="MaxRestarts"/> restarts follow the first attempt, all under the caller's
 /// cancellation and deadline; one more widening request throws a payload-free
 /// <see cref="PlacementUnavailableException"/> (503). Only the widening exception restarts, and only before
-/// <see cref="IPlacementUnitOfWork.CommitStarted"/>: once commit has begun COMMIT may have been sent, so a widening
+/// <see cref="IPlacementUnitOfWork.CommitStarted"/>, which the runner reads before disposing the unit: once commit has
+/// begun COMMIT may have been sent, so a widening
 /// request then also throws the payload-free 503 and the caller settles; it never restarts. Every other exception,
 /// including <see cref="PlacementConflictException"/>, <see cref="PlacementUnavailableException"/> from an uncertain
 /// COMMIT (which goes to settlement, never to restart) and <see cref="OperationCanceledException"/>, propagates after
@@ -71,19 +72,28 @@ public static class PlacementUnitRunner
         for (int restarts = 0; ; restarts++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            IPlacementUnitOfWork? unit = null;
+            bool commitStarted = false;
             try
             {
-                unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+                IPlacementUnitOfWork unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
                 await using (unit.ConfigureAwait(false))
                 {
-                    return await body(unit, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        return await body(unit, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (PlacementLockWideningRequiredException)
+                    {
+                        // Read the phase while the unit is live; a disposed provider need not answer.
+                        commitStarted = unit.CommitStarted;
+                        throw;
+                    }
                 }
             }
             catch (PlacementLockWideningRequiredException widening)
             {
                 // Once commit has begun, COMMIT may have been sent: the outcome is uncertain and goes to settlement.
-                if (unit is { CommitStarted: true } || restarts == MaxRestarts)
+                if (commitStarted || restarts == MaxRestarts)
                 {
                     throw new PlacementUnavailableException();
                 }

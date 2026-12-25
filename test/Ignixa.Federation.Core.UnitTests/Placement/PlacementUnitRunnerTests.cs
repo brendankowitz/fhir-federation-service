@@ -68,15 +68,15 @@ public sealed class PlacementUnitRunnerTests
     }
 
     [Fact]
-    public async Task Run_SendsAWideningAfterCommitStartedToSettlementNotRestart()
+    public async Task Run_SendsAWideningFromInsideCommitToSettlementNotRestart()
     {
-        var catalog = new FakeCatalog();
+        var catalog = new FakeCatalog { WidenOnCommit = [Ledger] };
 
         PlacementUnavailableException error = await Should.ThrowAsync<PlacementUnavailableException>(() =>
             PlacementUnitRunner.RunAsync<int>(catalog, Initial, async (unit, token) =>
             {
                 await unit.CommitAsync([], token);
-                throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger]);
+                return 0;
             }, TestContext.Current.CancellationToken));
 
         catalog.Begun.ShouldBe([Initial]);
@@ -157,12 +157,15 @@ public sealed class PlacementUnitRunnerTests
 
         public bool BegunWhileAnotherUnitWasOpen { get; private set; }
 
+        /// <summary>When set, each unit's <c>CommitAsync</c> marks commit started and then requests this widening.</summary>
+        public PlacementLockKey[]? WidenOnCommit { get; init; }
+
         public Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             BegunWhileAnotherUnitWasOpen |= Units.Any(u => !u.Disposed);
             Begun.Add(locks);
-            var unit = new FakeUnit(locks);
+            var unit = new FakeUnit(locks, WidenOnCommit);
             Units.Add(unit);
             return Task.FromResult<IPlacementUnitOfWork>(unit);
         }
@@ -183,20 +186,32 @@ public sealed class PlacementUnitRunnerTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeUnit(PlacementLockSet locks) : IPlacementUnitOfWork
+    private sealed class FakeUnit(PlacementLockSet locks, PlacementLockKey[]? widenOnCommit) : IPlacementUnitOfWork
     {
+        private bool _commitStarted;
+
         public bool Disposed { get; private set; }
 
         public Guid ActivationId { get; } = Guid.NewGuid();
 
         public PlacementLockSet Locks { get; } = locks;
 
-        public bool CommitStarted { get; private set; }
+        // Like a provider that releases its state on disposal, the phase is unreadable once disposed.
+        public bool CommitStarted
+        {
+            get
+            {
+                ObjectDisposedException.ThrowIf(Disposed, this);
+                return _commitStarted;
+            }
+        }
 
         public Task CommitAsync(IReadOnlyList<Ignixa.Federation.Core.Evidence.EvidenceDraft> evidence, CancellationToken cancellationToken = default)
         {
-            CommitStarted = true;
-            return Task.CompletedTask;
+            _commitStarted = true;
+            return widenOnCommit is null
+                ? Task.CompletedTask
+                : throw new PlacementLockWideningRequiredException(Locks, widenOnCommit);
         }
 
         public ValueTask DisposeAsync()

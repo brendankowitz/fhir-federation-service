@@ -72,9 +72,11 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <summary>Gets a value indicating whether <see cref="CommitAsync"/> has begun on this unit.</summary>
     /// <remarks>
     /// Read-only phase indicator, <see langword="true"/> from the moment <see cref="CommitAsync"/> is entered, whether
-    /// it later succeeded, failed or is still uncertain, and never reset. Once it is set the unit may have sent COMMIT,
-    /// so a failure, including a lock-widening request, goes to settlement and never to restart; see
-    /// <see cref="PlacementUnitRunner"/>.
+    /// it later succeeded, failed or is still uncertain, and never reset. <see cref="CommitAsync"/> sets it before any
+    /// statement that could commit, so a widening request thrown from inside <see cref="CommitAsync"/> is never treated
+    /// as precommit. Once it is set the unit may have sent COMMIT, so a failure, including a lock-widening request,
+    /// goes to settlement and never to restart; see <see cref="PlacementUnitRunner"/>. Callers read it while the unit
+    /// is live: after disposal an implementation may throw <see cref="ObjectDisposedException"/>.
     /// </remarks>
     bool CommitStarted { get; }
 
