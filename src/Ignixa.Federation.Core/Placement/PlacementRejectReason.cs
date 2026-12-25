@@ -19,7 +19,10 @@ public enum PlacementRejectReason
     /// <summary>The input key's kind does not match the placement rule of its resource type.</summary>
     KeyKindMismatch = 2,
 
-    /// <summary>A requested, identity or assigned shard alias is not in the pinned registry.</summary>
+    /// <summary>
+    /// An assignment names a shard that is not in the pinned registry: persisted or catalog-known state the caller did
+    /// not supply (503). A caller-supplied alias that is not registered is <see cref="UnknownRequestedShard"/> instead.
+    /// </summary>
     UnknownShard = 3,
 
     /// <summary>A replace or delete names an identity the directory does not hold.</summary>
@@ -66,4 +69,10 @@ public enum PlacementRejectReason
     /// the HTTP verb.
     /// </summary>
     AssignmentShardDrift = 14,
+
+    /// <summary>
+    /// A caller-supplied shard alias, the one a qualified replace or delete names or a create requests, is not in the
+    /// pinned registry. A caller error (404), distinct from <see cref="UnknownShard"/>, which is persisted state.
+    /// </summary>
+    UnknownRequestedShard = 15,
 }

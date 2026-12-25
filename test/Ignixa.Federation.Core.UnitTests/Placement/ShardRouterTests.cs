@@ -223,13 +223,18 @@ public sealed class ShardRouterTests
     }
 
     [Fact]
-    public void IdentityOnAShardOutsideTheRegistry_IsUnknownShard()
+    public void QualifiedReplaceOrDeleteOnAnUnregisteredAlias_IsUnknownRequestedShard()
     {
         var identity = new QualifiedIdentity(Unknown, Patient, A1);
-        var input = new DeletePlacement(identity);
+        PlacementInput[] inputs = [new DeletePlacement(identity), new ReplacePlacement(identity, PatientKey)];
 
-        Resolve(input, Snapshot(input, [Assigned(PatientKey, Unknown)], [Committed(identity, PatientKey)]))
-            .ShouldBe(new Reject(PlacementRejectReason.UnknownShard));
+        foreach (PlacementInput input in inputs)
+        {
+            // Whether or not the snapshot holds a row for the identity, the alias came from the caller (404).
+            Resolve(input, Snapshot(input, [Assigned(PatientKey, Unknown)], [Committed(identity, PatientKey)]))
+                .ShouldBe(new Reject(PlacementRejectReason.UnknownRequestedShard));
+            Resolve(input, Snapshot(input)).ShouldBe(new Reject(PlacementRejectReason.UnknownRequestedShard));
+        }
     }
 
     [Fact]
@@ -436,12 +441,15 @@ public sealed class ShardRouterTests
     }
 
     [Fact]
-    public void Create_RequestedOnAShardOutsideTheRegistry_IsUnknownShard()
+    public void Create_RequestedOnAShardOutsideTheRegistry_IsUnknownRequestedShard()
     {
         var input = new CreatePlacement(Organization, O1, EastPartition, Unknown);
 
-        Resolve(input, Snapshot(input, [Assigned(EastPartition, West)])).ShouldBe(new Reject(PlacementRejectReason.UnknownShard));
-        Resolve(input, Snapshot(input)).ShouldBe(new Reject(PlacementRejectReason.UnknownShard));
+        Resolve(input, Snapshot(input, [Assigned(EastPartition, West)])).ShouldBe(new Reject(PlacementRejectReason.UnknownRequestedShard));
+        Resolve(input, Snapshot(input)).ShouldBe(new Reject(PlacementRejectReason.UnknownRequestedShard));
+
+        // The caller's alias is judged first, even when the key's own persisted assignment is also on an unknown shard.
+        Resolve(input, Snapshot(input, [Assigned(EastPartition, Unknown)])).ShouldBe(new Reject(PlacementRejectReason.UnknownRequestedShard));
     }
 
     [Fact]

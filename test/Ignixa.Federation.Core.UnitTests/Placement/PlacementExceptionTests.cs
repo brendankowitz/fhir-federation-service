@@ -5,10 +5,22 @@ namespace Ignixa.Federation.Core.UnitTests.Placement;
 
 public sealed class PlacementExceptionTests
 {
+    private static readonly PlacementRejectReason[] Allowed =
+    [
+        PlacementRejectReason.Occupied,
+        PlacementRejectReason.KeyChanged,
+        PlacementRejectReason.MissingIdentity,
+        PlacementRejectReason.ShardMismatch,
+        PlacementRejectReason.Retired,
+    ];
+
+    public static TheoryData<PlacementRejectReason> AllowedReasons => new(Allowed);
+
+    public static TheoryData<PlacementRejectReason> DisallowedDefinedReasons =>
+        new(Enum.GetValues<PlacementRejectReason>().Except(Allowed));
+
     [Theory]
-    [InlineData(PlacementRejectReason.Occupied)]
-    [InlineData(PlacementRejectReason.Retired)]
-    [InlineData(PlacementRejectReason.KeyChanged)]
+    [MemberData(nameof(AllowedReasons))]
     public void Conflict_CarriesItsReasonAndNamesOnlyTheReason(PlacementRejectReason reason)
     {
         var conflict = new PlacementConflictException(reason);
@@ -18,11 +30,26 @@ public sealed class PlacementExceptionTests
         conflict.InnerException.ShouldBeNull();
     }
 
+    [Theory]
+    [MemberData(nameof(DisallowedDefinedReasons))]
+    public void Conflict_RejectsEveryDefinedReasonOutsideTheAllowlist(PlacementRejectReason reason)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(() => new PlacementConflictException(reason))
+            .ParamName.ShouldBe("reason");
+    }
+
     [Fact]
     public void Conflict_RejectsAnUndefinedReason()
     {
         Should.Throw<ArgumentOutOfRangeException>(() => new PlacementConflictException((PlacementRejectReason)999))
             .ParamName.ShouldBe("reason");
+    }
+
+    [Fact]
+    public void RejectReason_PinsTheUnknownShardSplit()
+    {
+        ((int)PlacementRejectReason.UnknownShard).ShouldBe(3);
+        ((int)PlacementRejectReason.UnknownRequestedShard).ShouldBe(15);
     }
 
     [Fact]

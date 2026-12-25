@@ -160,7 +160,8 @@ public sealed class ShardRouter : IShardRouter
     {
         if (!IsKnown(identity.ShardAlias))
         {
-            return Rejected(PlacementRejectReason.UnknownShard);
+            // The alias came from the caller's qualified identity, not from persisted state.
+            return Rejected(PlacementRejectReason.UnknownRequestedShard);
         }
 
         // Trust the row before its absence, state or key can produce a request conflict.
@@ -196,7 +197,7 @@ public sealed class ShardRouter : IShardRouter
         {
             if (!IsKnown(shard))
             {
-                return Rejected(PlacementRejectReason.UnknownShard);
+                return Rejected(PlacementRejectReason.UnknownRequestedShard);
             }
 
             requested = new QualifiedIdentity(shard, create.Type, create.Id);

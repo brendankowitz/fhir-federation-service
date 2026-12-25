@@ -21,8 +21,15 @@ namespace Ignixa.Federation.Core.Placement;
 public sealed class PlacementConflictException : Exception
 {
     /// <summary>Initializes a new instance of the <see cref="PlacementConflictException"/> class.</summary>
-    /// <param name="reason">Why the write conflicted.</param>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="reason"/> is undefined.</exception>
+    /// <param name="reason">
+    /// Why the write conflicted: <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.KeyChanged"/>,
+    /// <see cref="PlacementRejectReason.MissingIdentity"/> or <see cref="PlacementRejectReason.ShardMismatch"/> (409), or
+    /// <see cref="PlacementRejectReason.Retired"/> (410).
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="reason"/> is not one of those five, including <see cref="PlacementRejectReason.Unassigned"/>, a
+    /// persisted-data reason or an undefined value. Persisted-data reasons are <see cref="PlacementUnavailableException"/>.
+    /// </exception>
     public PlacementConflictException(PlacementRejectReason reason)
         : base(Describe(reason))
     {
@@ -33,7 +40,11 @@ public sealed class PlacementConflictException : Exception
     public PlacementRejectReason Reason { get; }
 
     private static string Describe(PlacementRejectReason reason) =>
-        Enum.IsDefined(reason)
+        reason is PlacementRejectReason.Occupied
+            or PlacementRejectReason.KeyChanged
+            or PlacementRejectReason.MissingIdentity
+            or PlacementRejectReason.ShardMismatch
+            or PlacementRejectReason.Retired
             ? $"Placement conflict: {reason}."
-            : throw new ArgumentOutOfRangeException(nameof(reason), reason, "Undefined placement reject reason.");
+            : throw new ArgumentOutOfRangeException(nameof(reason), reason, "Not a placement conflict reason.");
 }
