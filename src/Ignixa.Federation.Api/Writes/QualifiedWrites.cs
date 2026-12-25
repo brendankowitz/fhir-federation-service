@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Unicode;
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Api.Budgets;
@@ -42,7 +43,7 @@ internal sealed class QualifiedWrites
         "The write was admitted but not sent: the mutation ledger is not configured, so no write can be dispatched.";
 
     private const string Scheme = FederationCallerAuthentication.SchemeName;
-    private const string FhirJson = "application/fhir+json";
+    private const string JsonMediaType = "application/fhir+json";
 
     // Every RFC 9110 section 13.1 precondition, and FHIR's conditional create. None is certified, so each is refused.
     private static readonly string[] ConditionalHeaders =
@@ -185,8 +186,22 @@ internal sealed class QualifiedWrites
     /// receives these bytes might read the other value. On <c>POST</c> the backend allocates the id, so a body id is not
     /// checked here.
     /// </summary>
+    /// <remarks>
+    /// The whole buffer is checked as UTF-8 first, as <c>Searchset.Read</c> does: <see cref="JsonDocument"/> defers that
+    /// check inside strings, so an invalid byte in a value this path never decodes would otherwise pass. Every string the
+    /// path decodes (every top-level member name, and the <c>resourceType</c> and <c>id</c> values) must also be valid
+    /// UTF-16; an escaped lone surrogate cannot be decoded, which <see cref="JsonProperty.Name"/> and
+    /// <see cref="JsonElement.GetString"/> report as <see cref="InvalidOperationException"/>. The value kind is checked
+    /// before each value is read, so that exception has no other cause here. Strings this path does not read, such as
+    /// nested values, are the backend's to judge.
+    /// </remarks>
     private static bool IsResource(byte[] body, ResourceType type, string? id)
     {
+        if (!Utf8.IsValid(body))
+        {
+            return false;
+        }
+
         try
         {
             using var document = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 64 });
@@ -199,15 +214,19 @@ internal sealed class QualifiedWrites
             bool typeMatches = false, idMatches = false;
             foreach (JsonProperty member in document.RootElement.EnumerateObject())
             {
-                if (member.NameEquals("resourceType"))
+                // Decode every member name, not only those that might match, so an undecodable one is always refused.
+                switch (member.Name)
                 {
-                    types++;
-                    typeMatches = member.Value.ValueKind == JsonValueKind.String && member.Value.ValueEquals(type.Value);
-                }
-                else if (member.NameEquals("id"))
-                {
-                    ids++;
-                    idMatches = member.Value.ValueKind == JsonValueKind.String && id is not null && member.Value.ValueEquals(id);
+                    case "resourceType":
+                        types++;
+                        typeMatches = member.Value.ValueKind == JsonValueKind.String
+                            && string.Equals(member.Value.GetString(), type.Value, StringComparison.Ordinal);
+                        break;
+                    case "id":
+                        ids++;
+                        idMatches = member.Value.ValueKind == JsonValueKind.String
+                            && string.Equals(member.Value.GetString(), id, StringComparison.Ordinal);
+                        break;
                 }
             }
 
@@ -217,6 +236,11 @@ internal sealed class QualifiedWrites
         {
             return false;
         }
+        catch (InvalidOperationException)
+        {
+            // An escaped lone surrogate in a decoded member name, resourceType or id.
+            return false;
+        }
     }
 
     // No parameter, or exactly one: charset=utf-8, compared after RFC 9110 quoted-string unescaping (section 5.6.4), so
@@ -224,7 +248,7 @@ internal sealed class QualifiedWrites
     // charset is refused even when both agree: a parameter name must not occur more than once.
     private static bool IsFhirJson(string? contentType) =>
         MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? media)
-        && media.MediaType.Equals(FhirJson, StringComparison.OrdinalIgnoreCase)
+        && media.MediaType.Equals(JsonMediaType, StringComparison.OrdinalIgnoreCase)
         && media.Parameters.Count switch
         {
             0 => true,

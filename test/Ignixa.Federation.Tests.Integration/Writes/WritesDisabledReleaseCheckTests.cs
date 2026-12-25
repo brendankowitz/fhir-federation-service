@@ -403,6 +403,61 @@ public sealed class WritesDisabledReleaseCheckTests
         failure.Message.ShouldNotContain("forged", Case.Sensitive);
     }
 
+    public static TheoryData<string, string?> MalformedWriteRoles => new()
+    {
+        { "a scalar", "\"Patient\"" },
+        { "an empty array", "[]" },
+        { "an explicit null", "null" },
+        { "an empty object", "{}" },
+        { "absent", null },
+        { "an array of types instead of an object of roles", """["Patient"]""" },
+        { "a role whose types are an object, not an array", """{"Federation.Writer":{"first":"Patient"}}""" },
+        { "a role whose types are a scalar", """{"Federation.Writer":"Patient"}""" },
+        { "a role whose types are empty", """{"Federation.Writer":[]}""" },
+    };
+
+    /// <summary>
+    /// With writes enabled, <c>Federation:Host:WriteRoles</c> must grant at least one role: an object of role names, each
+    /// an array of resource types. Anything else, including absence, null, an empty array or object and a scalar, would
+    /// leave no writer able to write (every write 403) while the host reports itself healthy, so it fails startup with a
+    /// path-only error that echoes no value.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(MalformedWriteRoles))]
+    public async Task WithWritesEnabled_AWriteRolesThatGrantsNothingInTheSettingsFile_FailsStartup(string because, string? json)
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root =>
+        {
+            var host = (JsonObject)root["Federation"]!["Host"]!;
+            host.Remove("WriteRoles");
+            if (json is not null)
+            {
+                host["WriteRoles"] = JsonNode.Parse(json);
+            }
+        };
+
+        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
+            () =>
+            {
+                using SearchHost host = rig.Start(setup => setup.Settings["Federation:Writes:Enabled"] = "true");
+            },
+            because);
+
+        failure.Message.ShouldBe("Federation:Host:WriteRoles is missing or invalid.", because);
+    }
+
+    [Fact]
+    public async Task WithWritesDisabled_AScalarWriteRolesInTheSettingsFile_IsIgnored()
+    {
+        await using var rig = new CatalogBackendRig();
+        rig.EditSettingsFile = root => root["Federation"]!["Host"]!["WriteRoles"] = "Patient";
+
+        using SearchHost host = await rig.StartAdmittedAsync();
+
+        host.Services.GetRequiredService<Api.Search.SearchHostSettings>().WriteRoleGrants.ShouldBeEmpty();
+    }
+
     /// <summary>The controls: with <c>Enabled</c> omitted, both file-backed hosts start.</summary>
     [Theory]
     [InlineData(true)]

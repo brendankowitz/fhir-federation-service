@@ -282,6 +282,68 @@ public sealed class QualifiedWriteTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
+    public static TheoryData<string, string, byte[]> UndecodableBodies => new()
+    {
+        { "an invalid UTF-8 byte in a string the path never decodes", "POST", Bytes("""{"resourceType":"Patient","text":{"div":"a""", [0xFF], "\"}}") },
+        { "an invalid UTF-8 byte in the resource type", "POST", Bytes("""{"resourceType":"Pat""", [0xC3, 0x28], "ient\"}") },
+        { "a truncated UTF-8 sequence in a member name", "POST", Bytes("{\"resourceType\":\"Patient\",\"", [0xE2, 0x82], "\":1}") },
+        { "an escaped lone high surrogate in the resource type", "POST", Bytes("""{"resourceType":"Patie\uD800"}""") },
+        { "an escaped lone low surrogate in the id", "PUT", Bytes("""{"resourceType":"Patient","id":"\uDC00"}""") },
+        { "an escaped lone surrogate in a member name", "POST", Bytes("""{"\uD800":1,"resourceType":"Patient"}""") },
+        { "an escaped lone surrogate in a later member name", "PUT", Bytes("""{"resourceType":"Patient","id":"dup","x\uDBFF":1}""") },
+    };
+
+    /// <summary>
+    /// A body that is not valid UTF-8, or whose decoded member names, <c>resourceType</c> or <c>id</c> are not valid
+    /// UTF-16 (an escaped lone surrogate), is refused as invalid at admission, never surfaced as a server error.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(UndecodableBodies))]
+    public async Task ABodyThatCannotBeDecoded_IsInvalid(string because, string method, byte[] body)
+    {
+        using SearchHost host = SearchHost.Start(setup => Configure(setup));
+        using var request = new HttpRequestMessage(new HttpMethod(method), method == "PUT" ? $"/shards/{East}/Patient/dup" : $"/shards/{East}/Patient")
+        {
+            Content = new ByteArrayContent(body),
+        };
+        request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/fhir+json");
+        request.Headers.TryAddWithoutValidation("Idempotency-Key", Key);
+
+        SearchResult result = await host.SendAsync(request, Writer(host));
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest, because);
+        result.IssueCode.ShouldBe("invalid", because);
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// A body of unknown length (chunked, no <c>Content-Length</c>) is read at most one byte past the limit: one byte over
+    /// is refused as too long without reaching any backend, and a body of exactly the limit is not refused for size.
+    /// </summary>
+    [Theory]
+    [InlineData(1, HttpStatusCode.RequestEntityTooLarge)]
+    [InlineData(4096, HttpStatusCode.RequestEntityTooLarge)]
+    [InlineData(0, HttpStatusCode.ServiceUnavailable)]
+    public async Task AnUnknownLengthBody_IsLimitedWhileItIsRead(int bytesOverTheLimit, HttpStatusCode status)
+    {
+        using SearchHost host = SearchHost.Start(setup => Configure(setup));
+        byte[] body = PaddedPatient(Api.Writes.QualifiedWrites.MaxBodyBytes + bytesOverTheLimit);
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/shards/{East}/Patient") { Content = new UnknownLengthContent(body) };
+        request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/fhir+json");
+        request.Headers.TryAddWithoutValidation("Idempotency-Key", Key);
+        request.Content.Headers.ContentLength.ShouldBeNull("the body must be sent without a declared length");
+
+        SearchResult result = await host.SendAsync(request, Writer(host));
+
+        result.StatusCode.ShouldBe(status);
+        if (status == HttpStatusCode.RequestEntityTooLarge)
+        {
+            result.IssueCode.ShouldBe("too-long");
+        }
+
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task AnOversizedBody_IsTooLarge()
     {
@@ -562,6 +624,17 @@ public sealed class QualifiedWriteTests
         return json.ToJsonString();
     }
 
+    private static byte[] Bytes(string before, byte[]? raw = null, string after = "") =>
+        [.. Encoding.UTF8.GetBytes(before), .. raw ?? [], .. Encoding.UTF8.GetBytes(after)];
+
+    // A valid Patient of exactly the requested length in bytes.
+    private static byte[] PaddedPatient(int length)
+    {
+        const string Prefix = "{\"resourceType\":\"Patient\",\"text\":{\"div\":\"";
+        const string Suffix = "\"}}";
+        return Encoding.UTF8.GetBytes(Prefix + new string('x', length - Prefix.Length - Suffix.Length) + Suffix);
+    }
+
     private static IEnumerable<Exception> Chain(Exception failure)
     {
         for (Exception? current = failure; current is not null; current = current.InnerException)
@@ -616,5 +689,18 @@ public sealed class QualifiedWriteTests
         }
 
         return request;
+    }
+
+    /// <summary>Content that reports no length, so the client sends it chunked without <c>Content-Length</c>.</summary>
+    private sealed class UnknownLengthContent(byte[] body) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
+            stream.WriteAsync(body).AsTask();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 }

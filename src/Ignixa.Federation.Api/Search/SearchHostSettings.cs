@@ -136,7 +136,7 @@ internal sealed class SearchHostSettings
         // stop a read-only host.
         bool writesEnabled = ReadWritesEnabled(configuration);
         IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> writeGrants = writesEnabled
-            ? ReadGrants(section, "WriteRoles")
+            ? ReadWriteGrants(section)
             : ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>>.Empty;
         if (writeGrants.Keys.Any(grants.ContainsKey))
         {
@@ -146,6 +146,42 @@ internal sealed class SearchHostSettings
 
         return new SearchHostSettings(publicBase, authority, issuer, audience, grants, writeGrants, writesEnabled);
     }
+
+    /// <summary>
+    /// Reads <c>WriteRoles</c> strictly, before the shared grant parsing: it must be present and an object of role names,
+    /// each an array of resource types. Absence, an explicit <c>null</c>, an empty object or array, a scalar, or a role
+    /// whose types are not an array would otherwise grant nothing, so writes would be enabled with every writer refused
+    /// (<c>403</c>) while the host reports itself healthy. Every such shape fails startup naming only the path.
+    /// </summary>
+    /// <remarks>
+    /// Presence is decided among the host section's children: a JSON <c>null</c> or <c>{}</c> has neither a value nor
+    /// children, and the JSON provider reads <c>[]</c> as an empty value. So the shape test is that the section and each
+    /// role have children and carry no non-empty value of their own (some providers give a parent an empty value). A type
+    /// list must use decimal indexes, as an array does; an object of named types is refused. The read <c>Roles</c> keep
+    /// their v1 parsing.
+    /// </remarks>
+    private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadWriteGrants(IConfigurationSection section)
+    {
+        const string Key = "WriteRoles";
+        IConfigurationSection? roles = section.GetChildren()
+            .FirstOrDefault(child => string.Equals(child.Key, Key, StringComparison.OrdinalIgnoreCase));
+        if (roles is null || !IsGroup(roles))
+        {
+            throw Invalid(Key);
+        }
+
+        foreach (IConfigurationSection role in roles.GetChildren())
+        {
+            if (!IsGroup(role) || role.GetChildren().Any(type => type.Key.Length == 0 || !type.Key.All(char.IsAsciiDigit)))
+            {
+                throw Invalid(Key);
+            }
+        }
+
+        return ReadGrants(section, Key);
+    }
+
+    private static bool IsGroup(IConfigurationSection section) => string.IsNullOrEmpty(section.Value) && section.GetChildren().Any();
 
     private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadGrants(IConfigurationSection section, string key)
     {
