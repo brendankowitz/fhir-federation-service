@@ -109,6 +109,26 @@ public sealed class ShardRegistryTests
     }
 
     [Fact]
+    public void ValidateWriteAuth_AgainstAGivenReadCredential_ComparesWithThatCredentialNotTheShardsAuth()
+    {
+        ShardOptions shard = West();
+        shard.WriteAuth = Auth("ManagedIdentity", "writer-mi", null, "https://fhir.example", "unused");
+        ShardOptions readAsWriter = West();
+        readAsWriter.Auth = Auth("ManagedIdentity", "WRITER-MI", null, "https://fhir-read.example", "unused");
+        ShardOptions readAsOther = West();
+        readAsOther.Auth = Auth("ManagedIdentity", "reader-mi", null, "https://fhir.example", "unused");
+        ShardAuth writerRead = ShardRegistry.Create([readAsWriter], Profiles).Shards.ShouldHaveSingleItem().Auth;
+        ShardAuth otherRead = ShardRegistry.Create([readAsOther], Profiles).Shards.ShouldHaveSingleItem().Auth;
+
+        ShardRegistry.ValidateWriteAuth(shard, "3").ShouldBeEmpty("the shard's own Auth is a different principal");
+        ShardRegistry.ValidateWriteAuth(shard, "3", writerRead).ShouldBe(["Federation:Shards:3:WriteAuth: must name a different principal from Auth."]);
+        ShardRegistry.ValidateWriteAuth(shard, "3", otherRead).ShouldBeEmpty();
+        ShardRegistry.ValidateWriteAuth(West(), "3", writerRead).ShouldBeEmpty("no write credential");
+        Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(shard, "3", null!)).ParamName.ShouldBe("readAuth");
+        Should.Throw<ArgumentException>(() => ShardRegistry.ValidateWriteAuth(shard, "3\u0000", otherRead)).ParamName.ShouldBe("configurationIndex");
+    }
+
+    [Fact]
     public void ValidateWriteAuth_RefusesNullArguments()
     {
         Should.Throw<ArgumentNullException>(() => ShardRegistry.ValidateWriteAuth(null!, "0")).ParamName.ShouldBe("shard");

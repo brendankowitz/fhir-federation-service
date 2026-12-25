@@ -122,7 +122,13 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     /// <see cref="ObjectDisposedException"/> instead of itself.
     /// </remarks>
     /// <param name="configure">The test's changes to the setup, applied after the rig's.</param>
-    public async Task<Exception> StartFailureAsync(Action<SearchHostSetup>? configure = null)
+    /// <param name="overlay">A configuration source layered over the rig's settings file, or <see langword="null"/>.</param>
+    /// <param name="afterComposition">
+    /// Runs after the host is composed and before it is built and started, for example to reload <paramref name="overlay"/>
+    /// between what the builder captured and what the host captures at start.
+    /// </param>
+    public async Task<Exception> StartFailureAsync(
+        Action<SearchHostSetup>? configure = null, IConfigurationSource? overlay = null, Action? afterComposition = null)
     {
         var setup = new SearchHostSetup();
         Configure(setup);
@@ -132,9 +138,15 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
         {
             WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = _contentRoot.FullName });
             builder.WebHost.UseTestServer();
+            if (overlay is not null)
+            {
+                ((IConfigurationBuilder)builder.Configuration).Add(overlay);
+            }
+
             builder.Services.AddSingleton(TestSpecifications.R4);
             builder.AddPrimarySearch();
             builder.AddPrototypeCatalogBackend();
+            afterComposition?.Invoke();
             await using WebApplication host = builder.Build();
             await host.StartAsync(TestContext.Current.CancellationToken);
         });

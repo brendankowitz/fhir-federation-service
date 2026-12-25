@@ -70,7 +70,7 @@ internal static class PrimarySearchEndpoints
         // rules need the view's profiles and are checked when a view is prepared (in PrototypeCatalog mode the backend
         // composition checks them at startup, too). The write switch, write grants and write credentials are checked with
         // them, from the same copy (WriteSettings).
-        FederationPolicy.AddStartupCheck(builder.Services);
+        FederationPolicy.AddStartupCheck(builder.Services, settings);
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);
         builder.Services.AddDataProtection().SetApplicationName(ApplicationName);
         builder.Services.TryAddSingleton(TimeProvider.System);

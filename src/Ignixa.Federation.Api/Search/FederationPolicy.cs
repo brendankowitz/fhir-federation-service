@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Shards;
 using Microsoft.Extensions.Options;
 
 namespace Ignixa.Federation.Api.Search;
@@ -18,7 +19,11 @@ namespace Ignixa.Federation.Api.Search;
 /// <see cref="WriteSettings"/>) are read from the same copy. With writes off, the write-only settings are removed before its
 /// shape check and binding, as v1 ignored them: <c>Writes</c> is dropped, and each shard's <c>WriteAuth</c> becomes unset
 /// while its row stays present, so no write-only shape can affect the read path and a row that held only <c>WriteAuth</c>
-/// is reported as v1 reports a row with no settings it knows. The search state checks it before it resolves a seed view, so an invalid setting fails
+/// is reported as v1 reports a row with no settings it knows. A write setting that must differ from a read setting is
+/// compared with what the read path actually uses, captured when the host was built, not with this later copy: the write
+/// roles with the read grants of the registered <see cref="SearchHostSettings"/>, and each write credential with the read
+/// credential of the registered read transport (<see cref="ShardRegistry"/>), so a reload between the two captures cannot
+/// let a role read and write or let the read identity write. The search state checks it before it resolves a seed view, so an invalid setting fails
 /// before any seed factory, capability view, admission or shard call. Each failure names its configuration path and never
 /// a configured value.
 /// </remarks>
@@ -41,15 +46,24 @@ internal sealed partial class FederationPolicy
     public WriteSettings Writes { get; }
 
     /// <summary>Registers the one copy and the check to run when the host starts.</summary>
-    public static void AddStartupCheck(IServiceCollection services)
+    /// <param name="services">The host's services.</param>
+    /// <param name="host">The read host settings read admission uses; the write roles are compared with its grants.</param>
+    public static void AddStartupCheck(IServiceCollection services, SearchHostSettings host)
     {
-        services.AddSingleton(services => Capture(services.GetRequiredService<IConfiguration>()));
+        services.AddSingleton(services => Capture(
+            services.GetRequiredService<IConfiguration>(), host.RoleGrants.Keys, services.GetService<ShardRegistry>()));
         services.AddSingleton<IValidateOptions<StartupCheck>, Validator>();
         services.AddOptions<StartupCheck>().ValidateOnStart();
     }
 
     /// <summary>Takes the copy of the live configuration and checks it.</summary>
-    internal static FederationPolicy Capture(IConfiguration configuration)
+    /// <param name="configuration">The live configuration.</param>
+    /// <param name="readRoles">The roles read admission grants; no write role may be one of them.</param>
+    /// <param name="readTransport">
+    /// The registry the read transport was built from, or <see langword="null"/> when the host registers none; each write
+    /// credential must name a different principal from its shard's read credential there.
+    /// </param>
+    internal static FederationPolicy Capture(IConfiguration configuration, IEnumerable<string> readRoles, ShardRegistry? readTransport)
     {
         KeyValuePair<string, string?>[] snapshot = PrimarySearchState.Snapshot(configuration);
         if (PrimarySearchState.CheckSectionShape(configuration) is { } section)
@@ -63,7 +77,7 @@ internal sealed partial class FederationPolicy
         using (var copy = new ConfigurationManager())
         {
             copy.AddInMemoryCollection(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
-            writes = WriteSettings.Read(copy, snapshot, writeFailures);
+            writes = WriteSettings.Read(copy, snapshot, readRoles, readTransport, writeFailures);
         }
 
         KeyValuePair<string, string?>[] settings = writes.Enabled ? snapshot : WithoutWriteSettings(snapshot);

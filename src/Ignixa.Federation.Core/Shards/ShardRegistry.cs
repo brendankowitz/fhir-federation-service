@@ -180,6 +180,36 @@ public sealed class ShardRegistry
         return found.AsReadOnly();
     }
 
+    /// <summary>
+    /// Checks one shard's write credential against a given read credential: the one a read transport actually uses, which
+    /// may have been captured separately from <paramref name="shard"/> (for example before a configuration reload). Each
+    /// problem is reported as <see cref="ValidateWriteAuth(ShardOptions, string)"/> reports it.
+    /// </summary>
+    /// <param name="shard">The configured shard.</param>
+    /// <param name="configurationIndex">The shard's key under <c>Federation:Shards</c>, as for <see cref="ValidateWriteAuth(ShardOptions, string)"/>.</param>
+    /// <param name="readAuth">The read credential to compare with.</param>
+    /// <returns>Every problem, each prefixed with its configuration path; empty when there is no write credential or it is valid. Auth values are never echoed.</returns>
+    /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="configurationIndex"/> is not a non-negative decimal index; it is not echoed.</exception>
+    public static IReadOnlyList<string> ValidateWriteAuth(ShardOptions shard, string configurationIndex, ShardAuth readAuth)
+    {
+        ArgumentNullException.ThrowIfNull(shard);
+        ArgumentNullException.ThrowIfNull(configurationIndex);
+        ArgumentNullException.ThrowIfNull(readAuth);
+        if (!ConfigurationIndex.TryParse(configurationIndex, out _))
+        {
+            throw new ArgumentException("The configuration index must be a non-negative decimal index.", nameof(configurationIndex));
+        }
+
+        var found = new List<string>();
+        if (shard.WriteAuth is { } writeOptions)
+        {
+            _ = ParseWriteAuth(writeOptions, readAuth, $"{ShardsPath}:{configurationIndex}", found);
+        }
+
+        return found.AsReadOnly();
+    }
+
     /// <summary>Validates configured shards and builds a registry with writes disabled: every <see cref="ShardOptions.WriteAuth"/> is ignored.</summary>
     /// <param name="shards">The configured shards, in ordinal order. Copied.</param>
     /// <param name="profiles">The backend profiles a shard may name, with unique names.</param>

@@ -38,6 +38,9 @@ internal sealed class QualifiedWrites
     /// <summary>The largest accepted write body. Larger bodies are refused without being buffered.</summary>
     public const int MaxBodyBytes = 1024 * 1024;
 
+    /// <summary>The first buffer for a body of unknown length; it grows only as the body arrives.</summary>
+    internal const int InitialBodyBytes = 16 * 1024;
+
     /// <summary>The refusal every admitted write receives until the ledger exists.</summary>
     public const string LedgerNotConfigured =
         "The write was admitted but not sent: the mutation ledger is not configured, so no write can be dispatched.";
@@ -167,7 +170,8 @@ internal sealed class QualifiedWrites
             return SearchOutcome.NotSupported(StatusCodes.Status415UnsupportedMediaType, "A write body must be application/fhir+json in UTF-8.");
         }
 
-        byte[]? body = http.Request.ContentLength > MaxBodyBytes ? null : await ReadBodyAsync(http.Request.Body, cancellationToken);
+        long? declared = http.Request.ContentLength;
+        byte[]? body = declared > MaxBodyBytes ? null : await ReadBodyAsync(http.Request.Body, declared, cancellationToken);
         if (body is null)
         {
             return SearchOutcome.Error(StatusCodes.Status413PayloadTooLarge, "too-long", "The write body is larger than this host accepts.");
@@ -261,18 +265,49 @@ internal sealed class QualifiedWrites
             _ => false,
         };
 
-    /// <summary>Reads at most one byte past the limit, so an unannounced oversized body is refused without buffering it.</summary>
+    /// <summary>
+    /// Reads at most one byte past the limit, so an unannounced oversized body is refused without buffering it. The buffer
+    /// starts at the declared length plus one byte (to see the end in the same read) or, when the length is unknown, at
+    /// <see cref="InitialBodyBytes"/>, and doubles only as the body arrives, so a small or slow body never holds the whole
+    /// limit. Every working buffer is cleared before it is released, because a body may hold PHI.
+    /// </summary>
+    /// <param name="body">The request body.</param>
+    /// <param name="declaredLength">The declared <c>Content-Length</c>, or <see langword="null"/> when it is unknown.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The body, or <see langword="null"/> when it exceeds the limit.</returns>
-    private static async Task<byte[]?> ReadBodyAsync(Stream body, CancellationToken cancellationToken)
+    internal static async Task<byte[]?> ReadBodyAsync(Stream body, long? declaredLength, CancellationToken cancellationToken)
     {
-        byte[] buffer = new byte[MaxBodyBytes + 1];
+        byte[] buffer = new byte[declaredLength is >= 0 and <= MaxBodyBytes ? (int)declaredLength.Value + 1 : InitialBodyBytes];
         int total = 0;
-        int read;
-        while (total < buffer.Length && (read = await body.ReadAsync(buffer.AsMemory(total), cancellationToken)) > 0)
+        try
         {
-            total += read;
-        }
+            while (true)
+            {
+                if (total == buffer.Length)
+                {
+                    if (total > MaxBodyBytes)
+                    {
+                        return null;
+                    }
 
-        return total > MaxBodyBytes ? null : buffer[..total];
+                    byte[] larger = new byte[Math.Min(Math.Max(buffer.Length * 2, InitialBodyBytes), MaxBodyBytes + 1)];
+                    buffer.CopyTo(larger, 0);
+                    Array.Clear(buffer);
+                    buffer = larger;
+                }
+
+                int read = await body.ReadAsync(buffer.AsMemory(total), cancellationToken);
+                if (read == 0)
+                {
+                    return buffer[..total];
+                }
+
+                total += read;
+            }
+        }
+        finally
+        {
+            Array.Clear(buffer);
+        }
     }
 }

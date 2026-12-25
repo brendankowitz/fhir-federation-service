@@ -99,9 +99,22 @@ internal sealed class WriteSettings
     /// <summary>Reads the write settings from a copy of the <c>Federation</c> settings, adding every failure.</summary>
     /// <param name="configuration">The copy, as configuration (keys under <c>Federation</c>).</param>
     /// <param name="settings">The same copy as relative settings, for mapping bound positions to configured keys.</param>
+    /// <param name="readRoles">
+    /// The roles read admission actually grants (the registered read host's), not the copy's <c>Roles</c>: a reload between
+    /// the two captures must not let a role read and write.
+    /// </param>
+    /// <param name="readTransport">
+    /// The registry the read transport was built from, or <see langword="null"/> when none is registered. Each write
+    /// credential must also name a different principal from that shard's read credential there, for the same reason.
+    /// </param>
     /// <param name="failures">Receives each path-only failure.</param>
     /// <returns>The settings; <see cref="Disabled"/> when writes are off or any write setting is invalid.</returns>
-    public static WriteSettings Read(IConfiguration configuration, IReadOnlyList<KeyValuePair<string, string?>> settings, List<string> failures)
+    public static WriteSettings Read(
+        IConfiguration configuration,
+        IReadOnlyList<KeyValuePair<string, string?>> settings,
+        IEnumerable<string> readRoles,
+        ShardRegistry? readTransport,
+        List<string> failures)
     {
         if (!TryReadEnabled(configuration, out bool enabled, out string? switchFailure))
         {
@@ -120,13 +133,13 @@ internal sealed class WriteSettings
         {
             failures.Add($"{HostPath}:{WriteRolesKey} is missing or invalid.");
         }
-        else if (configuration.GetSection($"{HostPath}:Roles").GetChildren().Any(role => grants.ContainsKey(role.Key)))
+        else if (readRoles.Any(grants.ContainsKey))
         {
             // Independent roles: a role that read and wrote would let a read grant write.
             failures.Add($"{HostPath}:{WriteRolesKey} must not name a role that {HostPath}:Roles also names.");
         }
 
-        ValidateCredentials(configuration, settings, failures);
+        ValidateCredentials(configuration, settings, readTransport, failures);
         return failures.Count == before ? new WriteSettings(true, grants!.AsReadOnly()) : Disabled;
     }
 
@@ -186,13 +199,16 @@ internal sealed class WriteSettings
     /// or an empty object would leave the shard looking as if it had none, and a dropped or blank field would turn a
     /// user-assigned managed identity into the host's system-assigned one. Then each pair, on the bound list, is checked as
     /// the registry checks it, and its bound position is mapped back to the configured key by
-    /// <see cref="FederationPolicy.ConfiguredPaths"/>. Unknown fields are ignored, as for <c>Auth</c>.
+    /// <see cref="FederationPolicy.ConfiguredPaths"/>. When a read transport is registered, each credential is also checked
+    /// against the read credential the transport uses for the shard with the same id, which a reload may have made differ
+    /// from the copy's <c>Auth</c>. Unknown fields are ignored, as for <c>Auth</c>.
     /// </summary>
     /// <remarks>
     /// Shard keys follow the catalog reader's contract: each must be a <see cref="ConfigurationIndex"/>, and a key that is
     /// not, or repeats an index, fails as a whole-list error that never echoes the key.
     /// </remarks>
-    private static void ValidateCredentials(IConfiguration configuration, IReadOnlyList<KeyValuePair<string, string?>> settings, List<string> failures)
+    private static void ValidateCredentials(
+        IConfiguration configuration, IReadOnlyList<KeyValuePair<string, string?>> settings, ShardRegistry? readTransport, List<string> failures)
     {
         var rows = new SortedDictionary<int, IConfigurationSection>();
         bool badKey = false;
@@ -257,10 +273,16 @@ internal sealed class WriteSettings
             var pairs = new List<string>();
             for (int position = 0; position < shards.Count; position++)
             {
-                pairs.AddRange(ShardRegistry.ValidateWriteAuth(shards[position], position.ToString(CultureInfo.InvariantCulture)));
+                string index = position.ToString(CultureInfo.InvariantCulture);
+                pairs.AddRange(ShardRegistry.ValidateWriteAuth(shards[position], index));
+                if (readTransport is not null && ShardId.TryParse(shards[position].Id, out ShardId? id)
+                    && readTransport.TryGetById(id, out ShardDescriptor? read))
+                {
+                    pairs.AddRange(ShardRegistry.ValidateWriteAuth(shards[position], index, read.Auth));
+                }
             }
 
-            failures.AddRange(FederationPolicy.ConfiguredPaths(pairs, settings));
+            failures.AddRange(FederationPolicy.ConfiguredPaths(pairs.Distinct(StringComparer.Ordinal), settings));
         }
     }
 }
