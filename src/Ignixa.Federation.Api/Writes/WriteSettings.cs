@@ -1,4 +1,5 @@
 using System.Globalization;
+using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
@@ -133,8 +134,9 @@ internal sealed class WriteSettings
         }
 
         int before = failures.Count;
-        Dictionary<string, IReadOnlyCollection<ResourceType>>? grants = ReadGrants(configuration.GetSection(HostPath));
-        if (grants is null)
+        // Present and valid (RoleGrantSettings), and at least one role: absent writes would be refused for every writer.
+        if (!RoleGrantSettings.TryRead(configuration.GetSection(HostPath), WriteRolesKey, out Dictionary<string, IReadOnlyCollection<ResourceType>>? grants)
+            || grants is null)
         {
             failures.Add($"{HostPath}:{WriteRolesKey} is missing or invalid.");
         }
@@ -147,56 +149,6 @@ internal sealed class WriteSettings
         ValidateCredentials(configuration, settings, readTransport(), failures);
         return failures.Count == before ? new WriteSettings(true, grants!.AsReadOnly()) : Disabled;
     }
-
-    /// <summary>
-    /// Reads <c>WriteRoles</c> strictly: it must be present and an object of role names, each an array of resource types.
-    /// Absence, an explicit <c>null</c>, an empty object or array, a scalar, a role whose types are not an array, a type
-    /// entry that is not a single value at a <see cref="ConfigurationIndex"/>, an invalid type, or a role name of ASCII
-    /// digits only (what an array of type arrays binds to; numeric role names are not supported) grants nothing.
-    /// </summary>
-    /// <remarks>
-    /// The section and each role must have children and carry no non-empty value of their own (some providers give a parent
-    /// an empty value); the JSON provider reads <c>[]</c> as an empty value and <c>null</c> or <c>{}</c> as no value.
-    /// </remarks>
-    /// <returns>The grants, or <see langword="null"/> when the shape or a type is invalid.</returns>
-    private static Dictionary<string, IReadOnlyCollection<ResourceType>>? ReadGrants(IConfigurationSection host)
-    {
-        IConfigurationSection? roles = host.GetChildren()
-            .FirstOrDefault(child => string.Equals(child.Key, WriteRolesKey, StringComparison.OrdinalIgnoreCase));
-        if (roles is null || !IsGroup(roles))
-        {
-            return null;
-        }
-
-        var grants = new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal);
-        foreach (IConfigurationSection role in roles.GetChildren())
-        {
-            if (role.Key.All(char.IsAsciiDigit) || !IsGroup(role))
-            {
-                return null;
-            }
-
-            var types = new List<ResourceType>();
-            foreach (IConfigurationSection type in role.GetChildren())
-            {
-                // Each type entry is a single value at an index: one that also had nested settings would grant its value
-                // and silently ignore the rest.
-                if (!ConfigurationIndex.TryParse(type.Key, out _) || type.GetChildren().Any()
-                    || !ResourceType.TryParse(type.Value, out ResourceType? parsed))
-                {
-                    return null;
-                }
-
-                types.Add(parsed);
-            }
-
-            grants.Add(role.Key, types.AsReadOnly());
-        }
-
-        return grants;
-    }
-
-    private static bool IsGroup(IConfigurationSection section) => string.IsNullOrEmpty(section.Value) && section.GetChildren().Any();
 
     /// <summary>
     /// Checks every configured write credential from configuration alone, without acquiring one. The raw shape comes first,

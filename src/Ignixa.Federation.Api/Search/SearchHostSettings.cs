@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Core.Identity;
 
 namespace Ignixa.Federation.Api.Search;
@@ -84,29 +84,14 @@ internal sealed class SearchHostSettings
         string issuer = NonBlank(section["Issuer"]) ?? throw Invalid("Issuer");
         string audience = NonBlank(section["Audience"]) ?? throw Invalid("Audience");
 
-        return new SearchHostSettings(publicBase, authority, issuer, audience, ReadGrants(section, "Roles"));
-    }
-
-    private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadGrants(IConfigurationSection section, string key)
-    {
-        var grants = new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal);
-        foreach (IConfigurationSection role in section.GetSection(key).GetChildren())
+        // Read as strictly as WriteRoles (RoleGrantSettings); an absent section still grants nothing, as in v1.
+        if (!RoleGrantSettings.TryRead(section, "Roles", out Dictionary<string, IReadOnlyCollection<ResourceType>>? grants))
         {
-            var types = new List<ResourceType>();
-            foreach (IConfigurationSection type in role.GetChildren())
-            {
-                types.Add(ResourceType.TryParse(type.Value, out ResourceType? parsedType) ? parsedType : throw Invalid(key));
-            }
-
-            if (types.Count == 0)
-            {
-                throw Invalid(key);
-            }
-
-            grants.Add(role.Key, types.AsReadOnly());
+            throw Invalid("Roles");
         }
 
-        return grants.AsReadOnly();
+        return new SearchHostSettings(
+            publicBase, authority, issuer, audience, (grants ?? new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal)).AsReadOnly());
     }
 
     private static string? ReadPublicBase(string? value)
