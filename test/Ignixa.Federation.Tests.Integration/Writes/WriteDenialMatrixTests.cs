@@ -13,12 +13,21 @@ namespace Ignixa.Federation.Tests.Integration.Writes;
 /// or invalid <c>Idempotency-Key</c>, a conditional header or query), an unauthenticated caller always gets the same
 /// <c>401</c> and a caller without a write grant for the type always gets the same <c>403</c> as for a valid write to a
 /// valid shard: same status, same <c>OperationOutcome</c> body and same headers, so no <c>Allow</c> reveals a shard's
-/// capability. No owner sees a write and no write identity is acquired.
+/// capability. A denied request makes no backend call at all, not even a read or probe, and acquires no credential of any
+/// identity, read or write.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Runs on the catalog host over the real HTTPS transport, the one host whose credential provider records every identity
 /// requested and whose owners record every request. Shard <c>p5w8</c> (west) has no write credential, so a writer gets
 /// <c>405</c> there.
+/// </para>
+/// <para>
+/// Zero calls is measured, not inferred: once admitted the host makes no owner call on its own (the capability refresher
+/// sweeps every ten minutes and the publication worker's currency check is in memory). The test proves that quiet across
+/// an idle window longer than two worker cadences before it relies on it, so background traffic fails the test loudly
+/// rather than being excused.
+/// </para>
 /// </remarks>
 public sealed class WriteDenialMatrixTests
 {
@@ -53,17 +62,25 @@ public sealed class WriteDenialMatrixTests
         Answer noCredential = await SendAsync(host, Valid("POST", $"/shards/{NoWriteCredential}/Patient", """{"resourceType":"Patient"}"""), QualifiedWriteTests.Writer(host));
         noCredential.Status.ShouldBe(HttpStatusCode.MethodNotAllowed, "a writer does learn which owner takes no writes");
 
+        Traffic quiet = Traffic.Of(rig);
+        await Task.Delay(TimeSpan.FromSeconds(2.5), TestContext.Current.CancellationToken);
+        Traffic.Of(rig).ShouldBe(quiet, "the admitted host is quiet on its own, so every delta below belongs to one request");
+
+        Traffic before = Traffic.Of(rig);
         Answer expected = await SendAsync(host, Valid("POST", $"/shards/{East}/{type}", $$"""{"resourceType":"{{type}}"}"""), token);
         expected.Status.ShouldBe(denial);
         expected.Headers.Keys.ShouldNotContain("Allow");
+        Traffic.Of(rig).ShouldBe(before, $"{caller}: the denial of a valid write makes no backend call and acquires no credential");
 
         foreach ((string name, Func<HttpRequestMessage> request) in Variants(type))
         {
+            before = Traffic.Of(rig);
             Answer actual = await SendAsync(host, request(), token);
 
             actual.Status.ShouldBe(expected.Status, $"{caller}: {name}");
             actual.Body.ShouldBe(expected.Body, $"{caller}: {name}");
             actual.Headers.ShouldBe(expected.Headers, $"{caller}: {name}");
+            Traffic.Of(rig).ShouldBe(before, $"{caller}: {name} makes no backend call and acquires no credential");
         }
 
         rig.Credentials.Requested.ShouldAllBe(auth => !rig.WriteIdentities.Contains(auth), "no write identity is acquired");
@@ -171,6 +188,13 @@ public sealed class WriteDenialMatrixTests
     }
 
     private sealed record Answer(HttpStatusCode Status, string Body, SortedDictionary<string, string> Headers);
+
+    /// <summary>Every request each owner has received, and every credential acquisition of any identity.</summary>
+    private sealed record Traffic(int EastRequests, int WestRequests, int CredentialAcquisitions)
+    {
+        public static Traffic Of(CatalogBackendRig rig) =>
+            new(rig.Owners.East.Requests.Count, rig.Owners.West.Requests.Count, rig.Credentials.Calls);
+    }
 
     /// <summary>Content that reports no length, so the client sends it chunked without <c>Content-Length</c>.</summary>
     private sealed class UnknownLengthContent(byte[] body) : HttpContent
