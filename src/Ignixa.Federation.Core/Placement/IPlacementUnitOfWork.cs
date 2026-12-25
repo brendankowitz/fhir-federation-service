@@ -110,26 +110,30 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <para>
     /// <b>Caller-supplied facts.</b> The caller must reference certified, attributable proof for the exact qualified
     /// identity: create proof for <c>Committed</c>, delete proof for <c>Retired</c>. For <c>Completed</c> the
-    /// caller must supply the sanitized outcome and a sanitized ledger receipt attributing it to the same ledger key
-    /// and operation, not the <see cref="EvidenceReceipt"/> returned by the writer. The ledger receipt, completion
-    /// and any corresponding identity transition commit together. <c>Unknown</c> requires neither a receipt nor a
-    /// reason. Only <c>Resolved</c> can follow it. Even for a ledger-only change, <c>Resolved</c> requires the
-    /// sanitized outcome and a reference to attributable proof of that outcome for the same ledger key and operation.
-    /// Certified proof kinds establish that outcome. Enforce <see cref="DispatchState"/> under F+K after pending
-    /// settlement and authoritative reread. Recording Unknown after deadline plus skew retains every binding,
-    /// reservation, expectation and cross-key barrier without fencing. Every resolution, even Applied or attested,
-    /// requires matching <see cref="IDispatchFence"/> proof plus drain or the original live holder's certified
-    /// final Applied proof for this exact consumed and finished dispatch. Never overwrite another resolution.
-    /// Before any append the unit itself obtains and verifies these proofs, never accepting them from the caller.
-    /// Treat outcome references only as locators. Authenticate the records and match the locked original scope,
-    /// binding and whole operation. For fence-backed Resolved call <see cref="IDispatchFence.VerifyAsync"/>;
-    /// until a fence implementation exists this path fails closed, as does declaring holder loss. For late Applied
-    /// independently authenticate durable consumption, conclusive dispatch finish and certified final success.
-    /// Under F+K recompute the commitment from the exact original scope and consumed capability's private
-    /// nonce and compare in fixed time with the original sealed Dispatched value on the locked read. Missing
-    /// or mismatched commitment or nonce refuses late Applied. Loss of the live holder permanently loses this
-    /// exception: recovery has only the commitment and requires fence plus drain. Until these guarantees
-    /// exist the exception fails closed.
+    /// caller must supply the sanitized outcome, a reference to its proof and a sanitized ledger receipt attributing
+    /// it to the same ledger key and operation, not the <see cref="EvidenceReceipt"/> returned by the writer. The
+    /// unit itself verifies the <see cref="CompletionProof"/> facts: the exact original dispatch scope, durable
+    /// consumption and <c>Finished</c> records, a certified definite outcome and the live holder's commitment
+    /// match. The ledger receipt, completion and any corresponding identity transition commit together.
+    /// <c>Unknown</c> requires neither a receipt nor a reason. Only <c>Resolved</c> can follow it. Even for a
+    /// ledger-only change, <c>Resolved</c> requires the sanitized outcome and a reference to attributable proof of
+    /// that outcome for the same ledger key and operation. Certified proof kinds establish that outcome. Enforce
+    /// <see cref="DispatchState"/> under F+K after pending settlement and authoritative reread. Recording Unknown
+    /// after deadline plus skew retains every binding, reservation, expectation and cross-key barrier without
+    /// fencing. Every resolution, even Applied or attested, requires matching <see cref="IDispatchFence"/> proof
+    /// plus drain or the original live holder's certified final Applied proof for this exact consumed and finished
+    /// dispatch. Never overwrite another resolution. Before any append the unit itself obtains and verifies the
+    /// completion, fence and late Applied proofs, never accepting them from the caller. Treat outcome references
+    /// only as locators. Authenticate the records and match the locked original scope, binding and whole
+    /// operation. For fence-backed Resolved call <see cref="IDispatchFence.VerifyAsync"/>; until a fence
+    /// implementation exists this path fails closed, as does declaring holder loss. For <c>Completed</c> and for
+    /// late Applied independently authenticate durable consumption, conclusive dispatch finish and the certified
+    /// outcome: definite for <c>Completed</c>, final success for late Applied. Under F+K recompute the commitment
+    /// from the exact original scope and consumed capability's private nonce and compare in fixed time with the
+    /// original sealed Dispatched value on the locked read. Missing or mismatched commitment or nonce refuses
+    /// <c>Completed</c> and late Applied. Loss of the live holder permanently loses both paths: recovery has
+    /// only the commitment, records Unknown when due and requires fence plus drain. Until these guarantees exist
+    /// both paths fail closed.
     /// </para>
     /// <para>
     /// An <c>operatorAttestation</c> is attributable proof for <c>Resolved</c> only once A3 defines the

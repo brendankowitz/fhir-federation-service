@@ -43,8 +43,8 @@ public sealed class AdmissionBinding
 /// checking barriers under identity K and reauthorizing the original binding. Discard this authorization when its
 /// unit's work ends, and never persist it. The permit nonce exists only in the original holder's memory and is never
 /// persisted or logged. It remains inert until COMMIT is confirmed and the seal is verified. When the send consumes
-/// the permit, the nonce transfers to <see cref="ConsumedCapability"/>; the holder keeps it there for late Applied
-/// verification.
+/// the permit, the nonce transfers to <see cref="ConsumedCapability"/>; the holder keeps it there for Complete and
+/// late Applied verification.
 /// </summary>
 public sealed class ClaimAuthorization
 {
