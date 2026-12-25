@@ -234,6 +234,8 @@ Explicitly illegal; each throws and changes nothing:
 - Reissuing or taking over a permit. `Authorize` succeeds only from `Claimed`, and only one conditional `Claimed → Dispatched` commits.
 - Any transition whose proof was built on another locked read, another scope or another permit issuance.
 
+After a restart a provider rebuilds the state with `DispatchState.Restore` from the authenticated, sealed ledger record it has verified. `Restore` checks only consistency: `Claimed` carries no scope, deadline or commitment; every later state carries all three, with a scope for the binding's own admission, a UTC deadline and a well-formed commitment. It returns state only and never a capability, nonce or proof. Authorizing a restored `Claimed` still needs a unit-issued `ClaimAuthorization`, and the holder paths still need the live holder's nonce to match the restored commitment. A restored `Dispatched` or `Unknown` keeps the barrier active.
+
 ### Permit commitment
 
 At issuance the original live holder generates a fresh 32-byte nonce with a cryptographically secure random generator. Keep it only in that execution's memory. Never persist, log, transmit or include it in evidence, ledger records or diagnostics. On irreversible consumption transfer it once to `ConsumedCapability`; the consumption record's content hash is a separate reference, not the secret.

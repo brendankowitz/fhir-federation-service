@@ -275,6 +275,182 @@ public sealed class DispatchStateTests
     }
 
     [Theory]
+    [InlineData("", "bare")]
+    [InlineData("", "full")]
+    [InlineData("Assigned", "full")]
+    [InlineData("Reserved", "full")]
+    [InlineData("Committed", "full")]
+    [InlineData("Retired", "bare")]
+    [InlineData("Bogus", "full")]
+    [InlineData("claimed", "bare")]
+    [InlineData("Dispatched ", "full")]
+    [InlineData(EvidenceTransitions.Claimed, "full")]
+    [InlineData(EvidenceTransitions.Claimed, "scope")]
+    [InlineData(EvidenceTransitions.Claimed, "deadline")]
+    [InlineData(EvidenceTransitions.Claimed, "commitment")]
+    [InlineData(EvidenceTransitions.Dispatched, "bare")]
+    [InlineData(EvidenceTransitions.Dispatched, "no-scope")]
+    [InlineData(EvidenceTransitions.Dispatched, "no-deadline")]
+    [InlineData(EvidenceTransitions.Dispatched, "no-commitment")]
+    [InlineData(EvidenceTransitions.Dispatched, "other-admission")]
+    [InlineData(EvidenceTransitions.Dispatched, "offset")]
+    [InlineData(EvidenceTransitions.Dispatched, "upper")]
+    [InlineData(EvidenceTransitions.Dispatched, "short")]
+    [InlineData(EvidenceTransitions.Dispatched, "long")]
+    [InlineData(EvidenceTransitions.Dispatched, "nonhex")]
+    [InlineData(EvidenceTransitions.Unknown, "bare")]
+    [InlineData(EvidenceTransitions.Unknown, "no-scope")]
+    [InlineData(EvidenceTransitions.Unknown, "no-deadline")]
+    [InlineData(EvidenceTransitions.Unknown, "no-commitment")]
+    [InlineData(EvidenceTransitions.Unknown, "other-admission")]
+    [InlineData(EvidenceTransitions.Unknown, "offset")]
+    [InlineData(EvidenceTransitions.Unknown, "upper")]
+    [InlineData(EvidenceTransitions.Completed, "bare")]
+    [InlineData(EvidenceTransitions.Completed, "no-commitment")]
+    [InlineData(EvidenceTransitions.Completed, "other-admission")]
+    [InlineData(EvidenceTransitions.Completed, "offset")]
+    [InlineData(EvidenceTransitions.Completed, "short")]
+    [InlineData(EvidenceTransitions.Resolved, "bare")]
+    [InlineData(EvidenceTransitions.Resolved, "no-scope")]
+    [InlineData(EvidenceTransitions.Resolved, "no-deadline")]
+    [InlineData(EvidenceTransitions.Resolved, "other-admission")]
+    [InlineData(EvidenceTransitions.Resolved, "nonhex")]
+    public void Restore_RejectsAnyInconsistentPersistedRecord(string transition, string defect)
+    {
+        DispatchScope? scope = Scope;
+        DateTimeOffset? deadline = Deadline;
+        string? commitment = new('e', 64);
+        switch (defect)
+        {
+            case "bare": (scope, deadline, commitment) = (null, null, null); break;
+            case "scope": (deadline, commitment) = (null, null); break;
+            case "deadline": (scope, commitment) = (null, null); break;
+            case "commitment": (scope, deadline) = (null, null); break;
+            case "no-scope": scope = null; break;
+            case "no-deadline": deadline = null; break;
+            case "no-commitment": commitment = null; break;
+            case "other-admission": scope = OtherScope(1); break;
+            case "offset": deadline = Deadline.ToOffset(TimeSpan.FromHours(13)); break;
+            case "upper": commitment = new('E', 64); break;
+            case "short": commitment = new('e', 63); break;
+            case "long": commitment = new('e', 66); break;
+            case "nonhex": commitment = new('g', 64); break;
+        }
+
+        Should.Throw<ArgumentException>(() =>
+            DispatchState.Restore(Claim(X).Binding, transition, scope, deadline, commitment));
+    }
+
+    [Fact]
+    public void Restore_ClaimedNeedsItsOwnUnitIssuedAuthorizationAndReturnsOnlyState()
+    {
+        DispatchState original = Claim(X);
+        var stale = new ClaimAuthorization(original, Scope, Fingerprint);
+        Should.Throw<ArgumentNullException>(() =>
+            DispatchState.Restore(null!, EvidenceTransitions.Claimed, null, null, null));
+        Should.Throw<ArgumentNullException>(() => DispatchState.Restore(original.Binding, null!, null, null, null));
+        DispatchState restored = DispatchState.Restore(original.Binding, EvidenceTransitions.Claimed, null, null, null);
+        restored.Transition.ShouldBe(EvidenceTransitions.Claimed);
+        restored.Binding.ShouldBeSameAs(original.Binding);
+        restored.Scope.ShouldBeNull();
+        restored.SendDeadline.ShouldBeNull();
+        restored.PermitCommitment.ShouldBeNull();
+        restored.Blocks([X]).ShouldBeFalse();
+        Should.Throw<InvalidOperationException>(() => restored.Authorize(stale, Deadline));
+        restored.Authorize(new ClaimAuthorization(restored, Scope, Fingerprint), Deadline)
+            .Transition.ShouldBe(EvidenceTransitions.Dispatched);
+        typeof(DispatchState).GetMethod(nameof(DispatchState.Restore))!.ReturnType.ShouldBe(typeof(DispatchState));
+    }
+
+    [Theory]
+    [InlineData(EvidenceTransitions.Dispatched)]
+    [InlineData(EvidenceTransitions.Unknown)]
+    public void Restore_PersistedDispatchedOrUnknownBlocksAndProceedsExactlyLikeTheOriginal(string transition)
+    {
+        DispatchState original = Dispatch(X, Y);
+        if (transition == EvidenceTransitions.Unknown)
+        {
+            original = original.RecordUnknown(After, Skew);
+        }
+
+        DispatchState restored = Restore(original);
+        restored.Transition.ShouldBe(transition);
+        restored.Binding.ShouldBeSameAs(original.Binding);
+        restored.Scope.ShouldBe(original.Scope);
+        restored.SendDeadline.ShouldBe(original.SendDeadline);
+        restored.PermitCommitment.ShouldBe(original.PermitCommitment);
+        QualifiedIdentity[][] probes =
+        [
+            [X], [Y], [Z], [Z, Patient("y")],
+            [new QualifiedIdentity(ShardAlias.Parse("p9xm"), X.Type, X.Id)],
+            [new QualifiedIdentity(East, ResourceType.Parse("Observation"), X.Id)],
+        ];
+        foreach (QualifiedIdentity[] probe in probes)
+        {
+            restored.Blocks(probe).ShouldBe(original.Blocks(probe));
+        }
+
+        restored.Blocks([X]).ShouldBeTrue();
+        if (transition == EvidenceTransitions.Dispatched)
+        {
+            Should.Throw<InvalidOperationException>(() => restored.RecordUnknown(Deadline, Skew));
+            restored.RecordUnknown(After, Skew).Blocks([Y]).ShouldBeTrue();
+        }
+        else
+        {
+            Should.Throw<InvalidOperationException>(() => restored.Resolve(null, Applied(Scope)));
+            restored.Resolve(Fence(Scope), Applied(Scope)).Blocks([X]).ShouldBeFalse();
+        }
+    }
+
+    [Fact]
+    public void Restore_OfTheExactSealedCommitmentKeepsTheLiveHoldersPaths()
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        DispatchState restored = Restore(dispatched);
+        restored.Complete(new CompletionProof(restored, holder, Finished(Scope), NotApplied(Scope)))
+            .Transition.ShouldBe(EvidenceTransitions.Completed);
+        DispatchState unknown = Restore(dispatched.RecordUnknown(After, Skew));
+        unknown.ResolveLateApplied(new LateAppliedProof(unknown, holder, Finished(Scope), Applied(Scope)))
+            .Transition.ShouldBe(EvidenceTransitions.Resolved);
+    }
+
+    [Fact]
+    public void Restore_FabricatedCommitmentCannotBeSettledThroughTheHolderPath()
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        string fabricated = new('e', 64);
+        DispatchState unknown = DispatchState.Restore(
+            dispatched.Binding, EvidenceTransitions.Unknown, Scope, Deadline, fabricated);
+        DispatchState restored = DispatchState.Restore(
+            dispatched.Binding, EvidenceTransitions.Dispatched, Scope, Deadline, fabricated);
+        var reconstructed = new ConsumedCapability(Scope, ConsumptionHash, Convert.FromHexString(fabricated));
+        Should.Throw<InvalidOperationException>(() =>
+            new LateAppliedProof(unknown, holder, Finished(Scope), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() =>
+            new LateAppliedProof(unknown, reconstructed, Finished(Scope), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() =>
+            new CompletionProof(restored, holder, Finished(Scope), Applied(Scope)));
+        unknown.Blocks([X]).ShouldBeTrue();
+        restored.Blocks([X]).ShouldBeTrue();
+    }
+
+    [Theory]
+    [InlineData(EvidenceTransitions.Completed)]
+    [InlineData(EvidenceTransitions.Resolved)]
+    public void Restore_TerminalStatesStayTerminalAndUnblocked(string transition)
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        DispatchState restored = DispatchState.Restore(
+            dispatched.Binding, transition, Scope, dispatched.SendDeadline, dispatched.PermitCommitment);
+        restored.Blocks([X]).ShouldBeFalse();
+        Should.Throw<InvalidOperationException>(() => restored.RecordUnknown(After, Skew));
+        Should.Throw<InvalidOperationException>(() => restored.Resolve(Fence(Scope), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() =>
+            restored.Complete(new CompletionProof(dispatched, holder, Finished(Scope), Applied(Scope))));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void Barrier_IgnoresLedgerKeyAndInteractionAndBlocksWholeOverlappingTransactions(bool unknown)
@@ -303,6 +479,9 @@ public sealed class DispatchStateTests
         changed == 3 ? Guid.NewGuid() : Scope.DispatchId);
 
     private static DispatchFenceProof Fence(DispatchScope scope) => new(scope, [LedgerKey], Fingerprint);
+
+    private static DispatchState Restore(DispatchState persisted) => DispatchState.Restore(
+        persisted.Binding, persisted.Transition, persisted.Scope, persisted.SendDeadline, persisted.PermitCommitment);
 
     private static (DispatchState Dispatched, ConsumedCapability Consumed) LiveDispatch()
     {

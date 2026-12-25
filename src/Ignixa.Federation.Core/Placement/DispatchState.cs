@@ -230,10 +230,14 @@ public sealed class DispatchState
 {
     /// <summary>Starts at a sealed Claimed admission, never at an unverified evidence record.</summary>
     public DispatchState(AdmissionBinding binding)
+        : this(binding ?? throw new ArgumentNullException(nameof(binding)), EvidenceTransitions.Claimed)
     {
-        ArgumentNullException.ThrowIfNull(binding);
+    }
+
+    private DispatchState(AdmissionBinding binding, string transition)
+    {
         Binding = binding;
-        Transition = EvidenceTransitions.Claimed;
+        Transition = transition;
     }
 
     private DispatchState(DispatchState prior, string transition)
@@ -262,6 +266,64 @@ public sealed class DispatchState
     /// Lowercase SHA-256 of the framed v1 domain, four original network-order scope GUIDs and holder nonce.
     /// </summary>
     public string? PermitCommitment { get; private init; }
+
+    /// <summary>
+    /// Rebuilds a persisted ledger state after a restart so a provider can apply <see cref="Blocks"/>,
+    /// <see cref="RecordUnknown"/>, <see cref="Resolve"/> and the holder paths. Returns state only: it never returns
+    /// or creates a capability, nonce, authorization or proof.
+    /// </summary>
+    /// <remarks>
+    /// The inputs must come from the authenticated, sealed ledger record the provider has verified; Restore checks
+    /// only their consistency. Claimed carries no scope, deadline or commitment. Dispatched, Unknown, Completed and
+    /// Resolved carry all three: a scope for this binding's admission, a UTC deadline and a 64-character lowercase
+    /// hex commitment. A restored state grants nothing. Authorizing a restored Claimed needs a unit-issued
+    /// <see cref="ClaimAuthorization"/> for that instance, and the holder paths need the live holder's nonce to match
+    /// the restored commitment, so a fabricated commitment can only be settled through a fence.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="binding"/> or <paramref name="transition"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// The transition is not a dispatch ledger transition, or the other inputs are inconsistent with it.
+    /// </exception>
+    public static DispatchState Restore(
+        AdmissionBinding binding, string transition, DispatchScope? scope, DateTimeOffset? sendDeadline, string? permitCommitment)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        ArgumentNullException.ThrowIfNull(transition);
+        if (transition == EvidenceTransitions.Claimed)
+        {
+            return scope is null && sendDeadline is null && permitCommitment is null
+                ? new DispatchState(binding)
+                : throw new ArgumentException("A Claimed record carries no scope, deadline or commitment.", nameof(transition));
+        }
+
+        if (transition is not (EvidenceTransitions.Dispatched or EvidenceTransitions.Unknown
+            or EvidenceTransitions.Completed or EvidenceTransitions.Resolved))
+        {
+            throw new ArgumentException("Not a dispatch ledger transition.", nameof(transition));
+        }
+
+        if (scope is null || sendDeadline is not { } deadline || permitCommitment is null)
+        {
+            throw new ArgumentException("A dispatched record carries its scope, deadline and commitment.", nameof(transition));
+        }
+
+        if (scope.AdmissionId != binding.AdmissionId)
+        {
+            throw new ArgumentException("The scope belongs to another admission.", nameof(scope));
+        }
+
+        if (deadline.Offset != TimeSpan.Zero)
+        {
+            throw new ArgumentException("The sealed deadline is UTC.", nameof(sendDeadline));
+        }
+
+        return new DispatchState(binding, transition)
+        {
+            Scope = scope,
+            SendDeadline = deadline,
+            PermitCommitment = EvidenceGuard.Sha256Hex(permitCommitment, nameof(permitCommitment)),
+        };
+    }
 
     /// <summary>
     /// Proposes the only Claimed → Dispatched transition. For an abandoned claim exclusively fence the prior
