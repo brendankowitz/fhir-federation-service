@@ -119,9 +119,9 @@ internal sealed partial class FederationPolicy
     /// <summary>
     /// Reads the whole section until two consecutive reads are the same effective configuration, comparing at most
     /// <see cref="SettleAttempts"/> pairs. The reload token alone cannot detect a change under a walk: a provider swaps its
-    /// data before raising it. When the write switch reads off in both reads, they are compared without their write-only
-    /// settings (as <see cref="WithoutWriteSettings"/> removes them), which a read-only host ignores, so a change only to
-    /// those cannot stop it starting; a change to the switch itself is always a change.
+    /// data before raising it. When the write switch reads off in both reads, they are compared as a read-only host sees
+    /// them (<see cref="ReadOnlyProjection"/>), so a change only to settings it ignores cannot stop it starting; a change to
+    /// the switch itself is always a change. The copy returned is the read itself, not the projection.
     /// </summary>
     /// <returns>The settled copy, or <see langword="null"/> when the section kept changing.</returns>
     private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration)
@@ -132,8 +132,8 @@ internal sealed partial class FederationPolicy
             (string? SectionValue, KeyValuePair<string, string?>[] Settings) current = PrimarySearchState.Snapshot(configuration);
             bool readOnly = WritesReadOff(previous.Settings) && WritesReadOff(current.Settings);
             if (string.Equals(previous.SectionValue, current.SectionValue, StringComparison.Ordinal)
-                && (readOnly ? WithoutWriteSettings(previous.Settings) : previous.Settings).AsSpan()
-                    .SequenceEqual(readOnly ? WithoutWriteSettings(current.Settings) : current.Settings, SettingComparer.Instance))
+                && (readOnly ? ReadOnlyProjection(previous.Settings) : previous.Settings).AsSpan()
+                    .SequenceEqual(readOnly ? ReadOnlyProjection(current.Settings) : current.Settings, SettingComparer.Instance))
             {
                 return current;
             }
@@ -142,6 +142,48 @@ internal sealed partial class FederationPolicy
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// The settings a read-only host acts on, for the settle comparison only: all of <c>Writes</c>,
+    /// <c>Host:WriteRoles</c> and every shard's <c>WriteAuth</c> are dropped. A shard row whose only settings were
+    /// <c>WriteAuth</c> keeps one <see langword="null"/> marker, because v1 still sees that row (and refuses it); a row
+    /// with any other setting is present either way, so adding or removing its <c>WriteAuth</c> is no change.
+    /// </summary>
+    private static KeyValuePair<string, string?>[] ReadOnlyProjection(KeyValuePair<string, string?>[] settings)
+    {
+        var kept = new List<KeyValuePair<string, string?>>();
+        var writeOnlyRows = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var readRows = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string?> setting in settings)
+        {
+            string[] segments = setting.Key.Split(ConfigurationPath.KeyDelimiter, 4);
+            if (Is(segments, 0, nameof(FederationOptions.Writes))
+                || (Is(segments, 0, ConfigurationPath.GetSectionKey(SearchHostSettings.SectionName)) && Is(segments, 1, WriteSettings.WriteRolesKey)))
+            {
+                continue;
+            }
+
+            bool shardSetting = Is(segments, 0, nameof(FederationOptions.Shards)) && segments.Length >= 3;
+            if (shardSetting && Is(segments, 2, nameof(ShardOptions.WriteAuth)))
+            {
+                writeOnlyRows.TryAdd(segments[1], ConfigurationPath.Combine(segments[0], segments[1], segments[2]));
+                continue;
+            }
+
+            if (shardSetting)
+            {
+                readRows.Add(segments[1]);
+            }
+
+            kept.Add(setting);
+        }
+
+        kept.AddRange(writeOnlyRows.Where(row => !readRows.Contains(row.Key)).Select(row => KeyValuePair.Create(row.Value, (string?)null)));
+        return [.. kept];
+
+        static bool Is(string[] segments, int index, string name) =>
+            segments.Length > index && string.Equals(segments[index], name, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>True when the write switch in <paramref name="settings"/> is valid and off, as the policy reads it.</summary>

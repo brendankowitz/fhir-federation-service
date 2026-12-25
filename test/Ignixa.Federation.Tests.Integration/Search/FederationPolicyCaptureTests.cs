@@ -115,6 +115,54 @@ public sealed class FederationPolicyCaptureTests
         failure.ShouldBeNull();
     }
 
+    [Fact]
+    public async Task WithWritesOff_AChangeOnlyToWriteRoles_StillSettles()
+    {
+        const string Key = $"Federation:Host:WriteRoles:{QualifiedWriteTests.WriterRole}:0";
+        Dictionary<string, string?> one = WritesOff();
+        Dictionary<string, string?> two = new(one, StringComparer.OrdinalIgnoreCase) { [Key] = "Observation" };
+
+        Exception? failure = await StartAsync(one, two, trigger: Key);
+
+        failure.ShouldBeNull();
+    }
+
+    /// <summary>
+    /// A shard row that has read settings is present whether or not it also has <c>WriteAuth</c>, so with writes off adding
+    /// or removing <c>WriteAuth</c> there is no change.
+    /// </summary>
+    [Fact]
+    public async Task WithWritesOff_WriteAuthAddedAndRemovedOnAShardWithOtherSettings_StillSettles()
+    {
+        Dictionary<string, string?> with = WritesOff();
+        with.Keys.ShouldContain(key => key.StartsWith("Federation:Shards:0:WriteAuth:", StringComparison.OrdinalIgnoreCase));
+        Dictionary<string, string?> without = with.Where(s => !s.Key.StartsWith("Federation:Shards:0:WriteAuth", StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(StringComparer.OrdinalIgnoreCase);
+
+        Exception? failure = await StartAsync(with, without, trigger: "Federation:Shards:0:Id");
+
+        failure.ShouldBeNull();
+    }
+
+    /// <summary>
+    /// A shard row holding only <c>WriteAuth</c> is still a row to v1 (which refuses it), so with writes off its appearing
+    /// and disappearing is a change, and a host whose settings keep doing that does not settle.
+    /// </summary>
+    [Fact]
+    public async Task WithWritesOff_ARowHoldingOnlyWriteAuthAppearingAndDisappearing_FailsStartup()
+    {
+        Dictionary<string, string?> without = WritesOff();
+        Dictionary<string, string?> with = new(without, StringComparer.OrdinalIgnoreCase)
+        {
+            ["Federation:Shards:2:WriteAuth:Type"] = "ManagedIdentity",
+            ["Federation:Shards:2:WriteAuth:Resource"] = "https://fhir.example",
+        };
+
+        Exception? failure = await StartAsync(without, with, trigger: "Federation:Shards:0:Id");
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(Unsettled);
+    }
+
     /// <summary>The switch itself is never ignored: a host whose switch keeps flipping between reads does not settle.</summary>
     [Fact]
     public async Task AWriteSwitchThatFlipsBetweenReads_FailsStartup()

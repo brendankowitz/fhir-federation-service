@@ -25,7 +25,7 @@ internal sealed class WriteSettings
     private const string WritesPath = "Federation:Writes";
     private const string EnabledKey = "Enabled";
     private const string HostPath = "Federation:Host";
-    private const string WriteRolesKey = "WriteRoles";
+    internal const string WriteRolesKey = "WriteRoles";
     private const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
 
     private static readonly string[] CredentialFields =
