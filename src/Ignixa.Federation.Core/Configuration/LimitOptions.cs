@@ -44,11 +44,17 @@ public sealed class CallerLimitOptions
     /// <summary>Gets or sets the most concurrent requests one principal may hold on one replica. Default 4.</summary>
     public int MaxConcurrentRequests { get; set; } = 4;
 
-    /// <summary>Gets or sets the sustained requests per minute one principal may start on one replica. Default 120.</summary>
-    public int RequestsPerMinute { get; set; } = 120;
+    /// <summary>
+    /// Gets or sets the sustained requests per minute one principal may make on one replica: searches, continuation pages
+    /// (each redemption, including a replay) and proxied reads share one bucket. Default 1200 (20 a second).
+    /// </summary>
+    public int RequestsPerMinute { get; set; } = 1200;
 
-    /// <summary>Gets or sets the most requests one principal may start at once from a full bucket. Default 8.</summary>
-    public int Burst { get; set; } = 8;
+    /// <summary>
+    /// Gets or sets the most requests one principal may make at once from a full bucket. Default 100. The bucket refills
+    /// while a client pages, so this is not a page ceiling.
+    /// </summary>
+    public int Burst { get; set; } = 100;
 
     /// <summary>Gets or sets the most concurrent search and read requests one replica serves across all callers. Default 16.</summary>
     public int MaxConcurrentRequestsTotal { get; set; } = 16;

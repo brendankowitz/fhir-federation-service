@@ -79,13 +79,15 @@ has proved it can answer it.
 
 ### Security
 
-- **Caller admission limits, on by default (M-1 mitigation).** Searches and proxied reads are limited per principal
-  (issuer plus `oid`, or `sub`) to 4 concurrent requests and 120 per minute with a burst of 8, and per replica to 16
-  concurrent requests, under `Federation:Limits:Callers`. Over a principal limit the gateway answers 429 `throttled`
-  (with `Retry-After` for the rate limit); a full replica answers 503 `transient`. **Upgrade impact:** a client that
-  previously sent more than this, such as a batch job under one identity, is now throttled; raise the limits for that
-  deployment, or split the work across identities. Limits are per replica and in memory. The counter
-  `federation.caller.rejections` reports refusals by reason.
+- **Behavior change:** caller admission limits are enabled by default. Searches, continuation pages and proxied reads
+  share 1,200 requests/minute, burst 100 and four concurrent requests per principal per replica. Each replica admits 16
+  concurrent requests overall. Previously successful unpaced workloads may receive 429 or 503. Honor `Retry-After`,
+  otherwise use bounded backoff with jitter, and retry the same `next` URL. A refusal does not consume the continuation
+  or extend its lifetime. Clients sharing a service principal share its budget. Review and tune
+  `Federation:Limits:Callers` before deployment. The principal is the issuer plus the token's `oid`, or `sub`; a token
+  with neither is refused with 403. Over a principal limit the gateway answers 429 `throttled` (with `Retry-After` for
+  the rate limit); a full replica answers 503 `transient`. Limits are per replica and in memory, and the counter
+  `federation.caller.rejections` reports refusals by reason. This mitigates, but does not eliminate, M-1.
 
 - Whole-product v1 audit ([docs/security/v1-audit.md](docs/security/v1-audit.md)): no Critical or High findings. The
   Medium finding M-1 (one caller can open a shard's shared circuit breaker) is partly fixed: a probe that proves

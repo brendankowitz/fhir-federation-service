@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using Ignixa.Federation.Core.Diagnostics;
 using Ignixa.Federation.Tests.Integration.Authentication;
+using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
@@ -199,6 +200,191 @@ public sealed class CallerAdmissionTests
 
         snapshot.ShouldContain(tags => tags.Length == 1 && tags[0].Key == "reason" && (string?)tags[0].Value == "principal_rate");
         snapshot.ShouldAllBe(tags => tags.All(tag => tag.Key == "reason"));
+    }
+
+    // Blocking group 2: the container oracle's sequential pager, under the shipped defaults. One search and 99 redemptions of
+    // its next link (each charged, as a replay is) come from a fresh bucket with no refusal.
+    [Fact]
+    public async Task UnderTheDefaults_ASequentialClientMakesOneHundredRequestsFromAFreshBucket_WithNoRefusal()
+    {
+        using SearchHost host = StartWithDefaults();
+        string caller = Caller(host, "pager");
+        SearchResult first = await host.GetAsync(Query + "&_count=1", caller);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        string next = first.Link("next").ShouldNotBeNull();
+
+        for (int i = 0; i < 99; i++)
+        {
+            SearchResult page = await host.FollowAsync(next, caller);
+            page.StatusCode.ShouldBe(HttpStatusCode.OK, $"request {i + 2}: {page.Body}");
+        }
+    }
+
+    // Blocking group 1: the shipped bucket refills at 20 a second, and a rate refusal asks for one second.
+    [Fact]
+    public async Task UnderTheDefaults_ASpentBucketRefillsAtTwentyPerSecond()
+    {
+        using SearchHost host = StartWithDefaults();
+        string caller = Caller(host, "refill");
+        SearchResult refused = await DrainUntilRefusedAsync(host, caller, limit: 1000);
+        refused.IssueCode.ShouldBe("throttled");
+        refused.RetryAfter.ShouldBe("1");
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await Task.Delay(TimeSpan.FromSeconds(1.5), TestContext.Current.CancellationToken);
+        int admitted = 0;
+        while ((await host.GetAsync(Query, caller)).StatusCode == HttpStatusCode.OK)
+        {
+            admitted++;
+            admitted.ShouldBeLessThan(1000);
+        }
+
+        double seconds = clock.Elapsed.TotalSeconds;
+        admitted.ShouldBeGreaterThanOrEqualTo(25, $"1.5 s at 20/s refills 30 tokens; {seconds:F2} s elapsed");
+        admitted.ShouldBeLessThanOrEqualTo((int)Math.Ceiling(20 * seconds) + 2, $"{seconds:F2} s elapsed");
+    }
+
+    // Blocking group 3: searches, continuations and reads spend one bucket; after Retry-After the same next link succeeds.
+    [Fact]
+    public async Task SearchesContinuationsAndReads_ShareOneBucket_AndTheSameNextLinkSucceedsAfterRetryAfter()
+    {
+        using SearchHost host = Start(requestsPerMinute: 60, burst: 4);
+        string caller = Caller(host, "mixed");
+        SearchResult first = await host.GetAsync(Query + "&_count=1", caller);
+        string next = first.Link("next").ShouldNotBeNull();
+        (await host.GetAsync("/shards/k7q2/Patient/p1", caller)).StatusCode.ShouldNotBe(HttpStatusCode.TooManyRequests);
+        SearchResult followed = await host.FollowAsync(next, caller);
+        followed.StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        int calls = host.Shards.Calls.Count;
+
+        SearchResult refused = await host.FollowAsync(next, caller);
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        int seconds = int.Parse(refused.RetryAfter.ShouldNotBeNull(), System.Globalization.CultureInfo.InvariantCulture);
+        host.Shards.Calls.Count.ShouldBe(calls);
+        await Task.Delay(TimeSpan.FromSeconds(seconds + 0.2), TestContext.Current.CancellationToken);
+        SearchResult retried = await host.FollowAsync(next, caller);
+        retried.StatusCode.ShouldBe(HttpStatusCode.OK, retried.Body);
+        retried.Entries.ShouldBe(followed.Entries);
+    }
+
+    // Blocking group 5: under the defaults the seventeenth request in flight on a replica is refused, whoever sends it.
+    [Fact]
+    public async Task UnderTheDefaults_TheSeventeenthRequestInFlightOnAReplica_IsRefusedWith503()
+    {
+        using SearchHost host = StartWithDefaults();
+        host.Shards.Hang = true;
+        var held = new List<Task<SearchResult>>();
+        for (int principal = 0; principal < 4; principal++)
+        {
+            string caller = Caller(host, $"busy-{principal}");
+            for (int request = 0; request < 4; request++)
+            {
+                int before = host.Shards.Calls.Count;
+                held.Add(host.GetAsync(Query, caller));
+                await WaitForAsync(() => host.Shards.Calls.Count > before);
+            }
+        }
+
+        SearchResult refused = await host.GetAsync(Query, Caller(host, "seventeenth"));
+
+        refused.StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
+        refused.IssueCode.ShouldBe("transient");
+        host.Shards.ReleaseParked();
+        foreach (Task<SearchResult> request in held)
+        {
+            (await request).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+    }
+
+    // Blocking group 6: refusals spend no token; permits come back after completion, failure and cancellation.
+    [Fact]
+    public async Task ConcurrencyRefusals_SpendNoToken_AndPermitsReturnAfterFailureAndCancellation()
+    {
+        using SearchHost host = Start(concurrency: 1, requestsPerMinute: 1, burst: 4);
+        string caller = Caller(host, "returns");
+        host.Shards.Hang = true;
+        using var abort = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task<SearchResult> cancelled = host.GetCancellableAsync(Query, caller, abort.Token);
+        await host.Shards.Hanging.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        for (int i = 0; i < 5; i++)
+        {
+            (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        }
+
+        // Token 1 spent; cancellation must return the permit.
+        await abort.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(cancelled);
+        host.Shards.ReleaseParked();
+        host.Shards.Hang = false;
+        SearchResult afterCancel = await WaitForAdmissionAsync(host, Query, caller);
+        afterCancel.StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        // Token 3: a backend failure must return the permit too.
+        host.Shards.FailingShard = "west";
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.BadGateway);
+        host.Shards.FailingShard = null;
+
+        // Token 4 is still there: the five concurrency refusals spent none.
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+    }
+
+    // Blocking group 7: a capability refresh keeps the budgets, and idle eviction cannot restore a spent bucket.
+    [Fact]
+    public async Task ASpentBucket_SurvivesACapabilityRefresh_AndIdleEviction()
+    {
+        using SearchHost host = Start(requestsPerMinute: 1, burst: 1);
+        string caller = Caller(host, "survivor");
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        host.Services.GetRequiredService<Ignixa.Federation.Api.Search.IFederationCapabilityPublisher>().Publish(SearchWorld.Capabilities());
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+
+        // The partitioned limiter evicts partitions idle for 10 s; a bucket that is not full is never idle. One token
+        // takes 60 s to refill at this rate.
+        await Task.Delay(TimeSpan.FromSeconds(12), TestContext.Current.CancellationToken);
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+    }
+
+    private static SearchHost StartWithDefaults() =>
+        SearchHost.Start(setup =>
+        {
+            foreach (string key in setup.Settings.Keys.Where(k => k.StartsWith(Callers, StringComparison.Ordinal)).ToArray())
+            {
+                setup.Settings.Remove(key);
+            }
+        });
+
+    private static async Task<SearchResult> DrainUntilRefusedAsync(SearchHost host, string caller, int limit)
+    {
+        for (int i = 0; i < limit; i++)
+        {
+            SearchResult result = await host.GetAsync(Query, caller);
+            if (result.StatusCode != HttpStatusCode.OK)
+            {
+                return result;
+            }
+        }
+
+        throw new InvalidOperationException($"No refusal in {limit} requests.");
+    }
+
+    private static async Task<SearchResult> WaitForAdmissionAsync(SearchHost host, string path, string caller)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            SearchResult result = await host.GetAsync(path, caller);
+            if (result.StatusCode != HttpStatusCode.TooManyRequests || result.RetryAfter is not null)
+            {
+                return result;
+            }
+
+            await Task.Delay(20, guard.Token);
+        }
     }
 
     private static SearchHost Start(int concurrency = 100, int requestsPerMinute = 6000, int burst = 1000, int total = 100) =>
