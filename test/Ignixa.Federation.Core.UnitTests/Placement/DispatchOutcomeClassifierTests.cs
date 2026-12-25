@@ -1,6 +1,7 @@
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Core.UnitTests.Shards;
 using Shouldly;
 
 namespace Ignixa.Federation.Core.UnitTests.Placement;
@@ -67,30 +68,63 @@ public sealed class DispatchOutcomeClassifierTests
     }
 
     [Theory]
-    [InlineData("Patient/abc")]
-    [InlineData("Patient/abc/_history/1")]
-    [InlineData("https://shard-a.example/fhir/Patient/abc/_history/2")]
-    [InlineData("https://shard-a.example/fhir/Patient/abc?_format=json")]
-    public void Create201_IsAppliedWhenTheLocationNamesTheReservedTypeAndId(string location)
+    [InlineData("https://east.example/fhir/Patient/abc")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/2")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/V1.a-2")]
+    [InlineData("HTTPS://East.Example/fhir/Patient/abc")]
+    public void Create201_IsAppliedOnlyWhenTheLocationIsTheReservedFullUrl(string location)
     {
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, DispatchCorroboration.Created(Reserved, location))
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created(location))
             .ShouldBe(DispatchFact.Applied);
     }
 
     [Theory]
     [InlineData(null)]
     [InlineData("")]
-    [InlineData("Patient/abd")]
-    [InlineData("Patient/ABC")]
-    [InlineData("Observation/abc")]
-    [InlineData("Patient/abc/")]
-    [InlineData("abc")]
-    [InlineData("Patient/abd/_history/1")]
-    [InlineData("https://shard-a.example/fhir/Patient/abc/_history")]
-    [InlineData("https://shard-a.example/fhir/Patient")]
-    public void Create201_IsIndeterminateWhenTheLocationDoesNotNameTheReservedIdentity(string? location)
+    [InlineData("https://evil.example/Patient/abc")]
+    [InlineData("https://evil.example/fhir/Patient/abc")]
+    [InlineData("https://west.example/fhir/Patient/abc")]
+    [InlineData("https://east.example.evil/fhir/Patient/abc")]
+    [InlineData("https://user@east.example/fhir/Patient/abc")]
+    [InlineData("https://east.example:443/fhir/Patient/abc")]
+    [InlineData("http://east.example/fhir/Patient/abc")]
+    [InlineData("//east.example/fhir/Patient/abc")]
+    [InlineData("foo/Patient/abc")]
+    [InlineData("Observation/Patient/abc")]
+    [InlineData("Patient/abc")]
+    [InlineData("Patient/abc/_history/1")]
+    [InlineData("/fhir/Patient/abc")]
+    [InlineData("https://east.example/x/fhir/Patient/abc")]
+    [InlineData("https://east.example/FHIR/Patient/abc")]
+    [InlineData("https://east.example/fhir/Observation/abc")]
+    [InlineData("https://east.example/fhir/Patient/ABC")]
+    [InlineData("https://east.example/fhir/Patient/abcd")]
+    [InlineData("https://east.example/fhir/Patient/abc/")]
+    [InlineData("https://east.example/fhir/Patient/abc ")]
+    [InlineData("https://east.example/fhir/Patient/abc#x")]
+    [InlineData("https://east.example/fhir/Patient/abc?_format=json")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/")]
+    [InlineData("https://east.example/fhir/Patient/abc/_HISTORY/2")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/2/")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/1/2")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/2#x")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/2?x=1")]
+    public void Create201_IsIndeterminateForAnyOtherLocation(string? location)
     {
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, DispatchCorroboration.Created(Reserved, location))
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created(location))
+            .ShouldBeNull();
+    }
+
+    [Fact]
+    public void Create201_ChecksTheFullUrlOfTheReservedShardBase()
+    {
+        ShardRegistry rooted = TestShards.Create(TestShards.Shard("east", "k7q2", "https://root.example/"));
+
+        Created("https://root.example/Patient/abc", rooted).ShouldNotBeNull();
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created("https://root.example/Patient/abc", rooted))
+            .ShouldBe(DispatchFact.Applied);
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created("https://root.example/fhir/Patient/abc", rooted))
             .ShouldBeNull();
     }
 
@@ -111,7 +145,7 @@ public sealed class DispatchOutcomeClassifierTests
     public void Success_IsIndeterminateWithoutTheMatchingCorroboration()
     {
         DispatchCorroboration entries = DispatchCorroboration.Entries(1, [DispatchFact.Applied]);
-        DispatchCorroboration created = DispatchCorroboration.Created(Reserved, "Patient/abc");
+        DispatchCorroboration created = Created("https://east.example/fhir/Patient/abc");
 
         DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, null).ShouldBeNull();
         DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, entries).ShouldBeNull();
@@ -122,7 +156,11 @@ public sealed class DispatchOutcomeClassifierTests
     [Fact]
     public void Corroboration_RefusesInvalidInputs()
     {
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(null!, "Patient/abc"));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(null!, Registry, "Patient/abc"));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(Reserved, null!, "Patient/abc"));
+        Exception unknownShard = Should.Throw<ArgumentException>(() =>
+            DispatchCorroboration.Created(Reserved, TestShards.Create(TestShards.West()), "Patient/abc"));
+        unknownShard.Message.ShouldNotContain("abc");
         Should.Throw<ArgumentOutOfRangeException>(() => DispatchCorroboration.Entries(0, []));
         Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(1, null!));
     }
@@ -197,17 +235,22 @@ public sealed class DispatchOutcomeClassifierTests
         new DispatchEvidence(Scope, DispatchFact.Applied, Hash).Certification.ShouldBeNull();
     }
 
-    private static readonly QualifiedIdentity Reserved = new(ShardAlias.Parse("shard-a"), ResourceType.Parse("Patient"), ResourceId.Parse("abc"));
+    // east (alias k7q2): https://east.example/fhir; west (alias p9xm): https://west.example/fhir.
+    private static readonly ShardRegistry Registry = TestShards.Create(TestShards.East(), TestShards.West());
+    private static readonly QualifiedIdentity Reserved = new(ShardAlias.Parse("k7q2"), ResourceType.Parse("Patient"), ResourceId.Parse("abc"));
 
     private static DispatchInteraction Parse(string interaction) => Enum.Parse<DispatchInteraction>(interaction);
 
     // The corroboration a fully successful dispatch of this interaction would carry, so only the status varies.
     private static DispatchCorroboration? Corroborating(DispatchInteraction interaction) => interaction switch
     {
-        DispatchInteraction.Create => DispatchCorroboration.Created(Reserved, "https://shard-a.example/fhir/Patient/abc/_history/1"),
+        DispatchInteraction.Create => Created("https://east.example/fhir/Patient/abc/_history/1"),
         DispatchInteraction.Transaction => DispatchCorroboration.Entries(2, [DispatchFact.Applied, DispatchFact.Applied]),
         _ => null,
     };
+
+    private static DispatchCorroboration Created(string? location, ShardRegistry? registry = null) =>
+        DispatchCorroboration.Created(Reserved, registry ?? Registry, location);
 
     private static DispatchFact? Transaction200(DispatchFact?[] entries, int frozen) =>
         DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, DispatchCorroboration.Entries(frozen, entries));

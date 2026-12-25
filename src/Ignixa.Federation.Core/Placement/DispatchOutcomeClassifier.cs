@@ -26,13 +26,15 @@ internal enum DispatchInteraction
 /// dispatch scope through <see cref="DispatchEvidence"/> and authenticates the durable records before any transition.
 /// </para>
 /// <para>
-/// Without a certification only these are Applied: create <c>201</c> whose <c>Location</c> names the reserved type
-/// and id (<see cref="DispatchCorroboration.Created"/>); update or delete <c>200</c> or <c>204</c>; transaction
-/// <c>200</c> with an Applied outcome for every frozen entry (<see cref="DispatchCorroboration.Entries"/>). Every
-/// other status, interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update
-/// <c>201</c>, transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>. The
-/// <c>Location</c> check covers the path only; the unit verifies its shard and base URL through
-/// <see cref="DispatchEvidence"/>.
+/// Without a certification only these are Applied: create <c>201</c> whose <c>Location</c> is exactly the reserved
+/// resource's full URL on its shard, <c>{fullUrl}</c> or <c>{fullUrl}/_history/{vid}</c>
+/// (<see cref="DispatchCorroboration.Created"/>); update or delete <c>200</c> or <c>204</c>; transaction <c>200</c>
+/// with an Applied outcome for every frozen entry (<see cref="DispatchCorroboration.Entries"/>). Every other status,
+/// interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>,
+/// transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>. The <c>Location</c>
+/// check compares scheme and authority case-insensitively and the path ordinally, and fails closed on a relative or
+/// prefixed reference, a foreign base, a query, a fragment, a trailing slash, an empty version or a <c>_history</c>
+/// segment in another case.
 /// </para>
 /// <para>
 /// A rejection status alone never proves a dispatch had no effect: a retried, proxied or queued copy may have

@@ -39,7 +39,6 @@ public sealed class IdentityRedactionTests
         [typeof(RoutingSnapshot)] = new RoutingSnapshot(
             new string('0', 64), 1, 1, new ActivationVersion(Guid.NewGuid(), 0), new DeletePlacement(Identity),
             [new Assignment(Key, Identity.ShardAlias, 1, 1)], [Row]),
-        [typeof(DispatchCorroboration)] = DispatchCorroboration.Created(Identity, $"Patient/{RawId}"),
         [typeof(AdmissionBinding)] = new AdmissionBinding(
             new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1), [Identity]),
     };
