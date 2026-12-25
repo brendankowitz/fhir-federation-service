@@ -24,6 +24,11 @@ public sealed class HmacPlacementKeyProtector : IPlacementKeyProtector
     /// <summary>Copies the identity key and validates the lineage ID.</summary>
     /// <param name="key">At least <see cref="MinimumKeyLength"/> bytes of identity key; copied.</param>
     /// <param name="keyId">1 to 64 ASCII letters, digits, '.', '_' or '-'.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="keyId"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="key"/> is shorter than <see cref="MinimumKeyLength"/> bytes, or <paramref name="keyId"/> is
+    /// malformed.
+    /// </exception>
     public HmacPlacementKeyProtector(ReadOnlySpan<byte> key, string keyId)
     {
         KeyId = PlacementLockKey.ValidKeyId(keyId, nameof(keyId));

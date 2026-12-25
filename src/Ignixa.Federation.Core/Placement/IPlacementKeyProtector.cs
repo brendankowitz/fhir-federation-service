@@ -27,6 +27,8 @@ public interface IPlacementKeyProtector
     /// <param name="lockClass">The lock class, which is also bound into the digest.</param>
     /// <param name="framedIdentity">The nonempty canonical framed identity.</param>
     /// <returns>The keyed lock identifier.</returns>
+    /// <exception cref="ArgumentException"><paramref name="framedIdentity"/> is empty.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="lockClass"/> is not a defined class.</exception>
     PlacementLockKey ProtectLock(PlacementLockClass lockClass, ReadOnlySpan<byte> framedIdentity);
 
     /// <summary>Computes the evidence record key that names one chain.</summary>
@@ -36,11 +38,13 @@ public interface IPlacementKeyProtector
     /// in the chain shares the key across attempts and activations.
     /// </param>
     /// <returns>64 lowercase hex characters.</returns>
+    /// <exception cref="ArgumentException"><paramref name="framedChainIdentity"/> is empty.</exception>
     string ProtectRecordKey(ReadOnlySpan<byte> framedChainIdentity);
 
     /// <summary>Computes the admission fingerprint for a canonical request encoding.</summary>
     /// <param name="canonicalRequest">The nonempty canonical request bytes before substitutions.</param>
     /// <returns>64 lowercase hex characters.</returns>
+    /// <exception cref="ArgumentException"><paramref name="canonicalRequest"/> is empty.</exception>
     string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest);
 
     /// <summary>Computes the persisted ledger lookup L for a canonical framed ledger identity.</summary>
@@ -52,5 +56,6 @@ public interface IPlacementKeyProtector
     /// The <see cref="PlacementLockClass.Ledger"/> applock is <see cref="ProtectLock"/> over the same frame, a
     /// separate derivation under another domain, so the persisted index and the lock name never coincide.
     /// </remarks>
+    /// <exception cref="ArgumentException"><paramref name="framedLedgerIdentity"/> is empty.</exception>
     string ProtectLedgerLookup(ReadOnlySpan<byte> framedLedgerIdentity);
 }
