@@ -21,18 +21,43 @@ internal enum DispatchInteraction
 /// returns <see cref="DispatchFact.Finished"/>.
 /// </summary>
 /// <remarks>
+/// <para>
+/// The result is input to the unit's verification, never proof on its own: the unit still binds it to the exact
+/// dispatch scope through <see cref="DispatchEvidence"/> and authenticates the durable records before any transition.
+/// </para>
+/// <para>
+/// Without a certification only these are Applied: create <c>201</c> whose <c>Location</c> names the reserved type
+/// and id (<see cref="DispatchCorroboration.Created"/>); update or delete <c>200</c> or <c>204</c>; transaction
+/// <c>200</c> with an Applied outcome for every frozen entry (<see cref="DispatchCorroboration.Entries"/>). Every
+/// other status, interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update
+/// <c>201</c>, transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>. The
+/// <c>Location</c> check covers the path only; the unit verifies its shard and base URL through
+/// <see cref="DispatchEvidence"/>.
+/// </para>
+/// <para>
 /// A rejection status alone never proves a dispatch had no effect: a retried, proxied or queued copy may have
 /// applied first, so create 409/412 at the reserved ID, update 412, delete 404/410/412 and transaction rejections
-/// are indeterminate without a <see cref="WholeDispatchCertification"/>. Indeterminate keeps the operation
-/// Dispatched until Unknown is due, keeps reservations and barriers, and never resends. A completed 2xx other than
-/// 202 is Applied; a 2xx contradicts a no-effect certification and is indeterminate. The caller still binds the
-/// resulting fact to the exact dispatch scope through <see cref="DispatchEvidence"/>.
+/// are indeterminate without a <see cref="WholeDispatchCertification"/>. With a certification any <c>2xx</c>
+/// contradicts its no-effect claim and is indeterminate. Indeterminate keeps the operation Dispatched until Unknown
+/// is due, keeps reservations and barriers, and never resends.
+/// </para>
 /// </remarks>
 internal static class DispatchOutcomeClassifier
 {
     /// <summary>Classifies one response; <paramref name="status"/> is null when no response arrived.</summary>
+    /// <param name="interaction">The interaction that was dispatched.</param>
+    /// <param name="status">The HTTP status, or null when no response arrived.</param>
+    /// <param name="certification">The whole-dispatch certification for the exact scope, if any.</param>
+    /// <param name="corroboration">
+    /// The response content a create or transaction success needs; ignored for update and delete.
+    /// </param>
+    /// <returns>The fact, or null when the response is indeterminate.</returns>
     /// <exception cref="ArgumentOutOfRangeException">The interaction is undefined or the status is not an HTTP status.</exception>
-    internal static DispatchFact? Classify(DispatchInteraction interaction, int? status, WholeDispatchCertification? certification)
+    internal static DispatchFact? Classify(
+        DispatchInteraction interaction,
+        int? status,
+        WholeDispatchCertification? certification,
+        DispatchCorroboration? corroboration)
     {
         if (!Enum.IsDefined(interaction))
         {
@@ -44,12 +69,19 @@ internal static class DispatchOutcomeClassifier
             throw new ArgumentOutOfRangeException(nameof(status));
         }
 
-        bool success = status is >= 200 and < 300;
         if (certification is null)
         {
-            return success && status != 202 ? DispatchFact.Applied : null;
+            bool applied = (interaction, status) switch
+            {
+                (DispatchInteraction.Create, 201) => corroboration?.NamesReservedIdentity == true,
+                (DispatchInteraction.Update or DispatchInteraction.Delete, 200 or 204) => true,
+                (DispatchInteraction.Transaction, 200) => corroboration?.EveryFrozenEntryApplied == true,
+                _ => false,
+            };
+            return applied ? DispatchFact.Applied : null;
         }
 
+        bool success = status is >= 200 and < 300;
         bool rejection = status is >= 400 and < 500;
         return certification.Basis switch
         {

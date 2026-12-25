@@ -1,4 +1,6 @@
+using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
 using Shouldly;
 
 namespace Ignixa.Federation.Core.UnitTests.Placement;
@@ -29,29 +31,100 @@ public sealed class DispatchOutcomeClassifierTests
     [InlineData(nameof(DispatchInteraction.Delete), null)]
     public void RejectionOrNoResponseWithoutCertification_IsIndeterminate(string interaction, int? status)
     {
-        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification: null).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification: null, Corroborating(Parse(interaction))).ShouldBeNull();
+    }
+
+    public static TheoryData<string, int?> InteractionByStatus()
+    {
+        int?[] statuses = [null, 100, 101, 200, 201, 202, 203, 204, 205, 206, 207, 226, 300, 301, 302, 304, 307, 400, 401, 403, 404, 409, 410, 412, 422, 429, 500, 502, 503, 504];
+        var data = new TheoryData<string, int?>();
+        foreach (DispatchInteraction interaction in Enum.GetValues<DispatchInteraction>())
+        {
+            foreach (int? status in statuses)
+            {
+                data.Add(interaction.ToString(), status);
+            }
+        }
+
+        return data;
     }
 
     [Theory]
-    [InlineData(nameof(DispatchInteraction.Create), 201)]
-    [InlineData(nameof(DispatchInteraction.Create), 200)]
-    [InlineData(nameof(DispatchInteraction.Update), 200)]
-    [InlineData(nameof(DispatchInteraction.Delete), 204)]
-    [InlineData(nameof(DispatchInteraction.Delete), 200)]
-    [InlineData(nameof(DispatchInteraction.Transaction), 200)]
-    public void CompletedSuccess_IsApplied(string interaction, int status)
+    [MemberData(nameof(InteractionByStatus))]
+    public void Uncertified_IsAppliedOnlyForTheListedSuccessStatusOfEachInteraction(string interaction, int? status)
     {
-        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification: null).ShouldBe(DispatchFact.Applied);
+        DispatchInteraction parsed = Parse(interaction);
+        bool listed = (parsed, status) switch
+        {
+            (DispatchInteraction.Create, 201) => true,
+            (DispatchInteraction.Update or DispatchInteraction.Delete, 200 or 204) => true,
+            (DispatchInteraction.Transaction, 200) => true,
+            _ => false,
+        };
+
+        DispatchOutcomeClassifier.Classify(parsed, status, certification: null, Corroborating(parsed))
+            .ShouldBe(listed ? DispatchFact.Applied : null);
     }
 
     [Theory]
-    [InlineData(nameof(DispatchInteraction.Create))]
-    [InlineData(nameof(DispatchInteraction.Update))]
-    [InlineData(nameof(DispatchInteraction.Delete))]
-    [InlineData(nameof(DispatchInteraction.Transaction))]
-    public void AcceptedForLaterProcessing_IsIndeterminate(string interaction)
+    [InlineData("Patient/abc")]
+    [InlineData("Patient/abc/_history/1")]
+    [InlineData("https://shard-a.example/fhir/Patient/abc/_history/2")]
+    [InlineData("https://shard-a.example/fhir/Patient/abc?_format=json")]
+    public void Create201_IsAppliedWhenTheLocationNamesTheReservedTypeAndId(string location)
     {
-        DispatchOutcomeClassifier.Classify(Parse(interaction), 202, certification: null).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, DispatchCorroboration.Created(Reserved, location))
+            .ShouldBe(DispatchFact.Applied);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("Patient/abd")]
+    [InlineData("Patient/ABC")]
+    [InlineData("Observation/abc")]
+    [InlineData("Patient/abc/")]
+    [InlineData("abc")]
+    [InlineData("Patient/abd/_history/1")]
+    [InlineData("https://shard-a.example/fhir/Patient/abc/_history")]
+    [InlineData("https://shard-a.example/fhir/Patient")]
+    public void Create201_IsIndeterminateWhenTheLocationDoesNotNameTheReservedIdentity(string? location)
+    {
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, DispatchCorroboration.Created(Reserved, location))
+            .ShouldBeNull();
+    }
+
+    [Fact]
+    public void Transaction200_IsIndeterminateForAPartialOrMismatchedBundle()
+    {
+        Transaction200([DispatchFact.Applied, DispatchFact.Applied], frozen: 2).ShouldBe(DispatchFact.Applied);
+
+        Transaction200([DispatchFact.Applied], frozen: 2).ShouldBeNull();
+        Transaction200([DispatchFact.Applied, DispatchFact.Applied, DispatchFact.Applied], frozen: 2).ShouldBeNull();
+        Transaction200([DispatchFact.Applied, null], frozen: 2).ShouldBeNull();
+        Transaction200([DispatchFact.Applied, DispatchFact.DefinitelyNotApplied], frozen: 2).ShouldBeNull();
+        Transaction200([DispatchFact.Finished, DispatchFact.Applied], frozen: 2).ShouldBeNull();
+        Transaction200([], frozen: 1).ShouldBeNull();
+    }
+
+    [Fact]
+    public void Success_IsIndeterminateWithoutTheMatchingCorroboration()
+    {
+        DispatchCorroboration entries = DispatchCorroboration.Entries(1, [DispatchFact.Applied]);
+        DispatchCorroboration created = DispatchCorroboration.Created(Reserved, "Patient/abc");
+
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, null).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, entries).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, null).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, created).ShouldBeNull();
+    }
+
+    [Fact]
+    public void Corroboration_RefusesInvalidInputs()
+    {
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(null!, "Patient/abc"));
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchCorroboration.Entries(0, []));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(1, null!));
     }
 
     [Theory]
@@ -65,10 +138,10 @@ public sealed class DispatchOutcomeClassifierTests
     {
         WholeDispatchCertification certification = Certified(WholeDispatchBasis.AtMostOnceRejection);
 
-        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Parse(interaction), 500, certification).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(Parse(interaction), null, certification).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(Parse(interaction), 200, certification).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
+        DispatchOutcomeClassifier.Classify(Parse(interaction), 500, certification, Corroborating(Parse(interaction))).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Parse(interaction), null, certification, Corroborating(Parse(interaction))).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Parse(interaction), 200, certification, Corroborating(Parse(interaction))).ShouldBeNull();
     }
 
     [Theory]
@@ -80,8 +153,8 @@ public sealed class DispatchOutcomeClassifierTests
     {
         WholeDispatchCertification certification = Certified(WholeDispatchBasis.IndependentNoEffect);
 
-        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Parse(interaction), 201, certification).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
+        DispatchOutcomeClassifier.Classify(Parse(interaction), 201, certification, Corroborating(Parse(interaction))).ShouldBeNull();
     }
 
     [Fact]
@@ -93,9 +166,9 @@ public sealed class DispatchOutcomeClassifierTests
     [Fact]
     public void Classify_RefusesUndefinedInputs()
     {
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify((DispatchInteraction)0, 200, null));
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 99, null));
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 600, null));
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify((DispatchInteraction)0, 200, null, null));
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 99, null, null));
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 600, null, null));
     }
 
     [Fact]
@@ -124,7 +197,20 @@ public sealed class DispatchOutcomeClassifierTests
         new DispatchEvidence(Scope, DispatchFact.Applied, Hash).Certification.ShouldBeNull();
     }
 
+    private static readonly QualifiedIdentity Reserved = new(ShardAlias.Parse("shard-a"), ResourceType.Parse("Patient"), ResourceId.Parse("abc"));
+
     private static DispatchInteraction Parse(string interaction) => Enum.Parse<DispatchInteraction>(interaction);
+
+    // The corroboration a fully successful dispatch of this interaction would carry, so only the status varies.
+    private static DispatchCorroboration? Corroborating(DispatchInteraction interaction) => interaction switch
+    {
+        DispatchInteraction.Create => DispatchCorroboration.Created(Reserved, "https://shard-a.example/fhir/Patient/abc/_history/1"),
+        DispatchInteraction.Transaction => DispatchCorroboration.Entries(2, [DispatchFact.Applied, DispatchFact.Applied]),
+        _ => null,
+    };
+
+    private static DispatchFact? Transaction200(DispatchFact?[] entries, int frozen) =>
+        DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, DispatchCorroboration.Entries(frozen, entries));
 
     private static WholeDispatchCertification Certified(WholeDispatchBasis basis) => new(Scope, basis, Hash);
 }

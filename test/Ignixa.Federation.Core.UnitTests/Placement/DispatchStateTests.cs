@@ -229,7 +229,7 @@ public sealed class DispatchStateTests
     public void Complete_IsUnreachableFromAnUncertifiedRejection_TheOperationStaysDispatched()
     {
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
-        DispatchFact? fact = DispatchOutcomeClassifier.Classify(DispatchInteraction.Update, 412, certification: null);
+        DispatchFact? fact = DispatchOutcomeClassifier.Classify(DispatchInteraction.Update, 412, certification: null, corroboration: null);
 
         fact.ShouldBeNull();
         Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Fingerprint));
@@ -237,7 +237,7 @@ public sealed class DispatchStateTests
         dispatched.RecordUnknown(After, Skew).Blocks([X]).ShouldBeTrue();
 
         var certification = new WholeDispatchCertification(Scope, WholeDispatchBasis.AtMostOnceRejection, Fingerprint);
-        DispatchFact certified = DispatchOutcomeClassifier.Classify(DispatchInteraction.Update, 412, certification)!.Value;
+        DispatchFact certified = DispatchOutcomeClassifier.Classify(DispatchInteraction.Update, 412, certification, corroboration: null)!.Value;
         dispatched.Complete(new CompletionProof(dispatched, holder, Finished(Scope),
                 new DispatchEvidence(Scope, certified, Fingerprint, certification)))
             .Blocks([X]).ShouldBeFalse();
