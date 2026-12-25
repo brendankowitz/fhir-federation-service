@@ -223,11 +223,20 @@ public interface IPlacementCatalog
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="nextState"/> is not the one legal successor of the expected state.</exception>
     /// <exception cref="PlacementConflictException">
-    /// The current row differs from <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
+    /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry) and differs from
+    /// <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
     /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>. The comparison sees the unit's own provisional
     /// rows, so the conflict is publishable only under the rule in the Units remarks.
     /// </exception>
-    /// <exception cref="PlacementUnavailableException">The row is absent; identity rows are never deleted.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// Raised before the row is compared with <paramref name="expected"/>, whether or not they match. Under the mutation
+    /// locks the provider requires exactly one current identity row for the expected identity, and exactly one
+    /// assignment for that row's stored key, on a registered shard whose alias and
+    /// <see cref="Assignment.PlacementEpoch"/> match the row. An absent row (identity rows are never deleted), more than
+    /// one row, a missing or ambiguous assignment, an unregistered shard, or an alias or epoch mismatch is inconsistent
+    /// data, never a <see cref="PlacementRejectReason.Retired"/> or <see cref="PlacementRejectReason.Occupied"/>
+    /// conflict.
+    /// </exception>
     Task<IdentityRecord> TransitionAsync(
         IdentityRecord expected,
         IdentityState nextState,
