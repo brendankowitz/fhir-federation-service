@@ -1,0 +1,310 @@
+using Ignixa.Federation.Core.Shards;
+
+namespace Ignixa.Federation.Core.Placement;
+
+/// <summary>
+/// The placement directory: persisted key-to-shard assignments and exact identity rows (design §2, I/O).
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Versions.</b> <see cref="RoutingSnapshot.Generation"/> is fixed at 1 and <see cref="RoutingSnapshot.PolicyVersion"/>
+/// starts at 1; neither changes with writes. <see cref="RoutingSnapshot.CatalogVersion"/> is an activation-qualified
+/// SQL committed base and increments transactionally once per effective directory row mutation; it does not move on
+/// a miss, a losing claim, a rollback, a probe or a ledger-only change. Catalog versions are comparable only within
+/// one <see cref="ActivationVersion.ActivationId"/>; the published contiguous prefix is tracked separately by
+/// <see cref="PublishedWatermark"/>. A catalog version is never a compare-and-swap token for unrelated keys. This SQL
+/// committed base can include pending units; the published prefix advances only through contiguous fully verified
+/// seal ranges. Disjoint sealed effects can be used locally, but sealing 12 cannot certify 12 while 11 is pending.
+/// An irrecoverable gap keeps writes closed. Verify ledger-only and cross-key membership separately. After a restore
+/// to fully accounted H, the next allocated catalog version is H+1.
+/// Qualify snapshots, cache entries, external watermarks and version/continuation tokens by activation GUID;
+/// reject old generations before use. Assignment.Version remains a per-key expectation inside that activation.
+/// </para>
+/// <para>
+/// <b>Units.</b> Every mutation (<see cref="ClaimAsync"/>, <see cref="ReserveIdentityAsync"/> and
+/// <see cref="TransitionAsync"/>) requires a live <see cref="IPlacementUnitOfWork"/> and never runs in a transaction of
+/// its own: a <see langword="null"/> unit throws <see cref="ArgumentNullException"/> before any work. A mutation's
+/// result is provisional and private to its unit until <see cref="IPlacementUnitOfWork.CommitAsync"/> succeeds, and
+/// that commit owns member and manifest appends, SQL commit and verified seal, in that order. So no
+/// caller can observe a claimed assignment or a reservation that committed before its evidence was durable. Only the
+/// reads (<see cref="FindIdentityAsync"/> and <see cref="ReadAsync"/>) accept <see langword="null"/>, which runs them in
+/// a standalone short read transaction. A call with a unit borrows the unit's connection and transaction, sees its
+/// provisional changes, and never commits or disposes it. Everything derived inside a unit is private to it until
+/// that commit succeeds: mutation results, read results, routing decisions and conflicts alike, so no success is
+/// published before it. A conflict, whether a <see cref="PlacementConflictException"/> or a <c>409</c> or <c>410</c>
+/// reject reason resolved from an in-unit snapshot, was decided from committed rows only if the unit had made no
+/// earlier mutation call when it arose; otherwise it can come from the unit's own provisional state (a second reserve
+/// of an identity the unit already reserved reports <see cref="PlacementRejectReason.Occupied"/>). Once a unit rolls
+/// back or fails, the caller publishes a <c>409</c> or <c>410</c> from it only if that conflict was decided from
+/// sealed committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
+/// <c>503</c>. A standalone read sees committed rows only but must still apply the pending-seal barrier; it never
+/// publishes status from an unsealed row. A unit from another catalog, provider or database, or one
+/// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
+/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
+/// </para>
+/// <para>
+/// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and
+/// expected database name; neither is ever read from the store. Every transaction it opens, whether a unit from
+/// <see cref="BeginAsync"/> or a standalone short read, first, before any other work, locks the singleton control row
+/// and holds that activation fence (F) until transaction end. Ordinary units, standalone reads, probes and
+/// single-attempt settlement take shared F. Activation, closure and incarnation-wide recovery require exclusive
+/// F and check authorized source/destination pairs and gate state instead of requiring an open gate. Ordinary
+/// work requires open, reconciled state and verified registry, policy and generation pins. A snapshot alone
+/// cannot fence activation. Under F the transaction requires the persisted
+/// database name, the name of the database the connection is actually in (<c>DB_NAME()</c> on SQL Server) and the
+/// expected database name to be equal, and the persisted activation to equal the expected activation. Names compare
+/// exactly, by binary ordinal (<c>BIN2</c>) with equal byte lengths, so collation, case and trailing spaces never
+/// make two names equal; a control row copied into another database therefore fails. A mismatch, a missing control
+/// row, or a missing or null persisted value fails closed with <see cref="PlacementUnavailableException"/>: nothing is
+/// read, claimed, reserved or transitioned. The verified activation is
+/// <see cref="IPlacementUnitOfWork.ActivationId"/>.
+/// </para>
+/// <para>
+/// <b>F → K → C.</b> Under F take transaction-owned exclusive mutation locks K on the full declared
+/// <see cref="PlacementLockSet"/>, including absent keys: ledger, placement, exact identities, evidence heads, then
+/// ordinal <see cref="PlacementLockKey.Keyed"/> within class. An empty set cannot authorize mutation. Existing
+/// immutable assignment lookups need no exclusive lock. <see cref="BeginAsync"/> returns only once F is held, the
+/// activation and database are verified and all of K is held. Require consistent committed reads plus own
+/// changes. Read attempts, pending membership and preconditions latest-committed after lock acquisition; restart
+/// stale snapshots. Before every operation that needs a lock, the provider verifies that
+/// <see cref="IPlacementUnitOfWork.Locks"/> covers it. An undeclared dependency dooms the whole unit before any write
+/// under the missing key and throws <see cref="PlacementLockWideningRequiredException"/>; discovery reads under
+/// <c>READCOMMITTEDLOCK</c> take only statement-duration row locks, never a K application lock. Pending membership
+/// found before any write throws <see cref="PlacementSettlementRequiredException"/> with the predecessor attempt.
+/// Restart and settlement both follow <see cref="PlacementUnitRunner"/>: never widen or recursively settle under
+/// held locks. Disjoint work proceeds.
+/// </para>
+/// <para>
+/// <b>Cross-key barrier.</b> The ledger, not <see cref="IdentityRecord"/>, persists the immutable
+/// <c>OperationIdentity</c> set frozen at admission under (L, admissionId), where L is the keyed
+/// <see cref="IPlacementKeyProtector.ProtectLedgerLookup"/> digest, one member per
+/// exact (shard, type, id). Index by identity for a single seek for any Dispatched or Unknown owner.
+/// <see cref="DispatchState.Blocks"/> is active exactly in those states, not Claimed. Only the owning
+/// operation's Completed unit (the original live holder's <see cref="DispatchState.Complete"/>) or Resolved unit
+/// lifts it. Recovery never deletes it. Ledger-only changes therefore
+/// consume no catalog versions and have an empty range. A POST's barrier member is its gateway-allocated identity
+/// (allocated shard, type and assigned id)—the same identity row and the same identity-class lock as its Reserved
+/// identity. The barrier applies to any mutation that resolves to that exact (shard, type, id), regardless of
+/// interaction, including a PUT, DELETE, explicit-ID import or transaction entry.
+/// </para>
+/// <para>
+/// Every mutation, regardless of interaction or ledger key, takes identity-class K over all its canonical
+/// exact identities in the order above before reading the barrier latest-committed. This includes ledger-only
+/// units, placement transitions, V6 imports and transaction entries. Lock a transaction's entire set together.
+/// Claimed → Dispatched checks under that same K: any overlap with another Dispatched or Unknown operation
+/// refuses authorization (409) for the whole transaction. Disjoint mutations proceed.
+/// A transaction profile must certify atomicity, exact conditions for every mutation, immutable identity and
+/// reference mappings and attributable proof for the whole single-shard operation, or stay disabled.
+/// </para>
+/// <para>
+/// Bound Blob I/O and abort the SQL transaction on timeout. After all precommit evidence is durable, acquire
+/// the transactional counter C last only for effective catalog changes. From the current counter v, not the
+/// snapshot, persist v+n and map v+i to catalog member i in manifest order. Hold C through immediate COMMIT,
+/// never during Blob I/O. No shard I/O under SQL locks. Pending SQL is not publishable until seal verification
+/// and cleanup. Concurrent settlers serialize on the same full K; the second sees cleanup or adopts the same
+/// seal. Absence proves rollback only after the transaction ended on the intact primary, never on timeout,
+/// failover or restore.
+/// </para>
+/// <para>
+/// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw
+/// <see cref="PlacementConflictException"/>. Provider failure, inconsistent persisted data, an activation or database
+/// mismatch, a lost fence or an unknown commit outcome throw <see cref="PlacementUnavailableException"/>, which callers
+/// must never treat as "absent". Cancelling <see cref="BeginAsync"/>, a read or a mutation surfaces as
+/// <see cref="OperationCanceledException"/>; none of them commits anything, and a unit it was cancelled in is doomed
+/// and rolls back. Cancellation inside <see cref="IPlacementUnitOfWork.CommitAsync"/> follows that method's phases
+/// instead: before COMMIT is sent it rolls back and surfaces as <see cref="PlacementUnavailableException"/>, and after
+/// COMMIT is sent the outcome is unknown, never proof of rollback.
+/// </para>
+/// </remarks>
+public interface IPlacementCatalog
+{
+    /// <summary>Opens a unit of work for a sequence of calls that must commit together.</summary>
+    /// <param name="locks">
+    /// The complete declared mutation lock set K, including absent keys and every transaction entry. Run units
+    /// through <see cref="PlacementUnitRunner"/>, which restarts with a wider set when the body discovers more.
+    /// </param>
+    /// <param name="cancellationToken">Cancels opening the unit.</param>
+    /// <returns>
+    /// An open unit whose transaction already holds shared F through transaction end, has verified the bound
+    /// activation and database under it, and holds every lock in <paramref name="locks"/> in canonical order, so
+    /// <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. Disposing it rolls back only while it
+    /// is known not to have committed; see <see cref="IPlacementUnitOfWork"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="locks"/> is <see langword="null"/>.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// The persisted activation or database does not match the bound expectation, or is missing, or
+    /// <paramref name="locks"/> comes from an identity-key lineage other than the configured one. The transaction is
+    /// rolled back and no unit is returned.
+    /// </exception>
+    Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the row for one exact identity, for example to resolve a dependency before a routed read.</summary>
+    /// <param name="identity">The exact identity.</param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a standalone short read transaction.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The row, or <see langword="null"/> only when the identity is proven absent.</returns>
+    Task<IdentityRecord?> FindIdentityAsync(
+        QualifiedIdentity identity,
+        IPlacementUnitOfWork? unit = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Reads the routing snapshot <see cref="IShardRouter.Resolve"/> needs for <paramref name="input"/>.</summary>
+    /// <param name="input">The write to route; it becomes <see cref="RoutingSnapshot.Query"/>.</param>
+    /// <param name="unit">The unit to borrow, or <see langword="null"/> for a standalone short read transaction.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>
+    /// A snapshot holding only the requested records, all read in one consistent snapshot, including both sides of
+    /// every relevant mapping. An empty collection is a proven miss, never "not loaded".
+    /// </returns>
+    /// <remarks>
+    /// <para>The records a snapshot must hold depend on the input:</para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// <see cref="CreatePlacement"/>: every assignment of the input key. When the key has an assignment, the catalog
+    /// resolves its owner and also reads the exact destination identity <c>(owner alias, type, id)</c>. A routed
+    /// create with no requested shard names no destination itself, so this owner-resolved lookup is mandatory: without
+    /// it an occupied or retired destination would look absent and resolve to a false <see cref="Target"/>. When a
+    /// shard is requested, the catalog also reads <c>(requested alias, type, id)</c>, whether or not the key has an
+    /// assignment. For every destination row read, the catalog also reads every assignment of that row's stored key,
+    /// which can differ from the input key, so the router can check the row before reporting it as a conflict. The
+    /// same rules apply to the re-read after <see cref="ClaimAsync"/>, which resolves the winning owner.
+    /// </description></item>
+    /// <item><description>
+    /// <see cref="ReplacePlacement"/> and <see cref="DeletePlacement"/>: every row of the exact input identity, and
+    /// every assignment of each such row's key. A replace also reads every assignment of its input key.
+    /// </description></item>
+    /// </list>
+    /// </remarks>
+    Task<RoutingSnapshot> ReadAsync(
+        PlacementInput input,
+        IPlacementUnitOfWork? unit = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Claims a shard for a placement key, or returns the assignment that already holds it.</summary>
+    /// <param name="placementKey">The key to assign.</param>
+    /// <param name="proposedShard">The shard to assign when the key is unassigned, usually from <see cref="PlacementSeed"/>.</param>
+    /// <param name="expectedVersion">
+    /// 0 asserts the key is unassigned; a positive value is the <see cref="Assignment.Version"/> the caller last read.
+    /// </param>
+    /// <param name="unit">The live unit the claim joins; the claim is provisional until that unit commits.</param>
+    /// <param name="cancellationToken">Cancels the claim.</param>
+    /// <returns>
+    /// The assignment now holding the key. A present row always wins, even over a stale positive expectation, so the
+    /// result can name a shard other than <paramref name="proposedShard"/>. A new assignment has
+    /// <see cref="Assignment.Version"/> 1 and <see cref="Assignment.PlacementEpoch"/> 1. The result is provisional and
+    /// private to <paramref name="unit"/> until it commits. A win is not permission to dispatch: the caller re-reads a
+    /// snapshot in the same unit and resolves again.
+    /// </returns>
+    /// <remarks>
+    /// A committed claim is sticky and outlives any later rejection of the write that made it, so admission must pass
+    /// both gates before calling this: <see cref="PlacementPolicy.Screen"/> before any catalog read, and, before the
+    /// claim, a check that the caller is authorized for <paramref name="proposedShard"/> and that a qualified create's
+    /// requested shard equals it. A requested shard other than the proposal is rejected with
+    /// <see cref="PlacementRejectReason.ShardMismatch"/> without claiming.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="expectedVersion"/> is negative.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// <paramref name="expectedVersion"/> is positive but the key has no assignment; the catalog never inserts on it.
+    /// </exception>
+    Task<Assignment> ClaimAsync(
+        PlacementKey placementKey,
+        ShardAlias proposedShard,
+        long expectedVersion,
+        IPlacementUnitOfWork unit,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Inserts a <see cref="IdentityState.Reserved"/> row for an exact identity.</summary>
+    /// <param name="identity">The exact identity to reserve; its shard must own <paramref name="placementKey"/>.</param>
+    /// <param name="placementKey">The key the identity is placed by.</param>
+    /// <param name="reservationOwner">The ledger-derived owner; never a raw caller key.</param>
+    /// <param name="unit">The live unit the reservation joins; it is provisional until that unit commits.</param>
+    /// <param name="cancellationToken">Cancels the reservation.</param>
+    /// <returns>
+    /// The reserved row, with the <see cref="Assignment.PlacementEpoch"/> of the key's assignment. It is provisional and
+    /// private to <paramref name="unit"/> until it commits.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// Insert-only, even for the same owner: a replay goes through the ledger, never through a second reserve. A
+    /// reservation is never released on timeout, recycle or delete; an abandoned one stays blocked until explicit
+    /// reconciliation.
+    /// </para>
+    /// <para>
+    /// Before reporting any conflict, the provider validates a row already held at <paramref name="identity"/> against
+    /// its own stored key's assignment, under the same lock. An inconsistent existing row takes precedence over every
+    /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
+    /// <see cref="PlacementUnavailableException"/>.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
+    /// <exception cref="PlacementConflictException">
+    /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
+    /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise
+    /// <see cref="PlacementRejectReason.Occupied"/>), or <paramref name="placementKey"/>'s assignment names another shard
+    /// (<see cref="PlacementRejectReason.ShardMismatch"/>). The check sees the unit's own provisional rows, so the
+    /// conflict is publishable only under the rule in the Units remarks.
+    /// </exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// The key has no assignment. Admission reserves only after resolving a <see cref="Target"/> from that assignment,
+    /// so its absence here means the directory is inconsistent with the caller's read, not an expected conflict. The
+    /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned. Likewise, a row already
+    /// held at <paramref name="identity"/> that disagrees with its own stored key's assignment is inconsistent data,
+    /// never an <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/> or
+    /// <see cref="PlacementRejectReason.ShardMismatch"/> conflict, whatever <paramref name="placementKey"/>'s assignment
+    /// says.
+    /// </exception>
+    Task<IdentityRecord> ReserveIdentityAsync(
+        QualifiedIdentity identity,
+        PlacementKey placementKey,
+        ReservationOwner reservationOwner,
+        IPlacementUnitOfWork unit,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Moves an identity row one step along its lifecycle.</summary>
+    /// <param name="expected">The full row the caller read; compared field by field under lock.</param>
+    /// <param name="nextState">
+    /// <see cref="IdentityState.Committed"/> from <see cref="IdentityState.Reserved"/> on create proof, or
+    /// <see cref="IdentityState.Retired"/> from <see cref="IdentityState.Committed"/> on delete proof.
+    /// </param>
+    /// <param name="unit">The live unit the transition joins; it is provisional until that unit commits.</param>
+    /// <param name="cancellationToken">Cancels the transition.</param>
+    /// <returns>
+    /// The row in its new state, provisional and private to <paramref name="unit"/> until it commits. The key, epoch and
+    /// original reservation owner are unchanged.
+    /// </returns>
+    /// <remarks>
+    /// The caller supplies the proof reference in the evidence passed to <see cref="IPlacementUnitOfWork.CommitAsync"/>,
+    /// not to this call. The unit fills or validates the identity and original owner from the frozen row, but cannot
+    /// derive proof. It verifies that the reference identifies certified, attributable create proof for
+    /// <see cref="IdentityState.Committed"/> or delete proof for <see cref="IdentityState.Retired"/> for that exact
+    /// identity and target. The reference must carry the proof's origin activation: the current activation or a
+    /// predecessor in its verified activation lineage. The record itself always carries the current activation.
+    /// A missing or mismatched reference or invalid origin dooms the unit and makes commit throw
+    /// <see cref="ArgumentException"/> before any append.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="nextState"/> is not the one legal successor of the expected state.</exception>
+    /// <exception cref="PlacementConflictException">
+    /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry) and differs from
+    /// <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
+    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>. The comparison sees the unit's own provisional
+    /// rows, so the conflict is publishable only under the rule in the Units remarks.
+    /// </exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// Raised before the row is compared with <paramref name="expected"/>, whether or not they match. Under the mutation
+    /// locks the provider validates the persisted state itself, not only its counts: exactly one current identity row
+    /// for the expected identity, well formed (a defined <see cref="IdentityState"/>, key, owner and epoch), and exactly
+    /// one assignment for that row's stored key, well formed and on a registered shard whose alias and
+    /// <see cref="Assignment.PlacementEpoch"/> match the row. An absent row (identity rows are never deleted), more than
+    /// one row, a malformed row or assignment, a missing or ambiguous assignment, an unregistered shard, or an alias or
+    /// epoch mismatch is inconsistent data. It is never a <see cref="PlacementRejectReason.Retired"/> or
+    /// <see cref="PlacementRejectReason.Occupied"/> conflict, and no comparison with <paramref name="expected"/>
+    /// happens first.
+    /// </exception>
+    Task<IdentityRecord> TransitionAsync(
+        IdentityRecord expected,
+        IdentityState nextState,
+        IPlacementUnitOfWork unit,
+        CancellationToken cancellationToken = default);
+}
