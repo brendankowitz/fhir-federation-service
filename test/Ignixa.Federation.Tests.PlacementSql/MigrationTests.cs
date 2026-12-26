@@ -1,0 +1,73 @@
+using Ignixa.Federation.Placement.Sql;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.PlacementSql;
+
+/// <summary>
+/// The runner applies what is pending, one transaction per script with its history row, sends each script as one
+/// batch, and leaves nothing behind when a script fails.
+/// </summary>
+public sealed class MigrationTests(SqlServerContainer sql)
+{
+    private static readonly PlacementMigrationOptions Options = new();
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task FreshInstall_AppliesTheControlSet_RecordsTheEmbeddedChecksums_AndVerifies()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        IReadOnlyList<string> applied = await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+
+        applied.ShouldBe(["control/0001_control_schema", "control/0002_schema_migration"]);
+        (await db.ColumnAsync("SELECT CONCAT([Set], '/', [Version], ' ', [Name], ' ', CONVERT(varchar(64), [Sha256], 2)) FROM [control].[SchemaMigration] ORDER BY [Version];"))
+            .ShouldBe(MigrationCatalog.Default.Sets[0].Scripts.Select(script => $"control/{script.Version} {script.Name} {Convert.ToHexString(script.Sha256.AsSpan())}"));
+        await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
+    }
+
+    [Fact]
+    public async Task Rerun_AppliesNothing_AndLeavesTheHistoryAsItWas()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        MigrationCatalog catalog = Catalogs.For("grown");
+        (await PlacementSchema.MigrateAsync(catalog, db.ConnectionString, Options, Ct)).Count.ShouldBe(5);
+        IReadOnlyList<string> history = await db.HistoryAsync();
+
+        (await PlacementSchema.MigrateAsync(catalog, db.ConnectionString, Options, Ct)).ShouldBeEmpty();
+
+        (await db.HistoryAsync()).ShouldBe(history);
+        await PlacementSchema.VerifyAsync(catalog, db.ConnectionString, Ct);
+    }
+
+    [Fact]
+    public async Task FailedScript_LeavesNoHistoryRowOrPartialDdl_AndTheNextMigratorGetsTheLockAtOnce()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        await Should.ThrowAsync<Microsoft.Data.SqlClient.SqlException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For("failing"), db.ConnectionString, Options, Ct));
+
+        // Scripts before the failing one committed; the failing one left neither its table nor its history row.
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
+        (await db.ExistsAsync("[demo].[Partial]")).ShouldBeFalse();
+
+        // The failed migrator's session has ended, so the lock is free now: a 1 ms wait is enough to take it.
+        var shortWait = new PlacementMigrationOptions { LockTimeout = TimeSpan.FromMilliseconds(1) };
+        (await PlacementSchema.MigrateAsync(Catalogs.For("base"), db.ConnectionString, shortWait, Ct)).ShouldBe(["demo/0002_table"]);
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1", "demo/2"]);
+    }
+
+    [Fact]
+    public async Task SchemaProcedureAndViewOnlyScripts_ApplyAsWholeBatches()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        (await PlacementSchema.MigrateAsync(Catalogs.For("batches"), db.ConnectionString, Options, Ct))
+            .ShouldBe(["control/0001_control_schema", "control/0002_schema_migration", "demo/0001_demo_schema", "demo/0002_answer_procedure", "demo/0003_answer_view"]);
+
+        (await db.ScalarAsync<int>("EXEC [demo].[Answer];")).ShouldBe(42);
+        (await db.ScalarAsync<int>("SELECT [Answer] FROM [demo].[AnswerView];")).ShouldBe(42);
+        await PlacementSchema.VerifyAsync(Catalogs.For("batches"), db.ConnectionString, Ct);
+    }
+}

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The placement store's migrations against a real SQL Server: the applock, transactions, the fail-closed checks, the
+    exact-comparison rule and the two identities.
+    Not in Ignixa.Federation.slnx, like the container oracle: it needs Docker, and runs in .github/workflows/placement-sql.yml.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <RootNamespace>Ignixa.Federation.Tests.PlacementSql</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="Testcontainers" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ignixa.Federation.Placement.Sql\Ignixa.Federation.Placement.Sql.csproj" />
+  </ItemGroup>
+
+  <!-- Test-only migration sets: Cases/{case}/{set}/{NNNN}_{name}.sql, embedded under that path like the production Migrations. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Cases\**\*.sql" LogicalName="Cases/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>
