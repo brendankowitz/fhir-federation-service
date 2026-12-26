@@ -160,8 +160,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// that outcome for the same ledger key and operation. Certified proof kinds establish that outcome. Enforce
     /// <see cref="DispatchState"/> under F+K after pending settlement and authoritative reread. Recording Unknown
     /// after deadline plus skew retains every binding, reservation, expectation and cross-key barrier without
-    /// fencing. Every resolution, even Applied or attested, requires matching <see cref="IDispatchFence"/> proof
-    /// plus drain or the original live holder's certified final Applied proof for this exact consumed and finished
+    /// fencing. In this contract version every resolution, even Applied or attested, requires matching
+    /// <see cref="IDispatchFence"/> proof plus drain or the original live holder's certified final Applied proof for this exact consumed and finished
     /// dispatch. Never overwrite another resolution. Before any append the unit itself obtains and verifies the
     /// completion, fence and late Applied proofs, never accepting them from the caller. Treat outcome references
     /// only as locators. Authenticate the records and match the locked original scope, binding and whole
@@ -172,8 +172,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// from the exact original scope and consumed capability's private nonce and compare in fixed time with the
     /// original sealed Dispatched value on the locked read. Missing or mismatched commitment or nonce refuses
     /// <c>Completed</c> and late Applied. Loss of the live holder permanently loses both paths: recovery has
-    /// only the commitment, records Unknown when due and requires fence plus drain. Until these guarantees exist
-    /// both paths fail closed.
+    /// only the commitment, records Unknown when due and, in this contract version, requires a fence verified via
+    /// <see cref="IDispatchFence"/>; a later contract version may add other certified resolution proofs. Until these
+    /// guarantees exist both paths fail closed.
     /// </para>
     /// <para>
     /// An <c>operatorAttestation</c> is attributable proof for <c>Resolved</c> only once A3 defines the

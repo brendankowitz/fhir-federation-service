@@ -115,7 +115,8 @@ internal sealed class PermitSecret
 /// <summary>
 /// Non-transferable witness retained only by the original live execution after irreversible consumption.
 /// It cannot send. Neither the consumption record nor the sealed commitment contains the private nonce.
-/// Losing it permanently closes the holder-only path; recovery needs a fence and drain.
+/// Losing it permanently closes the holder-only path; in this contract version recovery then needs a fence verified
+/// via <see cref="IDispatchFence"/>.
 /// </summary>
 public sealed class ConsumedCapability
 {
@@ -338,7 +339,8 @@ public sealed class DispatchState
     /// Resolved carry all three: a scope for this binding's admission, a UTC deadline and a 64-character lowercase
     /// hex commitment. A restored state grants nothing. Authorizing a restored Claimed needs a unit-issued
     /// <see cref="ClaimAuthorization"/> for that instance, and the holder paths need the live holder's nonce to match
-    /// the restored commitment, so a fabricated commitment can only be settled through a fence.
+    /// the restored commitment, so in this contract version a fabricated commitment is settled only through a fence
+    /// verified via <see cref="IDispatchFence"/>.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="binding"/> or <paramref name="transition"/> is null.</exception>
     /// <exception cref="ArgumentException">
@@ -413,7 +415,7 @@ public sealed class DispatchState
     /// <see cref="WholeDispatchCertification"/>. A rejection status alone is indeterminate. The unit verifies the
     /// holder nonce against the sealed commitment on this exact locked read before constructing the proof.
     /// Indeterminate results have no outcome evidence; the operation stays Dispatched until Unknown is due. Recovery
-    /// and other actors have no nonce and go through Unknown and a fenced resolution instead. Completion lifts the
+    /// and other actors have no nonce and go through Unknown and, in this contract version, a fenced resolution instead. Completion lifts the
     /// barrier; after DefinitelyNotApplied a reserved identity stays Reserved.
     /// </summary>
     public DispatchState Complete(CompletionProof proof)
@@ -446,9 +448,10 @@ public sealed class DispatchState
 
     /// <summary>
     /// Requires both valid attribution of a definite outcome, Applied or certified whole-dispatch
-    /// DefinitelyNotApplied, and fence plus drain, even for Applied or attested outcomes. Without the fence, an
-    /// attestation is audit-only and the state remains Unknown. Operator resolution stays disabled until its audit
-    /// transition and verification are defined.
+    /// DefinitelyNotApplied, and, in this contract version, a fence verified via <see cref="IDispatchFence"/> (fence
+    /// plus drain), even for Applied or attested outcomes. A later contract version may add other certified
+    /// resolution proofs. Without the fence, an attestation is audit-only and the state remains Unknown. Operator
+    /// resolution stays disabled until its audit transition and verification are defined.
     /// </summary>
     /// <remarks>
     /// Call this on a freshly locked read of the <c>Unknown</c> row, in the unit that commits the transition. Unlike a

@@ -78,8 +78,10 @@ public sealed class ActivationFenceProof
 
 /// <summary>
 /// Enforceable revocation plus drain for declaring holder loss, resolving Unknown or fixing a restore cut.
-/// Recording Unknown needs no fence. Only original-holder certified late success can supply its own
-/// operation-specific fence and drain for resolution. No implementation is supplied; production writes stay off.
+/// Recording Unknown needs no fence. In this contract version, resolving Unknown requires a fence verified via
+/// <see cref="VerifyAsync"/>, except that original-holder certified late success supplies its own operation-specific
+/// fence and drain. A later contract version may add other certified resolution proofs. No implementation is
+/// supplied; production writes stay off.
 /// </summary>
 /// <remarks>
 /// Only egress holds the mutation client and write credential. Register inflight[key, permit] BEFORE checking
