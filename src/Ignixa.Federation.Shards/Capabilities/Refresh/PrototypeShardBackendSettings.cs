@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
@@ -139,16 +140,18 @@ internal sealed partial class PrototypeShardBackendSettings
                 Profile = Scalar(row, "Profile", path),
             };
 
-            IConfigurationSection auth = row.GetSection("Auth");
-            if (ExpectGroupOrAbsent(auth, $"{path}:Auth") == Shape.Group)
+            // Checked as written (ShardCredentialSettings), so a blank or non-scalar field cannot read as unset and an
+            // unknown field is refused; once it holds, each present field is one non-blank value. An absent Auth is the
+            // registry's to require.
+            if (ShardCredentialSettings.Check(row, "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
             {
                 shard.Auth = new AuthOptions
                 {
-                    Type = Scalar(auth, "Type", $"{path}:Auth"),
-                    Resource = Scalar(auth, "Resource", $"{path}:Auth"),
-                    ClientId = Scalar(auth, "ClientId", $"{path}:Auth"),
-                    TenantId = Scalar(auth, "TenantId", $"{path}:Auth"),
-                    SecretName = Scalar(auth, "SecretName", $"{path}:Auth"),
+                    Type = auth["Type"],
+                    Resource = auth["Resource"],
+                    ClientId = auth["ClientId"],
+                    TenantId = auth["TenantId"],
+                    SecretName = auth["SecretName"],
                 };
             }
 

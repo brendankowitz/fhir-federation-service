@@ -476,7 +476,6 @@ public sealed class PrototypeShardBackendConfigurationTests
         config["Tokens:SigningKey"] = Sentinel;
         config["ChainResolution:Mode"] = Sentinel;
         config["Shards:0:Extra:Child"] = Sentinel;
-        config["Shards:0:Auth:Unknown"] = Sentinel;
         var services = new ServiceCollection();
 
         services.AddPrototypeShardBackend(config.Section());
@@ -725,6 +724,27 @@ public sealed class PrototypeShardBackendConfigurationTests
         AssertRefused(Refuse(section), $"Federation:{group}:{field}");
     }
 
+    /// <summary>
+    /// A credential is checked as written (#77): an unknown field is refused, not ignored, and a present field that is
+    /// <c>null</c>, empty or blank is refused rather than read as unset (a <c>null</c> client id used to select the
+    /// system-assigned identity). Only omitting a field leaves it unset. Neither the key nor the value is echoed.
+    /// </summary>
+    [Theory]
+    [InlineData("\"Unknown\": \"" + Sentinel + "\"", "Federation:Shards:0:Auth: must hold only Type, Resource, ClientId, TenantId and SecretName.")]
+    [InlineData("\"ClientId\": null", "Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.")]
+    [InlineData("\"ClientId\": \"\"", "Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.")]
+    [InlineData("\"ClientId\": \"  \"", "Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.")]
+    public void AnUnknownOrBlankCredentialFieldIsRefusedWithJson(string field, string expected)
+    {
+        ArgumentNullException.ThrowIfNull(field);
+        IConfigurationSection section = JsonSection("", auth: field);
+
+        OptionsValidationException failure = Refuse(section);
+
+        failure.Failures.ShouldBe([expected]);
+        failure.Message.ShouldNotContain(Sentinel);
+    }
+
     [Fact]
     public void OmittedTransportLeavesAndOptionalClientIdStillUseTheirDefaultsWithJson()
     {
@@ -764,7 +784,7 @@ public sealed class PrototypeShardBackendConfigurationTests
         AssertRefused(Refuse(JsonSection("", shardSettings)), "Federation:Shards:0:LinkBaseAliases");
     }
 
-    private static IConfigurationSection JsonSection(string transport, string shardSettings = "")
+    private static IConfigurationSection JsonSection(string transport, string shardSettings = "", string auth = "")
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes($$"""
             {
@@ -776,7 +796,7 @@ public sealed class PrototypeShardBackendConfigurationTests
                             "Alias": "east",
                             "BaseUrl": "https://east.synthetic.example/fhir",
                             "Profile": "{{IgnixaProfile}}",
-                            "Auth": { "Type": "ManagedIdentity", "Resource": "api://{{Sentinel}}", "ClientId": null },
+                            "Auth": { "Type": "ManagedIdentity", "Resource": "api://{{Sentinel}}"{{(auth.Length > 0 ? ", " + auth : "")}} },
                             {{shardSettings}}
                             "WireLimits": { "MaxGetTargetBytes": 1024, "MaxPostBodyBytes": 1024 }
                         }

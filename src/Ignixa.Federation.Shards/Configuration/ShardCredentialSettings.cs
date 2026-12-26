@@ -1,0 +1,91 @@
+using Ignixa.Federation.Core.Configuration;
+using Microsoft.Extensions.Configuration;
+
+namespace Ignixa.Federation.Shards.Configuration;
+
+/// <summary>
+/// The raw-shape rule for a shard credential section (<c>Federation:Shards:{n}:Auth</c>, and <c>WriteAuth</c> when writes
+/// are enabled), checked before anything binds it, because binding silently drops what is not usable: an unknown field is
+/// ignored, and a present field that is not a single value (<c>null</c>, <c>{}</c>, <c>[]</c>, an object or array) or is
+/// blank reads as unset, which can turn a user-assigned managed identity into the host's system-assigned one. Only
+/// omitting a field leaves it unset.
+/// </summary>
+/// <remarks>
+/// Every failure names the configuration path and a fixed sentence; neither a value nor a provider-supplied key is
+/// echoed (an unknown field is reported at the section, by the list of fields that are allowed).
+/// </remarks>
+public static class ShardCredentialSettings
+{
+    /// <summary>Gets the credential fields, by their canonical names; any other field is refused.</summary>
+    public static IReadOnlyList<string> Fields { get; } = ["Type", "Resource", "ClientId", "TenantId", "SecretName"];
+
+    /// <summary>The failure for a section holding a field that is not one of <see cref="Fields"/>.</summary>
+    /// <param name="path">The section's configuration path.</param>
+    /// <returns>The path-only failure.</returns>
+    public static string UnknownField(string path) => $"{path}: must hold only Type, Resource, ClientId, TenantId and SecretName.";
+
+    /// <summary>The failure for a present field that is not one non-blank value.</summary>
+    /// <param name="path">The section's configuration path.</param>
+    /// <param name="field">The field's canonical name.</param>
+    /// <returns>The path-only failure.</returns>
+    public static string NotAValue(string path, string field) => $"{path}:{field}: must be a single non-blank value; omit it to leave it unset.";
+
+    /// <summary>The failure for a present section that is not an object of settings.</summary>
+    /// <param name="path">The section's configuration path.</param>
+    /// <param name="credential">What the section holds, such as <c>credential</c> or <c>write credential</c>.</param>
+    /// <returns>The path-only failure.</returns>
+    public static string NotAnObject(string path, string credential) => $"{path}: must be an object holding the {credential}'s settings.";
+
+    /// <summary>
+    /// Checks the credential section named <paramref name="key"/> among <paramref name="row"/>'s children, adding one
+    /// failure per problem. Presence is judged among the children, so a section written as <c>null</c> or <c>{}</c> is
+    /// present; an absent section is not checked.
+    /// </summary>
+    /// <param name="row">The shard row.</param>
+    /// <param name="key">The section key, <c>Auth</c> or <c>WriteAuth</c>.</param>
+    /// <param name="path">The section's configuration path, as configured.</param>
+    /// <param name="credential">What the section holds, for <see cref="NotAnObject"/>.</param>
+    /// <param name="failures">Receives each failure.</param>
+    /// <returns>The section when it is present and valid; otherwise <see langword="null"/>.</returns>
+    /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
+    public static IConfigurationSection? Check(IConfigurationSection row, string key, string path, string credential, ICollection<string> failures)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(credential);
+        ArgumentNullException.ThrowIfNull(failures);
+
+        IConfigurationSection? section = row.GetChildren().FirstOrDefault(child => string.Equals(child.Key, key, StringComparison.OrdinalIgnoreCase));
+        if (section is null)
+        {
+            return null;
+        }
+
+        // Some providers report a parent with an empty value alongside its children; any other value, or none, is not an
+        // object, and nor is an array (children at decimal indexes).
+        IConfigurationSection[] children = [.. section.GetChildren()];
+        if (!string.IsNullOrEmpty(section.Value) || children.Length == 0 || children.Any(child => ConfigurationIndex.TryParse(child.Key, out _)))
+        {
+            failures.Add(NotAnObject(path, credential));
+            return null;
+        }
+
+        int before = failures.Count;
+        if (children.Any(child => !Fields.Contains(child.Key, StringComparer.OrdinalIgnoreCase)))
+        {
+            failures.Add(UnknownField(path));
+        }
+
+        foreach (string field in Fields)
+        {
+            if (children.FirstOrDefault(child => string.Equals(child.Key, field, StringComparison.OrdinalIgnoreCase)) is { } value
+                && (value.GetChildren().Any() || string.IsNullOrWhiteSpace(value.Value)))
+            {
+                failures.Add(NotAValue(path, field));
+            }
+        }
+
+        return failures.Count == before ? section : null;
+    }
+}

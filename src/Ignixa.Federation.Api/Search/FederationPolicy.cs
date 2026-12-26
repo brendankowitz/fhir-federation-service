@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Configuration;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 
@@ -95,13 +96,21 @@ internal sealed partial class FederationPolicy
             return new FederationPolicy(snapshot, [section], WriteSettings.Disabled);
         }
 
-        // The write settings are read from this same copy, before anything binds it.
+        // The write settings and every read credential are checked as written in this same copy, before anything binds it.
         var writeFailures = new List<string>();
+        var credentialFailures = new List<string>();
         WriteSettings writes;
         using (var copy = new ConfigurationManager())
         {
             copy.AddInMemoryCollection(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
             writes = WriteSettings.Read(copy, snapshot, readRoles, readTransport, writeFailures);
+            CheckReadCredentials(copy, credentialFailures);
+        }
+
+        if (credentialFailures.Count > 0)
+        {
+            // Binding would report the same fields again, as invalid values or not at all; each problem is reported once.
+            return new FederationPolicy(snapshot, [.. writeFailures, .. credentialFailures], WriteSettings.Disabled);
         }
 
         KeyValuePair<string, string?>[] settings = writes.Enabled ? snapshot : WithoutWriteSettings(snapshot);
@@ -119,6 +128,19 @@ internal sealed partial class FederationPolicy
 
         string[] failures = [.. writeFailures, .. ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings)];
         return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
+    }
+
+    /// <summary>
+    /// Checks every shard's <c>Auth</c> as written (<see cref="ShardCredentialSettings"/>), whether or not writes are on.
+    /// A row whose key is not a decimal index is left to the shape check, which refuses it without echoing the key.
+    /// </summary>
+    private static void CheckReadCredentials(ConfigurationManager copy, List<string> failures)
+    {
+        string shards = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
+        foreach (IConfigurationSection row in copy.GetSection(shards).GetChildren().Where(row => ConfigurationIndex.TryParse(row.Key, out _)))
+        {
+            _ = ShardCredentialSettings.Check(row, nameof(ShardOptions.Auth), $"{shards}:{row.Key}:{nameof(ShardOptions.Auth)}", "credential", failures);
+        }
     }
 
     /// <summary>

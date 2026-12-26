@@ -4,6 +4,7 @@ using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Configuration;
 
 namespace Ignixa.Federation.Api.Writes;
 
@@ -31,16 +32,8 @@ internal sealed class WriteSettings
     /// <summary>The failure when the configured shards are not the ones the read transport was built with.</summary>
     internal const string TransportMismatch =
         "Federation:Shards does not match the shards the read transport was built with, for example because configuration changed during startup.";
-    private const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
 
-    private static readonly string[] CredentialFields =
-    [
-        nameof(AuthOptions.Type),
-        nameof(AuthOptions.Resource),
-        nameof(AuthOptions.ClientId),
-        nameof(AuthOptions.TenantId),
-        nameof(AuthOptions.SecretName),
-    ];
+    private const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
 
     private WriteSettings(bool enabled, IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> roleGrants)
     {
@@ -162,7 +155,7 @@ internal sealed class WriteSettings
     /// any view is prepared, so this is what keeps them from reading as a write identity; once it holds, the copy's
     /// <c>Auth</c> is the identity the transport reads each shard as, and one comparison with it is enough. These are the
     /// early checks; the authoritative one is against the read credential of each view before it is installed
-    /// (<see cref="PrimarySearch.Create"/>). Unknown fields are ignored, as for <c>Auth</c>.
+    /// (<see cref="PrimarySearch.Create"/>). The raw shape is <see cref="ShardCredentialSettings"/>'s, as for <c>Auth</c>: an unknown field is refused.
     /// </summary>
     /// <remarks>
     /// Shard keys follow the catalog reader's contract: each must be a <see cref="ConfigurationIndex"/>, and a key that is
@@ -199,30 +192,9 @@ internal sealed class WriteSettings
         int before = failures.Count;
         foreach (IConfigurationSection row in rows.Values)
         {
-            // Presence among the row's children: a null or empty object neither exists nor has a value, but was written.
-            IConfigurationSection? writeAuth = row.GetChildren()
-                .FirstOrDefault(child => string.Equals(child.Key, nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase));
-            if (writeAuth is null)
-            {
-                continue;
-            }
-
-            string path = $"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}";
-            if (!string.IsNullOrEmpty(writeAuth.Value) || !writeAuth.GetChildren().Any())
-            {
-                failures.Add($"{path}: must be an object holding the write credential's settings.");
-                continue;
-            }
-
-            // Only the credential's own fields, reported by their canonical names: a provider-supplied key is never echoed.
-            foreach (string field in CredentialFields)
-            {
-                if (writeAuth.GetChildren().FirstOrDefault(child => string.Equals(child.Key, field, StringComparison.OrdinalIgnoreCase)) is { } value
-                    && (value.GetChildren().Any() || string.IsNullOrWhiteSpace(value.Value)))
-                {
-                    failures.Add($"{path}:{field}: must be a single non-blank value; omit it to leave it unset.");
-                }
-            }
+            // The same raw rule as Auth: an object of the credential's own fields, each one non-blank value.
+            _ = ShardCredentialSettings.Check(
+                row, nameof(ShardOptions.WriteAuth), $"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}", "write credential", failures);
         }
 
         // Pairs are checked on the bound list, by position. A row that is not a present object is the policy's shape check
