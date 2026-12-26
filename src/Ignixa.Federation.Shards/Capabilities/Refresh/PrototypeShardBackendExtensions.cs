@@ -119,7 +119,9 @@ public static class PrototypeShardBackendExtensions
     /// are treated as indexes, so gaps in a configured list are tolerated and failures name the configured key.
     /// Omit <c>LinkBaseAliases</c> or use an empty JSON array when a shard has no additional bases.
     /// Omit <c>Timeouts:BackendCall</c>, <c>Timeouts:Request</c> or <c>Limits:MaxResponseBytes</c> to use its default;
-    /// an explicit null is refused.
+    /// an explicit null is refused. The call deadline and response limit the transport was built with are registered as
+    /// a <see cref="ShardTransportCapture"/>, so a host that reads the same settings again later can tell whether they
+    /// changed in between.
     /// </remarks>
     public static IServiceCollection AddPrototypeShardBackend(this IServiceCollection services, IConfigurationSection federationSection)
     {
@@ -129,7 +131,8 @@ public static class PrototypeShardBackendExtensions
         PrototypeShardBackendSettings settings = PrototypeShardBackendSettings.Read(federationSection);
         try
         {
-            return services.AddPrototypeShardBackend(settings.Options, settings.WireLimits, settings.SecretMountRoot, settings.SecretFiles);
+            services.AddPrototypeShardBackend(settings.Options, settings.WireLimits, settings.SecretMountRoot, settings.SecretFiles);
+            return services.AddSingleton(new ShardTransportCapture(settings.Options.Timeouts.BackendCall, settings.Options.Limits.MaxResponseBytes));
         }
         catch (OptionsValidationException ex)
         {

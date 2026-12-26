@@ -261,7 +261,7 @@ public sealed class FederationPolicyCaptureTests
     }
 
     private static FederationPolicy Capture(IConfigurationSource provider) =>
-        FederationPolicy.Capture(new ConfigurationBuilder().Add(provider).Build(), [], readTransport: () => null);
+        FederationPolicy.Capture(new ConfigurationBuilder().Add(provider).Build(), BuilderCaptures.None);
 
     /// <summary>
     /// Settings that move to the next generation each time <c>trigger</c> is read (or only the first time), swapping the

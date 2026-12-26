@@ -105,6 +105,7 @@ public sealed class WriteRolesSettingsTests
             values[key] = value;
         }
 
-        return FederationPolicy.Capture(new ConfigurationBuilder().AddInMemoryCollection(values).Build(), ["Federation.Reader"], readTransport: () => null);
+        IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        return FederationPolicy.Capture(configuration, BuilderCaptures.None with { Host = SearchHostSettings.Read(configuration) });
     }
 }

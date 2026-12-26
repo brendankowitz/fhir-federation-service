@@ -1,8 +1,10 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Capabilities.Refresh;
 using Ignixa.Federation.Shards.Configuration;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
@@ -64,26 +66,36 @@ internal sealed partial class FederationPolicy
     internal static readonly string Unsettled =
         $"{FederationOptions.SectionName}: the settings changed while they were being read and did not settle after {SettleAttempts} attempts.";
 
+    /// <summary>The failure for a setting the host builder captured that the copy taken at start no longer agrees with.</summary>
+    /// <param name="path">The setting's configuration path.</param>
+    /// <returns>The path-only failure.</returns>
+    internal static string ChangedDuringStartup(string path) => $"{path} changed during startup; restart the host once its configuration is stable.";
+
     /// <summary>Registers the one copy and the check to run when the host starts.</summary>
     /// <param name="services">The host's services.</param>
-    /// <param name="host">The read host settings read admission uses; the write roles are compared with its grants.</param>
+    /// <param name="host">The read host settings read admission uses; the copy must agree with them.</param>
     public static void AddStartupCheck(IServiceCollection services, SearchHostSettings host)
     {
+        // Each capture is an instance registered while the host was built, except the read transport's registry, which is
+        // resolved only when writes are on.
         services.AddSingleton(services => Capture(
-            services.GetRequiredService<IConfiguration>(), host.RoleGrants.Keys, services.GetService<ShardRegistry>));
+            services.GetRequiredService<IConfiguration>(),
+            new BuilderCaptures(
+                host,
+                services.GetService<ShardRegistry>,
+                services.GetService<ShardTransportCapture>(),
+                services.GetService<StockRedisContinuations.InlineLimitCapture>())));
         services.AddSingleton<IValidateOptions<StartupCheck>, Validator>();
         services.AddOptions<StartupCheck>().ValidateOnStart();
     }
 
     /// <summary>Takes the copy of the live configuration and checks it.</summary>
     /// <param name="configuration">The live configuration.</param>
-    /// <param name="readRoles">The roles read admission grants; no write role may be one of them.</param>
-    /// <param name="readTransport">
-    /// Resolves the registry the read transport was built from, or <see langword="null"/> when the host registers none; each
-    /// write credential must name a different principal from its shard's read credential there. Called only when the
-    /// captured write switch is valid and on, so with writes off no registry is resolved at startup, as in v1.
+    /// <param name="built">
+    /// What the host builder captured, which the copy must agree with. The read transport's registry is resolved only when
+    /// the captured write switch is valid and on, so with writes off no registry is resolved at startup, as in v1.
     /// </param>
-    internal static FederationPolicy Capture(IConfiguration configuration, IEnumerable<string> readRoles, Func<ShardRegistry?> readTransport)
+    internal static FederationPolicy Capture(IConfiguration configuration, BuilderCaptures built)
     {
         if (ReadSettled(configuration) is not var (sectionValue, snapshot))
         {
@@ -99,12 +111,17 @@ internal sealed partial class FederationPolicy
         // The write settings and every read credential are checked as written in this same copy, before anything binds it.
         var writeFailures = new List<string>();
         var credentialFailures = new List<string>();
+        var changed = new List<string>();
         WriteSettings writes;
         using (var copy = new ConfigurationManager())
         {
             copy.AddInMemoryCollection(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
-            writes = WriteSettings.Read(copy, snapshot, readRoles, readTransport, writeFailures);
+            writes = WriteSettings.Read(copy, snapshot, built.ReadRoles, built.ReadTransport, writeFailures);
             CheckReadCredentials(copy, credentialFailures);
+            if (built.Host is { } host && !host.SameAs(ReadHost(copy)))
+            {
+                changed.Add(ChangedDuringStartup(SearchHostSettings.SectionName));
+            }
         }
 
         if (credentialFailures.Count > 0)
@@ -126,8 +143,39 @@ internal sealed partial class FederationPolicy
             return new FederationPolicy(settings, [.. writeFailures, .. malformed.Message.Split(Environment.NewLine)], WriteSettings.Disabled);
         }
 
-        string[] failures = [.. writeFailures, .. ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings)];
+        // The transport and the stock Redis continuations consume what the builder read; the copy must hold the same values.
+        string timeouts = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Timeouts)}";
+        string limits = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Limits)}";
+        if (built.Transport is { } transport && transport.BackendCall != options.Timeouts.BackendCall)
+        {
+            changed.Add(ChangedDuringStartup($"{timeouts}:{nameof(TimeoutOptions.BackendCall)}"));
+        }
+
+        if (built.Transport is { } capture && capture.MaxResponseBytes != options.Limits.MaxResponseBytes)
+        {
+            changed.Add(ChangedDuringStartup($"{limits}:{nameof(LimitOptions.MaxResponseBytes)}"));
+        }
+
+        if (built.InlineLimit is { } inline && inline.Bytes != options.Tokens.MaxInlineTokenBytes)
+        {
+            changed.Add(ChangedDuringStartup($"{FederationOptions.SectionName}:{nameof(FederationOptions.Tokens)}:{nameof(TokenOptions.MaxInlineTokenBytes)}"));
+        }
+
+        string[] failures = [.. writeFailures, .. ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings), .. changed];
         return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
+    }
+
+    // The read host as the copy describes it; null when it describes none or an invalid one, which differs from any host.
+    private static SearchHostSettings? ReadHost(ConfigurationManager copy)
+    {
+        try
+        {
+            return SearchHostSettings.Read(copy);
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

@@ -1,0 +1,127 @@
+using System.Net;
+using System.Net.Sockets;
+using Ignixa.Federation.Api.Continuations;
+using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Core.Search;
+using Ignixa.Federation.Shards.UnitTests.Capabilities;
+using Ignixa.Federation.Tests.Integration.Writes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.Integration.Search;
+
+/// <summary>
+/// Three read-side settings are captured while the host is built, because what consumes them is wired then: the read host
+/// (caller authentication and the read grants), the catalog transport's call deadline and response limit, and the inline
+/// token limit the stock Redis continuations checked. The policy copy is captured later, at start. A reload between the two
+/// must not leave them disagreeing, so startup compares each with the copy and fails, path-only, when it changed.
+/// </summary>
+public sealed class StartupCaptureAgreementTests : IDisposable
+{
+    private const string Restart = "changed during startup; restart the host once its configuration is stable.";
+
+    private readonly TcpListener _redis = new(IPAddress.Loopback, 0);
+    private readonly string _variable = "AGREE_" + Guid.NewGuid().ToString("N");
+
+    public StartupCaptureAgreementTests()
+    {
+        _redis.Start();
+        Environment.SetEnvironmentVariable(_variable, Guid.NewGuid().ToString("N"));
+    }
+
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable(_variable, null);
+        _redis.Dispose();
+    }
+
+    [Theory]
+    [InlineData("Federation:Host:Audience", "api://another-audience", "Federation:Host")]
+    [InlineData("Federation:Host:Issuer", "https://login.example.test/another/v2.0", "Federation:Host")]
+    [InlineData("Federation:Host:PublicBaseUrl", "https://fhir.example.test/elsewhere", "Federation:Host")]
+    [InlineData("Federation:Host:Roles:Federation.Reader:0", "Observation", "Federation:Host")]
+    [InlineData("Federation:Host:Roles:Another.Reader:0", "Patient", "Federation:Host")]
+    public async Task AReloadOfTheReadHost_FailsStartup(string key, string value, string path)
+    {
+        OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(
+            () => StartSeededAsync([KeyValuePair.Create(key, (string?)value)], redis: false));
+
+        failure.Message.ShouldBe($"{path} {Restart}");
+        failure.Message.ShouldNotContain(value);
+    }
+
+    [Fact]
+    public async Task AReloadOfTheInlineTokenLimit_WithStockRedis_FailsStartup_WithoutDialing()
+    {
+        OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(
+            () => StartSeededAsync([KeyValuePair.Create("Federation:Tokens:MaxInlineTokenBytes", (string?)"1024")], redis: true));
+
+        failure.Message.ShouldBe($"Federation:Tokens:MaxInlineTokenBytes {Restart}");
+        _redis.Pending().ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task AnUnrelatedReload_StartsASeededHost()
+    {
+        await StartSeededAsync([KeyValuePair.Create("Federation:Writes:Comment", (string?)"reloaded")], redis: false);
+    }
+
+    [Theory]
+    [InlineData("Federation:Timeouts:BackendCall", "00:00:05")]
+    [InlineData("Federation:Limits:MaxResponseBytes", "1048576")]
+    public async Task AReloadOfTheTransportSettings_FailsAColdStart_BeforeAnyOwnerCall(string key, string value)
+    {
+        await using var rig = new CatalogBackendRig();
+        var overlay = new ReloadableSettings([]);
+
+        Exception? failure = await rig.TryStartAsync(overlay: overlay, afterComposition: () => overlay.Replace([KeyValuePair.Create(key, (string?)value)]));
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe($"{key} {Restart}");
+        rig.Owners.East.Requests.ShouldBeEmpty();
+        rig.Owners.West.Requests.ShouldBeEmpty();
+        rig.Credentials.Calls.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AnUnrelatedReload_StartsACatalogHost()
+    {
+        await using var rig = new CatalogBackendRig();
+        var overlay = new ReloadableSettings([]);
+
+        (await rig.TryStartAsync(overlay: overlay, afterComposition: () => overlay.Replace([KeyValuePair.Create("Federation:Writes:Comment", (string?)"reloaded")])))
+            .ShouldBeNull();
+    }
+
+    // A seeded host built from the scripted settings, reloaded to add or change `reload` after the builder has read them.
+    private async Task StartSeededAsync(IEnumerable<KeyValuePair<string, string?>> reload, bool redis)
+    {
+        var setup = new SearchHostSetup();
+        if (redis)
+        {
+            setup.Settings["Federation:Continuations:Redis:Host"] = "127.0.0.1";
+            setup.Settings["Federation:Continuations:Redis:Port"] = ((IPEndPoint)_redis.LocalEndpoint).Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            setup.Settings["Federation:Continuations:Redis:PasswordEnvironmentVariable"] = _variable;
+        }
+
+        var settings = new ReloadableSettings(setup.Settings);
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        ((IConfigurationBuilder)builder.Configuration).Add(settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.Services.AddSingleton(setup.Capabilities!);
+        builder.AddPrimarySearch();
+        builder.AddStockRedisContinuations();
+        settings.Replace(setup.Settings.Where(s => !reload.Any(r => string.Equals(r.Key, s.Key, StringComparison.OrdinalIgnoreCase))).Concat(reload));
+        await using WebApplication host = builder.Build();
+        host.UseRouting();
+        host.UsePrimarySearchBudget();
+        await host.StartAsync(TestContext.Current.CancellationToken);
+        host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+}
