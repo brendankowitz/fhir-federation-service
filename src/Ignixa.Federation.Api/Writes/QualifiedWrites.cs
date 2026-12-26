@@ -25,7 +25,8 @@ namespace Ignixa.Federation.Api.Writes;
 /// </para>
 /// <para>
 /// <b>Order.</b> Budget and signing freshness (as for search), authentication, the caller's write grant for the type
-/// (independent of its read grants), the alias (resolved in the configured registry, which alone carries write
+/// (independent of its read grants), caller admission (one token and one principal and replica permit, from the bucket
+/// searches and reads share; design spec §10.4), the alias (resolved in the configured registry, which alone carries write
 /// credentials), the shard's write credential (none: <c>405</c> <c>Allow: GET</c>), the id, the <c>Idempotency-Key</c>,
 /// conditional parameters (none is certified, so each is <c>400</c> <c>not-supported</c>), then the body: media type,
 /// size, and a JSON object of the route's type whose id, on <c>PUT</c>, is the route id. A cost breach, caller
@@ -61,6 +62,8 @@ internal sealed class QualifiedWrites
 
     private readonly WriteSettings _writes;
     private readonly ShardRegistry _configured;
+    private readonly CallerAdmission _admission;
+    private readonly string _issuer;
 
     /// <summary>Initializes a new instance of the <see cref="QualifiedWrites"/> class.</summary>
     /// <param name="writes">The validated write settings from the host's policy copy, holding the write grants.</param>
@@ -68,10 +71,14 @@ internal sealed class QualifiedWrites
     /// The registry built from the configured shards, which carries each shard's write credential. It is the registry the
     /// view was certified against (the same <see cref="ShardRegistry.Version"/>), but the view's own copy carries none.
     /// </param>
-    public QualifiedWrites(WriteSettings writes, ShardRegistry configured)
+    /// <param name="admission">The process's caller admission limits, shared with search and the proxied read.</param>
+    /// <param name="issuer">The pinned issuer, from which the caller's admission key is read.</param>
+    public QualifiedWrites(WriteSettings writes, ShardRegistry configured, CallerAdmission admission, string issuer)
     {
         _writes = writes;
         _configured = configured;
+        _admission = admission;
+        _issuer = issuer;
     }
 
     /// <summary>Admits one write and refuses it before dispatch.</summary>
@@ -126,6 +133,18 @@ internal sealed class QualifiedWrites
         if (access.FailureStatusCode is not null || !access.CanWrite(type))
         {
             return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not write this resource type.");
+        }
+
+        // Admitted under the caller's one budget, shared with searches and reads and keyed as a read is, before anything
+        // else about the request is examined or its body read. A denied caller has already been answered and spends nothing.
+        if (CallerIdentity.ReadPrincipalKey(_issuer, authentication.Principal!.Identities.Single()) is not { } principal)
+        {
+            return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not write this resource type.");
+        }
+
+        if (_admission.Admit(http, principal) is { } throttled)
+        {
+            return throttled;
         }
 
         if (!ShardAlias.TryParse(alias, out ShardAlias? owner) || !_configured.TryGetByAlias(owner, out ShardDescriptor? shard))

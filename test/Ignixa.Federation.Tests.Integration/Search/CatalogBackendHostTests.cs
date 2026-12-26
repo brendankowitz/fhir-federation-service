@@ -205,6 +205,10 @@ public sealed class CatalogBackendHostTests
 
     public static TheoryData<string, string> InvalidPolicies() => new()
     {
+        { "Federation:Limits:Callers:MaxConcurrentRequests", "0" },
+        { "Federation:Limits:Callers:RequestsPerMinute", "-1" },
+        { "Federation:Limits:Callers:Burst", MalformedPrivate },
+        { "Federation:Limits:Callers:MaxConcurrentRequestsTotal", "0" },
         { "Federation:Limits:MaxPageSize", "0" },
         { "Federation:Limits:MaxPageSize", "101" },
         { "Federation:Limits:MaxPageSize", MalformedPrivate },
@@ -333,6 +337,8 @@ public sealed class CatalogBackendHostTests
     private static readonly (string Kind, string Path, string Scalar, string Object, string Array, string Expected)[] Shapes =
     [
         ("number", "Limits:MaxPageSize", "50", """{ "A": 1 }""", "[ 50 ]", "RRARRRR"),
+        ("caller limit", "Limits:Callers:RequestsPerMinute", "60", """{ "A": 1 }""", "[ 60 ]", "RRARRRR"),
+        ("caller limits object", "Limits:Callers", "\"x\"", """{ "Burst": 4 }""", """[ { "Burst": 4 } ]""", "ARRARAR"),
         ("switch", "ProxyReads", "false", """{ "A": 1 }""", "[ false ]", "RRARRRR"),
         ("string", "Shards:0:Profile", "\"x\"", """{ "A": 1 }""", """[ "x" ]""", "AAAAARR"),
         ("options object", "Limits", "\"x\"", """{ "MaxPageSize": 50 }""", """[ { "MaxPageSize": 50 } ]""", "ARRARAR"),
@@ -573,7 +579,10 @@ public sealed class CatalogBackendHostTests
         var setup = new SearchHostSetup();
         if (withoutShards)
         {
-            foreach (string key in setup.Settings.Keys.Where(k => k.StartsWith("Federation:Shards:", StringComparison.Ordinal)).ToArray())
+            // The shared test settings also carry generous caller limits; they would sit beside a file's Limits as named settings.
+            foreach (string key in setup.Settings.Keys
+                .Where(k => k.StartsWith("Federation:Shards:", StringComparison.Ordinal) || k.StartsWith("Federation:Limits:", StringComparison.Ordinal))
+                .ToArray())
             {
                 setup.Settings.Remove(key);
             }

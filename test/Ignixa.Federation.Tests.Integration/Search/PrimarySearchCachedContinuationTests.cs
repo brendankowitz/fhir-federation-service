@@ -401,6 +401,42 @@ public sealed class PrimarySearchCachedContinuationTests
     private static int RequestLineBytes(string link) =>
         Encoding.UTF8.GetByteCount($"GET {new Uri(link).PathAndQuery} HTTP/1.1\r\n");
 
+    // Caller admission (blocking group 4): every redemption of a next link spends a token, including a replay of the same
+    // link, inline or by cached reference, on a sorted search across both owners.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EveryRedemption_IncludingASortedMultiOwnerReplay_SpendsOneCallerToken(bool cached)
+    {
+        using var rig = new Rig();
+        string query = Query(true, cached ? LargeSnapshot : EnvelopeOnly);
+        using SearchHost host = rig.Start(
+            inline: cached ? InlineLimit : 5800,
+            registerCache: cached,
+            configure: setup =>
+            {
+                setup.Settings["Federation:Limits:Callers:RequestsPerMinute"] = "1";
+                setup.Settings["Federation:Limits:Callers:Burst"] = "4";
+            });
+        SearchResult first = await InitialAsync(host, false, query);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+        string next = first.Link("next").ShouldNotBeNull();
+        IsReference(next).ShouldBe(cached);
+
+        SearchResult second = await host.FollowAsync(next);
+        second.StatusCode.ShouldBe(HttpStatusCode.OK, second.Body);
+        for (int replay = 0; replay < 2; replay++)
+        {
+            SearchResult again = await host.FollowAsync(next);
+            again.StatusCode.ShouldBe(HttpStatusCode.OK, again.Body);
+            again.Entries.ShouldBe(second.Entries);
+        }
+
+        SearchResult refused = await host.FollowAsync(next);
+        refused.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        refused.IssueCode.ShouldBe("throttled");
+    }
+
     private static string Query(bool sorted, int padding) =>
         (sorted ? "_sort=_lastUpdated&" : string.Empty) + "_count=3&name=" + new string('a', padding);
 
@@ -432,9 +468,14 @@ public sealed class PrimarySearchCachedContinuationTests
         public ContractContinuationCache Store { get; }
 
         public SearchHost Start(
-            int inline = InlineLimit, bool registerCache = true, bool definitionAvailable = true, int? maxRequestLine = null) =>
+            int inline = InlineLimit,
+            bool registerCache = true,
+            bool definitionAvailable = true,
+            int? maxRequestLine = null,
+            Action<SearchHostSetup>? configure = null) =>
             SearchHost.Start(setup =>
             {
+                configure?.Invoke(setup);
                 setup.Settings["Federation:Tokens:MaxInlineTokenBytes"] = inline.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 setup.MaxRequestLineSize = maxRequestLine;
                 setup.RegisterTransport = false;
