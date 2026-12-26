@@ -25,7 +25,7 @@
 
   <!-- Test-only migration sets: Cases/{case}/{set}/{NNNN}_{name}.sql, embedded under that path like the production Migrations. -->
   <ItemGroup>
-    <EmbeddedResource Include="Cases\**\*" LogicalName="Cases/%(RecursiveDir)%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Cases\**\*" WithCulture="false" LogicalName="Cases/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

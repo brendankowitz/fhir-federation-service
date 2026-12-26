@@ -66,6 +66,8 @@ public sealed class MigrationCatalogLoadTests
     [InlineData("badcase", "0001_Name.sql")]
     [InlineData("badtext", "notes.txt")]
     [InlineData("loose-text", "README.md")]
+    [InlineData("culture-last", "control/0002_b.fr.sql")]
+    [InlineData("culture-enus", "control/0002_b.en-US.bak")]
     public void Load_InvalidFolder_FailsNamingTheProblem(string fixture, string expected)
     {
         MigrationCatalogException error = Should.Throw<MigrationCatalogException>(
@@ -104,8 +106,8 @@ public sealed class MigrationCatalogLoadTests
         string[] embedded =
         [
             .. typeof(MigrationCatalog).Assembly.GetManifestResourceNames()
-                .Where(name => name.StartsWith("Migrations/", StringComparison.Ordinal))
                 .Select(name => name.Replace('\\', '/'))
+                .Where(name => name.StartsWith("Migrations/", StringComparison.Ordinal))
                 .Order(StringComparer.Ordinal),
         ];
 
@@ -118,7 +120,11 @@ public sealed class MigrationCatalogLoadTests
         ];
 
         onDisk.ShouldNotBeEmpty();
-        embedded.ShouldBe(onDisk);
+        string[] missing = [.. onDisk.Except(embedded, StringComparer.Ordinal)];
+        string[] extra = [.. embedded.Except(onDisk, StringComparer.Ordinal)];
+        (missing.Length + extra.Length).ShouldBe(
+            0,
+            $"The shipped assembly's Migrations resources differ from the source tree. Missing from the assembly: [{string.Join(", ", missing)}]. Extra in the assembly: [{string.Join(", ", extra)}].");
     }
 
     private static string FindSolutionDirectory()
