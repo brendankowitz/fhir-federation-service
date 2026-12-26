@@ -115,10 +115,31 @@ public sealed class DispatchOutcomeClassifierTests
     [InlineData("https://east.example/fhir/Patient/abc/_history/1/2")]
     [InlineData("https://east.example/fhir/Patient/abc/_history/2#x")]
     [InlineData("https://east.example/fhir/Patient/abc/_history/2?x=1")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/1 2")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/1\\2")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/.")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/..")]
     public void Create201_IsIndeterminateForAnyOtherLocation(string? location)
     {
         DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, Created(location))
             .ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(".", "https://east.example/fhir/Patient/.")]
+    [InlineData(".", "https://east.example/fhir/Patient/./_history/1")]
+    [InlineData("..", "https://east.example/fhir/Patient/..")]
+    [InlineData("..", "https://east.example/fhir/Patient/../_history/1")]
+    public void ReservedDotSegmentId_IsNeverAppliedByCreate201OrATransactionCreateEntry(string id, string location)
+    {
+        QualifiedIdentity dotted = Patient(id);
+        var binding = new AdmissionBinding(
+            new string('a', 64), AdmissionId, new string('b', 64), new Target(dotted.ShardAlias, 1, 1), [dotted]);
+
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null,
+            DispatchCorroboration.Created(Scope, binding, dotted, Registry, location)).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null,
+            DispatchCorroboration.Entries(Scope, binding, Registry, [(DispatchInteraction.Create, dotted)], [(201, location)])).ShouldBeNull();
     }
 
     [Fact]
@@ -180,6 +201,10 @@ public sealed class DispatchOutcomeClassifierTests
     [InlineData("https://east.example/fhir/Patient/upd1")]
     [InlineData("https://west.example/fhir/Patient/abc")]
     [InlineData("https://east.example/fhir/Patient/abc/_history/")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/1 2")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/1\\2")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/.")]
+    [InlineData("https://east.example/fhir/Patient/abc/_history/..")]
     public void Transaction200_IsIndeterminateWhenACreateEntryLocationIsNotItsReservedFullUrl(string? location)
     {
         Transaction200(Replace(0, (201, location))).ShouldBeNull();
