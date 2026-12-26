@@ -104,6 +104,54 @@ public sealed class LayeredOverrideTests
     }
 
     /// <summary>
+    /// The highest source that clears a section is a cutoff. A source above it may report the section with an empty value
+    /// and children of its own, which would merge, but the merged view would also revive the children of the source below
+    /// the clear, so the section is refused with its message.
+    /// </summary>
+    [Theory]
+    [InlineData("Roles", "null")]
+    [InlineData("Roles", "\"\"")]
+    [InlineData("Roles", "[]")]
+    [InlineData("WriteRoles", "null")]
+    [InlineData("WriteRoles", "\"\"")]
+    [InlineData("WriteRoles", "[]")]
+    [InlineData("Auth", "null")]
+    [InlineData("Auth", "\"\"")]
+    [InlineData("Auth", "[]")]
+    [InlineData("WriteAuth", "null")]
+    [InlineData("WriteAuth", "\"\"")]
+    [InlineData("WriteAuth", "[]")]
+    public async Task AClearInAMiddleSource_IsNotRevivedByASourceAboveIt(string section, string clear)
+    {
+        (string Path, JsonObject Middle, KeyValuePair<string, string?>[] Top, string Expected) layers = section switch
+        {
+            "Roles" => ("Federation:Host:Roles", Override("Host", new JsonObject { ["Roles"] = JsonNode.Parse(clear) }),
+                [Pair("Federation:Host:Roles", ""), Pair("Federation:Host:Roles:Other.Reader:0", "Patient")],
+                "Federation:Host:Roles is missing or invalid."),
+            "WriteRoles" => ("Federation:Host:WriteRoles", Override("Host", new JsonObject { ["WriteRoles"] = JsonNode.Parse(clear) }),
+                [Pair("Federation:Host:WriteRoles", ""), Pair("Federation:Host:WriteRoles:Other.Writer:0", "Patient")],
+                "Federation:Host:WriteRoles is missing or invalid."),
+            "Auth" => ("Federation:Shards:0:Auth", Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = JsonNode.Parse(clear) } }),
+                [Pair("Federation:Shards:0:Auth", ""), Pair("Federation:Shards:0:Auth:Resource", "https://fhir.example")],
+                "Federation:Shards:0:Auth: must be an object holding the credential's settings."),
+            _ => ("Federation:Shards:0:WriteAuth", Override("Shards", new JsonObject { ["0"] = new JsonObject { ["WriteAuth"] = JsonNode.Parse(clear) } }),
+                [Pair("Federation:Shards:0:WriteAuth", ""), Pair("Federation:Shards:0:WriteAuth:ClientId", "federation-writer")],
+                "Federation:Shards:0:WriteAuth: must be an object holding the write credential's settings."),
+        };
+        (_, JsonObject middle, KeyValuePair<string, string?>[] top, string expected) = layers;
+
+        Exception failure = await Should.ThrowAsync<Exception>(async () =>
+        {
+            await using WebApplication host = Build(middle, writes: section.StartsWith("Write", StringComparison.Ordinal), top);
+            host.UseRouting();
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        });
+
+        failure.Message.ShouldBe(expected);
+    }
+
+    /// <summary>
     /// A source that reports the section with an empty value and children of its own (as the command line does) is that
     /// source's group, not an override: it merges with the sources below it.
     /// </summary>
@@ -150,8 +198,11 @@ public sealed class LayeredOverrideTests
             await host.StartAsync(TestContext.Current.CancellationToken);
         });
 
-    // A seeded host whose settings are two JSON sources: the scripted host's settings, then the override above them.
-    private static WebApplication Build(JsonObject overrideRoot, bool writes)
+    private static KeyValuePair<string, string?> Pair(string key, string? value) => KeyValuePair.Create(key, value);
+
+    // A seeded host whose settings are two JSON sources: the scripted host's settings, then the override above them, and,
+    // when given, an in-memory source above both.
+    private static WebApplication Build(JsonObject overrideRoot, bool writes, IEnumerable<KeyValuePair<string, string?>>? top = null)
     {
         var setup = new SearchHostSetup();
         QualifiedWriteTests.Configure(setup, writes);
@@ -159,6 +210,10 @@ public sealed class LayeredOverrideTests
         builder.WebHost.UseTestServer();
         builder.Configuration.AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(Json(setup.Settings).ToJsonString())));
         builder.Configuration.AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(overrideRoot.ToJsonString())));
+        if (top is not null)
+        {
+            builder.Configuration.AddInMemoryCollection(top);
+        }
         builder.Services.AddSingleton(TestSpecifications.R4);
         builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
         builder.Services.AddSingleton(setup.Capabilities!);

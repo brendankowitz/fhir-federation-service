@@ -48,7 +48,11 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   `Federation:Host:Roles is missing or invalid.`, `Federation:Host:WriteRoles is missing or invalid.` (writes enabled),
   or `Federation:Shards:{n}:Auth: must be an object holding the credential's settings.` (`WriteAuth`: "write
   credential's", writes enabled). To replace a section, give the override its own settings; to remove grants, remove
-  `Roles` from every source. An override with settings of its own still merges as before.
+  `Roles` from every source. An override with settings of its own still merges as before, but never revives settings
+  from below a clear: a clear in a middle source fails the same way even when a source above it supplies settings.
+  Hosts that register the catalog backend themselves should use the new
+  `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload, which applies the same rule to `Auth`; the
+  section overload reads merged values.
 - **Repeated type index in a role.** `Roles` or `WriteRoles` entries whose indexes are the same number, such as
   `Federation__Host__Roles__Reader__1=Patient` and `Federation__Host__Roles__Reader__01=Observation`, used to start, with
   the two in an unstable order. Now fails: `Federation:Host:Roles is missing or invalid.` (or `WriteRoles`). Give each

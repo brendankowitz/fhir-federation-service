@@ -746,6 +746,50 @@ public sealed class PrototypeShardBackendConfigurationTests
     }
 
     /// <summary>
+    /// Registered from the configuration root, a higher-priority source that clears a shard's <c>Auth</c> (with no settings
+    /// of its own) wins over a lower source's credential, which would otherwise be inherited through the merged view; so
+    /// does a clear in a middle source under a source that supplies an empty parent value and settings of its own.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALayeredClearOfAuth_IsRefusedWhenRegisteredFromTheRoot(bool sourceAbove)
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config["Shards:0:Auth:ClientId"] = "inherited-reader";
+        IConfigurationBuilder builder = new ConfigurationBuilder()
+            .AddInMemoryCollection(config.Prefixed("Federation"))
+            .AddInMemoryCollection([KeyValuePair.Create("Federation:Shards:0:Auth", (string?)null)]);
+        if (sourceAbove)
+        {
+            builder.AddInMemoryCollection(
+            [
+                KeyValuePair.Create("Federation:Shards:0:Auth", (string?)string.Empty),
+                KeyValuePair.Create("Federation:Shards:0:Auth:Resource", (string?)"api://synthetic"),
+            ]);
+        }
+
+        IConfigurationRoot root = builder.Build();
+        var services = new ServiceCollection();
+
+        OptionsValidationException failure = Should.Throw<OptionsValidationException>(() => services.AddPrototypeShardBackend(root));
+
+        failure.Failures.ShouldBe(["Federation:Shards:0:Auth: must be an object holding the credential's settings."]);
+        Registrations<ShardRegistry>(services).ShouldBe(0);
+    }
+
+    [Fact]
+    public void RegisteredFromTheRoot_AnUnlayeredConfiguration_Registers()
+    {
+        IConfigurationRoot root = new ConfigurationBuilder().AddInMemoryCollection(new Cfg().Managed(0, "east", IgnixaProfile).Prefixed("Federation")).Build();
+        var services = new ServiceCollection();
+
+        services.AddPrototypeShardBackend(root);
+
+        Registrations<ShardRegistry>(services).ShouldBe(1);
+    }
+
+    /// <summary>
     /// The credential is built from the exact values that were checked: a reload between the check and the build cannot
     /// swap a checked client id for a blank one, which would select the system-assigned identity.
     /// </summary>
@@ -945,7 +989,7 @@ public sealed class PrototypeShardBackendConfigurationTests
             return root.GetSection("Federation");
         }
 
-        private Dictionary<string, string?> Prefixed(string name) => this.ToDictionary(p => $"{name}:{p.Key}", p => p.Value);
+        public Dictionary<string, string?> Prefixed(string name) => this.ToDictionary(p => $"{name}:{p.Key}", p => p.Value);
 
         private void Identity(int index, string id, string profile)
         {

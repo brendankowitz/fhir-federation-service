@@ -1,5 +1,6 @@
 using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Shards.Configuration;
 
 namespace Ignixa.Federation.Api.Search;
 

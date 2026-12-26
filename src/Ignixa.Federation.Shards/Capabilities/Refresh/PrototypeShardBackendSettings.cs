@@ -31,7 +31,13 @@ internal sealed partial class PrototypeShardBackendSettings
     private readonly List<string> _shardKeys = [];
     private readonly List<List<string>> _aliasKeys = [];
 
-    private PrototypeShardBackendSettings(string prefix) => _prefix = prefix;
+    private readonly IConfiguration? _layers;
+
+    private PrototypeShardBackendSettings(string prefix, IConfiguration? layers)
+    {
+        _prefix = prefix;
+        _layers = layers;
+    }
 
     private enum Shape
     {
@@ -55,11 +61,15 @@ internal sealed partial class PrototypeShardBackendSettings
 
     /// <summary>Reads the Shards-owned settings.</summary>
     /// <param name="section">The federation section.</param>
+    /// <param name="layers">
+    /// The configuration root the section belongs to, so a shard credential cleared by a higher-priority source is not
+    /// inherited from a lower one (<see cref="ConfigurationLayers"/>); <see langword="null"/> reads the merged values.
+    /// </param>
     /// <returns>The inputs for the registration.</returns>
     /// <exception cref="OptionsValidationException">A setting has the wrong shape or cannot be parsed.</exception>
-    public static PrototypeShardBackendSettings Read(IConfigurationSection section)
+    public static PrototypeShardBackendSettings Read(IConfigurationSection section, IConfiguration? layers = null)
     {
-        var settings = new PrototypeShardBackendSettings(section.Path.Length > 0 ? section.Path : FallbackPrefix);
+        var settings = new PrototypeShardBackendSettings(section.Path.Length > 0 ? section.Path : FallbackPrefix, layers);
         settings.ReadShards(section.GetSection("Shards"));
         settings.ReadTransport(section);
         if (settings.Options.Shards.Any(shard => shard.Auth?.Type == "ClientCredentials"))
@@ -142,8 +152,12 @@ internal sealed partial class PrototypeShardBackendSettings
 
             // Checked as written (ShardCredentialSettings), so a blank or non-scalar field cannot read as unset and an
             // unknown field is refused; once it holds, each present field is one non-blank value. An absent Auth is the
-            // registry's to require.
-            if (ShardCredentialSettings.Check(row, "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
+            // registry's to require. A clear by a higher-priority source is not an object, whatever lies below it.
+            if (_layers is not null && ConfigurationLayers.OverridesInheritedChildren(_layers, $"{row.Path}:Auth", out _))
+            {
+                _failures.Add(ShardCredentialSettings.NotAnObject($"{path}:Auth", "credential"));
+            }
+            else if (ShardCredentialSettings.Check(row, "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
             {
                 // Built from the values that were checked, not read again.
                 shard.Auth = new AuthOptions

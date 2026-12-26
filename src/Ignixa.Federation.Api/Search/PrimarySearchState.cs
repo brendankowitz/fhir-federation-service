@@ -5,6 +5,7 @@ using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
+using Ignixa.Federation.Shards.Configuration;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace Ignixa.Federation.Api.Search;
@@ -111,7 +112,7 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         {
             // A grant or credential section that a higher-priority source overrides reads as the override alone, so the copy
             // and its shape check agree that it is not an object (ConfigurationLayers).
-            if (ConfigurationLayers.IsGrantOrCredential(section.Path)
+            if (IsGrantOrCredential(section.Path)
                 && ConfigurationLayers.OverridesInheritedChildren(configuration, section.Path, out string? overriding))
             {
                 settings.Add(new(section.Path[prefix..], overriding));
@@ -132,6 +133,21 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         }
 
         return (sectionValue, [.. settings]);
+    }
+
+    // The sections the layering rule covers: the read and write grants, and each shard's read and write credential.
+    private static bool IsGrantOrCredential(string path)
+    {
+        string[] segments = path.Split(ConfigurationPath.KeyDelimiter);
+        return segments.Length switch
+        {
+            3 => Is(segments[0], FederationOptions.SectionName) && Is(segments[1], "Host") && (Is(segments[2], "Roles") || Is(segments[2], "WriteRoles")),
+            4 => Is(segments[0], FederationOptions.SectionName) && Is(segments[1], nameof(FederationOptions.Shards))
+                && (Is(segments[3], nameof(ShardOptions.Auth)) || Is(segments[3], nameof(ShardOptions.WriteAuth))),
+            _ => false,
+        };
+
+        static bool Is(string segment, string name) => string.Equals(segment, name, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Binds <see cref="FederationOptions"/> from a <see cref="Snapshot"/>.</summary>

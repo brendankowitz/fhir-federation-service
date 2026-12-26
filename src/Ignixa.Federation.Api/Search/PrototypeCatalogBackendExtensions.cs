@@ -32,7 +32,8 @@ internal static class PrototypeCatalogBackendExtensions
             return builder;
         }
 
-        builder.Services.AddPrototypeShardBackend(builder.Configuration.GetSection(FederationOptions.SectionName));
+        // From the root, so a shard credential cleared by a higher-priority source is refused rather than inherited.
+        builder.Services.AddPrototypeShardBackend((IConfigurationRoot)builder.Configuration);
         builder.Services.AddSingleton<ICapabilityAdmissionSource>(services => new PrototypeCapabilityAdmissionSource(
             services.GetRequiredService<MultiShardHttpClient>(),
             services.GetRequiredService<ShardCapabilityRefresher>()));
