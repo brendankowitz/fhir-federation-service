@@ -23,6 +23,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// </summary>
 internal sealed class SearchHost : IDisposable
 {
+    private int _connections;
+
     private readonly WebApplicationFactory<Program> _root;
     private readonly WebApplicationFactory<Program> _factory;
     private readonly IsolatedKeyRing? _ownedRing;
@@ -100,14 +102,16 @@ internal sealed class SearchHost : IDisposable
                 _factory.StartServer();
                 string address = _factory.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
                     .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.Single();
+#pragma warning disable CA2000 // The client owns the handler (disposeHandler: true) and is disposed with the host.
                 Client = setup.Http2Only
-                    ? new HttpClient
+                    ? new HttpClient(Http2Handler(), disposeHandler: true)
                     {
                         BaseAddress = new Uri(address),
                         DefaultRequestVersion = System.Net.HttpVersion.Version20,
                         DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
                     }
                     : new HttpClient { BaseAddress = new Uri(address) };
+#pragma warning restore CA2000
             }
             else
             {
@@ -136,6 +140,9 @@ internal sealed class SearchHost : IDisposable
     public TestServer Server => _factory.Server;
 
     public IServiceProvider Services => _factory.Services;
+
+    /// <summary>Gets the connections an <see cref="SearchHostSetup.Http2Only"/> client has opened.</summary>
+    public int Connections => Volatile.Read(ref _connections);
 
     public async Task WaitForReadinessAsync()
     {
@@ -206,6 +213,27 @@ internal sealed class SearchHost : IDisposable
         using HttpResponseMessage response = await Client.SendAsync(request, cancellationToken);
         return await SearchResult.ReadAsync(response);
     }
+
+    // A handler that counts the TCP connections it opens; one HTTP/2 connection multiplexes every request.
+    private SocketsHttpHandler Http2Handler() => new()
+    {
+        EnableMultipleHttp2Connections = false,
+        ConnectCallback = async (context, cancellationToken) =>
+        {
+            var socket = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(context.DnsEndPoint, cancellationToken);
+                Interlocked.Increment(ref _connections);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        },
+    };
 
     public void Dispose()
     {

@@ -224,6 +224,12 @@ internal static class PrimarySearchEndpoints
         {
             http.Features.Set(server);
             FederationMetrics.RecordShardCalls(http, budget.BackendCalls);
+
+            // The deadline is the cause only if it stopped the answer: a timeout sent, or no answer at all.
+            if (budget.DeadlineReached && (!http.Response.HasStarted || http.Response.StatusCode == StatusCodes.Status504GatewayTimeout))
+            {
+                FederationMetrics.SetRequestDeadline(http);
+            }
         }
     }
 

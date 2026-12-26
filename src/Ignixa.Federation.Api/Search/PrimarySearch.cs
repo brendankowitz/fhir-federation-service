@@ -431,7 +431,7 @@ internal sealed class PrimarySearch
             return query.Occurrences.Count > 1 ? SearchOutcome.Invalid("A continuation token must be the only parameter.")
                 : ct.Value.Length == 0 ? SearchOutcome.Invalid("The continuation is not valid.")
                 : post ? SearchOutcome.Invalid("A continuation is followed with GET, not POST.")
-                : await ContinueMeasuredAsync(type, access, binding, ct.Raw.Value, budget);
+                : await ContinueMeasuredAsync(http, type, access, binding, ct.Raw.Value, budget);
         }
 
         SearchPlanResult planned = _planner.Plan(type, query);
@@ -710,10 +710,12 @@ internal sealed class PrimarySearch
     private static IResult StrategyViolation() =>
         SearchOutcome.Error(StatusCodes.Status500InternalServerError, "exception", "The distributed forward strategy returned streams this host cannot execute.");
 
-    // Every redemption is counted once, by the outcome of the page it produced. Only the response status is read.
-    private async Task<IResult> ContinueMeasuredAsync(ResourceType type, CallerAccess access, ContinuationBinding binding, string token, RequestBudget budget)
+    // Every redemption is counted once, when the request ends (FederationMetrics), by the outcome of the page it produced
+    // and the store its token names. Only the response status is read.
+    private async Task<IResult> ContinueMeasuredAsync(
+        HttpContext http, ResourceType type, CallerAccess access, ContinuationBinding binding, string token, RequestBudget budget)
     {
-        string store = _continuations is null ? "inline" : "cache";
+        string store = token.StartsWith(ContinuationTokenService.ReferencePrefix, StringComparison.Ordinal) ? "cache" : "inline";
         string outcome = "failed";
         try
         {
@@ -725,6 +727,7 @@ internal sealed class PrimarySearch
                 StatusCodes.Status403Forbidden => "forbidden",
                 StatusCodes.Status410Gone => "gone",
                 StatusCodes.Status503ServiceUnavailable => "unavailable",
+                StatusCodes.Status504GatewayTimeout => "timeout",
                 _ => "failed",
             };
             return result;
@@ -739,15 +742,9 @@ internal sealed class PrimarySearch
             outcome = "timeout";
             throw;
         }
-        catch (OperationCanceledException)
-        {
-            // The client went away: something a caller can do at will, not a paging failure.
-            outcome = "cancelled";
-            throw;
-        }
         finally
         {
-            FederationMetrics.RecordContinuation(store, outcome);
+            FederationMetrics.SetContinuation(http, store, outcome);
         }
     }
 

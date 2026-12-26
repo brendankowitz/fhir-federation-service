@@ -27,9 +27,10 @@ groups:
         annotations:
           summary: "Shard {{ $labels.shard }} keeps failing; its circuit breaker keeps re-opening."
 
-      # Failures the shard or the wire caused, as a share of calls that reached it. client_error and not_found are
-      # answers a caller can provoke, so they count only in the denominator. circuit_open, rejected and cancelled never
-      # reached the shard and are excluded from both: an open circuit is FederationShardBreakerOpen's job.
+      # Failures the shard or the wire caused, as a share of calls that reached it. federation_shard_calls_total counts only
+      # calls that reached the network; refusals before any send (open circuit, credential, oversized request) are in
+      # federation_shard_calls_unsent_total instead. client_error and not_found are answers a caller can provoke, so they
+      # count only in the denominator; cancelled (the caller gave up mid-call) is left out of both.
       # STARTING: 5% is about 50 times the 0.1% injected per-owner failure rate in the measured load test, and well below
       # the breaker's 50%. The guard needs 100 calls in 10 minutes.
       - alert: FederationShardErrorRatio
@@ -37,30 +38,37 @@ groups:
           (
             sum by (shard) (rate(federation_shard_calls_total{outcome=~"timeout|throttled|server_error|transport|malformed"}[10m]))
             /
-            sum by (shard) (rate(federation_shard_calls_total{outcome!~"circuit_open|rejected|cancelled"}[10m]))
+            sum by (shard) (rate(federation_shard_calls_total{outcome!="cancelled"}[10m]))
           ) > 0.05
           and on (shard)
-          sum by (shard) (increase(federation_shard_calls_total{outcome!~"circuit_open|rejected|cancelled"}[10m])) >= 100
+          sum by (shard) (increase(federation_shard_calls_total{outcome!="cancelled"}[10m])) >= 100
         for: 5m
         labels:
           severity: ticket
         annotations:
           summary: "More than 5% of calls to shard {{ $labels.shard }} are failing."
 
-      # The federation's own credential is refused or cannot be obtained. Credentials do not heal themselves.
+      # The federation's own credential is refused by the shard (auth_failure, on the wire) or cannot be obtained at all
+      # (credential_unavailable, before any send). Credentials do not heal themselves.
       - alert: FederationShardAuthFailing
         expr: |
-          sum by (shard) (increase(federation_shard_calls_total{outcome=~"auth_failure|credential_unavailable"}[15m])) >= 3
+          sum by (shard) (
+            increase(federation_shard_calls_total{outcome="auth_failure"}[15m])
+            or increase(federation_shard_calls_unsent_total{reason="credential_unavailable"}[15m])
+          ) >= 3
         for: 5m
         labels:
           severity: page
         annotations:
           summary: "The federation credential for shard {{ $labels.shard }} is refused or unavailable."
 
-      # No replica is ready. A dead replica exports nothing, so a missing series counts as not ready (`or vector(0)`).
+      # No replica is ready, by the overall readiness each replica publishes (healthy or degraded is ready; a replica with
+      # no readiness checks reports healthy). With no series at all, `or vector(0)` counts zero ready. Pushed series get
+      # no staleness markers: a replica that dies keeps its last value until Prometheus's lookback window (5m by default)
+      # passes its last export, so a dead fleet pages at most lookback + one export interval + `for` after the last push.
       - alert: FederationNoReadyReplicas
         expr: |
-          (count(min by (instance) (federation_health_check_status) >= 1) or vector(0)) == 0
+          (count(federation_health_status >= 1) or vector(0)) == 0
         for: 1m
         labels:
           severity: page
@@ -134,17 +142,18 @@ groups:
           summary: "More than 2% of continuation pages are failing."
 
       # The measured 502 rate was 2.6% at 16 owners and 3.1% at 50 under an injected 0.1% per-owner failure rate;
-      # 5% clears that noise floor. STARTING until measured on native backends. The guard needs 100 requests. 499 (the
-      # client went away) is the caller's doing and is left out of both sides.
+      # 5% clears that noise floor. STARTING until measured on native backends. The guard needs 100 requests. Requests the
+      # client ended (client_closed) or was too slow to take (transmission_deadline) are the caller's doing and are left
+      # out of both sides; a request deadline (504) counts.
       - alert: FederationErrorRatio
         expr: |
           (
-            sum(rate(federation_requests_total{route=~"search|read",status=~"5.."}[10m]))
+            sum(rate(federation_requests_total{route=~"search|read",status=~"5..",cause!~"client_closed|transmission_deadline"}[10m]))
             /
-            sum(rate(federation_requests_total{route=~"search|read",status!="499"}[10m]))
+            sum(rate(federation_requests_total{route=~"search|read",cause!~"client_closed|transmission_deadline"}[10m]))
           ) > 0.05
           and
-          sum(increase(federation_requests_total{route=~"search|read",status!="499"}[10m])) >= 100
+          sum(increase(federation_requests_total{route=~"search|read",cause!~"client_closed|transmission_deadline"}[10m])) >= 100
         for: 5m
         labels:
           severity: page
@@ -155,9 +164,9 @@ groups:
       # times the 50-owner figure. STARTING until native latency is measured.
       - alert: FederationSearchLatencyP95
         expr: |
-          histogram_quantile(0.95, sum by (le) (rate(federation_request_duration_seconds_bucket{route="search",status="200"}[15m]))) > 0.3
+          histogram_quantile(0.95, sum by (le) (rate(federation_request_duration_seconds_bucket{route="search",status="200",cause="completed"}[15m]))) > 0.3
           and
-          sum(increase(federation_request_duration_seconds_count{route="search",status="200"}[15m])) >= 100
+          sum(increase(federation_request_duration_seconds_count{route="search",status="200",cause="completed"}[15m])) >= 100
         for: 15m
         labels:
           severity: ticket
