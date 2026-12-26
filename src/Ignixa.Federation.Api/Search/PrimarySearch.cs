@@ -118,7 +118,6 @@ internal sealed class PrimarySearch
     private static readonly IReadOnlyDictionary<int, string> NoReplacements = FrozenDictionary<int, string>.Empty;
 
     /// <summary>The claims that may carry the caller's client identifier, all of which must agree.</summary>
-    private static readonly string[] ClientIdClaims = ["client_id", "azp", "appid"];
 
     private readonly SearchHostSettings _settings;
     private readonly SearchCapabilities _capabilities;
@@ -137,6 +136,7 @@ internal sealed class PrimarySearch
     private readonly FrozenDictionary<ShardId, CountDialect>? _countDialects;
     private readonly IRevIncludePageResolver? _revIncludes;
     private readonly IDistributedForwardSearch? _forward;
+    private readonly CallerAdmission _admission;
 
     /// <summary>Gets the proxied read, built from the same enablement snapshot the search links and capability statement follow.</summary>
     public ProxiedReads Reads { get; }
@@ -162,8 +162,10 @@ internal sealed class PrimarySearch
         IDataProtectionProvider protection,
         IContinuationCache? continuationCache,
         TimeProvider time,
-        int maxRequestLineBytes)
+        int maxRequestLineBytes,
+        CallerAdmission admission)
     {
+        _admission = admission;
         _revIncludes = revIncludes;
         _forward = forward;
         _settings = settings;
@@ -174,8 +176,9 @@ internal sealed class PrimarySearch
             settings,
             _registry,
             options.ProxyReads ? readBinding : null,
-            readableTypes is null ? searchable : searchable.Where(readableTypes.Contains));
-        Writes = new QualifiedWrites(writes, configured);
+            readableTypes is null ? searchable : searchable.Where(readableTypes.Contains),
+            admission);
+        Writes = new QualifiedWrites(writes, configured, admission, settings.Issuer);
         _limits = options.Limits;
         _timeouts = options.Timeouts;
         _planner = new SearchPlanner(capabilities, options.ChainResolution, options.Limits);
@@ -192,6 +195,9 @@ internal sealed class PrimarySearch
         _shardRevisions = _registry.Shards
             .ToFrozenDictionary(s => s.Id.Value, s => _registry.ComputeVersion([s.Id]), StringComparer.Ordinal);
     }
+
+    /// <summary>Gets the request deadline, which also bounds sending a response once it has started.</summary>
+    internal TimeSpan RequestTimeout => _timeouts.Request;
 
     /// <summary>Creates the budget owned by the search middleware for this request.</summary>
     public RequestBudget StartBudget(CancellationToken caller) =>
@@ -288,7 +294,8 @@ internal sealed class PrimarySearch
             services.GetRequiredService<IDataProtectionProvider>(),
             services.GetService<IContinuationCache>(),
             services.GetRequiredService<TimeProvider>(),
-            services.GetRequiredService<IOptions<KestrelServerOptions>>().Value.Limits.MaxRequestLineSize);
+            services.GetRequiredService<IOptions<KestrelServerOptions>>().Value.Limits.MaxRequestLineSize,
+            services.GetRequiredService<CallerAdmissions>().Get(options.Limits.Callers, services.GetRequiredService<TimeProvider>()));
     }
 
     // The options were bound from the host's one policy copy, so its positions map back to the configured keys.
@@ -366,10 +373,18 @@ internal sealed class PrimarySearch
         }
 
         if (access.FailureStatusCode is not null
-            || Bind(authentication.Principal!.Identities.Single()) is not { } binding
+            || CallerIdentity.Read(_settings.Issuer, authentication.Principal!.Identities.Single()) is not { } caller
             || !access.CanRead(type))
         {
             return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not search this resource type.");
+        }
+
+        // Admission comes before the body is read, so authorisation that needs the query (a chain or _has through another
+        // type, which a POST carries in its body) is decided after it for either verb, and spends the token (spec §10.4).
+        ContinuationBinding binding = caller.Binding;
+        if (_admission.Admit(http, caller.PrincipalKey) is { } throttled)
+        {
+            return throttled;
         }
 
         string urlQuery = http.Request.QueryString.HasValue ? http.Request.QueryString.Value![1..] : string.Empty;
@@ -1345,82 +1360,6 @@ internal sealed class PrimarySearch
         }
 
         return total > MaxBodyBytes ? null : buffer[..total];
-    }
-
-    /// <summary>Reads at most one value of the claim with exactly this name; more than one is ambiguous and fails.</summary>
-    /// <remarks>
-    /// Claim names compare ordinally, as <see cref="CallerAccess"/> does, whatever comparison the identity's own lookup
-    /// uses: an <c>OID</c> or <c>Roles</c> claim is not the <c>oid</c> or a role.
-    /// </remarks>
-    private static bool TrySingle(ClaimsIdentity identity, string type, out string? value)
-    {
-        value = null;
-        foreach (Claim claim in Named(identity, type))
-        {
-            if (value is not null)
-            {
-                return false;
-            }
-
-            value = claim.Value;
-        }
-
-        return true;
-    }
-
-    private static IEnumerable<Claim> Named(ClaimsIdentity identity, string type) =>
-        identity.Claims.Where(c => string.Equals(c.Type, type, StringComparison.Ordinal));
-
-    /// <summary>
-    /// Reads the caller's client identifier from every form a token may carry it in (§7.4 <c>client_id</c>, Entra
-    /// <c>azp</c> and <c>appid</c>). Every supplied form must agree, so no form silently overrides another; a
-    /// disagreement fails even when an <c>oid</c> would take precedence in the binding.
-    /// </summary>
-    private static bool TryClientId(ClaimsIdentity identity, out string? clientId)
-    {
-        clientId = null;
-        foreach (string type in ClientIdClaims)
-        {
-            if (!TrySingle(identity, type, out string? value))
-            {
-                return false;
-            }
-
-            if (value is null)
-            {
-                continue;
-            }
-
-            if (clientId is not null && !string.Equals(clientId, value, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            clientId = value;
-        }
-
-        return true;
-    }
-
-    private ContinuationBinding? Bind(ClaimsIdentity identity)
-    {
-        if (!TrySingle(identity, "sub", out string? subject) || subject is null
-            || !TrySingle(identity, "oid", out string? objectId)
-            || !TryClientId(identity, out string? clientId))
-        {
-            return null;
-        }
-
-        try
-        {
-            // The issuer is pinned exactly by token validation, so the configured value is the validated one. The oid,
-            // when present, takes precedence over the client identifier.
-            return ContinuationBinding.Create(_settings.Issuer, subject, objectId, clientId, Named(identity, "roles").Select(c => c.Value));
-        }
-        catch (ArgumentException)
-        {
-            return null;
-        }
     }
 
     /// <summary>Parses a search by the same rule when it arrives and when its stored query is replanned.</summary>

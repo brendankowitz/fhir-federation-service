@@ -32,6 +32,16 @@ internal sealed class SettableClock(DateTimeOffset now) : TimeProvider
         }
     }
 
+    /// <summary>
+    /// Gets a value indicating whether timestamps (the monotonic clock) follow <see cref="Now"/> too; otherwise they are
+    /// real. A test that needs a deterministic rate limiter sets it.
+    /// </summary>
+    public bool FreezeTimestamps { get; init; }
+
+    public override long TimestampFrequency => FreezeTimestamps ? TimeSpan.TicksPerSecond : base.TimestampFrequency;
+
+    public override long GetTimestamp() => FreezeTimestamps ? Now.UtcTicks : base.GetTimestamp();
+
     public override DateTimeOffset GetUtcNow() => Now;
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)

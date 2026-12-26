@@ -58,6 +58,22 @@ public sealed class FederationOptionsValidatorTests
     }
 
     [Theory]
+    [InlineData("MaxConcurrentRequests")]
+    [InlineData("RequestsPerMinute")]
+    [InlineData("Burst")]
+    [InlineData("MaxConcurrentRequestsTotal")]
+    public void EveryCallerLimit_MustBePositive(string limit)
+    {
+        foreach (int value in new[] { 0, -1 })
+        {
+            FederationOptions options = Valid();
+            typeof(CallerLimitOptions).GetProperty(limit)!.SetValue(options.Limits.Callers, value);
+
+            Failures(options).ShouldBe([$"Federation:Limits:Callers:{limit}: must be positive."], $"{limit} = {value}");
+        }
+    }
+
+    [Theory]
     [InlineData(20, 100, true)]
     [InlineData(100, 100, true)]
     [InlineData(10, 50, true)]

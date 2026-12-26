@@ -564,6 +564,7 @@ public sealed class PrimarySearchFailureTests
     private sealed class DeadlineArmingTimeProvider(TimeSpan deadline, bool expireWhenArmed = false) : TimeProvider
     {
         private readonly ManualTimeProvider _inner = new();
+        private int _expired;
 
         public TaskCompletionSource Armed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -584,7 +585,9 @@ public sealed class PrimarySearchFailureTests
         {
             if (dueTime == deadline)
             {
-                if (expireWhenArmed)
+                // Only the request deadline, armed first; a later timer of the same length (the transmission bound) is
+                // left to run, so expiring the deadline does not also abort the response that reports it.
+                if (expireWhenArmed && Interlocked.Exchange(ref _expired, 1) == 0)
                 {
                     Advance(deadline);
                 }
