@@ -59,9 +59,19 @@ public sealed class MigrationScriptTests
     [InlineData("GO")]
     [InlineData("go")]
     [InlineData("Go")]
+    [InlineData("gO")]
     [InlineData("  GO  ")]
     [InlineData("\tGO 5")]
+    [InlineData("\tGO")]
     [InlineData("GO 10 ")]
+    [InlineData("GO -- comment")]
+    [InlineData("GO 2 -- comment")]
+    [InlineData("GO /* block */")]
+    [InlineData("GO;")]
+    [InlineData("GO--x")]
+    [InlineData("GO/*x*/")]
+    [InlineData("go 5")]
+    [InlineData("GO 5 x")]
     public void GoLine_IsRefused(string line)
     {
         byte[] content = Encoding.UTF8.GetBytes($"SELECT 1;\r\n{line}\r\nSELECT 2;\r\n");
@@ -74,13 +84,18 @@ public sealed class MigrationScriptTests
     }
 
     [Theory]
+    [InlineData("GOTO done")]
     [InlineData("GOTO done;")]
+    [InlineData("GOAL")]
+    [InlineData("GOVERNOR")]
+    [InlineData("GO_ON")]
+    [InlineData("GO1")]
     [InlineData("-- GO")]
     [InlineData("SELECT 'GO';")]
-    [InlineData("GO;")]
-    [InlineData("GO 5 x")]
+    [InlineData("SELECT 1 AS GOAL")]
+    [InlineData("SELECT 1; GO")]
     [InlineData("LOGO")]
-    public void LineThatIsNotABatchSeparator_IsAccepted(string line)
+    public void LineWhoseFirstTokenIsNotGo_IsAccepted(string line)
     {
         byte[] content = Encoding.UTF8.GetBytes($"SELECT 1;\n{line}\n");
 

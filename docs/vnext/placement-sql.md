@@ -44,7 +44,7 @@ The runner owns each script's transaction and database. A script never begins, c
 
 ### Batch rule
 
-Each script is one T-SQL batch and must not contain `GO`: the loader rejects any line matching `^\s*GO\s*(\d+)?\s*$`, case-insensitive. `CREATE SCHEMA`, `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE VIEW` and `CREATE TRIGGER` must each be the first statement in a batch, so a script that creates one of them contains only that one statement. Anything else may be combined.
+Each script is one T-SQL batch and must not contain `GO`: the loader refuses any line whose first token is `GO`, whatever follows it (nothing, a count, `--`, `/* */`, `;` or anything else), case-insensitive. The token ends at the end of the line or at any character that cannot continue an identifier, so `GOTO label` and `GOVERNOR` load while `GO;`, `GO--x` and `go 5` are refused. A false refusal at load is harmless, whereas a missed separator fails partway through a migration, after earlier scripts may have committed. `CREATE SCHEMA`, `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE VIEW` and `CREATE TRIGGER` must each be the first statement in a batch, so a script that creates one of them contains only that one statement. Anything else may be combined.
 
 The runner sends the script text unchanged. It sends `SET XACT_ABORT ON; SET LOCK_TIMEOUT <StatementLockTimeout>;` as its own command before the script, and the session check and history insert as separate commands after it, all in the script's transaction.
 

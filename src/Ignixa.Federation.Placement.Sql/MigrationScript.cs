@@ -109,7 +109,7 @@ internal sealed partial class MigrationScript
             if (GoLinePattern().IsMatch(lines[i]))
             {
                 throw new MigrationCatalogException(
-                    $"Migration script '{set}/{fileName}' has a GO batch separator on line {i + 1}. Each script is one batch; split it into separate scripts.");
+                    $"Migration script '{set}/{fileName}' has a line starting with GO on line {i + 1}. GO is a batch separator, and each script is one batch; split it into separate scripts. The loader refuses any line whose first token is GO, whatever follows it.");
             }
 
             if (SessionControlLinePattern().Match(lines[i]) is { Success: true } control)
@@ -135,7 +135,13 @@ internal sealed partial class MigrationScript
     [GeneratedRegex(@"^(?<version>[0-9]{4})_(?<name>[a-z0-9]+(?:_[a-z0-9]+)*)\.sql$", RegexOptions.CultureInvariant)]
     private static partial Regex FileNamePattern();
 
-    [GeneratedRegex(@"^\s*GO\s*([0-9]+)?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    // A line whose first token is GO is refused, whatever follows it (nothing, a count, "--", "/* */", ";" or anything
+    // else), because sqlcmd and SSMS treat such a line as a batch separator and a script that slipped one through would
+    // fail only at execution, after earlier scripts had committed. The token ends at end of line or at any character that
+    // cannot continue a T-SQL identifier; letters, digits, combining marks, '_', '@', '#' and '$' continue one. So GOTO
+    // and GOVERNOR load, while GO;, GO--x, GO/*x*/ and "go 5" are refused. A false refusal, such as GO on a line inside a
+    // block comment or string literal, is harmless at load; a missed separator is not.
+    [GeneratedRegex(@"^\s*GO(?![\p{L}\p{N}\p{M}_@#$])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex GoLinePattern();
 
     // A line that starts a transaction-control or USE statement. The runner wraps each script in its own transaction on
