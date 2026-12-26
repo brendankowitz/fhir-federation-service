@@ -745,6 +745,23 @@ public sealed class PrototypeShardBackendConfigurationTests
         failure.Message.ShouldNotContain(Sentinel);
     }
 
+    /// <summary>
+    /// The credential is built from the exact values that were checked: a reload between the check and the build cannot
+    /// swap a checked client id for a blank one, which would select the system-assigned identity.
+    /// </summary>
+    [Fact]
+    public void ACredentialIsBuiltFromTheValuesItWasCheckedWith()
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config["Shards:0:Auth:ClientId"] = "user-assigned";
+        var services = new ServiceCollection();
+
+        services.AddPrototypeShardBackend(config.BlankedAfterFirstRead("Federation:Shards:0:Auth:ClientId"));
+
+        using IHost host = Build(services);
+        host.Services.GetRequiredService<ShardRegistry>().Shards[0].Auth.ShouldBeOfType<ManagedIdentityAuth>().ClientId.ShouldBe("user-assigned");
+    }
+
     [Fact]
     public void OmittedTransportLeavesAndOptionalClientIdStillUseTheirDefaultsWithJson()
     {
@@ -917,6 +934,10 @@ public sealed class PrototypeShardBackendConfigurationTests
         public IConfigurationSection Section(string name = "Federation") =>
             new ConfigurationBuilder().AddInMemoryCollection(Prefixed(name)).Build().GetSection(name);
 
+        // A provider that serves the key once, then blanks it, as a reload landing right after the first read would.
+        public IConfigurationSection BlankedAfterFirstRead(string key) =>
+            new ConfigurationBuilder().Add(new BlankingSource(Prefixed("Federation"), key)).Build().GetSection("Federation");
+
         // A provider that throws if anything at or under the forbidden path is read.
         public IConfigurationSection GuardedSection(string forbiddenPath)
         {
@@ -932,6 +953,30 @@ public sealed class PrototypeShardBackendConfigurationTests
             this[$"Shards:{index}:Alias"] = id;
             this[$"Shards:{index}:BaseUrl"] = $"https://{id}.synthetic.example/fhir";
             this[$"Shards:{index}:Profile"] = profile;
+        }
+    }
+
+    private sealed class BlankingSource(Dictionary<string, string?> data, string key) : IConfigurationSource
+    {
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => new BlankingProvider(data, key);
+    }
+
+    private sealed class BlankingProvider(Dictionary<string, string?> data, string key) : ConfigurationProvider
+    {
+        private bool _read;
+
+        public override void Load() => Data = new Dictionary<string, string?>(data, StringComparer.OrdinalIgnoreCase);
+
+        public override bool TryGet(string key1, out string? value)
+        {
+            bool found = base.TryGet(key1, out value);
+            if (string.Equals(key1, key, StringComparison.OrdinalIgnoreCase) && !_read)
+            {
+                _read = true;
+                Data[key] = string.Empty;
+            }
+
+            return found;
         }
     }
 

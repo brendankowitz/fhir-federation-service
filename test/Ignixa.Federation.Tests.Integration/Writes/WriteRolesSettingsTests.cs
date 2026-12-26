@@ -49,6 +49,14 @@ public sealed class WriteRolesSettingsTests
         Capture(writes: true, ($"{Role}:{index}", "Patient")).Failures.ShouldBe(["Federation:Host:WriteRoles is missing or invalid."]);
     }
 
+    /// <summary>Two type indexes with the same number (<c>1</c> and <c>01</c>) would sort in either order, so they are refused.</summary>
+    [Fact]
+    public void WithWritesEnabled_ARepeatedTypeIndex_IsRefused()
+    {
+        Capture(writes: true, (Role + ":1", "Patient"), (Role + ":01", "Observation"))
+            .Failures.ShouldBe(["Federation:Host:WriteRoles is missing or invalid."]);
+    }
+
     [Fact]
     public void WithWritesEnabled_ANestedEntryAmongValidOnes_IsRefused()
     {

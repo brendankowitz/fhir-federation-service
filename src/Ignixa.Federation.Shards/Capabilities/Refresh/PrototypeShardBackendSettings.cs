@@ -145,13 +145,14 @@ internal sealed partial class PrototypeShardBackendSettings
             // registry's to require.
             if (ShardCredentialSettings.Check(row, "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
             {
+                // Built from the values that were checked, not read again.
                 shard.Auth = new AuthOptions
                 {
-                    Type = auth["Type"],
-                    Resource = auth["Resource"],
-                    ClientId = auth["ClientId"],
-                    TenantId = auth["TenantId"],
-                    SecretName = auth["SecretName"],
+                    Type = auth.GetValueOrDefault("Type"),
+                    Resource = auth.GetValueOrDefault("Resource"),
+                    ClientId = auth.GetValueOrDefault("ClientId"),
+                    TenantId = auth.GetValueOrDefault("TenantId"),
+                    SecretName = auth.GetValueOrDefault("SecretName"),
                 };
             }
 

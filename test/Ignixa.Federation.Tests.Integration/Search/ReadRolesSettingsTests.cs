@@ -70,6 +70,7 @@ public sealed class ReadRolesSettingsTests : IDisposable
     [InlineData("{\"Federation.Reader\":[{\"type\":\"Patient\"}]}")]
     [InlineData("{\"Federation.Reader\":[\"Pat ient\"]}")]
     [InlineData("{\"Federation.Reader\":[\"Patient\",null]}")]
+    [InlineData("{\"Federation.Reader\":{\"1\":\"Patient\",\"01\":\"Observation\"}}")]
     public void AFileWithAnotherShape_FailsStartup_PathOnly(string roles)
     {
         InvalidOperationException failure = Should.Throw<InvalidOperationException>(() => SearchHostSettings.Read(File(roles)));
@@ -85,6 +86,8 @@ public sealed class ReadRolesSettingsTests : IDisposable
     [InlineData("Federation:Host:Roles:Federation.Reader:0\u0000", "Patient", "Federation:Host:Roles:Federation.Reader:1", "Patient")]
     [InlineData("Federation:Host:Roles:Federation.Reader:\u0661", "Patient", "Federation:Host:Roles:Federation.Reader:1", "Patient")]
     [InlineData("Federation:Host:Roles:007:0", "Patient", "Federation:Host:Roles:Other.Reader:0", "Patient")]
+    [InlineData("Federation:Host:Roles:Federation.Reader:1", "Patient", "Federation:Host:Roles:Federation.Reader:01", "Observation")]
+    [InlineData("Federation:Host:Roles:Federation.Reader:0", "Patient", "Federation:Host:Roles:Federation.Reader:000", "Observation")]
     public void AFlatKeyShape_FailsStartup_PathOnly(string key, string value, string otherKey, string otherValue)
     {
         IConfiguration configuration = new ConfigurationBuilder()

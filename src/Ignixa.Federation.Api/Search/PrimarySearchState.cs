@@ -96,7 +96,9 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     /// <summary>
     /// One full read of the <c>Federation</c> section: its own value and its settings, relative to the section, as an
     /// immutable copy. A leaf keeps an explicit <see langword="null"/> (such as a JSON <c>null</c>), so <see cref="Bind"/>
-    /// can tell it from an omitted setting. One read is not proof of one generation; see <see cref="FederationPolicy"/>.
+    /// can tell it from an omitted setting. A grant or credential section overridden by a higher-priority source is read as
+    /// that override (<see cref="ConfigurationLayers"/>). One read is not proof of one generation; see
+    /// <see cref="FederationPolicy"/>.
     /// </summary>
     internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(IConfiguration configuration)
     {
@@ -107,6 +109,15 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         var pending = new Stack<IConfigurationSection>(federation.GetChildren());
         while (pending.TryPop(out IConfigurationSection? section))
         {
+            // A grant or credential section that a higher-priority source overrides reads as the override alone, so the copy
+            // and its shape check agree that it is not an object (ConfigurationLayers).
+            if (ConfigurationLayers.IsGrantOrCredential(section.Path)
+                && ConfigurationLayers.OverridesInheritedChildren(configuration, section.Path, out string? overriding))
+            {
+                settings.Add(new(section.Path[prefix..], overriding));
+                continue;
+            }
+
             bool leaf = true;
             foreach (IConfigurationSection child in section.GetChildren())
             {

@@ -99,8 +99,10 @@ internal sealed class SearchHostSettings
         string issuer = NonBlank(section["Issuer"]) ?? throw Invalid("Issuer");
         string audience = NonBlank(section["Audience"]) ?? throw Invalid("Audience");
 
-        // Read as strictly as WriteRoles (RoleGrantSettings); an absent section still grants nothing, as in v1.
-        if (!RoleGrantSettings.TryRead(section, "Roles", out Dictionary<string, IReadOnlyCollection<ResourceType>>? grants))
+        // Read as strictly as WriteRoles (RoleGrantSettings); an absent section still grants nothing, as in v1. A
+        // higher-priority source that sets Roles itself overrides the grants below it, and is not an object of roles.
+        if (ConfigurationLayers.OverridesInheritedChildren(configuration, $"{SectionName}:Roles", out _)
+            || !RoleGrantSettings.TryRead(section, "Roles", out Dictionary<string, IReadOnlyCollection<ResourceType>>? grants))
         {
             throw Invalid("Roles");
         }

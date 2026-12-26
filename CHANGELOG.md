@@ -40,6 +40,19 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   type entry, or a type index that is not ASCII digits. Now fails: `Federation:Host:Roles is missing or invalid.` Write
   `Roles` as an object of role names, each an array of resource types. An absent `Roles` still starts and grants
   nothing.
+- **A layered override that clears a grant or credential section.** With several configuration sources (for example
+  `appsettings.json` plus `appsettings.Production.json`, or a file plus App Configuration), a higher-priority source that
+  sets `Federation:Host:Roles`, `Federation:Host:WriteRoles`, `Federation:Shards:{n}:Auth` or
+  `Federation:Shards:{n}:WriteAuth` itself to `null`, `""` or `[]` used to start with the lower source's grants or
+  credential still in force. The override now wins and fails startup with the section's message:
+  `Federation:Host:Roles is missing or invalid.`, `Federation:Host:WriteRoles is missing or invalid.` (writes enabled),
+  or `Federation:Shards:{n}:Auth: must be an object holding the credential's settings.` (`WriteAuth`: "write
+  credential's", writes enabled). To replace a section, give the override its own settings; to remove grants, remove
+  `Roles` from every source. An override with settings of its own still merges as before.
+- **Repeated type index in a role.** `Roles` or `WriteRoles` entries whose indexes are the same number, such as
+  `Federation__Host__Roles__Reader__1=Patient` and `Federation__Host__Roles__Reader__01=Observation`, used to start, with
+  the two in an unstable order. Now fails: `Federation:Host:Roles is missing or invalid.` (or `WriteRoles`). Give each
+  type a distinct index.
 - **A configuration reload while the host starts.** Used to start with the read host, the catalog transport's
   `Timeouts:BackendCall` and `Limits:MaxResponseBytes`, or the stock Redis `Tokens:MaxInlineTokenBytes` taken from one
   configuration and the rest of the settings from a later one. Now fails: `<path> changed during startup; restart the

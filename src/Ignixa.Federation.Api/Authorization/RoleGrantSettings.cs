@@ -11,7 +11,7 @@ namespace Ignixa.Federation.Api.Authorization;
 /// <remarks>
 /// Refused: an explicit <c>null</c>, an empty object or array, a scalar, a value alongside nested settings (at the
 /// section, a role or a type entry), a role whose types are not an array, a type entry that is not a single value at a
-/// <see cref="ConfigurationIndex"/>, a value that is not a resource type, and a role name of ASCII digits only (what an
+/// <see cref="ConfigurationIndex"/> or repeats another's number (<c>1</c> and <c>01</c>), a value that is not a resource type, and a role name of ASCII digits only (what an
 /// array of type arrays binds to; numeric role names are not supported). A section or role must have children and carry
 /// no non-empty value of its own (some providers give a parent an empty value); the JSON provider reads <c>[]</c> as an
 /// empty value and <c>null</c> or <c>{}</c> as no value. Presence is judged among the parent's children, so a section
@@ -49,11 +49,12 @@ internal static class RoleGrantSettings
             }
 
             var types = new List<ResourceType>();
+            var indexes = new HashSet<int>();
             foreach (IConfigurationSection type in role.GetChildren())
             {
                 // Each type entry is a single value at an index: one that also had nested settings would grant its value
-                // and silently ignore the rest.
-                if (!ConfigurationIndex.TryParse(type.Key, out _) || type.GetChildren().Any()
+                // and silently ignore the rest. Two keys with one number (1 and 01) would sort in either order.
+                if (!ConfigurationIndex.TryParse(type.Key, out int index) || !indexes.Add(index) || type.GetChildren().Any()
                     || !ResourceType.TryParse(type.Value, out ResourceType? parsed))
                 {
                     return false;

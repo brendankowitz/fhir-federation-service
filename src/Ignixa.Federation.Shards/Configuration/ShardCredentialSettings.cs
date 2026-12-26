@@ -46,9 +46,13 @@ public static class ShardCredentialSettings
     /// <param name="path">The section's configuration path, as configured.</param>
     /// <param name="credential">What the section holds, such as <c>credential</c> or <c>write credential</c>, for its message.</param>
     /// <param name="failures">Receives each failure.</param>
-    /// <returns>The section when it is present and valid; otherwise <see langword="null"/>.</returns>
+    /// <returns>
+    /// When the section is present and valid, the exact values that were checked, keyed by the canonical field name (only
+    /// the fields present); otherwise <see langword="null"/>. Each setting is read once, so a caller that builds the
+    /// credential from these values cannot see a reload that lands after the check.
+    /// </returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
-    public static IConfigurationSection? Check(IConfigurationSection row, string key, string path, string credential, ICollection<string> failures)
+    public static IReadOnlyDictionary<string, string>? Check(IConfigurationSection row, string key, string path, string credential, ICollection<string> failures)
     {
         ArgumentNullException.ThrowIfNull(row);
         ArgumentNullException.ThrowIfNull(key);
@@ -62,10 +66,14 @@ public static class ShardCredentialSettings
             return null;
         }
 
+        // One snapshot of the section: its value and each child's key, value and whether it has nested settings.
+        string? sectionValue = section.Value;
+        (string Key, string? Value, bool Nested)[] children =
+            [.. section.GetChildren().Select(child => (child.Key, child.Value, child.GetChildren().Any()))];
+
         // Some providers report a parent with an empty value alongside its children; any other value, or none, is not an
         // object, and nor is an array (only children at decimal indexes). A decimal key among named fields is an unknown field.
-        IConfigurationSection[] children = [.. section.GetChildren()];
-        if (!string.IsNullOrEmpty(section.Value) || children.Length == 0 || children.All(child => ConfigurationIndex.TryParse(child.Key, out _)))
+        if (!string.IsNullOrEmpty(sectionValue) || children.Length == 0 || children.All(child => ConfigurationIndex.TryParse(child.Key, out _)))
         {
             failures.Add(NotAnObject(path, credential));
             return null;
@@ -77,15 +85,22 @@ public static class ShardCredentialSettings
             failures.Add(UnknownField(path));
         }
 
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (string field in Fields)
         {
-            if (children.FirstOrDefault(child => string.Equals(child.Key, field, StringComparison.OrdinalIgnoreCase)) is { } value
-                && (value.GetChildren().Any() || string.IsNullOrWhiteSpace(value.Value)))
+            foreach ((_, string? value, bool nested) in children.Where(child => string.Equals(child.Key, field, StringComparison.OrdinalIgnoreCase)))
             {
-                failures.Add(NotAValue(path, field));
+                if (nested || string.IsNullOrWhiteSpace(value))
+                {
+                    failures.Add(NotAValue(path, field));
+                }
+                else
+                {
+                    values[field] = value;
+                }
             }
         }
 
-        return failures.Count == before ? section : null;
+        return failures.Count == before ? values.AsReadOnly() : null;
     }
 }
