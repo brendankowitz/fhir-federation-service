@@ -34,6 +34,8 @@ The [Ignixa Distributed Sharding investigation](https://github.com/brendankowitz
 
 The contract lives in `Ignixa.Federation.Core.Placement`. It contains pure types and I/O interfaces only. No catalog implementation, host wiring, or HTTP route uses it yet.
 
+The SQL schema that will hold the catalog, and how it is migrated and verified, is in [Placement SQL schema](placement-sql.md).
+
 **Policy.** `PlacementPolicy` is a versioned allowlist that maps a resource type to one rule. `Partition` places every resource of the type by its scope. `IdHash` places each resource by its own identity. `PlacementPolicy.Screen` checks a write against the policy using only the input. It rejects a type that is not listed (`UnsupportedType`) and a key whose kind does not match the type's rule (`KeyKindMismatch`). Admission calls it before it reads the catalog, so these writes are rejected before any directory read. The router repeats the same checks first. Patient-compartment co-location is deferred. It needs a certified compartment extractor and proof that the anchor read is safe before any type can use a patient key.
 
 **Keys.** A `PlacementKey` is a persisted compatibility encoding, compared by its bytes. The bytes are length-prefixed fields, each a big-endian `uint32` byte count followed by strict UTF-8: `IPK1`, the kind (`partition` or `resource`), the scope, and, for a resource key, the type and the case-sensitive ID. A scope is 1 to 64 ASCII letters, digits, `.`, `_`, or `-`. An encoded key is at most 256 bytes. Its string form is lowercase hex. Logs show only the kind, never the key.
