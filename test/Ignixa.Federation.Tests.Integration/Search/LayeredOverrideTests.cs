@@ -22,6 +22,9 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// </summary>
 public sealed class LayeredOverrideTests
 {
+    private const string RolesInvalid = "Federation:Host:Roles is missing or invalid.";
+    private const string WriteRolesInvalid = "Federation:Host:WriteRoles is missing or invalid.";
+
     public static TheoryData<string> Overrides => ["null", "\"\"", "[]"];
 
     [Theory]
@@ -101,6 +104,68 @@ public sealed class LayeredOverrideTests
         host.Services.GetRequiredService<SearchHostSettings>().RoleGrants.Keys.ShouldContain("Federation.Reader");
         host.Services.GetRequiredService<SearchHostSettings>().RoleGrants.Keys.ShouldContain("Other.Reader");
         host.Services.GetRequiredService<FederationPolicy>().Writes.RoleGrants.Keys.ShouldBe([QualifiedWriteTests.WriterRole, "Other.Writer"], ignoreOrder: true);
+    }
+
+    /// <summary>
+    /// The cutoff applies at every node under a grant or credential section, not only the section: a higher-priority
+    /// <c>null</c>, <c>""</c> or <c>[]</c> at a role, a type entry or a credential field never leaves the lower source's
+    /// children of that node in force. Each fails startup with the section's path-only message.
+    /// </summary>
+    [Theory]
+    [InlineData("Roles", "section")]
+    [InlineData("Roles", "role")]
+    [InlineData("Roles", "entry")]
+    [InlineData("WriteRoles", "section")]
+    [InlineData("WriteRoles", "role")]
+    [InlineData("WriteRoles", "entry")]
+    [InlineData("Auth", "section")]
+    [InlineData("Auth", "field")]
+    [InlineData("WriteAuth", "section")]
+    [InlineData("WriteAuth", "field")]
+    public async Task AnOverrideAtAnyDepth_FailsStartup(string section, string depth)
+    {
+        ArgumentNullException.ThrowIfNull(section);
+        foreach (string clear in new[] { "null", "\"\"", "[]" })
+        {
+            JsonNode? value = JsonNode.Parse(clear);
+            (JsonObject overrideRoot, string expected) = (section, depth) switch
+            {
+                ("Roles", "section") => (Override("Host", new JsonObject { ["Roles"] = value }), RolesInvalid),
+                ("Roles", "role") => (Override("Host", new JsonObject { ["Roles"] = new JsonObject { ["Federation.Reader"] = value } }), RolesInvalid),
+                ("Roles", _) => (Override("Host", new JsonObject { ["Roles"] = new JsonObject { ["Federation.Reader"] = new JsonObject { ["0"] = value } } }), RolesInvalid),
+                ("WriteRoles", "section") => (Override("Host", new JsonObject { ["WriteRoles"] = value }), WriteRolesInvalid),
+                ("WriteRoles", "role") => (Override("Host", new JsonObject { ["WriteRoles"] = new JsonObject { [QualifiedWriteTests.WriterRole] = value } }), WriteRolesInvalid),
+                ("WriteRoles", _) => (Override("Host", new JsonObject { ["WriteRoles"] = new JsonObject { [QualifiedWriteTests.WriterRole] = new JsonObject { ["0"] = value } } }), WriteRolesInvalid),
+                ("Auth", "section") => (Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = value } }), "Federation:Shards:0:Auth: must be an object holding the credential's settings."),
+                ("Auth", _) => (Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = new JsonObject { ["Resource"] = value } } }), "Federation:Shards:0:Auth:Resource: must be a single non-blank value; omit it to leave it unset."),
+                ("WriteAuth", "section") => (Override("Shards", new JsonObject { ["0"] = new JsonObject { ["WriteAuth"] = value } }), "Federation:Shards:0:WriteAuth: must be an object holding the write credential's settings."),
+                _ => (Override("Shards", new JsonObject { ["0"] = new JsonObject { ["WriteAuth"] = new JsonObject { ["ClientId"] = value } } }), "Federation:Shards:0:WriteAuth:ClientId: must be a single non-blank value; omit it to leave it unset."),
+            };
+
+            Exception failure = await StartFailureAsync(overrideRoot, writes: section.StartsWith("Write", StringComparison.Ordinal));
+
+            failure.Message.ShouldBe(expected, $"{section} cleared at the {depth} with {clear}");
+        }
+    }
+
+    /// <summary>A clear of a role in a middle source is not revived by a source above it that supplies the role again.</summary>
+    [Theory]
+    [InlineData("Roles", "Federation.Reader")]
+    [InlineData("WriteRoles", QualifiedWriteTests.WriterRole)]
+    public async Task ARoleClearedInAMiddleSource_IsNotRevivedByASourceAboveIt(string grants, string role)
+    {
+        JsonObject middle = Override("Host", new JsonObject { [grants] = new JsonObject { [role] = null } });
+        KeyValuePair<string, string?>[] top = [Pair($"Federation:Host:{grants}:{role}", ""), Pair($"Federation:Host:{grants}:{role}:1", "Observation")];
+
+        Exception failure = await Should.ThrowAsync<Exception>(async () =>
+        {
+            await using WebApplication host = Build(middle, writes: grants == "WriteRoles", top);
+            host.UseRouting();
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        });
+
+        failure.Message.ShouldBe(grants == "Roles" ? RolesInvalid : WriteRolesInvalid);
     }
 
     /// <summary>

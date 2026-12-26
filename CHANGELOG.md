@@ -49,7 +49,10 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   or `Federation:Shards:{n}:Auth: must be an object holding the credential's settings.` (`WriteAuth`: "write
   credential's", writes enabled). To replace a section, give the override its own settings; to remove grants, remove
   `Roles` from every source. An override with settings of its own still merges as before, but never revives settings
-  from below a clear: a clear in a middle source fails the same way even when a source above it supplies settings.
+  from below a clear: a clear in a middle source fails the same way even when a source above it supplies settings. The
+  rule applies at every node under these sections, not only the section: a higher-priority `null`, `""` or `[]` at a role
+  (for example `Federation__Host__Roles__Reader` over an inherited `Reader__0=Patient`), a type entry or a credential
+  field fails startup the same way instead of keeping the inherited grant or setting.
   Hosts that register the catalog backend themselves should use the new
   `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload, which applies the same rule to `Auth`; the
   section overload reads merged values.

@@ -110,9 +110,10 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         var pending = new Stack<IConfigurationSection>(federation.GetChildren());
         while (pending.TryPop(out IConfigurationSection? section))
         {
-            // A grant or credential section that a higher-priority source overrides reads as the override alone, so the copy
-            // and its shape check agree that it is not an object (ConfigurationLayers).
-            if (IsGrantOrCredential(section.Path)
+            // A node at or under a grant or credential section that a higher-priority source clears reads as the clear alone,
+            // at any depth, so the copy and its shape checks agree that none of the cleared children is in force
+            // (ConfigurationLayers).
+            if (IsUnderGrantOrCredential(section.Path)
                 && ConfigurationLayers.OverridesInheritedChildren(configuration, section.Path, out string? overriding))
             {
                 settings.Add(new(section.Path[prefix..], overriding));
@@ -135,17 +136,14 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         return (sectionValue, [.. settings]);
     }
 
-    // The sections the layering rule covers: the read and write grants, and each shard's read and write credential.
-    private static bool IsGrantOrCredential(string path)
+    // The nodes the layering rule covers: at or under the read and write grants, and each shard's read and write credential.
+    private static bool IsUnderGrantOrCredential(string path)
     {
         string[] segments = path.Split(ConfigurationPath.KeyDelimiter);
-        return segments.Length switch
-        {
-            3 => Is(segments[0], FederationOptions.SectionName) && Is(segments[1], "Host") && (Is(segments[2], "Roles") || Is(segments[2], "WriteRoles")),
-            4 => Is(segments[0], FederationOptions.SectionName) && Is(segments[1], nameof(FederationOptions.Shards))
-                && (Is(segments[3], nameof(ShardOptions.Auth)) || Is(segments[3], nameof(ShardOptions.WriteAuth))),
-            _ => false,
-        };
+        return (segments.Length >= 3 && Is(segments[0], FederationOptions.SectionName) && Is(segments[1], "Host")
+                && (Is(segments[2], "Roles") || Is(segments[2], "WriteRoles")))
+            || (segments.Length >= 4 && Is(segments[0], FederationOptions.SectionName) && Is(segments[1], nameof(FederationOptions.Shards))
+                && (Is(segments[3], nameof(ShardOptions.Auth)) || Is(segments[3], nameof(ShardOptions.WriteAuth))));
 
         static bool Is(string segment, string name) => string.Equals(segment, name, StringComparison.OrdinalIgnoreCase);
     }

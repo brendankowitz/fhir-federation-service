@@ -16,6 +16,11 @@ namespace Ignixa.Federation.Shards.Configuration;
 /// alone, and its shape check refuses it.
 /// </para>
 /// <para>
+/// The rule applies at every node under such a section, not only the section itself: a role, a type entry or a credential
+/// field cleared by a higher-priority source never leaves a lower source's children of that node in force. Read a section
+/// through <see cref="Capture"/> to apply it everywhere at once.
+/// </para>
+/// <para>
 /// Only a configuration root exposes its sources. A section, or a copy with one source, is read as merged, as before.
 /// </para>
 /// </remarks>
@@ -62,6 +67,50 @@ public static class ConfigurationLayers
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Reads the child <paramref name="key"/> of <paramref name="parent"/>, and everything under it, once, as the layering
+    /// rule sees it: any node at or under it, at any depth, that a higher-priority source clears above a lower source's
+    /// children (<see cref="OverridesInheritedChildren"/>) reads as the clearing value alone, so none of those children
+    /// stays in force. Returns the captured parent, whose only child is that subtree, for a shape check to read.
+    /// </summary>
+    /// <param name="parent">The parent section, as merged.</param>
+    /// <param name="key">The child's key; presence is judged among <paramref name="parent"/>'s children.</param>
+    /// <param name="layers">The configuration root, whose sources are inspected, or <see langword="null"/> to read merged values.</param>
+    /// <returns>An immutable copy of <paramref name="parent"/> holding only the captured child, or nothing when it is absent.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="key"/> is <see langword="null"/>.</exception>
+    public static IConfigurationSection Capture(IConfigurationSection parent, string key, IConfiguration? layers)
+    {
+        ArgumentNullException.ThrowIfNull(parent);
+        ArgumentNullException.ThrowIfNull(key);
+
+        var settings = new List<KeyValuePair<string, string?>>();
+        var pending = new Stack<IConfigurationSection>(
+            parent.GetChildren().Where(child => string.Equals(child.Key, key, StringComparison.OrdinalIgnoreCase)));
+        while (pending.TryPop(out IConfigurationSection? node))
+        {
+            if (layers is not null && OverridesInheritedChildren(layers, node.Path, out string? cleared))
+            {
+                settings.Add(new(node.Path, cleared));
+                continue;
+            }
+
+            string? value = node.Value;
+            bool leaf = true;
+            foreach (IConfigurationSection child in node.GetChildren())
+            {
+                leaf = false;
+                pending.Push(child);
+            }
+
+            if (leaf || value is not null)
+            {
+                settings.Add(new(node.Path, value));
+            }
+        }
+
+        return new ConfigurationBuilder().AddInMemoryCollection(settings).Build().GetSection(parent.Path);
     }
 
     private static bool HasChildren(IConfigurationProvider provider, string path) => provider.GetChildKeys([], path).Any();

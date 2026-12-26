@@ -152,12 +152,9 @@ internal sealed partial class PrototypeShardBackendSettings
 
             // Checked as written (ShardCredentialSettings), so a blank or non-scalar field cannot read as unset and an
             // unknown field is refused; once it holds, each present field is one non-blank value. An absent Auth is the
-            // registry's to require. A clear by a higher-priority source is not an object, whatever lies below it.
-            if (_layers is not null && ConfigurationLayers.OverridesInheritedChildren(_layers, $"{row.Path}:Auth", out _))
-            {
-                _failures.Add(ShardCredentialSettings.NotAnObject($"{path}:Auth", "credential"));
-            }
-            else if (ShardCredentialSettings.Check(row, "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
+            // registry's to require. Read once, as the layering rule sees it: a clear at any node by a higher-priority source
+            // never leaves a lower source's credential settings in force.
+            if (ShardCredentialSettings.Check(ConfigurationLayers.Capture(row, "Auth", _layers), "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
             {
                 // Built from the values that were checked, not read again.
                 shard.Auth = new AuthOptions
