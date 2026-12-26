@@ -31,13 +31,7 @@ internal sealed partial class PrototypeShardBackendSettings
     private readonly List<string> _shardKeys = [];
     private readonly List<List<string>> _aliasKeys = [];
 
-    private readonly IConfiguration? _layers;
-
-    private PrototypeShardBackendSettings(string prefix, IConfiguration? layers)
-    {
-        _prefix = prefix;
-        _layers = layers;
-    }
+    private PrototypeShardBackendSettings(string prefix) => _prefix = prefix;
 
     private enum Shape
     {
@@ -60,17 +54,19 @@ internal sealed partial class PrototypeShardBackendSettings
     public IReadOnlyList<KeyValuePair<string, string>>? SecretFiles { get; private set; }
 
     /// <summary>Reads the Shards-owned settings.</summary>
-    /// <param name="section">The federation section.</param>
-    /// <param name="layers">
-    /// The configuration root the section belongs to, so a shard credential cleared by a higher-priority source is not
-    /// inherited from a lower one (<see cref="ConfigurationLayers"/>); <see langword="null"/> reads the merged values.
+    /// <param name="section">The federation section, for the transport and mount settings.</param>
+    /// <param name="shards">
+    /// The capture holding the <c>Shards</c> rows (taken with the layering rule), or <see langword="null"/> to capture them
+    /// once from <paramref name="section"/>, as merged. The rows are read only from the capture, never from the live section.
     /// </param>
     /// <returns>The inputs for the registration.</returns>
     /// <exception cref="OptionsValidationException">A setting has the wrong shape or cannot be parsed.</exception>
-    public static PrototypeShardBackendSettings Read(IConfigurationSection section, IConfiguration? layers = null)
+    public static PrototypeShardBackendSettings Read(IConfigurationSection section, ConfigurationCapture? shards = null)
     {
-        var settings = new PrototypeShardBackendSettings(section.Path.Length > 0 ? section.Path : FallbackPrefix, layers);
-        settings.ReadShards(section.GetSection("Shards"));
+        string prefix = section.Path.Length > 0 ? section.Path : FallbackPrefix;
+        var settings = new PrototypeShardBackendSettings(prefix);
+        IConfigurationSection captured = shards?.GetSection(section.Path) ?? ConfigurationLayers.Capture(section, "Shards", layers: null);
+        settings.ReadShards(captured.GetSection("Shards"));
         settings.ReadTransport(section);
         if (settings.Options.Shards.Any(shard => shard.Auth?.Type == "ClientCredentials"))
         {
@@ -152,9 +148,8 @@ internal sealed partial class PrototypeShardBackendSettings
 
             // Checked as written (ShardCredentialSettings), so a blank or non-scalar field cannot read as unset and an
             // unknown field is refused; once it holds, each present field is one non-blank value. An absent Auth is the
-            // registry's to require. Read once, as the layering rule sees it: a clear at any node by a higher-priority source
-            // never leaves a lower source's credential settings in force.
-            if (ShardCredentialSettings.Check(ConfigurationLayers.Capture(row, "Auth", _layers), "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
+            // registry's to require. The row is from the capture, read once with the layering rule.
+            if (ShardCredentialSettings.Check(row, "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
             {
                 // Built from the values that were checked, not read again.
                 shard.Auth = new AuthOptions

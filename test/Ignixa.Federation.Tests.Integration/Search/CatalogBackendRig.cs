@@ -135,11 +135,20 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     /// As <see cref="StartFailureAsync"/>, over the loopback owners and the rig's <see cref="Credentials"/>, so a test can
     /// count owner calls and credential acquisitions; a host that starts is checked to hold a valid policy and stopped.
     /// </summary>
+    /// <param name="configure">The test's changes to the setup, applied after the rig's.</param>
+    /// <param name="overlay">A configuration source layered over the rig's settings file, or <see langword="null"/>.</param>
+    /// <param name="afterComposition">Runs after the host is composed and before it is built.</param>
+    /// <param name="afterSearch">Runs after search is composed and before the catalog backend is.</param>
+    /// <param name="beforeStart">Inspects the built host's services before it starts.</param>
     /// <returns>The failure, or <see langword="null"/> when the host started.</returns>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types",
         Justification = "Any failure to compose or start the host is the result the test asserts on.")]
     public async Task<Exception?> TryStartAsync(
-        Action<SearchHostSetup>? configure = null, IConfigurationSource? overlay = null, Action? afterComposition = null)
+        Action<SearchHostSetup>? configure = null,
+        IConfigurationSource? overlay = null,
+        Action? afterComposition = null,
+        Action? afterSearch = null,
+        Action<IServiceProvider>? beforeStart = null)
     {
         var setup = new SearchHostSetup();
         Configure(setup);
@@ -157,10 +166,12 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
 
             builder.Services.AddSingleton(TestSpecifications.R4);
             builder.AddPrimarySearch();
+            afterSearch?.Invoke();
             builder.AddPrototypeCatalogBackend();
             UseLoopbackRouter(builder.Services);
             afterComposition?.Invoke();
             host = builder.Build();
+            beforeStart?.Invoke(host.Services);
             await host.StartAsync(TestContext.Current.CancellationToken);
         }
         catch (Exception failure)

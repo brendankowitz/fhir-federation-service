@@ -50,21 +50,6 @@ internal sealed class SearchHostSettings
     /// <summary>Gets the app role value to the resource types it may read.</summary>
     public IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> RoleGrants { get; }
 
-    /// <summary>
-    /// Whether <paramref name="other"/> holds the same public base, authority, issuer, audience and grants (the same roles,
-    /// each with the same types in the same order).
-    /// </summary>
-    /// <param name="other">The settings to compare with, or <see langword="null"/>.</param>
-    /// <returns><see langword="true"/> when all are equal.</returns>
-    public bool SameAs(SearchHostSettings? other) =>
-        other is not null
-        && string.Equals(PublicBase, other.PublicBase, StringComparison.Ordinal)
-        && Authority == other.Authority
-        && string.Equals(Issuer, other.Issuer, StringComparison.Ordinal)
-        && string.Equals(Audience, other.Audience, StringComparison.Ordinal)
-        && RoleGrants.Count == other.RoleGrants.Count
-        && RoleGrants.All(grant => other.RoleGrants.TryGetValue(grant.Key, out IReadOnlyCollection<ResourceType>? types) && grant.Value.SequenceEqual(types));
-
     /// <summary>Reads the section.</summary>
     /// <param name="configuration">The application configuration.</param>
     /// <returns>

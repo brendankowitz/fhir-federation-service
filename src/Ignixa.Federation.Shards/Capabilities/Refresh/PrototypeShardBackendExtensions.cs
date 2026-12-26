@@ -118,10 +118,11 @@ public static class PrototypeShardBackendExtensions
     /// <remarks>
     /// Secret values are not read here; credential resolution stays deferred to the first call. Numeric collection keys
     /// are treated as indexes, so gaps in a configured list are tolerated and failures name the configured key.
-    /// Omit <c>LinkBaseAliases</c> or use an empty JSON array when a shard has no additional bases. A section reads the
-    /// merged values of every configuration source, so a credential cleared by a higher-priority source can still be
-    /// inherited from a lower one; register from the root
-    /// (<see cref="AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)"/>) to refuse that.
+    /// Omit <c>LinkBaseAliases</c> or use an empty JSON array when a shard has no additional bases. The shard rows are read
+    /// once, with the same reader as the stock host's capture; a section alone cannot tell which configuration source set
+    /// a key, so this reads merged values, and a credential cleared by a higher-priority source can still be inherited from
+    /// a lower one. The stock host (<c>Federation:Backend:Mode=PrototypeCatalog</c>) registers from its security capture,
+    /// which applies the layering rule.
     /// Omit <c>Timeouts:BackendCall</c>, <c>Timeouts:Request</c> or <c>Limits:MaxResponseBytes</c> to use its default;
     /// an explicit null is refused. The call deadline and response limit the transport was built with are registered as
     /// a <see cref="ShardTransportCapture"/>, so a host that reads the same settings again later can tell whether they
@@ -132,32 +133,24 @@ public static class PrototypeShardBackendExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(federationSection);
 
-        return services.AddPrototypeShardBackend(federationSection, layers: null);
+        return services.AddPrototypeShardBackend(federationSection, shards: null);
     }
 
     /// <summary>
-    /// Registers the prototype shard backend from the <c>Federation</c> section of a configuration root, as
-    /// <see cref="AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)"/> does, and applies the layering rule
-    /// to each shard's <c>Auth</c> (<see cref="ConfigurationLayers"/>): a credential that a higher-priority source clears
-    /// (<c>null</c>, <c>""</c> or <c>[]</c>, with no settings of its own) is refused rather than inherited from a lower one.
-    /// Prefer this overload: a section alone cannot tell which source set a key.
+    /// Registers the prototype shard backend from a federation section, taking every <c>Shards</c> row from
+    /// <paramref name="shards"/>, a capture taken once with the layering rule, instead of the live section. The transport and
+    /// mount settings are read from <paramref name="federationSection"/>.
     /// </summary>
     /// <param name="services">The service collection to register into.</param>
-    /// <param name="configuration">The configuration root holding the <c>Federation</c> section.</param>
+    /// <param name="federationSection">The federation section.</param>
+    /// <param name="shards">The capture holding the shard rows, or <see langword="null"/> to capture them from the section.</param>
     /// <returns>The same collection, for chaining.</returns>
-    /// <exception cref="OptionsValidationException">As for the section overload, and for a cleared <c>Auth</c>. Nothing is registered.</exception>
-    /// <exception cref="InvalidOperationException">A backend is already registered.</exception>
-    public static IServiceCollection AddPrototypeShardBackend(this IServiceCollection services, IConfigurationRoot configuration)
+    internal static IServiceCollection AddPrototypeShardBackend(this IServiceCollection services, IConfigurationSection federationSection, ConfigurationCapture? shards)
     {
         ArgumentNullException.ThrowIfNull(services);
-        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(federationSection);
 
-        return services.AddPrototypeShardBackend(configuration.GetSection(FederationOptions.SectionName), configuration);
-    }
-
-    private static IServiceCollection AddPrototypeShardBackend(this IServiceCollection services, IConfigurationSection federationSection, IConfiguration? layers)
-    {
-        PrototypeShardBackendSettings settings = PrototypeShardBackendSettings.Read(federationSection, layers);
+        PrototypeShardBackendSettings settings = PrototypeShardBackendSettings.Read(federationSection, shards);
         try
         {
             services.AddPrototypeShardBackend(settings.Options, settings.WireLimits, settings.SecretMountRoot, settings.SecretFiles);

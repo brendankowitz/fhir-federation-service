@@ -3,6 +3,7 @@ using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
+using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Http;
@@ -746,47 +747,57 @@ public sealed class PrototypeShardBackendConfigurationTests
     }
 
     /// <summary>
-    /// Registered from the configuration root, a higher-priority source that clears a shard's <c>Auth</c> (with no settings
-    /// of its own) wins over a lower source's credential, which would otherwise be inherited through the merged view; so
-    /// does a clear in a middle source under a source that supplies an empty parent value and settings of its own.
+    /// Registered with a capture, the reader takes every shard row from the capture and never reads the live section's
+    /// shards, so a value that changes after the capture is not used.
     /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ALayeredClearOfAuth_IsRefusedWhenRegisteredFromTheRoot(bool sourceAbove)
+    [Fact]
+    public void WithACapture_TheShardsComeFromTheCapture_NotTheLiveSection()
     {
-        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
-        config["Shards:0:Auth:ClientId"] = "inherited-reader";
-        IConfigurationBuilder builder = new ConfigurationBuilder()
-            .AddInMemoryCollection(config.Prefixed("Federation"))
-            .AddInMemoryCollection([KeyValuePair.Create("Federation:Shards:0:Auth", (string?)null)]);
-        if (sourceAbove)
-        {
-            builder.AddInMemoryCollection(
-            [
-                KeyValuePair.Create("Federation:Shards:0:Auth", (string?)string.Empty),
-                KeyValuePair.Create("Federation:Shards:0:Auth:Resource", (string?)"api://synthetic"),
-            ]);
-        }
-
-        IConfigurationRoot root = builder.Build();
+        Cfg captured = new Cfg().Managed(0, "east", IgnixaProfile);
+        captured["Shards:0:Auth:ClientId"] = "captured-reader";
+        Cfg live = new Cfg().Managed(0, "east", IgnixaProfile);
+        live["Shards:0:Auth:ClientId"] = "live-reader";
         var services = new ServiceCollection();
 
-        OptionsValidationException failure = Should.Throw<OptionsValidationException>(() => services.AddPrototypeShardBackend(root));
+        services.AddPrototypeShardBackend(live.Section(), new ConfigurationCapture(captured.Prefixed("Federation")));
 
-        failure.Failures.ShouldBe(["Federation:Shards:0:Auth: must be an object holding the credential's settings."]);
-        Registrations<ShardRegistry>(services).ShouldBe(0);
+        using IHost host = Build(services);
+        host.Services.GetRequiredService<ShardRegistry>().Shards[0].Auth.ShouldBeOfType<ManagedIdentityAuth>().ClientId.ShouldBe("captured-reader");
     }
 
-    [Fact]
-    public void RegisteredFromTheRoot_AnUnlayeredConfiguration_Registers()
+    /// <summary>Both registration paths read shard rows with the same reader, so the same data gives the same outcome.</summary>
+    [Theory]
+    [InlineData("ClientId", "")]
+    [InlineData("ClientId", "  ")]
+    [InlineData("Comment", "x")]
+    public void WithAndWithoutACapture_TheSameCredentialGivesTheSameRefusal(string field, string value)
     {
-        IConfigurationRoot root = new ConfigurationBuilder().AddInMemoryCollection(new Cfg().Managed(0, "east", IgnixaProfile).Prefixed("Federation")).Build();
-        var services = new ServiceCollection();
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config[$"Shards:0:Auth:{field}"] = value;
 
-        services.AddPrototypeShardBackend(root);
+        OptionsValidationException withoutCapture = Should.Throw<OptionsValidationException>(() => new ServiceCollection().AddPrototypeShardBackend(config.Section()));
+        OptionsValidationException withCapture = Should.Throw<OptionsValidationException>(
+            () => new ServiceCollection().AddPrototypeShardBackend(new Cfg().Section(), new ConfigurationCapture(config.Prefixed("Federation"))));
 
-        Registrations<ShardRegistry>(services).ShouldBe(1);
+        withCapture.Failures.ShouldBe(withoutCapture.Failures);
+        withCapture.Failures.ShouldHaveSingleItem().ShouldStartWith("Federation:Shards:0:Auth");
+    }
+
+    /// <summary>A capture holds credential settings, so nothing it exposes in text carries a value, and it cannot be changed.</summary>
+    [Fact]
+    public void ACapture_NeverShowsItsValues_AndIsImmutable()
+    {
+        const string Secret = "s3cr3t-client-7f2a";
+        var capture = new ConfigurationCapture([KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)Secret)]);
+
+        capture.ToString().ShouldNotContain(Secret);
+        IConfigurationSection clientId = capture.GetSection("Federation:Shards:0:Auth:ClientId");
+        clientId.Value.ShouldBe(Secret);
+        (clientId.ToString() ?? string.Empty).ShouldNotContain(Secret);
+        NotSupportedException refused = Should.Throw<NotSupportedException>(() => { clientId.Value = "replaced"; });
+        refused.Message.ShouldNotContain(Secret);
+        refused.Message.ShouldNotContain("replaced");
+        capture.GetSection("Federation:Shards:0:Auth:ClientId").Value.ShouldBe(Secret);
     }
 
     /// <summary>

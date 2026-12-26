@@ -62,6 +62,9 @@ internal sealed partial class FederationPolicy
     /// <summary>The most consecutive full reads compared before a section that keeps changing fails startup.</summary>
     internal const int SettleAttempts = 3;
 
+    // The subtrees the security capture covers, by their first key segment, relative to the Federation section.
+    private static readonly string[] CoveredSubtrees = ["Host", nameof(FederationOptions.Writes), nameof(FederationOptions.Shards)];
+
     /// <summary>The failure when the section did not settle.</summary>
     internal static readonly string Unsettled =
         $"{FederationOptions.SectionName}: the settings changed while they were being read and did not settle after {SettleAttempts} attempts.";
@@ -71,10 +74,30 @@ internal sealed partial class FederationPolicy
     /// <returns>The path-only failure.</returns>
     internal static string ChangedDuringStartup(string path) => $"{path} changed during startup; restart the host once its configuration is stable.";
 
+    /// <summary>
+    /// Takes the one security capture: <c>Federation:Host</c>, <c>Federation:Writes:Enabled</c> and every
+    /// <c>Federation:Shards</c> row, read with the copy's own reader (the layering rule at every grant and credential node) until two reads agree
+    /// with no reload signalled between them. Caller authentication, the read grants, the catalog transport and the copy are
+    /// all built from it, and nothing reads those settings from configuration again except the copy's check at start.
+    /// </summary>
+    /// <param name="configuration">The live configuration, while the host is built.</param>
+    /// <returns>The capture.</returns>
+    /// <exception cref="InvalidOperationException">The settings kept changing (<see cref="Unsettled"/>); no value is echoed.</exception>
+    internal static ConfigurationCapture CaptureSecurity(IConfiguration configuration)
+    {
+        if (ReadSettled(configuration) is not var (_, snapshot))
+        {
+            throw new InvalidOperationException(Unsettled);
+        }
+
+        return new ConfigurationCapture(Covered(snapshot).Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
+    }
+
     /// <summary>Registers the one copy and the check to run when the host starts.</summary>
     /// <param name="services">The host's services.</param>
-    /// <param name="host">The read host settings read admission uses; the copy must agree with them.</param>
-    public static void AddStartupCheck(IServiceCollection services, SearchHostSettings host)
+    /// <param name="host">The read host settings read admission uses, built from <paramref name="security"/>.</param>
+    /// <param name="security">The security capture (<see cref="CaptureSecurity"/>); the copy takes those settings from it.</param>
+    public static void AddStartupCheck(IServiceCollection services, SearchHostSettings host, ConfigurationCapture security)
     {
         // Each capture is an instance registered while the host was built, except the read transport's registry, which is
         // resolved only when writes are on.
@@ -84,7 +107,8 @@ internal sealed partial class FederationPolicy
                 host,
                 services.GetService<ShardRegistry>,
                 services.GetService<ShardTransportCapture>(),
-                services.GetService<StockRedisContinuations.InlineLimitCapture>())));
+                services.GetService<StockRedisContinuations.InlineLimitCapture>(),
+                security)));
         services.AddSingleton<IValidateOptions<StartupCheck>, Validator>();
         services.AddOptions<StartupCheck>().ValidateOnStart();
     }
@@ -100,6 +124,20 @@ internal sealed partial class FederationPolicy
         if (ReadSettled(configuration) is not var (sectionValue, snapshot))
         {
             return new FederationPolicy([], [Unsettled], WriteSettings.Disabled);
+        }
+
+        // The security settings come from the builder's capture, not this read. This read of them, with the same reader, is
+        // the one check that they did not change in between; any difference fails startup, naming only the subtree.
+        if (built.Security is { } security)
+        {
+            KeyValuePair<string, string?>[] captured =
+                [.. security.Settings.Select(setting => KeyValuePair.Create(setting.Key[(FederationOptions.SectionName.Length + 1)..], setting.Value))];
+            if (ChangedSubtrees(captured, Covered(snapshot)) is { Length: > 0 } changedSubtrees)
+            {
+                return new FederationPolicy(snapshot, [.. changedSubtrees.Select(subtree => ChangedDuringStartup($"{FederationOptions.SectionName}:{subtree}"))], WriteSettings.Disabled);
+            }
+
+            snapshot = [.. snapshot.Where(setting => !IsCovered(setting.Key)), .. captured];
         }
 
         // Nothing below reads the live configuration: every check is derived from this one copy.
@@ -119,10 +157,6 @@ internal sealed partial class FederationPolicy
             // The raw read credentials first: nothing binds a shard, or compares it with the transport, until they hold.
             CheckReadCredentials(copy, credentialFailures);
             writes = WriteSettings.Read(copy, snapshot, built.ReadRoles, built.ReadTransport, credentialFailures.Count == 0, writeFailures);
-            if (built.Host is { } host && !host.SameAs(ReadHost(copy)))
-            {
-                changed.Add(ChangedDuringStartup(SearchHostSettings.SectionName));
-            }
         }
 
         if (credentialFailures.Count > 0)
@@ -166,17 +200,34 @@ internal sealed partial class FederationPolicy
         return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
     }
 
-    // The read host as the copy describes it; null when it describes none or an invalid one, which differs from any host.
-    private static SearchHostSettings? ReadHost(ConfigurationManager copy)
+    // Host and Shards entirely; of Writes, only the switch (and Writes itself, when it is a value), not other settings under it.
+    private static bool IsCovered(string key)
     {
-        try
-        {
-            return SearchHostSettings.Read(copy);
-        }
-        catch (InvalidOperationException)
-        {
-            return null;
-        }
+        string[] segments = key.Split(ConfigurationPath.KeyDelimiter);
+        return Is(segments[0], "Host") || Is(segments[0], nameof(FederationOptions.Shards))
+            || (Is(segments[0], nameof(FederationOptions.Writes)) && (segments.Length == 1 || Is(segments[1], nameof(WriteOptions.Enabled))));
+
+        static bool Is(string segment, string name) => string.Equals(segment, name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static KeyValuePair<string, string?>[] Covered(IEnumerable<KeyValuePair<string, string?>> settings) =>
+        [.. settings.Where(setting => IsCovered(setting.Key))];
+
+    /// <summary>
+    /// The covered subtrees whose settings differ between the capture and a later read. With writes off in both, the
+    /// write-only settings are left out, as the copy ignores them (<see cref="ReadOnlyProjection"/>).
+    /// </summary>
+    private static string[] ChangedSubtrees(KeyValuePair<string, string?>[] captured, KeyValuePair<string, string?>[] current)
+    {
+        bool readOnly = WritesReadOff(captured) && WritesReadOff(current);
+        KeyValuePair<string, string?>[] before = readOnly ? ReadOnlyProjection(captured) : captured;
+        KeyValuePair<string, string?>[] after = readOnly ? ReadOnlyProjection(current) : current;
+        return [.. CoveredSubtrees.Where(subtree => !Ordered(before, subtree).SequenceEqual(Ordered(after, subtree), SettingComparer.Instance))
+            .Select(subtree => subtree == nameof(FederationOptions.Writes) ? $"{subtree}:{nameof(WriteOptions.Enabled)}" : subtree)];
+
+        static IEnumerable<KeyValuePair<string, string?>> Ordered(KeyValuePair<string, string?>[] settings, string subtree) =>
+            settings.Where(setting => string.Equals(setting.Key.Split(ConfigurationPath.KeyDelimiter, 2)[0], subtree, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(setting => setting.Key, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>

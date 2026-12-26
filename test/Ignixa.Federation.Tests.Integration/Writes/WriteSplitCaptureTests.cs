@@ -21,8 +21,6 @@ namespace Ignixa.Federation.Tests.Integration.Writes;
 /// </summary>
 public sealed class WriteSplitCaptureTests
 {
-    private const string Overlap = "Federation:Host:WriteRoles must not name a role that Federation:Host:Roles also names.";
-
     /// <summary>
     /// Built with read role <c>Federation.Reader</c> and write role <c>Federation.Writer</c>; reloaded, before start, to read
     /// role <c>Other.Reader</c> and write roles that add <c>Federation.Reader</c>. Read admission keeps the registered
@@ -55,15 +53,15 @@ public sealed class WriteSplitCaptureTests
             await host.StartAsync(TestContext.Current.CancellationToken);
         });
 
-        // The reload changed the read host too, which startup also reports (#77).
-        failure.ShouldBeOfType<OptionsValidationException>().Failures.ShouldBe([Overlap, FederationPolicy.ChangedDuringStartup("Federation:Host")]);
+        // The grants were captured when search was composed; the reload changed them before start, so startup fails on that
+        // alone, and the role cannot read and write either way (#77).
+        failure.ShouldBeOfType<OptionsValidationException>().Failures.ShouldBe([FederationPolicy.ChangedDuringStartup("Federation:Host")]);
     }
 
     /// <summary>
-    /// In catalog mode the read transport's registry is built while the host is built, from the configuration then; the
-    /// policy copy is captured later, at start. With writes on, a reload in between that changes which shards there are,
-    /// where they are or who reads them fails startup with one path-only message, before any owner call or credential
-    /// acquisition: the copy's shards must be the transport's (the same registry version) read as the same principals.
+    /// The shard rows are captured once, when search is composed, and the transport, grants and copy are all built from that
+    /// capture. A reload before start that changes which shards there are, where they are or who reads them, even only a
+    /// read identity's audience, fails startup with one path-only message, before any owner call or credential acquisition.
     /// </summary>
     [Theory]
     [InlineData("swapped ids")]
@@ -75,6 +73,7 @@ public sealed class WriteSplitCaptureTests
     [InlineData("a changed profile")]
     [InlineData("a changed read identity")]
     [InlineData("an added link alias")]
+    [InlineData("a read identity's audience only")]
     public async Task AReloadThatChangesTheShardsTheTransportWasBuiltWith_FailsStartup_BeforeAnyOwnerCall(string change)
     {
         await using var rig = new CatalogBackendRig();
@@ -84,7 +83,7 @@ public sealed class WriteSplitCaptureTests
         Exception? failure = await rig.TryStartAsync(
             setup => setup.Settings["Federation:Writes:Enabled"] = "true", overlay, () => overlay.Replace(reloaded));
 
-        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(WriteSettings.TransportMismatch);
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(FederationPolicy.ChangedDuringStartup("Federation:Shards"));
         rig.Owners.East.Requests.ShouldBeEmpty();
         rig.Owners.West.Requests.ShouldBeEmpty();
         rig.Credentials.Calls.ShouldBe(0);
@@ -94,15 +93,13 @@ public sealed class WriteSplitCaptureTests
     [Theory]
     [InlineData("nothing")]
     [InlineData("an unrelated setting")]
-    [InlineData("a read identity's audience only")]
     public async Task AReloadThatKeepsTheShardsTheTransportWasBuiltWith_Starts(string change)
     {
         await using var rig = new CatalogBackendRig();
         Dictionary<string, string?> reloaded = change switch
         {
             "nothing" => [],
-            "an unrelated setting" => new() { ["Federation:Writes:Comment"] = "reloaded" },
-            _ => new() { ["Federation:Shards:0:Auth:Resource"] = "https://synthetic-elsewhere.example" },
+            _ => new() { ["Federation:Writes:Comment"] = "reloaded" },
         };
         var overlay = new ReloadableSettings([]);
 
@@ -147,7 +144,8 @@ public sealed class WriteSplitCaptureTests
             "a changed base URL" => ([], new() { ["Federation:Shards:0:BaseUrl"] = "https://fhir-elsewhere.example.org/" }),
             "a changed profile" => ([], new() { ["Federation:Shards:0:Profile"] = shards[1].Profile }),
             "a changed read identity" => ([], new() { ["Federation:Shards:0:Auth:ClientId"] = "other-reader" }),
-            _ => ([], new() { ["Federation:Shards:0:LinkBaseAliases:0"] = "https://fhir-east-alias.example.org/" }),
+            "an added link alias" => ([], new() { ["Federation:Shards:0:LinkBaseAliases:0"] = "https://fhir-east-alias.example.org/" }),
+            _ => ([], new() { ["Federation:Shards:0:Auth:Resource"] = "https://synthetic-elsewhere.example" }),
         };
     }
 

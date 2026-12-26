@@ -60,11 +60,21 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   `Federation__Host__Roles__Reader__1=Patient` and `Federation__Host__Roles__Reader__01=Observation`, used to start, with
   the two in an unstable order. Now fails: `Federation:Host:Roles is missing or invalid.` (or `WriteRoles`). Give each
   type a distinct index.
-- **A configuration reload while the host starts.** Used to start with the read host, the catalog transport's
-  `Timeouts:BackendCall` and `Limits:MaxResponseBytes`, or the stock Redis `Tokens:MaxInlineTokenBytes` taken from one
-  configuration and the rest of the settings from a later one. Now fails: `<path> changed during startup; restart the
-  host once its configuration is stable.` for `Federation:Host`, `Federation:Timeouts:BackendCall`,
+- **A configuration reload while the host starts.** Used to start with the read host, the shard rows and credentials, the
+  catalog transport's `Timeouts:BackendCall` and `Limits:MaxResponseBytes`, or the stock Redis
+  `Tokens:MaxInlineTokenBytes` taken from one configuration and the rest of the settings from a later one; with writes
+  disabled, a catalog transport could even read a shard as a different identity from the one the settings named. The
+  security settings (`Federation:Host`, `Federation:Writes:Enabled` and every `Federation:Shards` row) are now captured
+  once, when search is composed, and everything is built from that capture. A change to any of them, or to the transport
+  or Redis limits, between composition and start (a reload, or a configuration source added after composition) now fails:
+  `<path> changed during startup; restart the host once its configuration is stable.` for `Federation:Host`,
+  `Federation:Writes:Enabled`, `Federation:Shards`, `Federation:Timeouts:BackendCall`,
   `Federation:Limits:MaxResponseBytes` or `Federation:Tokens:MaxInlineTokenBytes`. Stop the reload churn and restart.
+- **Security settings need a restart.** After startup, a reload of `Federation:Host` (including `Roles` and
+  `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row changes nothing; restart the host to apply it.
+- **Public API.** The `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload added earlier in this
+  release is removed; the stock host registers the catalog backend from its security capture. The
+  `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` overload reads merged values once.
 - **`POST [type]/_search` with a quoted charset.** `Content-Type: application/x-www-form-urlencoded; charset="utf-8"`
   used to be refused with 415 and is now accepted like `charset=utf-8`. Any other charset is still 415.
 

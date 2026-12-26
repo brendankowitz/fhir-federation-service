@@ -4,6 +4,7 @@ using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Configuration;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.Features;
@@ -47,11 +48,18 @@ internal static class PrimarySearchEndpoints
         // Decided first so an invalid explicit mode fails even on a host with no Federation:Host.
         bool catalog = CatalogBackendSelection.IsSelected(builder.Configuration);
 
-        if (SearchHostSettings.Read(builder.Configuration) is not { } settings)
+        // The one security capture: Host, Writes:Enabled and every Shards row, read once with the layering rule and settled across
+        // the reload token. Caller authentication, the read grants, the catalog transport and the policy copy are all built
+        // from it; nothing reads those settings from configuration again, except the copy's check at start. They need a
+        // restart to change.
+        ConfigurationCapture security = FederationPolicy.CaptureSecurity(builder.Configuration);
+        ((IHostApplicationBuilder)builder).Properties[typeof(ConfigurationCapture)] = security;
+
+        if (SearchHostSettings.Read(security.Configuration) is not { } settings)
         {
             // No host registers no policy copy, so the switch is read here, as strictly as the policy reads it. Writes need
             // the caller authentication and write grants only a configured host has.
-            if (!WriteSettings.TryReadEnabled(builder.Configuration, out bool writesEnabled, out string? invalidSwitch))
+            if (!WriteSettings.TryReadEnabled(security.Configuration, out bool writesEnabled, out string? invalidSwitch))
             {
                 throw new InvalidOperationException(invalidSwitch);
             }
@@ -70,7 +78,7 @@ internal static class PrimarySearchEndpoints
         // rules need the view's profiles and are checked when a view is prepared (in PrototypeCatalog mode the backend
         // composition checks them at startup, too). The write switch, write grants and write credentials are checked with
         // them, from the same copy (WriteSettings).
-        FederationPolicy.AddStartupCheck(builder.Services, settings);
+        FederationPolicy.AddStartupCheck(builder.Services, settings, security);
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);
         builder.Services.AddDataProtection().SetApplicationName(ApplicationName);
         builder.Services.TryAddSingleton(TimeProvider.System);

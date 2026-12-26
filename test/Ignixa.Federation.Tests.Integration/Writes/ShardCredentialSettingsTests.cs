@@ -100,8 +100,8 @@ public sealed class ShardCredentialSettingsTests
     }
 
     /// <summary>
-    /// With writes on, the raw credentials are checked before any shard is bound or compared with the read transport: a
-    /// reload that blanks a read credential field reports that field alone, not a transport mismatch as well.
+    /// With writes on, a reload after the security capture that blanks a read credential field reports one failure, that
+    /// the shards changed during startup: nothing is bound or compared with the read transport on top of it.
     /// </summary>
     [Fact]
     public async Task WithWritesOn_AReloadThatBlanksAnAuthField_ReportsOnlyTheField()
@@ -114,7 +114,7 @@ public sealed class ShardCredentialSettingsTests
             overlay,
             () => overlay.Replace([KeyValuePair.Create("Federation:Shards:0:Auth:Type", (string?)"")]));
 
-        failure.ShouldBeOfType<OptionsValidationException>().Failures.ShouldBe([$"{Auth}:Type: must be a single non-blank value; omit it to leave it unset."]);
+        failure.ShouldBeOfType<OptionsValidationException>().Failures.ShouldBe([FederationPolicy.ChangedDuringStartup("Federation:Shards")]);
         rig.Owners.East.Requests.ShouldBeEmpty();
         rig.Credentials.Calls.ShouldBe(0);
     }

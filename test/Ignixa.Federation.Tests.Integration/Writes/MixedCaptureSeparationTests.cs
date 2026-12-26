@@ -16,15 +16,13 @@ namespace Ignixa.Federation.Tests.Integration.Writes;
 /// <summary>
 /// The capture detects reloads that are signalled, but a provider that changes without signalling, in step with both
 /// reads, can still hand the policy a copy that mixes generations. The separation rules must not depend on the copy being
-/// one generation: each compares a write setting with the value the read path actually uses (the registered read grants,
-/// the read transport's credentials, the installed view's credentials), never with another part of the copy. Here the
-/// copy is deliberately mixed so that it is internally consistent (its own <c>Roles</c> and <c>Auth</c> would pass), and
-/// startup must still fail.
+/// one generation: the security settings come from the one capture taken when search was composed, which caller
+/// authentication, the grants and the transport were built from, and a copy whose security settings differ from it fails
+/// startup. Here the copy is deliberately mixed so that it is internally consistent (its own <c>Roles</c> and <c>Auth</c>
+/// would pass), and startup must still fail.
 /// </summary>
 public sealed class MixedCaptureSeparationTests
 {
-    private const string Overlap = "Federation:Host:WriteRoles must not name a role that Federation:Host:Roles also names.";
-
     /// <summary>
     /// The builder registers read role <c>Federation.Reader</c>. The policy copy takes <c>Roles</c> and <c>WriteRoles</c>
     /// from another generation (read <c>Other.Reader</c>, write <c>Federation.Reader</c>), which do not overlap each other,
@@ -46,8 +44,8 @@ public sealed class MixedCaptureSeparationTests
         OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(
             () => StartSeededAsync(settings, setup, setup.Capabilities!));
 
-        // The builder's read host and the copy's differ (Roles), which startup also reports (#77).
-        failure.Failures.ShouldBe([Overlap, FederationPolicy.ChangedDuringStartup("Federation:Host")]);
+        // The grants were captured when search was composed; the mixed copy differs from that capture, so startup fails (#77).
+        failure.Failures.ShouldBe([FederationPolicy.ChangedDuringStartup("Federation:Host")]);
     }
 
     /// <summary>
@@ -65,9 +63,11 @@ public sealed class MixedCaptureSeparationTests
         SearchCapabilities view = SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(
             new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example", ClientId = "view-reader" }));
 
-        InvalidOperationException failure = await Should.ThrowAsync<InvalidOperationException>(() => StartSeededAsync(settings, setup, view));
+        OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(() => StartSeededAsync(settings, setup, view));
 
-        failure.Message.ShouldContain("Federation:Shards:0:WriteAuth: must name a different principal from Auth.");
+        // The shard rows were captured when search was composed; the mixed copy differs from that capture (#77). Without the
+        // mix, the installed view's check refuses the same identity (WriteViewPrincipalTests).
+        failure.Message.ShouldBe(FederationPolicy.ChangedDuringStartup("Federation:Shards"));
     }
 
     /// <summary>
@@ -95,7 +95,8 @@ public sealed class MixedCaptureSeparationTests
 
         Exception failure = await rig.StartFailureAsync(setup => setup.Settings["Federation:Writes:Enabled"] = "true", settings, settings.Arm);
 
-        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(WriteSettings.TransportMismatch);
+        // The transport was built from the shard rows captured when search was composed; the mixed copy differs (#77).
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(FederationPolicy.ChangedDuringStartup("Federation:Shards"));
     }
 
     private static async Task StartSeededAsync(MixedSettings settings, SearchHostSetup setup, SearchCapabilities view)
