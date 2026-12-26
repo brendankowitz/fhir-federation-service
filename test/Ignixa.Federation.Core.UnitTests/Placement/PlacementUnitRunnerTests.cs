@@ -283,6 +283,7 @@ public sealed class PlacementUnitRunnerTests
     public async Task Run_NeverSettlesWhenCancelledBeforeSettlement()
     {
         var catalog = new FakeCatalog();
+        var settle = new SettleProbe();
         using var cancelled = new CancellationTokenSource();
 
         await Should.ThrowAsync<OperationCanceledException>(() =>
@@ -290,8 +291,9 @@ public sealed class PlacementUnitRunnerTests
             {
                 await cancelled.CancelAsync();
                 throw new PlacementSettlementRequiredException(Predecessor);
-            }, NoSettleAsserting, cancelled.Token));
+            }, settle.SettleAsync, cancelled.Token));
 
+        settle.Count.ShouldBe(0);
         catalog.Begun.ShouldBe([Initial]);
         catalog.Units.ShouldAllBe(u => u.Disposed);
     }
@@ -339,14 +341,16 @@ public sealed class PlacementUnitRunnerTests
     public async Task Run_NeverSettlesOrRestartsOnceCommitHasStarted()
     {
         var catalog = new FakeCatalog();
+        var settle = new SettleProbe();
 
         PlacementUnavailableException error = await Should.ThrowAsync<PlacementUnavailableException>(() =>
             PlacementUnitRunner.RunAsync<int>(catalog, Initial, async (unit, token) =>
             {
                 await unit.CommitAsync([], token);
                 throw new PlacementSettlementRequiredException(Predecessor);
-            }, NoSettleAsserting, TestContext.Current.CancellationToken));
+            }, settle.SettleAsync, TestContext.Current.CancellationToken));
 
+        settle.Count.ShouldBe(0);
         catalog.Begun.ShouldBe([Initial]);
         catalog.Units.ShouldAllBe(u => u.Disposed);
         error.InnerException.ShouldBeNull();
@@ -358,12 +362,14 @@ public sealed class PlacementUnitRunnerTests
     public async Task Run_NeverSettlesOnASettlementSignalThrownByDisposal(bool bodySignals)
     {
         var catalog = new FakeCatalog { SettleOnDispose = Predecessor };
+        var settle = new SettleProbe();
 
         PlacementSettlementRequiredException thrown = await Should.ThrowAsync<PlacementSettlementRequiredException>(() =>
             PlacementUnitRunner.RunAsync<int>(catalog, Initial, (unit, token) =>
                 bodySignals ? throw new PlacementSettlementRequiredException(Guid.NewGuid()) : FinishAsync(unit, 0, token),
-                NoSettleAsserting, TestContext.Current.CancellationToken));
+                settle.SettleAsync, TestContext.Current.CancellationToken));
 
+        settle.Count.ShouldBe(0);
         thrown.PredecessorAttemptId.ShouldBe(Predecessor);
         catalog.Begun.ShouldBe([Initial]);
         catalog.Units.ShouldAllBe(u => u.Disposed);
@@ -386,6 +392,7 @@ public sealed class PlacementUnitRunnerTests
     public async Task Run_ReturnsTheResultOnlyForATerminalOutcome(bool staged, PlacementUnitOutcome expected)
     {
         var catalog = new FakeCatalog();
+        var settle = new SettleProbe();
 
         int result = await PlacementUnitRunner.RunAsync(catalog, Initial, async (unit, token) =>
         {
@@ -398,9 +405,10 @@ public sealed class PlacementUnitRunnerTests
             await unit.CommitAsync([], token);
             unit.Outcome.ShouldBe(expected);
             return 7;
-        }, NoSettleAsserting, TestContext.Current.CancellationToken);
+        }, settle.SettleAsync, TestContext.Current.CancellationToken);
 
         result.ShouldBe(7);
+        settle.Count.ShouldBe(0);
         catalog.Begun.ShouldBe([Initial]);
         catalog.Units.ShouldAllBe(u => u.Disposed);
     }
@@ -411,6 +419,7 @@ public sealed class PlacementUnitRunnerTests
     public async Task Run_RefusesAResultFromAUnitThatReturnedWithoutCommitting(bool staged)
     {
         var catalog = new FakeCatalog();
+        var settle = new SettleProbe();
 
         InvalidOperationException error = await Should.ThrowAsync<InvalidOperationException>(() =>
             PlacementUnitRunner.RunAsync(catalog, Initial, (unit, _) =>
@@ -421,8 +430,9 @@ public sealed class PlacementUnitRunnerTests
                 }
 
                 return Task.FromResult(7);
-            }, NoSettleAsserting, TestContext.Current.CancellationToken));
+            }, settle.SettleAsync, TestContext.Current.CancellationToken));
 
+        settle.Count.ShouldBe(0);
         error.ShouldNotBeOfType<ObjectDisposedException>();
         error.InnerException.ShouldBeNull();
         catalog.Begun.ShouldBe([Initial]);
@@ -433,6 +443,7 @@ public sealed class PlacementUnitRunnerTests
     public async Task Run_NeverReturnsAResultWhenCommitStartedButTheUnitIsNotSealed()
     {
         var catalog = new FakeCatalog { FailOnCommit = true };
+        var settle = new SettleProbe();
         bool swallowed = false;
 
         InvalidOperationException error = await Should.ThrowAsync<InvalidOperationException>(() =>
@@ -451,8 +462,9 @@ public sealed class PlacementUnitRunnerTests
                 unit.CommitStarted.ShouldBeTrue();
                 unit.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
                 return 7;
-            }, NoSettleAsserting, TestContext.Current.CancellationToken));
+            }, settle.SettleAsync, TestContext.Current.CancellationToken));
 
+        settle.Count.ShouldBe(0);
         swallowed.ShouldBeTrue();
         error.ShouldNotBeOfType<ObjectDisposedException>();
         catalog.Begun.ShouldBe([Initial]);
@@ -466,12 +478,18 @@ public sealed class PlacementUnitRunnerTests
         return result;
     }
 
-    // Fails the test directly instead of letting the runner turn the failure into a 503.
-    private static readonly Func<Guid, CancellationToken, Task<AttemptOutcome>> NoSettleAsserting = (_, _) =>
+    // Counts settlement attempts so a test can assert zero after the run, outside the runner's catch block: a
+    // failure thrown from inside settlement would be turned into the PlacementUnavailableException some tests expect.
+    private sealed class SettleProbe
     {
-        Assert.Fail("Settlement must not be attempted.");
-        return Task.FromResult(AttemptOutcome.Uncertain);
-    };
+        public int Count { get; private set; }
+
+        public Task<AttemptOutcome> SettleAsync(Guid predecessorAttemptId, CancellationToken cancellationToken)
+        {
+            Count++;
+            return Task.FromResult(AttemptOutcome.Uncertain);
+        }
+    }
 
     private sealed class FakeCatalog : IPlacementCatalog
     {
