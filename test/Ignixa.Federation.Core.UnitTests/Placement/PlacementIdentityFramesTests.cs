@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
@@ -219,15 +220,37 @@ public sealed class PlacementIdentityFramesTests
     }
 
     [Fact]
-    public void Frame_HasNoPublicConstructorOrBytesAndFormatsOnlyItsKind()
+    public void Frame_ExposesOnlyEqualityAndARedactedToString()
     {
+        const BindingFlags Public = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
         PlacementFrame frame = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
 
-        typeof(PlacementFrame).GetConstructors().ShouldBeEmpty();
-        typeof(PlacementFrame).GetProperties().ShouldBeEmpty();
+        typeof(PlacementFrame).GetConstructors(Public).ShouldBeEmpty();
+        typeof(PlacementFrame).GetProperties(Public).ShouldBeEmpty();
+        typeof(PlacementFrame).GetFields(Public).ShouldBeEmpty();
+        typeof(PlacementFrame).GetMethods(Public).Where(method => method.IsSpecialName).ShouldBeEmpty();
+        typeof(PlacementFrame).GetMembers(Public)
+            .Select(member => member is MethodInfo method
+                ? method.Name + "(" + string.Join(",", method.GetParameters().Select(parameter => parameter.ParameterType.Name)) + ")"
+                : member.MemberType + " " + member.Name)
+            .Order(StringComparer.Ordinal)
+            .ShouldBe(["Equals(Object)", "Equals(PlacementFrame)", "GetHashCode()", "ToString()"]);
         frame.ToString().ShouldBe("PlacementFrame { Kind = ExactIdentity }");
         frame.ShouldNotBe(PlacementIdentityFrames.Chain(EvidenceChainKind.Identity, frame));
         frame.Equals(null).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Frame_TheSameBytesUnderDifferentKinds_AreNotEqual()
+    {
+        byte[] bytes = Convert.FromHexString(ExactFrameHex);
+        var ledger = new PlacementFrame(PlacementFrameKind.Ledger, bytes);
+        var chain = new PlacementFrame(PlacementFrameKind.Chain, bytes.ToArray());
+
+        ledger.Equals(chain).ShouldBeFalse();
+        chain.Equals(ledger).ShouldBeFalse();
+        ledger.Equals((object)chain).ShouldBeFalse();
+        ledger.ShouldBe(new PlacementFrame(PlacementFrameKind.Ledger, bytes.ToArray()));
     }
 
     private static QualifiedIdentity Identity(string alias, string type, string id) =>

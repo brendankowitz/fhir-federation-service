@@ -87,16 +87,47 @@ public sealed class PlacementKeyProtectorTests
     }
 
     [Fact]
-    public void ExactIdentity_LockRecordKeyAndEvidenceHeadLock_KeepSeparateDomains()
+    public void ExactIdentity_IdentityLockRecordKeyAndEvidenceHeadLock_AreKnownAnswers()
+    {
+        // Known answers, computed independently (Python hmac) with key bytes 1..32 over the a1/Patient/abc identity.
+        var protector = new HmacPlacementKeyProtector(Key, KeyId);
+
+        protector.ProtectLock(PlacementLockClass.Identity, ExactFrame).Keyed
+            .ShouldBe("72258520c7b5092d407158c58f424334943fc788fa2a20ad51787e1b35c09868");
+        protector.ProtectRecordKey(ChainFrame)
+            .ShouldBe("22a87030d0b470de414b5df81432802a824b4b2c5bbfeb3a8a46d6055d6a25dd");
+        protector.ProtectLock(PlacementLockClass.EvidenceHead, ChainFrame).Keyed
+            .ShouldBe("34b41a8071e74a25463b861b70647dc2c4c7b635845f294c594e3c30b59f415e");
+    }
+
+    [Fact]
+    public void ExactIdentityBytes_UnderTheIdentityLockRecordKeyAndEvidenceHeadLockDomains_GiveDistinctKeys()
+    {
+        // The public builders cannot put one byte string under both a lock and the record key, so the internal
+        // constructor does: only the purpose domain and class byte can separate these identifiers.
+        var protector = new HmacPlacementKeyProtector(Key, KeyId);
+        var exact = new PlacementFrame(PlacementFrameKind.ExactIdentity, ExactBytes.ToArray());
+        var chain = new PlacementFrame(PlacementFrameKind.Chain, ExactBytes.ToArray());
+        string[] keys =
+        [
+            protector.ProtectLock(PlacementLockClass.Identity, exact).Keyed,
+            protector.ProtectRecordKey(chain),
+            protector.ProtectLock(PlacementLockClass.EvidenceHead, chain).Keyed,
+        ];
+
+        keys.Distinct(StringComparer.Ordinal).Count().ShouldBe(keys.Length);
+    }
+
+    [Fact]
+    public void ProtectLock_TheSameBytesUnderEveryLockClass_GiveDistinctKeys()
     {
         var protector = new HmacPlacementKeyProtector(Key, KeyId);
-        PlacementFrame exact = PlacementIdentityFrames.Exact(Identity);
-        PlacementFrame chain = PlacementIdentityFrames.Chain(EvidenceChainKind.Identity, exact);
+        string[] keys = Enum.GetValues<PlacementLockClass>()
+            .Select(lockClass => protector.ProtectLock(lockClass, new PlacementFrame(FrameFor(lockClass).Frame.Kind, ExactBytes.ToArray())).Keyed)
+            .ToArray();
 
-        string identityLock = protector.ProtectLock(PlacementLockClass.Identity, exact).Keyed;
-
-        identityLock.ShouldNotBe(protector.ProtectRecordKey(chain));
-        identityLock.ShouldNotBe(protector.ProtectLock(PlacementLockClass.EvidenceHead, chain).Keyed);
+        keys.Length.ShouldBe(4);
+        keys.Distinct(StringComparer.Ordinal).Count().ShouldBe(keys.Length);
     }
 
     [Fact]
