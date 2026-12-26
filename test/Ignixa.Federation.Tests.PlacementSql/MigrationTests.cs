@@ -87,4 +87,33 @@ public sealed class MigrationTests(SqlServerContainer sql)
         (await db.ExistsAsync(table)).ShouldBeFalse();
         (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
     }
+
+    // A mid-line COMMIT or ROLLBACK ends the runner's transaction, so work before the COMMIT, or after the ROLLBACK, is
+    // already committed when the check runs. The runner refuses and says the schema needs inspecting; no history row is written.
+    [Theory]
+    [InlineData("committed", "[demo].[Committed]", null)]
+    [InlineData("rolledback", "[demo].[Orphan]", "[demo].[Discarded]")]
+    public async Task ScriptThatEndsTheRunnersTransaction_IsRefused_AndLeavesItsCommittedWorkUnrecorded(
+        string @case,
+        string committedTable,
+        string? discardedTable)
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For(@case), db.ConnectionString, Options, Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
+        error.Message.ShouldContain("@@TRANCOUNT 0");
+        error.Message.ShouldContain("The script ended the runner's transaction itself.");
+        error.Message.ShouldContain("Inspect the set's schema and repair by hand before rerunning.");
+        error.Message.ShouldNotContain("was rolled back");
+        (await db.ExistsAsync(committedTable)).ShouldBeTrue();
+        if (discardedTable is not null)
+        {
+            (await db.ExistsAsync(discardedTable)).ShouldBeFalse();
+        }
+
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
+    }
 }

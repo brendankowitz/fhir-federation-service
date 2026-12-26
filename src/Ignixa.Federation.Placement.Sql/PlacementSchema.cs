@@ -35,7 +35,8 @@ public static class PlacementSchema
     /// <exception cref="PlacementSchemaException">
     /// The identity is not a migrator, READ_COMMITTED_SNAPSHOT is off, the history shows drift, a newer database or a broken
     /// history, a character column is not _BIN2, a script changed its transaction or database, or the session lost the
-    /// applock. Nothing further is applied; scripts committed earlier in the same run stay applied.
+    /// applock. Nothing further is applied; scripts committed earlier in the same run stay applied, and a script that ended
+    /// the runner's transaction itself may leave work committed without a history row.
     /// </exception>
     /// <exception cref="PlacementMigrationLockException">The applock was not granted, usually because another migrator held it for the whole timeout.</exception>
     /// <exception cref="SqlException">
@@ -82,10 +83,11 @@ public static class PlacementSchema
         CancellationToken cancellationToken)
     {
         // The applock belongs to the session. Connection resiliency could silently reopen a broken connection as a new
-        // session without the lock, so it is off: a broken connection fails the migration instead.
+        // session without the lock, so it is off: a broken connection fails the migration instead. Only the open, before
+        // the lock exists, is retried.
         var builder = new SqlConnectionStringBuilder(connectionString) { Pooling = false, ConnectRetryCount = 0 };
         await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await ConnectionOpener.OpenAsync(connection, cancellationToken).ConfigureAwait(false);
         string database = connection.Database;
 
         if (!await SchemaDatabase.IsMigratorAsync(connection, cancellationToken).ConfigureAwait(false))
@@ -255,11 +257,15 @@ public static class PlacementSchema
             .ConfigureAwait(false);
         if (count != 1 || state != 1 || !string.Equals(current, database, StringComparison.Ordinal))
         {
+            // With no transaction left, the script's own COMMIT or ROLLBACK ended the runner's: there is nothing to roll back.
+            string outcome = count == 0
+                ? "The script ended the runner's transaction itself. Work before its COMMIT, or after its ROLLBACK, may be committed without a history row. Inspect the set's schema and repair by hand before rerunning."
+                : "Its transaction was rolled back; scripts committed earlier in this run stay applied.";
             throw new PlacementSchemaException(
                 PlacementSchemaFailure.ScriptChangedSession,
                 string.Create(
                     CultureInfo.InvariantCulture,
-                    $"Script '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', where the runner expects 1, 1 and '{database}'. A script never controls its transaction or changes database. Its transaction was rolled back; scripts committed earlier in this run stay applied."));
+                    $"Script '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', where the runner expects 1, 1 and '{database}'. A script never controls its transaction or changes database. {outcome}"));
         }
     }
 

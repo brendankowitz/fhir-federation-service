@@ -39,15 +39,13 @@ public sealed class PlacementMigrationLockException : Exception
     {
         string reason = result switch
         {
-            -1 => string.Create(
-                CultureInfo.InvariantCulture,
-                $"another migrator held it for the whole {timeout.TotalSeconds:0.###} s timeout; retry after it finishes"),
+            -1 => "another migrator held it for the whole timeout; retry after it finishes",
             -2 => "the lock request was cancelled; retry",
             -3 => "the lock request was chosen as a deadlock victim; retry",
             _ => "the lock call failed parameter validation or with another call error",
         };
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"Could not acquire the migration applock '{resource}' (sp_getapplock returned {result}): {reason}. Nothing was read or changed.");
+            $"Could not acquire the migration applock '{resource}' within the {timeout.TotalSeconds:0.###} s timeout (sp_getapplock returned {result}): {reason}. Nothing was read or changed.");
     }
 }

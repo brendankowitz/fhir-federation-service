@@ -115,7 +115,7 @@ internal sealed partial class MigrationScript
             if (SessionControlLinePattern().Match(lines[i]) is { Success: true } control)
             {
                 throw new MigrationCatalogException(
-                    $"Migration script '{set}/{fileName}' has a '{control.Groups["statement"].Value}' statement on line {i + 1}. The runner owns each script's transaction and database; a script never begins, commits, rolls back or saves a transaction, or changes database.");
+                    $"Migration script '{set}/{fileName}' has a '{control.Groups["statement"].Value}' statement on line {i + 1}. The runner owns each script's transaction and database; a script never begins, commits, rolls back or saves a transaction, or changes database. A procedure, trigger or function body that manages its own transaction needs this rule extended first; see docs/vnext/placement-sql.md.");
             }
         }
 

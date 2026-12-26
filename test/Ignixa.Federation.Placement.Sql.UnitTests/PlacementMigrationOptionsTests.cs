@@ -34,7 +34,7 @@ public sealed class PlacementMigrationOptionsTests
         var error = new PlacementMigrationLockException(PlacementSchema.LockResource, TimeSpan.FromMilliseconds(1500), -1);
 
         error.Message.ShouldContain("'Ignixa.Federation/migrate'");
-        error.Message.ShouldContain("1.5 s");
+        error.Message.ShouldContain("within the 1.5 s timeout");
         error.Message.ShouldContain("another migrator held it");
         error.Result.ShouldBe(-1);
     }
@@ -45,8 +45,10 @@ public sealed class PlacementMigrationOptionsTests
     [InlineData(-999, "parameter validation")]
     public void LockFailure_SaysWhySpGetapplockRefused(int result, string reason)
     {
-        var error = new PlacementMigrationLockException(PlacementSchema.LockResource, TimeSpan.FromSeconds(60), result);
+        var error = new PlacementMigrationLockException(PlacementSchema.LockResource, TimeSpan.FromMilliseconds(2500), result);
 
+        error.Message.ShouldContain("'Ignixa.Federation/migrate'");
+        error.Message.ShouldContain("within the 2.5 s timeout");
         error.Message.ShouldContain(reason);
         error.Message.ShouldContain($"returned {result}");
         error.Message.ShouldNotContain("another migrator");

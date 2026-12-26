@@ -31,7 +31,12 @@ No foreign key crosses sets: a set's objects reference only its own schema, so e
 
 Each script commits in its own transaction with its history row. The exception is the `control` set's bootstrap: `0001_control_schema` and `0002_schema_migration` run before the history table exists, so they commit together, with both history rows, in one transaction. Use only DDL that is legal inside a user transaction.
 
-The runner owns each script's transaction and database. A script never begins, commits, rolls back or saves a transaction, and never changes database: the loader rejects any line that starts, after optional whitespace, with `BEGIN TRAN`, `BEGIN TRANSACTION`, `BEGIN DISTRIBUTED`, `COMMIT`, `ROLLBACK`, `SAVE TRAN`, `SAVE TRANSACTION` or `USE`, case-insensitive. The rule reads line starts only, so it also rejects a procedure body that manages its own transaction; such a body needs a rule change first. After each script, in its transaction, the runner reads `@@TRANCOUNT`, `XACT_STATE()` and `DB_NAME()` and refuses with `ScriptChangedSession` unless they are 1, 1 and the database it connected to, which catches the same statements placed mid-line. The script's transaction then rolls back. A `COMMIT` or `ROLLBACK` placed mid-line may already have ended that transaction on the server before the check runs, which is why the loader rejects these statements outright.
+The runner owns each script's transaction and database. A script never begins, commits, rolls back or saves a transaction, and never changes database: the loader rejects any line that starts, after optional whitespace, with `BEGIN TRAN`, `BEGIN TRANSACTION`, `BEGIN DISTRIBUTED`, `COMMIT`, `ROLLBACK`, `SAVE TRAN`, `SAVE TRANSACTION` or `USE`, case-insensitive. After each script, in its transaction, the runner reads `@@TRANCOUNT`, `XACT_STATE()` and `DB_NAME()` and refuses with `ScriptChangedSession` unless they are 1, 1 and the database it connected to, which catches the same statements placed mid-line. When the count is above 0, or only the database changed, the script's transaction then rolls back. When the count is 0, the script's own mid-line `COMMIT` or `ROLLBACK` ended the runner's transaction on the server before the check ran: work before its `COMMIT`, or after its `ROLLBACK`, may be committed without a history row. The message says so; inspect the set's schema and repair by hand before rerunning. That is why the loader rejects these statements outright.
+
+**Known limits of the line rule.** Both must be fixed before the first script that is not plain DDL:
+
+- it reads raw line starts, not tokens, so it refuses such a word at the start of a line inside a block comment or string, and lets one through after a leading comment or mid-line; a comment- and string-aware token scan is deferred;
+- it has no exemption for a `CREATE PROCEDURE`, `CREATE TRIGGER` or `CREATE FUNCTION` body, so a body that manages its own transaction is refused; the rule needs extending first, as the loader's message says.
 
 ### History
 
@@ -83,7 +88,7 @@ A runtime identity without `SELECT` on the history fails either way:
 
 ## Applock and timeout
 
-`MigrateAsync` opens its own connection with `Pooling=false` and `ConnectRetryCount=0`, whatever the caller's connection string says, so closing it always ends the session and a dropped connection is never silently replaced by a new session that does not hold the lock. It then takes:
+`MigrateAsync` opens its own connection with `Pooling=false` and `ConnectRetryCount=0`, whatever the caller's connection string says, so closing it always ends the session and a dropped connection is never silently replaced by a new session that does not hold the lock. `ConnectRetryCount=0` also turns off SqlClient's retry of a failed open, so the runner retries the open itself: at most three attempts, 1 s and then 3 s apart, and only after a transient error (an unavailable, busy or throttled database: 4060, 40197, 40501, 40613, 49918 to 49920, 10928, 10929; or a network failure or timeout: -2, 233, 10053, 10054, 10060). Cancellation stops it at once. The retry covers only the open, before the lock or any transaction exists; nothing after it is retried. It then takes:
 
 ```sql
 EXEC sp_getapplock @Resource = 'Ignixa.Federation/migrate', @LockMode = 'Exclusive', @LockOwner = 'Session',
@@ -92,7 +97,7 @@ EXEC sp_getapplock @Resource = 'Ignixa.Federation/migrate', @LockMode = 'Exclusi
 
 The lock uses the `db_owner` principal so that only members of `db_owner` can request it; an identity that is not an owner cannot take the lock first and block every migration.
 
-`LockTimeout` defaults to 60 seconds and accepts 1 ms up to `int.MaxValue` ms. A negative return code throws `PlacementMigrationLockException`, which names the resource, the timeout and the return code, and says why: -1, another migrator held it for the whole timeout; -2, the request was cancelled; -3, it was a deadlock victim; -999, a parameter or call error. Nothing was read or changed, and the caller may retry. The lock is held while the history is read and every pending script applies, and is released with `sp_releaseapplock` in a `finally`, including after a failure, before the connection closes. Two concurrent migrators therefore serialize: one applies the scripts, and the other then finds nothing pending.
+`LockTimeout` defaults to 60 seconds and accepts 1 ms up to `int.MaxValue` ms. A negative return code throws `PlacementMigrationLockException`, whose message names the resource, the timeout and the return code, and says why: -1, another migrator held it for the whole timeout; -2, the request was cancelled; -3, it was a deadlock victim; -999, a parameter or call error. Nothing was read or changed, and the caller may retry. The lock is held while the history is read and every pending script applies, and is released with `sp_releaseapplock` in a `finally`, including after a failure, before the connection closes. Two concurrent migrators therefore serialize: one applies the scripts, and the other then finds nothing pending.
 
 Before each commit, the runner checks with `APPLOCK_MODE` that its session still holds the lock. If it does not, for example because a script released it, the script rolls back without its history row and the run fails with `LockLost`; another migrator could be running, so rerun the migration.
 
@@ -110,7 +115,7 @@ Each statement of a script waits at most `PlacementMigrationOptions.StatementLoc
 | `NotMigrator` | The identity is not a member of `db_owner`. | Refuses | — |
 | `Pending` | An embedded script is not applied: the database is behind the binary. | Applies it | Refuses |
 | `MetadataNotVisible` | The identity lacks `VIEW DEFINITION` on a schema with applied scripts. | — | Refuses |
-| `ScriptChangedSession` | After a script, the session's transaction count, transaction state or database is not what the runner set up. | Refuses the script | — |
+| `ScriptChangedSession` | After a script, the session's transaction count, transaction state or database is not what the runner set up. | Refuses the script; with a count of 0 its work may already be committed, so inspect and repair by hand | — |
 | `LockLost` | Before a script commits, the session no longer holds the migration applock. | Refuses the script | — |
 
 All of these throw `PlacementSchemaException` with the `Kind` above. For scripts that keep the transaction rule, a refusal never leaves a script committed without its history row, and never partial DDL: the refused script, or a script that fails part-way, rolls back with its history row. A Migrate refusal or failure after some scripts of the same run have committed leaves those scripts committed and recorded; rerunning applies the rest. A refusal before any script, and every `VerifyAsync` call, changes nothing.

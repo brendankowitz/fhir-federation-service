@@ -35,7 +35,9 @@ public enum PlacementSchemaFailure
 
     /// <summary>
     /// A script ended with a different transaction count, a doomed or missing transaction, or a different current database
-    /// than it started with. That script rolled back; earlier scripts of the run stay committed.
+    /// than it started with. Usually that script rolled back and earlier scripts of the run stay committed. When the count
+    /// is 0, the script ended the runner's transaction itself: work before its COMMIT, or after its ROLLBACK, may be
+    /// committed without a history row. Inspect the set's schema and repair by hand before rerunning.
     /// </summary>
     ScriptChangedSession,
 }

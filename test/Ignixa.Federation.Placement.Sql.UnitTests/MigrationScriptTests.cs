@@ -109,6 +109,7 @@ public sealed class MigrationScriptTests
         error.Message.ShouldContain("demo/0001_session.sql");
         error.Message.ShouldContain($"'{statement}'");
         error.Message.ShouldContain("line 2");
+        error.Message.ShouldContain("needs this rule extended first; see docs/vnext/placement-sql.md");
     }
 
     [Theory]

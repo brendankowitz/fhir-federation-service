@@ -60,10 +60,10 @@ jobs:
         run: >-
           dotnet test --project test/Ignixa.Federation.Placement.Sql.UnitTests/Ignixa.Federation.Placement.Sql.UnitTests.csproj
           --configuration Release --no-build --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 104
+          --minimum-expected-tests 123
 
       - name: Container tests
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 35
+          --minimum-expected-tests 37
