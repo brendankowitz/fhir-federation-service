@@ -36,14 +36,20 @@ public sealed class CallerTransmissionTests
         // Read only the status line and headers: the response has started, it was admitted, and its body is then never read.
         (await ReadHeadAsync(stalled.GetStream())).ShouldStartWith("HTTP/1.1 200 OK");
 
-        // The stalled response holds the caller's only slot.
-        await WaitUntilAsync(async () => (await host.GetAsync(Read, caller)).StatusCode == HttpStatusCode.TooManyRequests);
-
-        // Just short of the bound nothing changes; at the bound the connection is aborted and the slot is released.
-        clock.Now = clock.Now.Add(bound - TimeSpan.FromSeconds(1));
+        // The stalled response holds the caller's only slot: the server's own count says so.
+        await host.WaitForPermitsAsync(1);
         (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+
+        // Just short of the bound nothing changes; at the bound the connection is aborted and the slot is released. A long
+        // jump can age the signing metadata past its freshness bound, and its refresh is asynchronous, so wait for
+        // readiness before each check rather than reading a 503 as a released slot.
+        clock.Now = clock.Now.Add(bound - TimeSpan.FromSeconds(1));
+        await host.WaitForReadinessAsync();
+        (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        host.Services.GetRequiredService<Ignixa.Federation.Api.Budgets.CallerAdmissions>().Current!.InFlight.ShouldBe(1);
         clock.Now = clock.Now.AddSeconds(1);
-        await WaitUntilAsync(async () => (await host.GetAsync(Read, caller)).StatusCode != HttpStatusCode.TooManyRequests);
+        await host.WaitForPermitsAsync(0);
+        await host.WaitForReadinessAsync();
         (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
@@ -146,14 +152,4 @@ public sealed class CallerTransmissionTests
 
     private static int IndexOf(byte[] bytes, int length, ReadOnlySpan<byte> pattern) =>
         bytes.AsSpan(0, length).IndexOf(pattern);
-
-    private static async Task WaitUntilAsync(Func<Task<bool>> condition)
-    {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(30));
-        while (!await condition())
-        {
-            await Task.Delay(50, guard.Token);
-        }
-    }
 }
