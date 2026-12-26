@@ -8,15 +8,19 @@ groups:
   - name: ignixa-federation
     rules:
       # A shard keeps failing while calls keep arriving. The circuit leaves open only when an attempt arrives after its
-      # 15 s break, and that attempt is the probe; each failed probe re-opens it. Three opens in 10 minutes means the
-      # trip and at least two failed probes: the shard stayed down for at least two break periods while callers wanted
-      # it. The state alone is not enough: an idle shard stays open (or half-open) indefinitely after a single blip,
-      # and a scrape may land on half-open (2) during a real outage, so any non-zero state counts.
+      # 15 s break, and that attempt is the probe; each failed probe re-opens it. Three opens in 10 minutes on one
+      # replica's breaker means the trip and at least two failed probes: the shard stayed down for at least two break
+      # periods while callers wanted it. The state alone is not enough: an idle shard stays open (or half-open)
+      # indefinitely after a single blip, and a scrape may land on half-open (2) during a real outage, so any non-zero
+      # state counts. Each replica has its own breaker, so opens are counted per replica, never summed across them: one
+      # blip trips every replica once.
       - alert: FederationShardBreakerOpen
         expr: |
-          max by (shard) (federation_shard_breaker_state) > 0
-          and on (shard)
-          sum by (shard) (increase(federation_shard_breaker_transitions_total{to="open"}[10m])) >= 3
+          max by (shard) (
+            (federation_shard_breaker_state > 0)
+            and on (shard, instance)
+            (sum by (shard, instance) (increase(federation_shard_breaker_transitions_total{to="open"}[10m])) >= 3)
+          )
         for: 2m
         labels:
           severity: page
@@ -112,17 +116,17 @@ groups:
         annotations:
           summary: "Replica {{ $labels.instance }} cannot reach the continuation store."
 
-      # Paging that fails for reasons the client did not cause. invalid and forbidden are left out: one client sending
-      # junk or another caller's `ct` can drive them at will. STARTING: 2%, with a guard of 50 redemptions.
+      # Paging that fails for reasons the client did not cause. invalid, forbidden and cancelled are left out: one client
+      # sending junk or another caller's `ct`, or disconnecting mid-page, can drive them at will. STARTING: 2%, with a guard of 50 redemptions.
       - alert: FederationPagingFailures
         expr: |
           (
             sum(rate(federation_continuations_total{outcome=~"gone|unavailable|failed|timeout"}[15m]))
             /
-            sum(rate(federation_continuations_total{outcome!~"invalid|forbidden"}[15m]))
+            sum(rate(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m]))
           ) > 0.02
           and
-          sum(increase(federation_continuations_total{outcome!~"invalid|forbidden"}[15m])) >= 50
+          sum(increase(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m])) >= 50
         for: 5m
         labels:
           severity: ticket
@@ -130,16 +134,17 @@ groups:
           summary: "More than 2% of continuation pages are failing."
 
       # The measured 502 rate was 2.6% at 16 owners and 3.1% at 50 under an injected 0.1% per-owner failure rate;
-      # 5% clears that noise floor. STARTING until measured on native backends. The guard needs 100 requests.
+      # 5% clears that noise floor. STARTING until measured on native backends. The guard needs 100 requests. 499 (the
+      # client went away) is the caller's doing and is left out of both sides.
       - alert: FederationErrorRatio
         expr: |
           (
             sum(rate(federation_requests_total{route=~"search|read",status=~"5.."}[10m]))
             /
-            sum(rate(federation_requests_total{route=~"search|read"}[10m]))
+            sum(rate(federation_requests_total{route=~"search|read",status!="499"}[10m]))
           ) > 0.05
           and
-          sum(increase(federation_requests_total{route=~"search|read"}[10m])) >= 100
+          sum(increase(federation_requests_total{route=~"search|read",status!="499"}[10m])) >= 100
         for: 5m
         labels:
           severity: page

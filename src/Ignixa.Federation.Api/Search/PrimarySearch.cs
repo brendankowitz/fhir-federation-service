@@ -739,6 +739,12 @@ internal sealed class PrimarySearch
             outcome = "timeout";
             throw;
         }
+        catch (OperationCanceledException)
+        {
+            // The client went away: something a caller can do at will, not a paging failure.
+            outcome = "cancelled";
+            throw;
+        }
         finally
         {
             FederationMetrics.RecordContinuation(store, outcome);

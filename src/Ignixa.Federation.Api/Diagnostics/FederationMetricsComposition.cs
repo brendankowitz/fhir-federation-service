@@ -1,6 +1,8 @@
+using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Core.Diagnostics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
 
 namespace Ignixa.Federation.Api.Diagnostics;
 
@@ -33,6 +35,9 @@ internal static class FederationMetricsComposition
     /// <summary>The period between readiness publications.</summary>
     public static readonly TimeSpan HealthPublishPeriod = TimeSpan.FromSeconds(30);
 
+    /// <summary>The <c>service.name</c> the exporter reports, unless <c>OTEL_RESOURCE_ATTRIBUTES</c> sets one.</summary>
+    public const string ServiceName = "ignixa-federation";
+
     /// <summary>The meters the exporter sends, and no others.</summary>
     public static readonly string[] ExportedMeters =
         [FederationTelemetry.Name, "Microsoft.AspNetCore.Hosting", "Microsoft.AspNetCore.Server.Kestrel", "System.Runtime"];
@@ -54,7 +59,13 @@ internal static class FederationMetricsComposition
             return;
         }
 
-        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(ExportedMeters).AddOtlpExporter());
+        // Each replica reports a distinct service.instance.id (generated unless OTEL_RESOURCE_ATTRIBUTES sets one), which a
+        // Prometheus OTLP receiver turns into the instance label; without it every replica would write the same series.
+        builder.Services.AddOpenTelemetry()
+            .ConfigureResource(resource => resource
+                .AddService(ServiceName, serviceVersion: MetadataEndpoints.SoftwareVersion)
+                .AddEnvironmentVariableDetector())
+            .WithMetrics(metrics => metrics.AddMeter(ExportedMeters).AddOtlpExporter());
     }
 
     private sealed class ReadinessPublisher : IHealthCheckPublisher

@@ -27,6 +27,47 @@ tests:
             exp_annotations:
               summary: "Shard east keeps failing; its circuit breaker keeps re-opening."
 
+  # 1b. Breaker across replicas: one blip trips each of five replicas' breakers once (five opens in total) and one idle
+  # replica stays half-open; no single breaker re-opened, so nothing fires. A replica whose own breaker keeps re-opening
+  # does fire, whatever the others do.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_breaker_state{shard="east",instance="r1"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_state{shard="east",instance="r2"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_state{shard="east",instance="r3"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_state{shard="east",instance="r4"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_state{shard="east",instance="r5"}'
+        values: '1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2'
+      - series: 'federation_shard_breaker_transitions_total{shard="east",instance="r1",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_transitions_total{shard="east",instance="r2",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_transitions_total{shard="east",instance="r3",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_transitions_total{shard="east",instance="r4",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_transitions_total{shard="east",instance="r5",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_state{shard="west",instance="r1"}'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_state{shard="west",instance="r2"}'
+        values: '1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2'
+      - series: 'federation_shard_breaker_transitions_total{shard="west",instance="r2",to="open"}'
+        values: '0+1x15'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FederationShardBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: west
+            exp_annotations:
+              summary: "Shard west keeps failing; its circuit breaker keeps re-opening."
+
   # 2. Shard error ratio: server errors above 5% with traffic fire; client errors a caller can provoke do not count; a
   # shard below the 100-call guard does not fire however bad its ratio.
   - interval: 1m

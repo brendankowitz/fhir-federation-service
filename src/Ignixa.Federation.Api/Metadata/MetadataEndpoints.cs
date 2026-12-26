@@ -14,7 +14,7 @@ internal static partial class MetadataEndpoints
     private const string SoftwareName = "Ignixa Federation";
 
     // The release component of the host build's version; any +build metadata (such as a source revision) is not published.
-    private static readonly string? SoftwareVersion = PublishedVersion(typeof(MetadataEndpoints).Assembly
+    internal static readonly string? SoftwareVersion = PublishedVersion(typeof(MetadataEndpoints).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
 
     public static void MapFederatedMetadata(this WebApplication app)

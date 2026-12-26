@@ -3,10 +3,14 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Sockets;
 using Ignixa.Federation.Api.Diagnostics;
+using Ignixa.Federation.Api.Reads;
+using Ignixa.Federation.Tests.Integration.Reads;
 using Ignixa.Federation.Tests.Integration.Authentication;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using OpenTelemetry;
 using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.Integration.Search;
@@ -110,6 +114,71 @@ public sealed class FederationMetricsTests
         recorder.Count(FederationMetrics.RequestShardCallsName, ("route", "search")).ShouldBe(4);
     }
 
+    // The server sets 500 for an unhandled exception only after the metrics middleware has returned, so the middleware
+    // records it itself: never as the 200 the response still holds.
+    [Fact]
+    public async Task ARequestThatThrows_IsCountedAs500_NotAsTheDefault200()
+    {
+        using var recorder = new Recorder([FederationMetricsComposition.ExportedMeters[0]]);
+        var binding = new ScriptedReadBinding { Script = _ => throw new InvalidOperationException("unexpected") };
+        using SearchHost host = SearchHost.Start(setup => setup.ConfigureServices = services => services.AddSingleton<IShardReadBinding>(binding));
+
+        try
+        {
+            await host.GetAsync("/shards/k7q2/Patient/p1");
+        }
+        catch (InvalidOperationException)
+        {
+            // The in-memory server may hand the exception to the client instead of a 500.
+        }
+
+        recorder.Count(FederationMetrics.RequestsName, ("route", "read"), ("status", 500)).ShouldBe(1);
+        recorder.Count(FederationMetrics.RequestsName, ("route", "read"), ("status", 200)).ShouldBe(0);
+    }
+
+    // A client that goes away is recorded as 499, which no error-ratio alert counts, and a redemption it abandons is
+    // "cancelled", which the paging alert does not count: neither is a server failure, and a caller can cause both at will.
+    [Fact]
+    public async Task AnAbandonedSearchAndRedemption_AreCountedAsClientClosedAndCancelled()
+    {
+        using var recorder = new Recorder([FederationMetricsComposition.ExportedMeters[0]]);
+        using SearchHost host = SearchHost.Start();
+        string token = host.Token();
+        SearchResult first = await host.GetAsync(Query + "&_count=1", token);
+        string next = SearchHost.ToLocal(first.Link("next").ShouldNotBeNull());
+        host.Shards.Hang = true;
+
+        await AbandonAsync(host, Query, token);
+        await AbandonAsync(host, next, token);
+
+        await WaitForAsync(() => recorder.Count(FederationMetrics.RequestsName, ("route", "search"), ("status", FederationMetrics.ClientClosedStatus)) == 2);
+        recorder.Count(FederationMetrics.ContinuationsName, ("outcome", "cancelled")).ShouldBe(1);
+        recorder.Count(FederationMetrics.ContinuationsName, ("outcome", "failed")).ShouldBe(0);
+        recorder.Count(FederationMetrics.RequestsName, ("route", "search"), ("status", 500)).ShouldBe(0);
+    }
+
+    // Each replica process exports under its own generated service.instance.id, the label a Prometheus OTLP receiver
+    // makes `instance` (the SDK generates one per process); an operator can set it instead.
+    [Fact]
+    public void AnExportingReplica_HasAServiceInstance_ThatAnOperatorCanSet()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        string endpoint = $"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}";
+
+        using SearchHost generated = SearchHost.Start(setup => setup.Settings[FederationMetricsComposition.EndpointKey] = endpoint);
+        using SearchHost named = SearchHost.Start(setup =>
+        {
+            setup.Settings[FederationMetricsComposition.EndpointKey] = endpoint;
+            setup.Settings["OTEL_RESOURCE_ATTRIBUTES"] = "service.instance.id=pod-7";
+        });
+
+        Dictionary<string, object> attributes = Attributes(generated);
+        attributes["service.name"].ShouldBe(FederationMetricsComposition.ServiceName);
+        Guid.TryParse(attributes["service.instance.id"].ShouldBeOfType<string>(), out _).ShouldBeTrue();
+        Attributes(named)["service.instance.id"].ShouldBe("pod-7");
+    }
+
     [Fact]
     public void Readiness_IsPublishedAsHealthyDegradedOrUnhealthy_PerCheck()
     {
@@ -160,6 +229,29 @@ public sealed class FederationMetricsTests
         ready.StatusCode.ShouldBe(HttpStatusCode.OK);
         (await host.GetAsync(Query)).StatusCode.ShouldBe(HttpStatusCode.OK);
         started.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(30), "the collector's 60 s timeout must not be on any of these paths");
+    }
+
+    private static Dictionary<string, object> Attributes(SearchHost host) =>
+        host.Services.GetRequiredService<MeterProvider>().GetResource().Attributes.ToDictionary(a => a.Key, a => a.Value, StringComparer.Ordinal);
+
+    private static async Task AbandonAsync(SearchHost host, string pathAndQuery, string token)
+    {
+        int parked = host.Shards.Calls.Count;
+        using var abandon = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task<SearchResult> request = host.GetCancellableAsync(pathAndQuery, token, abandon.Token);
+        await WaitForAsync(() => host.Shards.Calls.Count > parked);
+        await abandon.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(request);
+    }
+
+    private static async Task WaitForAsync(Func<bool> condition)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        while (!condition())
+        {
+            await Task.Delay(20, guard.Token);
+        }
     }
 
     private sealed class Recorder : IDisposable

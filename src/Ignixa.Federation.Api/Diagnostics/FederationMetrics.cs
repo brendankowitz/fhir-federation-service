@@ -116,19 +116,30 @@ internal static class FederationMetrics
         }
     }
 
-    /// <summary>Measures every request: its route, status, issue code and duration.</summary>
+    /// <summary>The status recorded for a request the client abandoned, which got no complete answer.</summary>
+    public const int ClientClosedStatus = 499;
+
+    /// <summary>
+    /// Measures every request: its route, status, issue code and duration. A request that ends in an exception is recorded
+    /// as 500, or as <see cref="ClientClosedStatus"/> when the client abandoned it: the server sets the real status only
+    /// after this middleware has returned.
+    /// </summary>
     /// <param name="app">The host.</param>
     public static void UseFederationRequestMetrics(this IApplicationBuilder app) => app.Use(async (http, next) =>
     {
         long started = Stopwatch.GetTimestamp();
+        bool threw = true;
         try
         {
             await next(http);
+            threw = false;
         }
         finally
         {
             string route = RouteOf(http);
-            int status = http.Response.StatusCode;
+            int status = !threw
+                ? http.Response.StatusCode
+                : http.RequestAborted.IsCancellationRequested ? ClientClosedStatus : StatusCodes.Status500InternalServerError;
             string issue = http.Items.TryGetValue(IssueItem, out object? code) && code is string text ? text : "none";
             Requests.Add(1, new("route", route), new("status", status), new("issue", issue));
             RequestDuration.Record(Stopwatch.GetElapsedTime(started).TotalSeconds, new("route", route), new("status", status));
