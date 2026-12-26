@@ -11,7 +11,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// Qualified ID-hash POST is disabled: do not sample IDs to hit a shard. V6 keeps explicit import IDs.
 /// Both require certified atomic create-if-absent at that exact ID, never backend allocation or ordinary
 /// upsert. Require attributable create proof for 201 and a validated shard Location; a possible send without
-/// proof stays reserved and is never resent. Disable unsupported profiles.
+/// proof stays reserved and is never resent. Disable unsupported profiles. The pinned Ignixa backend provides no
+/// sound create-only write, so neither POST nor V6 import create can be certified or dispatched on it.
 /// For transactions preallocate all POST IDs, freeze the urn:uuid map, resolve references and reject
 /// cross-shard plans before any admission mutation. Persist the map and certify the frozen transaction as
 /// one atomic operation with exact conditions on every mutation and attributable whole-transaction proof.

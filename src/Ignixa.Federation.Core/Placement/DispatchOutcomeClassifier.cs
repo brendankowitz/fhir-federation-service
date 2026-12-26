@@ -26,6 +26,11 @@ internal enum DispatchInteraction
 /// dispatch scope through <see cref="DispatchEvidence"/> and authenticates the durable records before any transition.
 /// </para>
 /// <para>
+/// The create rules below, an Applied <c>201</c> and a certified create rejection alike, hold only under a backend
+/// profile that provides a sound create-only write. The pinned Ignixa backend does not, so no create is certified at
+/// most once on it, and live create and V6 import dispatch stay unavailable there.
+/// </para>
+/// <para>
 /// Without a certification only these are Applied: create <c>201</c> whose <c>Location</c> is exactly the reserved
 /// resource's full URL on its shard, <c>{fullUrl}</c> or <c>{fullUrl}/_history/{vid}</c>
 /// (<see cref="DispatchCorroboration.Created"/>); update or delete <c>200</c> or <c>204</c>; transaction <c>200</c>
