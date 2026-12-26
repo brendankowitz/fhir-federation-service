@@ -164,8 +164,9 @@ internal sealed class DispatchCorroboration
 
     // Exact text comparison, not System.Uri, which normalizes "." and ".." segments (valid FHIR ids), escapes and
     // default ports. Scheme and authority compare case-insensitively, the path ordinally. Anything else fails closed:
-    // a relative or prefixed reference, a foreign base, user info, an explicit port, a query or fragment, a trailing
-    // slash, an empty or nested version, or a "_history" in another case.
+    // a relative or prefixed reference, a foreign base, user info, a port that differs from the canonical URL's (a port
+    // the canonical URL carries must appear exactly; a default port it omits must stay omitted), a query or fragment,
+    // a trailing slash, an empty or nested version, or a "_history" in another case.
     private static bool IsLocationOf(string fullUrl, string? location)
     {
         if (string.IsNullOrEmpty(location)

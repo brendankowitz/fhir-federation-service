@@ -38,12 +38,16 @@ internal enum DispatchInteraction
 /// <c>201</c> at its reserved full URL, update <c>200</c>, delete <c>200</c> or <c>204</c>
 /// (<see cref="DispatchCorroboration.Entries"/>). Both corroborations are bound to the dispatch's
 /// <see cref="AdmissionBinding"/> identities and to the exact <see cref="DispatchScope"/> they were built for; a
-/// corroboration or certification for any other scope is ignored, leaving the response indeterminate.
-/// Every other status, interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>,
-/// transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>. The <c>Location</c>
-/// check compares scheme and authority case-insensitively and the path ordinally, and fails closed on a relative or
-/// prefixed reference, a foreign base, a query, a fragment, a trailing slash, an empty version or a <c>_history</c>
-/// segment in another case.
+/// corroboration or certification for any other scope is ignored, leaving the response indeterminate. Every other
+/// status, interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update
+/// <c>201</c>, transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>.
+/// </para>
+/// <para>
+/// The <c>Location</c> check compares scheme and authority (including any port the canonical full URL carries)
+/// case-insensitively and the path ordinally. The version is exactly one path segment: <c>{vid}</c> is non-empty and
+/// holds no <c>/</c>, so nothing may follow it. It fails closed on a relative or prefixed reference, a foreign base,
+/// user info, a port the canonical URL does not carry, a query, a fragment, a trailing slash, an empty or nested
+/// version, or a <c>_history</c> segment in another case.
 /// </para>
 /// <para>
 /// A rejection status alone never proves a dispatch had no effect: a retried, proxied or queued copy may have

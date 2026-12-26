@@ -133,6 +133,20 @@ public sealed class DispatchOutcomeClassifierTests
             .ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData("https://east.example:8443/fhir/Patient/abc", true)]
+    [InlineData("https://east.example:8443/fhir/Patient/abc/_history/3", true)]
+    [InlineData("https://east.example/fhir/Patient/abc", false)]
+    [InlineData("https://east.example:443/fhir/Patient/abc", false)]
+    [InlineData("https://east.example:84430/fhir/Patient/abc", false)]
+    public void Create201_RequiresThePortTheCanonicalFullUrlCarries(string location, bool applied)
+    {
+        ShardRegistry ported = TestShards.Create(TestShards.Shard("east", "k7q2", "https://east.example:8443/fhir"));
+
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, Created(location, ported))
+            .ShouldBe(applied ? DispatchFact.Applied : null);
+    }
+
     [Fact]
     public void Transaction200_IsAppliedWhenEveryFrozenEntryHasItsOwnSuccess()
     {
