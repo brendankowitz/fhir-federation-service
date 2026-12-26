@@ -3,7 +3,7 @@ namespace Ignixa.Federation.Api.Search;
 /// <summary>
 /// Aborts a request once its response has been transmitting for longer than a deadline. The platform timer accepts at most
 /// about 49.7 days per wait, so the timer is rearmed from the remaining monotonic time, as <see cref="Budgets.RequestBudget"/>
-/// does; any configured request timeout is honoured. Thread-safe; disposing stops it.
+/// does; any configured request timeout is honoured. Thread-safe; once <see cref="Dispose"/> returns it never aborts.
 /// </summary>
 internal sealed class TransmissionDeadline : IDisposable
 {
@@ -52,6 +52,8 @@ internal sealed class TransmissionDeadline : IDisposable
         _timer.Dispose();
     }
 
+    // Abort under the gate: once Dispose has returned the context may be reused for another request, so an abort must
+    // either finish before Dispose takes the gate or never happen. Kestrel signals RequestAborted off this thread.
     private void OnTimer()
     {
         lock (_gate)
@@ -67,8 +69,8 @@ internal sealed class TransmissionDeadline : IDisposable
                 _timer.Change(Budgets.RequestBudget.NextSlice(remaining), Timeout.InfiniteTimeSpan);
                 return;
             }
-        }
 
-        _context.Abort();
+            _context.Abort();
+        }
     }
 }

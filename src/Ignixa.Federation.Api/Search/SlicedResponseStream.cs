@@ -4,6 +4,8 @@ namespace Ignixa.Federation.Api.Search;
 /// Passes a response body to the server in slices of at most <see cref="SliceBytes"/>, each awaited, so a slow reader's
 /// backpressure reaches the handler. Kestrel accepts one large write whole, so without this a response is handed over at
 /// once and its handler (and the caller's admission permits) finishes while the bytes are still waiting for the client.
+/// An awaited write completes when the server accepts it, not when the client reads it, so the last bytes (up to
+/// Kestrel's response buffer plus the socket send buffer) can still be in transit after the handler finishes.
 /// </summary>
 internal sealed class SlicedResponseStream(Stream inner) : Stream
 {
@@ -26,9 +28,12 @@ internal sealed class SlicedResponseStream(Stream inner) : Stream
 
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        for (int offset = 0; offset < buffer.Length; offset += SliceBytes)
+        // Advance by the slice actually written, so a buffer near int.MaxValue cannot overflow an offset.
+        while (!buffer.IsEmpty)
         {
-            await inner.WriteAsync(buffer.Slice(offset, Math.Min(SliceBytes, buffer.Length - offset)), cancellationToken).ConfigureAwait(false);
+            ReadOnlyMemory<byte> slice = buffer[..Math.Min(SliceBytes, buffer.Length)];
+            await inner.WriteAsync(slice, cancellationToken).ConfigureAwait(false);
+            buffer = buffer[slice.Length..];
         }
     }
 
