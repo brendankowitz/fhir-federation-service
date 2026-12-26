@@ -10,19 +10,23 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// Each factory binds its input to the dispatch's sealed <see cref="AdmissionBinding"/>, checks the response content
-/// once at construction, and keeps only the verdict, never the identity or <c>Location</c> it checked.
+/// once at construction, and keeps only the verdict and the exact <see cref="DispatchScope"/> it was built for, never
+/// the identity or <c>Location</c> it checked. <see cref="DispatchOutcomeClassifier.Classify"/> ignores a
+/// corroboration built for any other dispatch, so one dispatch's response content can never make another Applied.
 /// </remarks>
 internal sealed class DispatchCorroboration
 {
     private const string HistorySegment = "/_history/";
 
-    private DispatchCorroboration(bool namesReservedIdentity, bool everyFrozenEntryApplied)
+    private DispatchCorroboration(DispatchScope scope, bool namesReservedIdentity, bool everyFrozenEntryApplied)
     {
+        Scope = scope;
         NamesReservedIdentity = namesReservedIdentity;
         EveryFrozenEntryApplied = everyFrozenEntryApplied;
     }
 
     /// <summary>Corroborates a create response with the <c>Location</c> it returned.</summary>
+    /// <param name="scope">The exact dispatch whose response this is; its admission is the binding's.</param>
     /// <param name="binding">The sealed admission binding of the dispatch.</param>
     /// <param name="reserved">The identity reserved for the create; one of the binding's identities.</param>
     /// <param name="registry">
@@ -32,19 +36,21 @@ internal sealed class DispatchCorroboration
     /// <param name="location">The response <c>Location</c>, or null when the response had none.</param>
     /// <returns>The corroboration.</returns>
     /// <exception cref="ArgumentNullException">
-    /// <paramref name="binding"/>, <paramref name="reserved"/> or <paramref name="registry"/> is null.
+    /// <paramref name="scope"/>, <paramref name="binding"/>, <paramref name="reserved"/> or
+    /// <paramref name="registry"/> is null.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="reserved"/> is not one of the binding's identities, or its shard is not in
-    /// <paramref name="registry"/>.
+    /// <paramref name="scope"/> belongs to another admission, <paramref name="reserved"/> is not one of the binding's
+    /// identities, or its shard is not in <paramref name="registry"/>.
     /// </exception>
     internal static DispatchCorroboration Created(
+        DispatchScope scope,
         AdmissionBinding binding,
         QualifiedIdentity reserved,
         ShardRegistry registry,
         string? location)
     {
-        ArgumentNullException.ThrowIfNull(binding);
+        EnsureSameAdmission(scope, binding);
         ArgumentNullException.ThrowIfNull(reserved);
         ArgumentNullException.ThrowIfNull(registry);
         if (!binding.Identities.Contains(reserved))
@@ -52,10 +58,11 @@ internal sealed class DispatchCorroboration
             throw new ArgumentException("The reserved identity is not part of the dispatch's admission binding.", nameof(reserved));
         }
 
-        return new(IsLocationOf(FullUrlOf(reserved, registry), location), everyFrozenEntryApplied: false);
+        return new(scope, IsLocationOf(FullUrlOf(reserved, registry), location), everyFrozenEntryApplied: false);
     }
 
     /// <summary>Corroborates a transaction response with its raw per-entry outcomes.</summary>
+    /// <param name="scope">The exact dispatch whose response this is; its admission is the binding's.</param>
     /// <param name="binding">The sealed admission binding of the dispatch.</param>
     /// <param name="registry">The registry that gives each create entry's expected full URL.</param>
     /// <param name="frozen">
@@ -73,17 +80,18 @@ internal sealed class DispatchCorroboration
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="frozen"/> is empty, repeats an identity, names one outside the binding, or misses one of the
+    /// <paramref name="scope"/> belongs to another admission; <paramref name="frozen"/> is empty, repeats an identity, names one outside the binding, or misses one of the
     /// binding's identities; or a create entry's shard is not in <paramref name="registry"/>.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">A frozen entry's interaction is not create, update or delete.</exception>
     internal static DispatchCorroboration Entries(
+        DispatchScope scope,
         AdmissionBinding binding,
         ShardRegistry registry,
         IReadOnlyList<(DispatchInteraction Interaction, QualifiedIdentity Reserved)> frozen,
         IReadOnlyList<(int? Status, string? Location)> responses)
     {
-        ArgumentNullException.ThrowIfNull(binding);
+        EnsureSameAdmission(scope, binding);
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(frozen);
         ArgumentNullException.ThrowIfNull(responses);
@@ -124,8 +132,11 @@ internal sealed class DispatchCorroboration
             };
         }
 
-        return new(namesReservedIdentity: false, applied);
+        return new(scope, namesReservedIdentity: false, applied);
     }
+
+    /// <summary>Gets the exact dispatch this corroboration was built for.</summary>
+    internal DispatchScope Scope { get; }
 
     /// <summary>
     /// Gets whether the create <c>Location</c> is the reserved resource's exact full URL, <c>{fullUrl}</c> or
@@ -135,6 +146,17 @@ internal sealed class DispatchCorroboration
 
     /// <summary>Gets whether every frozen transaction entry has its own success, in order and with a matching count.</summary>
     internal bool EveryFrozenEntryApplied { get; }
+
+    private static void EnsureSameAdmission(DispatchScope scope, AdmissionBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(binding);
+        if (scope.AdmissionId != binding.AdmissionId)
+        {
+            throw new ArgumentException("The dispatch scope belongs to another admission.", nameof(scope));
+        }
+    }
+
     private static string FullUrlOf(QualifiedIdentity reserved, ShardRegistry registry) =>
         registry.TryGetByAlias(reserved.ShardAlias, out ShardDescriptor? shard)
             ? registry.FullUrl(new ResourceKey(shard.Id, reserved.Type, reserved.Id))

@@ -12,7 +12,11 @@ namespace Ignixa.Federation.Core.UnitTests.Placement;
 /// </summary>
 public sealed class DispatchOutcomeClassifierTests
 {
-    private static readonly DispatchScope Scope = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+    private static readonly Guid AdmissionId = Guid.NewGuid();
+
+    // The dispatch being classified, and another dispatch of the same admission (a later permit and send).
+    private static readonly DispatchScope Scope = new(Guid.NewGuid(), AdmissionId, Guid.NewGuid(), Guid.NewGuid());
+    private static readonly DispatchScope OtherDispatch = new(Scope.ActivationId, AdmissionId, Guid.NewGuid(), Guid.NewGuid());
     private static readonly string Hash = new('e', 64);
 
     [Theory]
@@ -32,7 +36,7 @@ public sealed class DispatchOutcomeClassifierTests
     [InlineData(nameof(DispatchInteraction.Delete), null)]
     public void RejectionOrNoResponseWithoutCertification_IsIndeterminate(string interaction, int? status)
     {
-        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification: null, Corroborating(Parse(interaction))).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), status, certification: null, Corroborating(Parse(interaction))).ShouldBeNull();
     }
 
     public static TheoryData<string, int?> InteractionByStatus()
@@ -64,7 +68,7 @@ public sealed class DispatchOutcomeClassifierTests
             _ => false,
         };
 
-        DispatchOutcomeClassifier.Classify(parsed, status, certification: null, Corroborating(parsed))
+        DispatchOutcomeClassifier.Classify(Scope, parsed, status, certification: null, Corroborating(parsed))
             .ShouldBe(listed ? DispatchFact.Applied : null);
     }
 
@@ -75,7 +79,7 @@ public sealed class DispatchOutcomeClassifierTests
     [InlineData("HTTPS://East.Example/fhir/Patient/abc")]
     public void Create201_IsAppliedOnlyWhenTheLocationIsTheReservedFullUrl(string location)
     {
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created(location))
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, Created(location))
             .ShouldBe(DispatchFact.Applied);
     }
 
@@ -113,7 +117,7 @@ public sealed class DispatchOutcomeClassifierTests
     [InlineData("https://east.example/fhir/Patient/abc/_history/2?x=1")]
     public void Create201_IsIndeterminateForAnyOtherLocation(string? location)
     {
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created(location))
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, Created(location))
             .ShouldBeNull();
     }
 
@@ -123,9 +127,9 @@ public sealed class DispatchOutcomeClassifierTests
         ShardRegistry rooted = TestShards.Create(TestShards.Shard("east", "k7q2", "https://root.example/"));
 
         Created("https://root.example/Patient/abc", rooted).ShouldNotBeNull();
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created("https://root.example/Patient/abc", rooted))
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, Created("https://root.example/Patient/abc", rooted))
             .ShouldBe(DispatchFact.Applied);
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, Created("https://root.example/fhir/Patient/abc", rooted))
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, Created("https://root.example/fhir/Patient/abc", rooted))
             .ShouldBeNull();
     }
 
@@ -183,20 +187,20 @@ public sealed class DispatchOutcomeClassifierTests
     public void Transaction200_MatchesEntryIToFrozenEntryI()
     {
         Transaction200(OkUpdate, OkCreate, OkDelete).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, DispatchCorroboration.Entries(
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null, DispatchCorroboration.Entries(Scope, 
             Binding, Registry, [Frozen[1], Frozen[0], Frozen[2]], [OkCreate, OkUpdate, OkDelete])).ShouldBeNull();
     }
 
     [Fact]
     public void Success_IsIndeterminateWithoutTheMatchingCorroboration()
     {
-        DispatchCorroboration entries = DispatchCorroboration.Entries(Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]);
+        DispatchCorroboration entries = DispatchCorroboration.Entries(Scope, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]);
         DispatchCorroboration created = Created("https://east.example/fhir/Patient/abc");
 
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, null).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 201, null, entries).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, null).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, created).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, null).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, entries).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null, null).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null, created).ShouldBeNull();
     }
 
     [Fact]
@@ -204,31 +208,72 @@ public sealed class DispatchOutcomeClassifierTests
     {
         var stranger = new QualifiedIdentity(Reserved.ShardAlias, Reserved.Type, ResourceId.Parse("zz9stranger"));
 
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(null!, Reserved, Registry, "Patient/abc"));
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(Binding, null!, Registry, "Patient/abc"));
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(Binding, Reserved, null!, "Patient/abc"));
-        Should.Throw<ArgumentException>(() => DispatchCorroboration.Created(Binding, stranger, Registry, "Patient/abc"))
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(Scope, null!, Reserved, Registry, "Patient/abc"));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(Scope, Binding, null!, Registry, "Patient/abc"));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(Scope, Binding, Reserved, null!, "Patient/abc"));
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Created(Scope, Binding, stranger, Registry, "Patient/abc"))
             .Message.ShouldNotContain("zz9stranger");
-        Should.Throw<ArgumentException>(() => DispatchCorroboration.Created(Binding, Reserved, TestShards.Create(TestShards.West()), "Patient/abc"))
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Created(Scope, Binding, Reserved, TestShards.Create(TestShards.West()), "Patient/abc"))
             .Message.ShouldNotContain("abc");
 
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(null!, Registry, Frozen, [OkCreate]));
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(Binding, null!, Frozen, [OkCreate]));
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(Binding, Registry, null!, [OkCreate]));
-        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(Binding, Registry, Frozen, null!));
-        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Binding, Registry, [], []));
-        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Binding, TestShards.Create(TestShards.West()), Frozen, [(500, null), (500, null), (500, null)]))
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(Scope, null!, Registry, Frozen, [OkCreate]));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(Scope, Binding, null!, Frozen, [OkCreate]));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry, null!, [OkCreate]));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry, Frozen, null!));
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry, [], []));
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Scope, Binding, TestShards.Create(TestShards.West()), Frozen, [(500, null), (500, null), (500, null)]))
             .Message.ShouldNotContain("abc");
-        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Binding, Registry, [Frozen[0], Frozen[1]], [OkCreate, OkUpdate]));
-        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Binding, Registry, [Frozen[0], Frozen[1], Frozen[1]], [OkCreate, OkUpdate, OkUpdate]));
-        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Binding, Registry,
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry, [Frozen[0], Frozen[1]], [OkCreate, OkUpdate]));
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry, [Frozen[0], Frozen[1], Frozen[1]], [OkCreate, OkUpdate, OkUpdate]));
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry,
             [Frozen[0], Frozen[1], (DispatchInteraction.Delete, stranger)], [OkCreate, OkUpdate, OkDelete]))
             .Message.ShouldNotContain("zz9stranger");
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchCorroboration.Entries(Binding, Registry,
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry,
             [Frozen[0], Frozen[1], (DispatchInteraction.Transaction, Frozen[2].Reserved)], [OkCreate, OkUpdate, OkDelete]));
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchCorroboration.Entries(Binding, Registry,
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchCorroboration.Entries(Scope, Binding, Registry,
             [Frozen[0], Frozen[1], ((DispatchInteraction)0, Frozen[2].Reserved)], [OkCreate, OkUpdate, OkDelete]));
     }
+
+    [Fact]
+    public void Corroboration_RefusesAScopeFromAnotherAdmission()
+    {
+        var foreign = new DispatchScope(Scope.ActivationId, Guid.NewGuid(), Scope.PermitId, Scope.DispatchId);
+
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Created(null!, Binding, Reserved, Registry, OkCreate.Location));
+        Should.Throw<ArgumentNullException>(() => DispatchCorroboration.Entries(null!, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]));
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Created(foreign, Binding, Reserved, Registry, OkCreate.Location))
+            .Message.ShouldNotContain("abc");
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(foreign, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]))
+            .Message.ShouldNotContain("abc");
+    }
+
+    [Fact]
+    public void CreateCorroboration_ForAnotherDispatch_IsIndeterminate()
+    {
+        DispatchCorroboration forOther = DispatchCorroboration.Created(OtherDispatch, Binding, Reserved, Registry, OkCreate.Location);
+
+        DispatchOutcomeClassifier.Classify(OtherDispatch, DispatchInteraction.Create, 201, null, forOther).ShouldBe(DispatchFact.Applied);
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null, forOther).ShouldBeNull();
+    }
+
+    [Fact]
+    public void TransactionCorroboration_ForAnotherDispatch_IsIndeterminate()
+    {
+        DispatchCorroboration forOther = DispatchCorroboration.Entries(OtherDispatch, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]);
+
+        DispatchOutcomeClassifier.Classify(OtherDispatch, DispatchInteraction.Transaction, 200, null, forOther).ShouldBe(DispatchFact.Applied);
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null, forOther).ShouldBeNull();
+    }
+
+    [Fact]
+    public void CertificationForAnotherDispatch_IsIndeterminate()
+    {
+        var forOther = new WholeDispatchCertification(OtherDispatch, WholeDispatchBasis.AtMostOnceRejection, Hash);
+
+        DispatchOutcomeClassifier.Classify(OtherDispatch, DispatchInteraction.Update, 412, forOther, null).ShouldBe(DispatchFact.DefinitelyNotApplied);
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Update, 412, forOther, null).ShouldBeNull();
+    }
+
     [Theory]
     [InlineData(nameof(DispatchInteraction.Create), 409)]
     [InlineData(nameof(DispatchInteraction.Create), 412)]
@@ -240,10 +285,10 @@ public sealed class DispatchOutcomeClassifierTests
     {
         WholeDispatchCertification certification = Certified(WholeDispatchBasis.AtMostOnceRejection);
 
-        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Parse(interaction), 500, certification, Corroborating(Parse(interaction))).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(Parse(interaction), null, certification, Corroborating(Parse(interaction))).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(Parse(interaction), 200, certification, Corroborating(Parse(interaction))).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
+        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), 500, certification, Corroborating(Parse(interaction))).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), null, certification, Corroborating(Parse(interaction))).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), 200, certification, Corroborating(Parse(interaction))).ShouldBeNull();
     }
 
     [Theory]
@@ -255,8 +300,8 @@ public sealed class DispatchOutcomeClassifierTests
     {
         WholeDispatchCertification certification = Certified(WholeDispatchBasis.IndependentNoEffect);
 
-        DispatchOutcomeClassifier.Classify(Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Parse(interaction), 201, certification, Corroborating(Parse(interaction))).ShouldBeNull();
+        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
+        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), 201, certification, Corroborating(Parse(interaction))).ShouldBeNull();
     }
 
     [Fact]
@@ -268,9 +313,10 @@ public sealed class DispatchOutcomeClassifierTests
     [Fact]
     public void Classify_RefusesUndefinedInputs()
     {
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify((DispatchInteraction)0, 200, null, null));
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 99, null, null));
-        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(DispatchInteraction.Create, 600, null, null));
+        Should.Throw<ArgumentNullException>(() => DispatchOutcomeClassifier.Classify(null!, DispatchInteraction.Create, 201, null, null));
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(Scope, (DispatchInteraction)0, 200, null, null));
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 99, null, null));
+        Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 600, null, null));
     }
 
     [Fact]
@@ -308,7 +354,7 @@ public sealed class DispatchOutcomeClassifierTests
         [(DispatchInteraction.Create, Reserved), (DispatchInteraction.Update, Patient("upd1")), (DispatchInteraction.Delete, Patient("del1"))];
 
     private static readonly AdmissionBinding Binding = new(
-        new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Reserved.ShardAlias, 1, 1), [.. Frozen.Select(entry => entry.Reserved)]);
+        new string('a', 64), AdmissionId, new string('b', 64), new Target(Reserved.ShardAlias, 1, 1), [.. Frozen.Select(entry => entry.Reserved)]);
 
     private static readonly (int? Status, string? Location) OkCreate = (201, "https://east.example/fhir/Patient/abc/_history/1");
     private static readonly (int? Status, string? Location) OkUpdate = (200, null);
@@ -322,12 +368,12 @@ public sealed class DispatchOutcomeClassifierTests
     private static DispatchCorroboration? Corroborating(DispatchInteraction interaction) => interaction switch
     {
         DispatchInteraction.Create => Created("https://east.example/fhir/Patient/abc/_history/1"),
-        DispatchInteraction.Transaction => DispatchCorroboration.Entries(Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]),
+        DispatchInteraction.Transaction => DispatchCorroboration.Entries(Scope, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]),
         _ => null,
     };
 
     private static DispatchCorroboration Created(string? location, ShardRegistry? registry = null) =>
-        DispatchCorroboration.Created(Binding, Reserved, registry ?? Registry, location);
+        DispatchCorroboration.Created(Scope, Binding, Reserved, registry ?? Registry, location);
 
     private static (int? Status, string? Location)[] Replace(int entry, (int? Status, string? Location) response)
     {
@@ -337,7 +383,7 @@ public sealed class DispatchOutcomeClassifierTests
     }
 
     private static DispatchFact? Transaction200(params (int? Status, string? Location)[] responses) =>
-        DispatchOutcomeClassifier.Classify(DispatchInteraction.Transaction, 200, null, DispatchCorroboration.Entries(Binding, Registry, Frozen, responses));
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null, DispatchCorroboration.Entries(Scope, Binding, Registry, Frozen, responses));
 
     private static WholeDispatchCertification Certified(WholeDispatchBasis basis) => new(Scope, basis, Hash);
 }

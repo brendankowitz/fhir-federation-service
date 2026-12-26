@@ -37,8 +37,9 @@ internal enum DispatchInteraction
 /// whose response entries match the frozen entries one to one, in order, each with its own success: create
 /// <c>201</c> at its reserved full URL, update <c>200</c>, delete <c>200</c> or <c>204</c>
 /// (<see cref="DispatchCorroboration.Entries"/>). Both corroborations are bound to the dispatch's
-/// <see cref="AdmissionBinding"/> identities. Every other status,
-/// interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>,
+/// <see cref="AdmissionBinding"/> identities and to the exact <see cref="DispatchScope"/> they were built for; a
+/// corroboration or certification for any other scope is ignored, leaving the response indeterminate.
+/// Every other status, interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>,
 /// transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>. The <c>Location</c>
 /// check compares scheme and authority case-insensitively and the path ordinally, and fails closed on a relative or
 /// prefixed reference, a foreign base, a query, a fragment, a trailing slash, an empty version or a <c>_history</c>
@@ -55,6 +56,10 @@ internal enum DispatchInteraction
 internal static class DispatchOutcomeClassifier
 {
     /// <summary>Classifies one response; <paramref name="status"/> is null when no response arrived.</summary>
+    /// <param name="scope">
+    /// The exact dispatch being classified. A certification or corroboration built for any other scope is ignored, so
+    /// the response is indeterminate rather than Applied or DefinitelyNotApplied.
+    /// </param>
     /// <param name="interaction">The interaction that was dispatched.</param>
     /// <param name="status">The HTTP status, or null when no response arrived.</param>
     /// <param name="certification">The whole-dispatch certification for the exact scope, if any.</param>
@@ -62,13 +67,16 @@ internal static class DispatchOutcomeClassifier
     /// The response content a create or transaction success needs; ignored for update and delete.
     /// </param>
     /// <returns>The fact, or null when the response is indeterminate.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The interaction is undefined or the status is not an HTTP status.</exception>
     internal static DispatchFact? Classify(
+        DispatchScope scope,
         DispatchInteraction interaction,
         int? status,
         WholeDispatchCertification? certification,
         DispatchCorroboration? corroboration)
     {
+        ArgumentNullException.ThrowIfNull(scope);
         if (!Enum.IsDefined(interaction))
         {
             throw new ArgumentOutOfRangeException(nameof(interaction));
@@ -77,6 +85,17 @@ internal static class DispatchOutcomeClassifier
         if (status is < 100 or > 599)
         {
             throw new ArgumentOutOfRangeException(nameof(status));
+        }
+
+        // Evidence for another dispatch never speaks for this one.
+        if (corroboration is not null && corroboration.Scope != scope)
+        {
+            corroboration = null;
+        }
+
+        if (certification is not null && certification.Scope != scope)
+        {
+            return null;
         }
 
         if (certification is null)
