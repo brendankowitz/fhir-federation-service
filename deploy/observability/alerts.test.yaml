@@ -1,0 +1,462 @@
+# promtool unit tests for alerts.yaml: `promtool test rules deploy/observability/alerts.test.yaml`.
+#
+# Every series carries the labels Prometheus's OTLP receiver gives the exported metrics: job (service.name), instance
+# (service.instance.id) and otel_scope_name, plus the instrument's own attributes.
+rule_files:
+  - alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. Breaker: a shard that keeps failing while traffic arrives pages, even when scrapes land on half-open; a shard that
+  # tripped once and then went idle (its state stays non-zero indefinitely) does not.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east"}'
+        values: '1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",to="open"}'
+        values: '0+1x15'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west"}'
+        values: '1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationShardBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: east
+            exp_annotations:
+              summary: "Shard east keeps failing; its circuit breaker keeps re-opening."
+
+  # 1b. Breaker across replicas: one blip trips each of five replicas' breakers once (five opens in total) and one idle
+  # replica stays half-open; no single breaker re-opened, so nothing fires. A replica whose own breaker keeps re-opening
+  # does fire, whatever the others do.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",shard="east"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",shard="east",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r3",shard="east"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r3",shard="east",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r4",shard="east"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r4",shard="east",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r5",shard="east"}'
+        values: '1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r5",shard="east",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west"}'
+        values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",shard="west"}'
+        values: '1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",shard="west",to="open"}'
+        values: '0+1x15'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FederationShardBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: west
+            exp_annotations:
+              summary: "Shard west keeps failing; its circuit breaker keeps re-opening."
+
+  # 2. Shard error ratio, over calls that reached the shard: server errors above 5% with traffic fire; client errors a
+  # caller can provoke do not count; a shard below the 100-call guard does not fire however bad its ratio; calls refused
+  # before any send (open circuit, credential) are in their own counter and move nothing here, nor do cancellations.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",stage="search",outcome="ok"}'
+        values: '0+30x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",stage="search",outcome="server_error"}'
+        values: '0+5x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="ok"}'
+        values: '0+10x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="client_error"}'
+        values: '0+30x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="server_error"}'
+        values: '0+1x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="north",stage="search",outcome="ok"}'
+        values: '0+1x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="north",stage="search",outcome="server_error"}'
+        values: '0+1x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="south",stage="search",outcome="ok"}'
+        values: '0+10x20'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="south",stage="search",outcome="cancelled"}'
+        values: '0+100x20'
+      - series: 'federation_shard_calls_unsent_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="south",stage="search",reason="circuit_open"}'
+        values: '0+100x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationShardErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              shard: east
+            exp_annotations:
+              summary: "More than 5% of calls to shard east are failing."
+
+  # 3. Credential failures, on the wire (auth_failure) or before any send (credential_unavailable): new failures within the
+  # window fire; an old, flat count does not.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",stage="search",outcome="auth_failure"}'
+        values: '0 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5'
+      - series: 'federation_shard_calls_unsent_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",reason="credential_unavailable"}'
+        values: '0+1x30'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="north",stage="read",outcome="auth_failure"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FederationShardAuthFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: north
+            exp_annotations:
+              summary: "The federation credential for shard north is refused or unavailable."
+          - exp_labels:
+              severity: page
+              shard: west
+            exp_annotations:
+              summary: "The federation credential for shard west is refused or unavailable."
+
+  # 4. Paging: a client sending junk continuation tokens, or disconnecting mid-page, does not fire; continuations that go
+  # 410 do.
+  - interval: 1m
+    input_series:
+      - series: 'federation_continuations_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",store="inline",outcome="redeemed"}'
+        values: '0+40x30'
+      - series: 'federation_continuations_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",store="inline",outcome="invalid"}'
+        values: '0+500x30'
+      - series: 'federation_continuations_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",store="cache",outcome="cancelled"}'
+        values: '0+500x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FederationPagingFailures
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'federation_continuations_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",store="inline",outcome="redeemed"}'
+        values: '0+40x30'
+      - series: 'federation_continuations_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",store="cache",outcome="gone"}'
+        values: '0+5x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FederationPagingFailures
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "More than 2% of continuation pages are failing."
+
+  # 5. No ready replicas, by the overall gauge. A dead replica pushes nothing more and gets no staleness marker, so its
+  # last value stands until the 5m lookback passes its last sample: a fleet that died after 1m is still seen as ready at
+  # 4m, and pages by 8m. One degraded replica is ready.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '2 2'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '2 2'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "No federation replica is ready."
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '0+0x15'
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2"}'
+        values: '1+0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '0+0x15'
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2"}'
+        values: '0+0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "No federation replica is ready."
+
+  # 6. Per check: an unhealthy check pages nothing on its own but tickets after 5m; a degraded one after 15m; the stock
+  # Redis check down pages as the continuation store.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",check="search-capabilities"}'
+        values: '0+0x20'
+      - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",check="search-capabilities"}'
+        values: '2+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationReplicaNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              instance: r1
+              check: search-capabilities
+            exp_annotations:
+              summary: "Replica r1 is not ready: check search-capabilities is unhealthy."
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",check="write-ledger"}'
+        values: '1+0x20'
+      - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",check="write-ledger"}'
+        values: '1 1 1 1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: FederationReplicaDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              instance: r1
+              check: write-ledger
+            exp_annotations:
+              summary: "Replica r1 is degraded: check write-ledger."
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",check="continuation-redis"}'
+        values: '0+0x20'
+      - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",check="continuation-redis"}'
+        values: '2+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationContinuationStoreDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              instance: r1
+            exp_annotations:
+              summary: "Replica r1 cannot reach the continuation store."
+
+  # 7. Callers throttled: sustained per-principal refusals above one a second fire; replica-capacity refusals do not
+  # count here, and a lower rate does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'federation_caller_rejections_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",reason="principal_rate"}'
+        values: '0+90x30'
+      - series: 'federation_caller_rejections_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",reason="principal_concurrency"}'
+        values: '0+30x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FederationCallersThrottled
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "Callers are being throttled by their per-principal limits."
+  - interval: 1m
+    input_series:
+      - series: 'federation_caller_rejections_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",reason="principal_rate"}'
+        values: '0+30x30'
+      - series: 'federation_caller_rejections_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",reason="process_concurrency"}'
+        values: '0+600x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FederationCallersThrottled
+        exp_alerts: []
+
+  # 8. Replica saturated: process-concurrency or principal-capacity refusals on one replica fire for that replica only;
+  # per-principal refusals do not.
+  - interval: 1m
+    input_series:
+      - series: 'federation_caller_rejections_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a",reason="process_concurrency"}'
+        values: '0+30x20'
+      - series: 'federation_caller_rejections_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a",reason="principal_capacity"}'
+        values: '0+30x20'
+      - series: 'federation_caller_rejections_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b",reason="principal_rate"}'
+        values: '0+600x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationReplicaSaturated
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              instance: a
+            exp_annotations:
+              summary: "Replica a is refusing requests at capacity."
+
+  # 9. Request 5xx: request deadlines (504) and shard failures (502) above 5% fire; requests the client ended or was too
+  # slow to take count on neither side; a quiet service below the 100-request guard does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="completed"}'
+        values: '0+100x20'
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="504",issue="timeout",cause="request_deadline"}'
+        values: '0+6x20'
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="read",status="502",issue="exception",cause="completed"}'
+        values: '0+4x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "More than 5% of searches and reads are failing with 5xx."
+  - interval: 1m
+    input_series:
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="completed"}'
+        values: '0+100x20'
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="499",issue="none",cause="client_closed"}'
+        values: '0+80x20'
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="transmission_deadline"}'
+        values: '0+80x20'
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="502",issue="exception",cause="completed"}'
+        values: '0+2x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationErrorRatio
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="completed"}'
+        values: '0+3x20'
+      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="502",issue="exception",cause="completed"}'
+        values: '0+3x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationErrorRatio
+        exp_alerts: []
+
+  # 10. Search latency: a p95 above 300 ms on completed searches fires; slow requests the client abandoned do not count,
+  # and a fast service does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.05"}'
+        values: '0+0x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.1"}'
+        values: '0+10x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.25"}'
+        values: '0+10x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.5"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="+Inf"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_count{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed"}'
+        values: '0+20x40'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: FederationSearchLatencyP95
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "Search p95 latency is above 300 ms."
+  - interval: 1m
+    input_series:
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.05"}'
+        values: '0+0x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.1"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.25"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="0.5"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed",le="+Inf"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_count{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="completed"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="client_closed",le="0.05"}'
+        values: '0+0x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="client_closed",le="0.1"}'
+        values: '0+0x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="client_closed",le="0.25"}'
+        values: '0+0x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="client_closed",le="0.5"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_bucket{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="client_closed",le="+Inf"}'
+        values: '0+20x40'
+      - series: 'federation_request_duration_seconds_count{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",cause="client_closed"}'
+        values: '0+20x40'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: FederationSearchLatencyP95
+        exp_alerts: []
+
+  # 11. A deadline callback fault tickets at once; a flat count does not.
+  - interval: 1m
+    input_series:
+      - series: 'federation_request_deadline_callback_faults_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '0 0 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationDeadlineCallbackFaults
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              instance: r1
+              job: ignixa-federation
+              otel_scope_name: Ignixa.Federation
+            exp_annotations:
+              summary: "A request deadline callback threw; inspect cancellation handling."
+  - interval: 1m
+    input_series:
+      - series: 'federation_request_deadline_callback_faults_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '1+0x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: FederationDeadlineCallbackFaults
+        exp_alerts: []
+
+  # 12. First bursts: every shard's alerted series start at zero, so a burst that arrives in the first export after
+  # startup (zero, then 3 at once) is counted by increase(); it would be missed if the series' first sample were already 3.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east"}'
+        values: '0 1 1 1 1 1 1 1 1 1'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",to="open"}'
+        values: '0 3 3 3 3 3 3 3 3 3'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationShardBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: east
+            exp_annotations:
+              summary: "Shard east keeps failing; its circuit breaker keeps re-opening."
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_unsent_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",reason="credential_unavailable"}'
+        values: '0 3 3 3 3 3 3 3 3 3'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="auth_failure"}'
+        values: '0+0x9'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationShardAuthFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: west
+            exp_annotations:
+              summary: "The federation credential for shard west is refused or unavailable."

@@ -372,6 +372,8 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         using Activity? activity = ShardActivity.StartBackendCall(_shard.Alias.Value, MetadataStage);
+        var attempts = new WireAttempts(_shard.Alias.Value, MetadataStage);
+        Exception? failure = null;
         try
         {
             // The reader runs inside the exchange, so it is under the same deadline and caller cancellation.
@@ -383,12 +385,23 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                 ReadCapabilities,
                 context: default,
                 witness: null,
+                attempts,
                 cancellationToken).ConfigureAwait(false);
         }
         catch (ShardCallException e)
         {
+            failure = e;
             activity?.SetStatus(ActivityStatusCode.Error, e.Failure.ToString());
             throw;
+        }
+        catch (Exception e)
+        {
+            failure = e;
+            throw;
+        }
+        finally
+        {
+            attempts.Finish(failure);
         }
     }
 
@@ -456,6 +469,8 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         using Activity? activity = ShardActivity.StartBackendCall(_shard.Alias.Value, ReadStage);
+        var attempts = new WireAttempts(_shard.Alias.Value, ReadStage);
+        Exception? failure = null;
         try
         {
             var location = new Uri($"{_shard.CanonicalBaseUrl}/{key.Type.Value}/{key.Id.Value}", in Verbatim);
@@ -469,12 +484,23 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                 body => ReadResource(body, location, key),
                 context,
                 witness: null,
+                attempts,
                 cancellationToken).ConfigureAwait(false);
         }
         catch (ShardCallException e)
         {
+            failure = e;
             activity?.SetStatus(ActivityStatusCode.Error, e.Failure.ToString());
             throw;
+        }
+        catch (Exception e)
+        {
+            failure = e;
+            throw;
+        }
+        finally
+        {
+            attempts.Finish(failure);
         }
     }
 
@@ -727,6 +753,8 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
 
         using Activity? activity = ShardActivity.StartBackendCall(_shard.Alias.Value, Stage);
+        var attempts = new WireAttempts(_shard.Alias.Value, Stage);
+        Exception? failure = null;
         try
         {
             // The page is read and checked inside the exchange, so validation is under the same deadline and caller cancellation.
@@ -738,12 +766,23 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                 body => interpret(Searchset.Read(body, _shard, type)),
                 context,
                 witness,
+                attempts,
                 cancellationToken).ConfigureAwait(false);
         }
         catch (ShardCallException e)
         {
+            failure = e;
             activity?.SetStatus(ActivityStatusCode.Error, e.Failure.ToString());
             throw;
+        }
+        catch (Exception e)
+        {
+            failure = e;
+            throw;
+        }
+        finally
+        {
+            attempts.Finish(failure);
         }
     }
 
@@ -768,6 +807,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         Func<ReadOnlyMemory<byte>, T> interpret,
         ShardRequestContext context,
         WireWitness? witness,
+        WireAttempts attempts,
         CancellationToken cancellationToken)
     {
         long started = _deadlineClock.GetTimestamp();
@@ -817,12 +857,22 @@ public sealed class HttpShardClient : IShardClient, IDisposable
                 deadline.Token.ThrowIfCancellationRequested();
                 try
                 {
-                    return await SendAsync(message, operation, interpret, callMeter, deadline, witness, cancellationToken).ConfigureAwait(false);
+                    T answered = await SendAsync(message, operation, interpret, callMeter, deadline, witness, attempts, cancellationToken).ConfigureAwait(false);
+                    attempts.Attempted(null);
+                    return answered;
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
                     // From the send onward the deadline is the backend's slowness, which the breaker counts.
-                    throw Failure(ShardCallFailure.Timeout, "The call did not complete within its deadline.", fault: ShardFault.TimedOut);
+                    ShardCallException timeout = Failure(ShardCallFailure.Timeout, "The call did not complete within its deadline.", fault: ShardFault.TimedOut);
+                    attempts.Attempted(timeout);
+                    throw timeout;
+                }
+                catch (Exception e)
+                {
+                    // Recorded only if this attempt was sent; a refusal before the send (the meter's) is the call's.
+                    attempts.Attempted(e);
+                    throw;
                 }
             }
 
@@ -938,6 +988,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         IShardTransferMeter? meter,
         CancellationTokenSource deadline,
         WireWitness? witness,
+        WireAttempts attempts,
         CancellationToken cancellationToken)
     {
         try
@@ -950,6 +1001,7 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
 
         witness?.Sending();
+        attempts.Sending();
         HttpResponseMessage response = await OnWireAsync(
             () => new ValueTask<HttpResponseMessage>(_invoker.SendAsync(message, deadline.Token)), deadline, cancellationToken)
             .ConfigureAwait(false);

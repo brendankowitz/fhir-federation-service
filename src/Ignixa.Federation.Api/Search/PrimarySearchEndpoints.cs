@@ -1,3 +1,4 @@
+using Ignixa.Federation.Api.Diagnostics;
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Api.Reads;
@@ -133,17 +134,21 @@ internal static class PrimarySearchEndpoints
     {
         PrimarySearchState? state = app.Services.GetService<SearchHostSettings>() is null ? null : app.Services.GetRequiredService<PrimarySearchState>();
         string route = "/{type:" + ResourceTypeRouteConstraint.Name + "}";
-        app.MapGet(route, (HttpContext http, string type) => Serve(state, http, type, post: false)).WithMetadata(SearchEndpoint.Marker);
-        app.MapPost(route + "/_search", (HttpContext http, string type) => Serve(state, http, type, post: true)).WithMetadata(SearchEndpoint.Marker);
+        app.MapGet(route, (HttpContext http, string type) => Serve(state, http, type, post: false))
+            .WithMetadata(SearchEndpoint.Marker, new FederationRoute("search"));
+        app.MapPost(route + "/_search", (HttpContext http, string type) => Serve(state, http, type, post: true))
+            .WithMetadata(SearchEndpoint.Marker, new FederationRoute("search"));
 
         // The proxied read is an owner-qualified read. It shares the search budget and signing check through the marker.
         // The unqualified form is ambiguous across owners: it carries no marker, needs no authentication, and never looks anything up.
         app.MapGet(
             "/shards/{alias}/{type:" + ResourceTypeRouteConstraint.Name + "}/{id}",
-            (HttpContext http, string alias, string type, string id) => ServeRead(state, http, alias, type, id)).WithMetadata(SearchEndpoint.Marker);
+            (HttpContext http, string alias, string type, string id) => ServeRead(state, http, alias, type, id))
+            .WithMetadata(SearchEndpoint.Marker, new FederationRoute("read"));
         app.MapGet(
             "/{type:" + ResourceTypeRouteConstraint.Name + "}/{id:" + ResourceIdRouteConstraint.Name + "}",
-            () => ProxiedReads.Ambiguous(state?.Current?.Search.Reads.Enabled == true));
+            () => ProxiedReads.Ambiguous(state?.Current?.Search.Reads.Enabled == true))
+            .WithMetadata(new FederationRoute("unqualified_read"));
 
         // Writes are owner-qualified only, and exist only when enabled; disabled, the pre-routing refusal answers 405 as in v1.
         // The marker gives them the search budget, the signing check and the 503 of a host without a view.
@@ -151,11 +156,11 @@ internal static class PrimarySearchEndpoints
         {
             app.MapPost(
                 "/shards/{alias}/{type:" + ResourceTypeRouteConstraint.Name + "}",
-                (HttpContext http, string alias, string type) => ServeWrite(http, alias, type, id: null)).WithMetadata(SearchEndpoint.Marker);
+                (HttpContext http, string alias, string type) => ServeWrite(http, alias, type, id: null)).WithMetadata(SearchEndpoint.Marker, new FederationRoute("write"));
             app.MapMethods(
                 "/shards/{alias}/{type:" + ResourceTypeRouteConstraint.Name + "}/{id}",
                 [HttpMethods.Put, HttpMethods.Delete],
-                (HttpContext http, string alias, string type, string id) => ServeWrite(http, alias, type, id)).WithMetadata(SearchEndpoint.Marker);
+                (HttpContext http, string alias, string type, string id) => ServeWrite(http, alias, type, id)).WithMetadata(SearchEndpoint.Marker, new FederationRoute("write"));
         }
 
         return app;
@@ -218,6 +223,13 @@ internal static class PrimarySearchEndpoints
         finally
         {
             http.Features.Set(server);
+            FederationMetrics.RecordShardCalls(http, budget.BackendCalls);
+
+            // The deadline is the cause only if it stopped the answer: a timeout sent, or no answer at all.
+            if (budget.DeadlineReached && (!http.Response.HasStarted || http.Response.StatusCode == StatusCodes.Status504GatewayTimeout))
+            {
+                FederationMetrics.SetRequestDeadline(http);
+            }
         }
     }
 

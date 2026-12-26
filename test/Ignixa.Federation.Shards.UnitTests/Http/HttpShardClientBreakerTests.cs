@@ -1,5 +1,7 @@
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Credentials;
+using Ignixa.Federation.Shards.Diagnostics;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Polly.CircuitBreaker;
@@ -556,6 +558,107 @@ public sealed class HttpShardClientBreakerTests
         await using var current = ShardHarness.Start(id: "east");
 
         Should.Throw<ArgumentException>(() => new HttpShardClient(current.Shard, current.Credentials, TimeSpan.FromSeconds(1), 1024, SyntheticLimits.Generous, null, earlier.Resilience));
+    }
+
+    // The breaker gauge: open while the break runs, half-open once it has elapsed (the circuit leaves open only when an attempt
+    // arrives, so an idle shard reports 2, never 1, after its break), and closed after a probe the shard answers.
+    [Fact]
+    public async Task TheBreakerGauge_ReadsOpen_ThenHalfOpenAfterTheBreak_ThenClosedAfterAnAnsweredProbe()
+    {
+        var clock = new ManualTimeProvider();
+        await using var shard = ShardHarness.Start(clock: clock);
+        shard.Resilience.Observe().State.ShouldBe(0);
+        await TripAsync(shard);
+
+        shard.Resilience.Observe().ShouldBe((ShardHarness.ShardAlias, 1));
+        clock.Advance(PastTheBreak);
+        shard.Resilience.Observe().State.ShouldBe(2);
+
+        shard.Server.Respond(ScriptedResponse.Json(shard.SarahPage()));
+        await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        shard.Resilience.Observe().State.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData(429, "throttled")]
+    [InlineData(408, "server_error")]
+    [InlineData(503, "server_error")]
+    [InlineData(400, "client_error")]
+    [InlineData(204, "malformed")]
+    public async Task AnUnexpectedStatus_IsClassifiedForTheCallMetric(int status, string outcome)
+    {
+        await using var shard = ShardHarness.Start();
+        shard.Server.Respond(ScriptedResponse.Status(status, SecretBody));
+
+        ShardCallException failure = await Should.ThrowAsync<ShardCallException>(() => shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct));
+
+        Ignixa.Federation.Shards.Diagnostics.ShardMetrics.Outcome(failure).ShouldBe(outcome);
+    }
+
+    // Only calls that reached the shard count toward its error ratio and latency; a call refused before anything was sent
+    // (an open circuit, a credential that could not be acquired) counts only as unsent, by reason.
+    [Fact]
+    public async Task OnlyCallsThatReachedTheShard_CountAsCalls_AndCarryALatency()
+    {
+        using var metrics = new FlowMetrics();
+        await using var shard = ShardHarness.Start();
+
+        shard.Server.Respond(ScriptedResponse.Status(503, SecretBody));
+        await Should.ThrowAsync<ShardCallException>(() => metrics.Observe(() => shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct)));
+        shard.Credentials.Acquire = _ => ValueTask.FromException<string>(new ShardCredentialException(ShardCredentialFailure.TokenUnavailable));
+        await Should.ThrowAsync<ShardCredentialException>(() => metrics.Observe(() => shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct)));
+        shard.Credentials.Acquire = _ => ValueTask.FromResult(SyntheticCredentials.Token);
+
+        // Unobserved: fail until the circuit opens, however many samples that takes.
+        for (int i = 0; i < 2 * ShardResilience.MinimumThroughput; i++)
+        {
+            shard.Server.Respond(ScriptedResponse.Status(503, SecretBody));
+            if ((await Should.ThrowAsync<ShardCallException>(() => shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct))).Failure == ShardCallFailure.CircuitOpen)
+            {
+                break;
+            }
+        }
+
+        await metrics.Observe(() => AssertCircuitOpenAsync(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct)));
+
+        metrics.Count(ShardMetrics.CallsName).ShouldBe(1);
+        metrics.Count(ShardMetrics.CallsName, ("outcome", "server_error")).ShouldBe(1);
+        metrics.Count(ShardMetrics.CallDurationName, ("result", "failed")).ShouldBe(1);
+        metrics.Count(ShardMetrics.UnsentCallsName, ("reason", "credential_unavailable")).ShouldBe(1);
+        metrics.Count(ShardMetrics.UnsentCallsName, ("reason", "circuit_open")).ShouldBe(1);
+        metrics.Count(ShardMetrics.CallDurationName).ShouldBe(1);
+    }
+
+    // Each attempt sent counts once at the send boundary: a GET retried after a 503 counts the 503 and the answer.
+    [Fact]
+    public async Task ARetriedGet_CountsEveryAttemptItSent()
+    {
+        using var metrics = new FlowMetrics();
+        await using var shard = ShardHarness.Start();
+        shard.Server.Respond(ScriptedResponse.Status(503, SecretBody), ScriptedResponse.Json(shard.SarahPage()));
+
+        await metrics.Observe(() => shard.Client.SearchAsync(shard.SarahRequest(), Ct));
+
+        shard.Server.Requests.Count.ShouldBe(2);
+        metrics.Count(ShardMetrics.CallsName, ("outcome", "server_error")).ShouldBe(1);
+        metrics.Count(ShardMetrics.CallsName, ("outcome", "ok")).ShouldBe(1);
+        metrics.Count(ShardMetrics.CallDurationName).ShouldBe(2);
+        metrics.Count(ShardMetrics.UnsentCallsName).ShouldBe(0);
+    }
+
+    // The series the alerts count with increase() exist at zero as soon as a shard's breaker does, so a first burst of
+    // opens or credential failures is counted rather than becoming the series' first sample.
+    [Fact]
+    public async Task AShardsAlertedSeries_StartAtZero()
+    {
+        using var metrics = new FlowMetrics();
+        ShardHarness shard = await metrics.Observe(() => Task.FromResult(ShardHarness.Start()));
+        await using (shard)
+        {
+            metrics.Count(ShardMetrics.BreakerTransitionsName, ("shard", ShardHarness.ShardAlias), ("to", "open")).ShouldBe(1);
+            metrics.Count(ShardMetrics.CallsName, ("shard", ShardHarness.ShardAlias), ("outcome", "auth_failure")).ShouldBe(3);
+            metrics.Count(ShardMetrics.UnsentCallsName, ("shard", ShardHarness.ShardAlias), ("reason", "credential_unavailable")).ShouldBe(3);
+        }
     }
 
     private static async Task TripAsync(ShardHarness shard, int failures = ShardResilience.MinimumThroughput)

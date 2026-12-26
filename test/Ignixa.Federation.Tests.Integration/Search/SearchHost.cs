@@ -23,6 +23,8 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// </summary>
 internal sealed class SearchHost : IDisposable
 {
+    private int _connections;
+
     private readonly WebApplicationFactory<Program> _root;
     private readonly WebApplicationFactory<Program> _factory;
     private readonly IsolatedKeyRing? _ownedRing;
@@ -70,6 +72,13 @@ internal sealed class SearchHost : IDisposable
                         services.AddSingleton<IShardClientFactory>(setup.Shards);
                     }
 
+                    if (setup.Http2Only)
+                    {
+                        // Cleartext HTTP/2 (prior knowledge) needs an HTTP/2-only endpoint; a mixed one refuses it.
+                        services.Configure<KestrelServerOptions>(options =>
+                            options.ConfigureEndpointDefaults(listen => listen.Protocols = HttpProtocols.Http2));
+                    }
+
                     if (setup.MaxRequestLineSize is { } maxRequestLine)
                     {
                         services.Configure<KestrelServerOptions>(options => options.Limits.MaxRequestLineSize = maxRequestLine);
@@ -93,7 +102,16 @@ internal sealed class SearchHost : IDisposable
                 _factory.StartServer();
                 string address = _factory.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
                     .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.Single();
-                Client = new HttpClient { BaseAddress = new Uri(address) };
+#pragma warning disable CA2000 // The client owns the handler (disposeHandler: true) and is disposed with the host.
+                Client = setup.Http2Only
+                    ? new HttpClient(Http2Handler(), disposeHandler: true)
+                    {
+                        BaseAddress = new Uri(address),
+                        DefaultRequestVersion = System.Net.HttpVersion.Version20,
+                        DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                    }
+                    : new HttpClient { BaseAddress = new Uri(address) };
+#pragma warning restore CA2000
             }
             else
             {
@@ -122,6 +140,9 @@ internal sealed class SearchHost : IDisposable
     public TestServer Server => _factory.Server;
 
     public IServiceProvider Services => _factory.Services;
+
+    /// <summary>Gets the connections an <see cref="SearchHostSetup.Http2Only"/> client has opened.</summary>
+    public int Connections => Volatile.Read(ref _connections);
 
     /// <summary>
     /// Waits until the caller admission holds exactly <paramref name="permits"/> permits. A permit is released when the
@@ -209,6 +230,27 @@ internal sealed class SearchHost : IDisposable
         return await SearchResult.ReadAsync(response);
     }
 
+    // A handler that counts the TCP connections it opens; one HTTP/2 connection multiplexes every request.
+    private SocketsHttpHandler Http2Handler() => new()
+    {
+        EnableMultipleHttp2Connections = false,
+        ConnectCallback = async (context, cancellationToken) =>
+        {
+            var socket = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(context.DnsEndPoint, cancellationToken);
+                Interlocked.Increment(ref _connections);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        },
+    };
+
     public void Dispose()
     {
         Client.Dispose();
@@ -253,6 +295,12 @@ internal sealed class SearchHostSetup
 
     /// <summary>Gets or sets a value indicating whether the host listens on a real loopback Kestrel socket rather than the test server.</summary>
     public bool UseKestrel { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the Kestrel listener speaks only HTTP/2 (cleartext, prior knowledge), and
+    /// <see cref="SearchHost.Client"/> with it, multiplexing its requests on one connection.
+    /// </summary>
+    public bool Http2Only { get; set; }
 
     /// <summary>Gets or sets a shared Data Protection provider; when unset the host gets its own isolated key ring.</summary>
     public IDataProtectionProvider? Protection { get; set; }
