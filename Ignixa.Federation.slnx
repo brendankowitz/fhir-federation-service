@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Ignixa.Federation.Api/Ignixa.Federation.Api.csproj" />
     <Project Path="src/Ignixa.Federation.Core/Ignixa.Federation.Core.csproj" />
+    <Project Path="src/Ignixa.Federation.Placement.Sql/Ignixa.Federation.Placement.Sql.csproj" />
     <Project Path="src/Ignixa.Federation.Shards/Ignixa.Federation.Shards.csproj" />
   </Folder>
   <Folder Name="/samples/">
