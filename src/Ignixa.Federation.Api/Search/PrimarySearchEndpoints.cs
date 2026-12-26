@@ -1,6 +1,9 @@
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Api.Reads;
+using Ignixa.Federation.Api.Writes;
+using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Shards;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.Features;
@@ -43,13 +46,31 @@ internal static class PrimarySearchEndpoints
         });
         // Decided first so an invalid explicit mode fails even on a host with no Federation:Host.
         bool catalog = CatalogBackendSelection.IsSelected(builder.Configuration);
+
         if (SearchHostSettings.Read(builder.Configuration) is not { } settings)
         {
+            // No host registers no policy copy, so the switch is read here, as strictly as the policy reads it. Writes need
+            // the caller authentication and write grants only a configured host has.
+            if (!WriteSettings.TryReadEnabled(builder.Configuration, out bool writesEnabled, out string? invalidSwitch))
+            {
+                throw new InvalidOperationException(invalidSwitch);
+            }
+
+            if (writesEnabled)
+            {
+                throw new InvalidOperationException($"{WriteSettings.EnabledPath} requires a valid {SearchHostSettings.SectionName} section.");
+            }
+
             return catalog
                 ? throw new InvalidOperationException($"{CatalogBackendSelection.ModePath} requires a valid {SearchHostSettings.SectionName} section.")
                 : builder;
         }
 
+        // The policy rules need no backend profile, so they fail startup before any view, admission or shard call. The shard
+        // rules need the view's profiles and are checked when a view is prepared (in PrototypeCatalog mode the backend
+        // composition checks them at startup, too). The write switch, write grants and write credentials are checked with
+        // them, from the same copy (WriteSettings).
+        FederationPolicy.AddStartupCheck(builder.Services, settings);
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);
         builder.Services.AddDataProtection().SetApplicationName(ApplicationName);
         builder.Services.TryAddSingleton(TimeProvider.System);
@@ -101,7 +122,10 @@ internal static class PrimarySearchEndpoints
             : ServeWithBudgetAsync(http, next, state, signing));
     }
 
-    /// <summary>Maps <c>GET [type]</c> and <c>POST [type]/_search</c>.</summary>
+    /// <summary>
+    /// Maps <c>GET [type]</c>, <c>POST [type]/_search</c> and the owner-qualified read and, only when
+    /// <see cref="WriteSettings.Enabled"/> in the host's <see cref="FederationPolicy"/>, the owner-qualified writes.
+    /// </summary>
     /// <param name="app">The built application.</param>
     /// <returns>The same application.</returns>
     public static WebApplication MapPrimarySearch(this WebApplication app)
@@ -119,6 +143,20 @@ internal static class PrimarySearchEndpoints
         app.MapGet(
             "/{type:" + ResourceTypeRouteConstraint.Name + "}/{id:" + ResourceIdRouteConstraint.Name + "}",
             () => ProxiedReads.Ambiguous(state?.Current?.Search.Reads.Enabled == true));
+
+        // Writes are owner-qualified only, and exist only when enabled; disabled, the pre-routing refusal answers 405 as in v1.
+        // The marker gives them the search budget, the signing check and the 503 of a host without a view.
+        if (state is not null && app.Services.GetRequiredService<FederationPolicy>().Writes.Enabled)
+        {
+            app.MapPost(
+                "/shards/{alias}/{type:" + ResourceTypeRouteConstraint.Name + "}",
+                (HttpContext http, string alias, string type) => ServeWrite(http, alias, type, id: null)).WithMetadata(SearchEndpoint.Marker);
+            app.MapMethods(
+                "/shards/{alias}/{type:" + ResourceTypeRouteConstraint.Name + "}/{id}",
+                [HttpMethods.Put, HttpMethods.Delete],
+                (HttpContext http, string alias, string type, string id) => ServeWrite(http, alias, type, id)).WithMetadata(SearchEndpoint.Marker);
+        }
+
         return app;
     }
 
@@ -173,6 +211,12 @@ internal static class PrimarySearchEndpoints
 
         SearchRequest request = SearchRequest.Of(http);
         return request.Search.Reads.ReadAsync(http, alias, type, id, request);
+    }
+
+    private static Task<IResult> ServeWrite(HttpContext http, string alias, string type, string? id)
+    {
+        SearchRequest request = SearchRequest.Of(http);
+        return request.Search.Writes.WriteAsync(http, alias, type, id, request);
     }
 
     private sealed class SearchEndpoint

@@ -1,4 +1,9 @@
 using System.Diagnostics.CodeAnalysis;
+using Shouldly;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.Builder;
+using Ignixa.Federation.Shards.UnitTests.Capabilities;
+using Ignixa.Federation.Api.Search;
 using System.Text.Json.Nodes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
@@ -7,6 +12,7 @@ using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Capabilities.Refresh;
 using Ignixa.Federation.Shards.UnitTests.Http;
 using Ignixa.Federation.Tests.Integration.Adapters;
+using Ignixa.Federation.Tests.Integration.Writes;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -28,6 +34,13 @@ namespace Ignixa.Federation.Tests.Integration.Search;
 /// an empty value, and the backend refuses a section that has both a value and nested settings.
 /// </para>
 /// <para>Dispose the host first: it stops the workers and disposes the router it owns. This rig then stops the owners.</para>
+/// <para>
+/// <b>Release check (vNext A1).</b> Every owner is also configured with a distinct write credential and the host with a write
+/// role, writes staying disabled unless a test enables them, so every rig test replays its v1 traffic with write identities
+/// present. Disposal then fails if any write identity was acquired or an owner received a token this rig's provider did not
+/// issue (<see cref="AssertNoWriteIdentityOrForwarding"/>). Such a failure replaces the test's own, deliberately: it is the
+/// more serious defect.
+/// </para>
 /// </remarks>
 internal sealed class CatalogBackendRig : IAsyncDisposable
 {
@@ -54,6 +67,24 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
     public PrototypeOwners Owners { get; }
 
     public SyntheticCredentials Credentials { get; } = new();
+
+    /// <summary>
+    /// Gets or sets a last edit of the <c>Federation</c> JSON before it is written to <c>appsettings.json</c>, for shapes a
+    /// key/value setting cannot express: an explicit <see langword="null"/>, an empty object, or a scalar where an object belongs.
+    /// </summary>
+    public Action<JsonObject>? EditSettingsFile { get; set; }
+
+    /// <summary>Gets the write identities configured on the owners; none may ever be acquired while writes cannot dispatch.</summary>
+    public IReadOnlySet<ShardAuth> WriteIdentities =>
+        ShardRegistry.Create(
+                [.. Owners.ShardOptions().Select((shard, i) =>
+                {
+                    shard.WriteAuth = WriteAuth(i, shard);
+                    return shard;
+                })],
+                PrototypeBackendCatalog.Profiles,
+                writesEnabled: true)
+            .Shards.Select(s => s.WriteAuth!).ToHashSet();
 
     /// <summary>Gets the registry the configured shard rows bind to; its version is the host's.</summary>
     public ShardRegistry Registry => ShardRegistry.Create(Owners.ShardOptions(), PrototypeBackendCatalog.Profiles);
@@ -82,17 +113,94 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
         });
 
     /// <summary>
+    /// Composes the catalog host as Program does (search, then the catalog backend) over the rig's file-backed settings,
+    /// starts it and returns the failure thrown while composing or starting it.
+    /// </summary>
+    /// <remarks>
+    /// It owns the host's start and disposal, as the host start tests do, so a failure at start is not raced by the test
+    /// server's disposal: under <c>WebApplicationFactory</c> a failure inside <c>Program</c>'s run can surface as an
+    /// <see cref="ObjectDisposedException"/> instead of itself.
+    /// </remarks>
+    /// <param name="configure">The test's changes to the setup, applied after the rig's.</param>
+    /// <param name="overlay">A configuration source layered over the rig's settings file, or <see langword="null"/>.</param>
+    /// <param name="afterComposition">
+    /// Runs after the host is composed and before it is built and started, for example to reload <paramref name="overlay"/>
+    /// between what the builder captured and what the host captures at start.
+    /// </param>
+    public async Task<Exception> StartFailureAsync(
+        Action<SearchHostSetup>? configure = null, IConfigurationSource? overlay = null, Action? afterComposition = null) =>
+        (await TryStartAsync(configure, overlay, afterComposition)).ShouldNotBeNull("the host should not start");
+
+    /// <summary>
+    /// As <see cref="StartFailureAsync"/>, over the loopback owners and the rig's <see cref="Credentials"/>, so a test can
+    /// count owner calls and credential acquisitions; a host that starts is checked to hold a valid policy and stopped.
+    /// </summary>
+    /// <returns>The failure, or <see langword="null"/> when the host started.</returns>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Any failure to compose or start the host is the result the test asserts on.")]
+    public async Task<Exception?> TryStartAsync(
+        Action<SearchHostSetup>? configure = null, IConfigurationSource? overlay = null, Action? afterComposition = null)
+    {
+        var setup = new SearchHostSetup();
+        Configure(setup);
+        configure?.Invoke(setup);
+        MoveFederationSettingsToContentRoot(setup);
+        WebApplication? host = null;
+        try
+        {
+            WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = _contentRoot.FullName });
+            builder.WebHost.UseTestServer();
+            if (overlay is not null)
+            {
+                ((IConfigurationBuilder)builder.Configuration).Add(overlay);
+            }
+
+            builder.Services.AddSingleton(TestSpecifications.R4);
+            builder.AddPrimarySearch();
+            builder.AddPrototypeCatalogBackend();
+            UseLoopbackRouter(builder.Services);
+            afterComposition?.Invoke();
+            host = builder.Build();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+        }
+        catch (Exception failure)
+        {
+            if (host is not null)
+            {
+                await host.DisposeAsync();
+            }
+
+            return failure;
+        }
+
+        await using (host)
+        {
+            host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
+            await host.StopAsync(TestContext.Current.CancellationToken);
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Starts a configured host and waits for it to be ready. A witnessed admission makes about a hundred owner exchanges, so
     /// under a loaded parallel suite it can outlast the host's default readiness wait; this waits up to 90 seconds, for
     /// readiness only.
     /// </summary>
     /// <param name="logs">When given, captures the host's log entries.</param>
+    /// <param name="writesEnabled">Whether <c>Federation:Writes:Enabled</c> is set.</param>
+    /// <param name="configure">The test's changes to the setup, applied after the rig's.</param>
     [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope",
         Justification = "The caller owns the returned host; a failed wait releases it and reports both failures.")]
-    public async Task<SearchHost> StartAdmittedAsync(CapturedLogs? logs = null)
+    public async Task<SearchHost> StartAdmittedAsync(CapturedLogs? logs = null, bool writesEnabled = false, Action<SearchHostSetup>? configure = null)
     {
         SearchHost host = Start(setup =>
         {
+            configure?.Invoke(setup);
+            if (writesEnabled)
+            {
+                setup.Settings["Federation:Writes:Enabled"] = "true";
+            }
+
             if (logs is not null)
             {
                 setup.ConfigureServices = services => services.AddSingleton<ILoggerProvider>(logs);
@@ -131,7 +239,35 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
         {
             _contentRoot.Delete(recursive: true);
         }
+
+        AssertNoWriteIdentityOrForwarding();
     }
+
+    /// <summary>
+    /// Fails if a write identity was acquired, or an owner received an <c>Authorization</c> value other than a bearer token
+    /// this rig's provider issued: a caller's token is never forwarded.
+    /// </summary>
+    internal void AssertNoWriteIdentityOrForwarding()
+    {
+        IReadOnlySet<ShardAuth> writes = WriteIdentities;
+        ShardAuth? write = Credentials.Requested.FirstOrDefault(writes.Contains);
+        if (write is not null)
+        {
+            throw new InvalidOperationException($"A write identity ({write.GetType().Name}) was acquired, but writes cannot dispatch.");
+        }
+
+        IReadOnlyList<string> issued = Credentials.Issued;
+        foreach (RecordedRequest request in Owners.East.Requests.Concat(Owners.West.Requests))
+        {
+            if (request.HeaderValues("Authorization").Any(v => !v.StartsWith("Bearer ", StringComparison.Ordinal) || !issued.Contains(v["Bearer ".Length..])))
+            {
+                throw new InvalidOperationException($"{request.Method} {request.Target} reached an owner with a token the federation did not issue.");
+            }
+        }
+    }
+
+    private static AuthOptions WriteAuth(int index, ShardOptions shard) =>
+        new() { Type = "ManagedIdentity", Resource = shard.Auth!.Resource, ClientId = $"federation-writer-{index}" };
 
     /// <summary>Selects the catalog backend over the owners in place of the corpus shards; the host starts cold and unscripted.</summary>
     private void Configure(SearchHostSetup setup)
@@ -142,6 +278,7 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
         }
 
         setup.Settings["Federation:Backend:Mode"] = "PrototypeCatalog";
+        setup.Settings[$"Federation:Host:WriteRoles:{QualifiedWriteTests.WriterRole}:0"] = "Patient";
         IReadOnlyList<ShardOptions> shards = Owners.ShardOptions();
         for (int i = 0; i < shards.Count; i++)
         {
@@ -152,6 +289,10 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
             setup.Settings[$"{prefix}:Profile"] = shards[i].Profile;
             setup.Settings[$"{prefix}:Auth:Type"] = shards[i].Auth!.Type;
             setup.Settings[$"{prefix}:Auth:Resource"] = shards[i].Auth!.Resource;
+            AuthOptions writeAuth = WriteAuth(i, shards[i]);
+            setup.Settings[$"{prefix}:WriteAuth:Type"] = writeAuth.Type;
+            setup.Settings[$"{prefix}:WriteAuth:Resource"] = writeAuth.Resource;
+            setup.Settings[$"{prefix}:WriteAuth:ClientId"] = writeAuth.ClientId;
             setup.Settings[$"{prefix}:WireLimits:MaxGetTargetBytes"] = $"{WireLimit}";
             setup.Settings[$"{prefix}:WireLimits:MaxPostBodyBytes"] = $"{WireLimit}";
         }
@@ -183,6 +324,7 @@ internal sealed class CatalogBackendRig : IAsyncDisposable
             setup.Settings.Remove(key);
         }
 
+        EditSettingsFile?.Invoke(root);
         File.WriteAllText(Path.Combine(_contentRoot.FullName, "appsettings.json"), root.ToJsonString());
         setup.Settings[WebHostDefaults.ContentRootKey] = _contentRoot.FullName;
         setup.Settings["hostBuilder:reloadConfigOnChange"] = "false";

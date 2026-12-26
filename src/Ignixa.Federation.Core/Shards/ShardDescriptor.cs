@@ -15,6 +15,7 @@ public sealed class ShardDescriptor
         IReadOnlyList<string> canonicalLinkBaseAliases,
         BackendProfile profile,
         ShardAuth auth,
+        ShardAuth? writeAuth,
         int ordinal)
     {
         Id = id;
@@ -25,6 +26,7 @@ public sealed class ShardDescriptor
         LinkBaseAliases = [.. canonicalLinkBaseAliases.Select(a => new Uri(a))];
         Profile = profile;
         Auth = auth;
+        WriteAuth = writeAuth;
         Ordinal = ordinal;
     }
 
@@ -72,6 +74,13 @@ public sealed class ShardDescriptor
 
     /// <summary>Gets the federation's read-only credential for the shard (design spec §10.2).</summary>
     public ShardAuth Auth { get; }
+
+    /// <summary>
+    /// Gets the shard's separate mutation credential (vNext V1), or <see langword="null"/> when the shard accepts no
+    /// writes. Never the same principal as <see cref="Auth"/>, and absent unless the registry was built with writes enabled;
+    /// the read transport never sees it. Excluded from the registry version.
+    /// </summary>
+    public ShardAuth? WriteAuth { get; }
 
     /// <summary>
     /// Gets the zero-based position of the shard in configuration: the unsorted emission order and the sort

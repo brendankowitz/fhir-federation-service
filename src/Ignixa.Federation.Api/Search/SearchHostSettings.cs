@@ -1,10 +1,13 @@
+using System.Collections.ObjectModel;
 using Ignixa.Federation.Core.Identity;
 
 namespace Ignixa.Federation.Api.Search;
 
 /// <summary>
 /// The trusted <c>Federation:Host</c> configuration of the public search surface: the public base every link is built
-/// from, the one caller token issuer and audience, and the app-role grants.
+/// from, the one caller token issuer and audience, and the app-role read grants. The write switch and write grants
+/// (vNext V1) are not read here: they come from the host's one <see cref="FederationPolicy"/> copy
+/// (<see cref="Writes.WriteSettings"/>).
 /// </summary>
 /// <remarks>
 /// Links are built only from <see cref="PublicBase"/>, never from the request's <c>Host</c> or forwarding headers.
@@ -48,12 +51,24 @@ internal sealed class SearchHostSettings
 
     /// <summary>Reads the section.</summary>
     /// <param name="configuration">The application configuration.</param>
-    /// <returns>The settings, or <see langword="null"/> when the section is absent and search is not configured.</returns>
-    /// <exception cref="InvalidOperationException">The section is present but a value is missing or invalid.</exception>
+    /// <returns>
+    /// The settings, or <see langword="null"/> when no read setting is present and search is not configured. Write-only
+    /// settings (<c>WriteRoles</c>) never make a host a read host.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">A read setting is present but a value is missing or invalid.</exception>
     public static SearchHostSettings? Read(IConfiguration configuration)
     {
         IConfigurationSection section = configuration.GetSection(SectionName);
-        if (!section.Exists())
+
+        // As in v1, a present section configures search (Exists: a value, even an empty one, or children), so an empty
+        // string or array still fails on its missing settings. The one exception is a section whose only child is the
+        // write-only WriteRoles, which some providers report with an empty parent value: that is not a read host.
+        IConfigurationSection[] children = [.. section.GetChildren()];
+        bool readHost = children.Length == 0
+            ? section.Value is not null
+            : !string.IsNullOrEmpty(section.Value)
+                || children.Any(child => !string.Equals(child.Key, "WriteRoles", StringComparison.OrdinalIgnoreCase));
+        if (!readHost)
         {
             return null;
         }
@@ -69,24 +84,29 @@ internal sealed class SearchHostSettings
         string issuer = NonBlank(section["Issuer"]) ?? throw Invalid("Issuer");
         string audience = NonBlank(section["Audience"]) ?? throw Invalid("Audience");
 
+        return new SearchHostSettings(publicBase, authority, issuer, audience, ReadGrants(section, "Roles"));
+    }
+
+    private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadGrants(IConfigurationSection section, string key)
+    {
         var grants = new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal);
-        foreach (IConfigurationSection role in section.GetSection("Roles").GetChildren())
+        foreach (IConfigurationSection role in section.GetSection(key).GetChildren())
         {
             var types = new List<ResourceType>();
             foreach (IConfigurationSection type in role.GetChildren())
             {
-                types.Add(ResourceType.TryParse(type.Value, out ResourceType? parsedType) ? parsedType : throw Invalid("Roles"));
+                types.Add(ResourceType.TryParse(type.Value, out ResourceType? parsedType) ? parsedType : throw Invalid(key));
             }
 
             if (types.Count == 0)
             {
-                throw Invalid("Roles");
+                throw Invalid(key);
             }
 
             grants.Add(role.Key, types.AsReadOnly());
         }
 
-        return new SearchHostSettings(publicBase, authority, issuer, audience, grants.AsReadOnly());
+        return grants.AsReadOnly();
     }
 
     private static string? ReadPublicBase(string? value)

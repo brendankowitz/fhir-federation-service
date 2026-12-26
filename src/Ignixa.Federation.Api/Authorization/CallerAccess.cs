@@ -8,10 +8,11 @@ using Microsoft.AspNetCore.Http;
 namespace Ignixa.Federation.Api.Authorization;
 
 /// <summary>
-/// The outcome of authorising one caller: either a snapshot of the resource types the caller may read, or the HTTP
-/// status code that refuses the caller (design spec §10.1). <see cref="CanRead"/> is the only type-grant predicate;
-/// every stage (primary search, chain sub-queries, includes, proxied reads, continuations) asks it and needs no
-/// request or route knowledge.
+/// The outcome of authorising one caller: either a snapshot of the resource types the caller may read (or, from
+/// <see cref="EvaluateWrite"/>, write), or the HTTP status code that refuses the caller (design spec §10.1).
+/// <see cref="CanRead"/> is the only read-grant predicate; every read stage (primary search, chain sub-queries,
+/// includes, proxied reads, continuations) asks it and needs no request or route knowledge. <see cref="CanWrite"/> is
+/// the only write-grant predicate (vNext V1).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -27,6 +28,11 @@ namespace Ignixa.Federation.Api.Authorization;
 /// exact <c>scp</c> or <c>scope</c> claim is refused with 403 whatever its roles. Otherwise the readable types are
 /// the union of the grants of the exact <c>roles</c> claim values, each compared ordinally and as one indivisible
 /// value; no other claim grants anything. An empty union is refused with 403.
+/// </para>
+/// <para>
+/// <b>Writes.</b> Write grants are a separate configuration, evaluated by <see cref="EvaluateWrite"/> under the same
+/// rules. The two never mix: an access from <see cref="Evaluate"/> writes nothing, and one from
+/// <see cref="EvaluateWrite"/> reads nothing, so a read grant cannot write and a write grant cannot read.
 /// </para>
 /// <para>
 /// <b>Conservative choices.</b> SMART scope detection ignores case and splits scope claims on any whitespace, so a
@@ -49,11 +55,13 @@ public sealed class CallerAccess
     private static readonly CallerAccess Forbidden = Refused(StatusCodes.Status403Forbidden);
 
     private readonly FrozenSet<ResourceType> _readable;
+    private readonly FrozenSet<ResourceType> _writable;
 
-    private CallerAccess(int? failureStatusCode, FrozenSet<ResourceType> readable)
+    private CallerAccess(int? failureStatusCode, FrozenSet<ResourceType> readable, FrozenSet<ResourceType> writable)
     {
         FailureStatusCode = failureStatusCode;
         _readable = readable;
+        _writable = writable;
     }
 
     /// <summary>
@@ -70,6 +78,38 @@ public sealed class CallerAccess
     public static CallerAccess Evaluate(
         AuthenticateResult? authentication,
         string federationScheme,
+        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> roleGrants) =>
+        Authorize(authentication, federationScheme, roleGrants) is { } granted
+            ? new CallerAccess(null, granted, FrozenSet<ResourceType>.Empty)
+            : Refusal(authentication, federationScheme);
+
+    /// <summary>Authorises a writing caller from the result of authenticating the configured JWT scheme (vNext V1).</summary>
+    /// <param name="authentication">The result of authenticating <paramref name="federationScheme"/>, or <see langword="null"/> when none was obtained.</param>
+    /// <param name="federationScheme">The trusted JWT authentication scheme name; compared ordinally with the ticket's scheme.</param>
+    /// <param name="writeGrants">Trusted configuration: app role value to the resource types it may write. Never the read grants.</param>
+    /// <returns>The caller's write access, which reads nothing. Never <see langword="null"/>.</returns>
+    public static CallerAccess EvaluateWrite(
+        AuthenticateResult? authentication,
+        string federationScheme,
+        IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> writeGrants) =>
+        Authorize(authentication, federationScheme, writeGrants) is { } granted
+            ? new CallerAccess(null, FrozenSet<ResourceType>.Empty, granted)
+            : Refusal(authentication, federationScheme);
+
+    /// <summary>Gets whether the caller may read all data of <paramref name="type"/>.</summary>
+    /// <param name="type">The resource type, whether primary, joined, included or read directly.</param>
+    /// <returns><see langword="true"/> only when the caller was not refused and a role grants the type.</returns>
+    public bool CanRead(ResourceType type) => _readable.Contains(type);
+
+    /// <summary>Gets whether the caller may write resources of <paramref name="type"/> (vNext V1).</summary>
+    /// <param name="type">The resource type.</param>
+    /// <returns><see langword="true"/> only for an access from <see cref="EvaluateWrite"/> whose write roles grant the type.</returns>
+    public bool CanWrite(ResourceType type) => _writable.Contains(type);
+
+    // The granted types, or null when the caller is refused; Refusal then says with which status.
+    private static FrozenSet<ResourceType>? Authorize(
+        AuthenticateResult? authentication,
+        string federationScheme,
         IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> roleGrants)
     {
         ArgumentNullException.ThrowIfNull(federationScheme);
@@ -77,14 +117,10 @@ public sealed class CallerAccess
 
         if (authentication is not { Succeeded: true, Ticket: { } ticket }
             || !string.Equals(ticket.AuthenticationScheme, federationScheme, StringComparison.Ordinal)
-            || !TryGetSingleAuthenticatedIdentity(ticket.Principal, out ClaimsIdentity? identity))
+            || !TryGetSingleAuthenticatedIdentity(ticket.Principal, out ClaimsIdentity? identity)
+            || CarriesSmartScope(identity))
         {
-            return Unauthenticated;
-        }
-
-        if (CarriesSmartScope(identity))
-        {
-            return Forbidden;
+            return null;
         }
 
         HashSet<string> roles = identity.Claims
@@ -94,24 +130,27 @@ public sealed class CallerAccess
 
         // Iterate the grants rather than look roles up by key: the configured dictionary may use a case-insensitive
         // comparer, and role matching must stay ordinal.
-        HashSet<ResourceType> readable = [];
+        HashSet<ResourceType> granted = [];
         foreach ((string role, IReadOnlyCollection<ResourceType> types) in roleGrants)
         {
             if (roles.Contains(role))
             {
-                readable.UnionWith(types);
+                granted.UnionWith(types);
             }
         }
 
-        return readable.Count == 0 ? Forbidden : new CallerAccess(null, readable.ToFrozenSet());
+        return granted.Count == 0 ? null : granted.ToFrozenSet();
     }
 
-    /// <summary>Gets whether the caller may read all data of <paramref name="type"/>.</summary>
-    /// <param name="type">The resource type, whether primary, joined, included or read directly.</param>
-    /// <returns><see langword="true"/> only when the caller was not refused and a role grants the type.</returns>
-    public bool CanRead(ResourceType type) => _readable.Contains(type);
+    // 401 for a caller who is not exactly one authenticated identity of the scheme; 403 for anyone else refused.
+    private static CallerAccess Refusal(AuthenticateResult? authentication, string federationScheme) =>
+        authentication is not { Succeeded: true, Ticket: { } ticket }
+        || !string.Equals(ticket.AuthenticationScheme, federationScheme, StringComparison.Ordinal)
+        || !TryGetSingleAuthenticatedIdentity(ticket.Principal, out _)
+            ? Unauthenticated
+            : Forbidden;
 
-    private static CallerAccess Refused(int statusCode) => new(statusCode, FrozenSet<ResourceType>.Empty);
+    private static CallerAccess Refused(int statusCode) => new(statusCode, FrozenSet<ResourceType>.Empty, FrozenSet<ResourceType>.Empty);
 
     private static bool TryGetSingleAuthenticatedIdentity(ClaimsPrincipal principal, [NotNullWhen(true)] out ClaimsIdentity? identity)
     {
