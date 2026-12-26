@@ -37,7 +37,8 @@ public sealed class DispatchOutcomeClassifierTests
 
     public static TheoryData<string, int?> InteractionByStatus()
     {
-        int?[] statuses = [null, 100, 101, 200, 201, 202, 203, 204, 205, 206, 207, 226, 300, 301, 302, 304, 307, 400, 401, 403, 404, 409, 410, 412, 422, 429, 500, 502, 503, 504];
+        // Every HTTP status the classifier accepts, plus no response at all.
+        int?[] statuses = [null, .. Enumerable.Range(100, 500).Select(status => (int?)status)];
         var data = new TheoryData<string, int?>();
         foreach (DispatchInteraction interaction in Enum.GetValues<DispatchInteraction>())
         {
