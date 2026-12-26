@@ -29,7 +29,10 @@ internal enum DispatchInteraction
 /// Without a certification only these are Applied: create <c>201</c> whose <c>Location</c> is exactly the reserved
 /// resource's full URL on its shard, <c>{fullUrl}</c> or <c>{fullUrl}/_history/{vid}</c>
 /// (<see cref="DispatchCorroboration.Created"/>); update or delete <c>200</c> or <c>204</c>; transaction <c>200</c>
-/// with an Applied outcome for every frozen entry (<see cref="DispatchCorroboration.Entries"/>). Every other status,
+/// whose response entries match the frozen entries one to one, in order, each with its own success: create
+/// <c>201</c> at its reserved full URL, update <c>200</c>, delete <c>200</c> or <c>204</c>
+/// (<see cref="DispatchCorroboration.Entries"/>). Both corroborations are bound to the dispatch's
+/// <see cref="AdmissionBinding"/> identities. Every other status,
 /// interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>,
 /// transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>. The <c>Location</c>
 /// check compares scheme and authority case-insensitively and the path ordinally, and fails closed on a relative or

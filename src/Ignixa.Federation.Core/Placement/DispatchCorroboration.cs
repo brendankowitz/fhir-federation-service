@@ -9,69 +9,132 @@ namespace Ignixa.Federation.Core.Placement;
 /// that the create landed at the reserved identity or that every frozen entry succeeded.
 /// </summary>
 /// <remarks>
-/// Each factory checks its content once, at construction, and keeps only the verdict, never the identity or
-/// <c>Location</c> it checked.
+/// Each factory binds its input to the dispatch's sealed <see cref="AdmissionBinding"/>, checks the response content
+/// once at construction, and keeps only the verdict, never the identity or <c>Location</c> it checked.
 /// </remarks>
 internal sealed class DispatchCorroboration
 {
     private const string HistorySegment = "/_history/";
 
-    private readonly int _frozenEntryCount;
-    private readonly DispatchFact?[] _entryOutcomes = [];
-
-    private DispatchCorroboration(bool namesReservedIdentity) => NamesReservedIdentity = namesReservedIdentity;
-
-    private DispatchCorroboration(int frozenEntryCount, DispatchFact?[] entryOutcomes)
+    private DispatchCorroboration(bool namesReservedIdentity, bool everyFrozenEntryApplied)
     {
-        _frozenEntryCount = frozenEntryCount;
-        _entryOutcomes = entryOutcomes;
+        NamesReservedIdentity = namesReservedIdentity;
+        EveryFrozenEntryApplied = everyFrozenEntryApplied;
     }
 
     /// <summary>Corroborates a create response with the <c>Location</c> it returned.</summary>
-    /// <param name="reserved">The identity reserved for the create.</param>
+    /// <param name="binding">The sealed admission binding of the dispatch.</param>
+    /// <param name="reserved">The identity reserved for the create; one of the binding's identities.</param>
     /// <param name="registry">
     /// The registry that gives the reserved shard's canonical base, from which the exact expected full URL is built
     /// with <see cref="ShardRegistry.FullUrl"/>.
     /// </param>
     /// <param name="location">The response <c>Location</c>, or null when the response had none.</param>
     /// <returns>The corroboration.</returns>
-    /// <exception cref="ArgumentNullException"><paramref name="reserved"/> or <paramref name="registry"/> is null.</exception>
-    /// <exception cref="ArgumentException">The reserved shard is not in <paramref name="registry"/>.</exception>
-    internal static DispatchCorroboration Created(QualifiedIdentity reserved, ShardRegistry registry, string? location)
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="binding"/>, <paramref name="reserved"/> or <paramref name="registry"/> is null.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="reserved"/> is not one of the binding's identities, or its shard is not in
+    /// <paramref name="registry"/>.
+    /// </exception>
+    internal static DispatchCorroboration Created(
+        AdmissionBinding binding,
+        QualifiedIdentity reserved,
+        ShardRegistry registry,
+        string? location)
     {
+        ArgumentNullException.ThrowIfNull(binding);
         ArgumentNullException.ThrowIfNull(reserved);
         ArgumentNullException.ThrowIfNull(registry);
-        return new(IsLocationOf(FullUrlOf(reserved, registry), location));
+        if (!binding.Identities.Contains(reserved))
+        {
+            throw new ArgumentException("The reserved identity is not part of the dispatch's admission binding.", nameof(reserved));
+        }
+
+        return new(IsLocationOf(FullUrlOf(reserved, registry), location), everyFrozenEntryApplied: false);
     }
 
-    /// <summary>Corroborates a transaction response with its per-entry outcomes.</summary>
-    /// <param name="frozenEntryCount">The number of entries in the frozen transaction that was sent.</param>
-    /// <param name="entryOutcomes">
-    /// Each response entry classified by <see cref="DispatchOutcomeClassifier"/> for that entry's interaction, in
-    /// response order, which FHIR makes one-to-one with the request entries.
+    /// <summary>Corroborates a transaction response with its raw per-entry outcomes.</summary>
+    /// <param name="binding">The sealed admission binding of the dispatch.</param>
+    /// <param name="registry">The registry that gives each create entry's expected full URL.</param>
+    /// <param name="frozen">
+    /// The frozen transaction entries in request order, each with its interaction and reserved identity. Together they
+    /// name every identity of <paramref name="binding"/> exactly once.
     /// </param>
-    /// <returns>The corroboration.</returns>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="frozenEntryCount"/> is not positive.</exception>
-    /// <exception cref="ArgumentNullException"><paramref name="entryOutcomes"/> is null.</exception>
-    internal static DispatchCorroboration Entries(int frozenEntryCount, IReadOnlyList<DispatchFact?> entryOutcomes)
+    /// <param name="responses">
+    /// The response entries in response order, which FHIR makes one-to-one with the request entries: each entry's
+    /// parsed status, or null when it has none or it cannot be parsed, and its <c>location</c>.
+    /// </param>
+    /// <returns>
+    /// The corroboration. Every frozen entry is Applied only when the counts match and response <c>i</c> succeeds for
+    /// frozen entry <c>i</c>: a create <c>201</c> at its reserved full URL, an update <c>200</c>, or a delete
+    /// <c>200</c> or <c>204</c>. Any other entry status makes the whole transaction indeterminate.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">An argument is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="frozen"/> is empty, repeats an identity, names one outside the binding, or misses one of the
+    /// binding's identities; or a create entry's shard is not in <paramref name="registry"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">A frozen entry's interaction is not create, update or delete.</exception>
+    internal static DispatchCorroboration Entries(
+        AdmissionBinding binding,
+        ShardRegistry registry,
+        IReadOnlyList<(DispatchInteraction Interaction, QualifiedIdentity Reserved)> frozen,
+        IReadOnlyList<(int? Status, string? Location)> responses)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frozenEntryCount);
-        ArgumentNullException.ThrowIfNull(entryOutcomes);
-        return new(frozenEntryCount, [.. entryOutcomes]);
+        ArgumentNullException.ThrowIfNull(binding);
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(frozen);
+        ArgumentNullException.ThrowIfNull(responses);
+
+        var named = new HashSet<QualifiedIdentity>();
+        string?[] createUrls = new string?[frozen.Count];
+        for (int i = 0; i < frozen.Count; i++)
+        {
+            (DispatchInteraction interaction, QualifiedIdentity reserved) = frozen[i];
+            if (interaction is not (DispatchInteraction.Create or DispatchInteraction.Update or DispatchInteraction.Delete))
+            {
+                throw new ArgumentOutOfRangeException(nameof(frozen), "A frozen entry must be a create, update or delete.");
+            }
+
+            if (reserved is null || !binding.Identities.Contains(reserved) || !named.Add(reserved))
+            {
+                throw new ArgumentException("Each frozen entry must name a distinct identity of the admission binding.", nameof(frozen));
+            }
+
+            createUrls[i] = interaction == DispatchInteraction.Create ? FullUrlOf(reserved, registry) : null;
+        }
+
+        if (named.Count == 0 || named.Count != binding.Identities.Count)
+        {
+            throw new ArgumentException("The frozen entries must name every identity of the admission binding.", nameof(frozen));
+        }
+
+        bool applied = responses.Count == frozen.Count;
+        for (int i = 0; applied && i < frozen.Count; i++)
+        {
+            (int? status, string? location) = responses[i];
+            applied = (frozen[i].Interaction, status) switch
+            {
+                (DispatchInteraction.Create, 201) => IsLocationOf(createUrls[i]!, location),
+                (DispatchInteraction.Update, 200) => true,
+                (DispatchInteraction.Delete, 200 or 204) => true,
+                _ => false,
+            };
+        }
+
+        return new(namesReservedIdentity: false, applied);
     }
 
     /// <summary>
-    /// Gets whether the <c>Location</c> is the reserved resource's exact full URL, <c>{fullUrl}</c> or
+    /// Gets whether the create <c>Location</c> is the reserved resource's exact full URL, <c>{fullUrl}</c> or
     /// <c>{fullUrl}/_history/{vid}</c> with a non-empty <c>vid</c> holding no <c>/</c>.
     /// </summary>
     internal bool NamesReservedIdentity { get; }
 
-    /// <summary>Gets whether every frozen entry has exactly one Applied outcome.</summary>
-    internal bool EveryFrozenEntryApplied =>
-        _frozenEntryCount > 0
-        && _entryOutcomes.Length == _frozenEntryCount
-        && Array.TrueForAll(_entryOutcomes, outcome => outcome == DispatchFact.Applied);
-
+    /// <summary>Gets whether every frozen transaction entry has its own success, in order and with a matching count.</summary>
+    internal bool EveryFrozenEntryApplied { get; }
     private static string FullUrlOf(QualifiedIdentity reserved, ShardRegistry registry) =>
         registry.TryGetByAlias(reserved.ShardAlias, out ShardDescriptor? shard)
             ? registry.FullUrl(new ResourceKey(shard.Id, reserved.Type, reserved.Id))
