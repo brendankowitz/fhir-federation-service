@@ -1,0 +1,177 @@
+namespace Ignixa.Federation.Core.Placement;
+
+/// <summary>
+/// Runs a placement unit body under a declared lock set and restarts it from scratch when the body discovers an
+/// undeclared dependency or an unsealed predecessor.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Each attempt opens a fresh unit with <see cref="IPlacementCatalog.BeginAsync"/>, which returns only after it holds
+/// shared F, has verified the activation and database, and holds every lock in the set. The body then runs in full.
+/// When it throws <see cref="PlacementLockWideningRequiredException"/>, the runner disposes the unit (rolling it back
+/// and releasing every lock), opens a new unit under the union of the held set and
+/// <see cref="PlacementLockWideningRequiredException.Required"/>, and runs the whole body again: every read, decision,
+/// authorization and provisional mutation repeats. Locks are never widened while held.
+/// </para>
+/// <para>
+/// <b>Pending membership.</b> When the body throws <see cref="PlacementSettlementRequiredException"/> before any
+/// write, the runner disposes the unit first, releasing every lock, then calls the injected settle delegate (the
+/// <see cref="Evidence.IEvidenceRecovery.SettleAsync"/> path) for the predecessor attempt. Settlement takes the
+/// predecessor's complete manifest K in its own transaction, so the restart declares this unit's own lock set, never
+/// the predecessor's keys. The runner checks cancellation before settling. It restarts only when settlement reports
+/// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> or <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>;
+/// any other outcome, an undefined value included, and a settle call that throws, end at once with the payload-free
+/// <see cref="PlacementUnavailableException"/>; cancellation propagates. Settlement never returns, reissues or uses a
+/// send permit.
+/// </para>
+/// <para>
+/// <b>What survives a restart.</b> Only values the caller froze outside the body, such as the request fingerprint,
+/// allocated POST identifiers and frozen transaction mappings. Snapshots, provisional results, locked-read proofs
+/// and attempt GUIDs never survive; each unit assigns its own attempt GUID.
+/// </para>
+/// <para>
+/// <b>Bounds.</b> Widening and settlement share one budget: at most <see cref="MaxRestarts"/> restarts follow the
+/// first attempt, all under the caller's cancellation and deadline; one more request of either kind throws a
+/// payload-free <see cref="PlacementUnavailableException"/> (503). Only a request thrown by the live body restarts or
+/// settles, only before <see cref="IPlacementUnitOfWork.CommitStarted"/>, which the runner reads before disposing the
+/// unit, and only after the unit's disposal succeeds. Once commit has begun COMMIT may have been sent, so a request
+/// then also throws the payload-free 503 and the caller settles; it never settles or restarts here. A failure from
+/// disposal, a widening or settlement request included, never settles or restarts: it propagates like any other
+/// failure. Every other exception, including <see cref="PlacementConflictException"/>,
+/// <see cref="PlacementUnavailableException"/> from an uncertain COMMIT (which goes to settlement, never to restart)
+/// and <see cref="OperationCanceledException"/>, propagates after the unit is disposed.
+/// </para>
+/// <para>
+/// <b>Body.</b> The body does SQL and Blob evidence work only: no shard I/O, no dispatch, publication or
+/// acknowledgement. It completes its unit through <see cref="IPlacementUnitOfWork.CommitAsync"/>, with an empty
+/// evidence list when it made no effective change. The runner reads <see cref="IPlacementUnitOfWork.Outcome"/> before
+/// disposing the unit and returns the body's result only for
+/// <see cref="PlacementUnitOutcome.CommittedAndSealed"/> or <see cref="PlacementUnitOutcome.NoEffectiveChange"/>.
+/// Any other outcome means the body returned with staged work that is now rolled back, or swallowed a commit failure;
+/// that is a programming error, so the runner throws <see cref="InvalidOperationException"/>, never restarts and
+/// never maps it to 503. When commit had started, the caller still treats the unit as possibly committed.
+/// </para>
+/// </remarks>
+public static class PlacementUnitRunner
+{
+    /// <summary>The number of restarts, for widening and settlement together, allowed after the first attempt.</summary>
+    public const int MaxRestarts = 3;
+
+    /// <summary>
+    /// Runs <paramref name="body"/> in a unit under <paramref name="initial"/>, restarting on widening or after
+    /// settling an unsealed predecessor.
+    /// </summary>
+    /// <typeparam name="T">The body's result.</typeparam>
+    /// <param name="catalog">The catalog that opens each unit.</param>
+    /// <param name="initial">The lock set the first attempt declares.</param>
+    /// <param name="body">The unit body; it receives the open unit and <paramref name="cancellationToken"/>.</param>
+    /// <param name="settle">
+    /// Settles a predecessor attempt in its own transaction, normally <see cref="Evidence.IEvidenceRecovery.SettleAsync"/>.
+    /// It is called only while this runner holds no unit and returns the attempt's settled disposition; only
+    /// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> and <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>
+    /// let the runner restart.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Cancels before each attempt, and is passed to the catalog, the body and <paramref name="settle"/>.
+    /// </param>
+    /// <returns>The result of the attempt that completed.</returns>
+    /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// The body still required widening or settlement after <see cref="MaxRestarts"/> restarts, required either after
+    /// <see cref="IPlacementUnitOfWork.CommitStarted"/>, or settlement threw or reported any outcome other than
+    /// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> or <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>.
+    /// </exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The body returned while <see cref="IPlacementUnitOfWork.Outcome"/> was not terminal.
+    /// </exception>
+    public static async Task<T> RunAsync<T>(
+        IPlacementCatalog catalog,
+        PlacementLockSet initial,
+        Func<IPlacementUnitOfWork, CancellationToken, Task<T>> body,
+        Func<Guid, CancellationToken, Task<Evidence.AttemptOutcome>> settle,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(initial);
+        ArgumentNullException.ThrowIfNull(body);
+        ArgumentNullException.ThrowIfNull(settle);
+
+        PlacementLockSet locks = initial;
+        for (int restarts = 0; ; restarts++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            PlacementLockSet next = locks;
+            Guid? predecessor = null;
+            IPlacementUnitOfWork unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+            await using (unit.ConfigureAwait(false))
+            {
+                try
+                {
+                    T result = await body(unit, cancellationToken).ConfigureAwait(false);
+
+                    // Read while the unit is live. A body that returns with staged work it never committed, or that
+                    // swallowed a commit failure, has no terminal outcome: a programming error, never a restart or 503.
+                    return unit.Outcome is PlacementUnitOutcome.CommittedAndSealed or PlacementUnitOutcome.NoEffectiveChange
+                        ? result
+                        : throw new InvalidOperationException("The placement unit body returned without a committed and sealed or no-change outcome.");
+                }
+                catch (PlacementLockWideningRequiredException widening)
+                {
+                    ThrowIfRestartRefused(unit, restarts);
+                    next = locks.Union(widening.Required);
+                }
+                catch (PlacementSettlementRequiredException pending)
+                {
+                    ThrowIfRestartRefused(unit, restarts);
+                    predecessor = pending.PredecessorAttemptId;
+                }
+            }
+
+            // Reached only when the live body asked to widen or settle and disposal then succeeded, so no lock is
+            // held here; a disposal failure, either request included, propagated above like any other failure.
+            if (predecessor is Guid attempt)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await SettleAsync(settle, attempt, cancellationToken).ConfigureAwait(false);
+            }
+
+            locks = next;
+        }
+    }
+
+    // Read the phase while the unit is live: once commit has begun COMMIT may have been sent, so the outcome goes to
+    // settlement by the caller, never to a restart here.
+    private static void ThrowIfRestartRefused(IPlacementUnitOfWork unit, int restarts)
+    {
+        if (unit.CommitStarted || restarts == MaxRestarts)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Design",
+        "CA1031:Do not catch general exception types",
+        Justification = "Any settlement failure is uncertain and maps to the payload-free 503; its detail must not leak.")]
+    private static async Task SettleAsync(
+        Func<Guid, CancellationToken, Task<Evidence.AttemptOutcome>> settle, Guid attempt, CancellationToken cancellationToken)
+    {
+        Evidence.AttemptOutcome outcome;
+        try
+        {
+            outcome = await settle(attempt, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        // Only a sealed commit or a proven rollback settles the predecessor; pending, excluded, uncertain and any
+        // undefined value leave its conflicts blocked, so the request ends now rather than spending the budget.
+        if (outcome is not (Evidence.AttemptOutcome.CommittedSealed or Evidence.AttemptOutcome.ProvenRolledBack))
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+}

@@ -1,0 +1,496 @@
+using System.Collections.Frozen;
+using System.Security.Cryptography;
+using Ignixa.Federation.Core.Evidence;
+
+namespace Ignixa.Federation.Core.Placement;
+
+/// <summary>Sealed admission binding, shared unchanged by every continuation and outcome.</summary>
+public sealed class AdmissionBinding
+{
+    /// <summary>Freezes the original single-shard identity set before admission, including every transaction entry.</summary>
+    public AdmissionBinding(string ledgerKey, Guid admissionId, string fingerprint, Target target, IReadOnlyList<QualifiedIdentity> identities)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        LedgerKey = EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey));
+        AdmissionId = EvidenceGuard.Nonempty(admissionId, nameof(admissionId));
+        Fingerprint = EvidenceGuard.Sha256Hex(fingerprint, nameof(fingerprint));
+        Target = target;
+        Identities = identities.ToFrozenSet();
+        if (Identities.Count == 0 || Identities.Any(id => id is null || id.ShardAlias != target.ShardAlias))
+        {
+            throw new ArgumentException("Expected exact identities on one target shard.", nameof(identities));
+        }
+    }
+
+    /// <summary>
+    /// Gets the ledger lookup L from <see cref="IPlacementKeyProtector.ProtectLedgerLookup"/>, never the raw caller key.
+    /// The <see cref="PlacementLockClass.Ledger"/> applock over the same frame is a separate derivation.
+    /// </summary>
+    public string LedgerKey { get; }
+
+    /// <summary>Gets the original sealed admission ID.</summary>
+    public Guid AdmissionId { get; }
+
+    /// <summary>Gets the keyed fingerprint before substitutions, from <see cref="IPlacementKeyProtector.ProtectFingerprint"/>.</summary>
+    public string Fingerprint { get; }
+
+    /// <summary>Gets the pinned target and epoch.</summary>
+    public Target Target { get; }
+
+    /// <summary>Gets all exact identities, including the originally assigned POST IDs.</summary>
+    public FrozenSet<QualifiedIdentity> Identities { get; }
+}
+
+/// <summary>
+/// Unit-local authorization for one locked read. Issue only after fencing any previous claimant under the
+/// <c>Ledger:{Keyed}</c> applock (never under the lookup L, which names the row, not a lock), checking barriers
+/// under identity K and reauthorizing the original binding. Discard this authorization when its
+/// unit's work ends, and never persist it. The permit nonce exists only in the original holder's memory and is never
+/// persisted or logged. It remains inert until COMMIT is confirmed and the seal is verified. When the send consumes
+/// the permit, the nonce transfers to <see cref="ConsumedCapability"/>; the holder keeps it there for Complete and
+/// late Applied verification.
+/// </summary>
+public sealed class ClaimAuthorization
+{
+    internal ClaimAuthorization(DispatchState claim, DispatchScope scope, string fingerprint)
+    {
+        Claim = claim ?? throw new ArgumentNullException(nameof(claim));
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Fingerprint = EvidenceGuard.Sha256Hex(fingerprint, nameof(fingerprint));
+        Permit = new PermitSecret(scope);
+    }
+
+    internal DispatchState Claim { get; }
+    internal DispatchScope Scope { get; }
+    internal string Fingerprint { get; }
+    internal PermitSecret Permit { get; }
+}
+
+/// <summary>Holder-only nonce for one issuance. Never serialize, log or send it to a backend.</summary>
+internal sealed class PermitSecret
+{
+    internal const int NonceSize = 32;
+    private readonly DispatchScope _scope;
+    private byte[]? _nonce;
+
+    internal PermitSecret(DispatchScope scope)
+    {
+        _scope = scope;
+        _nonce = RandomNumberGenerator.GetBytes(NonceSize);
+        Commitment = Convert.ToHexStringLower(Compute(scope, _nonce));
+    }
+
+    internal string Commitment { get; }
+
+    /// <summary>Transfer the secret once, only after verifying irreversible consumption of this sealed permit.</summary>
+    /// <remarks>Validates the hash before taking the nonce, so a malformed reference never destroys the witness.</remarks>
+    internal ConsumedCapability Consume(string consumptionHash)
+    {
+        EvidenceGuard.Sha256Hex(consumptionHash, nameof(consumptionHash));
+        byte[] nonce = Interlocked.Exchange(ref _nonce, null)
+            ?? throw new InvalidOperationException("Permit already consumed.");
+        return new ConsumedCapability(_scope, consumptionHash, nonce);
+    }
+
+    internal static byte[] Compute(DispatchScope scope, byte[] nonce)
+    {
+        byte[] frame = PlacementFraming.Frame(
+            "Ignixa.Federation/permitCommitment/v1"u8.ToArray(),
+            scope.ActivationId.ToByteArray(bigEndian: true),
+            scope.AdmissionId.ToByteArray(bigEndian: true),
+            scope.PermitId.ToByteArray(bigEndian: true),
+            scope.DispatchId.ToByteArray(bigEndian: true),
+            nonce);
+        try
+        {
+            return SHA256.HashData(frame);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(frame);
+        }
+    }
+}
+
+/// <summary>
+/// Non-transferable witness retained only by the original live execution after irreversible consumption.
+/// It cannot send. Neither the consumption record nor the sealed commitment contains the private nonce.
+/// Losing it permanently closes the holder-only path; in this contract version recovery then needs a fence verified
+/// via <see cref="IDispatchFence"/>.
+/// </summary>
+public sealed class ConsumedCapability
+{
+    private readonly byte[] _nonce;
+
+    internal ConsumedCapability(DispatchScope scope, string consumptionHash, byte[] nonce)
+    {
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        ConsumptionHash = EvidenceGuard.Sha256Hex(consumptionHash, nameof(consumptionHash));
+        _nonce = nonce is { Length: PermitSecret.NonceSize } ? nonce
+            : throw new ArgumentException("Expected the holder's 32-byte nonce.", nameof(nonce));
+    }
+
+    internal DispatchScope Scope { get; }
+    internal string ConsumptionHash { get; }
+
+    internal bool Matches(string commitment) =>
+        CryptographicOperations.FixedTimeEquals(PermitSecret.Compute(Scope, _nonce), Convert.FromHexString(commitment));
+
+    /// <summary>Whether this is the witness of the permit sealed on <paramref name="locked"/>, compared in fixed time.</summary>
+    internal bool Holds(DispatchState locked) =>
+        locked.Scope == Scope && locked.PermitCommitment is { } commitment && Matches(commitment);
+}
+
+/// <summary>
+/// What a unit-verified dispatch record attests. Indeterminate results (5xx, timeout, transport error, torn write or
+/// a status the certified profile does not cover) have no fact, so they can never end the operation.
+/// </summary>
+internal enum DispatchFact
+{
+    /// <summary>The send has conclusively ended; this says nothing about its effect.</summary>
+    Finished,
+
+    /// <summary>Certified attributable success for the exact scope.</summary>
+    Applied,
+
+    /// <summary>
+    /// An authenticated whole-dispatch fact that no copy applied and none still can. Only a
+    /// <see cref="WholeDispatchCertification"/> establishes it; a rejection status alone never does.
+    /// </summary>
+    DefinitelyNotApplied,
+}
+
+/// <summary>Why a whole dispatch is certified to have had no effect. Read-back and idempotency lookup are not bases.</summary>
+internal enum WholeDispatchBasis
+{
+    /// <summary>
+    /// A certified end-to-end at-most-once guarantee across client library, intermediaries, proxies, queues and
+    /// backend, plus an attributable rejection that precedes every effect.
+    /// </summary>
+    AtMostOnceRejection = 1,
+
+    /// <summary>Independent certified evidence that no copy of the dispatch applied and none still can.</summary>
+    IndependentNoEffect = 2,
+}
+
+/// <summary>
+/// Unit-verified certification that one whole dispatch, including every transaction entry and every copy in
+/// flight, had no effect. The only way to construct DefinitelyNotApplied evidence.
+/// </summary>
+public sealed class WholeDispatchCertification
+{
+    internal WholeDispatchCertification(DispatchScope scope, WholeDispatchBasis basis, string contentHash)
+    {
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Basis = Enum.IsDefined(basis) ? basis : throw new ArgumentOutOfRangeException(nameof(basis));
+        ContentHash = EvidenceGuard.Sha256Hex(contentHash, nameof(contentHash));
+    }
+
+    internal DispatchScope Scope { get; }
+    internal WholeDispatchBasis Basis { get; }
+    internal string ContentHash { get; }
+}
+
+/// <summary>Unit-verified reference to a durable dispatch-finished record or attributable whole-operation outcome.</summary>
+public sealed class DispatchEvidence
+{
+    internal DispatchEvidence(DispatchScope scope, DispatchFact fact, string contentHash)
+        : this(scope, fact, contentHash, certification: null)
+    {
+    }
+
+    /// <exception cref="ArgumentException">
+    /// DefinitelyNotApplied lacks a certification for this exact scope, or another fact carries one.
+    /// </exception>
+    internal DispatchEvidence(DispatchScope scope, DispatchFact fact, string contentHash, WholeDispatchCertification? certification)
+    {
+        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Fact = fact;
+        ContentHash = EvidenceGuard.Sha256Hex(contentHash, nameof(contentHash));
+        if (fact == DispatchFact.DefinitelyNotApplied ? certification?.Scope != scope : certification is not null)
+        {
+            throw new ArgumentException(
+                "DefinitelyNotApplied, and only DefinitelyNotApplied, carries a whole-dispatch certification for its scope.",
+                nameof(certification));
+        }
+
+        Certification = certification;
+    }
+
+    internal DispatchScope Scope { get; }
+    internal DispatchFact Fact { get; }
+    internal string ContentHash { get; }
+
+    /// <summary>
+    /// Gets the whole-dispatch certification behind DefinitelyNotApplied, otherwise <see langword="null"/>. Kept so the
+    /// sealed Completed or Resolved record can bind its basis and content hash.
+    /// </summary>
+    internal WholeDispatchCertification? Certification { get; }
+
+    internal bool IsDefinite => Fact is DispatchFact.Applied or DispatchFact.DefinitelyNotApplied;
+}
+
+/// <summary>
+/// Unit-owned evidence that the original live holder's dispatch conclusively finished with a certified definite
+/// outcome. Never accepted from the caller or recovery, which have no nonce.
+/// </summary>
+public sealed class CompletionProof
+{
+    internal CompletionProof(DispatchState locked, ConsumedCapability consumed, DispatchEvidence finished, DispatchEvidence outcome)
+    {
+        Locked = locked ?? throw new ArgumentNullException(nameof(locked));
+        Consumed = consumed ?? throw new ArgumentNullException(nameof(consumed));
+        Finished = finished ?? throw new ArgumentNullException(nameof(finished));
+        Outcome = outcome ?? throw new ArgumentNullException(nameof(outcome));
+        if (locked.Transition != EvidenceTransitions.Dispatched || !consumed.Holds(locked))
+        {
+            throw new InvalidOperationException("Missing or mismatched live holder proof.");
+        }
+    }
+
+    internal DispatchState Locked { get; }
+    internal ConsumedCapability Consumed { get; }
+    internal DispatchEvidence Finished { get; }
+    internal DispatchEvidence Outcome { get; }
+}
+
+/// <summary>Unit-owned evidence for the original live holder only, never accepted from the caller or recovery.</summary>
+public sealed class LateAppliedProof
+{
+    internal LateAppliedProof(DispatchState locked, ConsumedCapability consumed, DispatchEvidence finished, DispatchEvidence success)
+    {
+        Locked = locked ?? throw new ArgumentNullException(nameof(locked));
+        Consumed = consumed ?? throw new ArgumentNullException(nameof(consumed));
+        Finished = finished ?? throw new ArgumentNullException(nameof(finished));
+        Success = success ?? throw new ArgumentNullException(nameof(success));
+        if (locked.Transition != EvidenceTransitions.Unknown || !consumed.Holds(locked))
+        {
+            throw new InvalidOperationException("Missing or mismatched live holder proof.");
+        }
+    }
+
+    internal DispatchState Locked { get; }
+    internal ConsumedCapability Consumed { get; }
+    internal DispatchEvidence Finished { get; }
+    internal DispatchEvidence Success { get; }
+}
+
+/// <summary>
+/// Pure transition decisions for a locked ledger row. No state or method here contains or returns a capability.
+/// </summary>
+/// <remarks>
+/// Settle pending obligations first. Under shared F and exclusive K including the <c>Ledger:{Keyed}</c> applock
+/// and every exact identity, reread latest committed state, conditionally change that same row, commit and seal. Never reuse a stale
+/// decision. Only this serialization makes a transition unique; constructing a candidate does not persist it.
+/// Persist and restore the entire binding, frozen reference map, reservations, expectations and conflict
+/// barriers across transactions and recovery. Invalid transitions are refused, not alternative send paths.
+/// The state table in docs/vnext/write-placement.md (Dispatch state machine) is the contract: the live holder goes
+/// Claimed → Dispatched → Completed; otherwise Dispatched → Unknown → Resolved. Completed and Resolved are terminal.
+/// </remarks>
+public sealed class DispatchState
+{
+    /// <summary>Starts at a sealed Claimed admission, never at an unverified evidence record.</summary>
+    public DispatchState(AdmissionBinding binding)
+        : this(binding ?? throw new ArgumentNullException(nameof(binding)), EvidenceTransitions.Claimed)
+    {
+    }
+
+    private DispatchState(AdmissionBinding binding, string transition)
+    {
+        Binding = binding;
+        Transition = transition;
+    }
+
+    private DispatchState(DispatchState prior, string transition)
+    {
+        Binding = prior.Binding;
+        Transition = transition;
+        Scope = prior.Scope;
+        SendDeadline = prior.SendDeadline;
+        PermitCommitment = prior.PermitCommitment;
+    }
+
+    /// <summary>Gets the original immutable admission.</summary>
+    public AdmissionBinding Binding { get; }
+
+    /// <summary>Gets the current ledger transition: Claimed, Dispatched, Unknown, Completed or Resolved.</summary>
+    public string Transition { get; }
+
+    /// <summary>Gets the original dispatch identifiers after authorization.</summary>
+    public DispatchScope? Scope { get; private init; }
+
+    /// <summary>Gets the sealed UTC deadline after authorization, never proof of revocation.</summary>
+    public DateTimeOffset? SendDeadline { get; private init; }
+
+    /// <summary>
+    /// Gets the sealed Dispatched <c>permitCommitment</c>, retained through Unknown and recovery, never the nonce.
+    /// Lowercase SHA-256 of the framed v1 domain, four original network-order scope GUIDs and holder nonce.
+    /// </summary>
+    public string? PermitCommitment { get; private init; }
+
+    /// <summary>
+    /// Rebuilds a persisted ledger state after a restart so a provider can apply <see cref="Blocks"/>,
+    /// <see cref="RecordUnknown"/>, <see cref="Resolve"/> and the holder paths. Returns state only: it never returns
+    /// or creates a capability, nonce, authorization or proof.
+    /// </summary>
+    /// <remarks>
+    /// The inputs must come from the authenticated, sealed ledger record the provider has verified; Restore checks
+    /// only their consistency. Claimed carries no scope, deadline or commitment. Dispatched, Unknown, Completed and
+    /// Resolved carry all three: a scope for this binding's admission, a UTC deadline and a 64-character lowercase
+    /// hex commitment. A restored state grants nothing. Authorizing a restored Claimed needs a unit-issued
+    /// <see cref="ClaimAuthorization"/> for that instance, and the holder paths need the live holder's nonce to match
+    /// the restored commitment, so in this contract version a fabricated commitment is settled only through a fence
+    /// verified via <see cref="IDispatchFence"/>.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="binding"/> or <paramref name="transition"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// The transition is not a dispatch ledger transition, or the other inputs are inconsistent with it.
+    /// </exception>
+    public static DispatchState Restore(
+        AdmissionBinding binding, string transition, DispatchScope? scope, DateTimeOffset? sendDeadline, string? permitCommitment)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        ArgumentNullException.ThrowIfNull(transition);
+        if (transition == EvidenceTransitions.Claimed)
+        {
+            return scope is null && sendDeadline is null && permitCommitment is null
+                ? new DispatchState(binding)
+                : throw new ArgumentException("A Claimed record carries no scope, deadline or commitment.", nameof(transition));
+        }
+
+        if (transition is not (EvidenceTransitions.Dispatched or EvidenceTransitions.Unknown
+            or EvidenceTransitions.Completed or EvidenceTransitions.Resolved))
+        {
+            throw new ArgumentException("Not a dispatch ledger transition.", nameof(transition));
+        }
+
+        if (scope is null || sendDeadline is not { } deadline || permitCommitment is null)
+        {
+            throw new ArgumentException("A dispatched record carries its scope, deadline and commitment.", nameof(transition));
+        }
+
+        if (scope.AdmissionId != binding.AdmissionId)
+        {
+            throw new ArgumentException("The scope belongs to another admission.", nameof(scope));
+        }
+
+        if (deadline.Offset != TimeSpan.Zero)
+        {
+            throw new ArgumentException("The sealed deadline is UTC.", nameof(sendDeadline));
+        }
+
+        return new DispatchState(binding, transition)
+        {
+            Scope = scope,
+            SendDeadline = deadline,
+            PermitCommitment = EvidenceGuard.Sha256Hex(permitCommitment, nameof(permitCommitment)),
+        };
+    }
+
+    /// <summary>
+    /// Proposes the only Claimed → Dispatched transition. For an abandoned claim exclusively fence the prior
+    /// claimant under the <c>Ledger:{Keyed}</c> applock; reauthorize the original grant, profile, epoch, target,
+    /// exact reservations, frozen mappings and conditions. Active duplicates return 409. Never reclaim or reissue a dispatched permit.
+    /// </summary>
+    public DispatchState Authorize(ClaimAuthorization authorization, DateTimeOffset sendDeadline)
+    {
+        ArgumentNullException.ThrowIfNull(authorization);
+        if (Transition != EvidenceTransitions.Claimed || authorization.Claim != this
+            || authorization.Scope.AdmissionId != Binding.AdmissionId || authorization.Fingerprint != Binding.Fingerprint)
+        {
+            throw new InvalidOperationException("Authorization requires the exclusively held original claim.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Dispatched)
+        {
+            Scope = authorization.Scope,
+            SendDeadline = sendDeadline.ToUniversalTime(),
+            PermitCommitment = authorization.Permit.Commitment,
+        };
+    }
+
+    /// <summary>
+    /// Proposes the only Dispatched → Completed transition, for the original live holder's conclusively finished send
+    /// with a certified definite outcome: Applied, or DefinitelyNotApplied backed by a
+    /// <see cref="WholeDispatchCertification"/>. A rejection status alone is indeterminate. The unit verifies the
+    /// holder nonce against the sealed commitment on this exact locked read before constructing the proof.
+    /// Indeterminate results have no outcome evidence; the operation stays Dispatched until Unknown is due. Recovery
+    /// and other actors have no nonce and go through Unknown and, in this contract version, a fenced resolution instead. Completion lifts the
+    /// barrier; after DefinitelyNotApplied a reserved identity stays Reserved.
+    /// </summary>
+    public DispatchState Complete(CompletionProof proof)
+    {
+        ArgumentNullException.ThrowIfNull(proof);
+        if (Transition != EvidenceTransitions.Dispatched || proof.Locked != this
+            || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
+            || proof.Outcome.Scope != Scope || !proof.Outcome.IsDefinite)
+        {
+            throw new InvalidOperationException("Completion requires the live holder's finished definite outcome.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Completed);
+    }
+
+    /// <summary>
+    /// Records indeterminacy strictly after deadline plus skew, without revocation or declaring holder loss.
+    /// The send may still execute. Release nothing, never resend, and return 409 to same-key retries.
+    /// </summary>
+    public DispatchState RecordUnknown(DateTimeOffset now, TimeSpan skew)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(skew, TimeSpan.Zero);
+        if (Transition != EvidenceTransitions.Dispatched || SendDeadline is not { } deadline || now - deadline <= skew)
+        {
+            throw new InvalidOperationException("Dispatch has not passed its deadline and skew margin.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Unknown);
+    }
+
+    /// <summary>
+    /// Requires both valid attribution of a definite outcome, Applied or certified whole-dispatch
+    /// DefinitelyNotApplied, and, in this contract version, a fence verified via <see cref="IDispatchFence"/> (fence
+    /// plus drain), even for Applied or attested outcomes. A later contract version may add other certified
+    /// resolution proofs. Without the fence, an attestation is audit-only and the state remains Unknown. Operator
+    /// resolution stays disabled until its audit transition and verification are defined.
+    /// </summary>
+    /// <remarks>
+    /// Call this on a freshly locked read of the <c>Unknown</c> row, in the unit that commits the transition. Unlike a
+    /// claim authorization or holder proof, <paramref name="proof"/> is not bound to a read instance: a fence is
+    /// irreversible for the whole operation, so it may come from an earlier unit and outlive a reread. The comparison
+    /// is of scopes only, so before calling this the same unit must reverify the proof through
+    /// <see cref="IDispatchFence.VerifyAsync"/>; a well-formed proof is not evidence of drain.
+    /// </remarks>
+    public DispatchState Resolve(DispatchFenceProof? proof, DispatchEvidence outcome)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+        if (Transition != EvidenceTransitions.Unknown || proof is null || proof.Scope != Scope
+            || outcome.Scope != Scope || !outcome.IsDefinite)
+        {
+            throw new InvalidOperationException("Resolution requires matching drain and outcome evidence.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Resolved);
+    }
+
+    /// <summary>
+    /// Allows only the original live holder's certified final Applied outcome as operation-specific fence
+    /// and drain. The unit must verify the holder nonce against the sealed commitment on this exact locked
+    /// read before constructing the proof. A competing resolution wins; durable records alone never suffice.
+    /// </summary>
+    public DispatchState ResolveLateApplied(LateAppliedProof proof)
+    {
+        ArgumentNullException.ThrowIfNull(proof);
+        if (Transition != EvidenceTransitions.Unknown || proof.Locked != this
+            || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
+            || proof.Success.Scope != Scope || proof.Success.Fact != DispatchFact.Applied)
+        {
+            throw new InvalidOperationException("Late result cannot settle this dispatch.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Resolved);
+    }
+
+    /// <summary>One overlapping exact identity blocks the entire competing mutation, regardless of key or interaction.</summary>
+    public bool Blocks(IEnumerable<QualifiedIdentity> mutations) =>
+        Transition is EvidenceTransitions.Dispatched or EvidenceTransitions.Unknown && Binding.Identities.Overlaps(mutations);
+}
