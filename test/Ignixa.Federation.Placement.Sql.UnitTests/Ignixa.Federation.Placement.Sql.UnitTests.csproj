@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ignixa.Federation.Placement.Sql\Ignixa.Federation.Placement.Sql.csproj" />
+  </ItemGroup>
+
+  <!-- Catalog-loading cases: Fixtures/{case}/{set}/{file}, embedded under that path like the production Migrations. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Fixtures\**\*.sql" LogicalName="Fixtures/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>
