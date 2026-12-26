@@ -144,6 +144,22 @@ internal sealed class SearchHost : IDisposable
     /// <summary>Gets the connections an <see cref="SearchHostSetup.Http2Only"/> client has opened.</summary>
     public int Connections => Volatile.Read(ref _connections);
 
+    /// <summary>
+    /// Waits until the caller admission holds exactly <paramref name="permits"/> permits. A permit is released when the
+    /// server finishes a response, slightly after the client has it, so a test that sends its next request at a
+    /// concurrency limit waits here, on the server's own count, instead of retrying the request it asserts.
+    /// </summary>
+    public async Task WaitForPermitsAsync(int permits)
+    {
+        Api.Budgets.CallerAdmissions admissions = Services.GetRequiredService<Api.Budgets.CallerAdmissions>();
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        while ((admissions.Current?.InFlight ?? 0) != permits)
+        {
+            await Task.Delay(5, guard.Token).ConfigureAwait(false);
+        }
+    }
+
     public async Task WaitForReadinessAsync()
     {
         using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
