@@ -155,6 +155,11 @@ public sealed class MigrationScriptTests
     [InlineData("0001_.sql")]
     [InlineData("0001_name.SQL")]
     [InlineData("0001_name.sql.bak")]
+    [InlineData("0001_name.Sql")]
+    [InlineData("0001_name.txt")]
+    [InlineData("0001_name")]
+    [InlineData("0001_name.sql\n")]
+    [InlineData("0001_name.sql ")]
     [InlineData("0000_zero.sql")]
     public void MalformedFileName_IsRefused(string fileName)
     {

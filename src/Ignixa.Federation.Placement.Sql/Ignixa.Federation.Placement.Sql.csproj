@@ -18,10 +18,12 @@
     <ProjectReference Include="..\Ignixa.Federation.Core\Ignixa.Federation.Core.csproj" />
   </ItemGroup>
 
-  <!-- Migration scripts: Migrations/{set}/{NNNN}_{name}.sql, embedded under that path. RecursiveDir uses the host's
-       separator, so the loader normalizes it to '/'. -->
+  <!-- Migration scripts: Migrations/{set}/{NNNN}_{name}.sql, embedded under that path. Every file under Migrations is
+       embedded, not just *.sql: the loader refuses any embedded resource whose name does not conform, so a misnamed
+       file (0003_table.sql.bak, 0003_Table.SQL) fails the load instead of being skipped while verification passes.
+       RecursiveDir uses the host's separator, so the loader normalizes it to '/'. -->
   <ItemGroup>
-    <EmbeddedResource Include="Migrations\**\*.sql" LogicalName="Migrations/%(RecursiveDir)%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Migrations\**\*" LogicalName="Migrations/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

@@ -61,12 +61,78 @@ public sealed class MigrationCatalogLoadTests
     [InlineData("late", "missing version 0001")]
     [InlineData("malformed", "0001-First.sql")]
     [InlineData("batch", "GO")]
+    [InlineData("badext-last", "0002_b.sql.bak")]
+    [InlineData("badname-middle", "0002_B.SQL")]
+    [InlineData("badcase", "0001_Name.sql")]
+    [InlineData("badtext", "notes.txt")]
+    [InlineData("loose-text", "README.md")]
     public void Load_InvalidFolder_FailsNamingTheProblem(string fixture, string expected)
     {
         MigrationCatalogException error = Should.Throw<MigrationCatalogException>(
             () => MigrationCatalog.Load(Fixtures, $"Fixtures/{fixture}", ["control"]));
 
         error.Message.ShouldContain(expected);
+    }
+
+    [Fact]
+    public void Load_BadExtensionOnTheLastScript_IsRefusedEvenThoughNoGapShows()
+    {
+        // 0001_a.sql plus 0002_b.sql.bak: were the .bak skipped, the set would be contiguous and load as one script.
+        MigrationCatalogException error = Should.Throw<MigrationCatalogException>(
+            () => MigrationCatalog.Load(Fixtures, "Fixtures/badext-last", ["control"]));
+
+        error.Message.ShouldContain("is not named NNNN_name.sql");
+        error.Message.ShouldContain("control/0002_b.sql.bak");
+    }
+
+    [Fact]
+    public void Load_BadNameInTheMiddle_IsRefusedForItsNameNotAsAGap()
+    {
+        MigrationCatalogException error = Should.Throw<MigrationCatalogException>(
+            () => MigrationCatalog.Load(Fixtures, "Fixtures/badname-middle", ["control"]));
+
+        error.Message.ShouldContain("is not named NNNN_name.sql");
+        error.Message.ShouldContain("control/0002_B.SQL");
+        error.Message.ShouldNotContain("missing version");
+    }
+
+    [Fact]
+    public void Shipped_EmbeddedMigrationResources_EqualTheFilesUnderTheSourceMigrationsFolder()
+    {
+        // Catches a build change that stops embedding a file: the shipped assembly must carry exactly the source tree's
+        // Migrations files under their logical names, nothing missing and nothing extra.
+        string[] embedded =
+        [
+            .. typeof(MigrationCatalog).Assembly.GetManifestResourceNames()
+                .Where(name => name.StartsWith("Migrations/", StringComparison.Ordinal))
+                .Select(name => name.Replace('\\', '/'))
+                .Order(StringComparer.Ordinal),
+        ];
+
+        string migrations = Path.Combine(FindSolutionDirectory(), "src", "Ignixa.Federation.Placement.Sql", "Migrations");
+        string[] onDisk =
+        [
+            .. Directory.EnumerateFiles(migrations, "*", SearchOption.AllDirectories)
+                .Select(path => "Migrations/" + Path.GetRelativePath(migrations, path).Replace('\\', '/'))
+                .Order(StringComparer.Ordinal),
+        ];
+
+        onDisk.ShouldNotBeEmpty();
+        embedded.ShouldBe(onDisk);
+    }
+
+    private static string FindSolutionDirectory()
+    {
+        for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Ignixa.Federation.slnx")))
+            {
+                return directory.FullName;
+            }
+        }
+
+        throw new DirectoryNotFoundException(
+            $"No directory containing Ignixa.Federation.slnx is above '{AppContext.BaseDirectory}'; the shipped-resource parity test cannot locate the source tree.");
     }
 
     [Fact]

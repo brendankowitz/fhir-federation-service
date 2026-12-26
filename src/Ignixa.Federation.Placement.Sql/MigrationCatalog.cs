@@ -80,7 +80,8 @@ internal sealed partial class MigrationCatalog
 
     /// <summary>
     /// Loads the named sets from the resources under <c>{root}/</c> in <paramref name="assembly"/>. Every resource under
-    /// the root must sit directly in a named set's folder.
+    /// the root must sit directly in a named set's folder and be named exactly <c>NNNN_name.sql</c>; the build embeds
+    /// every file under <c>Migrations</c>, so a misnamed file is refused here rather than silently skipped.
     /// </summary>
     /// <param name="assembly">The assembly whose embedded resources hold the scripts.</param>
     /// <param name="root">The resource folder holding one folder per set, such as <c>Migrations</c>.</param>

@@ -72,7 +72,7 @@ internal sealed partial class MigrationScript
         if (!match.Success)
         {
             throw new MigrationCatalogException(
-                $"Migration script '{set}/{fileName}' is not named NNNN_name.sql (four digits, then lowercase letters, digits and single underscores).");
+                $"Migration script '{set}/{fileName}' is not named NNNN_name.sql (four digits, then lowercase letters, digits and single underscores, then a lowercase .sql extension). Every file under Migrations is embedded, so a misnamed file is refused rather than skipped.");
         }
 
         int version = int.Parse(match.Groups["version"].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture);
@@ -132,7 +132,7 @@ internal sealed partial class MigrationScript
         return text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
     }
 
-    [GeneratedRegex(@"^(?<version>[0-9]{4})_(?<name>[a-z0-9]+(?:_[a-z0-9]+)*)\.sql$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?<version>[0-9]{4})_(?<name>[a-z0-9]+(?:_[a-z0-9]+)*)\.sql\z", RegexOptions.CultureInvariant)]
     private static partial Regex FileNamePattern();
 
     // A line whose first token is GO is refused, whatever follows it (nothing, a count, "--", "/* */", ";" or anything

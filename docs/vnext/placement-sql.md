@@ -25,9 +25,11 @@ A script lives at `src/Ignixa.Federation.Placement.Sql/Migrations/{set}/{NNNN}_{
 
 No foreign key crosses sets: a set's objects reference only its own schema, so each owner numbers and evolves their set independently.
 
-**To add a script**, add the next-numbered file to the set's folder. Never edit, rename or renumber an applied script; add a new one instead.
+**To add a script**, add the next-numbered file to the set's folder. Never edit, rename or renumber an applied script; add a new one instead. The file must be named exactly `{NNNN}_{name}.sql`, with a lowercase `.sql` extension.
 
-**To add a set**, create its folder and add one line, its name, to `MigrationCatalog.RegisteredSets`, in the position it should run. Its first script creates its schema. The catalog is static: no reflection or assembly scanning discovers sets. Loading fails fast on a malformed file name, a duplicate or missing number, or a script under a folder that is not a registered set.
+**Every file under `Migrations` is embedded, and any nonconforming one is refused at load.** The project embeds `Migrations\**\*`, not just `*.sql`, and the loader refuses, naming the resource, any embedded resource under `Migrations/` that is not exactly `Migrations/{set}/{NNNN}_{name}.sql` with a registered `{set}`: a wrong extension (`.sql.bak`, `.SQL`, `.txt`), a wrong-case or malformed name (`0002_B.sql`), a file directly under `Migrations/` with no set folder, an unknown set folder, or a folder nested under a set (`ledger/sub/0001_x.sql`). A non-`.sql` file is never hashed or run. The reason: if the build skipped a misnamed file, a migration could vanish while the gap check passed (a misnamed last script leaves no gap) and `VerifyAsync` reported success without it. A unit test compares the shipped assembly's `Migrations/` resources with the files in the source tree, so a build change that stops embedding a file also fails.
+
+**To add a set**, create its folder and add one line, its name, to `MigrationCatalog.RegisteredSets`, in the position it should run. Its first script creates its schema. The catalog is static: no reflection or assembly scanning discovers sets. Loading fails fast on a nonconforming file name or extension, a duplicate or missing number, a file with no set folder or nested below one, or a script under a folder that is not a registered set.
 
 Each script commits in its own transaction with its history row. The exception is the `control` set's bootstrap: `0001_control_schema` and `0002_schema_migration` run before the history table exists, so they commit together, with both history rows, in one transaction. Use only DDL that is legal inside a user transaction.
 
