@@ -102,6 +102,18 @@ internal sealed class CallerAdmission
     /// <summary>Gets how many idle entries eviction has inspected; tests compare it, not timings.</summary>
     internal long EvictionInspections => Interlocked.Read(ref _inspections);
 
+    /// <summary>Gets the permits held now across all principals; tests wait on it rather than on a request's timing.</summary>
+    internal int InFlight
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _inFlight;
+            }
+        }
+    }
+
     /// <summary>Gets the number of principals tracked now.</summary>
     internal int TrackedPrincipals
     {
@@ -333,6 +345,9 @@ internal sealed class CallerAdmission
 internal sealed class CallerAdmissions
 {
     private CallerAdmission? _instance;
+
+    /// <summary>Gets the shared admission once created, or <see langword="null"/> before the first search is built.</summary>
+    internal CallerAdmission? Current => Volatile.Read(ref _instance);
 
     /// <summary>Gets the shared admission, creating it from <paramref name="limits"/> on first use.</summary>
     /// <param name="limits">The validated startup options.</param>

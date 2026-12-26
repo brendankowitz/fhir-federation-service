@@ -52,22 +52,30 @@ public sealed class WriteAdmissionTests
         using SearchHost host = Start(concurrency: 1);
         string caller = ReaderAndWriter(host);
 
+        // Each write's permit is released when the server finishes its response, slightly after the client has the answer,
+        // so every next step waits for the server's own count to return to zero rather than racing it.
         (await WriteAsync(host, caller, Patient)).StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
+        await host.WaitForPermitsAsync(0);
         (await WriteAsync(host, caller, "not json")).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        await host.WaitForPermitsAsync(0);
         (await WriteAsync(host, caller, new string('x', Api.Writes.QualifiedWrites.MaxBodyBytes + 1))).StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+        await host.WaitForPermitsAsync(0);
 
-        // A body that never finishes holds the only slot until its client gives up.
+        // A body that never finishes holds the only slot until its client gives up. The server's count proves the write
+        // was admitted before anything else is sent, so no other request can take the slot first.
         using var stalled = new StalledContent();
         using var abort = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
 #pragma warning disable CA2025 // The send is awaited below, inside the scope of both disposables.
         Task<SearchResult> hung = SendAsync(host, caller, stalled, abort.Token);
 #pragma warning restore CA2025
-        await stalled.Started.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-        await WaitUntilAsync(async () => (await host.GetAsync("/Patient?name=Orchid", caller)).StatusCode == HttpStatusCode.TooManyRequests);
+        await host.WaitForPermitsAsync(1);
+        (await host.GetAsync("/Patient?name=Orchid", caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        hung.IsCompleted.ShouldBeFalse("the stalled write still holds the slot");
 
         await abort.CancelAsync();
         await Should.ThrowAsync<OperationCanceledException>(hung);
-        await WaitUntilAsync(async () => (await host.GetAsync("/Patient?name=Orchid", caller)).StatusCode == HttpStatusCode.OK);
+        await host.WaitForPermitsAsync(0);
+        (await host.GetAsync("/Patient?name=Orchid", caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     private static SearchHost Start(int concurrency = 100, int requestsPerMinute = 6000, int burst = 1000) =>
@@ -99,28 +107,15 @@ public sealed class WriteAdmissionTests
         return await SearchResult.ReadAsync(response);
     }
 
-    private static async Task WaitUntilAsync(Func<Task<bool>> condition)
-    {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(30));
-        while (!await condition())
-        {
-            await Task.Delay(20, guard.Token);
-        }
-    }
-
     // Sends the start of a JSON body with no length, then waits until the request is cancelled.
     private sealed class StalledContent : HttpContent
     {
         public StalledContent() => Headers.ContentType = MediaTypeHeaderValue.Parse("application/fhir+json");
 
-        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
         {
             await stream.WriteAsync("{\"resourceType\":"u8.ToArray(), cancellationToken);
             await stream.FlushAsync(cancellationToken);
-            Started.TrySetResult();
             await Task.Delay(Timeout.Infinite, cancellationToken);
         }
 
