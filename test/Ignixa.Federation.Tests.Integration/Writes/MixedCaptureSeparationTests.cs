@@ -46,7 +46,8 @@ public sealed class MixedCaptureSeparationTests
         OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(
             () => StartSeededAsync(settings, setup, setup.Capabilities!));
 
-        failure.Message.ShouldBe(Overlap);
+        // The builder's read host and the copy's differ (Roles), which startup also reports (#77).
+        failure.Failures.ShouldBe([Overlap, FederationPolicy.ChangedDuringStartup("Federation:Host")]);
     }
 
     /// <summary>

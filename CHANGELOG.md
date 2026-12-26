@@ -16,6 +16,38 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   validated (including a required `Idempotency-Key`), then refused with 503 `transient`: no write is dispatched and no
   write credential is acquired until the mutation ledger exists. Disabled, every write keeps the v1 405.
 
+### Upgrade notes
+
+Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
+startup with the path-only message shown, which never echoes a value. Fix the configuration as described.
+
+- **Unknown `Auth` field.** Used to start, ignoring the field (for example a `Comment`). Now fails:
+  `Federation:Shards:{n}:Auth: must hold only Type, Resource, ClientId, TenantId and SecretName.` Remove the field. With
+  writes enabled the same applies to `WriteAuth`; with writes disabled `WriteAuth` is still not read.
+- **`Auth` field written as `null`, `""`, whitespace, `{}` or `[]`.** Used to start, reading the field as unset; a
+  `null` or blank `ClientId` silently selected the host's system-assigned managed identity. Now fails:
+  `Federation:Shards:{n}:Auth:{Field}: must be a single non-blank value; omit it to leave it unset.` Omit the field to
+  leave it unset, or give it a value. This is checked by the catalog backend's reader and by the settings copy a
+  seeded host binds.
+- **`Auth` written as `null` or `{}` on a host that starts cold without the catalog backend.** Used to start, failing
+  only when a view was prepared. Now fails at startup: `Federation:Shards:{n}:Auth: must be an object holding the
+  credential's settings.` Write `Auth` as an object with its settings. (Every other non-object `Auth` already failed
+  startup and now reports this message.)
+- **`Federation:Host:Roles` of another shape.** Used to start in these cases, either granting nothing or granting from a
+  misread shape: `Roles` written as a single value, `""`, `[]`, `null` or `{}`; an array of type arrays (`[["Patient"]]`,
+  which granted a role named `0`) or any role name of digits only; a role written as an object with named keys
+  instead of an array; and, from providers with flat keys, a value alongside nested settings at `Roles`, a role or a
+  type entry, or a type index that is not ASCII digits. Now fails: `Federation:Host:Roles is missing or invalid.` Write
+  `Roles` as an object of role names, each an array of resource types. An absent `Roles` still starts and grants
+  nothing.
+- **A configuration reload while the host starts.** Used to start with the read host, the catalog transport's
+  `Timeouts:BackendCall` and `Limits:MaxResponseBytes`, or the stock Redis `Tokens:MaxInlineTokenBytes` taken from one
+  configuration and the rest of the settings from a later one. Now fails: `<path> changed during startup; restart the
+  host once its configuration is stable.` for `Federation:Host`, `Federation:Timeouts:BackendCall`,
+  `Federation:Limits:MaxResponseBytes` or `Federation:Tokens:MaxInlineTokenBytes`. Stop the reload churn and restart.
+- **`POST [type]/_search` with a quoted charset.** `Content-Type: application/x-www-form-urlencoded; charset="utf-8"`
+  used to be refused with 415 and is now accepted like `charset=utf-8`. Any other charset is still 415.
+
 ## [1.0.0] - Unreleased
 
 The first release: one read-only FHIR R4 search endpoint in front of several FHIR servers (shards). It keeps each

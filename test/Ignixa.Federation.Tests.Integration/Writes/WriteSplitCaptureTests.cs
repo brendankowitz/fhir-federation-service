@@ -55,7 +55,8 @@ public sealed class WriteSplitCaptureTests
             await host.StartAsync(TestContext.Current.CancellationToken);
         });
 
-        failure.Message.ShouldBe(Overlap);
+        // The reload changed the read host too, which startup also reports (#77).
+        failure.ShouldBeOfType<OptionsValidationException>().Failures.ShouldBe([Overlap, FederationPolicy.ChangedDuringStartup("Federation:Host")]);
     }
 
     /// <summary>
