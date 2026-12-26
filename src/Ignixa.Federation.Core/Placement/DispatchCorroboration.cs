@@ -145,7 +145,8 @@ internal sealed class DispatchCorroboration
 
     /// <summary>
     /// Gets whether the create <c>Location</c> is the reserved resource's exact full URL, <c>{fullUrl}</c> or
-    /// <c>{fullUrl}/_history/{vid}</c> with a non-empty <c>vid</c> holding no <c>/</c>.
+    /// <c>{fullUrl}/_history/{vid}</c> with a <c>vid</c> that is a FHIR id other than <c>.</c> or <c>..</c>. It is never
+    /// true when the reserved id is <c>.</c> or <c>..</c>, whose URL resolves to the parent.
     /// </summary>
     internal bool NamesReservedIdentity { get; }
 
@@ -167,18 +168,22 @@ internal sealed class DispatchCorroboration
             ? registry.FullUrl(new ResourceKey(shard.Id, reserved.Type, reserved.Id))
             : throw new ArgumentException("The reserved identity's shard is not in the registry.", nameof(reserved));
 
-    // Exact text comparison, not System.Uri, which normalizes "." and ".." segments (valid FHIR ids), escapes and
-    // default ports. Scheme and authority compare case-insensitively, the path ordinally. Anything else fails closed:
-    // a relative or prefixed reference, a foreign base, user info, a port that differs from the canonical URL's (a port
-    // the canonical URL carries must appear exactly; a default port it omits must stay omitted), a query or fragment,
-    // a trailing slash, an empty or nested version, or a "_history" in another case.
+    // Exact text comparison, not System.Uri, which normalizes "." and ".." segments, escapes and default ports.
+    // Scheme and authority compare case-insensitively, the path ordinally. Anything else fails closed: a relative or
+    // prefixed reference, a foreign base, user info, a port that differs from the canonical URL's (a port the canonical
+    // URL carries must appear exactly; a default port it omits must stay omitted), a query or fragment, a trailing
+    // slash, a "_history" in another case, or a version that is not a FHIR id. "." and ".." are valid FHIR ids, but a
+    // URL ending in either resolves to the parent rather than the resource, so a reserved id of either, or such a
+    // version, is refused here, as ShardWriteLocation refuses it, and the outcome stays indeterminate.
     private static bool IsLocationOf(string fullUrl, string? location)
     {
         if (string.IsNullOrEmpty(location)
             || location.AsSpan().IndexOfAny('?', '#') >= 0
             || !TrySplit(fullUrl, out string expectedOrigin, out string expectedPath)
             || !TrySplit(location, out string origin, out string path)
-            || !string.Equals(origin, expectedOrigin, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(origin, expectedOrigin, StringComparison.OrdinalIgnoreCase)
+            || expectedPath.EndsWith("/.", StringComparison.Ordinal)
+            || expectedPath.EndsWith("/..", StringComparison.Ordinal))
         {
             return false;
         }
@@ -189,10 +194,10 @@ internal sealed class DispatchCorroboration
         }
 
         string versioned = expectedPath + HistorySegment;
-        return path.Length > versioned.Length
-            && path.StartsWith(versioned, StringComparison.Ordinal)
-            && path.AsSpan(versioned.Length).IndexOf('/') < 0;
+        return path.StartsWith(versioned, StringComparison.Ordinal) && IsVersionId(path[versioned.Length..]);
     }
+
+    private static bool IsVersionId(string value) => value is not ("." or "..") && ResourceId.TryParse(value, out _);
 
     // Splits "scheme://authority/path" into "scheme://authority" and "/path"; anything else is not absolute.
     private static bool TrySplit(string url, out string origin, out string path)
