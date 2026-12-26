@@ -75,9 +75,10 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// it later succeeded, failed or is still uncertain, and never reset. <see cref="CommitAsync"/> sets it before any
     /// statement that could commit, so neither a widening request (<see cref="PlacementLockWideningRequiredException"/>)
     /// nor a settlement request (<see cref="PlacementSettlementRequiredException"/>) thrown from inside
-    /// <see cref="CommitAsync"/> is ever treated as precommit. Once it is set the unit may have sent COMMIT, so any
-    /// failure, including either request, becomes the payload-free <c>503</c> and its out-of-band settlement; the
-    /// runner never settles a predecessor or restarts; see <see cref="PlacementUnitRunner"/>. Callers read it while
+    /// <see cref="CommitAsync"/> is ever treated as precommit. Once it is set the unit may have sent COMMIT, so a
+    /// widening or settlement request becomes the payload-free <c>503</c> and its out-of-band settlement, and the
+    /// runner never settles a predecessor or restarts. Every other exception propagates unchanged after disposal; the
+    /// caller still treats the unit as possibly committed. See <see cref="PlacementUnitRunner"/>. Callers read it while
     /// the unit is live: after disposal an implementation may throw <see cref="ObjectDisposedException"/>.
     /// </remarks>
     bool CommitStarted { get; }

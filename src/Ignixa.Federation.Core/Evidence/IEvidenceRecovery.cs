@@ -39,7 +39,10 @@ public interface IEvidenceRecovery
     /// <see cref="AttemptOutcome.ProvenRolledBack"/> on proven absence. Any other value, including
     /// <see cref="AttemptOutcome.Uncertain"/> and a <see cref="AttemptOutcome.CommittedPending"/> whose seal could not be
     /// finished, leaves the attempt's conflicts blocked; <see cref="PlacementUnitRunner"/> then answers with the
-    /// payload-free 503 at once, as it does when this method throws. The outcome is never a send permit.
+    /// payload-free 503 at once, as it does when this method throws for any reason other than the caller's own
+    /// cancellation. An <see cref="OperationCanceledException"/> raised because the caller's token was cancelled
+    /// propagates unchanged instead of becoming a 503; the attempt stays unsettled for a later sweep. The outcome is
+    /// never a send permit.
     /// </returns>
     Task<AttemptOutcome> SettleAsync(Guid attemptId, CancellationToken cancellationToken = default);
 
