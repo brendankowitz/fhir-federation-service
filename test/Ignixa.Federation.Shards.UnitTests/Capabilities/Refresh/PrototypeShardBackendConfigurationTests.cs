@@ -503,6 +503,28 @@ public sealed class PrototypeShardBackendConfigurationTests
         Should.Throw<InvalidOperationException>(() => new ServiceCollection().AddPrototypeShardBackend(client.GuardedSection("Federation:Backend")));
     }
 
+    // The backend reads only read settings: a shard's write credential is never read, whatever the write switch, so a
+    // provider that refuses it cannot stop the read transport. A row holding only WriteAuth is still a row, without an id.
+    [Fact]
+    public void TheWriteCredentialIsNeverRead_ButARowHoldingOnlyItIsStillARow()
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config["Writes:Enabled"] = "false";
+        config["Shards:0:WriteAuth:Type"] = "ManagedIdentity";
+        config["Shards:0:WriteAuth:ClientId"] = "east-writer";
+        var services = new ServiceCollection();
+
+        services.AddPrototypeShardBackend(config.GuardedSection("Federation:Shards:0:WriteAuth"));
+
+        Registrations<ShardRegistry>(services).ShouldBe(1);
+        Cfg onlyWriteAuth = new Cfg().Managed(0, "east", IgnixaProfile);
+        onlyWriteAuth["Shards:1:WriteAuth:ClientId"] = "west-writer";
+        OptionsValidationException refused = Should.Throw<OptionsValidationException>(
+            () => new ServiceCollection().AddPrototypeShardBackend(onlyWriteAuth.GuardedSection("Federation:Shards:1:WriteAuth")));
+        refused.Message.ShouldContain("Federation:Shards:1");
+        refused.Message.ShouldNotContain("west-writer");
+    }
+
     [Fact]
     public void ManagedIdentityIgnoresAMalformedMountEvenWhenInMemory()
     {

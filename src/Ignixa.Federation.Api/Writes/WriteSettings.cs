@@ -29,9 +29,14 @@ internal sealed class WriteSettings
     private const string HostPath = "Federation:Host";
     internal const string WriteRolesKey = "WriteRoles";
 
-    /// <summary>The failure when the configured shards are not the ones the read transport was built with.</summary>
+    /// <summary>
+    /// The failure when the configured shards are not the ones a registered read transport was built with. The stock
+    /// catalog transport is built from the same security capture as the copy, so it cannot differ: a later shard change is
+    /// reported as <c>Federation:Shards changed during startup</c>. Only a registry the host supplied itself, built from
+    /// other settings, can fail this way.
+    /// </summary>
     internal const string TransportMismatch =
-        "Federation:Shards does not match the shards the read transport was built with, for example because configuration changed during startup.";
+        "Federation:Shards does not match the shards of the registered read transport, which was built from other settings.";
 
     private const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
 
@@ -156,7 +161,9 @@ internal sealed class WriteSettings
     /// the registry checks it, and its bound position is mapped back to the configured key by
     /// <see cref="FederationPolicy.ConfiguredPaths"/>. When a read transport is registered (catalog mode), the copy's shards
     /// must first be the transport's: the same registry version and the same read principal for each shard, or startup
-    /// fails with <see cref="TransportMismatch"/> (a reload between the two captures, say). Its admission probes run before
+    /// fails with <see cref="TransportMismatch"/>. The stock catalog transport is built from the copy's own security capture,
+    /// so with it this holds by construction and a later change fails as changed during startup instead; the check guards
+    /// a registry the host supplied itself, built from other settings. Its admission probes run before
     /// any view is prepared, so this is what keeps them from reading as a write identity; once it holds, the copy's
     /// <c>Auth</c> is the identity the transport reads each shard as, and one comparison with it is enough. These are the
     /// early checks; the authoritative one is against the read credential of each view before it is installed

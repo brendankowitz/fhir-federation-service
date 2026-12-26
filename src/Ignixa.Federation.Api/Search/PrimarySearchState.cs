@@ -106,10 +106,19 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     /// Which settings to read, by key relative to the section; a node it refuses is neither read nor descended into.
     /// <see langword="null"/> reads every setting.
     /// </param>
-    internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(IConfiguration configuration, Func<string, bool>? include = null)
+    /// <param name="presenceOnly">
+    /// Which included settings to record by presence alone, by key relative to the section: such a node is recorded as an
+    /// explicit <see langword="null"/>, and neither its value nor anything under it is read. <see langword="null"/> records none.
+    /// </param>
+    /// <param name="withSectionValue">
+    /// Whether to read the section's own value; when not, it is returned as <see langword="null"/>, so a read made of several
+    /// snapshots reads it once.
+    /// </param>
+    internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(
+        IConfiguration configuration, Func<string, bool>? include = null, Func<string, bool>? presenceOnly = null, bool withSectionValue = true)
     {
         IConfigurationSection federation = configuration.GetSection(FederationOptions.SectionName);
-        string? sectionValue = federation.Value;
+        string? sectionValue = withSectionValue ? federation.Value : null;
         int prefix = federation.Path.Length + 1;
         var settings = new List<KeyValuePair<string, string?>>();
         var pending = new Stack<IConfigurationSection>(federation.GetChildren());
@@ -117,6 +126,12 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         {
             if (include is not null && !include(section.Path[prefix..]))
             {
+                continue;
+            }
+
+            if (presenceOnly is not null && presenceOnly(section.Path[prefix..]))
+            {
+                settings.Add(new(section.Path[prefix..], null));
                 continue;
             }
 

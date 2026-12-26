@@ -78,9 +78,13 @@ internal static class ConfigurationLayers
     /// <param name="parent">The parent section, as merged.</param>
     /// <param name="key">The child's key; presence is judged among <paramref name="parent"/>'s children.</param>
     /// <param name="layers">The configuration root, whose sources are inspected, or <see langword="null"/> to read merged values.</param>
+    /// <param name="presenceOnly">
+    /// Which nodes, by full path, to record by presence alone, as an explicit <see langword="null"/>, without reading their
+    /// value or anything under them; <see langword="null"/> records none.
+    /// </param>
     /// <returns>A read-only copy of <paramref name="parent"/> holding only the captured child, or nothing when it is absent.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="key"/> is <see langword="null"/>.</exception>
-    public static IConfigurationSection Capture(IConfigurationSection parent, string key, IConfiguration? layers)
+    public static IConfigurationSection Capture(IConfigurationSection parent, string key, IConfiguration? layers, Func<string, bool>? presenceOnly = null)
     {
         ArgumentNullException.ThrowIfNull(parent);
         ArgumentNullException.ThrowIfNull(key);
@@ -90,6 +94,12 @@ internal static class ConfigurationLayers
             parent.GetChildren().Where(child => string.Equals(child.Key, key, StringComparison.OrdinalIgnoreCase)));
         while (pending.TryPop(out IConfigurationSection? node))
         {
+            if (presenceOnly is not null && presenceOnly(node.Path))
+            {
+                settings.Add(new(node.Path, null));
+                continue;
+            }
+
             if (layers is not null && OverridesInheritedChildren(layers, node.Path, out string? cleared))
             {
                 settings.Add(new(node.Path, cleared));

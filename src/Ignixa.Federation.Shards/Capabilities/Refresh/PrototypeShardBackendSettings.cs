@@ -65,7 +65,10 @@ internal sealed partial class PrototypeShardBackendSettings
     {
         string prefix = section.Path.Length > 0 ? section.Path : FallbackPrefix;
         var settings = new PrototypeShardBackendSettings(prefix);
-        IConfigurationSection captured = shards?.GetSection(section.Path) ?? ConfigurationLayers.Capture(section, "Shards", layers: null);
+        // The backend reads no write credential, whatever the write switch: each shard's WriteAuth is recorded only as
+        // present, so the row stays a row, and none of it is read.
+        IConfigurationSection captured = shards?.GetSection(section.Path)
+            ?? ConfigurationLayers.Capture(section, "Shards", layers: null, presenceOnly: IsWriteCredential);
         settings.ReadShards(captured.GetSection("Shards"));
         settings.ReadTransport(section);
         if (settings.Options.Shards.Any(shard => shard.Auth?.Type == "ClientCredentials"))
@@ -100,6 +103,15 @@ internal sealed partial class PrototypeShardBackendSettings
     private static partial Regex OwnedPath();
 
     private static bool TryIndex(string key, out int index) => ConfigurationIndex.TryParse(key, out index);
+
+    // Shards:{row}:WriteAuth, at the end of a full path.
+    private static bool IsWriteCredential(string path)
+    {
+        string[] segments = path.Split(ConfigurationPath.KeyDelimiter);
+        return segments.Length >= 3
+            && string.Equals(segments[^1], "WriteAuth", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(segments[^3], "Shards", StringComparison.OrdinalIgnoreCase);
+    }
 
     private string ConfiguredPath(Match match)
     {

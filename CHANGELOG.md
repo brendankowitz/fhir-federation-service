@@ -53,9 +53,10 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   rule applies at every node under these sections, not only the section: a higher-priority `null`, `""` or `[]` at a role
   (for example `Federation__Host__Roles__Reader` over an inherited `Reader__0=Patient`), a type entry or a credential
   field fails startup the same way instead of keeping the inherited grant or setting.
-  Hosts that register the catalog backend themselves should use the new
-  `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload, which applies the same rule to `Auth`; the
-  section overload reads merged values.
+  The stock host applies this rule to the catalog backend's `Auth` too. A host that registers the catalog backend itself
+  through `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` gets merged values: a section does not
+  expose its sources, so that overload cannot see a higher-priority clear, and such a host must handle provider-aware
+  clearing itself (for example by not clearing credentials in an override).
 - **Repeated type index in a role.** `Roles` or `WriteRoles` entries whose indexes are the same number, such as
   `Federation__Host__Roles__Reader__1=Patient` and `Federation__Host__Roles__Reader__01=Observation`, used to start, with
   the two in an unstable order. Now fails: `Federation:Host:Roles is missing or invalid.` (or `WriteRoles`). Give each
@@ -66,7 +67,8 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   disabled, a catalog transport could even read a shard as a different identity from the one the settings named. The
   security settings (`Federation:Host`, `Federation:Writes:Enabled` and every `Federation:Shards` row) are now captured
   once, when search is composed, and everything is built from that capture. A change to any of them, or to the transport
-  or Redis limits, between composition and start (a reload, or a configuration source added after composition) now fails:
+  or Redis limits, between composition and start (a reload, or a configuration source added after composition; checked when
+  the host starts, before the server accepts any request) now fails:
   `<path> changed during startup; restart the host once its configuration is stable.` for `Federation:Host`,
   `Federation:Writes:Enabled`, `Federation:Shards`, `Federation:Timeouts:BackendCall`,
   `Federation:Limits:MaxResponseBytes` or `Federation:Tokens:MaxInlineTokenBytes`. Stop the reload churn and restart.
@@ -75,6 +77,10 @@ startup with the path-only message shown, which never echoes a value. Fix the co
 - **Public API.** The `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload added earlier in this
   release is removed; the stock host registers the catalog backend from its security capture. The
   `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` overload reads merged values once.
+- **Write-only settings with writes disabled.** With `Federation:Writes:Enabled` off, `Federation:Host:WriteRoles` and
+  each shard's `WriteAuth` are now recorded only as present and never read. No shape error fired for them with writes
+  off before either, so none is lost; but a configuration source that failed, or kept signalling reloads, when they were
+  read used to fail startup, and now does not. With writes enabled they are read and checked as before.
 - **`POST [type]/_search` with a quoted charset.** `Content-Type: application/x-www-form-urlencoded; charset="utf-8"`
   used to be refused with 415 and is now accepted like `charset=utf-8`. Any other charset is still 415.
 

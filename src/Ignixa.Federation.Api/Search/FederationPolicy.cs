@@ -17,9 +17,12 @@ namespace Ignixa.Federation.Api.Search;
 /// (<see cref="FederationOptionsValidator.ValidatePolicy"/>), and the shape of every setting.
 /// </summary>
 /// <remarks>
-/// The copy is taken when it is first resolved, after the builder's own checks (such as the Redis continuation section).
+/// The copy is taken when it is first resolved, after the builder's own checks (such as the Redis continuation section),
+/// which may be before the host starts (the request pipeline resolves it); the check at start does not rely on that: it
+/// reads the security settings again when the host starts and compares them with the capture (<see cref="AddStartupCheck"/>).
+/// With writes off, the write-only settings are recorded only as present and never read (<see cref="ReadSecurity"/>).
 /// <see cref="IConfiguration"/> has no atomic snapshot, so a copy (the section, including its own value) is accepted only
-/// when two consecutive full reads are equal (with writes off in both, ignoring the write-only settings) and no reload was
+/// when two consecutive reads are equal (with writes off in both, ignoring the write-only settings) and no reload was
 /// signalled from before the first read until after the second; otherwise it is read again, at most
 /// <see cref="SettleAttempts"/> times, and then startup fails. That detects a reload signalled during the capture. It does
 /// not detect a provider that changes its data repeatedly without signalling, in step with both reads (or one whose change
@@ -96,25 +99,70 @@ internal sealed partial class FederationPolicy
         return new ConfigurationCapture(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
     }
 
-    // One read of the security settings: Host and Writes:Enabled, then the shard rows only if there is a read host.
+    /// <summary>
+    /// One read of the security settings, as everything built from them uses them; the capture, the copy and both checks
+    /// at start read through it, so they compare the same effective state. The write switch is read first. With writes
+    /// off, <c>Host:WriteRoles</c> and each shard's <c>WriteAuth</c> are unused, so each is recorded only as present (a
+    /// section or row holding only it keeps its shape) and nothing in it is read. <c>Host</c> is read next; when it shows
+    /// no read host nothing under it is used, so the read is the switch alone and the shard rows are not read.
+    /// </summary>
     private static (string? SectionValue, KeyValuePair<string, string?>[] Settings) ReadSecurity(IConfiguration configuration)
     {
-        KeyValuePair<string, string?>[] hostAndSwitch = PrimarySearchState.Snapshot(configuration, key => IsCovered(key) && !IsShards(key)).Settings;
-        var read = new ConfigurationCapture(hostAndSwitch.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
-        return SearchHostSettings.IsReadHost(read.Configuration)
-            ? (null, [.. hostAndSwitch, .. PrimarySearchState.Snapshot(configuration, IsShards).Settings])
-            : (null, hostAndSwitch);
+        // Each setting is read once per read, so a value that changes on every read cannot pair up with itself.
+        KeyValuePair<string, string?>[] writeSwitch = PrimarySearchState.Snapshot(
+            configuration, key => IsCovered(key) && IsFirst(key, nameof(FederationOptions.Writes)), withSectionValue: false).Settings;
+        bool writesOff = WritesReadOff(writeSwitch);
+        KeyValuePair<string, string?>[] host = PrimarySearchState.Snapshot(
+            configuration, key => IsFirst(key, "Host"), writesOff ? key => IsAt(key, "Host", WriteSettings.WriteRolesKey) : null, withSectionValue: false).Settings;
+        var read = new ConfigurationCapture(host.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
+        if (!SearchHostSettings.IsReadHost(read.Configuration))
+        {
+            return (null, writeSwitch);
+        }
+
+        KeyValuePair<string, string?>[] shards = PrimarySearchState.Snapshot(
+            configuration, IsShards, writesOff ? key => IsAt(key, nameof(FederationOptions.Shards), null, nameof(ShardOptions.WriteAuth)) : null, withSectionValue: false).Settings;
+        return (null, [.. writeSwitch, .. host, .. shards]);
     }
 
-    private static bool IsShards(string key) =>
-        string.Equals(key.Split(ConfigurationPath.KeyDelimiter, 2)[0], nameof(FederationOptions.Shards), StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// One read of the whole section for the copy: the security settings through <see cref="ReadSecurity"/>, then every
+    /// other setting. With writes off, nothing under <c>Writes</c> beyond the switch is read either; the copy drops it.
+    /// </summary>
+    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings) ReadFederation(IConfiguration configuration)
+    {
+        KeyValuePair<string, string?>[] security = ReadSecurity(configuration).Settings;
+        bool writesOff = WritesReadOff(security);
+        (string? sectionValue, KeyValuePair<string, string?>[] rest) = PrimarySearchState.Snapshot(configuration, Rest);
+        return (sectionValue, [.. security, .. rest.Where(setting => !IsCovered(setting.Key))]);
+
+        // Neither Host nor Shards nor the switch, all read above. Writes itself is visited only to reach its other settings,
+        // and with writes off not at all.
+        bool Rest(string key) => IsFirst(key, nameof(FederationOptions.Writes))
+            ? !writesOff && !IsAt(key, nameof(FederationOptions.Writes), nameof(WriteOptions.Enabled))
+            : !IsFirst(key, "Host") && !IsShards(key);
+    }
+
+    private static bool IsShards(string key) => IsFirst(key, nameof(FederationOptions.Shards));
+
+    private static bool IsFirst(string key, string name) =>
+        string.Equals(key.Split(ConfigurationPath.KeyDelimiter, 2)[0], name, StringComparison.OrdinalIgnoreCase);
+
+    // Whether the key is exactly the given segments; a null segment matches any key.
+    private static bool IsAt(string key, params string?[] names)
+    {
+        string[] segments = key.Split(ConfigurationPath.KeyDelimiter);
+        return segments.Length == names.Length
+            && segments.Zip(names).All(pair => pair.Second is null || string.Equals(pair.First, pair.Second, StringComparison.OrdinalIgnoreCase));
+    }
 
     /// <summary>
     /// Registers, for a host with no read host, the capture's own check at start. Such a host uses only two captured
-    /// settings: <c>Host</c> (its absence turns search off) and <c>Writes:Enabled</c> (which must be off); the shard rows
-    /// are unused, since search, the transport and writes all need a read host. Those two are read again with the same
-    /// reader, and a difference from the capture (a read host or the write switch supplied later, say) fails startup with
-    /// <see cref="ChangedDuringStartup"/>. Search is not enabled.
+    /// settings: whether there is a read host (there is not, so search is off) and <c>Writes:Enabled</c> (which must be
+    /// off); the shard rows are unused, since search, the transport and writes all need a read host. They are read again
+    /// with the capture's reader, which reads a host section that makes no read host as nothing, and a difference from the
+    /// capture (a read host or the write switch supplied later, say) fails startup with <see cref="ChangedDuringStartup"/>.
+    /// Search is not enabled.
     /// </summary>
     /// <param name="services">The host's services.</param>
     /// <param name="security">The capture taken while the host was built.</param>
@@ -123,6 +171,21 @@ internal sealed partial class FederationPolicy
         services.AddSingleton<IValidateOptions<CaptureCheck>>(services => new CaptureValidator(services.GetRequiredService<IConfiguration>(), security));
         // The shard rows are left to the host that uses them; this check never reads them.
         services.AddOptions<CaptureCheck>().ValidateOnStart();
+    }
+
+    /// <summary>
+    /// Reads the covered settings again with the capture's reader (<see cref="ReadSecurity"/>) and compares the given
+    /// subtrees with the capture: the check at start.
+    /// </summary>
+    private static ValidateOptionsResult CheckCapture(IConfiguration configuration, ConfigurationCapture security, string[] subtrees)
+    {
+        if (ReadSettled(configuration, ReadSecurity) is not var (_, current))
+        {
+            return ValidateOptionsResult.Fail(Unsettled);
+        }
+
+        string[] changed = ChangedSinceCapture(security, current, out _, subtrees);
+        return changed.Length == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(changed);
     }
 
     /// <summary>The covered subtrees that changed since the capture, as path-only failures; empty when none did.</summary>
@@ -138,7 +201,12 @@ internal sealed partial class FederationPolicy
             .Select(subtree => ChangedDuringStartup($"{FederationOptions.SectionName}:{subtree}"))];
     }
 
-    /// <summary>Registers the one copy and the check to run when the host starts.</summary>
+    /// <summary>
+    /// Registers the one copy and the check to run when the host starts. The copy may be resolved before the host starts
+    /// (the request pipeline resolves it), so the check does not rely on the comparison the copy made when it was taken:
+    /// when the host starts, before any hosted service (the server included) starts, it reads the covered settings again
+    /// and compares them with the capture.
+    /// </summary>
     /// <param name="services">The host's services.</param>
     /// <param name="host">The read host settings read admission uses, built from <paramref name="security"/>.</param>
     /// <param name="security">The security capture (<see cref="CaptureSecurity"/>); the copy takes those settings from it.</param>
@@ -154,7 +222,8 @@ internal sealed partial class FederationPolicy
                 services.GetService<ShardTransportCapture>(),
                 services.GetService<StockRedisContinuations.InlineLimitCapture>(),
                 security)));
-        services.AddSingleton<IValidateOptions<StartupCheck>, Validator>();
+        services.AddSingleton<IValidateOptions<StartupCheck>>(services => new Validator(
+            services.GetRequiredService<FederationPolicy>(), services.GetRequiredService<IConfiguration>(), security));
         services.AddOptions<StartupCheck>().ValidateOnStart();
     }
 
@@ -166,7 +235,7 @@ internal sealed partial class FederationPolicy
     /// </param>
     internal static FederationPolicy Capture(IConfiguration configuration, BuilderCaptures built)
     {
-        if (ReadSettled(configuration) is not var (sectionValue, snapshot))
+        if (ReadSettled(configuration, ReadFederation) is not var (sectionValue, snapshot))
         {
             return new FederationPolicy([], [Unsettled], WriteSettings.Disabled);
         }
@@ -257,15 +326,20 @@ internal sealed partial class FederationPolicy
         [.. settings.Where(setting => IsCovered(setting.Key))];
 
     /// <summary>
-    /// The covered subtrees whose settings differ between the capture and a later read. With writes off in both, the
-    /// write-only settings are left out, as the copy ignores them (<see cref="ReadOnlyProjection"/>).
+    /// The covered subtrees whose settings differ between the capture and a later read. When writes are off in either, the
+    /// write-only settings are left out of <c>Host</c> and <c>Shards</c> (<see cref="ReadOnlyProjection"/>): a read with
+    /// writes off records them only as present, and a change of the switch is reported as itself. The switch counts
+    /// unless it is off in both.
     /// </summary>
     private static string[] ChangedSubtrees(KeyValuePair<string, string?>[] captured, KeyValuePair<string, string?>[] current, string[] subtrees)
     {
-        bool readOnly = WritesReadOff(captured) && WritesReadOff(current);
-        KeyValuePair<string, string?>[] before = readOnly ? ReadOnlyProjection(captured) : captured;
-        KeyValuePair<string, string?>[] after = readOnly ? ReadOnlyProjection(current) : current;
-        return [.. subtrees.Where(subtree => !Ordered(before, subtree).SequenceEqual(Ordered(after, subtree), SettingComparer.Instance))
+        bool capturedOff = WritesReadOff(captured);
+        bool currentOff = WritesReadOff(current);
+        KeyValuePair<string, string?>[] before = capturedOff || currentOff ? ReadOnlyProjection(captured) : captured;
+        KeyValuePair<string, string?>[] after = capturedOff || currentOff ? ReadOnlyProjection(current) : current;
+        return [.. subtrees.Where(subtree => subtree == nameof(FederationOptions.Writes)
+                ? !(capturedOff && currentOff) && !Ordered(captured, subtree).SequenceEqual(Ordered(current, subtree), SettingComparer.Instance)
+                : !Ordered(before, subtree).SequenceEqual(Ordered(after, subtree), SettingComparer.Instance))
             .Select(subtree => subtree == nameof(FederationOptions.Writes) ? $"{subtree}:{nameof(WriteOptions.Enabled)}" : subtree)];
 
         static IEnumerable<KeyValuePair<string, string?>> Ordered(KeyValuePair<string, string?>[] settings, string subtree) =>
@@ -287,7 +361,7 @@ internal sealed partial class FederationPolicy
     }
 
     /// <summary>
-    /// Reads the whole section twice per attempt, at most <see cref="SettleAttempts"/> attempts, and accepts the second
+    /// Reads twice per attempt with <paramref name="read"/>, at most <see cref="SettleAttempts"/> attempts, and accepts the second
     /// read only when the two are the same effective configuration and the configuration's reload token, taken before the
     /// first read, has not fired by the end of the second. Equality alone is not enough: reloads that alternate between
     /// field reads can make two walks equal while each holds a combination that never existed. When the write switch reads
@@ -296,10 +370,6 @@ internal sealed partial class FederationPolicy
     /// itself, not the projection.
     /// </summary>
     /// <returns>The accepted copy, or <see langword="null"/> when no attempt was accepted.</returns>
-    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration, Func<string, bool>? include = null) =>
-        ReadSettled(configuration, settings => PrimarySearchState.Snapshot(settings, include));
-
-    // The settle rule over any one-read function: two reads per attempt, accepted only when equal and unsignalled.
     private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(
         IConfiguration configuration, Func<IConfiguration, (string? SectionValue, KeyValuePair<string, string?>[] Settings)> read)
     {
@@ -468,25 +538,17 @@ internal sealed partial class FederationPolicy
 
     private sealed class CaptureValidator(IConfiguration configuration, ConfigurationCapture security) : IValidateOptions<CaptureCheck>
     {
-        // The two subtrees a host with no read host uses; the shard rows are not read.
+        // The two subtrees a host with no read host uses; the shard rows are not compared.
         private static readonly string[] Used = ["Host", nameof(FederationOptions.Writes)];
 
-        public ValidateOptionsResult Validate(string? name, CaptureCheck options)
-        {
-            if (ReadSettled(configuration, key => IsCovered(key) && !IsShards(key)) is not var (_, current))
-            {
-                return ValidateOptionsResult.Fail(Unsettled);
-            }
-
-            string[] changed = ChangedSinceCapture(security, current, out _, Used);
-            return changed.Length == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(changed);
-        }
+        public ValidateOptionsResult Validate(string? name, CaptureCheck options) => CheckCapture(configuration, security, Used);
     }
 
-    private sealed class Validator(FederationPolicy policy) : IValidateOptions<StartupCheck>
+    // The copy's own failures, then the covered settings read again now, at start, whenever the copy was taken.
+    private sealed class Validator(FederationPolicy policy, IConfiguration configuration, ConfigurationCapture security) : IValidateOptions<StartupCheck>
     {
         public ValidateOptionsResult Validate(string? name, StartupCheck options) =>
-            policy.Failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(policy.Failures);
+            policy.Failures.Count > 0 ? ValidateOptionsResult.Fail(policy.Failures) : CheckCapture(configuration, security, CoveredSubtrees);
     }
 
     /// <summary>Compares settings by key and value, ordinally: a copy is the same generation only if every byte agrees.</summary>

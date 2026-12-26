@@ -140,8 +140,9 @@ public sealed class FederationPolicyCaptureTests
     }
 
     /// <summary>
-    /// With writes off in every read, the write-only settings are not part of the effective configuration, so a change only
-    /// to them (on every read) is not a change: the copy settles and a read-only host starts, as v1 would.
+    /// With writes off in every read, the write-only settings are not part of the effective configuration and are never
+    /// read, so a change only to them (on every read) is not a change: the copy settles and a read-only host starts, as v1
+    /// would.
     /// </summary>
     [Theory]
     [InlineData("Federation:Shards:0:WriteAuth:ClientId", "federation-writer", "federation-writer-rotated")]
@@ -152,7 +153,7 @@ public sealed class FederationPolicyCaptureTests
         one[key] = first;
         Dictionary<string, string?> two = new(one, StringComparer.OrdinalIgnoreCase) { [key] = second };
 
-        Exception? failure = await StartAsync(one, two, trigger: key);
+        Exception? failure = await StartAsync(one, two, trigger: key, triggerRead: false);
 
         failure.ShouldBeNull();
     }
@@ -164,7 +165,7 @@ public sealed class FederationPolicyCaptureTests
         Dictionary<string, string?> one = WritesOff();
         Dictionary<string, string?> two = new(one, StringComparer.OrdinalIgnoreCase) { [Key] = "Observation" };
 
-        Exception? failure = await StartAsync(one, two, trigger: Key);
+        Exception? failure = await StartAsync(one, two, trigger: Key, triggerRead: false);
 
         failure.ShouldBeNull();
     }
@@ -230,8 +231,9 @@ public sealed class FederationPolicyCaptureTests
     /// Starts a seeded host whose settings move to the other generation each time <paramref name="trigger"/> is read,
     /// from the policy capture on (the builder reads the first generation undisturbed).
     /// </summary>
+    /// <param name="triggerRead">Whether the trigger is expected to be read; a write-only setting is not read with writes off.</param>
     /// <returns>The startup failure, or <see langword="null"/> when the host started with a valid policy.</returns>
-    private static async Task<Exception?> StartAsync(Dictionary<string, string?> first, Dictionary<string, string?> second, string trigger)
+    private static async Task<Exception?> StartAsync(Dictionary<string, string?> first, Dictionary<string, string?> second, string trigger, bool triggerRead = true)
     {
         var setup = new SearchHostSetup();
         var provider = new ShiftingSettings([first, second], trigger, once: false, armed: false);
@@ -250,7 +252,14 @@ public sealed class FederationPolicyCaptureTests
             host.UsePrimarySearchBudget();
             await host.StartAsync(TestContext.Current.CancellationToken);
             host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
-            provider.Shifts.ShouldBeGreaterThan(1, "the trigger was read, and changed, on more than one read");
+            if (triggerRead)
+            {
+                provider.Shifts.ShouldBeGreaterThan(1, "the trigger was read, and changed, on more than one read");
+            }
+            else
+            {
+                provider.Shifts.ShouldBe(0, "the trigger is never read");
+            }
             await host.StopAsync(TestContext.Current.CancellationToken);
             return null;
         }
