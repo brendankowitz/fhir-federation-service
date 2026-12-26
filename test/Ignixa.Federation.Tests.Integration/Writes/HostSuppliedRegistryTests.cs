@@ -1,0 +1,114 @@
+using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Api.Writes;
+using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Http;
+using Ignixa.Federation.Shards.UnitTests.Http;
+using Ignixa.Federation.Tests.Integration.Search;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.Integration.Writes;
+
+/// <summary>
+/// A read transport registry the host registers itself is not built from the security capture, so with writes on the
+/// settings copy must describe exactly its shards, read as the same principals (<see cref="WriteSettings.TransportMismatch"/>).
+/// Otherwise the transport could read a shard as an identity the write credential checks never compared, such as the
+/// shard's own write identity. The stock catalog transport shares the capture and cannot fail this way, so only a
+/// host-supplied registry exercises the guard.
+/// </summary>
+public sealed class HostSuppliedRegistryTests
+{
+    private const string OtherReader = "host-registry-reader-3c8e";
+
+    /// <summary>
+    /// A host-supplied registry that reads shard 0 as another principal (a user-assigned identity the settings never name,
+    /// or the shard's configured write identity) fails startup with the path-only mismatch diagnostic, with writes on or
+    /// off, before any owner call or credential acquisition, and the principal is not echoed. Code that registers its own
+    /// transport controls its own credentials, but the gateway still refuses one that differs from the configuration.
+    /// </summary>
+    [Theory]
+    [InlineData(OtherReader, true)]
+    [InlineData("federation-writer", true)]
+    [InlineData(OtherReader, false)]
+    [InlineData("federation-writer", false)]
+    public async Task AHostSuppliedRegistryReadingAShardAsAnotherPrincipal_FailsStartup(string readAs, bool writes)
+    {
+        ArgumentNullException.ThrowIfNull(readAs);
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, enabled: writes);
+        var credentials = new SyntheticCredentials();
+
+        Exception? failure = await TryStartAsync(setup, Registry(shard0ClientId: readAs), credentials);
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe(WriteSettings.TransportMismatch);
+        failure.Message.ShouldNotContain(readAs);
+        setup.Shards.Calls.ShouldBeEmpty("no owner is called before the mismatch fails startup");
+        credentials.Calls.ShouldBe(0, "no credential is acquired before the mismatch fails startup");
+    }
+
+    /// <summary>The control: a host-supplied registry with the configured shards and read principals starts, with writes on or off.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AHostSuppliedRegistryMatchingTheSettings_Starts(bool writes)
+    {
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, enabled: writes);
+
+        Exception? failure = await TryStartAsync(setup, Registry(shard0ClientId: null), new SyntheticCredentials());
+
+        failure.ShouldBeNull();
+    }
+
+    // The fixture's two shards (SearchWorld), with shard 0 read as a user-assigned identity when a client id is given.
+    private static ShardRegistry Registry(string? shard0ClientId)
+    {
+        ShardOptions[] shards =
+        [
+            Shard("east", "k7q2", "https://fhir-east.example.org/", SearchWorld.PostCapable, shard0ClientId),
+            Shard("west", "p9xm", "https://fhir-west.example.org/", SearchWorld.GetOnly, clientId: null),
+        ];
+        return ShardRegistry.Create(shards, [SearchWorld.PostCapable, SearchWorld.GetOnly]);
+
+        static ShardOptions Shard(string id, string alias, string baseUrl, BackendProfile profile, string? clientId) => new()
+        {
+            Id = id,
+            Alias = alias,
+            BaseUrl = baseUrl,
+            Profile = profile.Name,
+            Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example", ClientId = clientId },
+        };
+    }
+
+    /// <summary>Starts a seeded host with the registry registered as its read transport's; returns the startup failure, if any.</summary>
+    private static async Task<Exception?> TryStartAsync(SearchHostSetup setup, ShardRegistry registry, SyntheticCredentials credentials)
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.Services.AddSingleton(setup.Capabilities!);
+        builder.Services.AddSingleton(registry);
+        builder.Services.AddSingleton<IShardCredentialProvider>(credentials);
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+        host.UseRouting();
+        try
+        {
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+            await host.StopAsync(TestContext.Current.CancellationToken);
+            return null;
+        }
+        catch (OptionsValidationException failure)
+        {
+            return failure;
+        }
+    }
+}

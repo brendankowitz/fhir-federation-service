@@ -11,7 +11,8 @@ namespace Ignixa.Federation.Api.Search;
 /// </summary>
 /// <param name="Host">The registered read host (caller authentication and the read grants), or <see langword="null"/> when none.</param>
 /// <param name="ReadTransport">
-/// Resolves the catalog read transport's registry, or returns <see langword="null"/>; resolved only when writes are on.
+/// Resolves the registered read transport's registry, or returns <see langword="null"/>; resolved, with writes on or off,
+/// only once the write settings hold.
 /// </param>
 /// <param name="Transport">The catalog transport's call deadline and response limit, or <see langword="null"/> when none.</param>
 /// <param name="InlineLimit">The inline token limit the stock Redis continuations checked, or <see langword="null"/> when not configured.</param>

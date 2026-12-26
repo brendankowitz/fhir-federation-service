@@ -14,92 +14,91 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.Integration.Writes;
 
 /// <summary>
-/// The registry version leaves <c>Auth</c> out, so a view can have the configured topology and still read as a shard's
-/// write identity. With writes on, every view is checked against the configured write credentials before it is
-/// installed (seeded at startup, published, or prepared by the proof-backed worker): one that reads as a write identity is
-/// refused with a path-only error, and whatever was serving keeps serving. With writes off, nothing changes. (In catalog
+/// The registry version leaves <c>Auth</c> out, so a view can have the configured topology and still read a shard as
+/// another principal: the shard's write identity, or any identity the configuration does not name. Every view is checked
+/// before it is installed (seeded at startup, published, or prepared by the proof-backed worker), with writes on or off:
+/// one whose read principal differs from the configured <c>Auth</c> is refused with a path-only error, and whatever was
+/// serving keeps serving. The same principal under another audience is the same identity and is installed. (In catalog
 /// mode the read transport's own credentials are refused earlier, at startup; see <see cref="WriteSplitCaptureTests"/>.)
 /// </summary>
 public sealed class WriteViewPrincipalTests
 {
-    private const string Conflict = "Federation:Shards:0:WriteAuth: must name a different principal from Auth.";
+    private const string Differs = PrimarySearch.ViewReadPrincipalMismatch;
 
     // The write identity QualifiedWriteTests.Configure gives shard 0 (east), with a different resource: still the same principal.
     private static readonly AuthOptions ReadsAsTheWriter = new() { Type = "ManagedIdentity", Resource = "https://fhir-read.example", ClientId = "FEDERATION-WRITER" };
 
     private static readonly AuthOptions ReadsAsAnother = new() { Type = "ManagedIdentity", Resource = "https://fhir.example", ClientId = "federation-reader" };
 
-    [Fact]
-    public async Task ASeededViewThatReadsAsAWriteIdentity_FailsStartup()
+    // The configured read principal (east's system-assigned managed identity), under another audience.
+    private static readonly AuthOptions ReadsAsConfiguredForAnotherAudience = new() { Type = "ManagedIdentity", Resource = "https://another-audience.example" };
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task ASeededViewThatReadsAsAnotherPrincipal_FailsStartup(bool asTheWriter, bool writesEnabled)
     {
         InvalidOperationException failure = await Should.ThrowAsync<InvalidOperationException>(
-            () => StartSeededAsync(writesEnabled: true, SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsTheWriter))));
+            () => StartSeededAsync(writesEnabled, SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(asTheWriter ? ReadsAsTheWriter : ReadsAsAnother))));
 
-        failure.Message.ShouldContain(Conflict);
+        failure.Message.ShouldContain(Differs);
         failure.Message.ShouldNotContain("FEDERATION-WRITER", Case.Insensitive);
+        failure.Message.ShouldNotContain("federation-reader");
         failure.Message.ShouldNotContain("fhir-read.example");
     }
 
-    [Fact]
-    public async Task ASeededViewThatReadsAsAnotherIdentity_Starts()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASeededViewThatReadsAsTheConfiguredPrincipal_Starts_WhateverItsAudience(bool writesEnabled)
     {
-        await StartSeededAsync(writesEnabled: true, SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsAnother)));
+        await StartSeededAsync(writesEnabled, SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsConfiguredForAnotherAudience)));
     }
 
-    [Fact]
-    public async Task WithWritesOff_ASeededViewThatReadsAsTheIgnoredWriteIdentity_Starts()
-    {
-        await StartSeededAsync(writesEnabled: false, SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsTheWriter)));
-    }
-
-    [Fact]
-    public async Task ARepublishedViewThatReadsAsAWriteIdentity_IsRefused_AndTheServingViewKeepsServing()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARepublishedViewThatReadsAsAnotherPrincipal_IsRefused_AndTheServingViewKeepsServing(bool writesEnabled)
     {
         var binding = new ScriptedReadBinding();
-        using SearchHost host = Start(writesEnabled: true, binding);
+        using SearchHost host = Start(writesEnabled, binding);
         SearchCapabilities serving = host.Services.GetRequiredService<SearchCapabilities>();
         IFederationCapabilityPublisher publisher = host.Services.GetRequiredService<IFederationCapabilityPublisher>();
 
-        InvalidOperationException failure = Should.Throw<InvalidOperationException>(
-            () => publisher.Publish(SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsTheWriter))));
+        foreach (AuthOptions other in new[] { ReadsAsTheWriter, ReadsAsAnother })
+        {
+            InvalidOperationException failure = Should.Throw<InvalidOperationException>(
+                () => publisher.Publish(SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(other))));
+            failure.Message.ShouldContain(Differs);
+        }
 
-        failure.Message.ShouldContain(Conflict);
         (await ReadAsync(host)).Status.ShouldBe(200);
-        binding.Calls.ShouldHaveSingleItem().Registry.ShouldBeSameAs(serving.Registry, "the refused view was never installed");
+        binding.Calls.ShouldHaveSingleItem().Registry.ShouldBeSameAs(serving.Registry, "no refused view was installed");
 
-        SearchCapabilities another = SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsAnother));
-        publisher.Publish(another);
+        SearchCapabilities same = SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsConfiguredForAnotherAudience));
+        publisher.Publish(same);
         (await ReadAsync(host)).Status.ShouldBe(200);
-        binding.Calls[^1].Registry.ShouldBeSameAs(another.Registry, "a view with distinct identities is still installed");
+        binding.Calls[^1].Registry.ShouldBeSameAs(same.Registry, "a view reading as the configured principal is installed");
     }
 
-    [Fact]
-    public async Task AProofBackedViewThatReadsAsAWriteIdentity_IsRefusedWhenPrepared_AndNothingIsInstalled()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AProofBackedViewThatReadsAsAnotherPrincipal_IsRefusedWhenPrepared_AndNothingIsInstalled(bool writesEnabled)
     {
         var binding = new ScriptedReadBinding();
-        using SearchHost host = Start(writesEnabled: true, binding);
+        using SearchHost host = Start(writesEnabled, binding);
         var state = host.Services.GetRequiredService<PrimarySearchState>();
         PrimarySearchState.Ready serving = state.Current.ShouldNotBeNull();
 
         InvalidOperationException failure = Should.Throw<InvalidOperationException>(
             () => state.Prepare(SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsTheWriter)), static () => true));
 
-        failure.Message.ShouldContain(Conflict);
+        failure.Message.ShouldContain(Differs);
         state.Current.ShouldBeSameAs(serving);
         (await ReadAsync(host)).Status.ShouldBe(200);
-    }
-
-    [Fact]
-    public async Task WithWritesOff_ARepublishedViewThatReadsAsTheIgnoredWriteIdentity_IsInstalled()
-    {
-        var binding = new ScriptedReadBinding();
-        using SearchHost host = Start(writesEnabled: false, binding);
-        SearchCapabilities view = SearchWorld.Capabilities(registry: SearchWorld.RegistryWithEastAuth(ReadsAsTheWriter));
-
-        host.Services.GetRequiredService<IFederationCapabilityPublisher>().Publish(view);
-
-        (await ReadAsync(host)).Status.ShouldBe(200);
-        binding.Calls.ShouldHaveSingleItem().Registry.ShouldBeSameAs(view.Registry);
     }
 
     private static SearchHost Start(bool writesEnabled, ScriptedReadBinding binding) =>

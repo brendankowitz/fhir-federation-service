@@ -204,6 +204,10 @@ internal sealed class PrimarySearch
     public RequestBudget StartBudget(CancellationToken caller) =>
         new(_limits, _timeouts, _registry.Shards.Count, _time, caller);
 
+    /// <summary>The refusal of a view that reads a shard as a different principal from the shard's configured <c>Auth</c>.</summary>
+    internal const string ViewReadPrincipalMismatch =
+        "Federation:Shards: the view reads a shard as a different principal from the shard's configured Auth.";
+
     /// <summary>Builds the search from a capabilities view, the registered transport and the startup <c>Federation</c> options.</summary>
     /// <remarks>
     /// To enable count-only searches, register an <see cref="IReadOnlyDictionary{TKey,TValue}"/> from <see cref="ShardId"/>
@@ -260,7 +264,17 @@ internal sealed class PrimarySearch
             throw new InvalidOperationException("Federation:Shards does not describe the registry the registered SearchCapabilities view was certified against.");
         }
 
-        // The version leaves Auth out, so a view with the configured topology can still read as a shard's write identity.
+        // The version leaves Auth out, so a view with the configured topology can still read a shard as another principal than
+        // its configured Auth: its write identity, or one the configuration never names. Code that supplies its own view
+        // controls its own credentials, but no view is installed unless it reads every shard as the configured principal
+        // (the audience may differ), writes on or off. Equal versions mean the same shards in the same order.
+        if (!configured.HasSameShardsAndReadPrincipalsAs(capabilities.Registry))
+        {
+            throw new InvalidOperationException(ViewReadPrincipalMismatch);
+        }
+
+        // With the read principals equal, the view cannot read as a write identity the configuration's pairs admitted; this
+        // stays the authoritative per-view check of each write credential against the read credential the view will use.
         // Every installation (the seed at startup, a manual publication, a proof-backed admission) is built here, so this is
         // the authoritative check of each write credential against the read credential the view will use. Equal versions
         // mean the same shards in the same order, so the view's shard at each position is the configured one.

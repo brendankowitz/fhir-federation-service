@@ -83,9 +83,20 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   setting the copy holds: restart the host to apply it.
 - **Trust boundary.** These checks cover the settings the stock host reads. Code that registers its own read transport
   (its own `ShardRegistry` or `IShardClientFactory`) or publishes its own capability views is trusted: it controls the
-  credentials it reads with. With writes enabled, the host still requires a registered registry to describe exactly the
-  configured shards, read as the same principals, and checks each view's read credentials against `WriteAuth` before
-  installing it, but it cannot see how such code acquires or uses credentials.
+  credentials it reads with. The host still requires, with writes on or off, a registered registry to describe exactly the
+  configured shards read as the same principals, and every view to read each shard as the principal its configured
+  `Auth` names (with writes enabled, each view's read credentials are also checked against `WriteAuth`), but it cannot
+  see how such code acquires or uses credentials.
+- **A custom read transport or view that reads a shard as another principal** (#95). Used to start with writes disabled:
+  only with writes enabled was a registered `ShardRegistry` compared with `Federation:Shards`, and a view's read
+  credentials compared with `WriteAuth`. Now, with writes on or off, a registered registry that does not describe the
+  configured shards read as the same principals fails startup with `Federation:Shards does not match the shards of the
+  registered read transport, which was built from other settings.`, before any owner call or credential use; and a view
+  (seeded, published or admitted) that reads a shard as a different principal from the shard's configured `Auth` is
+  refused with `Federation:Shards: the view reads a shard as a different principal from the shard's configured Auth.` (at
+  startup the host fails to start; later the serving view keeps serving). The same principal under another audience is
+  accepted. Who: hosts that register their own `ShardRegistry` or publish their own views. Fix: build them from the
+  configured shards and credentials.
 - **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
   so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
   root is now expanded into its own sources, in their own order and recursively, and the clear wins as for any other

@@ -213,7 +213,7 @@ internal sealed partial class FederationPolicy
     public static void AddStartupCheck(IServiceCollection services, SearchHostSettings host, ConfigurationCapture security)
     {
         // Each capture is an instance registered while the host was built, except the read transport's registry, which is
-        // resolved only when writes are on.
+        // resolved only once the write settings hold, with writes on or off.
         services.AddSingleton(services => Capture(
             services.GetRequiredService<IConfiguration>(),
             new BuilderCaptures(
@@ -230,8 +230,8 @@ internal sealed partial class FederationPolicy
     /// <summary>Takes the copy of the live configuration and checks it.</summary>
     /// <param name="configuration">The live configuration.</param>
     /// <param name="built">
-    /// What the host builder captured, which the copy must agree with. The read transport's registry is resolved only when
-    /// the captured write switch is valid and on, so with writes off no registry is resolved at startup, as in v1.
+    /// What the host builder captured, which the copy must agree with. A registered read transport's registry is resolved,
+    /// with writes on or off, only once the write settings hold, and must describe the copy's shards and read principals.
     /// </param>
     internal static FederationPolicy Capture(IConfiguration configuration, BuilderCaptures built)
     {
@@ -268,7 +268,7 @@ internal sealed partial class FederationPolicy
             copy.AddInMemoryCollection(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
             // The raw read credentials first: nothing binds a shard, or compares it with the transport, until they hold.
             CheckReadCredentials(copy, credentialFailures);
-            writes = WriteSettings.Read(copy, snapshot, built.ReadRoles, built.ReadTransport, credentialFailures.Count == 0, writeFailures);
+            writes = WriteSettings.Read(copy, snapshot, built.ReadRoles, credentialFailures.Count == 0, writeFailures);
         }
 
         if (credentialFailures.Count > 0)
@@ -288,6 +288,14 @@ internal sealed partial class FederationPolicy
         {
             // Bind's message names only the settings' paths, one per line.
             return new FederationPolicy(settings, [.. writeFailures, .. malformed.Message.Split(Environment.NewLine)], WriteSettings.Disabled);
+        }
+
+        // A registered read transport, with writes on or off, must read the copy's shards as the copy's principals: code that
+        // registers its own transport controls its own credentials, but the gateway refuses one that differs. It is resolved
+        // only once the write settings hold, so it can never mask their path-only failures.
+        if (writeFailures.Count == 0 && built.ReadTransport() is { } readTransport && !WriteSettings.DescribesReadTransport(options.Shards, readTransport))
+        {
+            changed.Add(WriteSettings.TransportMismatch);
         }
 
         // The transport and the stock Redis continuations consume what the builder read; the copy must hold the same values.
