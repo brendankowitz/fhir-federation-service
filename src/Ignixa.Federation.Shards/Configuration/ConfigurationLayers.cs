@@ -24,7 +24,7 @@ namespace Ignixa.Federation.Shards.Configuration;
 /// Only a configuration root exposes its sources. A section, or a copy with one source, is read as merged, as before.
 /// </para>
 /// </remarks>
-public static class ConfigurationLayers
+internal static class ConfigurationLayers
 {
     /// <summary>
     /// Whether the highest source that clears <paramref name="path"/> sits above a source that supplies children under it.
@@ -78,7 +78,7 @@ public static class ConfigurationLayers
     /// <param name="parent">The parent section, as merged.</param>
     /// <param name="key">The child's key; presence is judged among <paramref name="parent"/>'s children.</param>
     /// <param name="layers">The configuration root, whose sources are inspected, or <see langword="null"/> to read merged values.</param>
-    /// <returns>An immutable copy of <paramref name="parent"/> holding only the captured child, or nothing when it is absent.</returns>
+    /// <returns>A read-only copy of <paramref name="parent"/> holding only the captured child, or nothing when it is absent.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="parent"/> or <paramref name="key"/> is <see langword="null"/>.</exception>
     public static IConfigurationSection Capture(IConfigurationSection parent, string key, IConfiguration? layers)
     {
@@ -110,7 +110,7 @@ public static class ConfigurationLayers
             }
         }
 
-        return new ConfigurationBuilder().AddInMemoryCollection(settings).Build().GetSection(parent.Path);
+        return new ConfigurationCapture(settings).GetSection(parent.Path);
     }
 
     private static bool HasChildren(IConfigurationProvider provider, string path) => provider.GetChildKeys([], path).Any();

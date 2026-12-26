@@ -101,7 +101,12 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     /// that override (<see cref="ConfigurationLayers"/>). One read is not proof of one generation; see
     /// <see cref="FederationPolicy"/>.
     /// </summary>
-    internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(IConfiguration configuration)
+    /// <param name="configuration">The configuration.</param>
+    /// <param name="include">
+    /// Which settings to read, by key relative to the section; a node it refuses is neither read nor descended into.
+    /// <see langword="null"/> reads every setting.
+    /// </param>
+    internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(IConfiguration configuration, Func<string, bool>? include = null)
     {
         IConfigurationSection federation = configuration.GetSection(FederationOptions.SectionName);
         string? sectionValue = federation.Value;
@@ -110,6 +115,11 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         var pending = new Stack<IConfigurationSection>(federation.GetChildren());
         while (pending.TryPop(out IConfigurationSection? section))
         {
+            if (include is not null && !include(section.Path[prefix..]))
+            {
+                continue;
+            }
+
             // A node at or under a grant or credential section that a higher-priority source clears reads as the clear alone,
             // at any depth, so the copy and its shape checks agree that none of the cleared children is in force
             // (ConfigurationLayers).

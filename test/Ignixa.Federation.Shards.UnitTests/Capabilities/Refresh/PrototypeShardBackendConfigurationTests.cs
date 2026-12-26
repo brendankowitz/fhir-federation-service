@@ -783,6 +783,19 @@ public sealed class PrototypeShardBackendConfigurationTests
         withCapture.Failures.ShouldHaveSingleItem().ShouldStartWith("Federation:Shards:0:Auth");
     }
 
+    /// <summary>The section the layering reader returns is a read-only copy: setting a value through it throws.</summary>
+    [Fact]
+    public void TheLayeringReader_ReturnsAReadOnlyCopy()
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+
+        IConfigurationSection captured = ConfigurationLayers.Capture(config.Section(), "Shards", layers: null);
+
+        captured.GetSection("Shards:0:Auth:Type").Value.ShouldBe("ManagedIdentity");
+        Should.Throw<NotSupportedException>(() => { captured.GetSection("Shards:0:Auth:Type").Value = "ClientCredentials"; });
+        captured.GetSection("Shards:0:Auth:Type").Value.ShouldBe("ManagedIdentity");
+    }
+
     /// <summary>A capture holds credential settings, so nothing it exposes in text carries a value, and it cannot be changed.</summary>
     [Fact]
     public void ACapture_NeverShowsItsValues_AndIsImmutable()

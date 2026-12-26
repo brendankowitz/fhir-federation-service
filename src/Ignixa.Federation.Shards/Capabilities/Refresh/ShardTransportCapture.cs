@@ -8,4 +8,4 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 /// </summary>
 /// <param name="BackendCall">The call deadline, <c>Federation:Timeouts:BackendCall</c>.</param>
 /// <param name="MaxResponseBytes">The response body limit per call, <c>Federation:Limits:MaxResponseBytes</c>.</param>
-public sealed record ShardTransportCapture(TimeSpan BackendCall, long MaxResponseBytes);
+internal sealed record ShardTransportCapture(TimeSpan BackendCall, long MaxResponseBytes);

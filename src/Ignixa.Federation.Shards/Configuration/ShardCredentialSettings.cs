@@ -14,7 +14,7 @@ namespace Ignixa.Federation.Shards.Configuration;
 /// Every failure names the configuration path and a fixed sentence; neither a value nor a provider-supplied key is
 /// echoed (an unknown field is reported at the section, by the list of fields that are allowed).
 /// </remarks>
-public static class ShardCredentialSettings
+internal static class ShardCredentialSettings
 {
     /// <summary>Gets the credential fields, by their canonical names; any other field is refused.</summary>
     internal static IReadOnlyList<string> Fields { get; } = ["Type", "Resource", "ClientId", "TenantId", "SecretName"];

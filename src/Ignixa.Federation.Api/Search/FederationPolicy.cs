@@ -85,12 +85,42 @@ internal sealed partial class FederationPolicy
     /// <exception cref="InvalidOperationException">The settings kept changing (<see cref="Unsettled"/>); no value is echoed.</exception>
     internal static ConfigurationCapture CaptureSecurity(IConfiguration configuration)
     {
-        if (ReadSettled(configuration) is not var (_, snapshot))
+        // Only the covered settings are read and settled here: every other setting is read lazily, at start.
+        if (ReadSettled(configuration, IsCovered) is not var (_, snapshot))
         {
             throw new InvalidOperationException(Unsettled);
         }
 
-        return new ConfigurationCapture(Covered(snapshot).Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
+        return new ConfigurationCapture(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
+    }
+
+    /// <summary>
+    /// Registers, for a host with no read host, the capture's own check at start. Such a host uses only two captured
+    /// settings: <c>Host</c> (its absence turns search off) and <c>Writes:Enabled</c> (which must be off); the shard rows
+    /// are unused, since search, the transport and writes all need a read host. Those two are read again with the same
+    /// reader, and a difference from the capture (a read host or the write switch supplied later, say) fails startup with
+    /// <see cref="ChangedDuringStartup"/>. Search is not enabled.
+    /// </summary>
+    /// <param name="services">The host's services.</param>
+    /// <param name="security">The capture taken while the host was built.</param>
+    public static void AddCaptureCheck(IServiceCollection services, ConfigurationCapture security)
+    {
+        services.AddSingleton<IValidateOptions<CaptureCheck>>(services => new CaptureValidator(services.GetRequiredService<IConfiguration>(), security));
+        // The shard rows are left to the host that uses them; this check never reads them.
+        services.AddOptions<CaptureCheck>().ValidateOnStart();
+    }
+
+    /// <summary>The covered subtrees that changed since the capture, as path-only failures; empty when none did.</summary>
+    /// <param name="security">The capture.</param>
+    /// <param name="current">The later read.</param>
+    /// <param name="captured">The capture's settings, relative to the section.</param>
+    /// <param name="subtrees">The subtrees to compare; all covered subtrees by default.</param>
+    private static string[] ChangedSinceCapture(
+        ConfigurationCapture security, KeyValuePair<string, string?>[] current, out KeyValuePair<string, string?>[] captured, string[]? subtrees = null)
+    {
+        captured = [.. security.Settings.Select(setting => KeyValuePair.Create(setting.Key[(FederationOptions.SectionName.Length + 1)..], setting.Value))];
+        return [.. ChangedSubtrees(captured, Covered(current), subtrees ?? CoveredSubtrees)
+            .Select(subtree => ChangedDuringStartup($"{FederationOptions.SectionName}:{subtree}"))];
     }
 
     /// <summary>Registers the one copy and the check to run when the host starts.</summary>
@@ -130,11 +160,9 @@ internal sealed partial class FederationPolicy
         // the one check that they did not change in between; any difference fails startup, naming only the subtree.
         if (built.Security is { } security)
         {
-            KeyValuePair<string, string?>[] captured =
-                [.. security.Settings.Select(setting => KeyValuePair.Create(setting.Key[(FederationOptions.SectionName.Length + 1)..], setting.Value))];
-            if (ChangedSubtrees(captured, Covered(snapshot)) is { Length: > 0 } changedSubtrees)
+            if (ChangedSinceCapture(security, snapshot, out KeyValuePair<string, string?>[] captured) is { Length: > 0 } changedSubtrees)
             {
-                return new FederationPolicy(snapshot, [.. changedSubtrees.Select(subtree => ChangedDuringStartup($"{FederationOptions.SectionName}:{subtree}"))], WriteSettings.Disabled);
+                return new FederationPolicy(snapshot, changedSubtrees, WriteSettings.Disabled);
             }
 
             snapshot = [.. snapshot.Where(setting => !IsCovered(setting.Key)), .. captured];
@@ -217,12 +245,12 @@ internal sealed partial class FederationPolicy
     /// The covered subtrees whose settings differ between the capture and a later read. With writes off in both, the
     /// write-only settings are left out, as the copy ignores them (<see cref="ReadOnlyProjection"/>).
     /// </summary>
-    private static string[] ChangedSubtrees(KeyValuePair<string, string?>[] captured, KeyValuePair<string, string?>[] current)
+    private static string[] ChangedSubtrees(KeyValuePair<string, string?>[] captured, KeyValuePair<string, string?>[] current, string[] subtrees)
     {
         bool readOnly = WritesReadOff(captured) && WritesReadOff(current);
         KeyValuePair<string, string?>[] before = readOnly ? ReadOnlyProjection(captured) : captured;
         KeyValuePair<string, string?>[] after = readOnly ? ReadOnlyProjection(current) : current;
-        return [.. CoveredSubtrees.Where(subtree => !Ordered(before, subtree).SequenceEqual(Ordered(after, subtree), SettingComparer.Instance))
+        return [.. subtrees.Where(subtree => !Ordered(before, subtree).SequenceEqual(Ordered(after, subtree), SettingComparer.Instance))
             .Select(subtree => subtree == nameof(FederationOptions.Writes) ? $"{subtree}:{nameof(WriteOptions.Enabled)}" : subtree)];
 
         static IEnumerable<KeyValuePair<string, string?>> Ordered(KeyValuePair<string, string?>[] settings, string subtree) =>
@@ -253,13 +281,13 @@ internal sealed partial class FederationPolicy
     /// itself, not the projection.
     /// </summary>
     /// <returns>The accepted copy, or <see langword="null"/> when no attempt was accepted.</returns>
-    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration)
+    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration, Func<string, bool>? include = null)
     {
         for (int attempt = 0; attempt < SettleAttempts; attempt++)
         {
             IChangeToken reload = configuration.GetReloadToken();
-            (string? SectionValue, KeyValuePair<string, string?>[] Settings) first = PrimarySearchState.Snapshot(configuration);
-            (string? SectionValue, KeyValuePair<string, string?>[] Settings) second = PrimarySearchState.Snapshot(configuration);
+            (string? SectionValue, KeyValuePair<string, string?>[] Settings) first = PrimarySearchState.Snapshot(configuration, include);
+            (string? SectionValue, KeyValuePair<string, string?>[] Settings) second = PrimarySearchState.Snapshot(configuration, include);
             bool readOnly = WritesReadOff(first.Settings) && WritesReadOff(second.Settings);
             bool equal = string.Equals(first.SectionValue, second.SectionValue, StringComparison.Ordinal)
                 && (readOnly ? ReadOnlyProjection(first.Settings) : first.Settings).AsSpan()
@@ -414,6 +442,26 @@ internal sealed partial class FederationPolicy
 
     /// <summary>The options type whose validation is the startup check; it carries nothing.</summary>
     internal sealed class StartupCheck;
+
+    /// <summary>The options type whose validation is the capture check of a host with no read host; it carries nothing.</summary>
+    internal sealed class CaptureCheck;
+
+    private sealed class CaptureValidator(IConfiguration configuration, ConfigurationCapture security) : IValidateOptions<CaptureCheck>
+    {
+        // The two subtrees a host with no read host uses; the shard rows are not read.
+        private static readonly string[] Used = ["Host", nameof(FederationOptions.Writes)];
+
+        public ValidateOptionsResult Validate(string? name, CaptureCheck options)
+        {
+            if (ReadSettled(configuration, key => IsCovered(key) && !key.StartsWith(nameof(FederationOptions.Shards), StringComparison.OrdinalIgnoreCase)) is not var (_, current))
+            {
+                return ValidateOptionsResult.Fail(Unsettled);
+            }
+
+            string[] changed = ChangedSinceCapture(security, current, out _, Used);
+            return changed.Length == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(changed);
+        }
+    }
 
     private sealed class Validator(FederationPolicy policy) : IValidateOptions<StartupCheck>
     {

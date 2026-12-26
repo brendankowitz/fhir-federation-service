@@ -118,6 +118,107 @@ public sealed class SecurityCaptureTests
         rig.Credentials.Calls.ShouldBe(0);
     }
 
+    /// <summary>
+    /// The capture taken while the host is built reads only the security settings. A setting outside them that keeps
+    /// changing (and signalling reloads) while search is composed does not fail the capture: it is read at start, lazily.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "Federation:Limits:Callers:Burst")]
+    [InlineData(true, "Federation:Limits:Callers:Burst")]
+    [InlineData(false, "Federation:Timeouts:Request")]
+    public async Task ChurnOutsideTheSecuritySettings_WhileSearchIsComposed_DoesNotFailTheCapture(bool writes, string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, writes);
+        var churn = new ChurningSetting(key, key.EndsWith("Burst", StringComparison.Ordinal) ? ["100", "101"] : ["00:00:30", "00:00:31"]);
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(setup.Settings);
+        ((IConfigurationBuilder)builder.Configuration).Add(churn);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+        builder.Services.AddSingleton(setup.Capabilities!);
+
+        churn.Armed = true;
+        builder.AddPrimarySearch();
+        churn.Armed = false;
+
+        churn.Reads.ShouldBe(0, "the builder capture does not read settings outside the security settings");
+        await using WebApplication host = builder.Build();
+        host.UseRouting();
+        host.UsePrimarySearchBudget();
+        await host.StartAsync(TestContext.Current.CancellationToken);
+        host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// A host whose capture has no read host still checks the capture when it starts: a source added later that supplies a
+    /// read host, or turns writes on, fails startup instead of being ignored.
+    /// </summary>
+    [Theory]
+    [InlineData("host", "Federation:Host")]
+    [InlineData("writes", "Federation:Writes:Enabled")]
+    public async Task WithoutAReadHost_ACoveredChangeAfterTheCapture_FailsStartup(string change, string path)
+    {
+        var setup = new SearchHostSetup();
+        Dictionary<string, string?> withoutHost = setup.Settings.Where(s => !s.Key.StartsWith("Federation:Host:", StringComparison.Ordinal))
+            .ToDictionary(StringComparer.Ordinal);
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(withoutHost);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddPrimarySearch();
+        builder.Configuration.AddInMemoryCollection(change == "host"
+            ? setup.Settings.Where(s => s.Key.StartsWith("Federation:Host:", StringComparison.Ordinal))
+            : [KeyValuePair.Create("Federation:Writes:Enabled", (string?)"true")]);
+        await using WebApplication host = builder.Build();
+
+        OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(() => host.StartAsync(TestContext.Current.CancellationToken));
+
+        failure.Message.ShouldBe($"{path} {Restart}");
+        host.Services.GetService<SearchHostSettings>().ShouldBeNull("search is not enabled by the check");
+    }
+
+    /// <summary>
+    /// A host with no read host uses no shard row (search, the transport and writes all need a read host), so shard rows a
+    /// source supplies later are not compared, and nothing is built from them.
+    /// </summary>
+    [Fact]
+    public async Task WithoutAReadHost_ShardRowsSuppliedLater_AreUnusedAndNotCompared()
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddPrimarySearch();
+        builder.Configuration.AddInMemoryCollection([KeyValuePair.Create("Federation:Shards:0:Id", (string?)"east")]);
+        await using WebApplication host = builder.Build();
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+
+        host.Services.GetService<SearchHostSettings>().ShouldBeNull();
+        host.Services.GetService<FederationPolicy>().ShouldBeNull();
+        host.Services.GetService<ShardRegistry>().ShouldBeNull();
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task WithoutAReadHost_AnUnchangedCapture_Starts()
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection([KeyValuePair.Create("Federation:Limits:MaxPageSize", (string?)"50")]);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+
+        host.Services.GetService<SearchHostSettings>().ShouldBeNull();
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
     /// <summary>After startup a reload changes nothing the capture covers: those settings need a restart.</summary>
     [Fact]
     public async Task AfterStartup_AReloadOfCoveredSettings_ChangesNothing()
@@ -150,5 +251,42 @@ public sealed class SecurityCaptureTests
         host.Services.GetRequiredService<SearchHostSettings>().RoleGrants.ShouldNotBeEmpty();
         host.Services.GetRequiredService<SearchHostSettings>().Audience.ShouldBe("api://federation");
         await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>A setting that, while armed, changes on every read and signals a reload, as a churning source would.</summary>
+    private sealed class ChurningSetting(string key, string[] values) : IConfigurationSource
+    {
+        private readonly Provider _provider = new(key, values);
+
+        public bool Armed { get => _provider.Armed; set => _provider.Armed = value; }
+
+        public int Reads => _provider.Reads;
+
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => _provider;
+
+        private sealed class Provider(string key, string[] values) : ConfigurationProvider
+        {
+            private int _next;
+
+            public bool Armed { get; set; }
+
+            public int Reads { get; private set; }
+
+            public override void Load() => Data[key] = values[0];
+
+            public override bool TryGet(string requested, out string? value)
+            {
+                bool found = base.TryGet(requested, out value);
+                if (Armed && string.Equals(requested, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    Reads++;
+                    _next = (_next + 1) % values.Length;
+                    Data[key] = values[_next];
+                    OnReload();
+                }
+
+                return found;
+            }
+        }
     }
 }

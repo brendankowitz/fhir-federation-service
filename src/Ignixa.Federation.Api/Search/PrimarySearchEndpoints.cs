@@ -69,6 +69,9 @@ internal static class PrimarySearchEndpoints
                 throw new InvalidOperationException($"{WriteSettings.EnabledPath} requires a valid {SearchHostSettings.SectionName} section.");
             }
 
+            // Search stays off, but the capture is still checked at start: a read host or the write switch supplied after
+            // this point would otherwise go unreported.
+            FederationPolicy.AddCaptureCheck(builder.Services, security);
             return catalog
                 ? throw new InvalidOperationException($"{CatalogBackendSelection.ModePath} requires a valid {SearchHostSettings.SectionName} section.")
                 : builder;
