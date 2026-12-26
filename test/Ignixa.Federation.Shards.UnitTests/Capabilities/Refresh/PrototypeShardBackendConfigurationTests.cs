@@ -525,6 +525,21 @@ public sealed class PrototypeShardBackendConfigurationTests
         refused.Message.ShouldNotContain("west-writer");
     }
 
+    // A row field the backend does not read is recorded by presence alone: a provider that refuses it cannot stop the
+    // registration. Every Auth field is still read: the guard is live there.
+    [Fact]
+    public void AnUnreadRowField_IsNeverRead_ButEveryAuthFieldIs()
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config["Shards:0:Extra"] = "unused";
+        config["Shards:0:Notes:Owner"] = "unused";
+
+        new ServiceCollection().AddPrototypeShardBackend(config.GuardedSection("Federation:Shards:0:Extra"));
+        new ServiceCollection().AddPrototypeShardBackend(config.GuardedSection("Federation:Shards:0:Notes"));
+
+        Should.Throw<InvalidOperationException>(() => new ServiceCollection().AddPrototypeShardBackend(config.GuardedSection("Federation:Shards:0:Auth:Resource")));
+    }
+
     [Fact]
     public void ManagedIdentityIgnoresAMalformedMountEvenWhenInMemory()
     {

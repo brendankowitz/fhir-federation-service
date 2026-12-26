@@ -22,6 +22,12 @@ namespace Ignixa.Federation.Shards.Configuration;
 /// </para>
 /// <para>
 /// Only a configuration root exposes its sources. A section, or a copy with one source, is read as merged, as before.
+/// A configuration added to a root as a source (<c>AddConfiguration</c>, a <see cref="ChainedConfigurationProvider"/>)
+/// is one provider whose children are already merged, and whose <c>TryGet</c> reports an explicit <c>null</c> as absent;
+/// when it is itself a root, its sources are expanded in its own precedence order, recursively, in its place. One that
+/// cannot be expanded (a section, or any other configuration) cannot show its layers, so if it holds anything at a
+/// protected node the node reads as overridden with no value, and its shape check refuses it: a grant or credential
+/// whose layers cannot be seen is not used.
 /// </para>
 /// </remarks>
 internal static class ConfigurationLayers
@@ -45,8 +51,16 @@ internal static class ConfigurationLayers
             return false;
         }
 
-        IConfigurationProvider[] providers = [.. root.Providers];
-        for (int i = providers.Length - 1; i >= 0; i--)
+        var providers = new List<IConfigurationProvider>();
+        var opaque = new List<IConfigurationProvider>();
+        Expand(root, providers, opaque, new HashSet<IConfigurationRoot>(ReferenceEqualityComparer.Instance));
+        if (opaque.Any(source => HasChildren(source, path) || source.TryGet(path, out _)))
+        {
+            // Its layers cannot be seen, so a clear inside it could not be honoured: the node is refused.
+            return true;
+        }
+
+        for (int i = providers.Count - 1; i >= 0; i--)
         {
             // A source that sets the key beside children of its own merges; only one that sets it alone clears.
             if (!providers[i].TryGet(path, out string? set) || HasChildren(providers[i], path))
@@ -124,4 +138,32 @@ internal static class ConfigurationLayers
     }
 
     private static bool HasChildren(IConfigurationProvider provider, string path) => provider.GetChildKeys([], path).Any();
+
+    /// <summary>
+    /// Lists the root's sources in precedence order (lowest first), replacing each chained configuration that is a root
+    /// with its own sources, recursively; a chained configuration that is not a root, or that chains a root already being
+    /// expanded, goes to <paramref name="opaque"/>.
+    /// </summary>
+    private static void Expand(
+        IConfigurationRoot root, List<IConfigurationProvider> providers, List<IConfigurationProvider> opaque, HashSet<IConfigurationRoot> expanding)
+    {
+        expanding.Add(root);
+        foreach (IConfigurationProvider provider in root.Providers)
+        {
+            if (provider is not ChainedConfigurationProvider chained)
+            {
+                providers.Add(provider);
+            }
+            else if (chained.Configuration is IConfigurationRoot inner && !expanding.Contains(inner))
+            {
+                Expand(inner, providers, opaque, expanding);
+            }
+            else
+            {
+                opaque.Add(provider);
+            }
+        }
+
+        expanding.Remove(root);
+    }
 }

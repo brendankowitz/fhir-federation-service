@@ -26,6 +26,10 @@ internal sealed partial class PrototypeShardBackendSettings
 {
     private const string FallbackPrefix = "Federation";
 
+    // The row fields ReadShards reads; every other field of a row is recorded by presence alone.
+    private static readonly HashSet<string> ReadRowFields =
+        new(["Id", "Alias", "BaseUrl", "Profile", "Auth", "LinkBaseAliases", "WireLimits"], StringComparer.OrdinalIgnoreCase);
+
     private readonly string _prefix;
     private readonly List<string> _failures = [];
     private readonly List<string> _shardKeys = [];
@@ -65,10 +69,12 @@ internal sealed partial class PrototypeShardBackendSettings
     {
         string prefix = section.Path.Length > 0 ? section.Path : FallbackPrefix;
         var settings = new PrototypeShardBackendSettings(prefix);
-        // The backend reads no write credential, whatever the write switch: each shard's WriteAuth is recorded only as
-        // present, so the row stays a row, and none of it is read.
+        // A row field the backend does not read (WriteAuth, whatever the write switch, or any unknown field) is recorded only
+        // as present, so the row stays a row, and nothing in it is read; every field the backend reads, all of Auth
+        // included, is read in full.
+        string shardsPath = section.Path.Length == 0 ? "Shards" : ConfigurationPath.Combine(section.Path, "Shards");
         IConfigurationSection captured = shards?.GetSection(section.Path)
-            ?? ConfigurationLayers.Capture(section, "Shards", layers: null, presenceOnly: IsWriteCredential);
+            ?? ConfigurationLayers.Capture(section, "Shards", layers: null, presenceOnly: path => IsUnreadRowField(shardsPath, path));
         settings.ReadShards(captured.GetSection("Shards"));
         settings.ReadTransport(section);
         if (settings.Options.Shards.Any(shard => shard.Auth?.Type == "ClientCredentials"))
@@ -104,13 +110,16 @@ internal sealed partial class PrototypeShardBackendSettings
 
     private static bool TryIndex(string key, out int index) => ConfigurationIndex.TryParse(key, out index);
 
-    // Shards:{row}:WriteAuth, at the end of a full path.
-    private static bool IsWriteCredential(string path)
+    // Shards:{row}:{field} for a field ReadShards does not read.
+    private static bool IsUnreadRowField(string shardsPath, string path)
     {
-        string[] segments = path.Split(ConfigurationPath.KeyDelimiter);
-        return segments.Length >= 3
-            && string.Equals(segments[^1], "WriteAuth", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(segments[^3], "Shards", StringComparison.OrdinalIgnoreCase);
+        if (!path.StartsWith(shardsPath + ConfigurationPath.KeyDelimiter, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string[] rest = path[(shardsPath.Length + 1)..].Split(ConfigurationPath.KeyDelimiter);
+        return rest.Length == 2 && !ReadRowFields.Contains(rest[1]);
     }
 
     private string ConfiguredPath(Match match)

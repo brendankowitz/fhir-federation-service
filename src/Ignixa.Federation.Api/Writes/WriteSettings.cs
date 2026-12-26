@@ -108,8 +108,10 @@ internal sealed class WriteSettings
     /// </param>
     /// <param name="readTransport">
     /// Resolves the registry the read transport was built from, or <see langword="null"/> when none is registered. The
-    /// copy's shards must be that registry's shards, read as the same principals, for the same reason. It is called once,
-    /// and only when the switch is valid and on: with writes off nothing is resolved, as in v1.
+    /// copy's shards must be that registry's shards, read as the same principals, for the same reason. It is called at most
+    /// once, and only when the switch is valid and on and every raw read and write credential, and the shard list itself,
+    /// passed its check: with writes off nothing is resolved, as in v1, and a factory that throws or reads the settings
+    /// itself can never replace a credential's path-only failure.
     /// </param>
     /// <param name="readCredentialsValid">
     /// Whether every shard's raw <c>Auth</c> passed its check. When it did not, the shards are neither bound nor compared
@@ -149,7 +151,7 @@ internal sealed class WriteSettings
             failures.Add($"{HostPath}:{WriteRolesKey} must not name a role that {HostPath}:Roles also names.");
         }
 
-        ValidateCredentials(configuration, settings, readTransport(), readCredentialsValid, failures);
+        ValidateCredentials(configuration, settings, readTransport, readCredentialsValid, failures);
         return failures.Count == before ? new WriteSettings(true, grants!.AsReadOnly()) : Disabled;
     }
 
@@ -176,7 +178,7 @@ internal sealed class WriteSettings
     private static void ValidateCredentials(
         IConfiguration configuration,
         IReadOnlyList<KeyValuePair<string, string?>> settings,
-        ShardRegistry? readTransport,
+        Func<ShardRegistry?> readTransport,
         bool readCredentialsValid,
         List<string> failures)
     {
@@ -222,7 +224,8 @@ internal sealed class WriteSettings
             configuration.GetSection(ShardsPath).Bind(shards);
             // The copy's shards must be the transport's, read as the same principals; then the copy's Auth is the identity the
             // transport reads each shard as, and one comparison with it covers both.
-            if (readTransport is not null && !DescribesReadTransport(shards, readTransport))
+            // Resolved only now, once every raw credential has passed: nothing it does can mask a path-only failure.
+            if (readTransport() is { } transport && !DescribesReadTransport(shards, transport))
             {
                 failures.Add(TransportMismatch);
                 return;

@@ -243,6 +243,118 @@ public sealed class LayeredOverrideTests
         Should.Throw<InvalidOperationException>(() => SearchHostSettings.Read(configuration)).Message.ShouldBe("Federation:Host:Roles is missing or invalid.");
     }
 
+    /// <summary>
+    /// A configuration added as a source (<c>AddConfiguration</c>) arrives as one provider whose children are already
+    /// merged; when it is a root its own sources are expanded, in their own precedence order and recursively, so a clear
+    /// inside it is honoured over a lower source inside it or below it, at one or two levels of nesting.
+    /// </summary>
+    [Theory]
+    [InlineData("Roles", 1, "inner")]
+    [InlineData("Roles", 1, "outer")]
+    [InlineData("Roles", 2, "inner")]
+    [InlineData("Roles", 2, "outer")]
+    [InlineData("Auth", 1, "inner")]
+    [InlineData("Auth", 1, "outer")]
+    [InlineData("Auth", 2, "inner")]
+    [InlineData("Auth", 2, "outer")]
+    public async Task AClearInsideANestedConfiguration_IsHonoured(string section, int levels, string lower)
+    {
+        (JsonObject clear, string expected) = section == "Roles"
+            ? (Override("Host", new JsonObject { ["Roles"] = null }), RolesInvalid)
+            : (Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = null } }), "Federation:Shards:0:Auth: must be an object holding the credential's settings.");
+
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            // The clear sits in the innermost root, above the lower source: inside that root, or in the outer configuration below the nesting.
+            var innermost = new ConfigurationBuilder();
+            AddJson(lower == "inner" ? innermost : outer, settings);
+            AddJson(innermost, clear);
+            IConfiguration nested = innermost.Build();
+            for (int level = 1; level < levels; level++)
+            {
+                nested = new ConfigurationBuilder().AddConfiguration(nested).Build();
+            }
+
+            outer.AddConfiguration(nested);
+        });
+
+        failure.ShouldNotBeNull($"{section} cleared {levels} level(s) deep over an {lower} source").Message.ShouldBe(expected);
+    }
+
+    /// <summary>The control: the same nesting without a clear is expanded and starts, with the nested grants in force.</summary>
+    [Fact]
+    public async Task ANestedConfigurationWithoutAClear_Starts()
+    {
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            var innermost = new ConfigurationBuilder();
+            AddJson(innermost, settings);
+            outer.AddConfiguration(new ConfigurationBuilder().AddConfiguration(innermost.Build()).Build());
+        });
+
+        failure.ShouldBeNull();
+    }
+
+    /// <summary>
+    /// A chained source that is not a root (here a section of another configuration) cannot show its layers, so a grant or
+    /// credential it holds is refused with the path-only message; it may still supply other settings.
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Host:Roles:Other.Reader:0", "Patient", RolesInvalid)]
+    [InlineData("Federation:Shards:0:Auth:Resource", "https://fhir.example", "Federation:Shards:0:Auth: must be an object holding the credential's settings.")]
+    [InlineData("Federation:Limits:MaxPageSize", "50", null)]
+    public async Task AChainedSourceThatIsNotARoot_HoldingAGrantOrCredential_IsRefused(string key, string value, string? expected)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            AddJson(outer, settings);
+            outer.AddConfiguration(new ConfigurationBuilder()
+                .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{key}", (string?)value)])
+                .Build()
+                .GetSection("Wrapper"));
+        });
+
+        if (expected is null)
+        {
+            failure.ShouldBeNull();
+        }
+        else
+        {
+            failure.ShouldNotBeNull().Message.ShouldBe(expected);
+            failure.Message.ShouldNotContain(value);
+        }
+    }
+
+    private static void AddJson(IConfigurationBuilder builder, JsonObject json) =>
+        builder.AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(json.ToJsonString())));
+
+    // A seeded host with writes off whose configuration the test composes from the scripted host's settings, as JSON.
+    private static async Task<Exception?> TryStartAsync(Action<IConfigurationBuilder, JsonObject> compose)
+    {
+        var setup = new SearchHostSetup();
+        try
+        {
+            WebApplicationBuilder builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseTestServer();
+            compose(builder.Configuration, Json(setup.Settings));
+            builder.Services.AddSingleton(TestSpecifications.R4);
+            builder.Services.AddSingleton<IShardClientFactory>(setup.Shards);
+            builder.Services.AddSingleton(setup.Capabilities!);
+            builder.AddPrimarySearch();
+            await using WebApplication host = builder.Build();
+            host.UseRouting();
+            host.UsePrimarySearchBudget();
+            await host.StartAsync(TestContext.Current.CancellationToken);
+            await host.StopAsync(TestContext.Current.CancellationToken);
+            return null;
+        }
+        catch (Exception failure) when (failure is InvalidOperationException or Microsoft.Extensions.Options.OptionsValidationException)
+        {
+            return failure;
+        }
+    }
+
     private static IEnumerable<KeyValuePair<string, string?>> Settings(params (string Key, string Value)[] extra) =>
     [
         KeyValuePair.Create("Federation:Host:PublicBaseUrl", (string?)"https://fhir.example.test/federation"),

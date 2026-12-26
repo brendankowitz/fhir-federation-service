@@ -66,17 +66,39 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   `Tokens:MaxInlineTokenBytes` taken from one configuration and the rest of the settings from a later one; with writes
   disabled, a catalog transport could even read a shard as a different identity from the one the settings named. The
   security settings (`Federation:Host`, `Federation:Writes:Enabled` and every `Federation:Shards` row) are now captured
-  once, when search is composed, and everything is built from that capture. A change to any of them, or to the transport
-  or Redis limits, between composition and start (a reload, or a configuration source added after composition; checked when
-  the host starts, before the server accepts any request) now fails:
+  once, when search is composed, and everything is built from that capture. They are read again during startup
+  validation, before the server accepts any request, and a change to any of them since the capture (a reload, or a
+  configuration source added after composition) now fails:
   `<path> changed during startup; restart the host once its configuration is stable.` for `Federation:Host`,
-  `Federation:Writes:Enabled`, `Federation:Shards`, `Federation:Timeouts:BackendCall`,
-  `Federation:Limits:MaxResponseBytes` or `Federation:Tokens:MaxInlineTokenBytes`. Stop the reload churn and restart.
-- **Security settings need a restart.** After startup, a reload of `Federation:Host` (including `Roles` and
-  `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row changes nothing; restart the host to apply it.
+  `Federation:Writes:Enabled` or `Federation:Shards`. The catalog transport's `Timeouts:BackendCall` and
+  `Limits:MaxResponseBytes` and the stock Redis `Tokens:MaxInlineTokenBytes` fail the same way
+  (`Federation:Timeouts:BackendCall`, `Federation:Limits:MaxResponseBytes`, `Federation:Tokens:MaxInlineTokenBytes`),
+  but they are compared only when the settings copy is created, which can be before startup validation (the request
+  pipeline resolves it): a change to them in between is not yet detected (#95). Stop the reload churn and restart.
+- **Startup validation is the freeze point.** The settings captured and checked when startup validation succeeds are
+  what the host serves. Any later change, even one made before the first request, changes nothing for `Federation:Host`
+  (including `Roles` and `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row, or for any other
+  setting the copy holds: restart the host to apply it.
+- **Trust boundary.** These checks cover the settings the stock host reads. Code that registers its own read transport
+  (its own `ShardRegistry` or `IShardClientFactory`) or publishes its own capability views is trusted: it controls the
+  credentials it reads with. With writes enabled, the host still requires a registered registry to describe exactly the
+  configured shards, read as the same principals, and checks each view's read credentials against `WriteAuth` before
+  installing it, but it cannot see how such code acquires or uses credentials.
+- **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
+  so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
+  root is now expanded into its own sources, in their own order and recursively, and the clear wins as for any other
+  source. A nested configuration that is not a root (for example a section of another configuration) cannot show its
+  sources: if it supplies anything under `Federation:Host:Roles`, `Federation:Host:WriteRoles`,
+  `Federation:Shards:{n}:Auth` or `Federation:Shards:{n}:WriteAuth`, startup now fails with that section's message
+  (`... is missing or invalid.` or `... must be an object holding the credential's settings.`). Supply grants and
+  credentials from a root, or from a source added directly.
 - **Public API.** The `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload added earlier in this
   release is removed; the stock host registers the catalog backend from its security capture. The
   `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` overload reads merged values once.
+- **Unread shard fields in the catalog backend's section reader.** `AddPrototypeShardBackend(IServiceCollection,
+  IConfigurationSection)` records a shard row field it does not use (anything other than `Id`, `Alias`, `BaseUrl`,
+  `Profile`, `Auth`, `LinkBaseAliases` and `WireLimits`, including `WriteAuth`) by presence alone and never reads it, so
+  a source that fails on such a field no longer stops registration. Every `Auth` field is still read and checked.
 - **Write-only settings with writes disabled.** With `Federation:Writes:Enabled` off, `Federation:Host:WriteRoles` and
   each shard's `WriteAuth` are now recorded only as present and never read. No shape error fired for them with writes
   off before either, so none is lost; but a configuration source that failed, or kept signalling reloads, when they were
