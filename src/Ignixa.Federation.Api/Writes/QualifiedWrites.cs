@@ -215,8 +215,8 @@ internal sealed class QualifiedWrites
     /// <summary>
     /// True when the body is one valid UTF-8 JSON object with exactly one <c>resourceType</c>, the route type, and, on
     /// <c>PUT</c>, exactly one <c>id</c>, the route id. A repeated member is refused because the backend that later
-    /// receives these bytes might read the other value. On <c>POST</c> the backend allocates the id, so a body id is not
-    /// checked here.
+    /// receives these bytes might read the other value. On <c>POST</c> the gateway assigns the id before placement and
+    /// ignores any body id (write placement, HTTP contract), so a body id is not checked here.
     /// </summary>
     /// <remarks>
     /// The whole buffer is checked as UTF-8 first, as <c>Searchset.Read</c> does: <see cref="JsonDocument"/> defers that
