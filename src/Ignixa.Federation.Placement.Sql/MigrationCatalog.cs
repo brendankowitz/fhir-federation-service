@@ -22,10 +22,13 @@ namespace Ignixa.Federation.Placement.Sql;
 /// <para>
 /// Batch rule: each script is one T-SQL batch with no <c>GO</c> line. A script that creates a schema, procedure,
 /// function, view or trigger contains only that one statement, because T-SQL requires each to start its batch; anything
-/// else may be combined. Scripts use only DDL that is legal inside a user transaction.
+/// else may be combined. Scripts use only DDL that is legal inside a user transaction, and never control the transaction
+/// or change database: no line starts with <c>BEGIN TRAN</c>, <c>COMMIT</c>, <c>ROLLBACK</c>, <c>SAVE TRAN</c> or
+/// <c>USE</c>.
 /// </para>
 /// <para>
-/// Exact comparison rule: every character column in a registered schema declares a <c>_BIN2</c> collation
+/// Exact comparison rule: every character column of a table, view, table-valued function or table type in a registered
+/// schema declares a <c>_BIN2</c> collation
 /// (<c>Latin1_General_100_BIN2</c>, or <c>Latin1_General_100_BIN2_UTF8</c> for <c>varchar</c>), and persisted keys and
 /// identity bytes use <c>binary</c> or <c>varbinary</c>. FHIR ids are case-sensitive; a database's default collation
 /// usually is not.
@@ -162,7 +165,7 @@ internal sealed partial class MigrationCatalog
                         $"The history of set '{set.Name}' has a gap: version {i + 1} is missing before version {rows[i].Version}.");
                 }
 
-                if (i > 0 && rows[i].AppliedAtUtc < rows[i - 1].AppliedAtUtc)
+                if (i > 0 && rows[i].Sequence <= rows[i - 1].Sequence)
                 {
                     throw new PlacementSchemaException(
                         PlacementSchemaFailure.BrokenHistory,

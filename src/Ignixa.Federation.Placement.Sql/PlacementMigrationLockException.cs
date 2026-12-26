@@ -5,8 +5,8 @@ namespace Ignixa.Federation.Placement.Sql;
 
 /// <summary>
 /// <see cref="PlacementSchema.MigrateAsync(string, PlacementMigrationOptions, CancellationToken)"/> could not take the
-/// migration applock within its timeout: another migrator holds it. Nothing was read or changed. Retry once the other
-/// migration finishes.
+/// migration applock: usually another migrator held it for the whole timeout; <see cref="Result"/> says which case.
+/// Nothing was read or changed. Retry once the other migration finishes.
 /// </summary>
 [SuppressMessage(
     "Design",
@@ -19,9 +19,7 @@ public sealed class PlacementMigrationLockException : Exception
     /// <param name="timeout">How long the migrator waited.</param>
     /// <param name="result">The negative value <c>sp_getapplock</c> returned.</param>
     public PlacementMigrationLockException(string resource, TimeSpan timeout, int result)
-        : base(string.Create(
-            CultureInfo.InvariantCulture,
-            $"Could not acquire the migration applock '{resource}' within {timeout.TotalSeconds:0.###} s (sp_getapplock returned {result}). Another migrator holds it; retry after it finishes."))
+        : base(Describe(resource, timeout, result))
     {
         Resource = resource;
         Timeout = timeout;
@@ -36,4 +34,20 @@ public sealed class PlacementMigrationLockException : Exception
 
     /// <summary>Gets the value <c>sp_getapplock</c> returned: -1 timed out, -2 cancelled, -3 deadlock victim, -999 call error.</summary>
     public int Result { get; }
+
+    private static string Describe(string resource, TimeSpan timeout, int result)
+    {
+        string reason = result switch
+        {
+            -1 => string.Create(
+                CultureInfo.InvariantCulture,
+                $"another migrator held it for the whole {timeout.TotalSeconds:0.###} s timeout; retry after it finishes"),
+            -2 => "the lock request was cancelled; retry",
+            -3 => "the lock request was chosen as a deadlock victim; retry",
+            _ => "the lock call failed parameter validation or with another call error",
+        };
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"Could not acquire the migration applock '{resource}' (sp_getapplock returned {result}): {reason}. Nothing was read or changed.");
+    }
 }

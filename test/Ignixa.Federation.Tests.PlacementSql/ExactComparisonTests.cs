@@ -6,7 +6,8 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 
 /// <summary>
 /// Identities that differ only in case are distinct in a _BIN2 column or as bytes, although the database's default
-/// collation folds case; the runner refuses character columns that would fold.
+/// collation folds case; the runner refuses character columns of tables, views, table-valued functions and table types
+/// that would fold.
 /// </summary>
 public sealed class ExactComparisonTests(SqlServerContainer sql)
 {
@@ -64,19 +65,29 @@ public sealed class ExactComparisonTests(SqlServerContainer sql)
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData("COLLATE Latin1_General_100_CS_AS")]
-    public async Task Verify_RefusesACharacterColumnAddedOutsideTheRunnerWithoutABin2Collation(string collation)
+    [InlineData("ALTER TABLE [demo].[ExactText] ADD [Label] nvarchar(10) NULL;", "[demo].[ExactText].[Label]")]
+    [InlineData("ALTER TABLE [demo].[ExactText] ADD [Label] nvarchar(10) COLLATE Latin1_General_100_CS_AS NULL;", "[demo].[ExactText].[Label]")]
+    [InlineData("CREATE TYPE [demo].[LooseList] AS TABLE ([Name] nvarchar(10) NOT NULL);", "[demo].[LooseList].[Name]")]
+    [InlineData("CREATE VIEW [demo].[LooseView] AS SELECT CONVERT(nvarchar(10), N'x') AS [Name];", "[demo].[LooseView].[Name]")]
+    [InlineData("CREATE FUNCTION [demo].[LooseRows]() RETURNS TABLE AS RETURN SELECT CONVERT(nvarchar(10), N'x') AS [Name];", "[demo].[LooseRows].[Name]")]
+    [InlineData("CREATE FUNCTION [demo].[LooseTable]() RETURNS @rows TABLE ([Name] nvarchar(10) NULL) AS BEGIN RETURN; END;", "[demo].[LooseTable].[Name]")]
+    public async Task FoldingColumnAddedOutsideTheRunner_IsRefusedByVerifyAndMigrate(string ddl, string column)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
         await PlacementSchema.MigrateAsync(Catalogs.For("exact"), db.ConnectionString, Options, Ct);
-        await db.ExecuteAsync($"ALTER TABLE [demo].[ExactText] ADD [Label] nvarchar(10) {collation} NULL;");
+        await db.ExecuteAsync(ddl);
+        IReadOnlyList<string> history = await db.HistoryAsync();
 
-        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+        PlacementSchemaException verified = await Should.ThrowAsync<PlacementSchemaException>(
             () => PlacementSchema.VerifyAsync(Catalogs.For("exact"), db.ConnectionString, Ct));
+        PlacementSchemaException migrated = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For("exact"), db.ConnectionString, Options, Ct));
 
-        error.Kind.ShouldBe(PlacementSchemaFailure.NonBinaryCollation);
-        error.Message.ShouldContain("[demo].[ExactText].[Label]");
+        verified.Kind.ShouldBe(PlacementSchemaFailure.NonBinaryCollation);
+        verified.Message.ShouldContain(column);
+        migrated.Kind.ShouldBe(PlacementSchemaFailure.NonBinaryCollation);
+        migrated.Message.ShouldContain(column);
+        (await db.HistoryAsync()).ShouldBe(history);
     }
 
     [Fact]

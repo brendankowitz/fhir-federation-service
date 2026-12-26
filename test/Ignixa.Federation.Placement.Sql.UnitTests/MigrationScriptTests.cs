@@ -6,7 +6,9 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 
 /// <summary>
 /// A script's checksum depends only on its text, never on the line endings or byte order mark a checkout or editor gave
-/// it; and a script is one batch, so a GO line is refused when the catalog loads.
+/// it; a script is one batch, so a GO line is refused when the catalog loads; and the runner owns each script's
+/// transaction and database, so a line that begins, commits, rolls back or saves a transaction, or changes database, is
+/// refused too.
 /// </summary>
 public sealed class MigrationScriptTests
 {
@@ -79,6 +81,48 @@ public sealed class MigrationScriptTests
     [InlineData("GO 5 x")]
     [InlineData("LOGO")]
     public void LineThatIsNotABatchSeparator_IsAccepted(string line)
+    {
+        byte[] content = Encoding.UTF8.GetBytes($"SELECT 1;\n{line}\n");
+
+        MigrationScript.Parse("demo", "0001_ok.sql", content).Text.ShouldContain(line);
+    }
+
+    [Theory]
+    [InlineData("BEGIN TRAN", "BEGIN TRAN")]
+    [InlineData("BEGIN TRANSACTION;", "BEGIN TRANSACTION")]
+    [InlineData("  begin distributed transaction", "begin distributed")]
+    [InlineData("COMMIT;", "COMMIT")]
+    [InlineData("\tCOMMIT TRANSACTION", "COMMIT")]
+    [InlineData("ROLLBACK", "ROLLBACK")]
+    [InlineData("rollback tran;", "rollback")]
+    [InlineData("SAVE TRAN before_index;", "SAVE TRAN")]
+    [InlineData("SAVE TRANSACTION before_index;", "SAVE TRANSACTION")]
+    [InlineData("USE master;", "USE")]
+    [InlineData("   use [other]", "use")]
+    public void LineThatControlsTheTransactionOrDatabase_IsRefused(string line, string statement)
+    {
+        byte[] content = Encoding.UTF8.GetBytes($"SELECT 1;\n{line}\nSELECT 2;\n");
+
+        MigrationCatalogException error = Should.Throw<MigrationCatalogException>(
+            () => MigrationScript.Parse("demo", "0001_session.sql", content));
+
+        error.Message.ShouldContain("demo/0001_session.sql");
+        error.Message.ShouldContain($"'{statement}'");
+        error.Message.ShouldContain("line 2");
+    }
+
+    [Theory]
+    [InlineData("-- COMMIT")]
+    [InlineData("SELECT 'USE';")]
+    [InlineData("SELECT USER_NAME();")]
+    [InlineData("COMMITTED")]
+    [InlineData("USERS")]
+    [InlineData("BEGIN")]
+    [InlineData("BEGIN TRY")]
+    [InlineData("    BEGIN CATCH")]
+    [InlineData("ROLLBACKS")]
+    [InlineData("SAVEPOINT")]
+    public void LineThatOnlyMentionsAControlWord_IsAccepted(string line)
     {
         byte[] content = Encoding.UTF8.GetBytes($"SELECT 1;\n{line}\n");
 

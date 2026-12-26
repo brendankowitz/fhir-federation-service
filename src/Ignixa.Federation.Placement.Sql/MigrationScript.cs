@@ -19,7 +19,9 @@ namespace Ignixa.Federation.Placement.Sql;
 /// <para>
 /// A script never contains a <c>GO</c> line: the runner sends it as one batch, and <c>GO</c> is a client tool's batch
 /// separator, not T-SQL. A script that creates a schema, procedure, function, view or trigger
-/// contains only that one statement, because T-SQL requires each to be the first statement in its batch.
+/// contains only that one statement, because T-SQL requires each to be the first statement in its batch. No line of a
+/// script starts with <c>BEGIN TRAN</c>, <c>BEGIN TRANSACTION</c>, <c>BEGIN DISTRIBUTED</c>, <c>COMMIT</c>,
+/// <c>ROLLBACK</c>, <c>SAVE TRAN</c> or <c>USE</c>: the runner owns the transaction and the database.
 /// </para>
 /// </remarks>
 internal sealed partial class MigrationScript
@@ -61,7 +63,8 @@ internal sealed partial class MigrationScript
     /// <param name="fileName">The file name, such as <c>0001_control_schema.sql</c>.</param>
     /// <param name="content">The raw resource bytes: UTF-8, with or without a byte order mark.</param>
     /// <exception cref="MigrationCatalogException">
-    /// The name is malformed, the bytes are not UTF-8, the script is blank, or it contains a <c>GO</c> line.
+    /// The name is malformed, the bytes are not UTF-8, the script is blank, or it contains a <c>GO</c> line or a line that
+    /// starts a transaction-control or <c>USE</c> statement.
     /// </exception>
     public static MigrationScript Parse(string set, string fileName, ReadOnlySpan<byte> content)
     {
@@ -108,6 +111,12 @@ internal sealed partial class MigrationScript
                 throw new MigrationCatalogException(
                     $"Migration script '{set}/{fileName}' has a GO batch separator on line {i + 1}. Each script is one batch; split it into separate scripts.");
             }
+
+            if (SessionControlLinePattern().Match(lines[i]) is { Success: true } control)
+            {
+                throw new MigrationCatalogException(
+                    $"Migration script '{set}/{fileName}' has a '{control.Groups["statement"].Value}' statement on line {i + 1}. The runner owns each script's transaction and database; a script never begins, commits, rolls back or saves a transaction, or changes database.");
+            }
         }
 
         return new MigrationScript(set, version, name, text);
@@ -128,4 +137,11 @@ internal sealed partial class MigrationScript
 
     [GeneratedRegex(@"^\s*GO\s*([0-9]+)?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex GoLinePattern();
+
+    // A line that starts a transaction-control or USE statement. The runner wraps each script in its own transaction on
+    // the migration database, and the post-script session check is the backstop for statements this cannot see.
+    [GeneratedRegex(
+        @"^\s*(?<statement>BEGIN\s+(TRAN|TRANSACTION|DISTRIBUTED)|COMMIT|ROLLBACK|SAVE\s+(TRANSACTION|TRAN)|USE)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SessionControlLinePattern();
 }

@@ -4,9 +4,14 @@ using Shouldly;
 
 namespace Ignixa.Federation.Tests.PlacementSql;
 
-/// <summary>Migrators exclude one another with an applock; a waiter that times out gets a typed, retryable error.</summary>
+/// <summary>
+/// Migrators exclude one another with an applock; a waiter that times out gets a typed, retryable error; a script that
+/// loses the applock is not recorded; and a script blocked on a table lock fails after the statement lock timeout.
+/// </summary>
 public sealed class LockTests(SqlServerContainer sql)
 {
+    private const int LockRequestTimeout = 1222;
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
@@ -45,5 +50,44 @@ public sealed class LockTests(SqlServerContainer sql)
         error.Timeout.ShouldBe(TimeSpan.FromSeconds(1));
         error.Result.ShouldBe(-1);
         (await db.SchemaExistsAsync("control")).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task ScriptThatReleasesTheApplock_IsLockLost_AndNeitherItsTableNorItsHistoryRowCommits()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For("released"), db.ConnectionString, new PlacementMigrationOptions(), Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.LockLost);
+        error.Message.ShouldContain("demo/0002_released_table");
+        (await db.ExistsAsync("[demo].[Released]")).ShouldBeFalse();
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
+    }
+
+    [Fact]
+    public async Task ScriptBlockedByAnUndrainedWriter_FailsAfterTheStatementLockTimeout_AndRollsBack()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(Catalogs.For("base"), db.ConnectionString, new PlacementMigrationOptions(), Ct);
+
+        // A writer holds a table lock that the next script's ALTER TABLE must wait for.
+        await using var writer = new SqlConnection(db.ConnectionString);
+        await writer.OpenAsync(Ct);
+        await using var writing = (SqlTransaction)await writer.BeginTransactionAsync(Ct);
+        await using (var command = new SqlCommand("SELECT COUNT(*) FROM [demo].[T] WITH (TABLOCKX, HOLDLOCK);", writer, writing))
+        {
+            await command.ExecuteScalarAsync(Ct);
+        }
+
+        var options = new PlacementMigrationOptions { StatementLockTimeout = TimeSpan.FromSeconds(1) };
+        SqlException error = await Should.ThrowAsync<SqlException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For("blocked"), db.ConnectionString, options, Ct));
+
+        error.Number.ShouldBe(LockRequestTimeout);
+        await writing.RollbackAsync(Ct);
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1", "demo/2"]);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [sys].[columns] WHERE [object_id] = OBJECT_ID(N'[demo].[T]') AND [name] = N'Note';")).ShouldBe(0);
     }
 }

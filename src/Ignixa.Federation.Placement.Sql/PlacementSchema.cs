@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 
 namespace Ignixa.Federation.Placement.Sql;
@@ -28,15 +29,19 @@ public static class PlacementSchema
     /// A migrator identity's connection string. The runner opens its own unpooled connection from it, so closing that
     /// connection always ends the session and releases the applock.
     /// </param>
-    /// <param name="options">The lock timeout; <see langword="null"/> uses the defaults.</param>
+    /// <param name="options">The applock and statement lock timeouts; <see langword="null"/> uses the defaults.</param>
     /// <param name="cancellationToken">Cancels waiting for the lock or running a script; the running script rolls back.</param>
     /// <returns>The applied scripts' identifiers, such as <c>control/0001_control_schema</c>, in order; empty when current.</returns>
     /// <exception cref="PlacementSchemaException">
     /// The identity is not a migrator, READ_COMMITTED_SNAPSHOT is off, the history shows drift, a newer database or a broken
-    /// history, or a script would leave a non-binary character column. Nothing further is applied.
+    /// history, a character column is not _BIN2, a script changed its transaction or database, or the session lost the
+    /// applock. Nothing further is applied; scripts committed earlier in the same run stay applied.
     /// </exception>
-    /// <exception cref="PlacementMigrationLockException">Another migrator held the applock for the whole timeout.</exception>
-    /// <exception cref="SqlException">A script or the connection failed; that script's transaction rolled back.</exception>
+    /// <exception cref="PlacementMigrationLockException">The applock was not granted, usually because another migrator held it for the whole timeout.</exception>
+    /// <exception cref="SqlException">
+    /// A script or the connection failed, including a statement that waited longer than
+    /// <see cref="PlacementMigrationOptions.StatementLockTimeout"/> for a lock (error 1222); that script's transaction rolled back.
+    /// </exception>
     public static Task<IReadOnlyList<string>> MigrateAsync(
         string connectionString,
         PlacementMigrationOptions? options = null,
@@ -67,7 +72,7 @@ public static class PlacementSchema
     /// <summary>Applies <paramref name="catalog"/>; the public overload passes <see cref="MigrationCatalog.Default"/>.</summary>
     /// <param name="catalog">The sets to apply.</param>
     /// <param name="connectionString">A migrator identity's connection string.</param>
-    /// <param name="options">The lock timeout.</param>
+    /// <param name="options">The applock and statement lock timeouts.</param>
     /// <param name="cancellationToken">Cancels waiting for the lock or running a script.</param>
     /// <returns>The applied scripts' identifiers, in order.</returns>
     internal static async Task<IReadOnlyList<string>> MigrateAsync(
@@ -76,9 +81,12 @@ public static class PlacementSchema
         PlacementMigrationOptions options,
         CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(connectionString) { Pooling = false };
+        // The applock belongs to the session. Connection resiliency could silently reopen a broken connection as a new
+        // session without the lock, so it is off: a broken connection fails the migration instead.
+        var builder = new SqlConnectionStringBuilder(connectionString) { Pooling = false, ConnectRetryCount = 0 };
         await using var connection = new SqlConnection(builder.ConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        string database = connection.Database;
 
         if (!await SchemaDatabase.IsMigratorAsync(connection, cancellationToken).ConfigureAwait(false))
         {
@@ -100,8 +108,17 @@ public static class PlacementSchema
             IReadOnlyList<AppliedMigration>? history =
                 await SchemaDatabase.ReadHistoryAsync(connection, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<MigrationScript> pending = catalog.Pending(history ?? []);
-            return await ApplyAsync(connection, catalog, pending, historyExists: history is not null, cancellationToken)
-                .ConfigureAwait(false);
+
+            // Checked even when nothing is pending, so a column added outside the runner is refused here as in verification.
+            await RequireBinaryCollationsAsync(connection, transaction: null, catalog, cancellationToken).ConfigureAwait(false);
+            return await ApplyAsync(
+                connection,
+                catalog,
+                database,
+                options.StatementLockTimeout,
+                pending,
+                historyExists: history is not null,
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -111,9 +128,10 @@ public static class PlacementSchema
                 {
                     await SchemaDatabase.ReleaseMigrationLockAsync(connection).ConfigureAwait(false);
                 }
-                catch (SqlException)
+                catch (Exception error) when (error is SqlException or InvalidOperationException)
                 {
-                    // The connection is unpooled: disposing it ends the session, which releases the lock regardless.
+                    // The lock may already be gone or the connection broken. The connection is unpooled, so disposing it
+                    // ends the session, which releases the lock regardless; the original failure, if any, propagates.
                 }
             }
         }
@@ -156,6 +174,8 @@ public static class PlacementSchema
     private static async Task<IReadOnlyList<string>> ApplyAsync(
         SqlConnection connection,
         MigrationCatalog catalog,
+        string database,
+        TimeSpan statementLockTimeout,
         IReadOnlyList<MigrationScript> pending,
         bool historyExists,
         CancellationToken cancellationToken)
@@ -171,7 +191,9 @@ public static class PlacementSchema
             foreach (MigrationScript script in pending)
             {
                 transaction ??= (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-                await SchemaDatabase.ExecuteScriptAsync(connection, transaction, script, cancellationToken).ConfigureAwait(false);
+                await SchemaDatabase.ExecuteScriptAsync(connection, transaction, script, statementLockTimeout, cancellationToken)
+                    .ConfigureAwait(false);
+                await RequireIntactSessionAsync(connection, transaction, script, database, cancellationToken).ConfigureAwait(false);
                 unrecorded.Add(script);
 
                 historyExists = historyExists
@@ -182,6 +204,15 @@ public static class PlacementSchema
                 }
 
                 await RequireBinaryCollationsAsync(connection, transaction, catalog, cancellationToken).ConfigureAwait(false);
+
+                // Without the lock, another migrator may have read the same history and be applying the same scripts.
+                if (!await SchemaDatabase.HoldsMigrationLockAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+                {
+                    throw new PlacementSchemaException(
+                        PlacementSchemaFailure.LockLost,
+                        $"The migration session no longer holds the applock '{LockResource}' after running '{script.Id}', so another migrator could be running. '{script.Id}' was rolled back; scripts committed earlier in this run stay applied. Rerun the migration.");
+                }
+
                 foreach (MigrationScript row in unrecorded)
                 {
                     await SchemaDatabase.RecordAsync(connection, transaction, row, cancellationToken).ConfigureAwait(false);
@@ -210,6 +241,25 @@ public static class PlacementSchema
             {
                 await transaction.DisposeAsync().ConfigureAwait(false);
             }
+        }
+    }
+
+    private static async Task RequireIntactSessionAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        MigrationScript script,
+        string database,
+        CancellationToken cancellationToken)
+    {
+        (int count, int state, string current) = await SchemaDatabase.ReadSessionStateAsync(connection, transaction, cancellationToken)
+            .ConfigureAwait(false);
+        if (count != 1 || state != 1 || !string.Equals(current, database, StringComparison.Ordinal))
+        {
+            throw new PlacementSchemaException(
+                PlacementSchemaFailure.ScriptChangedSession,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Script '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', where the runner expects 1, 1 and '{database}'. A script never controls its transaction or changes database. Its transaction was rolled back; scripts committed earlier in this run stay applied."));
         }
     }
 

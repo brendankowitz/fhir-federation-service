@@ -73,7 +73,7 @@ public sealed class IdentityTests(SqlServerContainer sql)
     }
 
     [Fact]
-    public async Task RuntimeWithoutSelectOnTheHistory_IsRefusedAsPending()
+    public async Task RuntimeWithoutSelectOrViewDefinition_IsRefusedAsPending()
     {
         await using TestDatabase db = await MigratedWithRuntimeUserAsync();
 
@@ -82,6 +82,24 @@ public sealed class IdentityTests(SqlServerContainer sql)
 
         error.Kind.ShouldBe(PlacementSchemaFailure.Pending);
         error.Message.ShouldContain("SELECT");
+    }
+
+    [Fact]
+    public async Task RuntimeWithViewDefinitionButNoSelect_FailsReadingTheHistory()
+    {
+        // VIEW DEFINITION makes the history table visible, so reading it fails on the missing SELECT permission instead.
+        const int PermissionDenied = 229;
+        await using TestDatabase db = await MigratedWithRuntimeUserAsync();
+        await db.ExecuteAsync(
+            $"""
+            GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[demo] TO [{Runtime}];
+            """);
+
+        Microsoft.Data.SqlClient.SqlException error = await Should.ThrowAsync<Microsoft.Data.SqlClient.SqlException>(
+            () => PlacementSchema.VerifyAsync(Catalogs.For("exact"), db.ConnectionStringFor(Runtime, Password), Ct));
+
+        error.Number.ShouldBe(PermissionDenied);
     }
 
     [Fact]

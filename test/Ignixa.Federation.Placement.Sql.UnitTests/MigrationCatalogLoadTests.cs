@@ -11,7 +11,7 @@ public sealed class MigrationCatalogLoadTests
 {
     // SHA-256 of the production control scripts' LF-normalized UTF-8 text, as databases record them.
     private const string ControlSchemaSha256 = "041AC859E1CFB75ED318B21EAD0307E1CC50C2DDC328F6504ED1A28EE3B39472";
-    private const string SchemaMigrationSha256 = "E4B968371BAA93951C733504D03794BE9823E35C124145C86B3EB7C856937335";
+    private const string SchemaMigrationSha256 = "FCD6517BC32FA9AB1BFBE89D87FC2B24920E79546E5014E537AB4C0624C511A5";
 
     private static readonly Assembly Fixtures = typeof(MigrationCatalogLoadTests).Assembly;
 

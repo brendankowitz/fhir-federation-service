@@ -5,12 +5,10 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 
 /// <summary>
 /// The recorded history either is a prefix of each set's scripts, with the same names and checksums, applied in
-/// version order; or the database is refused, never repaired.
+/// version order (by the history's insertion sequence, not its clock); or the database is refused, never repaired.
 /// </summary>
 public sealed class MigrationCatalogPendingTests
 {
-    private static readonly DateTime Start = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-
     private static readonly MigrationCatalog Catalog = new(
     [
         new MigrationSet("control", [Script("control", 1, "schema"), Script("control", 2, "history")]),
@@ -66,22 +64,33 @@ public sealed class MigrationCatalogPendingTests
     }
 
     [Fact]
-    public void LaterVersionAppliedBeforeAnEarlierOne_IsBrokenHistory()
+    public void LaterVersionInsertedBeforeAnEarlierOne_IsBrokenHistory()
     {
         AppliedMigration[] history = Applied(("control", 1), ("control", 2), ("demo", 1), ("demo", 2));
-        history[3] = history[3] with { AppliedAtUtc = history[2].AppliedAtUtc.AddTicks(-1) };
+        (history[2], history[3]) = (history[2] with { Sequence = history[3].Sequence }, history[3] with { Sequence = history[2].Sequence });
 
         Refusal(history, PlacementSchemaFailure.BrokenHistory).ShouldContain("out of order");
     }
 
     [Fact]
-    public void VersionsAppliedInOneTransaction_ShareATimestamp()
+    public void TwoVersionsWithOneSequence_IsBrokenHistory()
     {
-        // The bootstrap records control 0001 and 0002 in one transaction, so their timestamps can be equal.
+        // Sequence is an identity, so two rows never share a value; equal values mean the history was edited.
         AppliedMigration[] history = Applied(("control", 1), ("control", 2));
-        history[1] = history[1] with { AppliedAtUtc = history[0].AppliedAtUtc };
+        history[1] = history[1] with { Sequence = history[0].Sequence };
 
-        Catalog.Pending(history).Count.ShouldBe(3);
+        Refusal(history, PlacementSchemaFailure.BrokenHistory).ShouldContain("out of order");
+    }
+
+    [Fact]
+    public void SequenceGaps_AreAccepted()
+    {
+        // An identity skips values after a rollback or a restart; only the order matters.
+        AppliedMigration[] history = Applied(("control", 1), ("control", 2), ("demo", 1));
+        history[1] = history[1] with { Sequence = 1000 };
+        history[2] = history[2] with { Sequence = 5000 };
+
+        Catalog.Pending(history).Select(script => script.Id).ShouldBe(["demo/0002_two", "demo/0003_three"]);
     }
 
     [Fact]
@@ -109,16 +118,16 @@ public sealed class MigrationCatalogPendingTests
         return error.Message;
     }
 
-    // History rows exactly as the runner records the catalog's scripts, one second apart in the given order.
+    // History rows exactly as the runner records the catalog's scripts, with ascending sequence values in the given order.
     private static AppliedMigration[] Applied(params (string Set, int Version)[] rows) =>
-        [.. rows.Select((row, index) => Recorded(row.Set, row.Version, Start.AddSeconds(index)))];
+        [.. rows.Select((row, index) => Recorded(row.Set, row.Version, index + 1))];
 
-    private static AppliedMigration Recorded(string set, int version, DateTime appliedAtUtc)
+    private static AppliedMigration Recorded(string set, int version, long sequence)
     {
         MigrationScript? script = Catalog.Sets.SingleOrDefault(candidate => candidate.Name == set)?.Scripts.ElementAtOrDefault(version - 1);
         return script is null
-            ? new AppliedMigration(set, version, "unknown", [.. new byte[32]], appliedAtUtc)
-            : new AppliedMigration(set, version, script.Name, script.Sha256, appliedAtUtc);
+            ? new AppliedMigration(set, version, "unknown", [.. new byte[32]], sequence)
+            : new AppliedMigration(set, version, script.Name, script.Sha256, sequence);
     }
 
     private static MigrationScript Script(string set, int version, string name, string? text = null) =>

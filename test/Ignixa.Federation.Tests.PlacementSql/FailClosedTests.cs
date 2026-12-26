@@ -58,18 +58,26 @@ public sealed class FailClosedTests(SqlServerContainer sql)
     }
 
     [Fact]
-    public async Task LaterVersionRecordedBeforeAnEarlierOne_IsBrokenHistory()
+    public async Task LaterVersionInsertedBeforeAnEarlierOne_IsBrokenHistory()
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
         await PlacementSchema.MigrateAsync(Catalogs.For("grown"), db.ConnectionString, Options, Ct);
+
+        // Sequence is an identity, so swapping two rows' values means deleting and re-inserting them explicitly.
         await db.ExecuteAsync(
             """
-            UPDATE [control].[SchemaMigration]
-            SET [AppliedAtUtc] = DATEADD(MINUTE, -1, (SELECT [AppliedAtUtc] FROM [control].[SchemaMigration] WHERE [Set] = 'demo' AND [Version] = 2))
-            WHERE [Set] = 'demo' AND [Version] = 3;
+            DECLARE @rows TABLE ([Set] varchar(32), [Version] int, [Name] varchar(128), [Sha256] binary(32), [Sequence] bigint, [AppliedAtUtc] datetime2(7));
+            DELETE FROM [control].[SchemaMigration]
+            OUTPUT DELETED.[Set], DELETED.[Version], DELETED.[Name], DELETED.[Sha256], DELETED.[Sequence], DELETED.[AppliedAtUtc] INTO @rows
+            WHERE [Set] = 'demo' AND [Version] IN (2, 3);
+            SET IDENTITY_INSERT [control].[SchemaMigration] ON;
+            INSERT INTO [control].[SchemaMigration] ([Set], [Version], [Name], [Sha256], [Sequence], [AppliedAtUtc])
+            SELECT [Set], [Version], [Name], [Sha256], (SELECT MIN([Sequence]) + MAX([Sequence]) FROM @rows) - [Sequence], [AppliedAtUtc] FROM @rows;
+            SET IDENTITY_INSERT [control].[SchemaMigration] OFF;
             """);
 
-        (await RefusedByBothAsync(db, Catalogs.For("grown"), PlacementSchemaFailure.BrokenHistory)).ShouldContain("out of order");
+        (await RefusedByBothAsync(db, Catalogs.For("grown"), PlacementSchemaFailure.BrokenHistory))
+            .ShouldContain("version 3 was applied before version 2");
     }
 
     [Fact]

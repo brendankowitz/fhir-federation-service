@@ -61,8 +61,8 @@ public sealed class TestDatabase : IAsyncDisposable
     }
 
     /// <summary>
-    /// Returns the history as <c>set/version name sha256 appliedAtUtc</c> lines in key order, to prove a refused call
-    /// changed nothing; empty when the history table does not exist.
+    /// Returns the history as <c>set/version name sha256 sequence appliedAtUtc</c> lines in key order, to prove a refused
+    /// call changed nothing; empty when the history table does not exist.
     /// </summary>
     public async Task<IReadOnlyList<string>> HistoryAsync()
     {
@@ -73,7 +73,7 @@ public sealed class TestDatabase : IAsyncDisposable
 
         return await ColumnAsync(
             """
-            SELECT CONCAT([Set], '/', [Version], ' ', [Name], ' ', CONVERT(varchar(64), [Sha256], 2), ' ', CONVERT(varchar(33), [AppliedAtUtc], 126))
+            SELECT CONCAT([Set], '/', [Version], ' ', [Name], ' ', CONVERT(varchar(64), [Sha256], 2), ' ', [Sequence], ' ', CONVERT(varchar(33), [AppliedAtUtc], 126))
             FROM [control].[SchemaMigration]
             ORDER BY [Set], [Version];
             """);

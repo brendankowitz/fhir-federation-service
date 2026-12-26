@@ -1,5 +1,6 @@
 using System.Data;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 
 namespace Ignixa.Federation.Placement.Sql;
@@ -60,18 +61,13 @@ internal static class SchemaDatabase
         await using SqlCommand command = Command(
             connection,
             transaction: null,
-            $"SELECT [Set], [Version], [Name], [Sha256], [AppliedAtUtc] FROM {HistoryTable};");
+            $"SELECT [Set], [Version], [Name], [Sha256], [Sequence] FROM {HistoryTable};");
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var rows = new List<AppliedMigration>();
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             byte[] sha256 = await reader.GetFieldValueAsync<byte[]>(3, cancellationToken).ConfigureAwait(false);
-            rows.Add(new AppliedMigration(
-                reader.GetString(0),
-                reader.GetInt32(1),
-                reader.GetString(2),
-                [.. sha256],
-                DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc)));
+            rows.Add(new AppliedMigration(reader.GetString(0), reader.GetInt32(1), reader.GetString(2), [.. sha256], reader.GetInt64(4)));
         }
 
         return rows;
@@ -98,7 +94,8 @@ internal static class SchemaDatabase
 
     /// <summary>
     /// Lists the visible character columns in <paramref name="schemas"/> whose collation is not <c>_BIN2</c> or
-    /// <c>_BIN2_UTF8</c>, as <c>[schema].[table].[column] (collation)</c>.
+    /// <c>_BIN2_UTF8</c>, as <c>[schema].[object].[column] (collation)</c>. It covers the columns of tables, views,
+    /// table-valued functions and user-defined table types, the objects whose columns can hold or carry an identity.
     /// </summary>
     public static async Task<IReadOnlyList<string>> FindNonBinaryColumnsAsync(
         SqlConnection connection,
@@ -109,18 +106,24 @@ internal static class SchemaDatabase
         // Set names are lowercase letters and digits, so a comma never occurs inside one. Schemas are matched by id, not
         // by name: SCHEMA_ID resolves under the catalog collation, which can differ from the database collation that
         // STRING_SPLIT's values carry (contained databases, or Azure SQL with CATALOG_COLLATION), so comparing the
-        // names directly is a collation conflict there.
+        // names directly is a collation conflict there. A table type's columns hang off its type_table_object_id, whose
+        // sys.objects row has a generated name, so table types take their name and schema from sys.table_types.
         await using SqlCommand command = Command(
             connection,
             transaction,
             """
-            SELECT [s].[name], [t].[name], [c].[name], [c].[collation_name]
+            SELECT [s].[name], [o].[name], [c].[name], [c].[collation_name]
             FROM [sys].[columns] AS [c]
-            JOIN [sys].[tables] AS [t] ON [t].[object_id] = [c].[object_id]
-            JOIN [sys].[schemas] AS [s] ON [s].[schema_id] = [t].[schema_id]
+            JOIN
+            (
+                SELECT [object_id], [schema_id], [name] FROM [sys].[objects] WHERE [type] IN ('U', 'V', 'IF', 'TF')
+                UNION ALL
+                SELECT [type_table_object_id], [schema_id], [name] FROM [sys].[table_types]
+            ) AS [o] ON [o].[object_id] = [c].[object_id]
+            JOIN [sys].[schemas] AS [s] ON [s].[schema_id] = [o].[schema_id]
             WHERE [c].[collation_name] IS NOT NULL
-              AND [t].[schema_id] IN (SELECT SCHEMA_ID([value]) FROM STRING_SPLIT(@schemas, N','))
-            ORDER BY [s].[name], [t].[name], [c].[column_id];
+              AND [o].[schema_id] IN (SELECT SCHEMA_ID([value]) FROM STRING_SPLIT(@schemas, N','))
+            ORDER BY [s].[name], [o].[name], [c].[column_id];
             """);
         command.Parameters.Add(new SqlParameter("@schemas", SqlDbType.NVarChar, -1) { Value = string.Join(',', schemas) });
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -147,7 +150,7 @@ internal static class SchemaDatabase
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
-        int milliseconds = (int)Math.Min(Math.Ceiling(timeout.TotalMilliseconds), int.MaxValue);
+        int milliseconds = PlacementMigrationOptions.Milliseconds(timeout);
         await using SqlCommand command = Command(
             connection,
             transaction: null,
@@ -186,19 +189,62 @@ internal static class SchemaDatabase
         await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
+    /// <summary>Returns whether this session still holds the migration applock exclusively.</summary>
+    /// <remarks>
+    /// The lock belongs to the session, so it is gone if the session was replaced, or if a script released it, even
+    /// though the connection object looks the same.
+    /// </remarks>
+    public static async Task<bool> HoldsMigrationLockAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        object? mode = await ScalarAsync(
+            connection,
+            transaction,
+            "SELECT APPLOCK_MODE(N'db_owner', @resource, N'Session');",
+            cancellationToken,
+            new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = PlacementSchema.LockResource }).ConfigureAwait(false);
+        return mode is string held && string.Equals(held, "Exclusive", StringComparison.Ordinal);
+    }
+
     /// <summary>
-    /// Sends <c>SET XACT_ABORT ON</c>, then the script as its own batch, unchanged. Any error then dooms the transaction,
-    /// so a failed script leaves neither partial DDL nor a history row.
+    /// Reads the session's transaction count, <c>XACT_STATE()</c> and current database, to prove a script left the
+    /// session as the runner set it up: one open, committable transaction on the migration database.
+    /// </summary>
+    public static async Task<(int TransactionCount, int TransactionState, string Database)> ReadSessionStateAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using SqlCommand command = Command(
+            connection,
+            transaction,
+            "SELECT @@TRANCOUNT, CONVERT(int, XACT_STATE()), ISNULL(DB_NAME(), N'');");
+        await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return (reader.GetInt32(0), reader.GetInt32(1), reader.GetString(2));
+    }
+
+    /// <summary>
+    /// Sends <c>SET XACT_ABORT ON</c> and <c>SET LOCK_TIMEOUT</c>, then the script as its own batch, unchanged. Any error
+    /// then dooms the transaction, so a failed script leaves neither partial DDL nor a history row, and a statement that
+    /// waits longer than <paramref name="statementLockTimeout"/> for a lock fails rather than holding the applock forever.
     /// </summary>
     public static async Task ExecuteScriptAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         MigrationScript script,
+        TimeSpan statementLockTimeout,
         CancellationToken cancellationToken)
     {
-        await using (SqlCommand xactAbort = Command(connection, transaction, "SET XACT_ABORT ON;"))
+        // SET LOCK_TIMEOUT takes a literal; the value is a validated int.
+        string setup = string.Create(
+            CultureInfo.InvariantCulture,
+            $"SET XACT_ABORT ON; SET LOCK_TIMEOUT {PlacementMigrationOptions.Milliseconds(statementLockTimeout)};");
+        await using (SqlCommand session = Command(connection, transaction, setup))
         {
-            await xactAbort.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await session.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
         await using SqlCommand command = Command(connection, transaction, script.Text);

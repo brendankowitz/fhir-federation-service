@@ -26,4 +26,16 @@ public enum PlacementSchemaFailure
 
     /// <summary>Migration was attempted by an identity that is not a member of <c>db_owner</c>.</summary>
     NotMigrator,
+
+    /// <summary>
+    /// The migration session no longer held the migration applock when a script was about to be recorded, so another
+    /// migrator could have run concurrently. That script rolled back; earlier scripts of the run stay committed.
+    /// </summary>
+    LockLost,
+
+    /// <summary>
+    /// A script ended with a different transaction count, a doomed or missing transaction, or a different current database
+    /// than it started with. That script rolled back; earlier scripts of the run stay committed.
+    /// </summary>
+    ScriptChangedSession,
 }

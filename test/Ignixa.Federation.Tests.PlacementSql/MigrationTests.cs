@@ -5,7 +5,7 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 
 /// <summary>
 /// The runner applies what is pending, one transaction per script with its history row, sends each script as one
-/// batch, and leaves nothing behind when a script fails.
+/// batch, and leaves nothing behind when a script fails or changes its transaction or database.
 /// </summary>
 public sealed class MigrationTests(SqlServerContainer sql)
 {
@@ -69,5 +69,22 @@ public sealed class MigrationTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("EXEC [demo].[Answer];")).ShouldBe(42);
         (await db.ScalarAsync<int>("SELECT [Answer] FROM [demo].[AnswerView];")).ShouldBe(42);
         await PlacementSchema.VerifyAsync(Catalogs.For("batches"), db.ConnectionString, Ct);
+    }
+
+    // The load-time rule only reads line starts, so these scripts reach the server; the post-script check refuses them.
+    [Theory]
+    [InlineData("nested", "[demo].[Nested]", "@@TRANCOUNT 2")]
+    [InlineData("switched", "[demo].[Switched]", "database 'master'")]
+    public async Task ScriptThatChangesItsTransactionOrDatabase_IsRefused_AndRollsBack(string @case, string table, string observed)
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For(@case), db.ConnectionString, Options, Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
+        error.Message.ShouldContain(observed);
+        (await db.ExistsAsync(table)).ShouldBeFalse();
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
     }
 }
