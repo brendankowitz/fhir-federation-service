@@ -85,14 +85,29 @@ internal sealed partial class FederationPolicy
     /// <exception cref="InvalidOperationException">The settings kept changing (<see cref="Unsettled"/>); no value is echoed.</exception>
     internal static ConfigurationCapture CaptureSecurity(IConfiguration configuration)
     {
-        // Only the covered settings are read and settled here: every other setting is read lazily, at start.
-        if (ReadSettled(configuration, IsCovered) is not var (_, snapshot))
+        // Only the covered settings are read and settled here: every other setting is read lazily, at start. Within each
+        // read, Host and the write switch come first; the shard rows are read only when that read shows a read host, so
+        // the decision and the capture come from the same reads, inside one reload-token window.
+        if (ReadSettled(configuration, ReadSecurity) is not var (_, snapshot))
         {
             throw new InvalidOperationException(Unsettled);
         }
 
         return new ConfigurationCapture(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
     }
+
+    // One read of the security settings: Host and Writes:Enabled, then the shard rows only if there is a read host.
+    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings) ReadSecurity(IConfiguration configuration)
+    {
+        KeyValuePair<string, string?>[] hostAndSwitch = PrimarySearchState.Snapshot(configuration, key => IsCovered(key) && !IsShards(key)).Settings;
+        var read = new ConfigurationCapture(hostAndSwitch.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
+        return SearchHostSettings.IsReadHost(read.Configuration)
+            ? (null, [.. hostAndSwitch, .. PrimarySearchState.Snapshot(configuration, IsShards).Settings])
+            : (null, hostAndSwitch);
+    }
+
+    private static bool IsShards(string key) =>
+        string.Equals(key.Split(ConfigurationPath.KeyDelimiter, 2)[0], nameof(FederationOptions.Shards), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Registers, for a host with no read host, the capture's own check at start. Such a host uses only two captured
@@ -281,13 +296,18 @@ internal sealed partial class FederationPolicy
     /// itself, not the projection.
     /// </summary>
     /// <returns>The accepted copy, or <see langword="null"/> when no attempt was accepted.</returns>
-    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration, Func<string, bool>? include = null)
+    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(IConfiguration configuration, Func<string, bool>? include = null) =>
+        ReadSettled(configuration, settings => PrimarySearchState.Snapshot(settings, include));
+
+    // The settle rule over any one-read function: two reads per attempt, accepted only when equal and unsignalled.
+    private static (string? SectionValue, KeyValuePair<string, string?>[] Settings)? ReadSettled(
+        IConfiguration configuration, Func<IConfiguration, (string? SectionValue, KeyValuePair<string, string?>[] Settings)> read)
     {
         for (int attempt = 0; attempt < SettleAttempts; attempt++)
         {
             IChangeToken reload = configuration.GetReloadToken();
-            (string? SectionValue, KeyValuePair<string, string?>[] Settings) first = PrimarySearchState.Snapshot(configuration, include);
-            (string? SectionValue, KeyValuePair<string, string?>[] Settings) second = PrimarySearchState.Snapshot(configuration, include);
+            (string? SectionValue, KeyValuePair<string, string?>[] Settings) first = read(configuration);
+            (string? SectionValue, KeyValuePair<string, string?>[] Settings) second = read(configuration);
             bool readOnly = WritesReadOff(first.Settings) && WritesReadOff(second.Settings);
             bool equal = string.Equals(first.SectionValue, second.SectionValue, StringComparison.Ordinal)
                 && (readOnly ? ReadOnlyProjection(first.Settings) : first.Settings).AsSpan()
@@ -453,7 +473,7 @@ internal sealed partial class FederationPolicy
 
         public ValidateOptionsResult Validate(string? name, CaptureCheck options)
         {
-            if (ReadSettled(configuration, key => IsCovered(key) && !key.StartsWith(nameof(FederationOptions.Shards), StringComparison.OrdinalIgnoreCase)) is not var (_, current))
+            if (ReadSettled(configuration, key => IsCovered(key) && !IsShards(key)) is not var (_, current))
             {
                 return ValidateOptionsResult.Fail(Unsettled);
             }

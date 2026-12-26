@@ -203,6 +203,31 @@ public sealed class SecurityCaptureTests
         await host.StopAsync(TestContext.Current.CancellationToken);
     }
 
+    /// <summary>
+    /// With no read host, the capture decides that from the host settings it reads first, in the same settle attempt, and
+    /// reads no shard row: shard values that keep changing (and signalling reloads) while search is composed are never read
+    /// and do not fail startup.
+    /// </summary>
+    [Fact]
+    public async Task WithoutAReadHost_ChurningShardValuesWhileSearchIsComposed_AreNotRead()
+    {
+        var churn = new ChurningSetting("Federation:Shards:0:Id", ["east", "west"]);
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection([KeyValuePair.Create("Federation:Shards:0:Alias", (string?)"k7q2")]);
+        ((IConfigurationBuilder)builder.Configuration).Add(churn);
+        builder.Services.AddSingleton(TestSpecifications.R4);
+
+        churn.Armed = true;
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+        await host.StartAsync(TestContext.Current.CancellationToken);
+
+        churn.Reads.ShouldBe(0, "no shard value is read on a host with no read host");
+        host.Services.GetService<SearchHostSettings>().ShouldBeNull();
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
     [Fact]
     public async Task WithoutAReadHost_AnUnchangedCapture_Starts()
     {
