@@ -19,6 +19,10 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the placement store: embedded per-set scripts, a `MigrateAsync` serialized by an applock, and a read-only
   `VerifyAsync`. Both refuse drift, an ahead or broken history, READ_COMMITTED_SNAPSHOT off and character columns that do
   not compare exactly. See [placement-sql](docs/vnext/placement-sql.md).
+- **`PlacementFrame` and `EvidenceChainKind` (Core; vNext placement).** `PlacementFrame` is a public sealed, opaque
+  type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
+  and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
+  [write-placement](docs/vnext/write-placement.md).
 
 ## [1.0.0] - Unreleased
 

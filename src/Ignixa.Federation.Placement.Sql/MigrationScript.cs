@@ -63,8 +63,8 @@ internal sealed partial class MigrationScript
     /// <param name="fileName">The file name, such as <c>0001_control_schema.sql</c>.</param>
     /// <param name="content">The raw resource bytes: UTF-8, with or without a byte order mark.</param>
     /// <exception cref="MigrationCatalogException">
-    /// The name is malformed, the bytes are not UTF-8, the script is blank, or it contains a <c>GO</c> line or a line that
-    /// starts a transaction-control or <c>USE</c> statement.
+    /// The name is malformed, the bytes are not UTF-8, the script is blank, or it contains a line whose first token is
+    /// <c>GO</c>, in any case and whatever follows it, or a line that starts a transaction-control or <c>USE</c> statement.
     /// </exception>
     public static MigrationScript Parse(string set, string fileName, ReadOnlySpan<byte> content)
     {
