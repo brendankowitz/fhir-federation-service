@@ -11,16 +11,19 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// Each factory binds its input to the dispatch's sealed <see cref="AdmissionBinding"/>, checks the response content
 /// once at construction, and keeps only the verdict and the exact <see cref="DispatchScope"/> it was built for, never
-/// the identity or <c>Location</c> it checked. <see cref="DispatchOutcomeClassifier.Classify"/> ignores a
-/// corroboration built for any other dispatch, so one dispatch's response content can never make another Applied.
+/// the identity or <c>Location</c> it checked. The scope is private; only <see cref="MatchesScope"/> compares it.
+/// <see cref="DispatchOutcomeClassifier.Classify"/> answers indeterminate whenever a corroboration was built for any
+/// other dispatch, so one dispatch's response content can never decide another's outcome.
 /// </remarks>
 internal sealed class DispatchCorroboration
 {
     private const string HistorySegment = "/_history/";
 
+    private readonly DispatchScope _scope;
+
     private DispatchCorroboration(DispatchScope scope, bool namesReservedIdentity, bool everyFrozenEntryApplied)
     {
-        Scope = scope;
+        _scope = scope;
         NamesReservedIdentity = namesReservedIdentity;
         EveryFrozenEntryApplied = everyFrozenEntryApplied;
     }
@@ -135,8 +138,10 @@ internal sealed class DispatchCorroboration
         return new(scope, namesReservedIdentity: false, applied);
     }
 
-    /// <summary>Gets the exact dispatch this corroboration was built for.</summary>
-    internal DispatchScope Scope { get; }
+    /// <summary>Gets whether this corroboration was built for exactly <paramref name="scope"/>.</summary>
+    /// <param name="scope">The dispatch being classified.</param>
+    /// <returns><see langword="true"/> only for the exact scope the factory bound.</returns>
+    internal bool MatchesScope(DispatchScope scope) => _scope == scope;
 
     /// <summary>
     /// Gets whether the create <c>Location</c> is the reserved resource's exact full URL, <c>{fullUrl}</c> or

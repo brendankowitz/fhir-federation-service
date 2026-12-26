@@ -290,6 +290,35 @@ public sealed class DispatchOutcomeClassifierTests
 
     [Theory]
     [InlineData(nameof(DispatchInteraction.Create), 409)]
+    [InlineData(nameof(DispatchInteraction.Transaction), 400)]
+    public void SameScopeCertification_WithAForeignCorroboration_IsIndeterminate(string interaction, int status)
+    {
+        DispatchInteraction dispatched = Parse(interaction);
+        WholeDispatchCertification certification = Certified(WholeDispatchBasis.AtMostOnceRejection);
+        DispatchCorroboration foreign = dispatched == DispatchInteraction.Create
+            ? DispatchCorroboration.Created(OtherDispatch, Binding, Reserved, Registry, OkCreate.Location)
+            : DispatchCorroboration.Entries(OtherDispatch, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]);
+
+        DispatchOutcomeClassifier.Classify(Scope, dispatched, status, certification, null).ShouldBe(DispatchFact.DefinitelyNotApplied);
+        DispatchOutcomeClassifier.Classify(Scope, dispatched, status, certification, foreign).ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(nameof(DispatchInteraction.Create), 201)]
+    [InlineData(nameof(DispatchInteraction.Create), 409)]
+    [InlineData(nameof(DispatchInteraction.Transaction), 200)]
+    [InlineData(nameof(DispatchInteraction.Transaction), 400)]
+    public void ForeignCertification_WithASameScopeCorroboration_IsIndeterminate(string interaction, int status)
+    {
+        DispatchInteraction dispatched = Parse(interaction);
+        var foreign = new WholeDispatchCertification(OtherDispatch, WholeDispatchBasis.AtMostOnceRejection, Hash);
+        DispatchCorroboration corroboration = Corroborating(dispatched)!;
+
+        DispatchOutcomeClassifier.Classify(Scope, dispatched, status, foreign, corroboration).ShouldBeNull();
+    }
+
+    [Theory]
+    [InlineData(nameof(DispatchInteraction.Create), 409)]
     [InlineData(nameof(DispatchInteraction.Create), 412)]
     [InlineData(nameof(DispatchInteraction.Update), 412)]
     [InlineData(nameof(DispatchInteraction.Delete), 404)]

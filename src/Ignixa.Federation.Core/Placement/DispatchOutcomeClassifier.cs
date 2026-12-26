@@ -38,9 +38,10 @@ internal enum DispatchInteraction
 /// <c>201</c> at its reserved full URL, update <c>200</c>, delete <c>200</c> or <c>204</c>
 /// (<see cref="DispatchCorroboration.Entries"/>). Both corroborations are bound to the dispatch's
 /// <see cref="AdmissionBinding"/> identities and to the exact <see cref="DispatchScope"/> they were built for; a
-/// corroboration or certification for any other scope is ignored, leaving the response indeterminate. Every other
-/// status, interaction or missing corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update
-/// <c>201</c>, transaction <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>.
+/// corroboration or certification for any other scope makes the response indeterminate, even beside valid same-scope
+/// evidence and before any status rule applies. Every other status, interaction or missing corroboration is
+/// indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>, transaction <c>206</c>/<c>207</c>,
+/// <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>.
 /// </para>
 /// <para>
 /// The <c>Location</c> check compares scheme and authority (including any port the canonical full URL carries)
@@ -61,8 +62,8 @@ internal static class DispatchOutcomeClassifier
 {
     /// <summary>Classifies one response; <paramref name="status"/> is null when no response arrived.</summary>
     /// <param name="scope">
-    /// The exact dispatch being classified. A certification or corroboration built for any other scope is ignored, so
-    /// the response is indeterminate rather than Applied or DefinitelyNotApplied.
+    /// The exact dispatch being classified. If a supplied certification or corroboration was built for any other scope,
+    /// the response is indeterminate, whatever the status and any other evidence supplied.
     /// </param>
     /// <param name="interaction">The interaction that was dispatched.</param>
     /// <param name="status">The HTTP status, or null when no response arrived.</param>
@@ -91,13 +92,10 @@ internal static class DispatchOutcomeClassifier
             throw new ArgumentOutOfRangeException(nameof(status));
         }
 
-        // Evidence for another dispatch never speaks for this one.
-        if (corroboration is not null && corroboration.Scope != scope)
-        {
-            corroboration = null;
-        }
-
-        if (certification is not null && certification.Scope != scope)
+        // Evidence for another dispatch taints the whole classification: one foreign piece makes the response
+        // indeterminate even beside valid same-scope evidence, before any status rule is considered.
+        if ((corroboration is not null && !corroboration.MatchesScope(scope))
+            || (certification is not null && certification.Scope != scope))
         {
             return null;
         }
