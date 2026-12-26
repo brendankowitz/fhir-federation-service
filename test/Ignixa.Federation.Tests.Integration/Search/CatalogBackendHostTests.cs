@@ -342,7 +342,8 @@ public sealed class CatalogBackendHostTests
         ("switch", "ProxyReads", "false", """{ "A": 1 }""", "[ false ]", "RRARRRR"),
         ("string", "Shards:0:Profile", "\"x\"", """{ "A": 1 }""", """[ "x" ]""", "AAAAARR"),
         ("options object", "Limits", "\"x\"", """{ "MaxPageSize": 50 }""", """[ { "MaxPageSize": 50 } ]""", "ARRARAR"),
-        ("nullable options object", "Shards:0:Auth", "\"x\"", """{ "Type": "None" }""", """[ { "Type": "None" } ]""", "ARRARAR"),
+        // Auth is also checked as written (#77): present, it must be an object of settings, so null and {} are refused too.
+        ("nullable options object", "Shards:0:Auth", "\"x\"", """{ "Type": "None" }""", """[ { "Type": "None" } ]""", "RRRRRAR"),
         ("collection", "ChainResolution:Passthrough", Passthrough, $$"""{ "A": {{Passthrough}} }""", $"[ {Passthrough} ]", "AARAARA"),
         ("string element", "ChainResolution:Passthrough:0", Passthrough, """{ "A": 1 }""", $"[ {Passthrough} ]", "RRARRRR"),
         ("object element", "Shards:0", "\"x\"", """{ "Id": "a" }""", """[ { "Id": "a" } ]""", "RRRRRAR"),

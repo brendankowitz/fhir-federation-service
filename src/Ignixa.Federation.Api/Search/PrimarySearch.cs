@@ -1341,11 +1341,15 @@ internal sealed class PrimarySearch
 
     private static string DefinitionKey(ResourceType type, string code) => $"{type.Value}.{code}";
 
+    // Every parameter must be charset=utf-8, compared after RFC 9110 quoted-string unescaping (section 5.6.4), so
+    // charset="utf-8" and charset=utf-8 are the same, as on the write path. Unlike the write path, a repeated charset that
+    // agrees is still accepted, as in v1.
     private static bool IsForm(string? contentType) =>
         MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? media)
         && media.MediaType.Equals(FormMediaType, StringComparison.OrdinalIgnoreCase)
         && media.Parameters.All(p =>
-            p.Name.Equals("charset", StringComparison.OrdinalIgnoreCase) && p.Value.Equals("utf-8", StringComparison.OrdinalIgnoreCase));
+            p.Name.Equals("charset", StringComparison.OrdinalIgnoreCase)
+            && p.GetUnescapedValue().Equals("utf-8", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Reads at most one byte past the limit, so an unannounced oversized body is refused without buffering it.</summary>
     /// <returns>The body, or <see langword="null"/> when it exceeds the limit.</returns>

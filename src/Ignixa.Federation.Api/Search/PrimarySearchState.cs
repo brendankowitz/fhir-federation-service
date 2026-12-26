@@ -5,6 +5,7 @@ using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
+using Ignixa.Federation.Shards.Configuration;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 namespace Ignixa.Federation.Api.Search;
@@ -96,17 +97,54 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     /// <summary>
     /// One full read of the <c>Federation</c> section: its own value and its settings, relative to the section, as an
     /// immutable copy. A leaf keeps an explicit <see langword="null"/> (such as a JSON <c>null</c>), so <see cref="Bind"/>
-    /// can tell it from an omitted setting. One read is not proof of one generation; see <see cref="FederationPolicy"/>.
+    /// can tell it from an omitted setting. A grant or credential section overridden by a higher-priority source is read as
+    /// that override (<see cref="ConfigurationLayers"/>). One read is not proof of one generation; see
+    /// <see cref="FederationPolicy"/>.
     /// </summary>
-    internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(IConfiguration configuration)
+    /// <param name="configuration">The configuration.</param>
+    /// <param name="include">
+    /// Which settings to read, by key relative to the section; a node it refuses is neither read nor descended into.
+    /// <see langword="null"/> reads every setting.
+    /// </param>
+    /// <param name="presenceOnly">
+    /// Which included settings to record by presence alone, by key relative to the section: such a node is recorded as an
+    /// explicit <see langword="null"/>, and neither its value nor anything under it is read. <see langword="null"/> records none.
+    /// </param>
+    /// <param name="withSectionValue">
+    /// Whether to read the section's own value; when not, it is returned as <see langword="null"/>, so a read made of several
+    /// snapshots reads it once.
+    /// </param>
+    internal static (string? SectionValue, KeyValuePair<string, string?>[] Settings) Snapshot(
+        IConfiguration configuration, Func<string, bool>? include = null, Func<string, bool>? presenceOnly = null, bool withSectionValue = true)
     {
         IConfigurationSection federation = configuration.GetSection(FederationOptions.SectionName);
-        string? sectionValue = federation.Value;
+        string? sectionValue = withSectionValue ? federation.Value : null;
         int prefix = federation.Path.Length + 1;
         var settings = new List<KeyValuePair<string, string?>>();
         var pending = new Stack<IConfigurationSection>(federation.GetChildren());
         while (pending.TryPop(out IConfigurationSection? section))
         {
+            if (include is not null && !include(section.Path[prefix..]))
+            {
+                continue;
+            }
+
+            if (presenceOnly is not null && presenceOnly(section.Path[prefix..]))
+            {
+                settings.Add(new(section.Path[prefix..], null));
+                continue;
+            }
+
+            // A node at or under a grant or credential section that a higher-priority source clears reads as the clear alone,
+            // at any depth, so the copy and its shape checks agree that none of the cleared children is in force
+            // (ConfigurationLayers).
+            if (IsUnderGrantOrCredential(section.Path)
+                && ConfigurationLayers.OverridesInheritedChildren(configuration, section.Path, out string? overriding))
+            {
+                settings.Add(new(section.Path[prefix..], overriding));
+                continue;
+            }
+
             bool leaf = true;
             foreach (IConfigurationSection child in section.GetChildren())
             {
@@ -121,6 +159,18 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
         }
 
         return (sectionValue, [.. settings]);
+    }
+
+    // The nodes the layering rule covers: at or under the read and write grants, and each shard's read and write credential.
+    private static bool IsUnderGrantOrCredential(string path)
+    {
+        string[] segments = path.Split(ConfigurationPath.KeyDelimiter);
+        return (segments.Length >= 3 && Is(segments[0], FederationOptions.SectionName) && Is(segments[1], "Host")
+                && (Is(segments[2], "Roles") || Is(segments[2], "WriteRoles")))
+            || (segments.Length >= 4 && Is(segments[0], FederationOptions.SectionName) && Is(segments[1], nameof(FederationOptions.Shards))
+                && (Is(segments[3], nameof(ShardOptions.Auth)) || Is(segments[3], nameof(ShardOptions.WriteAuth))));
+
+        static bool Is(string segment, string name) => string.Equals(segment, name, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Binds <see cref="FederationOptions"/> from a <see cref="Snapshot"/>.</summary>

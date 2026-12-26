@@ -49,6 +49,14 @@ public sealed class WriteRolesSettingsTests
         Capture(writes: true, ($"{Role}:{index}", "Patient")).Failures.ShouldBe(["Federation:Host:WriteRoles is missing or invalid."]);
     }
 
+    /// <summary>Two type indexes with the same number (<c>1</c> and <c>01</c>) would sort in either order, so they are refused.</summary>
+    [Fact]
+    public void WithWritesEnabled_ARepeatedTypeIndex_IsRefused()
+    {
+        Capture(writes: true, (Role + ":1", "Patient"), (Role + ":01", "Observation"))
+            .Failures.ShouldBe(["Federation:Host:WriteRoles is missing or invalid."]);
+    }
+
     [Fact]
     public void WithWritesEnabled_ANestedEntryAmongValidOnes_IsRefused()
     {
@@ -105,6 +113,7 @@ public sealed class WriteRolesSettingsTests
             values[key] = value;
         }
 
-        return FederationPolicy.Capture(new ConfigurationBuilder().AddInMemoryCollection(values).Build(), ["Federation.Reader"], readTransport: () => null);
+        IConfiguration configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        return FederationPolicy.Capture(configuration, BuilderCaptures.None with { Host = SearchHostSettings.Read(configuration) });
     }
 }

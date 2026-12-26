@@ -3,6 +3,7 @@ using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
+using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.Http;
 using Ignixa.Federation.Shards.UnitTests.Http;
@@ -476,7 +477,6 @@ public sealed class PrototypeShardBackendConfigurationTests
         config["Tokens:SigningKey"] = Sentinel;
         config["ChainResolution:Mode"] = Sentinel;
         config["Shards:0:Extra:Child"] = Sentinel;
-        config["Shards:0:Auth:Unknown"] = Sentinel;
         var services = new ServiceCollection();
 
         services.AddPrototypeShardBackend(config.Section());
@@ -501,6 +501,28 @@ public sealed class PrototypeShardBackendConfigurationTests
         Cfg client = new Cfg().Client(0, "east", IgnixaProfile, "east-secret");
         client.Mount(UnusedRoot(), ("east-secret", "east.key"));
         Should.Throw<InvalidOperationException>(() => new ServiceCollection().AddPrototypeShardBackend(client.GuardedSection("Federation:Backend")));
+    }
+
+    // The backend reads only read settings: a shard's write credential is never read, whatever the write switch, so a
+    // provider that refuses it cannot stop the read transport. A row holding only WriteAuth is still a row, without an id.
+    [Fact]
+    public void TheWriteCredentialIsNeverRead_ButARowHoldingOnlyItIsStillARow()
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config["Writes:Enabled"] = "false";
+        config["Shards:0:WriteAuth:Type"] = "ManagedIdentity";
+        config["Shards:0:WriteAuth:ClientId"] = "east-writer";
+        var services = new ServiceCollection();
+
+        services.AddPrototypeShardBackend(config.GuardedSection("Federation:Shards:0:WriteAuth"));
+
+        Registrations<ShardRegistry>(services).ShouldBe(1);
+        Cfg onlyWriteAuth = new Cfg().Managed(0, "east", IgnixaProfile);
+        onlyWriteAuth["Shards:1:WriteAuth:ClientId"] = "west-writer";
+        OptionsValidationException refused = Should.Throw<OptionsValidationException>(
+            () => new ServiceCollection().AddPrototypeShardBackend(onlyWriteAuth.GuardedSection("Federation:Shards:1:WriteAuth")));
+        refused.Message.ShouldContain("Federation:Shards:1");
+        refused.Message.ShouldNotContain("west-writer");
     }
 
     [Fact]
@@ -725,6 +747,111 @@ public sealed class PrototypeShardBackendConfigurationTests
         AssertRefused(Refuse(section), $"Federation:{group}:{field}");
     }
 
+    /// <summary>
+    /// A credential is checked as written (#77): an unknown field is refused, not ignored, and a present field that is
+    /// <c>null</c>, empty or blank is refused rather than read as unset (a <c>null</c> client id used to select the
+    /// system-assigned identity). Only omitting a field leaves it unset. Neither the key nor the value is echoed.
+    /// </summary>
+    [Theory]
+    [InlineData("\"Unknown\": \"" + Sentinel + "\"", "Federation:Shards:0:Auth: must hold only Type, Resource, ClientId, TenantId and SecretName.")]
+    [InlineData("\"ClientId\": null", "Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.")]
+    [InlineData("\"ClientId\": \"\"", "Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.")]
+    [InlineData("\"ClientId\": \"  \"", "Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.")]
+    public void AnUnknownOrBlankCredentialFieldIsRefusedWithJson(string field, string expected)
+    {
+        ArgumentNullException.ThrowIfNull(field);
+        IConfigurationSection section = JsonSection("", auth: field);
+
+        OptionsValidationException failure = Refuse(section);
+
+        failure.Failures.ShouldBe([expected]);
+        failure.Message.ShouldNotContain(Sentinel);
+    }
+
+    /// <summary>
+    /// Registered with a capture, the reader takes every shard row from the capture and never reads the live section's
+    /// shards, so a value that changes after the capture is not used.
+    /// </summary>
+    [Fact]
+    public void WithACapture_TheShardsComeFromTheCapture_NotTheLiveSection()
+    {
+        Cfg captured = new Cfg().Managed(0, "east", IgnixaProfile);
+        captured["Shards:0:Auth:ClientId"] = "captured-reader";
+        Cfg live = new Cfg().Managed(0, "east", IgnixaProfile);
+        live["Shards:0:Auth:ClientId"] = "live-reader";
+        var services = new ServiceCollection();
+
+        services.AddPrototypeShardBackend(live.Section(), new ConfigurationCapture(captured.Prefixed("Federation")));
+
+        using IHost host = Build(services);
+        host.Services.GetRequiredService<ShardRegistry>().Shards[0].Auth.ShouldBeOfType<ManagedIdentityAuth>().ClientId.ShouldBe("captured-reader");
+    }
+
+    /// <summary>Both registration paths read shard rows with the same reader, so the same data gives the same outcome.</summary>
+    [Theory]
+    [InlineData("ClientId", "")]
+    [InlineData("ClientId", "  ")]
+    [InlineData("Comment", "x")]
+    public void WithAndWithoutACapture_TheSameCredentialGivesTheSameRefusal(string field, string value)
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config[$"Shards:0:Auth:{field}"] = value;
+
+        OptionsValidationException withoutCapture = Should.Throw<OptionsValidationException>(() => new ServiceCollection().AddPrototypeShardBackend(config.Section()));
+        OptionsValidationException withCapture = Should.Throw<OptionsValidationException>(
+            () => new ServiceCollection().AddPrototypeShardBackend(new Cfg().Section(), new ConfigurationCapture(config.Prefixed("Federation"))));
+
+        withCapture.Failures.ShouldBe(withoutCapture.Failures);
+        withCapture.Failures.ShouldHaveSingleItem().ShouldStartWith("Federation:Shards:0:Auth");
+    }
+
+    /// <summary>The section the layering reader returns is a read-only copy: setting a value through it throws.</summary>
+    [Fact]
+    public void TheLayeringReader_ReturnsAReadOnlyCopy()
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+
+        IConfigurationSection captured = ConfigurationLayers.Capture(config.Section(), "Shards", layers: null);
+
+        captured.GetSection("Shards:0:Auth:Type").Value.ShouldBe("ManagedIdentity");
+        Should.Throw<NotSupportedException>(() => { captured.GetSection("Shards:0:Auth:Type").Value = "ClientCredentials"; });
+        captured.GetSection("Shards:0:Auth:Type").Value.ShouldBe("ManagedIdentity");
+    }
+
+    /// <summary>A capture holds credential settings, so nothing it exposes in text carries a value, and it cannot be changed.</summary>
+    [Fact]
+    public void ACapture_NeverShowsItsValues_AndIsImmutable()
+    {
+        const string Secret = "s3cr3t-client-7f2a";
+        var capture = new ConfigurationCapture([KeyValuePair.Create("Federation:Shards:0:Auth:ClientId", (string?)Secret)]);
+
+        capture.ToString().ShouldNotContain(Secret);
+        IConfigurationSection clientId = capture.GetSection("Federation:Shards:0:Auth:ClientId");
+        clientId.Value.ShouldBe(Secret);
+        (clientId.ToString() ?? string.Empty).ShouldNotContain(Secret);
+        NotSupportedException refused = Should.Throw<NotSupportedException>(() => { clientId.Value = "replaced"; });
+        refused.Message.ShouldNotContain(Secret);
+        refused.Message.ShouldNotContain("replaced");
+        capture.GetSection("Federation:Shards:0:Auth:ClientId").Value.ShouldBe(Secret);
+    }
+
+    /// <summary>
+    /// The credential is built from the exact values that were checked: a reload between the check and the build cannot
+    /// swap a checked client id for a blank one, which would select the system-assigned identity.
+    /// </summary>
+    [Fact]
+    public void ACredentialIsBuiltFromTheValuesItWasCheckedWith()
+    {
+        Cfg config = new Cfg().Managed(0, "east", IgnixaProfile);
+        config["Shards:0:Auth:ClientId"] = "user-assigned";
+        var services = new ServiceCollection();
+
+        services.AddPrototypeShardBackend(config.BlankedAfterFirstRead("Federation:Shards:0:Auth:ClientId"));
+
+        using IHost host = Build(services);
+        host.Services.GetRequiredService<ShardRegistry>().Shards[0].Auth.ShouldBeOfType<ManagedIdentityAuth>().ClientId.ShouldBe("user-assigned");
+    }
+
     [Fact]
     public void OmittedTransportLeavesAndOptionalClientIdStillUseTheirDefaultsWithJson()
     {
@@ -764,7 +891,7 @@ public sealed class PrototypeShardBackendConfigurationTests
         AssertRefused(Refuse(JsonSection("", shardSettings)), "Federation:Shards:0:LinkBaseAliases");
     }
 
-    private static IConfigurationSection JsonSection(string transport, string shardSettings = "")
+    private static IConfigurationSection JsonSection(string transport, string shardSettings = "", string auth = "")
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes($$"""
             {
@@ -776,7 +903,7 @@ public sealed class PrototypeShardBackendConfigurationTests
                             "Alias": "east",
                             "BaseUrl": "https://east.synthetic.example/fhir",
                             "Profile": "{{IgnixaProfile}}",
-                            "Auth": { "Type": "ManagedIdentity", "Resource": "api://{{Sentinel}}", "ClientId": null },
+                            "Auth": { "Type": "ManagedIdentity", "Resource": "api://{{Sentinel}}"{{(auth.Length > 0 ? ", " + auth : "")}} },
                             {{shardSettings}}
                             "WireLimits": { "MaxGetTargetBytes": 1024, "MaxPostBodyBytes": 1024 }
                         }
@@ -897,6 +1024,10 @@ public sealed class PrototypeShardBackendConfigurationTests
         public IConfigurationSection Section(string name = "Federation") =>
             new ConfigurationBuilder().AddInMemoryCollection(Prefixed(name)).Build().GetSection(name);
 
+        // A provider that serves the key once, then blanks it, as a reload landing right after the first read would.
+        public IConfigurationSection BlankedAfterFirstRead(string key) =>
+            new ConfigurationBuilder().Add(new BlankingSource(Prefixed("Federation"), key)).Build().GetSection("Federation");
+
         // A provider that throws if anything at or under the forbidden path is read.
         public IConfigurationSection GuardedSection(string forbiddenPath)
         {
@@ -904,7 +1035,7 @@ public sealed class PrototypeShardBackendConfigurationTests
             return root.GetSection("Federation");
         }
 
-        private Dictionary<string, string?> Prefixed(string name) => this.ToDictionary(p => $"{name}:{p.Key}", p => p.Value);
+        public Dictionary<string, string?> Prefixed(string name) => this.ToDictionary(p => $"{name}:{p.Key}", p => p.Value);
 
         private void Identity(int index, string id, string profile)
         {
@@ -912,6 +1043,30 @@ public sealed class PrototypeShardBackendConfigurationTests
             this[$"Shards:{index}:Alias"] = id;
             this[$"Shards:{index}:BaseUrl"] = $"https://{id}.synthetic.example/fhir";
             this[$"Shards:{index}:Profile"] = profile;
+        }
+    }
+
+    private sealed class BlankingSource(Dictionary<string, string?> data, string key) : IConfigurationSource
+    {
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => new BlankingProvider(data, key);
+    }
+
+    private sealed class BlankingProvider(Dictionary<string, string?> data, string key) : ConfigurationProvider
+    {
+        private bool _read;
+
+        public override void Load() => Data = new Dictionary<string, string?>(data, StringComparer.OrdinalIgnoreCase);
+
+        public override bool TryGet(string key1, out string? value)
+        {
+            bool found = base.TryGet(key1, out value);
+            if (string.Equals(key1, key, StringComparison.OrdinalIgnoreCase) && !_read)
+            {
+                _read = true;
+                Data[key] = string.Empty;
+            }
+
+            return found;
         }
     }
 

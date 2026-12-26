@@ -1,8 +1,10 @@
 using System.Globalization;
+using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Configuration;
 
 namespace Ignixa.Federation.Api.Writes;
 
@@ -27,19 +29,16 @@ internal sealed class WriteSettings
     private const string HostPath = "Federation:Host";
     internal const string WriteRolesKey = "WriteRoles";
 
-    /// <summary>The failure when the configured shards are not the ones the read transport was built with.</summary>
+    /// <summary>
+    /// The failure when the configured shards are not the ones a registered read transport was built with. The stock
+    /// catalog transport is built from the same security capture as the copy, so it cannot differ: a later shard change is
+    /// reported as <c>Federation:Shards changed during startup</c>. Only a registry the host supplied itself, built from
+    /// other settings, can fail this way.
+    /// </summary>
     internal const string TransportMismatch =
-        "Federation:Shards does not match the shards the read transport was built with, for example because configuration changed during startup.";
-    private const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
+        "Federation:Shards does not match the shards of the registered read transport, which was built from other settings.";
 
-    private static readonly string[] CredentialFields =
-    [
-        nameof(AuthOptions.Type),
-        nameof(AuthOptions.Resource),
-        nameof(AuthOptions.ClientId),
-        nameof(AuthOptions.TenantId),
-        nameof(AuthOptions.SecretName),
-    ];
+    private const string ShardsPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Shards)}";
 
     private WriteSettings(bool enabled, IReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> roleGrants)
     {
@@ -112,6 +111,10 @@ internal sealed class WriteSettings
     /// copy's shards must be that registry's shards, read as the same principals, for the same reason. It is called once,
     /// and only when the switch is valid and on: with writes off nothing is resolved, as in v1.
     /// </param>
+    /// <param name="readCredentialsValid">
+    /// Whether every shard's raw <c>Auth</c> passed its check. When it did not, the shards are neither bound nor compared
+    /// with the read transport, so the caller's credential failure is the only one reported for it.
+    /// </param>
     /// <param name="failures">Receives each path-only failure.</param>
     /// <returns>The settings; <see cref="Disabled"/> when writes are off or any write setting is invalid.</returns>
     public static WriteSettings Read(
@@ -119,6 +122,7 @@ internal sealed class WriteSettings
         IReadOnlyList<KeyValuePair<string, string?>> settings,
         IEnumerable<string> readRoles,
         Func<ShardRegistry?> readTransport,
+        bool readCredentialsValid,
         List<string> failures)
     {
         if (!TryReadEnabled(configuration, out bool enabled, out string? switchFailure))
@@ -133,8 +137,9 @@ internal sealed class WriteSettings
         }
 
         int before = failures.Count;
-        Dictionary<string, IReadOnlyCollection<ResourceType>>? grants = ReadGrants(configuration.GetSection(HostPath));
-        if (grants is null)
+        // Present and valid (RoleGrantSettings), and at least one role: absent writes would be refused for every writer.
+        if (!RoleGrantSettings.TryRead(configuration.GetSection(HostPath), WriteRolesKey, out Dictionary<string, IReadOnlyCollection<ResourceType>>? grants)
+            || grants is null)
         {
             failures.Add($"{HostPath}:{WriteRolesKey} is missing or invalid.");
         }
@@ -144,59 +149,9 @@ internal sealed class WriteSettings
             failures.Add($"{HostPath}:{WriteRolesKey} must not name a role that {HostPath}:Roles also names.");
         }
 
-        ValidateCredentials(configuration, settings, readTransport(), failures);
+        ValidateCredentials(configuration, settings, readTransport(), readCredentialsValid, failures);
         return failures.Count == before ? new WriteSettings(true, grants!.AsReadOnly()) : Disabled;
     }
-
-    /// <summary>
-    /// Reads <c>WriteRoles</c> strictly: it must be present and an object of role names, each an array of resource types.
-    /// Absence, an explicit <c>null</c>, an empty object or array, a scalar, a role whose types are not an array, a type
-    /// entry that is not a single value at a <see cref="ConfigurationIndex"/>, an invalid type, or a role name of ASCII
-    /// digits only (what an array of type arrays binds to; numeric role names are not supported) grants nothing.
-    /// </summary>
-    /// <remarks>
-    /// The section and each role must have children and carry no non-empty value of their own (some providers give a parent
-    /// an empty value); the JSON provider reads <c>[]</c> as an empty value and <c>null</c> or <c>{}</c> as no value.
-    /// </remarks>
-    /// <returns>The grants, or <see langword="null"/> when the shape or a type is invalid.</returns>
-    private static Dictionary<string, IReadOnlyCollection<ResourceType>>? ReadGrants(IConfigurationSection host)
-    {
-        IConfigurationSection? roles = host.GetChildren()
-            .FirstOrDefault(child => string.Equals(child.Key, WriteRolesKey, StringComparison.OrdinalIgnoreCase));
-        if (roles is null || !IsGroup(roles))
-        {
-            return null;
-        }
-
-        var grants = new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal);
-        foreach (IConfigurationSection role in roles.GetChildren())
-        {
-            if (role.Key.All(char.IsAsciiDigit) || !IsGroup(role))
-            {
-                return null;
-            }
-
-            var types = new List<ResourceType>();
-            foreach (IConfigurationSection type in role.GetChildren())
-            {
-                // Each type entry is a single value at an index: one that also had nested settings would grant its value
-                // and silently ignore the rest.
-                if (!ConfigurationIndex.TryParse(type.Key, out _) || type.GetChildren().Any()
-                    || !ResourceType.TryParse(type.Value, out ResourceType? parsed))
-                {
-                    return null;
-                }
-
-                types.Add(parsed);
-            }
-
-            grants.Add(role.Key, types.AsReadOnly());
-        }
-
-        return grants;
-    }
-
-    private static bool IsGroup(IConfigurationSection section) => string.IsNullOrEmpty(section.Value) && section.GetChildren().Any();
 
     /// <summary>
     /// Checks every configured write credential from configuration alone, without acquiring one. The raw shape comes first,
@@ -206,18 +161,24 @@ internal sealed class WriteSettings
     /// the registry checks it, and its bound position is mapped back to the configured key by
     /// <see cref="FederationPolicy.ConfiguredPaths"/>. When a read transport is registered (catalog mode), the copy's shards
     /// must first be the transport's: the same registry version and the same read principal for each shard, or startup
-    /// fails with <see cref="TransportMismatch"/> (a reload between the two captures, say). Its admission probes run before
+    /// fails with <see cref="TransportMismatch"/>. The stock catalog transport is built from the copy's own security capture,
+    /// so with it this holds by construction and a later change fails as changed during startup instead; the check guards
+    /// a registry the host supplied itself, built from other settings. Its admission probes run before
     /// any view is prepared, so this is what keeps them from reading as a write identity; once it holds, the copy's
     /// <c>Auth</c> is the identity the transport reads each shard as, and one comparison with it is enough. These are the
     /// early checks; the authoritative one is against the read credential of each view before it is installed
-    /// (<see cref="PrimarySearch.Create"/>). Unknown fields are ignored, as for <c>Auth</c>.
+    /// (<see cref="PrimarySearch.Create"/>). The raw shape is <see cref="ShardCredentialSettings"/>'s, as for <c>Auth</c>: an unknown field is refused.
     /// </summary>
     /// <remarks>
     /// Shard keys follow the catalog reader's contract: each must be a <see cref="ConfigurationIndex"/>, and a key that is
     /// not, or repeats an index, fails as a whole-list error that never echoes the key.
     /// </remarks>
     private static void ValidateCredentials(
-        IConfiguration configuration, IReadOnlyList<KeyValuePair<string, string?>> settings, ShardRegistry? readTransport, List<string> failures)
+        IConfiguration configuration,
+        IReadOnlyList<KeyValuePair<string, string?>> settings,
+        ShardRegistry? readTransport,
+        bool readCredentialsValid,
+        List<string> failures)
     {
         var rows = new SortedDictionary<int, IConfigurationSection>();
         bool badKey = false;
@@ -247,35 +208,15 @@ internal sealed class WriteSettings
         int before = failures.Count;
         foreach (IConfigurationSection row in rows.Values)
         {
-            // Presence among the row's children: a null or empty object neither exists nor has a value, but was written.
-            IConfigurationSection? writeAuth = row.GetChildren()
-                .FirstOrDefault(child => string.Equals(child.Key, nameof(ShardOptions.WriteAuth), StringComparison.OrdinalIgnoreCase));
-            if (writeAuth is null)
-            {
-                continue;
-            }
-
-            string path = $"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}";
-            if (!string.IsNullOrEmpty(writeAuth.Value) || !writeAuth.GetChildren().Any())
-            {
-                failures.Add($"{path}: must be an object holding the write credential's settings.");
-                continue;
-            }
-
-            // Only the credential's own fields, reported by their canonical names: a provider-supplied key is never echoed.
-            foreach (string field in CredentialFields)
-            {
-                if (writeAuth.GetChildren().FirstOrDefault(child => string.Equals(child.Key, field, StringComparison.OrdinalIgnoreCase)) is { } value
-                    && (value.GetChildren().Any() || string.IsNullOrWhiteSpace(value.Value)))
-                {
-                    failures.Add($"{path}:{field}: must be a single non-blank value; omit it to leave it unset.");
-                }
-            }
+            // The same raw rule as Auth: an object of the credential's own fields, each one non-blank value.
+            _ = ShardCredentialSettings.Check(
+                row, nameof(ShardOptions.WriteAuth), $"{ShardsPath}:{row.Key}:{nameof(ShardOptions.WriteAuth)}", "write credential", failures);
         }
 
         // Pairs are checked on the bound list, by position. A row that is not a present object is the policy's shape check
         // to refuse, and the binder might not keep its position, so pairs wait for it.
-        if (failures.Count == before && !badKey && !repeated && rows.Values.All(row => row.GetChildren().Any()))
+        // Nor is anything bound while a raw credential, read or write, is invalid: binding would misread it.
+        if (failures.Count == before && readCredentialsValid && !badKey && !repeated && rows.Values.All(row => row.GetChildren().Any()))
         {
             var shards = new List<ShardOptions>();
             configuration.GetSection(ShardsPath).Bind(shards);

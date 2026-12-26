@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
@@ -53,13 +54,22 @@ internal sealed partial class PrototypeShardBackendSettings
     public IReadOnlyList<KeyValuePair<string, string>>? SecretFiles { get; private set; }
 
     /// <summary>Reads the Shards-owned settings.</summary>
-    /// <param name="section">The federation section.</param>
+    /// <param name="section">The federation section, for the transport and mount settings.</param>
+    /// <param name="shards">
+    /// The capture holding the <c>Shards</c> rows (taken with the layering rule), or <see langword="null"/> to capture them
+    /// once from <paramref name="section"/>, as merged. The rows are read only from the capture, never from the live section.
+    /// </param>
     /// <returns>The inputs for the registration.</returns>
     /// <exception cref="OptionsValidationException">A setting has the wrong shape or cannot be parsed.</exception>
-    public static PrototypeShardBackendSettings Read(IConfigurationSection section)
+    public static PrototypeShardBackendSettings Read(IConfigurationSection section, ConfigurationCapture? shards = null)
     {
-        var settings = new PrototypeShardBackendSettings(section.Path.Length > 0 ? section.Path : FallbackPrefix);
-        settings.ReadShards(section.GetSection("Shards"));
+        string prefix = section.Path.Length > 0 ? section.Path : FallbackPrefix;
+        var settings = new PrototypeShardBackendSettings(prefix);
+        // The backend reads no write credential, whatever the write switch: each shard's WriteAuth is recorded only as
+        // present, so the row stays a row, and none of it is read.
+        IConfigurationSection captured = shards?.GetSection(section.Path)
+            ?? ConfigurationLayers.Capture(section, "Shards", layers: null, presenceOnly: IsWriteCredential);
+        settings.ReadShards(captured.GetSection("Shards"));
         settings.ReadTransport(section);
         if (settings.Options.Shards.Any(shard => shard.Auth?.Type == "ClientCredentials"))
         {
@@ -93,6 +103,15 @@ internal sealed partial class PrototypeShardBackendSettings
     private static partial Regex OwnedPath();
 
     private static bool TryIndex(string key, out int index) => ConfigurationIndex.TryParse(key, out index);
+
+    // Shards:{row}:WriteAuth, at the end of a full path.
+    private static bool IsWriteCredential(string path)
+    {
+        string[] segments = path.Split(ConfigurationPath.KeyDelimiter);
+        return segments.Length >= 3
+            && string.Equals(segments[^1], "WriteAuth", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(segments[^3], "Shards", StringComparison.OrdinalIgnoreCase);
+    }
 
     private string ConfiguredPath(Match match)
     {
@@ -139,16 +158,19 @@ internal sealed partial class PrototypeShardBackendSettings
                 Profile = Scalar(row, "Profile", path),
             };
 
-            IConfigurationSection auth = row.GetSection("Auth");
-            if (ExpectGroupOrAbsent(auth, $"{path}:Auth") == Shape.Group)
+            // Checked as written (ShardCredentialSettings), so a blank or non-scalar field cannot read as unset and an
+            // unknown field is refused; once it holds, each present field is one non-blank value. An absent Auth is the
+            // registry's to require. The row is from the capture, read once with the layering rule.
+            if (ShardCredentialSettings.Check(row, "Auth", $"{path}:Auth", "credential", _failures) is { } auth)
             {
+                // Built from the values that were checked, not read again.
                 shard.Auth = new AuthOptions
                 {
-                    Type = Scalar(auth, "Type", $"{path}:Auth"),
-                    Resource = Scalar(auth, "Resource", $"{path}:Auth"),
-                    ClientId = Scalar(auth, "ClientId", $"{path}:Auth"),
-                    TenantId = Scalar(auth, "TenantId", $"{path}:Auth"),
-                    SecretName = Scalar(auth, "SecretName", $"{path}:Auth"),
+                    Type = auth.GetValueOrDefault("Type"),
+                    Resource = auth.GetValueOrDefault("Resource"),
+                    ClientId = auth.GetValueOrDefault("ClientId"),
+                    TenantId = auth.GetValueOrDefault("TenantId"),
+                    SecretName = auth.GetValueOrDefault("SecretName"),
                 };
             }
 

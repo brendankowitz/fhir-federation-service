@@ -43,6 +43,9 @@ internal static class StockRedisContinuations
             throw Invalid($"reduce {InlineLimit} to at most {ContinuationTokenService.DefaultMaxCachedPlaintextBytes} bytes or omit the Redis section");
         }
 
+        // The limit checked here, before anything can dial; the policy copy taken at start must have the same one.
+        builder.Services.AddSingleton(new InlineLimitCapture(inlineLimit));
+
         builder.Services.AddKeyedSingleton(Section, (services, _) =>
         {
             // The container owns exactly one reconnecting multiplexer. Do not send queued operations on recovery.
@@ -114,4 +117,8 @@ internal static class StockRedisContinuations
     }
 
     private static InvalidOperationException Invalid(string reason) => new($"{Section}: {reason}.");
+
+    /// <summary>The inline token limit the stock Redis registration checked while the host was built.</summary>
+    /// <param name="Bytes"><c>Federation:Tokens:MaxInlineTokenBytes</c>, or its default.</param>
+    internal sealed record InlineLimitCapture(int Bytes);
 }

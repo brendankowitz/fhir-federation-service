@@ -1,5 +1,6 @@
-using System.Collections.ObjectModel;
+using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Shards.Configuration;
 
 namespace Ignixa.Federation.Api.Search;
 
@@ -59,16 +60,7 @@ internal sealed class SearchHostSettings
     public static SearchHostSettings? Read(IConfiguration configuration)
     {
         IConfigurationSection section = configuration.GetSection(SectionName);
-
-        // As in v1, a present section configures search (Exists: a value, even an empty one, or children), so an empty
-        // string or array still fails on its missing settings. The one exception is a section whose only child is the
-        // write-only WriteRoles, which some providers report with an empty parent value: that is not a read host.
-        IConfigurationSection[] children = [.. section.GetChildren()];
-        bool readHost = children.Length == 0
-            ? section.Value is not null
-            : !string.IsNullOrEmpty(section.Value)
-                || children.Any(child => !string.Equals(child.Key, "WriteRoles", StringComparison.OrdinalIgnoreCase));
-        if (!readHost)
+        if (!IsReadHost(configuration))
         {
             return null;
         }
@@ -84,29 +76,33 @@ internal sealed class SearchHostSettings
         string issuer = NonBlank(section["Issuer"]) ?? throw Invalid("Issuer");
         string audience = NonBlank(section["Audience"]) ?? throw Invalid("Audience");
 
-        return new SearchHostSettings(publicBase, authority, issuer, audience, ReadGrants(section, "Roles"));
-    }
-
-    private static ReadOnlyDictionary<string, IReadOnlyCollection<ResourceType>> ReadGrants(IConfigurationSection section, string key)
-    {
-        var grants = new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal);
-        foreach (IConfigurationSection role in section.GetSection(key).GetChildren())
+        // Read once, as the layering rule sees it (a clear at any node never leaves lower children in force), then as strictly
+        // as WriteRoles (RoleGrantSettings); an absent section still grants nothing, as in v1.
+        if (!RoleGrantSettings.TryRead(ConfigurationLayers.Capture(section, "Roles", configuration), "Roles", out Dictionary<string, IReadOnlyCollection<ResourceType>>? grants))
         {
-            var types = new List<ResourceType>();
-            foreach (IConfigurationSection type in role.GetChildren())
-            {
-                types.Add(ResourceType.TryParse(type.Value, out ResourceType? parsedType) ? parsedType : throw Invalid(key));
-            }
-
-            if (types.Count == 0)
-            {
-                throw Invalid(key);
-            }
-
-            grants.Add(role.Key, types.AsReadOnly());
+            throw Invalid("Roles");
         }
 
-        return grants.AsReadOnly();
+        return new SearchHostSettings(
+            publicBase, authority, issuer, audience, (grants ?? new Dictionary<string, IReadOnlyCollection<ResourceType>>(StringComparer.Ordinal)).AsReadOnly());
+    }
+
+    /// <summary>
+    /// Whether the configuration has a read host. As in v1, a present section configures search (Exists: a value, even an
+    /// empty one, or children), so an empty string or array still fails on its missing settings. The one exception is a
+    /// section whose only child is the write-only <c>WriteRoles</c>, which some providers report with an empty parent value:
+    /// that is not a read host.
+    /// </summary>
+    /// <param name="configuration">The configuration.</param>
+    /// <returns><see langword="true"/> when a read setting is present.</returns>
+    public static bool IsReadHost(IConfiguration configuration)
+    {
+        IConfigurationSection section = configuration.GetSection(SectionName);
+        IConfigurationSection[] children = [.. section.GetChildren()];
+        return children.Length == 0
+            ? section.Value is not null
+            : !string.IsNullOrEmpty(section.Value)
+                || children.Any(child => !string.Equals(child.Key, "WriteRoles", StringComparison.OrdinalIgnoreCase));
     }
 
     private static string? ReadPublicBase(string? value)
