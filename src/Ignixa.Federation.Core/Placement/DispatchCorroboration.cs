@@ -194,10 +194,8 @@ internal sealed class DispatchCorroboration
         }
 
         string versioned = expectedPath + HistorySegment;
-        return path.StartsWith(versioned, StringComparison.Ordinal) && IsVersionId(path[versioned.Length..]);
+        return path.StartsWith(versioned, StringComparison.Ordinal) &&         ShardWriteLocation.IsId(path[versioned.Length..]);
     }
-
-    private static bool IsVersionId(string value) => value is not ("." or "..") && ResourceId.TryParse(value, out _);
 
     // Splits "scheme://authority/path" into "scheme://authority" and "/path"; anything else is not absolute.
     private static bool TrySplit(string url, out string origin, out string path)

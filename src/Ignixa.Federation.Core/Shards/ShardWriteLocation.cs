@@ -89,7 +89,9 @@ public static class ShardWriteLocation
         return true;
     }
 
-    private static bool IsId(string value) => value is not ("." or "..") && ResourceId.TryParse(value, out _);
+    // The one rule for a Location id segment: a FHIR id other than "." and "..", which a URL resolves to the parent.
+    // Shared with DispatchCorroboration so the two classifiers cannot drift.
+    internal static bool IsId(string value) => value is not ("." or "..") && ResourceId.TryParse(value, out _);
 
     private static string Origin(string canonicalBase)
     {
