@@ -271,6 +271,16 @@ public sealed class CallerAdmissionLimiterTests
     }
 
     [Fact]
+    public void TheFullTime_IsExact_WhenOnlyTheWaitExceedsInt64_ButTheDeadlineFits()
+    {
+        // Two tokens at 1 a second on a 2^62 Hz clock is a 2^63-unit wait, which no long holds; from long.MinValue the
+        // deadline is exactly 0, so the bucket is evictable then, not never.
+        CallerAdmission.FullAt(long.MinValue, 2, 1, 1L << 62).ShouldBe(0);
+        CallerAdmission.FullAt(long.MinValue, 4, 1, 1L << 62).ShouldBe(long.MaxValue);
+        CallerAdmission.FullAt(long.MinValue, double.MaxValue, 1, 1L << 62).ShouldBe(long.MaxValue);
+    }
+
+    [Fact]
     public void ABucketRefills_AcrossTheZeroTimestamp_FromANegativeMark()
     {
         _clock.SetRaw(-5 * TimeSpan.TicksPerSecond);

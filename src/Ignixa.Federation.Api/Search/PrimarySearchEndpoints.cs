@@ -194,8 +194,8 @@ internal static class PrimarySearchEndpoints
         // it, or the connection (or HTTP/2 stream) is aborted. Kestrel alone cuts off neither a stalled nor a trickling
         // reader. The body reaches the server in slices, so the handler waits for the client's backpressure and the
         // caller's admission permits, released when the response is disposed, are held until the server has accepted the
-        // last slice (only its response and socket buffers can still be in transit). The timer lives until the response
-        // is disposed.
+        // last slice, not until the client has received it; anything buffered beyond that is outside the replica limit.
+        // The timer lives until the response is disposed.
         TimeProvider time = http.RequestServices.GetRequiredService<TimeProvider>();
         TimeSpan limit = search.RequestTimeout;
         http.Response.OnStarting(

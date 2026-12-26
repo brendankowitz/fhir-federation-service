@@ -10,7 +10,7 @@ using Microsoft.Net.Http.Headers;
 namespace Ignixa.Federation.Api.Budgets;
 
 /// <summary>
-/// Admits authorised search, continuation and read requests under per-principal and replica-wide limits (design spec §8,
+/// Admits authorised search, continuation, read and write requests under per-principal and replica-wide limits (design spec §8,
 /// §10.4; security audit M-1). One instance serves the process for its lifetime, so the limits survive capability view
 /// publications.
 /// </summary>
@@ -48,13 +48,13 @@ internal sealed class CallerAdmission
     /// <summary>The most idle entries one admission inspects for eviction.</summary>
     internal const int MaxEvictionInspections = 1;
 
-    private const double TwoToThe63 = 9223372036854775808d;
+    private const double TwoToThe64 = 18446744073709551616d;
 
     // Absorbs floating-point drift, so a caller that waits exactly the advertised Retry-After is admitted.
     private const double Tolerance = 1e-9;
 
     private static readonly Counter<long> Rejections = FederationTelemetry.Meter.CreateCounter<long>(
-        RejectionsName, "{request}", "Search, continuation and read requests refused by the caller admission limits, by reason.");
+        RejectionsName, "{request}", "Search, continuation, read and write requests refused by the caller admission limits, by reason.");
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Principal> _principals = new(StringComparer.Ordinal);
@@ -276,22 +276,22 @@ internal sealed class CallerAdmission
 
     /// <summary>
     /// The timestamp at which a bucket refilled at <paramref name="refilled"/> and <paramref name="missing"/> tokens short
-    /// becomes full, saturating at <see cref="long.MaxValue"/>: a time that does not fit sorts last, never early.
+    /// becomes full, saturating at <see cref="long.MaxValue"/>: a time that does not fit sorts last, never early. Only the
+    /// final timestamp saturates; a wait too long for a long still yields its exact deadline when that deadline fits.
     /// </summary>
     internal static long FullAt(long refilled, double missing, double tokensPerSecond, long frequency)
     {
         double units = Math.Ceiling(missing / tokensPerSecond * frequency);
 
-        // 2^63 exactly: every double below it converts to a long exactly and in range.
-        if (double.IsNaN(units) || units >= TwoToThe63)
+        // From any refilled (at least -2^63), a wait of 2^64 or more ends past long.MaxValue. Below 2^64 every double
+        // converts to an Int128 exactly, and the sum is computed there and then clamped.
+        if (double.IsNaN(units) || units >= TwoToThe64)
         {
             return long.MaxValue;
         }
 
-        long wait = Math.Max(0, (long)units);
-
-        // wait is not negative, so long.MaxValue - wait cannot overflow, whatever the sign of refilled.
-        return refilled > long.MaxValue - wait ? long.MaxValue : refilled + wait;
+        Int128 fullAt = refilled + (Int128)Math.Max(0, units);
+        return fullAt > long.MaxValue ? long.MaxValue : (long)fullAt;
     }
 
     private sealed record IdleEntry(long FullAt, long Sequence, string Key);

@@ -4,8 +4,8 @@ namespace Ignixa.Federation.Api.Search;
 /// Passes a response body to the server in slices of at most <see cref="SliceBytes"/>, each awaited, so a slow reader's
 /// backpressure reaches the handler. Kestrel accepts one large write whole, so without this a response is handed over at
 /// once and its handler (and the caller's admission permits) finishes while the bytes are still waiting for the client.
-/// An awaited write completes when the server accepts it, not when the client reads it, so the last bytes (up to
-/// Kestrel's response buffer plus the socket send buffer) can still be in transit after the handler finishes.
+/// An awaited write completes when the server accepts it, not when the client receives it, so bytes still buffered
+/// beyond the server after the handler finishes are outside the caller's permits.
 /// </summary>
 internal sealed class SlicedResponseStream(Stream inner) : Stream
 {
