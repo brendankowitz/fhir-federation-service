@@ -37,7 +37,7 @@ public sealed partial class FederationOptionsValidator : IValidateOptions<Federa
 
         var failures = new List<string>();
         ValidateVersion(options.Version, failures);
-        if (!ShardRegistry.TryCreate(options.Shards, _profiles, out _, out IReadOnlyList<string> shardErrors))
+        if (!ShardRegistry.TryCreate(options.Shards, _profiles, options.Writes.Enabled, out _, out IReadOnlyList<string> shardErrors))
         {
             failures.AddRange(shardErrors);
         }

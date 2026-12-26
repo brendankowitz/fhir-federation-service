@@ -20,11 +20,15 @@ public sealed class CallerTransmissionTests
 {
     private const string Read = "/shards/k7q2/Patient/dup";
 
-    [Fact]
-    public async Task AStalledReader_LosesItsConnectionAfterOneMoreRequestTimeout_AndItsSlotComesBack()
+    // 60 days is longer than one platform timer wait (about 49.7 days), so the deadline must be rearmed, not refused.
+    [Theory]
+    [InlineData("00:00:30")]
+    [InlineData("60.00:00:00")]
+    public async Task AStalledReader_LosesItsConnectionAfterOneMoreRequestTimeout_AndItsSlotComesBack(string requestTimeout)
     {
-        var clock = new SettableClock(DateTimeOffset.UtcNow);
-        using SearchHost host = Start(LargeResource(32 * 1024 * 1024), clock, requestTimeout: "00:00:30");
+        var clock = new SettableClock(DateTimeOffset.UtcNow) { FreezeTimestamps = true };
+        TimeSpan bound = TimeSpan.Parse(requestTimeout, System.Globalization.CultureInfo.InvariantCulture);
+        using SearchHost host = Start(LargeResource(32 * 1024 * 1024), clock, requestTimeout);
         string caller = host.Token();
 
         using TcpClient stalled = await SendRawAsync(host, caller);
@@ -36,7 +40,7 @@ public sealed class CallerTransmissionTests
         await WaitUntilAsync(async () => (await host.GetAsync(Read, caller)).StatusCode == HttpStatusCode.TooManyRequests);
 
         // Just short of the bound nothing changes; at the bound the connection is aborted and the slot is released.
-        clock.Now = clock.Now.AddSeconds(29);
+        clock.Now = clock.Now.Add(bound - TimeSpan.FromSeconds(1));
         (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
         clock.Now = clock.Now.AddSeconds(1);
         await WaitUntilAsync(async () => (await host.GetAsync(Read, caller)).StatusCode != HttpStatusCode.TooManyRequests);
@@ -64,8 +68,13 @@ public sealed class CallerTransmissionTests
                 break;
             }
 
-            // About 300 KB a second: a couple of seconds for the whole body, far inside the 20-second bound.
-            await Task.Delay(100, TestContext.Current.CancellationToken);
+            // Paced by the bytes actually read, whatever each read returns: 512 KiB a second takes about 4 seconds for the
+            // whole body, far inside the 20-second bound.
+            TimeSpan due = TimeSpan.FromSeconds(received.Length / (512.0 * 1024));
+            if (due > timer.Elapsed)
+            {
+                await Task.Delay(due - timer.Elapsed, TestContext.Current.CancellationToken);
+            }
         }
 
         EndsResponse(received, size).ShouldBeTrue($"{received.Length} bytes after {timer.Elapsed}");

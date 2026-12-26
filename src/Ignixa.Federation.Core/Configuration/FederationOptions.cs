@@ -32,4 +32,7 @@ public sealed class FederationOptions
 
     /// <summary>Gets the continuation-token settings (design spec §7.4).</summary>
     public TokenOptions Tokens { get; } = new();
+
+    /// <summary>Gets the qualified write settings (vNext V1); writes are off unless explicitly enabled.</summary>
+    public WriteOptions Writes { get; } = new();
 }

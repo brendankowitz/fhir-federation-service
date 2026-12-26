@@ -292,7 +292,7 @@ public sealed class RequestBudget : IDisposable
     }
 
     // The longest wait the platform timer accepts, rounded up to whole milliseconds so it never fires before the time is up.
-    private static TimeSpan NextSlice(TimeSpan remaining) =>
+    internal static TimeSpan NextSlice(TimeSpan remaining) =>
         TimeSpan.FromMilliseconds(Math.Clamp(Math.Ceiling(remaining.TotalMilliseconds), 0, MaxTimerMilliseconds));
 
     // Must hold _gate. The request's own reason to stop, in classification order, or null. The exception is thrown by the

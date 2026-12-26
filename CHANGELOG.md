@@ -5,6 +5,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The version is set once, in
 [`Directory.Build.props`](Directory.Build.props); every assembly and the release image report it.
 
+## [Unreleased]
+
+### Added
+
+- **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
+  independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must name a different principal from
+  `Auth`; while writes are disabled both are ignored, so stale write settings cannot affect a read-only host. Enabled,
+  `POST /shards/{alias}/[type]` and `PUT`/`DELETE /shards/{alias}/[type]/[id]` are authenticated, authorized and
+  validated (including a required `Idempotency-Key`), then refused with 503 `transient`: no write is dispatched and no
+  write credential is acquired until the mutation ledger exists. Disabled, every write keeps the v1 405.
+
 ## [1.0.0] - Unreleased
 
 The first release: one read-only FHIR R4 search endpoint in front of several FHIR servers (shards). It keeps each
@@ -79,8 +90,8 @@ has proved it can answer it.
 
 ### Security
 
-- **Behavior change:** caller admission limits are enabled by default. Searches, continuation pages and proxied reads
-  share 1,200 requests/minute, burst 100 and four concurrent requests per principal per replica. Each replica admits 16
+- **Behavior change:** caller admission limits are enabled by default. Searches, continuation pages, proxied reads and, when
+  writes are enabled, qualified writes (`POST`, `PUT`, `DELETE`) share 1,200 requests/minute, burst 100 and four concurrent requests per principal per replica. Each replica admits 16
   concurrent requests overall. Previously successful unpaced workloads may receive 429 or 503. Honor `Retry-After`,
   otherwise use bounded backoff with jitter, and retry the same `next` URL. A refusal does not consume the continuation
   or extend its lifetime. Clients sharing a service principal share its budget. Review and tune
@@ -90,7 +101,9 @@ has proved it can answer it.
   `federation.caller.rejections` reports refusals by reason. A replica tracks at most 10,000 principals; a new principal beyond that
   gets 503 `transient` (reason `principal_capacity`). A proxied read needs only the admission key, so it now gets 403 for a
   token with a repeated or blank `oid`, or with no `oid` and a blank `sub`; client-identifier claims and a `sub` beside a
-  valid `oid` are not checked for a read. Search keeps its v1 claim requirements. A response that holds a caller's permits must be taken within one more
+  valid `oid` are not checked for a read. Search keeps its v1 claim requirements. A write is admitted after authentication and its write grant and before its
+  body is read, keyed as a read is; a refused write's body is not read. One request is still not one unit of work for
+  future bundles or import. A response that holds a caller's permits must be taken within one more
   `Federation:Timeouts:Request` period after it starts, or the connection (or HTTP/2 stream) is aborted: very slow
   downloads are now cut off. This mitigates, but does not eliminate, M-1.
 

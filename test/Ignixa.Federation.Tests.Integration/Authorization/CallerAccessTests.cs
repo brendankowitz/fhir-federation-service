@@ -326,6 +326,52 @@ public sealed class CallerAccessTests
         access.CanRead(Encounter).ShouldBeFalse();
     }
 
+    [Fact]
+    public void AWriteRole_GrantsWritesOfExactlyItsTypes_AndNeverAnyRead()
+    {
+        CallerAccess access = CallerAccess.EvaluateWrite(
+            Succeeded(Scheme, Identity(Role("Writer"))), Scheme, Grants(Map("Writer", Patient), Map("Other", Encounter)));
+
+        access.FailureStatusCode.ShouldBeNull();
+        access.CanWrite(Patient).ShouldBeTrue();
+        access.CanWrite(Observation).ShouldBeFalse();
+        access.CanWrite(Encounter).ShouldBeFalse();
+        AllTypes.ShouldAllBe(type => !access.CanRead(type));
+    }
+
+    [Fact]
+    public void AReadEvaluation_NeverGrantsAWrite()
+    {
+        CallerAccess access = CallerAccess.Evaluate(
+            Succeeded(Scheme, Identity(Role("Reader"))), Scheme, Grants(Map("Reader", Patient, Observation)));
+
+        access.CanRead(Patient).ShouldBeTrue();
+        AllTypes.ShouldAllBe(type => !access.CanWrite(type));
+    }
+
+    [Fact]
+    public void AReadRole_GrantsNoWrite()
+    {
+        CallerAccess access = CallerAccess.EvaluateWrite(
+            Succeeded(Scheme, Identity(Role("Reader"))), Scheme, Grants(Map("Writer", Patient)));
+
+        AssertDenied(access, 403);
+        AllTypes.ShouldAllBe(type => !access.CanWrite(type));
+    }
+
+    [Fact]
+    public void AWriteEvaluation_RefusesAsTheReadEvaluationDoes()
+    {
+        var writers = Grants(Map("Writer", Patient));
+
+        AssertDenied(CallerAccess.EvaluateWrite(null, Scheme, writers), 401);
+        AssertDenied(CallerAccess.EvaluateWrite(Succeeded("Other", Identity(Role("Writer"))), Scheme, writers), 401);
+        AssertDenied(CallerAccess.EvaluateWrite(
+            Succeeded(Scheme, Identity(Role("Writer"), new Claim("scp", "system/Patient.write"))), Scheme, writers), 403);
+        AssertDenied(CallerAccess.EvaluateWrite(
+            Succeeded(Scheme, new ClaimsPrincipal([Identity(Role("Writer")), Identity(Role("Writer"))])), Scheme, writers), 401);
+    }
+
     private static void AssertDenied(CallerAccess access, int expectedStatusCode)
     {
         access.FailureStatusCode.ShouldBe(expectedStatusCode);

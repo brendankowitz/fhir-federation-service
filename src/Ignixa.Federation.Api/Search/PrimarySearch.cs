@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Net;
 using System.Security.Claims;
 using System.Text;
@@ -8,6 +9,7 @@ using Ignixa.Federation.Api.Authorization;
 using Ignixa.Federation.Api.Budgets;
 using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Reads;
+using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Api.Responses;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Execution;
@@ -139,12 +141,17 @@ internal sealed class PrimarySearch
     /// <summary>Gets the proxied read, built from the same enablement snapshot the search links and capability statement follow.</summary>
     public ProxiedReads Reads { get; }
 
+    /// <summary>Gets the owner-qualified write admission, mapped only when writes are enabled; it never dispatches (vNext A1).</summary>
+    public QualifiedWrites Writes { get; }
+
     /// <summary>Gets whether this search can execute admitted paged <c>_revinclude</c> requests.</summary>
     internal bool ExecutesReverseIncludes => _revIncludes is not null;
 
     private PrimarySearch(
         SearchHostSettings settings,
         SearchCapabilities capabilities,
+        ShardRegistry configured,
+        WriteSettings writes,
         FederationOptions options,
         IShardClientFactory clients,
         FrozenDictionary<ShardId, CountDialect>? countDialects,
@@ -171,6 +178,7 @@ internal sealed class PrimarySearch
             options.ProxyReads ? readBinding : null,
             readableTypes is null ? searchable : searchable.Where(readableTypes.Contains),
             admission);
+        Writes = new QualifiedWrites(writes, configured, admission, settings.Issuer);
         _limits = options.Limits;
         _timeouts = options.Timeouts;
         _planner = new SearchPlanner(capabilities, options.ChainResolution, options.Limits);
@@ -238,8 +246,9 @@ internal sealed class PrimarySearch
                 "The Federation options are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, ConfiguredPaths(services, validation.Failures)));
         }
 
-        // The view was certified against one registry; the configured shards must describe exactly that registry.
-        if (!ShardRegistry.TryCreate(options.Shards, profiles, out ShardRegistry? configured, out IReadOnlyList<string> errors))
+        // The view was certified against one registry; the configured shards must describe exactly that registry. Write
+        // credentials are read only when writes are enabled, and never change the version.
+        if (!ShardRegistry.TryCreate(options.Shards, profiles, options.Writes.Enabled, out ShardRegistry? configured, out IReadOnlyList<string> errors))
         {
             throw new InvalidOperationException(
                 "The Federation shards are invalid:" + Environment.NewLine + string.Join(Environment.NewLine, ConfiguredPaths(services, errors)));
@@ -250,9 +259,31 @@ internal sealed class PrimarySearch
             throw new InvalidOperationException("Federation:Shards does not describe the registry the registered SearchCapabilities view was certified against.");
         }
 
+        // The version leaves Auth out, so a view with the configured topology can still read as a shard's write identity.
+        // Every installation (the seed at startup, a manual publication, a proof-backed admission) is built here, so this is
+        // the authoritative check of each write credential against the read credential the view will use. Equal versions
+        // mean the same shards in the same order, so the view's shard at each position is the configured one.
+        if (options.Writes.Enabled)
+        {
+            var conflicts = new List<string>();
+            for (int position = 0; position < options.Shards.Count; position++)
+            {
+                conflicts.AddRange(ShardRegistry.ValidateWriteAuth(
+                    options.Shards[position], position.ToString(CultureInfo.InvariantCulture), capabilities.Registry.Shards[position].Auth));
+            }
+
+            if (conflicts.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "The view reads as a shard's write identity:" + Environment.NewLine + string.Join(Environment.NewLine, ConfiguredPaths(services, conflicts)));
+            }
+        }
+
         return new PrimarySearch(
             settings,
             capabilities,
+            configured,
+            services.GetService<FederationPolicy>()?.Writes ?? WriteSettings.Disabled,
             options,
             clients,
             CaptureCountDialects(capabilities.Registry, services.GetService<IReadOnlyDictionary<ShardId, CountDialect>>()),
