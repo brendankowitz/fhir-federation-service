@@ -16,6 +16,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// migration protocol exists (closure, fence, drain, verified index migration, reactivation); there are never two
 /// active lock namespaces. Wrapping keys and replay encryption keys may rotate independently.
 /// </para>
+/// <para>
+/// <see cref="HmacPlacementKeyProtector"/> is the only supported implementer. Key custody supplies the identity-key
+/// bytes to it; custody does not implement this interface. Implementations outside Core are not supported, because
+/// frames are intentionally opaque (their bytes and kind are not public), which keeps the domain tags and the frame
+/// encoding in one place.
+/// </para>
 /// <para>Implementations are thread-safe.</para>
 /// </remarks>
 public interface IPlacementKeyProtector
@@ -26,10 +32,10 @@ public interface IPlacementKeyProtector
     /// <summary>Computes the lock identifier for a canonical framed identity.</summary>
     /// <param name="lockClass">The lock class, which is also bound into the digest.</param>
     /// <param name="frame">
-    /// The frame the class locks: <c>PlacementIdentityFrames.Ledger</c> for <see cref="PlacementLockClass.Ledger"/>,
-    /// <c>PlacementIdentityFrames.Placement</c> for <see cref="PlacementLockClass.Placement"/>,
-    /// <c>PlacementIdentityFrames.Exact</c> for <see cref="PlacementLockClass.Identity"/>, and
-    /// <c>PlacementIdentityFrames.Chain</c> for <see cref="PlacementLockClass.EvidenceHead"/>.
+    /// The frame the class locks: <c>PlacementFrame.Ledger</c> for <see cref="PlacementLockClass.Ledger"/>,
+    /// <c>PlacementFrame.Placement</c> for <see cref="PlacementLockClass.Placement"/>,
+    /// <c>PlacementFrame.Exact</c> for <see cref="PlacementLockClass.Identity"/>, and
+    /// <c>PlacementFrame.Chain</c> for <see cref="PlacementLockClass.EvidenceHead"/>.
     /// </param>
     /// <returns>The keyed lock identifier.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="frame"/> is <see langword="null"/>.</exception>
@@ -39,7 +45,7 @@ public interface IPlacementKeyProtector
 
     /// <summary>Computes the evidence record key that names one chain.</summary>
     /// <param name="chainFrame">
-    /// The chain frame, built by <c>PlacementIdentityFrames.Chain</c>: the stream, the chain kind (assignment, identity
+    /// The chain frame, built by <c>PlacementFrame.Chain</c>: the stream, the chain kind (assignment, identity
     /// or ledger) and the chain subject's frame, in that order. The <see cref="PlacementLockClass.EvidenceHead"/> lock is
     /// <see cref="ProtectLock"/> over the same frame. It identifies the chain only, so it excludes activation, attempt,
     /// sequence and transition; every record in the chain shares the key across attempts and activations.
@@ -57,7 +63,7 @@ public interface IPlacementKeyProtector
 
     /// <summary>Computes the persisted ledger lookup L for a canonical framed ledger identity.</summary>
     /// <param name="ledgerFrame">
-    /// The ledger frame, built by <c>PlacementIdentityFrames.Ledger</c>: federation, stable caller, interaction kind
+    /// The ledger frame, built by <c>PlacementFrame.Ledger</c>: federation, stable caller, interaction kind
     /// and the idempotency token from <see cref="ProtectIdempotencyKey"/>, never the raw header.
     /// </param>
     /// <returns>64 lowercase hex characters, stored as <see cref="AdmissionBinding.LedgerKey"/>.</returns>

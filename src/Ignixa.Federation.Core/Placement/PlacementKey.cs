@@ -15,7 +15,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// <c>uint32</c> byte count followed by strict UTF-8. <see cref="Value"/> is those bytes as lowercase hex.
 /// </para>
 /// <para>
-/// The bytes, wrapped by <c>PlacementIdentityFrames.Placement</c>, are the canonical framed identity given to
+/// The bytes, wrapped by <c>PlacementFrame.Placement</c>, are the canonical framed identity given to
 /// <see cref="IPlacementKeyProtector.ProtectLock"/> for the <see cref="PlacementLockClass.Placement"/> class. They are
 /// reversible and guessable, so a store indexes a placement only by the keyed
 /// <see cref="PlacementLockKey.Keyed"/> and never persists <see cref="Value"/> as an index or in evidence; recovery

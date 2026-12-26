@@ -33,7 +33,7 @@ public sealed class IdentityRedactionTests
         [typeof(QualifiedIdentity)] = Identity,
         [typeof(PlacementKey)] = Key,
         [typeof(ReservationOwner)] = Owner,
-        [typeof(PlacementFrame)] = PlacementIdentityFrames.Exact(Identity),
+        [typeof(PlacementFrame)] = PlacementFrame.Exact(Identity),
         [typeof(CreatePlacement)] = new CreatePlacement(Patient, Id, Key, RequestedShard: null),
         [typeof(ReplacePlacement)] = new ReplacePlacement(Identity, Key),
         [typeof(DeletePlacement)] = new DeletePlacement(Identity),

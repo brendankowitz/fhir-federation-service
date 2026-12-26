@@ -18,11 +18,11 @@ public sealed class PlacementKeyProtectorTests
     private static readonly QualifiedIdentity Identity = new(ShardAlias.Parse("a1"), ResourceType.Parse("Patient"), ResourceId.Parse("abc"));
     private static readonly PlacementKey ResourceKey = PlacementKey.CreateResource(PlacementScope.Parse("east"), Identity.Type, Identity.Id);
 
-    // One frame of each kind, with its bytes derived independently of PlacementIdentityFrames for the HMAC oracle.
-    private static readonly PlacementFrame LedgerFrame = PlacementIdentityFrames.Ledger("f", "c", "create", Token);
-    private static readonly PlacementFrame PlacementKeyFrame = PlacementIdentityFrames.Placement(ResourceKey);
-    private static readonly PlacementFrame ExactFrame = PlacementIdentityFrames.Exact(Identity);
-    private static readonly PlacementFrame ChainFrame = PlacementIdentityFrames.Chain(EvidenceChainKind.Identity, ExactFrame);
+    // One frame of each kind, with its bytes derived independently of PlacementFrame for the HMAC oracle.
+    private static readonly PlacementFrame LedgerFrame = PlacementFrame.Ledger("f", "c", "create", Token);
+    private static readonly PlacementFrame PlacementKeyFrame = PlacementFrame.Placement(ResourceKey);
+    private static readonly PlacementFrame ExactFrame = PlacementFrame.Exact(Identity);
+    private static readonly PlacementFrame ChainFrame = PlacementFrame.Chain(EvidenceChainKind.Identity, ExactFrame);
 
     private static readonly byte[] LedgerBytes = Framed("f"u8.ToArray(), "c"u8.ToArray(), "create"u8.ToArray(), Encoding.ASCII.GetBytes(Token));
     private static readonly byte[] PlacementBytes = Convert.FromHexString(ResourceKey.Value);
@@ -65,7 +65,7 @@ public sealed class PlacementKeyProtectorTests
         byte[] header = "order-2026-12-26/patient-42"u8.ToArray();
 
         string token = protector.ProtectIdempotencyKey(header);
-        PlacementFrame ledger = PlacementIdentityFrames.Ledger("f", "c", "create", token);
+        PlacementFrame ledger = PlacementFrame.Ledger("f", "c", "create", token);
 
         token.ShouldNotBe(protector.ProtectFingerprint(header));
         token.ShouldNotBe(protector.ProtectLedgerLookup(ledger));
@@ -106,8 +106,8 @@ public sealed class PlacementKeyProtectorTests
         // The public builders cannot put one byte string under both a lock and the record key, so the internal
         // constructor does: only the purpose domain and class byte can separate these identifiers.
         var protector = new HmacPlacementKeyProtector(Key, KeyId);
-        var exact = new PlacementFrame(PlacementFrameKind.ExactIdentity, ExactBytes.ToArray());
-        var chain = new PlacementFrame(PlacementFrameKind.Chain, ExactBytes.ToArray());
+        var exact = RawPlacementFrame.Create(PlacementFrameKind.ExactIdentity, ExactBytes.ToArray());
+        var chain = RawPlacementFrame.Create(PlacementFrameKind.Chain, ExactBytes.ToArray());
         string[] keys =
         [
             protector.ProtectLock(PlacementLockClass.Identity, exact).Keyed,
@@ -123,7 +123,7 @@ public sealed class PlacementKeyProtectorTests
     {
         var protector = new HmacPlacementKeyProtector(Key, KeyId);
         string[] keys = Enum.GetValues<PlacementLockClass>()
-            .Select(lockClass => protector.ProtectLock(lockClass, new PlacementFrame(FrameFor(lockClass).Frame.Kind, ExactBytes.ToArray())).Keyed)
+            .Select(lockClass => protector.ProtectLock(lockClass, RawPlacementFrame.Create(FrameFor(lockClass).Frame.Kind, ExactBytes.ToArray())).Keyed)
             .ToArray();
 
         keys.Length.ShouldBe(4);
@@ -172,9 +172,9 @@ public sealed class PlacementKeyProtectorTests
         byte[] otherKey = Key.ToArray();
         otherKey[^1] ^= 1;
         var other = new HmacPlacementKeyProtector(otherKey, KeyId);
-        PlacementFrame otherIdentity = PlacementIdentityFrames.Chain(
+        PlacementFrame otherIdentity = PlacementFrame.Chain(
             EvidenceChainKind.Identity,
-            PlacementIdentityFrames.Exact(new QualifiedIdentity(Identity.ShardAlias, Identity.Type, ResourceId.Parse("abd"))));
+            PlacementFrame.Exact(new QualifiedIdentity(Identity.ShardAlias, Identity.Type, ResourceId.Parse("abd"))));
 
         other.ProtectLock(PlacementLockClass.Placement, PlacementKeyFrame).Keyed.ShouldNotBe(protector.ProtectLock(PlacementLockClass.Placement, PlacementKeyFrame).Keyed);
         other.ProtectRecordKey(ChainFrame).ShouldNotBe(protector.ProtectRecordKey(ChainFrame));

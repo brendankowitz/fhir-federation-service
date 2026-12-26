@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reflection;
 using System.Text.Json;
 using Ignixa.Federation.Core.Evidence;
@@ -12,7 +13,7 @@ namespace Ignixa.Federation.Core.UnitTests.Placement;
 /// The canonical framed identities fed to <see cref="IPlacementKeyProtector"/>. The byte layouts are a persisted
 /// contract: every field is a big-endian uint32 byte count followed by the field bytes, in the documented order.
 /// </summary>
-public sealed class PlacementIdentityFramesTests
+public sealed class PlacementFrameTests
 {
     private const string KeyId = "federation-identity.1";
 
@@ -53,7 +54,7 @@ public sealed class PlacementIdentityFramesTests
     [Fact]
     public void Ledger_FramesFederationCallerInteractionKindAndTokenInThatOrder()
     {
-        PlacementFrame frame = PlacementIdentityFrames.Ledger("f", "c", "create", Token);
+        PlacementFrame frame = PlacementFrame.Ledger("f", "c", "create", Token);
 
         frame.Kind.ShouldBe(PlacementFrameKind.Ledger);
         Hex(frame).ShouldBe(LedgerFrameHex);
@@ -62,7 +63,7 @@ public sealed class PlacementIdentityFramesTests
     [Fact]
     public void Exact_FramesShardAliasTypeAndIdInThatOrder()
     {
-        PlacementFrame frame = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
+        PlacementFrame frame = PlacementFrame.Exact(Identity("a1", "Patient", "abc"));
 
         frame.Kind.ShouldBe(PlacementFrameKind.ExactIdentity);
         frame.Bytes.Length.ShouldBe(24);
@@ -72,7 +73,7 @@ public sealed class PlacementIdentityFramesTests
     [Fact]
     public void Placement_WrapsThePlacementKeyCanonicalBytes()
     {
-        PlacementFrame frame = PlacementIdentityFrames.Placement(PartitionKey);
+        PlacementFrame frame = PlacementFrame.Placement(PartitionKey);
 
         frame.Kind.ShouldBe(PlacementFrameKind.PlacementKey);
         Hex(frame).ShouldBe(PartitionKeyHex);
@@ -81,9 +82,9 @@ public sealed class PlacementIdentityFramesTests
     [Fact]
     public void Chain_FramesStreamChainKindAndSubjectFrameInThatOrder()
     {
-        PlacementFrame ledger = PlacementIdentityFrames.Chain(EvidenceChainKind.Ledger, PlacementIdentityFrames.Ledger("f", "c", "create", Token));
-        PlacementFrame assignment = PlacementIdentityFrames.Chain(EvidenceChainKind.Assignment, PlacementIdentityFrames.Placement(PartitionKey));
-        PlacementFrame identity = PlacementIdentityFrames.Chain(EvidenceChainKind.Identity, PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc")));
+        PlacementFrame ledger = PlacementFrame.Chain(EvidenceChainKind.Ledger, PlacementFrame.Ledger("f", "c", "create", Token));
+        PlacementFrame assignment = PlacementFrame.Chain(EvidenceChainKind.Assignment, PlacementFrame.Placement(PartitionKey));
+        PlacementFrame identity = PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(Identity("a1", "Patient", "abc")));
 
         new[] { ledger, assignment, identity }.ShouldAllBe(frame => frame.Kind == PlacementFrameKind.Chain);
         Hex(ledger).ShouldBe(
@@ -97,8 +98,8 @@ public sealed class PlacementIdentityFramesTests
     [Fact]
     public void Exact_IdsThatDifferOnlyInCase_GiveDifferentFrames()
     {
-        PlacementFrame lower = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
-        PlacementFrame upper = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "ABC"));
+        PlacementFrame lower = PlacementFrame.Exact(Identity("a1", "Patient", "abc"));
+        PlacementFrame upper = PlacementFrame.Exact(Identity("a1", "Patient", "ABC"));
 
         upper.ShouldNotBe(lower);
         Hex(upper).ShouldNotBe(Hex(lower));
@@ -108,8 +109,8 @@ public sealed class PlacementIdentityFramesTests
     public void Exact_MovingACharacterAcrossAFieldBoundary_GivesADifferentFrame()
     {
         // Both identities concatenate to "a1Patientabc"; only the field boundary differs.
-        PlacementFrame patient = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
-        PlacementFrame patien = PlacementIdentityFrames.Exact(Identity("a1", "Patien", "tabc"));
+        PlacementFrame patient = PlacementFrame.Exact(Identity("a1", "Patient", "abc"));
+        PlacementFrame patien = PlacementFrame.Exact(Identity("a1", "Patien", "tabc"));
 
         patien.ShouldNotBe(patient);
         Hex(patien).ShouldNotBe(Hex(patient));
@@ -120,8 +121,8 @@ public sealed class PlacementIdentityFramesTests
     {
         // ShardAlias accepts one spelling only and never normalizes, so separately parsed instances of it are the only
         // way two aliases can be the same, and every other spelling is refused before it can reach a frame.
-        PlacementFrame first = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
-        PlacementFrame second = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
+        PlacementFrame first = PlacementFrame.Exact(Identity("a1", "Patient", "abc"));
+        PlacementFrame second = PlacementFrame.Exact(Identity("a1", "Patient", "abc"));
 
         second.ShouldBe(first);
         second.GetHashCode().ShouldBe(first.GetHashCode());
@@ -135,47 +136,47 @@ public sealed class PlacementIdentityFramesTests
     [Fact]
     public void Chain_RequiresTheSubjectKindTheChainKindFixes()
     {
-        PlacementFrame ledger = PlacementIdentityFrames.Ledger("f", "c", "create", Token);
-        PlacementFrame placement = PlacementIdentityFrames.Placement(PartitionKey);
-        PlacementFrame exact = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
-        PlacementFrame chain = PlacementIdentityFrames.Chain(EvidenceChainKind.Identity, exact);
+        PlacementFrame ledger = PlacementFrame.Ledger("f", "c", "create", Token);
+        PlacementFrame placement = PlacementFrame.Placement(PartitionKey);
+        PlacementFrame exact = PlacementFrame.Exact(Identity("a1", "Patient", "abc"));
+        PlacementFrame chain = PlacementFrame.Chain(EvidenceChainKind.Identity, exact);
 
         foreach (PlacementFrame wrong in new[] { ledger, exact, chain })
         {
-            Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Chain(EvidenceChainKind.Assignment, wrong)).ParamName.ShouldBe("subject");
+            Should.Throw<ArgumentException>(() => PlacementFrame.Chain(EvidenceChainKind.Assignment, wrong)).ParamName.ShouldBe("subject");
         }
 
         foreach (PlacementFrame wrong in new[] { ledger, placement, chain })
         {
-            Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Chain(EvidenceChainKind.Identity, wrong)).ParamName.ShouldBe("subject");
+            Should.Throw<ArgumentException>(() => PlacementFrame.Chain(EvidenceChainKind.Identity, wrong)).ParamName.ShouldBe("subject");
         }
 
         foreach (PlacementFrame wrong in new[] { placement, exact, chain })
         {
-            Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Chain(EvidenceChainKind.Ledger, wrong)).ParamName.ShouldBe("subject");
+            Should.Throw<ArgumentException>(() => PlacementFrame.Chain(EvidenceChainKind.Ledger, wrong)).ParamName.ShouldBe("subject");
         }
     }
 
     [Fact]
     public void Chain_RefusesANullSubjectOrUndefinedKind()
     {
-        Should.Throw<ArgumentNullException>(() => PlacementIdentityFrames.Chain(EvidenceChainKind.Ledger, null!));
+        Should.Throw<ArgumentNullException>(() => PlacementFrame.Chain(EvidenceChainKind.Ledger, null!));
         Should.Throw<ArgumentOutOfRangeException>(
-            () => PlacementIdentityFrames.Chain((EvidenceChainKind)0, PlacementIdentityFrames.Ledger("f", "c", "create", Token)));
+            () => PlacementFrame.Chain((EvidenceChainKind)0, PlacementFrame.Ledger("f", "c", "create", Token)));
     }
 
     [Fact]
     public void Placement_AndExact_RefuseNull()
     {
-        Should.Throw<ArgumentNullException>(() => PlacementIdentityFrames.Placement(null!));
-        Should.Throw<ArgumentNullException>(() => PlacementIdentityFrames.Exact(null!));
+        Should.Throw<ArgumentNullException>(() => PlacementFrame.Placement(null!));
+        Should.Throw<ArgumentNullException>(() => PlacementFrame.Exact(null!));
     }
 
     [Fact]
     public void RecordKeyAndEvidenceHeadLock_AreKnownAnswersOverTheSameChainFrame()
     {
         var protector = new HmacPlacementKeyProtector(Key, KeyId);
-        PlacementFrame chain = PlacementIdentityFrames.Chain(EvidenceChainKind.Ledger, PlacementIdentityFrames.Ledger("f", "c", "create", Token));
+        PlacementFrame chain = PlacementFrame.Chain(EvidenceChainKind.Ledger, PlacementFrame.Ledger("f", "c", "create", Token));
 
         protector.ProtectRecordKey(chain).ShouldBe(RecordKeyVector);
         protector.ProtectLock(PlacementLockClass.EvidenceHead, chain).Keyed.ShouldBe(EvidenceHeadVector);
@@ -190,7 +191,7 @@ public sealed class PlacementIdentityFramesTests
         // Admission sees the raw header once and writes only the token into the replay facts.
         var admission = new HmacPlacementKeyProtector(Key, KeyId);
         var facts = new LedgerReplayFacts("caller", "create", admission.ProtectIdempotencyKey(rawHeader));
-        PlacementFrame admitted = PlacementIdentityFrames.Ledger(configuredFederation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken);
+        PlacementFrame admitted = PlacementFrame.Ledger(configuredFederation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken);
         string lookup = admission.ProtectLedgerLookup(admitted);
         PlacementLockKey applock = admission.ProtectLock(PlacementLockClass.Ledger, admitted);
         string persisted = JsonSerializer.Serialize(facts);
@@ -199,7 +200,7 @@ public sealed class PlacementIdentityFramesTests
         persisted.ShouldNotContain("order-2026-12-26/patient-42");
         LedgerReplayFacts restored = JsonSerializer.Deserialize<LedgerReplayFacts>(persisted)!;
         var recovery = new HmacPlacementKeyProtector(Key.ToArray(), KeyId);
-        PlacementFrame recovered = PlacementIdentityFrames.Ledger(configuredFederation, restored.StableCaller, restored.InteractionKind, restored.IdempotencyToken);
+        PlacementFrame recovered = PlacementFrame.Ledger(configuredFederation, restored.StableCaller, restored.InteractionKind, restored.IdempotencyToken);
 
         recovered.ShouldBe(admitted);
         recovery.ProtectLedgerLookup(recovered).ShouldBe(lookup);
@@ -210,47 +211,102 @@ public sealed class PlacementIdentityFramesTests
     [Fact]
     public void Ledger_RefusesARawHeaderOrEmptyFieldsInPlaceOfTheToken()
     {
-        Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Ledger("f", "c", "create", "order-2026-12-26/patient-42"));
-        Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Ledger("f", "c", "create", Token.ToUpperInvariant()));
-        Should.Throw<ArgumentNullException>(() => PlacementIdentityFrames.Ledger("f", "c", "create", null!));
-        Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Ledger("", "c", "create", Token));
-        Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Ledger("f", "", "create", Token));
-        Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Ledger("f", "c", "", Token));
-        Should.Throw<ArgumentException>(() => PlacementIdentityFrames.Ledger("f", "\ud800", "create", Token));
+        Should.Throw<ArgumentException>(() => PlacementFrame.Ledger("f", "c", "create", "order-2026-12-26/patient-42"));
+        Should.Throw<ArgumentException>(() => PlacementFrame.Ledger("f", "c", "create", Token.ToUpperInvariant()));
+        Should.Throw<ArgumentNullException>(() => PlacementFrame.Ledger("f", "c", "create", null!));
+        Should.Throw<ArgumentException>(() => PlacementFrame.Ledger("", "c", "create", Token));
+        Should.Throw<ArgumentException>(() => PlacementFrame.Ledger("f", "", "create", Token));
+        Should.Throw<ArgumentException>(() => PlacementFrame.Ledger("f", "c", "", Token));
+        Should.Throw<ArgumentException>(() => PlacementFrame.Ledger("f", "\ud800", "create", Token));
     }
 
     [Fact]
-    public void Frame_ExposesOnlyEqualityAndARedactedToString()
+    public void Frame_PublicSurfaceIsTheFourBuildersEqualityAndARedactedToString()
     {
         const BindingFlags Public = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
-        PlacementFrame frame = PlacementIdentityFrames.Exact(Identity("a1", "Patient", "abc"));
+        PlacementFrame frame = PlacementFrame.Exact(Identity("a1", "Patient", "abc"));
 
-        typeof(PlacementFrame).GetConstructors(Public).ShouldBeEmpty();
         typeof(PlacementFrame).GetProperties(Public).ShouldBeEmpty();
         typeof(PlacementFrame).GetFields(Public).ShouldBeEmpty();
+        typeof(PlacementFrame).GetEvents(Public).ShouldBeEmpty();
+        typeof(PlacementFrame).GetNestedTypes(Public).ShouldBeEmpty();
         typeof(PlacementFrame).GetMethods(Public).Where(method => method.IsSpecialName).ShouldBeEmpty();
         typeof(PlacementFrame).GetMembers(Public)
             .Select(member => member is MethodInfo method
-                ? method.Name + "(" + string.Join(",", method.GetParameters().Select(parameter => parameter.ParameterType.Name)) + ")"
+                ? (method.IsStatic ? "static " : string.Empty) + method.ReturnType.Name + " " + method.Name
+                    + "(" + string.Join(",", method.GetParameters().Select(parameter => parameter.ParameterType.Name)) + ")"
                 : member.MemberType + " " + member.Name)
             .Order(StringComparer.Ordinal)
-            .ShouldBe(["Equals(Object)", "Equals(PlacementFrame)", "GetHashCode()", "ToString()"]);
+            .ShouldBe(
+            [
+                "Boolean Equals(Object)",
+                "Boolean Equals(PlacementFrame)",
+                "Int32 GetHashCode()",
+                "String ToString()",
+                "static PlacementFrame Chain(EvidenceChainKind,PlacementFrame)",
+                "static PlacementFrame Exact(QualifiedIdentity)",
+                "static PlacementFrame Ledger(String,String,String,String)",
+                "static PlacementFrame Placement(PlacementKey)",
+            ]);
         frame.ToString().ShouldBe("PlacementFrame { Kind = ExactIdentity }");
-        frame.ShouldNotBe(PlacementIdentityFrames.Chain(EvidenceChainKind.Identity, frame));
+        frame.ShouldNotBe(PlacementFrame.Chain(EvidenceChainKind.Identity, frame));
         frame.Equals(null).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Frame_NoPublicMemberExposesTheBytesOrTheKind()
+    {
+        Type[] forbidden =
+        [
+            typeof(byte[]),
+            typeof(ReadOnlySpan<byte>),
+            typeof(Span<byte>),
+            typeof(ReadOnlyMemory<byte>),
+            typeof(Memory<byte>),
+            typeof(ImmutableArray<byte>),
+            typeof(IEnumerable<byte>),
+            typeof(PlacementFrameKind),
+        ];
+
+        foreach (MemberInfo member in typeof(PlacementFrame).GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static))
+        {
+            Type[] exposed = member switch
+            {
+                PropertyInfo property => [property.PropertyType],
+                FieldInfo field => [field.FieldType],
+                MethodBase method => [.. method.GetParameters().Select(parameter => parameter.ParameterType), .. method is MethodInfo info ? [info.ReturnType] : Type.EmptyTypes],
+                _ => [],
+            };
+
+            exposed.Where(forbidden.Contains).ShouldBeEmpty($"{member.MemberType} {member.Name} exposes the frame bytes or kind.");
+        }
+    }
+
+    [Fact]
+    public void Frame_HasNoPublicOrProtectedConstructor_SoOnlyTheBuildersCanMakeOne()
+    {
+        ConstructorInfo[] constructors = typeof(PlacementFrame)
+            .GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
+
+        constructors.Where(constructor => constructor.IsPublic || constructor.IsFamily || constructor.IsFamilyOrAssembly || constructor.IsAssembly)
+            .ShouldBeEmpty();
+        constructors.ShouldAllBe(constructor => constructor.IsPrivate);
+        typeof(PlacementFrame).IsSealed.ShouldBeTrue();
     }
 
     [Fact]
     public void Frame_TheSameBytesUnderDifferentKinds_AreNotEqual()
     {
+        // The builders cannot give the same bytes two kinds, so this uses the private constructor to prove that equality
+        // compares the kind as well as the bytes.
         byte[] bytes = Convert.FromHexString(ExactFrameHex);
-        var ledger = new PlacementFrame(PlacementFrameKind.Ledger, bytes);
-        var chain = new PlacementFrame(PlacementFrameKind.Chain, bytes.ToArray());
+        PlacementFrame ledger = RawPlacementFrame.Create(PlacementFrameKind.Ledger, bytes);
+        PlacementFrame chain = RawPlacementFrame.Create(PlacementFrameKind.Chain, bytes.ToArray());
 
         ledger.Equals(chain).ShouldBeFalse();
         chain.Equals(ledger).ShouldBeFalse();
         ledger.Equals((object)chain).ShouldBeFalse();
-        ledger.ShouldBe(new PlacementFrame(PlacementFrameKind.Ledger, bytes.ToArray()));
+        ledger.ShouldBe(RawPlacementFrame.Create(PlacementFrameKind.Ledger, bytes.ToArray()));
     }
 
     private static QualifiedIdentity Identity(string alias, string type, string id) =>
