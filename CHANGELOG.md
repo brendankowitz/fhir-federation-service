@@ -87,6 +87,12 @@ has proved it can answer it.
   reads the registry directly, by digest, within size limits, and verifies each manifest and blob against its digest.
   It also requires the SPDX 2.3 document fields. A pull request's dry run must show that the check accepts the real
   build and refuses altered copies of it (#70).
+- **Metrics and alerts.** Instruments for shard calls, latency and breaker state, requests by route, status and issue
+  code, budgets, paging and readiness (healthy, degraded or unhealthy per check), with labels from closed sets only.
+  OTLP export of metrics only, off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; an unreachable collector never delays
+  startup, readiness or a request. Prometheus alert rules with `promtool` unit tests in CI, and a runbook in
+  [Observability](docs/site/observability.md). New packages: `OpenTelemetry.Extensions.Hosting` 1.22.0 and
+  `OpenTelemetry.Exporter.OpenTelemetryProtocol` 1.22.0.
 
 ### Security
 

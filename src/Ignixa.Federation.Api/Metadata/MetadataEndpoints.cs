@@ -1,3 +1,4 @@
+using Ignixa.Federation.Api.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -20,7 +21,8 @@ internal static partial class MetadataEndpoints
     {
         if (app.Services.GetService<SearchHostSettings>() is null)
         {
-            app.MapGet("/metadata", () => SearchOutcome.Unavailable("Federation capabilities are not configured on this host."));
+            app.MapGet("/metadata", () => SearchOutcome.Unavailable("Federation capabilities are not configured on this host."))
+                .WithMetadata(new FederationRoute("metadata"));
             return;
         }
 
@@ -48,7 +50,7 @@ internal static partial class MetadataEndpoints
             }
 
             return Results.Bytes(ready.Statement, "application/fhir+json; charset=utf-8");
-        });
+        }).WithMetadata(new FederationRoute("metadata"));
     }
 
     /// <summary>

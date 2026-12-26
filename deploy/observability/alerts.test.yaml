@@ -1,0 +1,174 @@
+# promtool unit tests for alerts.yaml: `promtool test rules deploy/observability/alerts.test.yaml`.
+rule_files:
+  - alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. Breaker: a shard that keeps failing while traffic arrives pages, even when scrapes land on half-open; a shard that
+  # tripped once and then went idle (its state stays non-zero indefinitely) does not.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_breaker_state{shard="east"}'
+        values: '1 2 1 2 1 2 1 2 1 2 1 2 1 2 1 2'
+      - series: 'federation_shard_breaker_transitions_total{shard="east",to="open"}'
+        values: '0+1x15'
+      - series: 'federation_shard_breaker_state{shard="west"}'
+        values: '1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2'
+      - series: 'federation_shard_breaker_transitions_total{shard="west",to="open"}'
+        values: '0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationShardBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: east
+            exp_annotations:
+              summary: "Shard east keeps failing; its circuit breaker keeps re-opening."
+
+  # 2. Shard error ratio: server errors above 5% with traffic fire; client errors a caller can provoke do not count; a
+  # shard below the 100-call guard does not fire however bad its ratio.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{shard="east",outcome="ok"}'
+        values: '0+30x20'
+      - series: 'federation_shard_calls_total{shard="east",outcome="server_error"}'
+        values: '0+5x20'
+      - series: 'federation_shard_calls_total{shard="west",outcome="ok"}'
+        values: '0+10x20'
+      - series: 'federation_shard_calls_total{shard="west",outcome="client_error"}'
+        values: '0+30x20'
+      - series: 'federation_shard_calls_total{shard="west",outcome="server_error"}'
+        values: '0+1x20'
+      - series: 'federation_shard_calls_total{shard="north",outcome="ok"}'
+        values: '0+1x20'
+      - series: 'federation_shard_calls_total{shard="north",outcome="server_error"}'
+        values: '0+1x20'
+      - series: 'federation_shard_calls_total{shard="south",outcome="ok"}'
+        values: '0+10x20'
+      - series: 'federation_shard_calls_total{shard="south",outcome="circuit_open"}'
+        values: '0+100x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationShardErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              shard: east
+            exp_annotations:
+              summary: "More than 5% of calls to shard east are failing."
+
+  # 3. Paging: a client sending junk continuation tokens does not fire; continuations that go 410 do.
+  - interval: 1m
+    input_series:
+      - series: 'federation_continuations_total{store="inline",outcome="redeemed"}'
+        values: '0+40x30'
+      - series: 'federation_continuations_total{store="inline",outcome="invalid"}'
+        values: '0+500x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FederationPagingFailures
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'federation_continuations_total{store="inline",outcome="redeemed"}'
+        values: '0+40x30'
+      - series: 'federation_continuations_total{store="inline",outcome="gone"}'
+        values: '0+5x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FederationPagingFailures
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "More than 2% of continuation pages are failing."
+
+  # 4. No ready replicas: a replica that dies stops exporting, so its series goes stale; that still pages.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_check_status{instance="r1",check="search-capabilities"}'
+        values: '2 2 stale'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "No federation replica is ready."
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_check_status{instance="r1",check="search-capabilities"}'
+        values: '0+0x15'
+      - series: 'federation_health_check_status{instance="r2",check="search-capabilities"}'
+        values: '1+0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+
+  # 5. Credential failures: an old, flat count does not fire; new failures within the window do.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{shard="east",outcome="auth_failure"}'
+        values: '0 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5'
+      - series: 'federation_shard_calls_total{shard="west",outcome="credential_unavailable"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: FederationShardAuthFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              shard: west
+            exp_annotations:
+              summary: "The federation credential for shard west is refused or unavailable."
+
+  # 6. Callers throttled: sustained per-principal refusals above one a second fire; replica-capacity refusals do not count
+  # here, and a lower rate does not fire.
+  - interval: 1m
+    input_series:
+      - series: 'federation_caller_rejections_total{instance="a",reason="principal_rate"}'
+        values: '0+90x30'
+      - series: 'federation_caller_rejections_total{instance="a",reason="principal_concurrency"}'
+        values: '0+30x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FederationCallersThrottled
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: "Callers are being throttled by their per-principal limits."
+  - interval: 1m
+    input_series:
+      - series: 'federation_caller_rejections_total{instance="a",reason="principal_rate"}'
+        values: '0+30x30'
+      - series: 'federation_caller_rejections_total{instance="a",reason="process_concurrency"}'
+        values: '0+600x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FederationCallersThrottled
+        exp_alerts: []
+
+  # 7. Replica saturated: process-concurrency or principal-capacity refusals on one replica fire for that replica only;
+  # per-principal refusals do not.
+  - interval: 1m
+    input_series:
+      - series: 'federation_caller_rejections_total{instance="a",reason="process_concurrency"}'
+        values: '0+30x20'
+      - series: 'federation_caller_rejections_total{instance="a",reason="principal_capacity"}'
+        values: '0+30x20'
+      - series: 'federation_caller_rejections_total{instance="b",reason="principal_rate"}'
+        values: '0+600x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationReplicaSaturated
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              instance: a
+            exp_annotations:
+              summary: "Replica a is refusing requests at capacity."

@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using Ignixa.Abstractions;
 using Ignixa.Federation.Api;
 using Ignixa.Federation.Api.Continuations;
+using Ignixa.Federation.Api.Diagnostics;
 using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
@@ -45,11 +46,15 @@ builder.Services.AddSingleton<IFederationSearchSpecification>(services =>
 
     return new FederationSearchSpecification(schema.Version, schema, definitions, CreateCompiler);
 });
+builder.AddFederationMetrics();
 builder.AddPrimarySearch();
 builder.AddStockRedisContinuations();
 builder.AddPrototypeCatalogBackend();
 
 WebApplication app = builder.Build();
+
+// Measures every request, refusals included; it reads the route only after the pipeline has run.
+app.UseFederationRequestMetrics();
 
 // Refusals answer from the request line, ahead of routing, so they leave every other path to the routes below.
 app.UseUnsupportedInteractions();

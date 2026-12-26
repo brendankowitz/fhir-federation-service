@@ -372,6 +372,8 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         using Activity? activity = ShardActivity.StartBackendCall(_shard.Alias.Value, MetadataStage);
+        long started = Stopwatch.GetTimestamp();
+        Exception? failure = null;
         try
         {
             // The reader runs inside the exchange, so it is under the same deadline and caller cancellation.
@@ -387,8 +389,18 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
         catch (ShardCallException e)
         {
+            failure = e;
             activity?.SetStatus(ActivityStatusCode.Error, e.Failure.ToString());
             throw;
+        }
+        catch (Exception e)
+        {
+            failure = e;
+            throw;
+        }
+        finally
+        {
+            ShardMetrics.RecordCall(_shard.Alias.Value, MetadataStage, started, failure);
         }
     }
 
@@ -456,6 +468,8 @@ public sealed class HttpShardClient : IShardClient, IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         using Activity? activity = ShardActivity.StartBackendCall(_shard.Alias.Value, ReadStage);
+        long started = Stopwatch.GetTimestamp();
+        Exception? failure = null;
         try
         {
             var location = new Uri($"{_shard.CanonicalBaseUrl}/{key.Type.Value}/{key.Id.Value}", in Verbatim);
@@ -473,8 +487,18 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
         catch (ShardCallException e)
         {
+            failure = e;
             activity?.SetStatus(ActivityStatusCode.Error, e.Failure.ToString());
             throw;
+        }
+        catch (Exception e)
+        {
+            failure = e;
+            throw;
+        }
+        finally
+        {
+            ShardMetrics.RecordCall(_shard.Alias.Value, ReadStage, started, failure);
         }
     }
 
@@ -727,6 +751,8 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
 
         using Activity? activity = ShardActivity.StartBackendCall(_shard.Alias.Value, Stage);
+        long started = Stopwatch.GetTimestamp();
+        Exception? failure = null;
         try
         {
             // The page is read and checked inside the exchange, so validation is under the same deadline and caller cancellation.
@@ -742,8 +768,18 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         }
         catch (ShardCallException e)
         {
+            failure = e;
             activity?.SetStatus(ActivityStatusCode.Error, e.Failure.ToString());
             throw;
+        }
+        catch (Exception e)
+        {
+            failure = e;
+            throw;
+        }
+        finally
+        {
+            ShardMetrics.RecordCall(_shard.Alias.Value, Stage, started, failure);
         }
     }
 

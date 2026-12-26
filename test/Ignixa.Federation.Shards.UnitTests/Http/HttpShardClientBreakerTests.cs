@@ -558,6 +558,40 @@ public sealed class HttpShardClientBreakerTests
         Should.Throw<ArgumentException>(() => new HttpShardClient(current.Shard, current.Credentials, TimeSpan.FromSeconds(1), 1024, SyntheticLimits.Generous, null, earlier.Resilience));
     }
 
+    // The breaker gauge: open while the break runs, half-open once it has elapsed (the circuit leaves open only when an attempt
+    // arrives, so an idle shard reports 2, never 1, after its break), and closed after a probe the shard answers.
+    [Fact]
+    public async Task TheBreakerGauge_ReadsOpen_ThenHalfOpenAfterTheBreak_ThenClosedAfterAnAnsweredProbe()
+    {
+        var clock = new ManualTimeProvider();
+        await using var shard = ShardHarness.Start(clock: clock);
+        shard.Resilience.Observe().State.ShouldBe(0);
+        await TripAsync(shard);
+
+        shard.Resilience.Observe().ShouldBe((ShardHarness.ShardAlias, 1));
+        clock.Advance(PastTheBreak);
+        shard.Resilience.Observe().State.ShouldBe(2);
+
+        shard.Server.Respond(ScriptedResponse.Json(shard.SarahPage()));
+        await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+        shard.Resilience.Observe().State.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData(429, "throttled")]
+    [InlineData(408, "server_error")]
+    [InlineData(503, "server_error")]
+    [InlineData(400, "client_error")]
+    public async Task AnUnexpectedStatus_IsClassifiedForTheCallMetric(int status, string outcome)
+    {
+        await using var shard = ShardHarness.Start();
+        shard.Server.Respond(ScriptedResponse.Status(status, SecretBody));
+
+        ShardCallException failure = await Should.ThrowAsync<ShardCallException>(() => shard.Client.SearchAsync(shard.SarahRequest(ShardSearchMethod.PostSearch), Ct));
+
+        Ignixa.Federation.Shards.Diagnostics.ShardMetrics.Outcome(failure).ShouldBe(outcome);
+    }
+
     private static async Task TripAsync(ShardHarness shard, int failures = ShardResilience.MinimumThroughput)
     {
         for (int i = 0; i < failures; i++)
