@@ -145,7 +145,7 @@ The second needs Docker. It starts one SQL Server container (`mcr.microsoft.com/
 
 The container tests use SQL authentication against SQL Server on Linux. These need an Azure SQL Database run:
 
-- Microsoft Entra and managed identities for the migrator and the runtime, and that the grants above are sufficient for them;
+- Microsoft Entra and managed identities for the migrator and the runtime, and that the grants above are sufficient for them. Entra authentication, such as a managed identity, needs SqlClient's separate Azure authentication package, `Microsoft.Data.SqlClient.Extensions.Azure` (the 8.0.x line matches SqlClient 8.0.0), which P1b adds and pins;
 - failover: a session applock is lost when the session is, so a migrator that loses its connection mid-migration must be rerun, and the history must show only fully committed scripts;
 - point-in-time and geo restore, after which the restored database's history is verified like any other;
 - Blob immutability for the placement evidence, which this project does not touch.

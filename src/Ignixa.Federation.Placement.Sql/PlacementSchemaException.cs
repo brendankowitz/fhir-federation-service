@@ -4,11 +4,14 @@ namespace Ignixa.Federation.Placement.Sql;
 
 /// <summary>
 /// <see cref="PlacementSchema"/> refused the database. <see cref="Kind"/> says why; the message names the set, script,
-/// column or schema involved. The database is unchanged by the refused call.
+/// column or schema involved. A refusal from <see cref="PlacementSchema.VerifyAsync(string, CancellationToken)"/> changes
+/// nothing. One from <see cref="PlacementSchema.MigrateAsync(string, PlacementMigrationOptions, CancellationToken)"/> stops
+/// the run; see that method for what may already be committed.
 /// </summary>
 /// <remarks>
-/// Messages never include the connection string. They are not retryable: each case needs an operator (deploy the
-/// right binary, restore, grant, or change the database setting), never an automatic repair.
+/// Messages never include the connection string. A refusal is not automatically retryable. Each kind needs an operator
+/// (deploy the right binary, restore, grant, change the database setting, or repair by hand), never an automatic repair,
+/// except that after <see cref="PlacementSchemaFailure.LockLost"/> the operator may simply rerun.
 /// </remarks>
 [SuppressMessage(
     "Design",

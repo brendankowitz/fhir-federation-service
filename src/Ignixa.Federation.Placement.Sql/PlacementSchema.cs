@@ -5,7 +5,8 @@ namespace Ignixa.Federation.Placement.Sql;
 
 /// <summary>
 /// Applies and verifies the placement store's forward-only schema. There is no repair, no down script and no automatic
-/// fix: every mismatch between the database and this binary is refused, and the database is left as it was.
+/// fix: every mismatch between the database and this binary is refused. A refused Verify changes nothing. A refused
+/// Migrate applies nothing further, but scripts committed earlier in the run stay applied.
 /// </summary>
 /// <remarks>
 /// <para>

@@ -15,10 +15,13 @@ on:
       - test/Ignixa.Federation.Tests.PlacementSql/**
       - src/Ignixa.Federation.Core/Placement/**
       - src/Ignixa.Federation.Core/Evidence/**
+      - src/Ignixa.Federation.Core/*.csproj
       - .github/workflows/placement-sql.yml
       - Directory.Packages.props
       - Directory.Build.props
       - global.json
+      - nuget.config
+      - .editorconfig
       - .gitattributes
   workflow_dispatch:
 
