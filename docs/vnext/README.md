@@ -13,6 +13,7 @@ These proposals do not add SMART authorization, a global resource namespace, cro
 | Document | Status | What it defines |
 |---|---|---|
 | [Write placement](write-placement.md) | Accepted; admission implemented, dispatch disabled (A1) | Router, credentials, FHIR interactions, and retries. |
+| [Placement SQL schema](placement-sql.md) | P1a; runner implemented, not wired into the host | Forward-only migrations, verification, identities and grants for the placement store. |
 | [Import and export](import-export.md) | Accepted | Asynchronous job contracts, data routing, and storage access. |
 | [Shard rebalancing](shard-rebalancing.md) | Accepted | Registry generations, migration gates, and recovery. |
 | [Decisions](decisions.md) | Accepted | Defaults, rejected alternatives, and implementation PR boundaries. |

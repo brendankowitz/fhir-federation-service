@@ -15,6 +15,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `POST /shards/{alias}/[type]` and `PUT`/`DELETE /shards/{alias}/[type]/[id]` are authenticated, authorized and
   validated (including a required `Idempotency-Key`), then refused with 503 `transient`: no write is dispatched and no
   write credential is acquired until the mutation ledger exists. Disabled, every write keeps the v1 405.
+- **`Ignixa.Federation.Placement.Sql` (vNext; not wired into the host).** Forward-only migration and verify runner for
+  the placement store: embedded per-set scripts, a `MigrateAsync` serialized by an applock, and a read-only
+  `VerifyAsync`. Both refuse drift, an ahead or broken history, READ_COMMITTED_SNAPSHOT off and character columns that do
+  not compare exactly. See [placement-sql](docs/vnext/placement-sql.md).
+- **`PlacementFrame` and `EvidenceChainKind` (Core; vNext placement).** `PlacementFrame` is a public sealed, opaque
+  type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
+  and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
+  [write-placement](docs/vnext/write-placement.md).
 
 ## [1.0.0] - Unreleased
 
