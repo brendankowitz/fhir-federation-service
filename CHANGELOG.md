@@ -101,7 +101,9 @@ has proved it can answer it.
   `federation.caller.rejections` reports refusals by reason. A replica tracks at most 10,000 principals; a new principal beyond that
   gets 503 `transient` (reason `principal_capacity`). A proxied read needs only the admission key, so it now gets 403 for a
   token with a repeated or blank `oid`, or with no `oid` and a blank `sub`; client-identifier claims and a `sub` beside a
-  valid `oid` are not checked for a read. Search keeps its v1 claim requirements. A write is admitted after authentication and its write grant and before its
+  valid `oid` are not checked for a read. Search keeps its v1 claim requirements. Admission follows authentication and the
+  caller's grant for the route's resource type; a search with a chain or `_has` through a type the caller may not read is
+  refused after admission, so it spends a token and gets 403 within the limits, or 429 or 503 beyond them. A write is admitted after authentication and its write grant and before its
   body is read, keyed as a read is; a refused write's body is not read. One request is still not one unit of work for
   future bundles or import. A response that holds a caller's permits must be taken within one more
   `Federation:Timeouts:Request` period after it starts, or the connection (or HTTP/2 stream) is aborted: very slow

@@ -10,9 +10,10 @@ using Microsoft.Net.Http.Headers;
 namespace Ignixa.Federation.Api.Budgets;
 
 /// <summary>
-/// Admits authorised search, continuation, read and write requests under per-principal and replica-wide limits (design spec §8,
-/// §10.4; security audit M-1). One instance serves the process for its lifetime, so the limits survive capability view
-/// publications.
+/// Admits search, continuation, read and write requests under per-principal and replica-wide limits (design spec §8, §10.4;
+/// security audit M-1), once the caller is authenticated and granted the route's resource type. Authorisation that needs the
+/// query, such as a chain through another type, comes after admission. One instance serves the process for its lifetime,
+/// so the limits survive capability view publications.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -114,7 +115,8 @@ internal sealed class CallerAdmission
     }
 
     /// <summary>
-    /// Admits an authorised request, holding its permit until the response is disposed, or returns the refusal: 429
+    /// Admits an authenticated request granted its route type, holding its permit until the response is disposed, or
+    /// returns the refusal: 429
     /// <c>throttled</c> when the principal is over a limit (with <c>Retry-After</c> for the rate limit), or 503
     /// <c>transient</c> when the replica is full or tracks as many principals as it can.
     /// </summary>

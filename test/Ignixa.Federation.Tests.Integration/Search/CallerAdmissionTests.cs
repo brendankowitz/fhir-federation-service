@@ -207,6 +207,38 @@ public sealed class CallerAdmissionTests
         (await host.GetAsync(Query, Caller(host, "oid-alice"))).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
+    // Admission precedes any body read, and a POST search's chain is in its body, so a chain or _has through an unauthorised
+    // type is refused after admission for either verb (spec §10.4): 403 while within limits, spending one token, then 429.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AChainThroughAnUnauthorisedType_IsRefusedAfterAdmission_SpendingAToken(bool post)
+    {
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            setup.Capabilities = SearchWorld.Capabilities(forwardChain: true);
+            setup.Settings["Federation:ChainResolution:Passthrough:0"] = "Observation.subject:Patient";
+            setup.Settings[$"{Callers}:RequestsPerMinute"] = "1";
+            setup.Settings[$"{Callers}:Burst"] = "1";
+        });
+        string observationOnly = host.Token(new SyntheticTokenRequest { Roles = [SearchWorld.ObservationRole], ObjectId = "oid-obs" });
+        const string chain = "subject:Patient.name:exact=Orchid";
+
+        Task<SearchResult> Send() => post
+            ? host.PostFormAsync("/Observation/_search", chain, observationOnly)
+            : host.GetAsync("/Observation?" + chain, observationOnly);
+
+        SearchResult refused = await Send();
+        refused.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        refused.IssueCode.ShouldBe("forbidden");
+
+        SearchResult throttled = await Send();
+        throttled.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        throttled.RetryAfter.ShouldNotBeNull();
+        (await host.GetAsync("/Observation?code=oracle-code", observationOnly)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task LimitsAreOnByDefault_FourConcurrentRequestsPerCaller()
     {

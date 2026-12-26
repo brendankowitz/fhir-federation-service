@@ -379,6 +379,8 @@ internal sealed class PrimarySearch
             return SearchOutcome.Error(StatusCodes.Status403Forbidden, "forbidden", "The caller may not search this resource type.");
         }
 
+        // Admission comes before the body is read, so authorisation that needs the query (a chain or _has through another
+        // type, which a POST carries in its body) is decided after it for either verb, and spends the token (spec §10.4).
         ContinuationBinding binding = caller.Binding;
         if (_admission.Admit(http, caller.PrincipalKey) is { } throttled)
         {
