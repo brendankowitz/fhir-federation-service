@@ -40,7 +40,9 @@ public sealed class CallerAdmissionTests
         (await held).StatusCode.ShouldBe(HttpStatusCode.OK);
         (await other).StatusCode.ShouldBe(HttpStatusCode.OK);
 
+        // The permit comes back when the server finishes the response, slightly after the client has it.
         host.Shards.Hang = false;
+        await host.WaitForPermitsAsync(0);
         (await host.GetAsync(Query, Caller(host, "alice"))).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
@@ -421,17 +423,25 @@ public sealed class CallerAdmissionTests
         await Should.ThrowAsync<OperationCanceledException>(cancelled);
         host.Shards.ReleaseParked();
         host.Shards.Hang = false;
-        SearchResult afterCancel = await WaitForAdmissionAsync(host, Query, caller);
-        afterCancel.StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        // Each step waits for the server to release the previous permit, which it does when it finishes the response,
+        // slightly after the client has it; a retried request could spend tokens the steps below count.
+        await host.WaitForPermitsAsync(0);
+        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
         // Token 3: a backend failure must return the permit too.
+        await host.WaitForPermitsAsync(0);
         host.Shards.FailingShard = "west";
         (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.BadGateway);
         host.Shards.FailingShard = null;
 
         // Token 4 is still there: the five concurrency refusals spent none.
+        await host.WaitForPermitsAsync(0);
         (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
-        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        await host.WaitForPermitsAsync(0);
+        SearchResult spent = await host.GetAsync(Query, caller);
+        spent.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        spent.RetryAfter.ShouldNotBeNull("refused by the rate, not by concurrency");
     }
 
     // Blocking group 7: a capability refresh keeps the budgets, and idle eviction cannot restore a spent bucket.
@@ -474,22 +484,6 @@ public sealed class CallerAdmissionTests
         }
 
         throw new InvalidOperationException("No refusal in 1,000 requests.");
-    }
-
-    private static async Task<SearchResult> WaitForAdmissionAsync(SearchHost host, string path, string caller)
-    {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(30));
-        while (true)
-        {
-            SearchResult result = await host.GetAsync(path, caller);
-            if (result.StatusCode != HttpStatusCode.TooManyRequests || result.RetryAfter is not null)
-            {
-                return result;
-            }
-
-            await Task.Delay(20, guard.Token);
-        }
     }
 
     private static SearchHost Start(
