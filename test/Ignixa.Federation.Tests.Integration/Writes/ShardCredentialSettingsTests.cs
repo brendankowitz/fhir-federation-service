@@ -88,6 +88,37 @@ public sealed class ShardCredentialSettingsTests
         cold.ShouldNotContain(field.Trim(), Case.Sensitive);
     }
 
+    /// <summary>An object of credential settings with an extra decimal key is an object with an unknown field, not an array.</summary>
+    [Fact]
+    public async Task AnAuthObjectWithAnExtraDecimalKey_IsAnUnknownField()
+    {
+        string cold = await CatalogFailureAsync(writes: false, shard => ((JsonObject)shard["Auth"]!)["0"] = "x");
+        string seeded = await SeededFailureAsync(writes: false, shard => ((JsonObject)shard["Auth"]!)["0"] = "x");
+
+        cold.ShouldBe($"{Auth}: must hold only Type, Resource, ClientId, TenantId and SecretName.");
+        seeded.ShouldBe(cold);
+    }
+
+    /// <summary>
+    /// With writes on, the raw credentials are checked before any shard is bound or compared with the read transport: a
+    /// reload that blanks a read credential field reports that field alone, not a transport mismatch as well.
+    /// </summary>
+    [Fact]
+    public async Task WithWritesOn_AReloadThatBlanksAnAuthField_ReportsOnlyTheField()
+    {
+        await using var rig = new CatalogBackendRig();
+        var overlay = new ReloadableSettings([]);
+
+        Exception? failure = await rig.TryStartAsync(
+            setup => setup.Settings["Federation:Writes:Enabled"] = "true",
+            overlay,
+            () => overlay.Replace([KeyValuePair.Create("Federation:Shards:0:Auth:Type", (string?)"")]));
+
+        failure.ShouldBeOfType<OptionsValidationException>().Failures.ShouldBe([$"{Auth}:Type: must be a single non-blank value; omit it to leave it unset."]);
+        rig.Owners.East.Requests.ShouldBeEmpty();
+        rig.Credentials.Calls.ShouldBe(0);
+    }
+
     [Theory]
     [MemberData(nameof(SectionShapes))]
     public async Task WithWritesOn_AWriteAuthThatIsNotAnObject_FailsAColdStart(string shape)

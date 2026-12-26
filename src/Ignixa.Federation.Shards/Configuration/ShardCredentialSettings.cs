@@ -17,24 +17,24 @@ namespace Ignixa.Federation.Shards.Configuration;
 public static class ShardCredentialSettings
 {
     /// <summary>Gets the credential fields, by their canonical names; any other field is refused.</summary>
-    public static IReadOnlyList<string> Fields { get; } = ["Type", "Resource", "ClientId", "TenantId", "SecretName"];
+    internal static IReadOnlyList<string> Fields { get; } = ["Type", "Resource", "ClientId", "TenantId", "SecretName"];
 
     /// <summary>The failure for a section holding a field that is not one of <see cref="Fields"/>.</summary>
     /// <param name="path">The section's configuration path.</param>
     /// <returns>The path-only failure.</returns>
-    public static string UnknownField(string path) => $"{path}: must hold only Type, Resource, ClientId, TenantId and SecretName.";
+    internal static string UnknownField(string path) => $"{path}: must hold only Type, Resource, ClientId, TenantId and SecretName.";
 
     /// <summary>The failure for a present field that is not one non-blank value.</summary>
     /// <param name="path">The section's configuration path.</param>
     /// <param name="field">The field's canonical name.</param>
     /// <returns>The path-only failure.</returns>
-    public static string NotAValue(string path, string field) => $"{path}:{field}: must be a single non-blank value; omit it to leave it unset.";
+    internal static string NotAValue(string path, string field) => $"{path}:{field}: must be a single non-blank value; omit it to leave it unset.";
 
     /// <summary>The failure for a present section that is not an object of settings.</summary>
     /// <param name="path">The section's configuration path.</param>
     /// <param name="credential">What the section holds, such as <c>credential</c> or <c>write credential</c>.</param>
     /// <returns>The path-only failure.</returns>
-    public static string NotAnObject(string path, string credential) => $"{path}: must be an object holding the {credential}'s settings.";
+    internal static string NotAnObject(string path, string credential) => $"{path}: must be an object holding the {credential}'s settings.";
 
     /// <summary>
     /// Checks the credential section named <paramref name="key"/> among <paramref name="row"/>'s children, adding one
@@ -44,7 +44,7 @@ public static class ShardCredentialSettings
     /// <param name="row">The shard row.</param>
     /// <param name="key">The section key, <c>Auth</c> or <c>WriteAuth</c>.</param>
     /// <param name="path">The section's configuration path, as configured.</param>
-    /// <param name="credential">What the section holds, for <see cref="NotAnObject"/>.</param>
+    /// <param name="credential">What the section holds, such as <c>credential</c> or <c>write credential</c>, for its message.</param>
     /// <param name="failures">Receives each failure.</param>
     /// <returns>The section when it is present and valid; otherwise <see langword="null"/>.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
@@ -63,9 +63,9 @@ public static class ShardCredentialSettings
         }
 
         // Some providers report a parent with an empty value alongside its children; any other value, or none, is not an
-        // object, and nor is an array (children at decimal indexes).
+        // object, and nor is an array (only children at decimal indexes). A decimal key among named fields is an unknown field.
         IConfigurationSection[] children = [.. section.GetChildren()];
-        if (!string.IsNullOrEmpty(section.Value) || children.Length == 0 || children.Any(child => ConfigurationIndex.TryParse(child.Key, out _)))
+        if (!string.IsNullOrEmpty(section.Value) || children.Length == 0 || children.All(child => ConfigurationIndex.TryParse(child.Key, out _)))
         {
             failures.Add(NotAnObject(path, credential));
             return null;

@@ -35,6 +35,24 @@ public sealed class ReadRolesSettingsTests : IDisposable
         SearchHostSettings.Read(File(roles: null)).ShouldNotBeNull().RoleGrants.ShouldBeEmpty();
     }
 
+    /// <summary>A host with no <c>Roles</c> starts and is ready, and every read is refused: it grants nothing.</summary>
+    [Fact]
+    public async Task AHostWithoutRoles_StartsAndRefusesEveryRead()
+    {
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            foreach (string key in setup.Settings.Keys.Where(k => k.StartsWith("Federation:Host:Roles:", StringComparison.Ordinal)).ToArray())
+            {
+                setup.Settings.Remove(key);
+            }
+        });
+
+        SearchResult result = await host.GetAsync("/Patient?name=Orchid");
+
+        result.StatusCode.ShouldBe(System.Net.HttpStatusCode.Forbidden);
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
     /// <summary>Each shape a JSON settings file can express that is not an object of role arrays.</summary>
     [Theory]
     [InlineData("\"Patient\"")]

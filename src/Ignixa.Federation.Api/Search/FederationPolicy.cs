@@ -116,8 +116,9 @@ internal sealed partial class FederationPolicy
         using (var copy = new ConfigurationManager())
         {
             copy.AddInMemoryCollection(snapshot.Select(setting => KeyValuePair.Create($"{FederationOptions.SectionName}:{setting.Key}", setting.Value)));
-            writes = WriteSettings.Read(copy, snapshot, built.ReadRoles, built.ReadTransport, writeFailures);
+            // The raw read credentials first: nothing binds a shard, or compares it with the transport, until they hold.
             CheckReadCredentials(copy, credentialFailures);
+            writes = WriteSettings.Read(copy, snapshot, built.ReadRoles, built.ReadTransport, credentialFailures.Count == 0, writeFailures);
             if (built.Host is { } host && !host.SameAs(ReadHost(copy)))
             {
                 changed.Add(ChangedDuringStartup(SearchHostSettings.SectionName));

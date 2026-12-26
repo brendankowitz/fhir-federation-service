@@ -106,6 +106,10 @@ internal sealed class WriteSettings
     /// copy's shards must be that registry's shards, read as the same principals, for the same reason. It is called once,
     /// and only when the switch is valid and on: with writes off nothing is resolved, as in v1.
     /// </param>
+    /// <param name="readCredentialsValid">
+    /// Whether every shard's raw <c>Auth</c> passed its check. When it did not, the shards are neither bound nor compared
+    /// with the read transport, so the caller's credential failure is the only one reported for it.
+    /// </param>
     /// <param name="failures">Receives each path-only failure.</param>
     /// <returns>The settings; <see cref="Disabled"/> when writes are off or any write setting is invalid.</returns>
     public static WriteSettings Read(
@@ -113,6 +117,7 @@ internal sealed class WriteSettings
         IReadOnlyList<KeyValuePair<string, string?>> settings,
         IEnumerable<string> readRoles,
         Func<ShardRegistry?> readTransport,
+        bool readCredentialsValid,
         List<string> failures)
     {
         if (!TryReadEnabled(configuration, out bool enabled, out string? switchFailure))
@@ -139,7 +144,7 @@ internal sealed class WriteSettings
             failures.Add($"{HostPath}:{WriteRolesKey} must not name a role that {HostPath}:Roles also names.");
         }
 
-        ValidateCredentials(configuration, settings, readTransport(), failures);
+        ValidateCredentials(configuration, settings, readTransport(), readCredentialsValid, failures);
         return failures.Count == before ? new WriteSettings(true, grants!.AsReadOnly()) : Disabled;
     }
 
@@ -162,7 +167,11 @@ internal sealed class WriteSettings
     /// not, or repeats an index, fails as a whole-list error that never echoes the key.
     /// </remarks>
     private static void ValidateCredentials(
-        IConfiguration configuration, IReadOnlyList<KeyValuePair<string, string?>> settings, ShardRegistry? readTransport, List<string> failures)
+        IConfiguration configuration,
+        IReadOnlyList<KeyValuePair<string, string?>> settings,
+        ShardRegistry? readTransport,
+        bool readCredentialsValid,
+        List<string> failures)
     {
         var rows = new SortedDictionary<int, IConfigurationSection>();
         bool badKey = false;
@@ -199,7 +208,8 @@ internal sealed class WriteSettings
 
         // Pairs are checked on the bound list, by position. A row that is not a present object is the policy's shape check
         // to refuse, and the binder might not keep its position, so pairs wait for it.
-        if (failures.Count == before && !badKey && !repeated && rows.Values.All(row => row.GetChildren().Any()))
+        // Nor is anything bound while a raw credential, read or write, is invalid: binding would misread it.
+        if (failures.Count == before && readCredentialsValid && !badKey && !repeated && rows.Values.All(row => row.GetChildren().Any()))
         {
             var shards = new List<ShardOptions>();
             configuration.GetSection(ShardsPath).Bind(shards);
