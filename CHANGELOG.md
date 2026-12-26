@@ -98,6 +98,25 @@ has proved it can answer it.
 
 ### Security
 
+- **Behavior change:** caller admission limits are enabled by default. Searches, continuation pages, proxied reads and, when
+  writes are enabled, qualified writes (`POST`, `PUT`, `DELETE`) share 1,200 requests/minute, burst 100 and four concurrent requests per principal per replica. Each replica admits 16
+  concurrent requests overall. Previously successful unpaced workloads may receive 429 or 503. Honor `Retry-After`,
+  otherwise use bounded backoff with jitter, and retry the same `next` URL. A refusal does not consume the continuation
+  or extend its lifetime. Clients sharing a service principal share its budget. Review and tune
+  `Federation:Limits:Callers` before deployment. The principal is the issuer plus the token's `oid`, or `sub`; a token
+  with neither is refused with 403. Over a principal limit the gateway answers 429 `throttled` (with `Retry-After` for
+  the rate limit); a full replica answers 503 `transient`. Limits are per replica and in memory, and the counter
+  `federation.caller.rejections` reports refusals by reason. A replica tracks at most 10,000 principals; a new principal beyond that
+  gets 503 `transient` (reason `principal_capacity`). A proxied read needs only the admission key, so it now gets 403 for a
+  token with a repeated or blank `oid`, or with no `oid` and a blank `sub`; client-identifier claims and a `sub` beside a
+  valid `oid` are not checked for a read. Search keeps its v1 claim requirements. Admission follows authentication and the
+  caller's grant for the route's resource type; a search with a chain or `_has` through a type the caller may not read is
+  refused after admission, so it spends a token and gets 403 within the limits, or 429 or 503 beyond them. A write is admitted after authentication and its write grant and before its
+  body is read, keyed as a read is; a refused write's body is not read. One request is still not one unit of work for
+  future bundles or import. A response that holds a caller's permits must be taken within one more
+  `Federation:Timeouts:Request` period after it starts, or the connection (or HTTP/2 stream) is aborted: very slow
+  downloads are now cut off. This mitigates, but does not eliminate, M-1.
+
 - Whole-product v1 audit ([docs/security/v1-audit.md](docs/security/v1-audit.md)): no Critical or High findings. The
   Medium finding M-1 (one caller can open a shard's shared circuit breaker) is partly fixed: a probe that proves
   nothing no longer holds the circuit open. The initial trip is an accepted v1 risk, listed under Known limitations
@@ -112,10 +131,10 @@ has proved it can answer it.
 These are documented in the [search support](docs/site/status.md), [limits](docs/site/limits.md) and
 [security](docs/site/security.md) guides and the [v1 security audit](docs/security/v1-audit.md).
 
-- **Shared circuit breaker (accepted v1 risk, M-1).** Each shard has one circuit breaker shared by every caller. One
-  authorized caller can trip it with timeouts or 429s, and other callers then get 503 for that shard until a recovery
-  probe succeeds. The gateway has no per-principal rate or concurrency limit and no process-wide concurrency gate, so
-  put per-principal limits at ingress.
+- **Shared circuit breaker (M-1, mitigated, not eliminated).** Each shard has one circuit breaker shared by every
+  caller. One authorized caller can trip it with timeouts or 429s, and other callers then get 503 for that shard until
+  a recovery probe succeeds. The built-in caller admission limits bound how much load one principal can generate, but a
+  caller within its limits can still trip a breaker. The limits are per replica and reset on restart.
 - **Token OR lists are capped at three alternatives.** Where the catalog certifies token OR lists, a list of four or
   more alternatives (a client predicate, a chain terminal or a `_has` terminal) gets 400 `too-costly` with no owner call.
   Where it does not (an owner without a qualifying include declaration, below, or without a complete token witness

@@ -71,6 +71,12 @@ internal static class SearchWorld
             [$"Federation:Host:Roles:{ReaderRole}:0"] = "Patient",
             [$"Federation:Host:Roles:{ReaderRole}:1"] = "Observation",
             [$"Federation:Host:Roles:{ObservationRole}:0"] = "Observation",
+
+            // Tests share one caller and issue many requests; CallerAdmissionTests covers the shipped defaults.
+            ["Federation:Limits:Callers:MaxConcurrentRequests"] = "1000",
+            ["Federation:Limits:Callers:RequestsPerMinute"] = "600000",
+            ["Federation:Limits:Callers:Burst"] = "100000",
+            ["Federation:Limits:Callers:MaxConcurrentRequestsTotal"] = "1000",
         };
 
         List<ShardOptions> shards = ShardOptions(extraWitnessShard);

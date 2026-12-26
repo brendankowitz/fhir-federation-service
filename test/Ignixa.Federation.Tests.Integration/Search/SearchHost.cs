@@ -36,6 +36,7 @@ internal sealed class SearchHost : IDisposable
         {
             IDataProtectionProvider protection = setup.Protection ?? _ownedRing!.CreateProvider();
             _root = new WebApplicationFactory<Program>();
+
             _factory = _root.WithWebHostBuilder(builder =>
             {
                 foreach ((string key, string? value) in setup.Settings)
@@ -44,6 +45,12 @@ internal sealed class SearchHost : IDisposable
                 }
 
                 builder.ConfigureLogging(logging => logging.ClearProviders());
+                if (setup.UseKestrel)
+                {
+                    // The OS picks the port when Kestrel binds, so nothing can take it first.
+                    builder.UseUrls("http://127.0.0.1:0");
+                }
+
                 builder.ConfigureTestServices(services =>
                 {
                     services.AddSingleton(protection);
@@ -78,8 +85,21 @@ internal sealed class SearchHost : IDisposable
                     setup.ConfigureServices?.Invoke(services);
                 });
             });
-            // Creating the client starts the host, running the test's services; that and readiness can fail.
-            Client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            if (setup.UseKestrel)
+            {
+                // A real socket listener on loopback, so a client that reads slowly applies real backpressure. A
+                // Kestrel-backed factory is started explicitly and reached at the address it actually bound.
+                _factory.UseKestrel();
+                _factory.StartServer();
+                string address = _factory.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
+                    .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.Single();
+                Client = new HttpClient { BaseAddress = new Uri(address) };
+            }
+            else
+            {
+                // Creating the client starts the host, running the test's services; that and readiness can fail.
+                Client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+            }
             if (setup.WaitForReadiness)
             {
                 WaitForReadinessAsync().GetAwaiter().GetResult();
@@ -102,6 +122,22 @@ internal sealed class SearchHost : IDisposable
     public TestServer Server => _factory.Server;
 
     public IServiceProvider Services => _factory.Services;
+
+    /// <summary>
+    /// Waits until the caller admission holds exactly <paramref name="permits"/> permits. A permit is released when the
+    /// server finishes a response, slightly after the client has it, so a test that sends its next request at a
+    /// concurrency limit waits here, on the server's own count, instead of retrying the request it asserts.
+    /// </summary>
+    public async Task WaitForPermitsAsync(int permits)
+    {
+        Api.Budgets.CallerAdmissions admissions = Services.GetRequiredService<Api.Budgets.CallerAdmissions>();
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        while ((admissions.Current?.InFlight ?? 0) != permits)
+        {
+            await Task.Delay(5, guard.Token).ConfigureAwait(false);
+        }
+    }
 
     public async Task WaitForReadinessAsync()
     {
@@ -215,6 +251,9 @@ internal sealed class SearchHostSetup
 
     public bool WaitForReadiness { get; set; } = true;
 
+    /// <summary>Gets or sets a value indicating whether the host listens on a real loopback Kestrel socket rather than the test server.</summary>
+    public bool UseKestrel { get; set; }
+
     /// <summary>Gets or sets a shared Data Protection provider; when unset the host gets its own isolated key ring.</summary>
     public IDataProtectionProvider? Protection { get; set; }
 
@@ -237,14 +276,19 @@ internal sealed class SearchHostSetup
 /// <summary>A buffered response from the search host.</summary>
 internal sealed class SearchResult
 {
-    private SearchResult(HttpStatusCode status, string? mediaType, string? charset, string body, IReadOnlyList<string> challenges)
+    private SearchResult(
+        HttpStatusCode status, string? mediaType, string? charset, string body, IReadOnlyList<string> challenges, string? retryAfter)
     {
         StatusCode = status;
         MediaType = mediaType;
         Charset = charset;
         Body = body;
         Challenges = challenges;
+        RetryAfter = retryAfter;
     }
+
+    /// <summary>Gets the raw <c>Retry-After</c> header, or <see langword="null"/> when there is none.</summary>
+    public string? RetryAfter { get; }
 
     public HttpStatusCode StatusCode { get; }
 
@@ -287,6 +331,7 @@ internal sealed class SearchResult
             response.Content.Headers.ContentType?.MediaType,
             response.Content.Headers.ContentType?.CharSet,
             body,
-            [.. response.Headers.WwwAuthenticate.Select(h => h.ToString())]);
+            [.. response.Headers.WwwAuthenticate.Select(h => h.ToString())],
+            response.Headers.TryGetValues("Retry-After", out IEnumerable<string>? retry) ? string.Join(",", retry) : null);
     }
 }

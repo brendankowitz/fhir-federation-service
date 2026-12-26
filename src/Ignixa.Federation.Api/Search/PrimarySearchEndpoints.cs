@@ -88,6 +88,7 @@ internal static class PrimarySearchEndpoints
         // The handler logs token validation exceptions from the library. Keep detailed token data out of host logs.
         builder.Logging.AddFilter(typeof(JwtBearerHandler).FullName, LogLevel.None);
         builder.Services.AddSingleton(settings);
+        builder.Services.AddSingleton<CallerAdmissions>();
         builder.Services.TryAddSingleton<IDistributedForwardSearch, DistributedForwardSearch>();
         builder.Services.TryAddSingleton<IRevIncludePageResolver, RevIncludePageResolver>();
         if (catalog)
@@ -188,7 +189,36 @@ internal static class PrimarySearchEndpoints
         }
 
         http.Features.Set(new SearchRequest(search, budget, signing, publishedAt));
-        await next(http);
+
+        // Transmission is bounded too: once the response starts, the client has one more request-timeout period to take
+        // it, or the connection (or HTTP/2 stream) is aborted. Kestrel alone cuts off neither a stalled nor a trickling
+        // reader. The body reaches the server in slices, so the handler waits for the client's backpressure and the
+        // caller's admission permits, released when the response is disposed, are held until the server has accepted the
+        // last slice, not until the client has received it; anything buffered beyond that is outside the replica limit.
+        // The timer lives until the response is disposed.
+        TimeProvider time = http.RequestServices.GetRequiredService<TimeProvider>();
+        TimeSpan limit = search.RequestTimeout;
+        http.Response.OnStarting(
+            static state =>
+            {
+                (HttpContext context, TimeProvider clock, TimeSpan period) = ((HttpContext, TimeProvider, TimeSpan))state;
+                context.Response.RegisterForDispose(TransmissionDeadline.Start(context, clock, period));
+                return Task.CompletedTask;
+            },
+            (http, time, limit));
+
+        IHttpResponseBodyFeature server = http.Features.GetRequiredFeature<IHttpResponseBodyFeature>();
+        var sliced = new StreamResponseBodyFeature(new SlicedResponseStream(server.Stream), server);
+        http.Features.Set<IHttpResponseBodyFeature>(sliced);
+        try
+        {
+            await next(http);
+            await sliced.CompleteAsync();
+        }
+        finally
+        {
+            http.Features.Set(server);
+        }
     }
 
     private static Task<IResult> Serve(PrimarySearchState? state, HttpContext http, string type, bool post)
