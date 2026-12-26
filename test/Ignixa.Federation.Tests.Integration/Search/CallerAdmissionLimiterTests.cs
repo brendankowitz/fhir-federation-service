@@ -281,6 +281,16 @@ public sealed class CallerAdmissionLimiterTests
     }
 
     [Fact]
+    public void TheFullTime_DoesNotRoundTheFrequency_ForWholeSeconds()
+    {
+        // 2 × (2^63 - 1) units from long.MinValue is long.MaxValue - 1; as a double the frequency rounds up to 2^63 and the
+        // wait to 2^64, which would saturate (issue #90).
+        CallerAdmission.FullAt(long.MinValue, 2, 1, long.MaxValue).ShouldBe(long.MaxValue - 1);
+        CallerAdmission.FullAt(long.MinValue, 2.5, 1, long.MaxValue).ShouldBe(long.MaxValue);
+        CallerAdmission.FullAt(7, 0, 1, long.MaxValue).ShouldBe(7);
+    }
+
+    [Fact]
     public void ABucketRefills_AcrossTheZeroTimestamp_FromANegativeMark()
     {
         _clock.SetRaw(-5 * TimeSpan.TicksPerSecond);

@@ -39,12 +39,15 @@ public sealed class CallerTransmissionTests
         // The stalled response holds the caller's only slot.
         await WaitUntilAsync(async () => (await host.GetAsync(Read, caller)).StatusCode == HttpStatusCode.TooManyRequests);
 
-        // Just short of the bound nothing changes; at the bound the connection is aborted and the slot is released.
+        // Just short of the bound nothing changes; at the bound the connection is aborted and the slot is released. A long
+        // jump can age the signing metadata past its freshness bound, and its refresh is asynchronous, so wait for
+        // readiness before each check rather than reading a 503 as a released slot.
         clock.Now = clock.Now.Add(bound - TimeSpan.FromSeconds(1));
+        await host.WaitForReadinessAsync();
         (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
         clock.Now = clock.Now.AddSeconds(1);
-        await WaitUntilAsync(async () => (await host.GetAsync(Read, caller)).StatusCode != HttpStatusCode.TooManyRequests);
-        (await host.GetAsync(Read, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await host.WaitForReadinessAsync();
+        await WaitUntilAsync(async () => (await host.GetAsync(Read, caller)).StatusCode == HttpStatusCode.OK);
     }
 
     [Fact]

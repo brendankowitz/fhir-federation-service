@@ -239,6 +239,37 @@ public sealed class CallerAdmissionTests
         host.Shards.Calls.ShouldBeEmpty();
     }
 
+    // The same for an independent _has: a Patient-only caller's reverse chain through Observation (issue #90).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReverseChainThroughAnUnauthorisedType_IsRefusedAfterAdmission_SpendingAToken(bool post)
+    {
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            setup.Capabilities = SearchWorld.Capabilities(reverseChain: true);
+            setup.Settings.Remove($"Federation:Host:Roles:{SearchWorld.ReaderRole}:1");
+            setup.Settings[$"{Callers}:RequestsPerMinute"] = "1";
+            setup.Settings[$"{Callers}:Burst"] = "1";
+        });
+        string patientOnly = host.Token(new SyntheticTokenRequest { Roles = [SearchWorld.ReaderRole], ObjectId = "oid-patient" });
+        const string has = "_has:Observation:subject:code=oracle-code";
+
+        Task<SearchResult> Send() => post
+            ? host.PostFormAsync("/Patient/_search", has, patientOnly)
+            : host.GetAsync("/Patient?" + has, patientOnly);
+
+        SearchResult refused = await Send();
+        refused.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        refused.IssueCode.ShouldBe("forbidden");
+
+        SearchResult throttled = await Send();
+        throttled.StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        throttled.RetryAfter.ShouldNotBeNull();
+        (await host.GetAsync("/Patient?name=Orchid", patientOnly)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task LimitsAreOnByDefault_FourConcurrentRequestsPerCaller()
     {
@@ -434,20 +465,16 @@ public sealed class CallerAdmissionTests
         (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
     }
 
-    // Blocking group 7: a capability refresh keeps the budgets, and idle eviction cannot restore a spent bucket.
+    // Blocking group 7: a capability refresh keeps the budgets. That eviction never restores a spent bucket is covered
+    // deterministically by CallerAdmissionLimiterTests, at capacity.
     [Fact]
-    public async Task ASpentBucket_SurvivesACapabilityRefresh_AndIdleEviction()
+    public async Task ASpentBucket_SurvivesACapabilityRefresh()
     {
         using SearchHost host = Start(requestsPerMinute: 1, burst: 1);
         string caller = Caller(host, "survivor");
         (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
         host.Services.GetRequiredService<Ignixa.Federation.Api.Search.IFederationCapabilityPublisher>().Publish(SearchWorld.Capabilities());
-        (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
-
-        // The partitioned limiter evicts partitions idle for 10 s; a bucket that is not full is never idle. One token
-        // takes 60 s to refill at this rate.
-        await Task.Delay(TimeSpan.FromSeconds(12), TestContext.Current.CancellationToken);
         (await host.GetAsync(Query, caller)).StatusCode.ShouldBe(HttpStatusCode.TooManyRequests);
     }
 
