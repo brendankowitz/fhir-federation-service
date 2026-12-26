@@ -87,11 +87,14 @@ startup with the path-only message shown, which never echoes a value. Fix the co
 - **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
   so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
   root is now expanded into its own sources, in their own order and recursively, and the clear wins as for any other
-  source. A nested configuration that is not a root (for example a section of another configuration) cannot show its
-  sources: if it supplies anything under `Federation:Host:Roles`, `Federation:Host:WriteRoles`,
-  `Federation:Shards:{n}:Auth` or `Federation:Shards:{n}:WriteAuth`, startup now fails with that section's message
-  (`... is missing or invalid.` or `... must be an object holding the credential's settings.`). Supply grants and
-  credentials from a root, or from a source added directly.
+  source. A nested configuration that is not a root (for example a section of another configuration) is one source with
+  its own merged view: it still supplies grants and credentials as before, and an exact clear in it (`null`, `""` or
+  `[]` at `Federation:Host:Roles`, `Federation:Host:WriteRoles`, `Federation:Shards:{n}:Auth`,
+  `Federation:Shards:{n}:WriteAuth` or any node under them), which it used to report as absent, now overrides lower
+  sources and fails startup with the section's message, as a clear in any other source does. Such a source that shows
+  an empty value (`""`) beside children at one of those nodes now fails startup the same way: its inner order cannot be
+  seen, so it could be a clear over inner settings. A `null` clear inside it over settings inside it is not seen; put
+  grants and credentials in a root, or a source added directly, to have every clear honoured.
 - **Public API.** The `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload added earlier in this
   release is removed; the stock host registers the catalog backend from its security capture. The
   `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` overload reads merged values once.

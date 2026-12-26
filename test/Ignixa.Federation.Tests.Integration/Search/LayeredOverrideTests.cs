@@ -296,41 +296,95 @@ public sealed class LayeredOverrideTests
     }
 
     /// <summary>
-    /// A chained source that is not a root (here a section of another configuration) cannot show its layers, so a grant or
-    /// credential it holds is refused with the path-only message; it may still supply other settings.
+    /// A chained source that is not a root (here a section of another configuration) is one layer with its own merged
+    /// view. Supplying grants, credentials or any other settings, with no clear, it merges like any other source and the
+    /// host starts with them.
     /// </summary>
     [Theory]
-    [InlineData("Federation:Host:Roles:Other.Reader:0", "Patient", RolesInvalid)]
-    [InlineData("Federation:Shards:0:Auth:Resource", "https://fhir.example", "Federation:Shards:0:Auth: must be an object holding the credential's settings.")]
-    [InlineData("Federation:Limits:MaxPageSize", "50", null)]
-    public async Task AChainedSourceThatIsNotARoot_HoldingAGrantOrCredential_IsRefused(string key, string value, string? expected)
+    [InlineData("Federation:Host:Roles:Other.Reader:0", "Patient")]
+    [InlineData("Federation:Shards:0:Auth:Resource", "https://fhir.example")]
+    [InlineData("Federation:Limits:MaxPageSize", "50")]
+    public async Task ASectionOverlaySupplyingSettingsWithoutAClear_Starts(string key, string value)
     {
         ArgumentNullException.ThrowIfNull(key);
+        IReadOnlyCollection<string>? roles = null;
+        Exception? failure = await TryStartAsync(
+            (outer, settings) =>
+            {
+                AddJson(outer, settings);
+                outer.AddConfiguration(new ConfigurationBuilder()
+                    .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{key}", (string?)value)])
+                    .Build()
+                    .GetSection("Wrapper"));
+            },
+            host => roles = host.Services.GetRequiredService<SearchHostSettings>().RoleGrants.Keys.ToArray());
+
+        failure.ShouldBeNull();
+        if (key.Contains("Roles", StringComparison.Ordinal))
+        {
+            roles.ShouldNotBeNull().ShouldContain("Other.Reader");
+        }
+    }
+
+    /// <summary>
+    /// An exact clear in such a layer (<c>Roles: null</c> or <c>Auth: null</c>, which its <c>TryGet</c> reports as absent)
+    /// is still its clear, read from its own listing of the parent's children: it cuts off the lower grants or credential,
+    /// as a root's clear does, and fails startup with the section's message.
+    /// </summary>
+    [Theory]
+    [InlineData("Roles", "null")]
+    [InlineData("Roles", "\"\"")]
+    [InlineData("Auth", "null")]
+    [InlineData("Auth", "\"\"")]
+    public async Task AnExactClearInASectionOverlay_CutsOffTheLowerSettings(string section, string clear)
+    {
+        (JsonObject cleared, string expected) = section == "Roles"
+            ? (Override("Host", new JsonObject { ["Roles"] = JsonNode.Parse(clear) }), RolesInvalid)
+            : (Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = JsonNode.Parse(clear) } }), "Federation:Shards:0:Auth: must be an object holding the credential's settings.");
+
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            AddJson(outer, settings);
+            var wrapper = new ConfigurationBuilder();
+            AddJson(wrapper, new JsonObject { ["Wrapper"] = cleared });
+            outer.AddConfiguration(wrapper.Build().GetSection("Wrapper"));
+        });
+
+        failure.ShouldNotBeNull($"{section}: {clear} in a section overlay").Message.ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Inside such a layer, a node with an empty value and children of its own could be an inner clear over inner children
+    /// or an empty parent beside its own children; the inner order cannot be seen, so it is refused with the path-only message.
+    /// </summary>
+    [Theory]
+    [InlineData("Roles")]
+    [InlineData("Auth")]
+    public async Task AnEmptyValueBesideChildrenInASectionOverlay_IsRefused(string section)
+    {
+        (string path, string child, string childValue, string expected) = section == "Roles"
+            ? ("Federation:Host:Roles", "Federation:Host:Roles:Other.Reader:0", "Patient", RolesInvalid)
+            : ("Federation:Shards:0:Auth", "Federation:Shards:0:Auth:Resource", "https://fhir.example", "Federation:Shards:0:Auth: must be an object holding the credential's settings.");
+
         Exception? failure = await TryStartAsync((outer, settings) =>
         {
             AddJson(outer, settings);
             outer.AddConfiguration(new ConfigurationBuilder()
-                .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{key}", (string?)value)])
+                .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{child}", (string?)childValue)])
+                .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{path}", (string?)string.Empty)])
                 .Build()
                 .GetSection("Wrapper"));
         });
 
-        if (expected is null)
-        {
-            failure.ShouldBeNull();
-        }
-        else
-        {
-            failure.ShouldNotBeNull().Message.ShouldBe(expected);
-            failure.Message.ShouldNotContain(value);
-        }
+        failure.ShouldNotBeNull().Message.ShouldBe(expected);
+        failure.Message.ShouldNotContain(childValue);
     }
 
     private static void AddJson(IConfigurationBuilder builder, JsonObject json) =>
         builder.AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(json.ToJsonString())));
 
     // A seeded host with writes off whose configuration the test composes from the scripted host's settings, as JSON.
-    private static async Task<Exception?> TryStartAsync(Action<IConfigurationBuilder, JsonObject> compose)
+    private static async Task<Exception?> TryStartAsync(Action<IConfigurationBuilder, JsonObject> compose, Action<WebApplication>? started = null)
     {
         var setup = new SearchHostSetup();
         try
@@ -346,6 +400,7 @@ public sealed class LayeredOverrideTests
             host.UseRouting();
             host.UsePrimarySearchBudget();
             await host.StartAsync(TestContext.Current.CancellationToken);
+            started?.Invoke(host);
             await host.StopAsync(TestContext.Current.CancellationToken);
             return null;
         }
