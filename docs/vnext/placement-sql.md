@@ -29,13 +29,19 @@ No foreign key crosses sets: a set's objects reference only its own schema, so e
 
 **To add a set**, create its folder and add one line, its name, to `MigrationCatalog.RegisteredSets`, in the position it should run. Its first script creates its schema. The catalog is static: no reflection or assembly scanning discovers sets. Loading fails fast on a malformed file name, a duplicate or missing number, or a script under a folder that is not a registered set.
 
-Each script commits in its own transaction with its history row. Use only DDL that is legal inside a user transaction.
+Each script commits in its own transaction with its history row. The exception is the `control` set's bootstrap: `0001_control_schema` and `0002_schema_migration` run before the history table exists, so they commit together, with both history rows, in one transaction. Use only DDL that is legal inside a user transaction.
+
+The runner owns each script's transaction and database. A script never begins, commits, rolls back or saves a transaction, and never changes database: the loader rejects any line that starts, after optional whitespace, with `BEGIN TRAN`, `BEGIN TRANSACTION`, `BEGIN DISTRIBUTED`, `COMMIT`, `ROLLBACK`, `SAVE TRAN`, `SAVE TRANSACTION` or `USE`, case-insensitive. The rule reads line starts only, so it also rejects a procedure body that manages its own transaction; such a body needs a rule change first. After each script, in its transaction, the runner reads `@@TRANCOUNT`, `XACT_STATE()` and `DB_NAME()` and refuses with `ScriptChangedSession` unless they are 1, 1 and the database it connected to, which catches the same statements placed mid-line. The script's transaction then rolls back. A `COMMIT` or `ROLLBACK` placed mid-line may already have ended that transaction on the server before the check runs, which is why the loader rejects these statements outright.
+
+### History
+
+`[control].[SchemaMigration]` has one row per applied script: `Set`, `Version`, `Name`, `Sha256`, `Sequence` and `AppliedAtUtc`. `Sequence` is an identity, so it records the order the rows were inserted; within a set, versions must have strictly increasing `Sequence` values, or the history is `BrokenHistory`. `AppliedAtUtc` is information only: server clocks can move back, so no check depends on it.
 
 ### Batch rule
 
 Each script is one T-SQL batch and must not contain `GO`: the loader rejects any line matching `^\s*GO\s*(\d+)?\s*$`, case-insensitive. `CREATE SCHEMA`, `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE VIEW` and `CREATE TRIGGER` must each be the first statement in a batch, so a script that creates one of them contains only that one statement. Anything else may be combined.
 
-The runner sends the script text unchanged. It sends `SET XACT_ABORT ON` as its own command before the script, and the history insert as a separate command after it, all in the script's transaction.
+The runner sends the script text unchanged. It sends `SET XACT_ABORT ON; SET LOCK_TIMEOUT <StatementLockTimeout>;` as its own command before the script, and the session check and history insert as separate commands after it, all in the script's transaction.
 
 ### Checksum rule
 
@@ -47,7 +53,7 @@ FHIR ids are case-sensitive; the default collation of a database usually is not.
 
 > Every character column in our schemas (`control`, and later `unit`, `ledger`, `placement`) declares an explicit `_BIN2` collation (`Latin1_General_100_BIN2`, or `Latin1_General_100_BIN2_UTF8` for varchar). Persisted keys and identity bytes use `varbinary`/`binary`.
 
-Both entry points enforce it through `sys.columns`, `sys.tables` and `sys.schemas`. A `char`, `varchar`, `nchar` or `nvarchar` column in a registered schema whose collation ends in neither `_BIN2` nor `_BIN2_UTF8` fails with `NonBinaryCollation`. Migration checks it before each script commits, so a script that adds a folding column commits nothing. Verification checks the whole schema, so it also catches a column added outside the runner.
+Both entry points enforce it through `sys.columns`, `sys.objects`, `sys.table_types` and `sys.schemas`. A `char`, `varchar`, `nchar` or `nvarchar` column of a table, view, inline or multi-statement table-valued function, or user-defined table type in a registered schema, whose collation ends in neither `_BIN2` nor `_BIN2_UTF8`, fails with `NonBinaryCollation`. Migration checks the whole schema once after reading the history, even when nothing is pending, and again before each script commits, so a script that adds a folding column commits nothing. Verification checks the whole schema. Both therefore catch a column added outside the runner.
 
 ## Identities and grants
 
@@ -59,7 +65,7 @@ The **migrator** runs `MigrateAsync` as a deployment step. It creates schemas an
 ALTER ROLE [db_owner] ADD MEMBER [migrator];
 ```
 
-The **runtime** identity runs `VerifyAsync` and nothing else here. It needs `SELECT` on the history and `VIEW DEFINITION` on each registered schema that has applied scripts. Without `VIEW DEFINITION`, `sys.columns` silently hides the tables, so the collation check would pass on columns it cannot see; verification refuses with `MetadataNotVisible` instead. READ_COMMITTED_SNAPSHOT is read from the current database's row in `sys.databases`, which every user can see, so it needs no grant.
+The **runtime** identity runs `VerifyAsync` and nothing else here. It needs `SELECT` on the history and `VIEW DEFINITION` on each registered schema that has applied scripts, and no object-level `DENY` in a registered schema, which would hide objects from the check just as a missing grant does. Without `VIEW DEFINITION`, `sys.columns` silently hides the tables, so the collation check would pass on columns it cannot see; verification refuses with `MetadataNotVisible` instead. READ_COMMITTED_SNAPSHOT is read from the current database's row in `sys.databases`, which every user can see, so it needs no grant.
 
 ```sql
 GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [runtime];
@@ -70,18 +76,27 @@ GRANT VIEW DEFINITION ON SCHEMA::[control] TO [runtime];
 -- GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [runtime];
 ```
 
-A runtime identity without `SELECT` on the history cannot see the table, so it reads as an unmigrated database and verification fails with `Pending`; the message names the missing grant as a possible cause.
+A runtime identity without `SELECT` on the history fails either way:
+
+- without `VIEW DEFINITION` on `[control]` either, it cannot see the table, so it reads as an unmigrated database and verification fails with `Pending`; the message names the missing grant as a possible cause;
+- with `VIEW DEFINITION` on `[control]`, it sees the table, and reading it fails with `SqlException` 229 (permission denied).
 
 ## Applock and timeout
 
-`MigrateAsync` opens its own connection with `Pooling=false`, whatever the caller's connection string says, so closing it always ends the session. It then takes:
+`MigrateAsync` opens its own connection with `Pooling=false` and `ConnectRetryCount=0`, whatever the caller's connection string says, so closing it always ends the session and a dropped connection is never silently replaced by a new session that does not hold the lock. It then takes:
 
 ```sql
 EXEC sp_getapplock @Resource = 'Ignixa.Federation/migrate', @LockMode = 'Exclusive', @LockOwner = 'Session',
     @LockTimeout = <PlacementMigrationOptions.LockTimeout>, @DbPrincipal = 'db_owner';
 ```
 
-`LockTimeout` defaults to 60 seconds and accepts 1 ms up to `int.MaxValue` ms. A negative return code throws `PlacementMigrationLockException`, which names the resource, the timeout and the return code; the caller may retry. The lock is held while the history is read and every pending script applies, and is released with `sp_releaseapplock` in a `finally`, including after a failure, before the connection closes. Two concurrent migrators therefore serialize: one applies the scripts, and the other then finds nothing pending.
+The lock uses the `db_owner` principal so that only members of `db_owner` can request it; an identity that is not an owner cannot take the lock first and block every migration.
+
+`LockTimeout` defaults to 60 seconds and accepts 1 ms up to `int.MaxValue` ms. A negative return code throws `PlacementMigrationLockException`, which names the resource, the timeout and the return code, and says why: -1, another migrator held it for the whole timeout; -2, the request was cancelled; -3, it was a deadlock victim; -999, a parameter or call error. Nothing was read or changed, and the caller may retry. The lock is held while the history is read and every pending script applies, and is released with `sp_releaseapplock` in a `finally`, including after a failure, before the connection closes. Two concurrent migrators therefore serialize: one applies the scripts, and the other then finds nothing pending.
+
+Before each commit, the runner checks with `APPLOCK_MODE` that its session still holds the lock. If it does not, for example because a script released it, the script rolls back without its history row and the run fails with `LockLost`; another migrator could be running, so rerun the migration.
+
+Each statement of a script waits at most `PlacementMigrationOptions.StatementLockTimeout` for a lock, such as the schema-modification lock an `ALTER TABLE` needs; it defaults to 60 seconds and accepts 1 ms up to `int.MaxValue` ms. A script blocked longer, typically by a writer that was not drained, fails with `SqlException` 1222 and rolls back, rather than holding the applock indefinitely. Drain writers before migrating; this timeout only bounds the damage when that was missed.
 
 ## Fail-closed checks
 
@@ -89,20 +104,22 @@ EXEC sp_getapplock @Resource = 'Ignixa.Federation/migrate', @LockMode = 'Exclusi
 |---|---|---|---|
 | `Drift` | An applied script's name or checksum differs from the embedded one. | Refuses | Refuses |
 | `Ahead` | The history has a set, or a version within a set, that this binary does not know. | Refuses | Refuses |
-| `BrokenHistory` | A set's history has a gap, or records a later version as applied before an earlier one. | Refuses | Refuses |
+| `BrokenHistory` | A set's history has a gap, or records a later version with a lower or equal `Sequence` than an earlier one. | Refuses | Refuses |
 | `ReadCommittedSnapshotOff` | READ_COMMITTED_SNAPSHOT is OFF. It must be ON, the Azure SQL Database default; the migrator never changes it. | Refuses | Refuses |
-| `NonBinaryCollation` | A character column in a registered schema is not `_BIN2`. | Refuses the script | Refuses |
+| `NonBinaryCollation` | A character column of a table, view, table-valued function or table type in a registered schema is not `_BIN2`. | Refuses, before any script or before the offending script commits | Refuses |
 | `NotMigrator` | The identity is not a member of `db_owner`. | Refuses | — |
 | `Pending` | An embedded script is not applied: the database is behind the binary. | Applies it | Refuses |
 | `MetadataNotVisible` | The identity lacks `VIEW DEFINITION` on a schema with applied scripts. | — | Refuses |
+| `ScriptChangedSession` | After a script, the session's transaction count, transaction state or database is not what the runner set up. | Refuses the script | — |
+| `LockLost` | Before a script commits, the session no longer holds the migration applock. | Refuses the script | — |
 
-A refusal changes nothing. All of these throw `PlacementSchemaException` with the `Kind` above. A script that fails part-way rolls back with its history row, so no partial DDL remains, and the scripts before it stay committed. `VerifyAsync` only reads.
+All of these throw `PlacementSchemaException` with the `Kind` above. For scripts that keep the transaction rule, a refusal never leaves a script committed without its history row, and never partial DDL: the refused script, or a script that fails part-way, rolls back with its history row. A Migrate refusal or failure after some scripts of the same run have committed leaves those scripts committed and recorded; rerunning applies the rest. A refusal before any script, and every `VerifyAsync` call, changes nothing.
 
 ## Upgrade order
 
 An older binary refuses a database that is ahead of it (`Ahead`), and a newer binary refuses to serve a database that is behind it (`Pending`). Deploy in this order:
 
-1. stop or drain writers;
+1. stop or drain writers, so no script waits on their locks;
 2. run the migration with the migrator identity;
 3. start the new version, which verifies with the runtime identity before it serves.
 

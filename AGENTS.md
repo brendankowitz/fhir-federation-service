@@ -36,6 +36,7 @@ tools/     Dev scripts
 * `Shards` makes HTTP calls to backends. It has no ASP.NET dependency.
 * `Api` is the host. Endpoints, authentication, dependency injection, and response shaping live here.
 * Dependencies point one way: `Api` references `Shards` and `Core`, and `Shards` references `Core`.
+* `Placement.Sql` references `Core` only; it has no ASP.NET dependency.
 * The sample client in `samples/` uses only the public HTTP wire contract. It references no `src/` project.
 * Parse external data into domain types at the boundary. Inside the boundary, trust the types and do not re-validate.
 
