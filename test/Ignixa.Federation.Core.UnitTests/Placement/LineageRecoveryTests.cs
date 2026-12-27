@@ -162,7 +162,7 @@ public sealed class LineageRecoveryTests
     }
 
     [Fact]
-    public void Witness_RefusesAMarkerOnAnotherShardOrOutsideTheMarkerNamespace()
+    public void Witness_RefusesAnythingButACanonicalMarkerOnTheObservedShard()
     {
         ControlMarkerId marker = ControlMarkerId.New();
 

@@ -236,6 +236,10 @@ public interface IPlacementCatalog
     /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
     /// <see cref="PlacementUnavailableException"/>.
     /// </para>
+    /// <para>
+    /// Provider obligation: accept an <paramref name="identity"/> in the <see cref="Identity.ReservedIdNamespace"/> root only as
+    /// the sentinel of a bound create target (<see cref="AdmissionBinding.Sentinels"/>).
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementConflictException">
