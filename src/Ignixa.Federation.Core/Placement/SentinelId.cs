@@ -4,13 +4,16 @@ using Ignixa.Federation.Core.Identity;
 namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
-/// The gateway-generated sentinel paired with one create entry. It is reserved with its target in one unit under
-/// identity-class K on the same shard, stays <see cref="IdentityState.Reserved"/> permanently, and is never committed.
+/// The gateway-generated sentinel paired with one create entry. The catalog reserves it with its target in one unit
+/// under identity-class K on the same shard, keeps it <see cref="IdentityState.Reserved"/> permanently, and never
+/// commits it.
 /// </summary>
 /// <remarks>
-/// Reservation, not randomness, proves it was never allocated. Canonical form only: the sentinel prefix of
-/// <see cref="ReservedIdNamespace"/> and 32 lowercase hex digits, so ordinal equality is exact. A sealed record with a
-/// private constructor, so every instance is canonical.
+/// The catalog's reservation, not the value or its randomness, proves it was never allocated. A catalog-only
+/// reservation: it is never the id of a resource written to any backend, though it does appear on the wire, in the
+/// create's <c>_id=</c> search criterion.
+/// Canonical form only: the sentinel prefix of <see cref="ReservedIdNamespace"/> and 32 lowercase hex digits, so
+/// ordinal equality is exact. A sealed record with a private constructor, so every instance is canonical.
 /// </remarks>
 public sealed record SentinelId
 {

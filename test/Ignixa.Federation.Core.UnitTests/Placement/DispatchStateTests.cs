@@ -44,7 +44,7 @@ public sealed class DispatchStateTests
     }
 
     [Fact]
-    public void Binding_RefusesAMissingSentinelOrOneWhoseTargetIsNotBound()
+    public void Binding_RefusesANullSentinelOrOneWhoseTargetIsNotBound()
     {
         Should.Throw<ArgumentException>(() => Bind([X], new() { [Y] = SentinelId.New() }));
         Should.Throw<ArgumentException>(() => Bind([X], new() { [X] = null! }));

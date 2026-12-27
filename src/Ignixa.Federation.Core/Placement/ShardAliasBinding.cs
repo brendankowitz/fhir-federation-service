@@ -2,7 +2,10 @@ using Ignixa.Federation.Core.Shards;
 
 namespace Ignixa.Federation.Core.Placement;
 
-/// <summary>A shard's alias as bound at a write activation; permanent from then on.</summary>
+/// <summary>
+/// A shard's alias and stable registry id, as a write activation persists them. Only the activation's persisted
+/// record binds the alias, permanently from then on; this value binds nothing.
+/// </summary>
 /// <param name="Alias">The shard's alias.</param>
 /// <param name="Shard">The shard's stable registry id.</param>
 public sealed record ShardAliasBinding(ShardAlias Alias, ShardId Shard)

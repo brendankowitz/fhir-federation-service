@@ -89,7 +89,7 @@ The 2025 prototype (≈14.5K LOC) proved the execution patterns but was coupled 
 }
 ```
 
-- `BaseUrl` is client-visible (it forms `fullUrl`). `Alias` is a short, stable, URL-safe name used in the federation-proxied read route, the `source-shard` extension and logs. Once writes have been activated on a shard, its alias is bound to its `Id` for good: the registry refuses renaming it, and an alias is never reused for another `Id`, even after the shard is removed. Renaming means registering a new shard, with a new lineage.
+- `BaseUrl` is client-visible (it forms `fullUrl`). `Alias` is a short, stable, URL-safe name used in the federation-proxied read route, the `source-shard` extension and logs. Once writes have been activated on a shard, its alias is bound to its `Id` for good: the activation's persisted bindings refuse renaming it or reusing the alias for another `Id`, even after the shard is removed. Renaming means registering a new shard, with a new lineage.
 - `LinkBaseAliases` lists other base forms the shard is known by (custom domain, private-link host); references and backend links in any listed form are normalised to `BaseUrl`.
 - Shard **ordinal** = registry position; it defines unsorted emission order and the sort tie-break.
 - Registry version = content hash of `(Id, Alias, BaseUrl, LinkBaseAliases, Profile, ordinal)` **[call]**. Static configuration in v1.

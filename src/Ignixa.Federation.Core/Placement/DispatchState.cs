@@ -16,11 +16,13 @@ public sealed class AdmissionBinding
     /// <param name="identities">Every exact identity the admission mutates, all on the target shard.</param>
     /// <param name="sentinels">
     /// The sentinel frozen for each create entry, keyed by the entry's target in <paramref name="identities"/>;
-    /// <see langword="null"/> or empty when the admission has no create entry that needs one.
+    /// <see langword="null"/> or empty when the admission has no create entry. The binding does not know which
+    /// identities are creates, so it cannot tell that one lacks its sentinel; dispatch corroboration, which knows each
+    /// entry's interaction, refuses a create without one.
     /// </param>
     /// <exception cref="ArgumentException">
-    /// The identities are empty, span another shard or include a reserved control id; or a sentinel is missing, keyed by
-    /// an unbound identity, or shared by two targets.
+    /// The identities are empty, span another shard or include a reserved control id; or a sentinel is
+    /// <see langword="null"/>, keyed by an identity that is not bound, or shared by two targets.
     /// </exception>
     public AdmissionBinding(
         string ledgerKey,
@@ -50,7 +52,7 @@ public sealed class AdmissionBinding
         Sentinels = (sentinels ?? FrozenDictionary<QualifiedIdentity, SentinelId>.Empty).ToFrozenDictionary();
         if (Sentinels.Any(pair => pair.Value is null || !Identities.Contains(pair.Key)))
         {
-            throw new ArgumentException("Expected one sentinel for each bound create target.", nameof(sentinels));
+            throw new ArgumentException("Expected each sentinel to be non-null and keyed by a bound identity.", nameof(sentinels));
         }
 
         if (Sentinels.Values.Distinct().Count() != Sentinels.Count)
@@ -80,7 +82,10 @@ public sealed class AdmissionBinding
     /// <summary>Gets the sentinel frozen for each create target; empty when there is none.</summary>
     public FrozenDictionary<QualifiedIdentity, SentinelId> Sentinels { get; }
 
-    /// <summary>Gets each sentinel's exact identity, reserved in the same unit as its target and never committed.</summary>
+    /// <summary>
+    /// Gets each sentinel's exact identity, on its target's shard and type; the catalog reserves it with its target
+    /// and never commits it.
+    /// </summary>
     public IEnumerable<QualifiedIdentity> SentinelIdentities => Sentinels.Select(pair => pair.Value.For(pair.Key));
 }
 
