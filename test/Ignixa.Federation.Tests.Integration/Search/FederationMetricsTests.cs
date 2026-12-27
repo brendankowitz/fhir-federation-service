@@ -558,8 +558,8 @@ public sealed class FederationMetricsTests
     {
         const int Runs = 3;
 
-        // The event is process-wide: another test's leftover task can surface here. Only a fault from the export path (the
-        // OpenTelemetry SDK or exporter, or the host's export composition) fails this test; any other is printed in full.
+        // The event is process-wide, so another test's leftover task can surface here too. Until the source of the faults
+        // seen in CI is known, any unobserved exception fails this test, with every one printed in full in the failure.
         var unobserved = new ConcurrentQueue<Exception>();
         void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) => unobserved.Enqueue(e.Exception);
         TaskScheduler.UnobservedTaskException += OnUnobserved;
@@ -625,18 +625,9 @@ public sealed class FederationMetricsTests
 
         TestContext.Current.SendDiagnosticMessage(
             $"Disposal under a flush (s): {string.Join(", ", disposals.Select(d => d.TotalSeconds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)))}");
-        static bool FromTheExportPath(Exception fault) =>
-            fault.ToString() is var text
-            && (text.Contains("OpenTelemetry", StringComparison.Ordinal)
-                || text.Contains(nameof(FederationMetricsComposition), StringComparison.Ordinal));
-        Exception[] faults = [.. unobserved];
-        foreach (Exception other in faults.Where(f => !FromTheExportPath(f)))
-        {
-            TestContext.Current.SendDiagnosticMessage($"Unobserved task exception from outside the export path (not failing this test):{Environment.NewLine}{other}");
-            TestContext.Current.TestOutputHelper?.WriteLine($"Unobserved task exception from outside the export path:{Environment.NewLine}{other}");
-        }
-
-        faults.Where(FromTheExportPath).Select(f => f.ToString()).ShouldBeEmpty();
+        string[] faults = [.. unobserved.Select(f => f.ToString())];
+        faults.ShouldBeEmpty(
+            $"unobserved task exceptions, each with its full stack:{Environment.NewLine}{string.Join(Environment.NewLine + "-----" + Environment.NewLine, faults)}");
         disposals.Max().ShouldBeLessThan(TimeSpan.FromSeconds(10), "the SDK waits about 5 s per provider, not the 60 s export timeout");
     }
 
