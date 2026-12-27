@@ -120,9 +120,10 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
 
         TestContext.Current.TestOutputHelper?.WriteLine($"{mode}: {exercised} of {attempts} attempts cut the reservation");
         await File.AppendAllTextAsync(
-            Environment.GetEnvironmentVariable("IGNIXA_DIAG_LOG") ?? Path.Combine(Path.GetTempPath(), "counter-diag.log"),
+            (Environment.GetEnvironmentVariable("IGNIXA_DIAG_LOG") ?? Path.Combine(Path.GetTempPath(), "counter-diag.log")) + ".cut.log",
             $"CUT TEST {mode}: {exercised} of {attempts} attempts cut the reservation{Environment.NewLine}", Ct);
         exercised.ShouldBeGreaterThan(0, $"none of {attempts} attempts cut the reservation: each went out on a connection opened after arming");
+        exercised.ShouldBe(Rounds, "DO NOT MERGE: the evidence run requires every round to be exercised");
     }
 
     // One attempt: a relayed counter reserves a warm-up block (opening the pooled relayed connection), the relay is armed
