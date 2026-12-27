@@ -1,6 +1,6 @@
 # Placement SQL schema
 
-**Status:** P1a, plus A3.1. The migration runner and its checks are implemented. The `unit` set holds the activation row and the `ledger` set the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` holds only its schema. No host calls the runner or the ledger yet. `VerifyAsync` compares the schema shape with a clean-install manifest ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)).
+**Status:** P1a, plus A3.1 and A3.2. The migration runner and its checks are implemented. The `unit` set holds the activation row and the `ledger` set the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` holds only its schema. The unit of work that takes F on the activation row and K application locks is A3.2 (see [write placement](write-placement.md#a32-implementation-unit-of-work-locks-and-runner)). No host calls the runner or the ledger yet. `VerifyAsync` compares the schema shape with a clean-install manifest ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)).
 
 The placement store keeps its state in one Azure SQL database. Its schema is forward-only: scripts embedded in the binary are applied in a fixed order, each exactly once, and every mismatch the checks can see between the database and the binary is refused rather than repaired. There are no down scripts, no repair command and no automatic fix. The checks cover the applied history, the exact-comparison rule, READ_COMMITTED_SNAPSHOT and, on verification, the shape of every registered schema against a clean-install manifest; see [What verification proves](#what-verification-proves).
 
@@ -112,14 +112,22 @@ The runtime identity's data grants are exactly what its code uses; each slice th
 | Object | Runtime grant | Used by |
 |---|---|---|
 | `[control].[SchemaMigration]` | `SELECT` | `VerifyAsync` |
-| `[unit].[Activation]` | None | No A3.1 runtime code reads it. A3.2's activation fence F, its first runtime reader, adds `SELECT`; `UPDATE` for the gate and the published watermark comes later. |
-| `[ledger].[Intent]` | `SELECT`, `INSERT` | The ledger's claim (insert `Claimed` if L has no row) and read by L. A3.2 onward adds `UPDATE` for transitions; nothing ever deletes. |
+| `[unit].[Activation]` | `SELECT` | The unit of work's shared fence F and its activation check (A3.2). `UPDATE` for the gate and the published watermark arrives with A3.3. |
+| `[ledger].[Intent]` | `SELECT`, `INSERT` | The ledger's claim (insert `Claimed` if L has no row) and read by L. A3.3 onward adds `UPDATE` for transitions; nothing ever deletes. |
 | `[ledger].[OperationIdentity]` | `SELECT`, `INSERT` | The frozen barrier, written with the claim and read with the record. Never updated or deleted. |
 
 ```sql
+GRANT SELECT ON OBJECT::[unit].[Activation] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [runtime];
 ```
+
+**A3.2 runtime needs.** The unit of work adds one grant, `SELECT` on `[unit].[Activation]`:
+- F is a `HOLDLOCK` read of `[unit].[Activation]`, the first runtime read of that row, so A3.2 adds that `SELECT` (A3.1 grants nothing on it);
+- K is `sp_getapplock` with `@LockOwner = 'Transaction'`, which every database user may execute through `public`;
+- nothing new is read or written on any table.
+
+`UnitOfWorkTests.TheRuntimeIdentity_OpensAndCommitsUnits_WithA32sGrants` runs units under exactly these grants, and fails without the new `SELECT`.
 
 The ledger never stores replay facts unencrypted: `[ledger].[Intent].[Facts]` holds them sealed by an `IReplayFactProtector` (authenticated encryption bound to L, the pinned target in `[TargetShardAlias]`, `[TargetGeneration]` and `[TargetEpoch]`, and the key version, which `[FactsKeyVersion]` records). There is no production protector yet, so the ledger store refuses to start; replay key custody awaits a ruling.
 
@@ -230,6 +238,7 @@ The container tests use SQL authentication against SQL Server on Linux. These ne
 - failover: a session applock is lost when the session is, so a migrator that loses its connection mid-migration must be rerun, and the history must show only fully committed scripts;
 - point-in-time and geo restore, after which the restored database's history is verified like any other;
 - Blob immutability for the placement evidence, which this project does not touch;
+- for the unit of work (A3.2): that F and every K application lock are lost with the session on failover, so an in-flight unit ends rolled back or with an unknown COMMIT, never half-locked; that a unit's restart after failover takes F against the same activation row; and the deadlock and lock-timeout behaviour under Azure SQL's resource governance;
 - the manifest's normalized text (constraint and module definitions, type names) on Azure SQL Database: it is generated and proven only on the container engine, so an Azure engine that normalizes a definition differently would refuse a correctly migrated database with `SchemaShapeMismatch`;
 - Azure automatic tuning: its `CREATE_INDEX` and `DROP_INDEX` options add and drop indexes outside the runner, which verification refuses, stopping every host. Turn them off on the placement database: `ALTER DATABASE CURRENT SET AUTOMATIC_TUNING (CREATE_INDEX = OFF, DROP_INDEX = OFF);`
 - for the ledger (A3.1): that `[ledger].[Intent]`'s claim stays unique across a failover (a claim whose commit outcome is unknown is re-read, never retried as new), that a restored database's ledger rows still open with the replay keys of their key versions, and the runtime grants above under an Entra identity. These are Hazel's HA drills; the container tests prove SQL Server behaviour only.

@@ -8,7 +8,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This is the only precommit condition that restarts a unit. It is raised before any write under the missing key.
+/// It is raised before any write under the missing key. The other precommit restarts are settlement of an unsealed
+/// predecessor and a deadlock victim (<see cref="PlacementDeadlockVictimException"/>); all share one budget.
 /// Discovery reads may already have run; under <c>READCOMMITTEDLOCK</c> they take only statement-duration row locks,
 /// never a K application lock, so nothing outside K is held.
 /// </para>
