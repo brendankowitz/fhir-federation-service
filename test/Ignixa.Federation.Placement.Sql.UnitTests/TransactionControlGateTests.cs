@@ -82,7 +82,36 @@ public sealed class TransactionControlGateTests
     [InlineData("CREATE SYNONYM [demo].[Run] FOR [master].[sys].[SP_RELEASEAPPLOCK];", "CREATE SYNONYM")]
     [InlineData("CREATE SYNONYM [demo].[Run] FOR \"sys\".\"sp_prepexec\";", "CREATE SYNONYM")]
     [InlineData("EXEC(N'CREATE SYNONYM [demo].[Run] FOR sys.sp_cursoropen;')", "CREATE SYNONYM")]
-    public void Check_RefusesTransactionSessionOrApplockControlOutsideAProcedureBody(string sql, string expected)
+    [InlineData("EXEC [demo].[Answer];", "EXEC of procedure demo.Answer")]
+    [InlineData("EXECUTE demo.p @a = 1;", "EXEC of procedure demo.p")]
+    [InlineData("exec \"demo\".\"P\";", "EXEC of procedure demo.P")]
+    [InlineData("EXEC [db].[demo].[P];", "EXEC of procedure db.demo.P")]
+    [InlineData("demo.P;", "EXEC of procedure demo.P")]
+    [InlineData("DECLARE @r int; EXEC @r = [demo].[P];", "EXEC of procedure demo.P")]
+    [InlineData("DECLARE @p sysname = N'demo.P'; EXECUTE @p;", "variable")]
+    [InlineData("INSERT INTO t EXEC [demo].[P];", "EXEC of procedure demo.P")]
+    [InlineData("IF 1 = 1 EXEC demo.P;", "EXEC of procedure demo.P")]
+    [InlineData("WHILE 1 = 0 EXEC demo.P;", "EXEC of procedure demo.P")]
+    [InlineData("BEGIN EXEC demo.P; END", "EXEC of procedure demo.P")]
+    [InlineData("BEGIN TRY EXEC demo.P; END TRY BEGIN CATCH SELECT 1; END CATCH", "EXEC of procedure demo.P")]
+    [InlineData("BEGIN TRY SELECT 1; END TRY BEGIN CATCH EXEC demo.P; END CATCH", "EXEC of procedure demo.P")]
+    [InlineData("EXEC(N'EXEC [demo].[P];')", "EXEC of procedure demo.P")]
+    [InlineData("EXEC sp_executesql N'demo.P;'", "EXEC of procedure demo.P")]
+    [InlineData("EXEC sp_getapplock @Resource = N'r', @LockMode = N'Shared';", "EXEC of procedure sp_getapplock")]
+    [InlineData("EXEC sp_executesql_helper;", "EXEC of procedure sp_executesql_helper")]
+    [InlineData("EXEC [demo].[sp_executesql] N'SELECT 1';", "EXEC of procedure demo.sp_executesql")]
+    [InlineData("EXEC [linked].[master].[sys].[sp_executesql] N'SELECT 1';", "EXEC of procedure linked.master.sys.sp_executesql")]
+    [InlineData("CREATE TRIGGER [demo].[T] ON [demo].[X] AFTER INSERT AS SELECT 1;", "CREATE TRIGGER")]
+    [InlineData("CREATE TRIGGER [T] ON DATABASE FOR CREATE_TABLE AS SELECT 1;", "CREATE TRIGGER")]
+    [InlineData("CREATE TRIGGER [T] ON ALL SERVER FOR LOGON AS SELECT 1;", "CREATE TRIGGER")]
+    [InlineData("ALTER TRIGGER [demo].[T] ON [demo].[X] AFTER INSERT AS SELECT 1;", "ALTER TRIGGER")]
+    [InlineData("ALTER TRIGGER [T] ON DATABASE FOR DROP_TABLE AS SELECT 1;", "ALTER TRIGGER")]
+    [InlineData("CREATE OR ALTER TRIGGER [demo].[T] ON [demo].[X] INSTEAD OF DELETE AS SELECT 1;", "CREATE OR ALTER TRIGGER")]
+    [InlineData("ENABLE TRIGGER [demo].[T] ON [demo].[X];", "ENABLE TRIGGER")]
+    [InlineData("ENABLE TRIGGER ALL ON DATABASE;", "ENABLE TRIGGER")]
+    [InlineData("ALTER TABLE [demo].[X] ENABLE TRIGGER [T];", "ENABLE TRIGGER")]
+    [InlineData("EXEC(N'CREATE TRIGGER [demo].[T] ON [demo].[X] AFTER INSERT AS SELECT 1;')", "CREATE TRIGGER")]
+    public void Check_RefusesTransactionSessionApplockOrCallControlOutsideAProcedureBody(string sql, string expected)
     {
         IReadOnlyList<string> violations = TransactionControlGate.Check(sql);
 
@@ -101,10 +130,7 @@ public sealed class TransactionControlGateTests
     [InlineData("EXEC(N'CREATE SCHEMA [demo] AUTHORIZATION [dbo];')")]
     [InlineData("EXEC(N'SELECT ''COMMIT'';')")]
     [InlineData("EXEC sp_executesql N'SELECT 1;'")]
-    [InlineData("EXEC [demo].[Answer];")]
-    [InlineData("EXEC sp_getapplock @Resource = N'r', @LockMode = N'Shared';")]
     [InlineData("CREATE SYNONYM [demo].[XAlias] FOR [demo].[X];")]
-    [InlineData("EXEC sp_executesql_helper;")]
     [InlineData(
         """
         CREATE PROCEDURE [demo].[Append] AS
@@ -127,8 +153,26 @@ public sealed class TransactionControlGateTests
     [InlineData("CREATE PROCEDURE [demo].[P] AS EXEC sp_releaseapplock @Resource = N'r'; DECLARE @s nvarchar(max) = N''; EXEC (@s);")]
     [InlineData("EXEC(N'CREATE PROCEDURE [demo].[P] AS BEGIN SET XACT_ABORT ON; BEGIN TRAN; COMMIT; IF @@TRANCOUNT > 0 ROLLBACK; END')")]
     [InlineData("EXEC sp_executesql N'CREATE PROCEDURE [demo].[P] AS BEGIN TRAN; ROLLBACK;';")]
-    public void Check_AllowsPlainScripts_LiteralExec_AndTransactionControlInsideAProcedureBody(string sql)
+    [InlineData("EXEC sys.sp_executesql N'SELECT 1;'")]
+    [InlineData("EXEC [master].[sys].[sp_executesql] N'SELECT 1;'")]
+    [InlineData("CREATE PROCEDURE [demo].[Outer] AS EXEC [demo].[Inner];")]
+    [InlineData("CREATE OR ALTER PROCEDURE [demo].[Outer] AS BEGIN IF 1 = 1 EXEC demo.Callee; INSERT INTO t EXEC demo.Callee; END")]
+    [InlineData("EXEC(N'CREATE PROCEDURE [demo].[Outer] AS EXEC [demo].[Inner];')")]
+    [InlineData("DISABLE TRIGGER [demo].[T] ON [demo].[X];")]
+    public void Check_AllowsPlainScripts_LiteralExec_AndCallsOrTransactionControlInsideAProcedureBody(string sql)
     {
         TransactionControlGate.Check(sql).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Check_RefusesACallToAProcedureThatAnEarlierScriptDefined()
+    {
+        // Each script is gated on its own, as the shipped-script theory does: the definition passes, but a later
+        // script's call to it is refused, because the body would run inside that later script's transaction.
+        const string defines = "CREATE PROCEDURE [demo].[Finish] AS COMMIT;";
+        const string calls = "INSERT INTO [demo].[X] ([Id]) VALUES (1); EXEC [demo].[Finish];";
+
+        TransactionControlGate.Check(defines).ShouldBeEmpty();
+        TransactionControlGate.Check(calls).ShouldHaveSingleItem().ShouldContain("EXEC of procedure demo.Finish");
     }
 }

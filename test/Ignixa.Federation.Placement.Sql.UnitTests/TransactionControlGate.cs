@@ -6,42 +6,58 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 
 /// <summary>
 /// The build gate for migration scripts: parses a script with the newest T-SQL parser and lists every statement that
-/// would take the runner's transaction, session or applock out of its hands. The runner wraps each script in its own
-/// transaction under <c>SET XACT_ABORT ON</c>, holding a session applock; a script that commits, rolls back or begins a
-/// transaction, changes database, turns those settings off or releases the lock can leave work committed without a
-/// history row, which the runner can detect afterwards but never undo.
+/// would take the runner's transaction, session or applock out of its hands, or run code the gate cannot see. The
+/// runner wraps each script in its own transaction under <c>SET XACT_ABORT ON</c>, holding a session applock; a script
+/// that commits, rolls back or begins a transaction, changes database, turns those settings off or releases the lock,
+/// directly or through a procedure or trigger, can leave work committed without a history row, which the runner can
+/// detect afterwards but never undo.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Refused anywhere outside a procedure body, including inside <c>IF</c>, <c>WHILE</c>, <c>BEGIN…END</c> and
 /// <c>TRY…CATCH</c>: <c>BEGIN [DISTRIBUTED] TRAN[SACTION]</c>, <c>COMMIT</c>, <c>ROLLBACK</c> and <c>SAVE TRAN</c> in
 /// every form, <c>USE</c>, <c>SET XACT_ABORT</c>, <c>SET IMPLICIT_TRANSACTIONS</c>, <c>SET ANSI_DEFAULTS</c> (which
-/// sets implicit transactions with it), and <c>EXEC</c> of <c>sp_releaseapplock</c> under any schema, quoting or case.
-/// A script that does not parse is refused too.
+/// sets implicit transactions with it), and every procedure call. A script that does not parse is refused too.
+/// </para>
+/// <para>
+/// A procedure call runs a body the gate never sees inside the runner's transaction, including one an earlier
+/// migration created, so every call is refused: <c>EXEC</c> or <c>EXECUTE</c> of a named procedure under any schema,
+/// quoting or case, a bare procedure name as a batch's first statement, <c>EXEC @variable</c>, <c>EXEC @r = …</c> and
+/// <c>INSERT … EXEC</c>. The only exceptions are <c>sp_executesql</c> (below) and the system procedures on
+/// <see cref="Visitor.AllowedSystemProcedures"/>, each listed with why it cannot touch the transaction; both match
+/// only an unqualified or <c>sys</c>-qualified name, so a user procedure of the same name in another schema is still a
+/// call. Triggers are refused the same way: <c>CREATE</c>, <c>ALTER</c> and <c>CREATE OR ALTER TRIGGER</c> at any
+/// scope (a table, <c>ON DATABASE</c>, <c>ON ALL SERVER</c>), <c>ENABLE TRIGGER</c> and
+/// <c>ALTER TABLE … ENABLE TRIGGER</c>, because a trigger runs its body inside the transaction of whatever statement
+/// fires it, including a later migration's. A trigger that exists outside the migrations is out of the gate's reach;
+/// the runner's runtime checks are the second line for it.
 /// </para>
 /// <para>
 /// Dynamic SQL is checked by the same rules: <c>EXEC('…')</c> and <c>sp_executesql N'…'</c> are parsed and checked
-/// recursively when the string is a single literal. Any other string (a variable, a concatenation) and a procedure
-/// named by a variable are refused, because the gate cannot see what they run. The other system procedures that run a
-/// string or a prepared statement (<c>sp_sqlexec</c>, <c>sp_prepare</c>, <c>sp_prepexec</c>, <c>sp_execute</c>,
-/// <c>sp_cursoropen</c>, <c>sp_cursorprepare</c>, <c>sp_cursorprepexec</c>, <c>sp_cursorexecute</c>) are refused
-/// outright under any schema, quoting or case, and so is <c>CREATE SYNONYM</c> for any of them, for
-/// <c>sp_releaseapplock</c> or for <c>sp_executesql</c>, since a call through it would escape these name checks.
+/// recursively when the string is a single literal. Any other string (a variable, a concatenation) is refused, because
+/// the gate cannot see what it runs. <c>sp_releaseapplock</c> and the other system procedures that run a string or a
+/// prepared statement (<c>sp_sqlexec</c>, <c>sp_prepare</c>, <c>sp_prepexec</c>, <c>sp_execute</c>,
+/// <c>sp_cursoropen</c>, <c>sp_cursorprepare</c>, <c>sp_cursorprepexec</c>, <c>sp_cursorexecute</c>) are refused as
+/// calls with a specific reason, and so is <c>CREATE SYNONYM</c> for any of them or for <c>sp_executesql</c>; a call
+/// through any synonym is refused as a call anyway, so this only names the mistake earlier.
 /// </para>
 /// <para>
 /// A <c>CREATE</c>, <c>ALTER</c> or <c>CREATE OR ALTER PROCEDURE</c> body is exempt and not walked: creating the
 /// procedure does not run it, and a ledger procedure must manage its own transaction when it is called. The exemption
-/// applies equally to a procedure created inside an <c>EXEC</c> literal. Trigger and function bodies get no exemption:
-/// a trigger fires inside the transaction of the statement that fired it, including a later migration script's, so its
-/// <c>COMMIT</c> or <c>ROLLBACK</c> would end that transaction; T-SQL functions cannot contain these statements at all.
+/// applies equally to a procedure created inside an <c>EXEC</c> literal, and calls inside the body are not refused,
+/// since the definition alone runs nothing: the refusal falls on the script that calls it, so
+/// <c>EXEC(N'CREATE PROCEDURE [demo].[P] AS COMMIT;'); EXEC [demo].[P];</c> is refused at the call. A trigger body is
+/// still walked after the trigger itself is refused, so a <c>COMMIT</c> in it is reported too; T-SQL functions cannot
+/// contain these statements at all.
 /// </para>
 /// <para>
-/// The gate does not follow calls: a script that executes a procedure runs that procedure's body inside the runner's
-/// transaction, including a procedure the script itself creates, so
-/// <c>EXEC(N'CREATE PROCEDURE [demo].[P] AS COMMIT;'); EXEC [demo].[P];</c> passes. Only the runner catches that, after
-/// the fact and with the work possibly committed. A call that changes the transaction count raises SQL Server error 266,
-/// which the runner converts to <c>ScriptChangedSession</c>; one that keeps the count (a <c>COMMIT</c> followed by
-/// <c>BEGIN TRAN</c>) reaches the post-script check, which sees the changed <c>CURRENT_TRANSACTION_ID()</c>.
+/// The gate is the first line; the runner's runtime checks are the second, for what the gate cannot see (a procedure
+/// or trigger from outside the migrations). A procedure call that changes the transaction count raises SQL Server error
+/// 266, which the runner converts to <c>ScriptChangedSession</c>. A trigger that does raises error 3609 and aborts the
+/// batch, which the runner does not convert: it surfaces as a plain <c>SqlException</c>. A procedure or trigger that
+/// keeps the count (a <c>COMMIT</c> followed by <c>BEGIN TRAN</c>) reaches the post-script check, which sees the
+/// changed <c>CURRENT_TRANSACTION_ID()</c>. In every case the work may already be committed, which is why the gate
+/// refuses calls and triggers.
 /// </para>
 /// </remarks>
 internal static class TransactionControlGate
@@ -73,9 +89,20 @@ internal static class TransactionControlGate
 
         private const string RunsAString = "it runs a string or prepared statement the gate cannot check";
 
-        // Refused outright under any schema, quoting or case, by canonical name with why. sp_executesql is checked
-        // instead, because the gate can follow its literal statement; the others run a string or a prepared handle it
-        // cannot follow.
+        private const string RunsUncheckedCode =
+            "the gate does not check the called procedure's body, which would run inside the runner's transaction";
+
+        private const string FiresInsideTransactions =
+            "a trigger runs inside the transaction of the statement that fires it, including a later migration's";
+
+        // System procedures a script may call, by name with why it cannot affect the runner's transaction, session or
+        // applock. Empty: no shipped script calls one. Add an entry only for a script that needs it.
+        private static readonly FrozenDictionary<string, string> AllowedSystemProcedures =
+            FrozenDictionary<string, string>.Empty;
+
+        // Refused under any schema, quoting or case, by canonical name with a more specific reason than any other call.
+        // sp_executesql is checked instead, because the gate can follow its literal statement; the others run a string
+        // or a prepared handle it cannot follow.
         private static readonly FrozenDictionary<string, (string Name, string Reason)> RefusedProcedures =
             new (string Name, string Reason)[]
             {
@@ -135,7 +162,37 @@ internal static class TransactionControlGate
             }
         }
 
-        // A call through a synonym would reach a refused procedure under a name the gate does not know.
+        // CREATE, ALTER and CREATE OR ALTER TRIGGER, at table, database or server scope. Visit rather than
+        // ExplicitVisit, so the body is still walked and a COMMIT in it is reported as well.
+        public override void Visit(TriggerStatementBody node) =>
+            Refuse(
+                node,
+                node switch
+                {
+                    CreateOrAlterTriggerStatement => "CREATE OR ALTER TRIGGER",
+                    AlterTriggerStatement => "ALTER TRIGGER",
+                    _ => "CREATE TRIGGER",
+                },
+                FiresInsideTransactions);
+
+        // ENABLE TRIGGER; DISABLE TRIGGER only stops one firing, so it is allowed.
+        public override void Visit(EnableDisableTriggerStatement node)
+        {
+            if (node.TriggerEnforcement == TriggerEnforcement.Enable)
+            {
+                Refuse(node, "ENABLE TRIGGER", FiresInsideTransactions);
+            }
+        }
+
+        public override void Visit(AlterTableTriggerModificationStatement node)
+        {
+            if (node.TriggerEnforcement == TriggerEnforcement.Enable)
+            {
+                Refuse(node, "ALTER TABLE … ENABLE TRIGGER", FiresInsideTransactions);
+            }
+        }
+
+        // A call through a synonym is refused as a call anyway; this names the mistake at the CREATE.
         public override void Visit(CreateSynonymStatement node)
         {
             string? target = node.ForName?.BaseIdentifier?.Value;
@@ -164,12 +221,13 @@ internal static class TransactionControlGate
 
         private void CheckProcedure(ExecuteSpecification node, ExecutableProcedureReference procedure)
         {
-            string? name = procedure.ProcedureReference?.ProcedureReference?.Name?.BaseIdentifier?.Value;
-            if (name is not null && RefusedProcedures.TryGetValue(name, out (string Name, string Reason) refused))
+            SchemaObjectName name = procedure.ProcedureReference.ProcedureReference.Name;
+            string baseName = name.BaseIdentifier.Value;
+            if (RefusedProcedures.TryGetValue(baseName, out (string Name, string Reason) refused))
             {
                 Refuse(node, "EXEC " + refused.Name, refused.Reason);
             }
-            else if (name is not null && IsExecuteSql(name))
+            else if (IsSystemProcedure(name) && IsExecuteSql(baseName))
             {
                 // The statement is the first parameter, by position or as @stmt.
                 ExecuteParameter? statement = procedure.Parameters.FirstOrDefault(parameter =>
@@ -177,7 +235,19 @@ internal static class TransactionControlGate
                     ?? procedure.Parameters.FirstOrDefault(parameter => parameter.Variable is null);
                 CheckLiteral(node, statement?.ParameterValue as StringLiteral, "sp_executesql");
             }
+            else if (!(IsSystemProcedure(name) && AllowedSystemProcedures.ContainsKey(baseName)))
+            {
+                string called = string.Join('.', name.Identifiers.Select(identifier => identifier.Value));
+                Refuse(node, "EXEC of procedure " + called, RunsUncheckedCode);
+            }
         }
+
+        // An unqualified sp_ name resolves to the system procedure first; a sys-qualified one is the system procedure
+        // in any database. Another schema, or a linked server, names a different procedure.
+        private static bool IsSystemProcedure(SchemaObjectName name) =>
+            name.ServerIdentifier is null
+            && (name.SchemaIdentifier is null
+                || string.Equals(name.SchemaIdentifier.Value, "sys", StringComparison.OrdinalIgnoreCase));
 
         private void CheckLiteral(TSqlFragment node, StringLiteral? literal, string form)
         {
