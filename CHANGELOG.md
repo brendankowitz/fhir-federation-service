@@ -15,6 +15,15 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `federation.requests.results` {`route`, `result`: `ok`, `server_error`, `client_caused`}, drives `FederationErrorRatio`.
   It starts at zero, as do every shard call outcome and continuation outcome the ratio alerts count, so a first burst
   after startup is counted.
+- **Shared continuation key ring (#96).** `Federation:KeyRing:Path` puts the Data Protection keys in a directory every
+  replica mounts, encrypted with `Certificate` (or, explicitly, `AllowUnencryptedKeys`). Every key is created under an
+  OS lock in that directory, so replicas starting together, or after restoring a ring with no usable key, share one key
+  instead of refusing each other's links for up to a day. The directory must carry an operator-created
+  `ignixa-keyring.id` marker, so an unmounted share never becomes a private ring; keys are written owner-only;
+  readiness follows the loaded key's validity without touching the share. `Mode` = `Ephemeral` acknowledges a single in-memory ring.
+  A new `continuation-keys` readiness check is Degraded, with a startup warning, when no ring is configured, and
+  Unhealthy while a shared ring has no usable key. A link under a key revoked on the share is refused within one check
+  on every replica, from the key id in the link, whatever ring Data Protection still has cached.
 - **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
   independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must name a different principal from
   `Auth`; while writes are disabled both are ignored, so stale write settings cannot affect a read-only host. Enabled,
@@ -66,6 +75,26 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
   and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
   [write-placement](docs/vnext/write-placement.md).
+- **Reserved control id namespace (vNext, dispatch still disabled).** Resource ids starting `ixfed-`, in any letter
+  case, are reserved for gateway control identities (create sentinels and shard lineage markers) and refused with
+  `400` `invalid` on qualified writes, the same answer as any other invalid id.
+- **Backend lineage, recovery-order and shard alias binding contracts (vNext, dispatch still disabled).** Core
+  contracts for an external lineage register, the six-step shard recovery order with its witness cross-check, and the
+  per-activation alias-to-shard-id binding that refuses renaming or reusing an alias. A restore runs only between
+  exclusion and the generation advance, a later one needs a new recovery that supersedes the open one, and a
+  backend-dependent proof must match the dispatch's and the register's current lineage exactly; these are documented
+  obligations. Contracts only: no register, observer or lineage marker exists yet.
+- **Sentinels stay reserved, and the reserved root stays out of the catalog (vNext, dispatch still disabled).**
+  `IdentityRecord` throws `ArgumentException` for any identity in the `ixfed-` root other than a canonical create
+  sentinel in the `Reserved` state, so a sentinel can never be committed or retired, and a lineage marker or any other
+  reserved id is never a catalog identity. The catalog contract refuses every transition of a sentinel and reads a
+  stored row that breaks the rule as unavailable (`503`), never as occupied or retired.
+
+- **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
+  when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.
+  `PlacementUnitRunner` restarts on it from `BeginAsync` (nothing held) or from the live body (after disposal), under
+  the same lock set, within the budget of three restarts it shares with widening and settlement, and never once
+  `CommitStarted` is set.
 
 ### Upgrade notes
 

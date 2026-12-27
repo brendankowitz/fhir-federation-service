@@ -150,7 +150,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </para>
     /// <para>
     /// <b>Caller-supplied facts.</b> The caller must reference certified, attributable proof for the exact qualified
-    /// identity: create proof for <c>Committed</c>, delete proof for <c>Retired</c>. For <c>Completed</c> the
+    /// identity: create proof for <c>Committed</c>, delete proof for <c>Retired</c>. The unit never accepts create or
+    /// delete proof for a <see cref="SentinelId"/>, which has no transition. For <c>Completed</c> the
     /// caller must supply the sanitized outcome, a reference to its proof and a sanitized ledger receipt attributing
     /// it to the same ledger key and operation, not the <see cref="EvidenceReceipt"/> returned by the writer. The
     /// unit itself verifies the <see cref="CompletionProof"/> facts: the exact original dispatch scope, durable
@@ -218,7 +219,13 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// the proof's origin activation. The record's <see cref="EvidenceRecord.ActivationId"/> always identifies the
     /// current writing activation. Proof may originate under that activation or a predecessor in its verified
     /// activation lineage: the predecessor chain that reconciliation established and recorded as evidence before
-    /// the one-time administrative activation.
+    /// the one-time administrative activation. Activation lineage is not backend lineage: a predecessor activation
+    /// never admits a proof from an older <see cref="BackendLineage"/> generation. A backend-dependent proof or
+    /// outcome must also have been observed under a <see cref="BackendLineage"/> equal to both the dispatch's frozen
+    /// lineage and the register's current lineage (<see cref="IBackendLineageAuthority.CurrentAsync"/>), compared
+    /// by equality and rechecked under F+K before sealing. Neither proofs nor dispatch records carry a lineage yet,
+    /// so this is an obligation, not enforced; until it is, backend-dependent completion and resolution stay
+    /// unavailable.
     /// </para>
     /// <para>
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt

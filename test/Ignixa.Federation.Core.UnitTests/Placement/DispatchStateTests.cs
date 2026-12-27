@@ -22,6 +22,64 @@ public sealed class DispatchStateTests
     private static readonly DateTimeOffset After = Deadline.Add(Skew).AddTicks(1);
 
     [Fact]
+    public void Binding_CarriesEachCreateTargetsSentinelBesideIt()
+    {
+        SentinelId sentinel = SentinelId.New();
+
+        var binding = new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, [X, Y],
+            new Dictionary<QualifiedIdentity, SentinelId> { [X] = sentinel });
+
+        binding.Sentinels.Count.ShouldBe(1);
+        binding.Sentinels[X].ShouldBe(sentinel);
+        binding.SentinelIdentities.ShouldBe([sentinel.For(X)]);
+        binding.Identities.ShouldBe([X, Y], ignoreOrder: true);
+    }
+
+    [Fact]
+    public void Binding_WithoutSentinels_HasNone()
+    {
+        new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, [X]).Sentinels.ShouldBeEmpty();
+        new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, [X], new Dictionary<QualifiedIdentity, SentinelId>())
+            .SentinelIdentities.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Binding_RefusesANullSentinelOrOneWhoseTargetIsNotBound()
+    {
+        Should.Throw<ArgumentException>(() => Bind([X], new() { [Y] = SentinelId.New() }));
+        Should.Throw<ArgumentException>(() => Bind([X], new() { [X] = null! }));
+    }
+
+    [Fact]
+    public void Binding_RefusesTheSameSentinelForTwoTargets()
+    {
+        SentinelId sentinel = SentinelId.New();
+
+        Should.Throw<ArgumentException>(() => Bind([X, Y], new() { [X] = sentinel, [Y] = sentinel }));
+    }
+
+    [Fact]
+    public void Binding_RefusesASentinelThatIsAlsoABoundIdentity()
+    {
+        SentinelId sentinel = SentinelId.New();
+
+        // Refused as a reserved identity before the overlap is even considered: a sentinel is never a bound identity.
+        Should.Throw<ArgumentException>(() => Bind([X, sentinel.For(X)], new() { [X] = sentinel }));
+    }
+
+    [Theory]
+    [InlineData("ixfed-s-0123456789abcdef0123456789abcdef")]
+    [InlineData("ixfed-m-0123456789abcdef0123456789abcdef")]
+    [InlineData("IXFED-S-0123456789ABCDEF0123456789ABCDEF")]
+    [InlineData("ixfed-anything")]
+    public void Binding_RefusesAnIdentityInTheReservedNamespace(string id)
+    {
+        ArgumentException failure = Should.Throw<ArgumentException>(() => Bind([X, Patient(id)], []));
+
+        failure.Message.ShouldNotContain(id, Case.Insensitive);
+    }
+
+    [Fact]
     public void RecoveryActor_CannotConstructResolutionProofsFromIdentifiersOrAssertions()
     {
         typeof(DispatchFenceProof).GetConstructors().ShouldBeEmpty();
@@ -526,6 +584,9 @@ public sealed class DispatchStateTests
 
     private static DispatchState Claim(params QualifiedIdentity[] identities) =>
         new(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, identities));
+
+    private static AdmissionBinding Bind(QualifiedIdentity[] identities, Dictionary<QualifiedIdentity, SentinelId> sentinels) =>
+        new(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, identities, sentinels);
 
     private static DispatchState Dispatch(params QualifiedIdentity[] identities)
     {

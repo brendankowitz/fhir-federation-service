@@ -133,8 +133,7 @@ public sealed class DispatchOutcomeClassifierTests
     public void ReservedDotSegmentId_IsNeverAppliedByCreate201OrATransactionCreateEntry(string id, string location)
     {
         QualifiedIdentity dotted = Patient(id);
-        var binding = new AdmissionBinding(
-            new string('a', 64), AdmissionId, new string('b', 64), new Target(dotted.ShardAlias, 1, 1), [dotted]);
+        AdmissionBinding binding = Bind([dotted], dotted);
 
         DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null,
             DispatchCorroboration.Created(Scope, binding, dotted, Registry, location)).ShouldBeNull();
@@ -287,6 +286,48 @@ public sealed class DispatchOutcomeClassifierTests
     }
 
     [Fact]
+    public void Corroboration_RefusesACreateWhoseTargetHasNoSentinel()
+    {
+        AdmissionBinding unguarded = Bind(Frozen.Select(entry => entry.Reserved));
+
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Created(Scope, unguarded, Reserved, Registry, OkCreate.Location))
+            .Message.ShouldNotContain("abc");
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Scope, unguarded, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]))
+            .Message.ShouldNotContain("abc");
+    }
+
+    [Fact]
+    public void Corroboration_AcceptsACreateWithItsSentinel()
+    {
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 201, null,
+            DispatchCorroboration.Created(Scope, Binding, Reserved, Registry, OkCreate.Location)).ShouldBe(DispatchFact.Applied);
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null,
+            DispatchCorroboration.Entries(Scope, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete])).ShouldBe(DispatchFact.Applied);
+    }
+
+    [Fact]
+    public void Corroboration_AcceptsAnUpdateOrDeleteWithoutASentinel()
+    {
+        AdmissionBinding binding = Bind([Frozen[1].Reserved, Frozen[2].Reserved]);
+
+        binding.Sentinels.ShouldBeEmpty();
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null,
+            DispatchCorroboration.Entries(Scope, binding, Registry, [Frozen[1], Frozen[2]], [OkUpdate, OkDelete])).ShouldBe(DispatchFact.Applied);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Entries_RefusesASentinelBoundToAnUpdateOrDelete(int entry)
+    {
+        // The frozen entries and the binding disagree about which entries are creates.
+        AdmissionBinding binding = Bind(Frozen.Select(frozen => frozen.Reserved), Reserved, Frozen[entry].Reserved);
+
+        Should.Throw<ArgumentException>(() => DispatchCorroboration.Entries(Scope, binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]))
+            .Message.ShouldNotContain(Frozen[entry].Reserved.Id.Value);
+    }
+
+    [Fact]
     public void CreateCorroboration_ForAnotherDispatch_IsIndeterminate()
     {
         DispatchCorroboration forOther = DispatchCorroboration.Created(OtherDispatch, Binding, Reserved, Registry, OkCreate.Location);
@@ -421,8 +462,7 @@ public sealed class DispatchOutcomeClassifierTests
     private static readonly (DispatchInteraction Interaction, QualifiedIdentity Reserved)[] Frozen =
         [(DispatchInteraction.Create, Reserved), (DispatchInteraction.Update, Patient("upd1")), (DispatchInteraction.Delete, Patient("del1"))];
 
-    private static readonly AdmissionBinding Binding = new(
-        new string('a', 64), AdmissionId, new string('b', 64), new Target(Reserved.ShardAlias, 1, 1), [.. Frozen.Select(entry => entry.Reserved)]);
+    private static readonly AdmissionBinding Binding = Bind(Frozen.Select(entry => entry.Reserved), Reserved);
 
     private static readonly (int? Status, string? Location) OkCreate = (201, "https://east.example/fhir/Patient/abc/_history/1");
     private static readonly (int? Status, string? Location) OkUpdate = (200, null);
@@ -431,6 +471,15 @@ public sealed class DispatchOutcomeClassifierTests
     private static QualifiedIdentity Patient(string id) => new(ShardAlias.Parse("k7q2"), ResourceType.Parse("Patient"), ResourceId.Parse(id));
 
     private static DispatchInteraction Parse(string interaction) => Enum.Parse<DispatchInteraction>(interaction);
+
+    // A binding of this admission over the identities, with a fresh sentinel for each create target.
+    private static AdmissionBinding Bind(IEnumerable<QualifiedIdentity> identities, params QualifiedIdentity[] creates) => new(
+        new string('a', 64),
+        AdmissionId,
+        new string('b', 64),
+        new Target(Reserved.ShardAlias, 1, 1),
+        [.. identities],
+        creates.ToDictionary(target => target, _ => SentinelId.New()));
 
     // The corroboration a fully successful dispatch of this interaction would carry, so only the status varies.
     private static DispatchCorroboration? Corroborating(DispatchInteraction interaction) => interaction switch

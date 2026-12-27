@@ -5,7 +5,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <summary>The lifecycle of a qualified identity in the placement directory.</summary>
 /// <remarks>
 /// Transitions are Reserved to Committed on create proof and Committed to Retired on delete proof. A reservation is
-/// never released and a retired identity is never reused.
+/// never released and a retired identity is never reused. A <see cref="SentinelId"/> has no transition: it stays
+/// Reserved permanently, and <see cref="IdentityRecord"/> cannot hold it in any other state.
 /// </remarks>
 public enum IdentityState
 {

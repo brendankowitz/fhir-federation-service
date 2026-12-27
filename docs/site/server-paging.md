@@ -22,11 +22,99 @@ The token saves **how to resume**, not the results. The protected state includes
 
 ### Replica and rollout checklist
 
-1. Provision a **durable, access-controlled key ring shared by all replicas of this gateway**. Keep the fixed application discriminator `Ignixa.Federation`. Host registration sets the name; it does not provision shared storage. Select the Data Protection key repository and at-rest protection for your environment. Do not share the ring across unrelated environments. [Host setup][host] · [cross-instance and wrong-ring tests][http-tests].
+1. Provision a **durable, access-controlled key ring shared by all replicas of this gateway**: set `Federation:KeyRing` as in [Configure the key ring](#configure-the-key-ring), or configure Data Protection in your own host. Keep the fixed application discriminator `Ignixa.Federation`. Do not share the ring across unrelated environments. [Host setup][host] · [cross-instance and wrong-ring tests][http-tests] · [shared-ring tests][ring-tests].
 2. Rotate by adding keys while retaining the decryption keys needed by outstanding links. Do not delete the ring on pod replacement. A missing key, different discriminator or wrong purpose fails authentication of the envelope (400), even when the caller presents a valid bearer token. Sticky sessions can hide this mistake until a pod is drained. [Protector][protector] · [redemption tests][redemption].
 3. Before draining replica A, obtain a next link on A and follow it through B using the same caller and public URL. Repeat after a restart and across a key rotation. Synchronize clocks and deploy compatible shard registries, definitions, token size limits and effective page sizes. Shared keys solve decryption, **not** replay against a different search plan. [Cross-instance, revision and page-size tests][http-tests] · [protector bounds and clock checks][protector]. See [Deployment and replicas](deployment.md).
 4. **Sorted links need every serving replica upgraded.** Shared keys are necessary, not sufficient. Certify privately, then roll out publicly: the stock profile never issues a sorted link, so bring up two **upgraded** replicas outside public traffic, an issuer A and a non-issuer B, with the same sort-certified configuration, the shared key ring and the same caller. Issue a sorted first page on A and redeem its next link on B with the path and `ct` unchanged, through a private route to B that applies the same path handling as the public ingress (the link is built on the public base, so sent unchanged it reaches the public ingress, and sent straight to port 8080 it fails if the base includes `/fhir`). Then upgrade **every** replica that can receive a next GET, and only then admit public sorted traffic. An unsorted token passing step 3 does not prove sorted compatibility. If you isolate sorted traffic to a dedicated upgraded pool instead, give that pool its own configured public base so that both its searches and the next GETs it emits stay on the pool: the next link is only `{public base}/{type}?ct=…` and carries no `_sort`, so routing on `_sort` strands continuations. [Sorted continuation redemption][route] · [sorted snapshot codec][sorted-codec].
 5. **Roll back with sorted links in mind.** A binary without the sorted decoder cannot read a sorted link. For an inline token, the older replica's protector answers first: 400 for a wrong ring or tampered token, 403 for a different caller, 410 for a link outside its validity window or whose saved dependency revision changed; a sorted link that passes all of those, including one whose plan or anchor drifted (visible only after decoding), gets 400 `invalid` without calling any owner, whereas on an upgraded replica 410 means the proof, plan or anchor genuinely changed (or the link expired). Before rolling back to one, drain sorted chains. Stop admitting sorted first pages, both `GET /{type}?_sort=…` and form `POST /{type}/_search` carrying `_sort`, but keep serving `ct`-only next GETs, including the successors they issue, on upgraded replicas whose sort certification, public base, compatible configuration and keys are unchanged; if the ingress cannot reliably tell a sorted first page from an unsorted one (`_sort` may be percent-encoded, and a POST may carry it in its URL or its body), let only continuation GETs (`?ct=…`) reach the draining pool. Keep that routing until the [drain deadline](#drain-deadline) of the sorted chains has passed. It is not a fresh `AbsoluteLifetime` counted from the cutoff or from today: a first page admitted just before the cutoff issues its first token after its shard fetches, and that chain's deadline runs from that issuance. Removing sort certification instead makes those links 410 at once. The older route refuses a sorted search, so after rollback affected clients must restart without that sort unless an upgraded pool still serves them. Ordinary unsorted **inline** links without a requested total stay compatible in both directions; links that request a total need every `next` receiver upgraded first (see the [paged-total rollout row](troubleshooting.md#the-first-page-worked-then-paging-broke)), and cached references have separate rollout requirements below. The stock profile never issues sorted links, because it does not certify a stable `_lastUpdated` order; the checklist applies once a certified profile is enabled. [Search support matrix](status.md) · [Sorted endpoint tests][sorted-tests].
+
+## Configure the key ring
+
+Every replica that can receive a next GET must hold the key that protected the link. Choose the ring with `Federation:KeyRing`; the `continuation-keys` readiness check reports which one the host found ([design §7.4.1][spec]).
+
+| Settings | Ring | `continuation-keys` |
+| --- | --- | --- |
+| `Path` | A directory every replica mounts | Healthy; Degraded when read-only or a certificate is near expiry; Unhealthy (not ready) without a usable key |
+| `Mode` = `Ephemeral` | In memory, one replica | Healthy. Links die with the process. |
+| None, and your host configures Data Protection itself | Yours | Healthy |
+| None | Data Protection's per-replica defaults | Degraded, with a startup warning: another replica, or a restart, answers 400 |
+
+The gateway can't tell that several replicas all run `Ephemeral` or the defaults: each one sees only itself, so that is on you. `Path` or `Mode` together with your own Data Protection setup refuses startup.
+
+A shared directory, encrypted at rest with a certificate (PKCS #12, RSA, with its private key):
+
+```json
+{
+  "Federation": {
+    "KeyRing": {
+      "Path": "/keys/continuation",
+      "Certificate": {
+        "Path": "/certs/keyring.pfx",
+        "PasswordEnvironmentVariable": "FEDERATION_KEYRING_CERT_PASSWORD"
+      }
+    }
+  }
+}
+```
+
+### Provision the directory once
+
+**Create the directory and the marker `ignixa-keyring.id` on the shared storage, once.**
+- Without the marker a replica never writes there. It stays not ready, and `continuation-keys` names the missing marker and the setting.
+- The marker is what stops a share that isn't mounted, which leaves an empty but writable mountpoint, from silently becoming a private, per-replica ring.
+- The image runs as the .NET images' non-root `app` user (`APP_UID`, 1654 in current images). The directory must belong to it, mode `0700`.
+
+| Platform | One-time step |
+| --- | --- |
+| Docker Compose (named volume `keyring`) | `docker run --rm -v keyring:/keys busybox sh -c 'mkdir -p /keys/continuation && touch /keys/continuation/ignixa-keyring.id && chown -R 1654:1654 /keys/continuation && chmod 0700 /keys/continuation'` |
+| AKS (Azure Files or another RWX volume mounted at `/keys`) | `kubectl exec deploy/ignixa-federation -- sh -c 'mkdir -p /keys/continuation && touch /keys/continuation/ignixa-keyring.id'`, with the volume's mount options giving uid and gid 1654 and directory mode `0700` |
+| Azure Container Apps (Azure Files share mounted at `/keys`) | `az storage directory create --account-name <account> --share-name <share> --name continuation && az storage file upload --account-name <account> --share-name <share> --path continuation/ignixa-keyring.id --source ./ignixa-keyring.id` (any file content) |
+
+If the marker disappears later, for example because the share was unmounted, replicas keep serving with the keys they loaded (Degraded) and never write a key until it's back.
+
+### What the gateway enforces
+
+- **Certificate:**
+  - Startup refuses a certificate it can't load, that has no usable RSA private key, or that fails an encrypt-and-decrypt round trip.
+  - A certificate that has expired or expires within 30 days only warns and reports Degraded: it still decrypts, and a restart must not fail.
+- **Rotating the certificate takes two phases.** A replica can't read a key written with a certificate it doesn't have:
+  1. Add the new certificate to `PreviousCertificates` (each with `Path` and the optional `PasswordEnvironmentVariable`) on **every** replica, and roll that out.
+  2. Make the new certificate `Certificate` and move the old one to `PreviousCertificates`. Keep it there until no key encrypted to it is still needed.
+  - Doing step 2 first breaks every replica not yet updated as soon as a key written with the new certificate becomes the default. That replica turns not ready and answers 400 to links protected with that key.
+- **Unencrypted keys:** `"AllowUnencryptedKeys": true` replaces the certificate, and every start logs a warning.
+- **File permissions (Linux):**
+  - The gateway writes every key and the lock file owner-only (`0600`) whatever the umask.
+  - It refuses to start while a plaintext key file, whatever the current certificate setting, is readable by other users. That is judged on the key file alone, so a 0644 key is refused even under a private parent directory. It warns when the group can read one.
+  - On an SMB mount, where the mount options fix file modes, use a `file_mode` with no "other" access (for example `file_mode=0600`), or a certificate.
+  - It also refuses a key file that is itself a symbolic link.
+  - If the check can't complete at startup, the replica stays not ready until the cycle completes it.
+- **Locking:**
+  - Data Protection's own key generation is off. A replica creates the first key, and each successor 3 days before the current key expires, only while it holds the OS lock on `ignixa-keyring.lock` in the directory. Windows enforces that lock as a share mode, and .NET on Linux as `flock`.
+  - A killed holder releases the lock with its process.
+  - A successor that can't take the lock for 3 checks in a row reports Degraded, with the current key's expiry. One miss is a peer creating it.
+  - The storage must enforce the lock across hosts. **Tested:** local disk. **Not tested:** SMB/Azure Files and NFS v4, which are expected to enforce it. For an SMB share mounted on Linux, check that your kernel's client sends `flock` to the server rather than keeping it local.
+  - NFS mounted with `nolock` or `local_lock=all` doesn't enforce it. The gateway can't detect such a mount, and replicas on it can each create a first key and refuse each other's links for up to a day. [Ring][ring].
+- **Starting together:**
+  - Replicas can start in any order. A replica without a usable key stays not ready and retries every 2 seconds, and creates no key outside the lock.
+  - A ring left with only expired, revoked or undecryptable keys, for example after restoring an old backup, gets one new key the same way.
+  - A ring whose only candidate key was created more than 5 minutes after a replica's clock makes that replica Unhealthy, with the clock named. Fix time synchronisation; the replica won't create a competing key. A pending successor doesn't count, so revoking the current key gets a new one at once.
+- **Outages and readiness:**
+  - Each check reads the directory every 60 seconds, or every 2 while not ready. It also confirms which key Data Protection actually serves with, from the key id in a probe's payload. Only that key's expiry keeps the replica ready, so a replica that has seen the current key, but whose provider hasn't loaded it within a few seconds, is not ready: peers already issue links under that key and it can't redeem them. It keeps redeeming links under the key it still serves until that key ends, and is not ready at once if the key it serves has been revoked. At rotation the successor is preferred from 5 minutes before it activates, and each check waits a few seconds for Data Protection's background refresh, so readiness doesn't drop across the handover. Readiness reports the cached result plus the time the loaded key stays usable, and probes never touch the share.
+  - If the share becomes unreadable, holds a malformed file, or a call to it hangs, replicas keep running and retrying. They stay ready (Degraded) while the key they already loaded is valid, and become not ready the moment it expires.
+  - A replica that can't read the share doesn't see a rotation either, so while it stays Degraded it can't redeem links its peers issue under a new key. A normal successor is written 3 days before the current key expires, so a replica misses it only if its outage began before the successor was written and lasts until peers start issuing under it, 5 minutes before the handover. The shorter case is a key revoked and replaced during the outage: peers issue under the replacement at once. Degraded raises `FederationReplicaDegraded` after 15 minutes, so an operator is told long before a normal rotation is at risk; fix the share, or take the replica out of rotation, when it fires. A replica that has seen the new key but hasn't loaded it is not ready, as above.
+  - Neither startup nor shutdown waits for a hung share call: Data Protection's own startup loader is replaced by the background check.
+- **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds. The gateway refuses a link under a revoked key itself, from the key id in the link, whatever ring Data Protection has cached, so a share outage or a failed Data Protection refresh doesn't bring it back. While a replica has no usable key at all, for example because its only key was revoked and no replacement can be written, it refuses every link itself and is not ready.
+- **Rotation and backup:**
+  - Keys are never deleted.
+  - Back up the directory, including its marker, together with every certificate's private key. Restrict who can read both: anyone who holds them can forge continuation links for this deployment.
+- **Compromise:**
+  1. Replace the directory with a new, provisioned one, and the certificate with a new one.
+  2. Restart every replica.
+  3. Expect every outstanding next link to get 400, and clients to restart their searches.
+  - Without the restart, a replica that hasn't run its next check yet (up to 60 seconds) can refuse links protected with the replacement key.
+- **Known limits:**
+  - Locking on live SMB and NFS shares hasn't been tested.
+  - A follow-up issue tracks it.
 
 ## Size and expiration
 
@@ -111,6 +199,8 @@ The [committed interoperability fixture][redis-interop] is a separate, opt-in si
 [host]: ../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs
 [spec]: ../superpowers/specs/2026-11-19-fhir-federation-service-design.md
 [http-tests]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchContinuationTests.cs
+[ring-tests]: ../../test/Ignixa.Federation.Tests.Integration/Continuations/ContinuationKeyRingTests.cs
+[ring]: ../../src/Ignixa.Federation.Api/Continuations/ContinuationKeyRing.cs
 [cached-http]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchCachedContinuationTests.cs
 [codec]: ../../src/Ignixa.Federation.Api/Continuations/UnsortedSnapshotCodec.cs
 [sorted-codec]: ../../src/Ignixa.Federation.Api/Continuations/SortedSnapshotCodec.cs

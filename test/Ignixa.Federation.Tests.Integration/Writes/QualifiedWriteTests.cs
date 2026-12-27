@@ -195,6 +195,32 @@ public sealed class QualifiedWriteTests
     }
 
     [Theory]
+    [InlineData("PUT", "ixfed-s-0123456789abcdef0123456789abcdef")]
+    [InlineData("PUT", "ixfed-m-0123456789abcdef0123456789abcdef")]
+    [InlineData("PUT", "IXFED-S-0123456789ABCDEF0123456789ABCDEF")]
+    [InlineData("PUT", "ixfed-anything")]
+    [InlineData("DELETE", "ixfed-s-0123456789abcdef0123456789abcdef")]
+    [InlineData("DELETE", "ixfed-m-0123456789abcdef0123456789abcdef")]
+    [InlineData("DELETE", "IXFED-S-0123456789ABCDEF0123456789ABCDEF")]
+    [InlineData("DELETE", "ixfed-anything")]
+    public async Task AReservedId_IsInvalid_BeforeTheIdempotencyKeyIsRead(string method, string id)
+    {
+        using SearchHost host = SearchHost.Start(setup => Configure(setup));
+        string? body = method == "PUT" ? $$"""{"resourceType":"Patient","id":"{{id}}"}""" : null;
+        string? invalidBody = method == "PUT" ? """{"resourceType":"Patient","id":"a..b!"}""" : null;
+
+        // No Idempotency-Key: a missing key is 400 `required`, so `invalid` shows the id was refused first.
+        SearchResult result = await SendAsync(host, method, $"/shards/{East}/Patient/{id}", body, Writer(host), key: null);
+        SearchResult invalid = await SendAsync(host, method, $"/shards/{East}/Patient/a..b!", invalidBody, Writer(host), key: null);
+
+        result.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        result.IssueCode.ShouldBe("invalid");
+        result.Body.ShouldContain("The resource id is not valid.");
+        result.Body.ShouldBe(invalid.Body);
+        host.Shards.Calls.ShouldBeEmpty();
+    }
+
+    [Theory]
     [InlineData("If-Match", "W/\"1\"")]
     [InlineData("If-None-Match", "*")]
     [InlineData("If-None-Exist", "identifier=x")]

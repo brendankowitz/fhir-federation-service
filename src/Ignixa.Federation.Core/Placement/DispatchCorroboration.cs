@@ -44,7 +44,8 @@ internal sealed class DispatchCorroboration
     /// </exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="scope"/> belongs to another admission, <paramref name="reserved"/> is not one of the binding's
-    /// identities, or its shard is not in <paramref name="registry"/>.
+    /// identities or has no sentinel in <see cref="AdmissionBinding.Sentinels"/> (every create reserves one with its
+    /// target), or its shard is not in <paramref name="registry"/>.
     /// </exception>
     internal static DispatchCorroboration Created(
         DispatchScope scope,
@@ -59,6 +60,11 @@ internal sealed class DispatchCorroboration
         if (!binding.Identities.Contains(reserved))
         {
             throw new ArgumentException("The reserved identity is not part of the dispatch's admission binding.", nameof(reserved));
+        }
+
+        if (!binding.Sentinels.ContainsKey(reserved))
+        {
+            throw new ArgumentException("The create target has no sentinel in the dispatch's admission binding.", nameof(reserved));
         }
 
         return new(scope, IsLocationOf(FullUrlOf(reserved, registry), location), everyFrozenEntryApplied: false);
@@ -83,8 +89,10 @@ internal sealed class DispatchCorroboration
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="scope"/> belongs to another admission; <paramref name="frozen"/> is empty, repeats an identity, names one outside the binding, or misses one of the
-    /// binding's identities; or a create entry's shard is not in <paramref name="registry"/>.
+    /// <paramref name="scope"/> belongs to another admission; <paramref name="frozen"/> is empty, repeats an identity,
+    /// names one outside the binding, or misses one of the binding's identities; a create entry has no sentinel in
+    /// <see cref="AdmissionBinding.Sentinels"/>, or an update or delete entry has one, so the frozen entries and the
+    /// binding disagree; or a create entry's shard is not in <paramref name="registry"/>.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">A frozen entry's interaction is not create, update or delete.</exception>
     internal static DispatchCorroboration Entries(
@@ -112,6 +120,13 @@ internal sealed class DispatchCorroboration
             if (reserved is null || !binding.Identities.Contains(reserved) || !named.Add(reserved))
             {
                 throw new ArgumentException("Each frozen entry must name a distinct identity of the admission binding.", nameof(frozen));
+            }
+
+            // Every create reserves a sentinel with its target; nothing else has one. Since every sentinel is keyed by a
+            // bound identity and the entries must name each identity once, this also accounts for every sentinel.
+            if (binding.Sentinels.ContainsKey(reserved) != (interaction == DispatchInteraction.Create))
+            {
+                throw new ArgumentException("Each create entry, and only a create entry, must have a sentinel in the admission binding.", nameof(frozen));
             }
 
             createUrls[i] = interaction == DispatchInteraction.Create ? FullUrlOf(reserved, registry) : null;
