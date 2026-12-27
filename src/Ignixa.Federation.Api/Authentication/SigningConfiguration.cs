@@ -91,7 +91,7 @@ internal sealed partial class SigningConfiguration(
             Timeout = Timeout.InfiniteTimeSpan,
         };
 
-        // The metrics describe this loop, so they end with it (the factory would otherwise dispose the meter with the host).
+        // The host's IMeterFactory owns this meter and releases it with the host; disposing it here does nothing.
         using Meter meter = meters.Create(FederationTelemetry.Name);
         _failures = meter.CreateCounter<long>(RefreshFailuresName, "{refresh}", "Failed caller signing-key refreshes.");
         meter.CreateObservableGauge(
