@@ -42,6 +42,9 @@ public abstract class MonotonicDispatchProof
     /// <summary>Gets the capability the manifest must certify before this proof settles anything.</summary>
     internal abstract WriteCapability RequiredCapability { get; }
 
-    /// <summary>Gets whether everything the proof names belongs to the dispatch's sealed <paramref name="binding"/>.</summary>
+    /// <summary>
+    /// Gets whether the proof settles the dispatch's whole sealed <paramref name="binding"/>: everything it names is
+    /// bound, and every bound identity's effect is covered by what it proves.
+    /// </summary>
     internal abstract bool IsWithin(AdmissionBinding binding);
 }

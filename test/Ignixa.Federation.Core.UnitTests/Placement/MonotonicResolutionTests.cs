@@ -18,6 +18,8 @@ public sealed class MonotonicResolutionTests
     private static readonly ResourceType Patient = ResourceType.Parse("Patient");
     private static readonly QualifiedIdentity Updatee = new(East, Patient, ResourceId.Parse("upd1"));
     private static readonly QualifiedIdentity Created = new(East, Patient, ResourceId.Parse("new1"));
+    private static readonly QualifiedIdentity Deletee = new(East, Patient, ResourceId.Parse("del1"));
+    private static readonly QualifiedIdentity SecondUpdatee = new(East, Patient, ResourceId.Parse("upd2"));
     private static readonly QualifiedIdentity Stranger = new(East, Patient, ResourceId.Parse("other"));
     private static readonly string Fingerprint = new('a', 64);
     private static readonly string LedgerKey = new('b', 64);
@@ -116,7 +118,33 @@ public sealed class MonotonicResolutionTests
     public void Resolve_RefusesATargetOutsideTheBindingOrACreateTarget()
     {
         Should.Throw<InvalidOperationException>(() => Unknown().Resolve(Proof(target: Stranger), Lineage, Certified));
-        Should.Throw<InvalidOperationException>(() => Unknown().Resolve(Proof(target: Created), Lineage, Certified));
+
+        DispatchState create = Unknown([Created], withSentinel: Created);
+        Should.Throw<InvalidOperationException>(() => create.Resolve(Proof(target: Created), Lineage, Certified));
+    }
+
+    // The binding records no interaction per identity, so one update's successor proves nothing about a sibling entry:
+    // a delete (Q-P2 leaves its success indeterminate) or another update that never applied. Only a proof of every
+    // frozen entry's effect could settle these; certifying the single-update capability must not.
+    [Theory]
+    [InlineData("update-and-delete")]
+    [InlineData("update-and-update")]
+    [InlineData("update-and-create")]
+    public void Resolve_RefusesAMultiIdentityBinding_AndTheStateStaysUnknown(string shape)
+    {
+        DispatchState unknown = shape switch
+        {
+            "update-and-delete" => Unknown([Updatee, Deletee]),
+            "update-and-update" => Unknown([Updatee, SecondUpdatee]),
+            _ => Unknown([Updatee, Created], withSentinel: Created),
+        };
+
+        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Proof(), Lineage, Certified));
+
+        unknown.Transition.ShouldBe(EvidenceTransitions.Unknown);
+        unknown.ResolutionBasis.ShouldBeNull();
+        unknown.Blocks([Updatee]).ShouldBeTrue();
+        Should.Throw<InvalidOperationException>(() => Restore(unknown).Resolve(Proof(), Lineage, Certified));
     }
 
     [Fact]
@@ -211,13 +239,15 @@ public sealed class MonotonicResolutionTests
         string expectedVersion = "1") =>
         new(scope ?? Scope, lineage ?? Lineage, pin ?? Certified.Pin, Evidence, target ?? Updatee, expectedVersion, Evidence, Evidence);
 
-    private static DispatchState Claim() => new(new AdmissionBinding(
-        LedgerKey, Scope.AdmissionId, Fingerprint, new Target(East, 1, 3), [Updatee, Created],
-        new Dictionary<QualifiedIdentity, SentinelId> { [Created] = SentinelId.New() }));
+    // A single conditional update by default: the only binding an IfMatchUpdateApplied proof can settle.
+    private static DispatchState Claim(IReadOnlyList<QualifiedIdentity>? identities = null, QualifiedIdentity? withSentinel = null) =>
+        new(new AdmissionBinding(
+            LedgerKey, Scope.AdmissionId, Fingerprint, new Target(East, 1, 3), identities ?? [Updatee],
+            withSentinel is null ? null : new Dictionary<QualifiedIdentity, SentinelId> { [withSentinel] = SentinelId.New() }));
 
-    private static DispatchState Unknown()
+    private static DispatchState Unknown(IReadOnlyList<QualifiedIdentity>? identities = null, QualifiedIdentity? withSentinel = null)
     {
-        DispatchState claimed = Claim();
+        DispatchState claimed = Claim(identities, withSentinel);
         var authorization = new ClaimAuthorization(claimed, Authority, Fingerprint);
         DispatchState dispatched = claimed.Authorize(authorization, Deadline);
         authorization.Permit.Consume(ConsumptionHash);
