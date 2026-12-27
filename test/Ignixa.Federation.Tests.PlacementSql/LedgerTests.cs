@@ -15,8 +15,8 @@ using Shouldly;
 namespace Ignixa.Federation.Tests.PlacementSql;
 
 /// <summary>
-/// The <c>unit</c> and <c>ledger</c> sets against a real SQL Server (A3.1): they migrate and verify, the ledger refuses a
-/// second claim for the same L, its replay facts are stored sealed and a tampered envelope is refused, no raw value lands
+/// The <c>unit</c> and <c>ledger</c> sets against a real SQL Server (A3.1, claims sealed since A3.3a): they migrate and
+/// verify, the ledger refuses a second claim for the same L, its replay facts are stored sealed and a tampered envelope is refused, no raw value lands
 /// in any column, and the runtime identity can do exactly the documented DML.
 /// </summary>
 /// <remarks>
@@ -78,8 +78,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         var ledger = Ledger(db.ConnectionString);
+        SqlPlacementUnits units = await UnitsAsync(db);
 
-        (await ledger.TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+        (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
         LedgerRecord? record = await ledger.ReadAsync(fixture.LedgerKey, Ct);
 
         record.ShouldNotBeNull();
@@ -101,13 +102,14 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         var ledger = Ledger(db.ConnectionString);
-        (await ledger.TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
         string before = await RowsAsync(db);
 
         // The same L under a new admission, as a concurrent or retried admission would produce.
         LedgerIntent retry = IntentWithNewAdmission(fixture);
 
-        (await ledger.TryClaimAsync(retry, Ct)).ShouldBeFalse();
+        (await ClaimSealedAsync(units, ledger, retry)).ShouldBeFalse();
         (await RowsAsync(db)).ShouldBe(before);
         (await ledger.ReadAsync(fixture.LedgerKey, Ct))!.Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
     }
@@ -118,12 +120,17 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         var ledger = Ledger(db.ConnectionString);
+        SqlPlacementUnits units = await UnitsAsync(db);
 
-        bool[] results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => ledger.TryClaimAsync(IntentWithNewAdmission(fixture), Ct)));
+        // Each runs in its own unit under the same ledger lock; a loser that finds the winner's attempt not yet settled
+        // settles it and restarts, then loses with no effective change.
+        bool[] results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => ClaimSealedAsync(units, ledger, IntentWithNewAdmission(fixture))));
 
         results.Count(created => created).ShouldBe(1);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(1);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(fixture.Identities.Length);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
     }
 
     [Theory]
@@ -136,8 +143,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var first = new LedgerFixture("1");
         var second = new LedgerFixture("2");
         var ledger = Ledger(db.ConnectionString, new TestReplayFactProtector(currentKeyVersion: 1, 2));
-        (await ledger.TryClaimAsync(first.Intent(), Ct)).ShouldBeTrue();
-        (await ledger.TryClaimAsync(second.Intent(), Ct)).ShouldBeTrue();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        (await ClaimSealedAsync(units, ledger, first.Intent())).ShouldBeTrue();
+        (await ClaimSealedAsync(units, ledger, second.Intent())).ShouldBeTrue();
         var key = new SqlParameter("@key", Convert.FromHexString(first.LedgerKey));
 
         await db.ExecuteAsync(
@@ -161,18 +169,51 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
 
-        (await Ledger(db.ConnectionString).TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
 
         (await db.ColumnAsync("SELECT LOWER(CONVERT(varchar(64), [IdentityKey], 2)) FROM [ledger].[OperationIdentity];"))
             .ShouldBe([LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(fixture.Identities[0])).Keyed]);
     }
 
     /// <summary>
-    /// A winning claim enlisted in a unit records an effective change. A3.2 cannot seal one, so the unit's commit is
-    /// refused and nothing commits: a claim can never ride a unit's transaction as a unit with no effective change.
+    /// A winning claim enlisted in a unit is a sealable change (A3.3a): committed with its <c>Claimed</c> draft, the unit
+    /// appends the record and manifest, persists the attempt, its receipt, the ledger chain's genesis head and one pending
+    /// membership per locked key, commits, and settles its own attempt, so it ends committed and sealed.
     /// </summary>
     [Fact]
-    public async Task AWinningClaimThroughAUnit_Is503_AndNothingCommits()
+    public async Task AWinningClaimThroughAUnit_CommitsAndSeals()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        LedgerIntent intent = fixture.Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        PlacementLockSet locks = ClaimLocks(intent);
+        PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
+
+        await units.RunAsync(locks, async (unit, token) =>
+        {
+            (await ledger.TryClaimAsync(intent, unit, token)).ShouldBeTrue();
+            await unit.CommitAsync([ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)], token);
+            outcome = unit.Outcome;
+            return 0;
+        }, Ct);
+
+        outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[ChainHead] WHERE [Stream] = 1 AND [Sequence] = 1;")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[PendingMembership];")).ShouldBe(locks.Keys.Count);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
+    }
+
+    /// <summary>
+    /// A winning claim can never ride a unit's transaction as a unit with no effective change: committed with an empty
+    /// evidence list, the drafts do not match the unit's changes, so it rolls back with nothing committed.
+    /// </summary>
+    [Fact]
+    public async Task AWinningClaimCommittedWithoutItsDraft_IsRefused_AndNothingCommits()
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
@@ -181,7 +222,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         SqlPlacementUnits units = await UnitsAsync(db);
         bool claimed = false;
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
+        await Should.ThrowAsync<ArgumentException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
         {
             claimed = await ledger.TryClaimAsync(intent, unit, token);
             await unit.CommitAsync([], token);
@@ -191,6 +232,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         claimed.ShouldBeTrue("the claim was written in the unit's transaction");
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
     }
 
     /// <summary>
@@ -204,10 +246,10 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        (await ledger.TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
         string before = await RowsAsync(db);
         LedgerIntent retry = IntentWithNewAdmission(fixture, [AnotherIdentity]);
-        SqlPlacementUnits units = await UnitsAsync(db);
         bool? second = null;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
 
@@ -313,7 +355,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        (await ledger.TryClaimAsync(IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]), Ct)).ShouldBeTrue();
+        (await ClaimSealedAsync(await UnitsAsync(db), ledger, IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]))).ShouldBeTrue();
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(2);
         await using var connection = new SqlConnection(db.ConnectionString);
         await connection.OpenAsync(Ct);
@@ -335,10 +377,32 @@ public sealed class LedgerTests(SqlServerContainer sql)
             : new HmacPlacementKeyProtector([.. Enumerable.Range(101, 32).Select(i => (byte)i)], LedgerFixture.KeyId);
         LedgerIntent foreign = ForeignIntent(federation, keys);
 
-        await Should.ThrowAsync<ArgumentException>(() => Ledger(db.ConnectionString).TryClaimAsync(foreign, Ct));
+        SqlPlacementUnits units = await UnitsAsync(db);
+
+        await Should.ThrowAsync<ArgumentException>(() => ClaimSealedAsync(units, Ledger(db.ConnectionString), foreign));
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
+    }
+
+    // The replay facts cannot carry a create's frozen sentinels yet, so a claim whose binding has one is refused before
+    // any SQL, never sealed without it.
+    [Fact]
+    public async Task AClaimWhoseBindingCarriesASentinel_IsRefused_WithNothingWritten()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        var binding = new AdmissionBinding(
+            fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, fixture.Identities,
+            new Dictionary<QualifiedIdentity, SentinelId> { [fixture.Identities[0]] = SentinelId.New() });
+        LedgerIntent intent = LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys);
+        SqlPlacementUnits units = await UnitsAsync(db);
+
+        await Should.ThrowAsync<ArgumentException>(() => ClaimSealedAsync(units, Ledger(db.ConnectionString), intent));
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
     }
 
     // The pinned target sits in plain columns; it is authenticated with the sealed facts, so changing it is refused.
@@ -351,7 +415,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        (await ledger.TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+        (await ClaimSealedAsync(await UnitsAsync(db), ledger, fixture.Intent())).ShouldBeTrue();
 
         await db.ExecuteAsync(tamper);
 
@@ -363,7 +427,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
-        (await Ledger(db.ConnectionString).TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
         string[] secrets = [fixture.RawIdempotencyKey, fixture.StableCaller, fixture.ResourceIdText, fixture.Body, "Body-Marker-1"];
 
         IReadOnlyList<byte[]> values = await AllValuesAsync(db);
@@ -388,23 +452,29 @@ public sealed class LedgerTests(SqlServerContainer sql)
             GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Seal] TO [{Runtime}];
             """);
         string runtime = db.ConnectionStringFor(Runtime, Password);
         var fixture = new LedgerFixture();
         var ledger = Ledger(runtime);
 
         await PlacementSchema.VerifyAsync(runtime, Ct);
-        (await ledger.TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+        (await ClaimSealedAsync(await UnitsAsync(db, connectionString: runtime), ledger, fixture.Intent())).ShouldBeTrue();
         (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
         await using var connection = new SqlConnection(runtime);
         await connection.OpenAsync(Ct);
 
-        // A3.1 has no runtime reader of the activation row; A3.2's fence F is the first and adds SELECT on it.
+        // The claim and its sealed commit run under exactly the documented grants; nothing else is allowed.
         foreach (string statement in new[]
         {
-            "SELECT COUNT(*) FROM [unit].[Activation];",
             "UPDATE [ledger].[Intent] SET [State] = 'Unknown';",
             "DELETE FROM [ledger].[Intent];",
             "DELETE FROM [ledger].[OperationIdentity];",
@@ -448,14 +518,24 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     // Opens units on this database in the given key lineage (the fixture's by default): the activation row the unit of
     // work's fence F requires, then the unit opener.
-    private static async Task<SqlPlacementUnits> UnitsAsync(TestDatabase db, string keyId = LedgerFixture.KeyId)
+    private static async Task<SqlPlacementUnits> UnitsAsync(TestDatabase db, string keyId = LedgerFixture.KeyId, string? connectionString = null)
     {
         await db.ExecuteAsync(
             "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
             new SqlParameter("@activation", UnitActivation),
             new SqlParameter("@keyId", keyId));
-        return new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), new DurableEvidenceStore());
+        return new SqlPlacementUnits(connectionString ?? db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), new DurableEvidenceStore());
     }
+
+    // Claims as production does: one unit under the claim's locks, committed with the Claimed draft when the claim wins
+    // and with no evidence when it loses. There is no other way to write a claim.
+    private static Task<bool> ClaimSealedAsync(SqlPlacementUnits units, SqlMutationLedger ledger, LedgerIntent intent) =>
+        units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+        {
+            bool won = await ledger.TryClaimAsync(intent, unit, token);
+            await unit.CommitAsync(won ? [ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)] : [], token);
+            return won;
+        }, Ct);
 
     private static async Task SetOnUnitSessionAsync(ISqlUnitContext unit, string setting, CancellationToken token)
     {

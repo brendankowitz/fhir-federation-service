@@ -742,10 +742,11 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         bodies.ShouldBe(1);
     }
 
-    // The runtime identity needs A3.1's documented grants plus A3.2's one new grant, SELECT on the activation row for F;
-    // sp_getapplock is open to every database user. Without that SELECT, F cannot be taken and the unit is 503.
+    // The runtime identity needs A3.1's documented grants, A3.2's SELECT on the activation row for F, and A3.3a's grants
+    // on the attempt tables: every ordinary unit reads its keys' latest attempt and seal after K. sp_getapplock is open to
+    // every database user. Without either, the unit is 503.
     [Fact]
-    public async Task TheRuntimeIdentity_OpensAndCommitsUnits_WithA32sGrants()
+    public async Task TheRuntimeIdentity_OpensAndCommitsUnits_WithTheDocumentedGrants()
     {
         await using TestDatabase db = await ActivatedAsync(contained: true);
         await db.ExecuteAsync(
@@ -764,8 +765,20 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         // A3.1's grants alone: F is refused.
         await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(locks, Ct));
 
-        // A3.2's one new grant.
+        // A3.2's one new grant: F is taken, but the settle-before-write read of the attempt tables is refused.
         await db.ExecuteAsync($"GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];");
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(locks, Ct));
+
+        // A3.3a's grants.
+        await db.ExecuteAsync(
+            $"""
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Seal] TO [{Runtime}];
+            """);
         int result = await units.RunAsync(locks, async (unit, token) =>
         {
             await unit.CommitAsync([], token);

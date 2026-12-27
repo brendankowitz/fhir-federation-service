@@ -13,9 +13,10 @@ using Microsoft.Data.SqlClient;
 namespace Ignixa.Federation.Placement.Sql.Ledger;
 
 /// <summary>
-/// The SQL Server mutation ledger, minimal for A3.1: a <c>Claimed</c> insert and a read by ledger key L, each in its own
-/// connection and transaction, over <c>[ledger].[Intent]</c> and <c>[ledger].[OperationIdentity]</c>. A3.2 moves both
-/// into the placement unit of work under F+K; nothing here dispatches, locks across calls or writes evidence.
+/// The SQL Server mutation ledger over <c>[ledger].[Intent]</c> and <c>[ledger].[OperationIdentity]</c>: a <c>Claimed</c>
+/// insert enlisted in a placement unit under F+K, which registers a sealable change so the unit's commit appends and
+/// seals its evidence (A3.3a), and a verified read by ledger key L. There is no standalone claim: one committed on its
+/// own connection would be outside every unit, lock and seal. Nothing here dispatches.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -26,8 +27,8 @@ namespace Ignixa.Federation.Placement.Sql.Ledger;
 /// </para>
 /// <para>
 /// Every failure is reported as the payload-free <see cref="PlacementUnavailableException"/>: SQL errors can quote key
-/// values. Cancellation surfaces as <see cref="OperationCanceledException"/>. Thread-safe; each call opens its own
-/// connection.
+/// values. Cancellation surfaces as <see cref="OperationCanceledException"/>. Thread-safe; a read opens its own
+/// connection, and a claim runs on its unit's.
 /// </para>
 /// </remarks>
 internal sealed class SqlMutationLedger : IMutationLedger
@@ -87,33 +88,6 @@ internal sealed class SqlMutationLedger : IMutationLedger
         _federation = federation;
         _keys = keys;
         _replayFacts = replayFacts ?? throw new InvalidOperationException(NoReplayFactProtector);
-    }
-
-    /// <inheritdoc/>
-    public async Task<bool> TryClaimAsync(LedgerIntent intent, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(intent);
-        try
-        {
-            await using var connection = new SqlConnection(_connectionString);
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            await using var transaction = (SqlTransaction)await connection
-                .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
-            if (!await ClaimAsync(intent, connection, transaction, cancellationToken).ConfigureAwait(false))
-            {
-                // L already has a record: nothing was written.
-                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-                return false;
-            }
-
-            // Past this point the claim may be committed; a failure leaves its outcome unknown, reported as unavailable.
-            await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-            return true;
-        }
-        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PlacementUnavailableException();
-        }
     }
 
     /// <summary>
@@ -236,9 +210,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
         .. facts.Identities.Select(identity => _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
     ];
 
-    // The claim's statements on a connection and transaction it never commits or rolls back: the standalone claim's own,
-    // or a unit's through TryClaimAsync(intent, unit). Never exposed, so no caller can write a claim into a unit's
-    // transaction without the unit knowing.
+    // The claim's statements on its unit's connection and transaction, which it never commits or rolls back. Never
+    // exposed, so no caller can write a claim into a unit's transaction without the unit knowing.
     private async Task<bool> ClaimAsync(LedgerIntent intent, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(intent);
@@ -246,6 +219,13 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
         // Before anything is written: the intent must be this store's, or ReadAsync could never verify what it wrote.
         intent.RequireBuiltWith(_federation, _keys);
+
+        // The replay facts do not carry a create's frozen sentinels yet, so a record restored from them would lose the
+        // pairing dispatch corroborates. Refuse rather than seal an admission that drops them.
+        if (binding.Sentinels.Count > 0)
+        {
+            throw new ArgumentException("The ledger cannot persist an admission's sentinels yet.", nameof(intent));
+        }
 
         ReplayFactsEnvelope envelope;
         try
