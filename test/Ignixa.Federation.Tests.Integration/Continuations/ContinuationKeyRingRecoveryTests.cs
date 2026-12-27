@@ -152,7 +152,8 @@ public sealed class ContinuationKeyRingRecoveryTests
     public async Task HungShareCall_KeepsTheReplicaReady_OnlyUntilTheLoadedKeyExpires_AndShutdownDoesNotWaitForIt()
     {
         using var ring = new RingDirectory();
-        DateTimeOffset expires = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(10);
+        // Long enough for a cold host to start and load the key before the share call hangs.
+        DateTimeOffset expires = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(20);
         ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), expires);
         using FileStream peer = ring.HoldLock();
         using var open = new ManualResetEventSlim(initialState: true);
@@ -285,6 +286,26 @@ public sealed class ContinuationKeyRingRecoveryTests
         finally
         {
             await ring.StopAsync(TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task ExposureFoundLater_KeepsTheReplicaNotReady_UntilTheDirectoryIsTightened_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
+            (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Description.ShouldNotBeNull().ShouldContain("readable by other users");
+
+            // Closing the directory is enough: others can no longer reach the file.
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy)).Status.ShouldBe(HealthStatus.Healthy);
         }
     }
 

@@ -351,6 +351,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     private Created TryCreateUnderLock(IKeyManager keys, IDefaultKeyResolver resolver)
     {
+        // Checked again just before the lock file may be created: the share may have been unmounted since the first look.
+        if (!_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
+        {
+            return Created.Done;
+        }
+
         using FileStream? gate = TryLock(out Created refused);
         if (gate is null)
         {
@@ -418,8 +424,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         try
         {
-            using FileStream lockFile = ContinuationKeyRingRepository.CreateOwnerOnly(
-                LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            // Open only: the share may have been unmounted since the marker was seen, and nothing is created there.
+            using var lockFile = new FileStream(LockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        }
+        catch (FileNotFoundException)
+        {
+            // No lock file yet: the probe already showed the directory takes new files.
         }
         catch (UnauthorizedAccessException)
         {
@@ -462,7 +472,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <returns>The exposed file's name, or <see langword="null"/>.</returns>
     private string? FindExposedKey()
     {
-        DirectoryInfo directory = _settings.Directory!;
+        // A fresh object: FileSystemInfo caches its first stat, and an operator's chmod must be seen on the next cycle.
+        var directory = new DirectoryInfo(_settings.Directory!.FullName);
         if (OperatingSystem.IsWindows() || !_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
         {
             return null;
