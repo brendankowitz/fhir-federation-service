@@ -3,6 +3,7 @@ using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
@@ -169,10 +170,62 @@ internal sealed class SqlMutationLedger : IMutationLedger
         // Only a winning insert is a change; a losing claim wrote nothing.
         if (won)
         {
-            unit.RecordEffectiveChange();
+            unit.RecordChange(ClaimChange(intent));
         }
 
         return won;
+    }
+
+    /// <summary>
+    /// The draft of the <c>Claimed</c> record a winning <see cref="TryClaimAsync(LedgerIntent, SqlPlacementUnitOfWork, CancellationToken)"/>
+    /// registers: genesis of the claim's ledger chain, with no facts, which the unit derives at commit.
+    /// </summary>
+    /// <param name="intent">The claimed intent.</param>
+    /// <param name="activationId">The unit's activation.</param>
+    /// <param name="utc">The time of the decision.</param>
+    /// <returns>The draft to pass to <see cref="IPlacementUnitOfWork.CommitAsync"/>.</returns>
+    internal EvidenceDraft ClaimedDraft(LedgerIntent intent, Guid activationId, DateTimeOffset utc)
+    {
+        ArgumentNullException.ThrowIfNull(intent);
+        return new EvidenceDraft(
+            EvidenceStream.Ledger, LedgerRecordKey(intent.Facts), EvidenceTransitions.Claimed, intent.Binding.Target, activationId, 1, utc,
+            new Dictionary<string, string>(StringComparer.Ordinal));
+    }
+
+    // The claim as a sealable change: genesis of the ledger chain for the claim's ledger frame, from this store's
+    // federation and protector, with the semantic facts adoption compares (IEvidenceWriter). The caller-scope and grant
+    // digests are carried as the claim supplies them; their purposes are checked under #110.
+    private UnitChange ClaimChange(LedgerIntent intent)
+    {
+        LedgerReplayFacts facts = intent.Facts;
+        return new UnitChange(
+            EvidenceStream.Ledger,
+            LedgerRecordKey(facts),
+            1,
+            EvidenceTransitions.Claimed,
+            intent.Binding.Target,
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [ClaimFacts.AdmissionId] = intent.Binding.AdmissionId.ToString("D"),
+                [ClaimFacts.Fingerprint] = intent.Binding.Fingerprint,
+                [ClaimFacts.CallerScopeHash] = facts.CallerScopeHash,
+                [ClaimFacts.GrantDigest] = facts.GrantDigest,
+                [ClaimFacts.InteractionKind] = facts.InteractionKind,
+            });
+    }
+
+    private string LedgerRecordKey(LedgerReplayFacts facts) =>
+        _keys.ProtectRecordKey(PlacementFrame.Chain(
+            EvidenceChainKind.Ledger, PlacementFrame.Ledger(_federation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken)));
+
+    /// <summary>The fact names of a <c>Claimed</c> record.</summary>
+    internal static class ClaimFacts
+    {
+        internal const string AdmissionId = "admissionId";
+        internal const string Fingerprint = "fingerprint";
+        internal const string CallerScopeHash = "callerScopeHash";
+        internal const string GrantDigest = "grantDigest";
+        internal const string InteractionKind = "interactionKind";
     }
 
     // The locks a claim writes under: the ledger-frame lock for L and the identity lock of every exact identity, from

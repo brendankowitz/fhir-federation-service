@@ -40,6 +40,10 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// </remarks>
 internal sealed class SqlPlacementUnits
 {
+    /// <summary>The refusal when no evidence writer is configured.</summary>
+    internal const string NoEvidenceWriter =
+        "The placement store needs an evidence writer (IEvidenceWriter): every effective change is made durable as evidence before COMMIT, and none is configured.";
+
     /// <summary>SQL Server's deadlock victim error.</summary>
     internal const int DeadlockVictimError = 1205;
 
@@ -48,6 +52,15 @@ internal sealed class SqlPlacementUnits
         SELECT [ActivationId], [DatabaseName], [GateState], [KeyId], DB_NAME()
         FROM [unit].[Activation] WITH (HOLDLOCK, ROWLOCK)
         WHERE [Singleton] = 1;
+        """;
+
+    private const string LatestAttempt =
+        """
+        SELECT TOP (1) p.[AttemptId],
+               CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
+        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK)
+        WHERE p.[KeyClass] = @class AND p.[Keyed] = @keyed
+        ORDER BY p.[AttemptSeq] DESC;
         """;
 
     private const string GetAppLock =
@@ -73,9 +86,11 @@ internal sealed class SqlPlacementUnits
     /// <param name="expectedActivation">The configured activation; never read from the store.</param>
     /// <param name="keyId">The configured identity-key lineage.</param>
     /// <param name="lockTimeout">How long one lock request (F or a K lock) may wait.</param>
+    /// <param name="writer">The evidence writer; required.</param>
     /// <exception cref="ArgumentException">An argument is empty, or the activation is <see cref="Guid.Empty"/>.</exception>
+    /// <exception cref="InvalidOperationException">No evidence writer is configured (<see cref="NoEvidenceWriter"/>).</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="lockTimeout"/> is not positive or is too long.</exception>
-    public SqlPlacementUnits(string connectionString, string expectedDatabase, Guid expectedActivation, string keyId, TimeSpan lockTimeout)
+    public SqlPlacementUnits(string connectionString, string expectedDatabase, Guid expectedActivation, string keyId, TimeSpan lockTimeout, IEvidenceWriter? writer)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentException.ThrowIfNullOrEmpty(expectedDatabase);
@@ -85,6 +100,7 @@ internal sealed class SqlPlacementUnits
             throw new ArgumentException("The expected activation must not be empty.", nameof(expectedActivation));
         }
 
+        Writer = writer ?? throw new InvalidOperationException(NoEvidenceWriter);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lockTimeout, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(lockTimeout, TimeSpan.FromMinutes(10));
 
@@ -96,7 +112,20 @@ internal sealed class SqlPlacementUnits
         _lockTimeoutMilliseconds = (int)lockTimeout.TotalMilliseconds;
         _commandTimeoutSeconds = (_lockTimeoutMilliseconds / 1000) + 30;
         _sessionSettings = string.Create(CultureInfo.InvariantCulture, $"SET XACT_ABORT ON; SET LOCK_TIMEOUT {_lockTimeoutMilliseconds};");
+        Settler = new SqlAttemptSettler(this, Writer);
     }
+
+    /// <summary>Gets the configured activation every unit is fenced to.</summary>
+    internal Guid ExpectedActivation => _expectedActivation;
+
+    /// <summary>Gets the client command timeout for statements on a unit: above the server-side lock wait.</summary>
+    internal int CommandTimeoutSeconds => _commandTimeoutSeconds;
+
+    /// <summary>Gets the evidence writer every effective change is appended through before COMMIT.</summary>
+    internal IEvidenceWriter Writer { get; }
+
+    /// <summary>Gets the single-attempt settler: the runner's settle delegate and each sealed commit's own settlement.</summary>
+    internal SqlAttemptSettler Settler { get; }
 
     /// <summary>
     /// Opens a unit holding shared F, with the activation and database verified under it, and every lock in
@@ -110,7 +139,16 @@ internal sealed class SqlPlacementUnits
     /// store failed. Nothing is held.
     /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The unit was chosen as a deadlock victim; nothing is held.</exception>
-    public async Task<SqlPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken)
+    public Task<SqlPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken) =>
+        BeginAsync(locks, forSettlement: false, cancellationToken);
+
+    /// <summary>
+    /// Opens a unit as <see cref="BeginAsync(PlacementLockSet, CancellationToken)"/> does. An ordinary unit then reads,
+    /// latest-committed under its locks, the latest attempt on every locked key; if one is unsettled (no seal row) the
+    /// unit carries it, and every operation on the unit asks for its settlement before any write
+    /// (<see cref="PlacementSettlementRequiredException"/>). A settlement unit skips that read: it is the settlement.
+    /// </summary>
+    internal async Task<SqlPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, bool forSettlement, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(locks);
         if (!string.Equals(locks.KeyId, _keyId, StringComparison.Ordinal))
@@ -138,7 +176,8 @@ internal sealed class SqlPlacementUnits
                 await TakeAsync(connection, transaction, key, cancellationToken).ConfigureAwait(false);
             }
 
-            return new SqlPlacementUnitOfWork(connection, transaction, _expectedActivation, locks);
+            Guid? pending = forSettlement ? null : await FindUnsettledAsync(connection, transaction, locks, cancellationToken).ConfigureAwait(false);
+            return new SqlPlacementUnitOfWork(this, connection, transaction, _expectedActivation, locks, pending);
         }
         catch (Exception failure)
         {
@@ -175,7 +214,7 @@ internal sealed class SqlPlacementUnits
     {
         ArgumentNullException.ThrowIfNull(body);
         return PlacementUnitRunner.RunAsync(
-            new Opener(this), initial, (unit, token) => RunBodyAsync((SqlPlacementUnitOfWork)unit, body, token), SettleStubAsync, cancellationToken);
+            new Opener(this), initial, (unit, token) => RunBodyAsync((SqlPlacementUnitOfWork)unit, body, token), Settler.SettleAsync, cancellationToken);
     }
 
     private static async Task<T> RunBodyAsync<T>(
@@ -183,6 +222,8 @@ internal sealed class SqlPlacementUnits
     {
         try
         {
+            // Settle-before-any-write: an unsettled predecessor on any locked key is settled before the body runs.
+            unit.ThrowIfSettlementRequired();
             return await body(unit, cancellationToken).ConfigureAwait(false);
         }
         catch (SqlException sql)
@@ -201,10 +242,24 @@ internal sealed class SqlPlacementUnits
         }
     }
 
-    // Never sends: A3.2 writes no seals, so any pending predecessor is one this slice cannot settle. The runner maps
-    // Uncertain to the payload-free 503.
-    private static Task<AttemptOutcome> SettleStubAsync(Guid predecessorAttemptId, CancellationToken cancellationToken) =>
-        Task.FromResult(AttemptOutcome.Uncertain);
+    // The latest attempt on each locked key (highest AttemptSeq), read latest-committed under K; the first that has no seal
+    // row is unsettled. At most one per key can be: no unit writes on a key before its latest attempt is settled.
+    private async Task<Guid?> FindUnsettledAsync(SqlConnection connection, SqlTransaction transaction, PlacementLockSet locks, CancellationToken cancellationToken)
+    {
+        foreach (PlacementLockKey key in locks.Keys)
+        {
+            await using var latest = new SqlCommand(LatestAttempt, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
+            latest.Parameters.Add(new SqlParameter("@class", SqlDbType.TinyInt) { Value = (byte)key.Class });
+            latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(key.Keyed) });
+            await using SqlDataReader row = await latest.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await row.ReadAsync(cancellationToken).ConfigureAwait(false) && row[1] is 0 && row[0] is Guid attempt)
+            {
+                return attempt;
+            }
+        }
+
+        return null;
+    }
 
     private static bool IsDeadlock(SqlException sql) => sql.Errors.Cast<SqlError>().Any(error => error.Number == DeadlockVictimError);
 

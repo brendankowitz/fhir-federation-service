@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.UnitTests.Evidence;
 using Ignixa.Federation.Placement.Sql;
 using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
@@ -114,7 +115,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         int bodies = 0;
 
         // K would wait five minutes for the held key; a fence fault must fail long before, without ever asking for it.
-        Task<int> run = new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, TimeSpan.FromMinutes(5))
+        Task<int> run = new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, TimeSpan.FromMinutes(5), new DurableEvidenceStore())
             .RunAsync(locks, (_, _) => Task.FromResult(++bodies), Ct);
         await Should.ThrowAsync<PlacementUnavailableException>(() => run.WaitAsync(TimeSpan.FromSeconds(30), Ct));
 
@@ -757,7 +758,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
             """);
-        var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, KeyId, Long);
+        var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
         PlacementLockSet locks = Set(Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Identity, '1'));
 
         // A3.1's grants alone: F is refused.
@@ -779,7 +780,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         TestDatabase db, TdsCommitCutter.CutMode mode)
     {
         await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, mode);
-        var units = new SqlPlacementUnits(cutter.Through(db.ConnectionString), db.Name, Activation, KeyId, Long);
+        var units = new SqlPlacementUnits(cutter.Through(db.ConnectionString), db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
         int bodies = 0;
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.CommittedAndSealed;
@@ -814,7 +815,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     private static PlacementLockSet Set(params PlacementLockKey[] keys) => PlacementLockSet.Create(keys);
 
     private static SqlPlacementUnits Units(TestDatabase db, TimeSpan? lockTimeout = null) =>
-        new(db.ConnectionString, db.Name, Activation, KeyId, lockTimeout ?? Long);
+        new(db.ConnectionString, db.Name, Activation, KeyId, lockTimeout ?? Long, new DurableEvidenceStore());
 
     private static async Task ProbeAsync(ISqlUnitContext unit, int id, CancellationToken token)
     {

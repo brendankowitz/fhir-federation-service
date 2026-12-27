@@ -3,6 +3,7 @@ using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.UnitTests.Evidence;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Ledger;
 using Ignixa.Federation.Placement.Sql;
@@ -453,7 +454,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
             new SqlParameter("@activation", UnitActivation),
             new SqlParameter("@keyId", keyId));
-        return new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60));
+        return new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), new DurableEvidenceStore());
     }
 
     private static async Task SetOnUnitSessionAsync(ISqlUnitContext unit, string setting, CancellationToken token)
