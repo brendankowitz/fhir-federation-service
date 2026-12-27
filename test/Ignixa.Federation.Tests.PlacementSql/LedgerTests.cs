@@ -838,6 +838,43 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
+    public static TheoryData<string> ClaimRecordDisagreements =>
+        ["admission", "fingerprint", "caller scope", "grant digest", "interaction kind", "Claimed target", "ClaimFacts target"];
+
+    // #151 (Copilot JaJL1): through the real read, a Claimed record whose admission, fingerprint, caller scope, grant digest,
+    // interaction kind or target differs from the opened replay facts and the row, or a ClaimFacts record on another target,
+    // is 503, while the stored evidence itself still reads.
+    [Theory]
+    [MemberData(nameof(ClaimRecordDisagreements))]
+    public async Task AReadWhoseClaimRecordDisagrees_Is503(string field)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        var other = new Target(fixture.Target.ShardAlias, fixture.Target.Generation + 1, fixture.Target.PlacementEpoch);
+        Func<EvidenceRecord, EvidenceRecord> claimed = field switch
+        {
+            "admission" => record => WithFact(record, "admissionId", Guid.NewGuid().ToString("D")),
+            "fingerprint" => record => WithFact(record, "fingerprint", new string('f', 64)),
+            "caller scope" => record => WithFact(record, "callerScopeHash", new string('f', 64)),
+            "grant digest" => record => WithFact(record, "grantDigest", new string('f', 64)),
+            "interaction kind" => record => WithFact(record, "interactionKind", fixture.Interaction == "update" ? "delete" : "update"),
+            "Claimed target" => record => WithTarget(record, other),
+            _ => record => record,
+        };
+        Func<EvidenceRecord, EvidenceRecord> claimFacts = field == "ClaimFacts target" ? record => WithTarget(record, other) : record => record;
+        var evidence = new ReplacingEvidence(StoreFor(db.ConnectionString), record => record.Transition switch
+        {
+            EvidenceTransitions.Claimed => claimed(record),
+            EvidenceTransitions.ClaimFacts => claimFacts(record),
+            _ => record,
+        });
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+        (await Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull("the stored evidence itself is intact");
+    }
+
     // The pinned target sits in plain columns; it is authenticated with the sealed facts, so changing it is refused.
     [Theory]
     [InlineData("UPDATE [ledger].[Intent] SET [TargetGeneration] = [TargetGeneration] + 1;")]
@@ -1104,6 +1141,10 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static EvidenceRecord WithFact(EvidenceRecord record, string name, string value) =>
         new(new EvidenceDraft(record.Stream, record.RecordKey, record.Transition, record.Target, record.ActivationId, record.Sequence, record.Utc,
                 new Dictionary<string, string>(record.Facts, StringComparer.Ordinal) { [name] = value }, record.Payload),
+            record.AttemptId, record.PrevHash);
+
+    private static EvidenceRecord WithTarget(EvidenceRecord record, Target target) =>
+        new(new EvidenceDraft(record.Stream, record.RecordKey, record.Transition, target, record.ActivationId, record.Sequence, record.Utc, record.Facts, record.Payload),
             record.AttemptId, record.PrevHash);
 
     // An evidence store whose reads return what a transform makes of each stored record: other bytes behind the same receipt.
