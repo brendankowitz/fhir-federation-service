@@ -102,8 +102,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   procedure, acknowledgements, terminations and the backend drain hash, and refuses a snapshot member that is
   missing, accounted for twice or outside the snapshot. `IDispatchFence.FenceAndDrainAsync` takes a `FenceProcedure`
   and still throws, and `DispatchState.Resolve` accepts any proof that covers the row: its activation, on a fenced
-  shard, at or below that shard's prior epoch. Lease expiry is never termination. See
-  [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
+  shard, at or below that shard's prior epoch, once `IDispatchFence.VerifyAsync` has reverified it in the same unit.
+  Lease expiry is never termination. See [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 ### Upgrade notes
 

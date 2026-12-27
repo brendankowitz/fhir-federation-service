@@ -12,7 +12,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// cannot enforce:
 /// <list type="bullet">
 /// <item><see cref="Current"/> only increases. Fence initiation advances it by one, together with closing the shard,
-/// under exclusive membership and exclusive epoch stages (<see cref="PlacementControlStages.ForFenceInitiation"/>).</item>
+/// under exclusive membership and exclusive epoch stages (<see cref="PlacementControlStages.ForFenceInitiation"/>).
+/// Fence initiation refuses a shard that is already closed, so a second fence never moves the epoch past the one the
+/// open fence awaits.</item>
 /// <item>While <see cref="IsClosed"/>, dispatch authorization on the shard refuses.</item>
 /// <item>The shard reopens only after the fence's <see cref="DispatchFenceProof"/> is verified and sealed.</item>
 /// </list>

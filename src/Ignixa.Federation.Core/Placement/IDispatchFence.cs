@@ -21,7 +21,8 @@ public sealed record DispatchScope(Guid ActivationId, Guid AdmissionId, Guid Per
 
 /// <summary>
 /// A completed dispatch fence: its procedure, every snapshot member's acknowledgement or termination, and the backend
-/// drain. Evidence references, not raw credentials; only <see cref="IDispatchFence.VerifyAsync"/> establishes their truth.
+/// drain. Evidence references, not raw credentials; only <see cref="IDispatchFence.VerifyAsync"/> establishes their
+/// truth.
 /// </summary>
 /// <remarks>
 /// Construction checks only that the references are complete for the procedure: every snapshot member is either
@@ -154,9 +155,10 @@ public sealed class ActivationFenceProof
 /// </summary>
 /// <remarks>
 /// Only egress holds the mutation client and write credential. Register inflight[key, permit] BEFORE checking
-/// the installed fence state (a closed shard, or a permit epoch that is not the installed one), then write once. Deregister only after writing and receiving a response or after
-/// connection teardown. Mid-write teardown is possibly sent: retain the barrier and record Unknown when due.
-/// Installation prevents new sends, not execution of accepted work.
+/// the installed fence state (a closed shard, or a permit epoch that is not the installed one), then write once.
+/// Deregister only after writing and receiving a response or after connection teardown. Mid-write teardown is
+/// possibly sent: retain the barrier and record Unknown when due. Installation prevents new sends, not execution of
+/// accepted work.
 /// <para>
 /// Every proof and evidence constructor (<see cref="DispatchFenceProof"/>, <see cref="ActivationFenceProof"/>,
 /// <see cref="CompletionProof"/>, <see cref="LateAppliedProof"/>, <see cref="ClaimAuthorization"/>,
@@ -176,7 +178,11 @@ public interface IDispatchFence
     /// The procedure was persisted when its shards were closed and their epochs advanced, so this may resume after a
     /// coordinator crash; no SQL lock is held while it waits. An Unknown dispatch does not start a fence on its own:
     /// unresolved dispatches on a shard are batched into a scheduled fence, and every dispatch the fence covers is still
-    /// classified individually. Suspended, partitioned or unreachable members do not count until they acknowledge or
+    /// classified individually. The proof covers those dispatches soundly only because the membership provider refuses
+    /// dispatch authorization unless the permit's incarnation is a joined member of the activation, egress sends only
+    /// while joined, and a member is removed only after its termination evidence is verified, under exclusive
+    /// membership: every holder of a covered permit is then in the snapshot or already verifiably terminated.
+    /// Suspended, partitioned or unreachable members do not count until they acknowledge or
     /// their termination is verified on the platform. Lease or heartbeat expiry is never termination. Joiners install
     /// the current epochs before their egress opens and cannot hold an older permit. Zero local requests after teardown
     /// or termination does not prove backend drain.
