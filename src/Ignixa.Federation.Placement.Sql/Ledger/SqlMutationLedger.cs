@@ -588,19 +588,35 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
     /// <summary>
     /// The agreements a read requires of the claim's two evidence records before it opens the claim facts, each failing
-    /// closed with the payload-free <see cref="PlacementUnavailableException"/>: the SHA-256 of the ClaimFacts record's
-    /// ciphertext is the Claimed record's <c>claimFactsHash</c>, which is the hash the sealed replay facts name.
+    /// closed with the payload-free <see cref="PlacementUnavailableException"/>:
+    /// <list type="bullet">
+    /// <item>the SHA-256 of the ClaimFacts record's ciphertext is the Claimed record's <c>claimFactsHash</c>, which is the
+    /// hash the sealed replay facts name;</item>
+    /// <item>the Claimed record's admission is the SQL row's and the replay facts', and its fingerprint, caller scope, grant
+    /// digest and interaction kind are the replay facts' (#151);</item>
+    /// <item>both records' targets are the row's pinned target, which the replay facts are sealed with (#151).</item>
+    /// </list>
+    /// A missing fact never agrees. <see cref="LedgerRecord.Restore"/> never sees the Claimed record, so this is the only
+    /// place its facts are checked.
     /// </summary>
     /// <returns>The ClaimFacts record's payload.</returns>
     /// <exception cref="PlacementUnavailableException">The records disagree.</exception>
     internal static ProtectedPayload Agree(EvidenceRecord claimed, EvidenceRecord envelope, StoredIntent stored, LedgerReplayFacts facts, Target target)
     {
-        _ = stored;
-        _ = target;
+        bool Names(string name, string expected) =>
+            claimed.Facts.TryGetValue(name, out string? value) && string.Equals(value, expected, StringComparison.Ordinal);
+
         return envelope.Payload is { } payload
-            && claimed.Facts.TryGetValue(ClaimedFactNames.ClaimFactsHash, out string? named)
-            && string.Equals(payload.ComputeCiphertextHash(), named, StringComparison.Ordinal)
-            && string.Equals(named, facts.ClaimFactsHash, StringComparison.Ordinal)
+            && Names(ClaimedFactNames.ClaimFactsHash, payload.ComputeCiphertextHash())
+            && facts.ClaimFactsHash is { } sealedHash && Names(ClaimedFactNames.ClaimFactsHash, sealedHash)
+            && stored.AdmissionId == facts.AdmissionId
+            && Names(ClaimedFactNames.AdmissionId, facts.AdmissionId.ToString("D"))
+            && Names(ClaimedFactNames.Fingerprint, facts.Fingerprint)
+            && Names(ClaimedFactNames.CallerScopeHash, facts.CallerScopeHash)
+            && Names(ClaimedFactNames.GrantDigest, facts.GrantDigest)
+            && Names(ClaimedFactNames.InteractionKind, facts.InteractionKind)
+            && claimed.Target == target
+            && envelope.Target == target
             ? payload
             : throw new PlacementUnavailableException();
     }
