@@ -34,10 +34,11 @@ namespace Ignixa.Federation.Placement.Sql.Ledger;
 /// </remarks>
 internal sealed class SqlMutationLedger : IMutationLedger
 {
-    /// <summary>The refusal when no replay fact protector is configured.</summary>
-    internal const string NoReplayFactProtector =
-        "The mutation ledger needs a replay fact protector (IReplayFactProtector) to seal its replay facts, and none is configured. "
-        + "The ledger never stores replay facts unencrypted; production replay key custody is not implemented yet.";
+    /// <summary>The refusal when no counted replay fact sealing is configured.</summary>
+    internal const string NoReplayFactSealing =
+        "The mutation ledger needs counted replay fact sealing (ReplayFactSealing: a replay fact protector behind a durable encryption counter) "
+        + "to seal its replay facts, and none is configured. The ledger never stores replay facts unencrypted, and never encrypts uncounted; "
+        + "production replay key custody is not implemented yet.";
 
     // The interaction kinds a claim is admitted for until #118: neither can create (upserts are rejected, V1).
     private static readonly FrozenSet<string> ClaimableKinds = FrozenSet.ToFrozenSet(["update", "delete"], StringComparer.Ordinal);
@@ -83,16 +84,19 @@ internal sealed class SqlMutationLedger : IMutationLedger
     private readonly string _connectionString;
     private readonly string _federation;
     private readonly IPlacementKeyProtector _keys;
-    private readonly IReplayFactProtector _replayFacts;
+    private readonly IReplayFactProtector _opener;
 
     /// <param name="connectionString">The runtime identity's connection string.</param>
     /// <param name="federation">The configured federation identity, from which every read rebuilds L.</param>
     /// <param name="keys">The federation identity key protector.</param>
-    /// <param name="replayFacts">The replay fact protector; required.</param>
+    /// <param name="sealing">
+    /// The counted replay fact sealing; required. The ledger seals only through an allotment taken from it and opens through
+    /// its open-only protector, so it has no uncounted encryption path.
+    /// </param>
     /// <exception cref="ArgumentException"><paramref name="connectionString"/> or <paramref name="federation"/> is empty.</exception>
     /// <exception cref="ArgumentNullException"><paramref name="keys"/> is <see langword="null"/>.</exception>
-    /// <exception cref="InvalidOperationException">No replay fact protector is configured (<see cref="NoReplayFactProtector"/>).</exception>
-    public SqlMutationLedger(string connectionString, string federation, IPlacementKeyProtector keys, IReplayFactProtector? replayFacts)
+    /// <exception cref="InvalidOperationException">No replay fact sealing is configured (<see cref="NoReplayFactSealing"/>).</exception>
+    public SqlMutationLedger(string connectionString, string federation, IPlacementKeyProtector keys, ReplayFactSealing? sealing)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentException.ThrowIfNullOrEmpty(federation);
@@ -100,8 +104,12 @@ internal sealed class SqlMutationLedger : IMutationLedger
         _connectionString = connectionString;
         _federation = federation;
         _keys = keys;
-        _replayFacts = replayFacts ?? throw new InvalidOperationException(NoReplayFactProtector);
+        Sealing = sealing ?? throw new InvalidOperationException(NoReplayFactSealing);
+        _opener = sealing.Opener;
     }
+
+    /// <summary>Gets the counted sealing a caller takes each request's <see cref="EncryptionAllotment"/> from, before its unit runs.</summary>
+    internal ReplayFactSealing Sealing { get; }
 
     /// <summary>
     /// Claims <paramref name="intent"/> inside <paramref name="unit"/>, enlisted in its transaction: the ledger's only
@@ -117,10 +125,18 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// The unit is in another key lineage, or the claim failed or did not write what it should; the unit is doomed.
     /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
-    internal async Task<bool> TryClaimAsync(LedgerIntent intent, SqlPlacementUnitOfWork unit, CancellationToken cancellationToken)
+    /// <param name="intent">The admission to claim.</param>
+    /// <param name="unit">The open unit the claim is enlisted in.</param>
+    /// <param name="allotment">
+    /// The request's encryption allotment, taken from <see cref="Sealing"/> before the unit ran: the replay facts are sealed
+    /// only through it, never refilled here. An exhausted allotment fails the claim (503) and dooms the unit.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the claim.</param>
+    internal async Task<bool> TryClaimAsync(LedgerIntent intent, SqlPlacementUnitOfWork unit, EncryptionAllotment allotment, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(unit);
+        ArgumentNullException.ThrowIfNull(allotment);
 
         // Before any SQL: the unit's locks must come from this store's key, and cover this claim.
         if (!string.Equals(unit.Locks.KeyId, _keys.KeyId, StringComparison.Ordinal))
@@ -149,7 +165,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         bool won;
         try
         {
-            won = await ClaimAsync(intent, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
+            won = await ClaimAsync(intent, allotment.Protector, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
 
             // Only a winning insert is a change; a losing claim wrote nothing. Registration stays inside the scope that
             // dooms the unit, so a winning insert can never be left in an open unit with no registered change.
@@ -180,7 +196,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     /// <summary>
-    /// The draft of the <c>Claimed</c> record a winning <see cref="TryClaimAsync(LedgerIntent, SqlPlacementUnitOfWork, CancellationToken)"/>
+    /// The draft of the <c>Claimed</c> record a winning <see cref="TryClaimAsync(LedgerIntent, SqlPlacementUnitOfWork, EncryptionAllotment, CancellationToken)"/>
     /// registers: genesis of the claim's ledger chain, with no facts, which the unit derives at commit.
     /// </summary>
     /// <param name="intent">The claimed intent.</param>
@@ -248,7 +264,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
     // The claim's statements on its unit's connection and transaction, which it never commits or rolls back. Never
     // exposed, so no caller can write a claim into a unit's transaction without the unit knowing.
-    private async Task<bool> ClaimAsync(LedgerIntent intent, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    private async Task<bool> ClaimAsync(
+        LedgerIntent intent, IReplayFactProtector counted, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(intent);
         AdmissionBinding binding = intent.Binding;
@@ -267,7 +284,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         ReplayFactsEnvelope envelope;
         try
         {
-            envelope = intent.Facts.Seal(_replayFacts, binding.LedgerKey, binding.Target);
+            envelope = intent.Facts.Seal(counted, binding.LedgerKey, binding.Target);
         }
         catch (CryptographicException)
         {
@@ -409,7 +426,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             }
 
             var target = new Target(ShardAlias.Parse(stored.Alias), stored.Generation, stored.Epoch);
-            facts = LedgerReplayFacts.Open(_replayFacts, ledgerKey, target, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
+            facts = LedgerReplayFacts.Open(_opener, ledgerKey, target, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
             record = LedgerRecord.Restore(
                 _federation, ledgerKey, stored.State, target, stored.AdmissionId, facts, [.. identities.Select(identity => identity.Key)], stored.Version, _keys);
         }
