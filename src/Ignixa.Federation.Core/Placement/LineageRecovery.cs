@@ -50,8 +50,14 @@ public sealed class LineageRecovery
     /// Builds the first step request, <see cref="LineageRecoveryStep.Closed"/>, for closing the shard's write
     /// activation.
     /// </summary>
-    /// <param name="recoveryId">The recovery's identifier.</param>
-    /// <param name="from">The shard's current lineage.</param>
+    /// <param name="recoveryId">
+    /// The recovery's identifier, one the register has never recorded for the shard; a request with a recorded id is
+    /// only an idempotent retry.
+    /// </param>
+    /// <param name="from">
+    /// The shard's current lineage; while a recovery being superseded is open, its <see cref="From"/> before the
+    /// advance and its <see cref="To"/> from then on.
+    /// </param>
     /// <param name="closureEvidenceHash">The SHA-256 hex of the closure evidence.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.Closed"/>.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
