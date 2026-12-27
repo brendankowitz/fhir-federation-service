@@ -24,6 +24,7 @@ public sealed class DispatchStateMachineTests
         nameof(DispatchState.RecordUnknown),
         nameof(DispatchState.Resolve),
         nameof(DispatchState.ResolveLateApplied),
+        nameof(DispatchState.ResolveNotSent),
     ];
 
     /// <summary>The legal edges of the documented table; every other (state, method) pair must throw.</summary>
@@ -34,6 +35,7 @@ public sealed class DispatchStateMachineTests
         [(Dispatched, nameof(DispatchState.RecordUnknown))] = Unknown,
         [(Unknown, nameof(DispatchState.Resolve))] = Resolved,
         [(Unknown, nameof(DispatchState.ResolveLateApplied))] = Resolved,
+        [(Unknown, nameof(DispatchState.ResolveNotSent))] = Resolved,
     };
 
     private static readonly ShardAlias East = ShardAlias.Parse("k7q2");
@@ -74,6 +76,7 @@ public sealed class DispatchStateMachineTests
             nameof(DispatchState.RecordUnknown) => () => state.RecordUnknown(After, Skew),
             nameof(DispatchState.Resolve) => () => state.Resolve(Fence(), Evidence(DispatchFact.Applied)),
             nameof(DispatchState.ResolveLateApplied) => () => state.ResolveLateApplied(run.LateApplied),
+            nameof(DispatchState.ResolveNotSent) => () => state.ResolveNotSent(NotSent(state, run.Holder)),
             _ => throw new ArgumentOutOfRangeException(nameof(method)),
         };
 
@@ -92,28 +95,45 @@ public sealed class DispatchStateMachineTests
         state.Transition.ShouldBe(from);
     }
 
-    /// <summary>DefinitelyNotApplied rows always carry a whole-dispatch certification; an uncertified rejection has no fact.</summary>
+    /// <summary>
+    /// Each row's DefinitelyNotApplied is the strongest one that method could be offered: the holder's NotSent on the
+    /// locked read for Complete and ResolveLateApplied, and drained history on the same fence for Resolve.
+    /// SucceededNoChange carries a backend-reported attribution.
+    /// </summary>
     [Theory]
     [InlineData(nameof(DispatchState.Complete), nameof(DispatchFact.Applied), true)]
     [InlineData(nameof(DispatchState.Complete), nameof(DispatchFact.DefinitelyNotApplied), true)]
+    [InlineData(nameof(DispatchState.Complete), nameof(DispatchFact.SucceededNoChange), true)]
     [InlineData(nameof(DispatchState.Complete), nameof(DispatchFact.Finished), false)]
     [InlineData(nameof(DispatchState.Resolve), nameof(DispatchFact.Applied), true)]
     [InlineData(nameof(DispatchState.Resolve), nameof(DispatchFact.DefinitelyNotApplied), true)]
+    [InlineData(nameof(DispatchState.Resolve), nameof(DispatchFact.SucceededNoChange), false)]
     [InlineData(nameof(DispatchState.Resolve), nameof(DispatchFact.Finished), false)]
     [InlineData(nameof(DispatchState.ResolveLateApplied), nameof(DispatchFact.Applied), true)]
     [InlineData(nameof(DispatchState.ResolveLateApplied), nameof(DispatchFact.DefinitelyNotApplied), false)]
+    [InlineData(nameof(DispatchState.ResolveLateApplied), nameof(DispatchFact.SucceededNoChange), false)]
     [InlineData(nameof(DispatchState.ResolveLateApplied), nameof(DispatchFact.Finished), false)]
     public void Outcome_OnlyTheDocumentedDefiniteOutcomesEndTheOperation(string method, string outcome, bool ends)
     {
         var run = new Run();
         DispatchFact fact = Enum.Parse<DispatchFact>(outcome);
+        DispatchFenceProof fence = Fence();
+        DispatchEvidence OutcomeFor(DispatchState locked) => fact switch
+        {
+            DispatchFact.DefinitelyNotApplied when method == nameof(DispatchState.Resolve) =>
+                new(Scope, fact, Fingerprint, WholeDispatchCertification.FromDrainedHistory(fence, locked, Fingerprint)),
+            DispatchFact.DefinitelyNotApplied => NotSent(locked, run.Holder).Outcome,
+            DispatchFact.SucceededNoChange => new(Scope, fact, Fingerprint, null, NoOpAttribution.BackendReported, Fingerprint),
+            _ => Evidence(fact),
+        };
+
         Func<DispatchState> attempt = method switch
         {
             nameof(DispatchState.Complete) => () => run.Dispatched.Complete(
-                new CompletionProof(run.Dispatched, run.Holder, Evidence(DispatchFact.Finished), Evidence(fact))),
-            nameof(DispatchState.Resolve) => () => run.Unknown.Resolve(Fence(), Evidence(fact)),
+                new CompletionProof(run.Dispatched, run.Holder, Evidence(DispatchFact.Finished), OutcomeFor(run.Dispatched))),
+            nameof(DispatchState.Resolve) => () => run.Unknown.Resolve(fence, OutcomeFor(run.Unknown)),
             nameof(DispatchState.ResolveLateApplied) => () => run.Unknown.ResolveLateApplied(
-                new LateAppliedProof(run.Unknown, run.Holder, Evidence(DispatchFact.Finished), Evidence(fact))),
+                new LateAppliedProof(run.Unknown, run.Holder, Evidence(DispatchFact.Finished), OutcomeFor(run.Unknown))),
             _ => throw new ArgumentOutOfRangeException(nameof(method)),
         };
 
@@ -145,9 +165,11 @@ public sealed class DispatchStateMachineTests
         return new(procedure, [acknowledgement], [], Fingerprint);
     }
 
-    private static DispatchEvidence Evidence(DispatchFact fact) => fact == DispatchFact.DefinitelyNotApplied
-        ? new(Scope, fact, Fingerprint, new WholeDispatchCertification(Scope, WholeDispatchBasis.IndependentNoEffect, Fingerprint))
-        : new(Scope, fact, Fingerprint);
+    private static DispatchEvidence Evidence(DispatchFact fact) => new(Scope, fact, Fingerprint);
+
+    // The live holder's NotSent on this locked read; its constructor refuses a read that is not Dispatched or Unknown.
+    private static NotSentProof NotSent(DispatchState locked, ConsumedCapability holder) =>
+        new(locked, holder, Evidence(DispatchFact.Finished), Fingerprint, NotSentReason.FenceClosed);
 
     /// <summary>One operation driven through every state by its live holder, with each step's valid proof.</summary>
     private sealed class Run

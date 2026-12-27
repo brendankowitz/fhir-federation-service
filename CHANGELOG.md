@@ -169,6 +169,10 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   it is a claimed reference until the evidence store reads and verifies the bytes it names.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
+- **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
+  DispatchState: DefinitelyNotApplied comes only from the holder's NotSent proof or a covering fence plus drained
+  history; SucceededNoChange reserved. `NotSentProof` (public, internal constructor) and `DispatchState.ResolveNotSent`
+  are new; a rejection status is never negative evidence on any profile.
 
 ### Upgrade notes
 

@@ -7,8 +7,8 @@ using Shouldly;
 namespace Ignixa.Federation.Core.UnitTests.Placement;
 
 /// <summary>
-/// A rejection status alone never proves a dispatch had no effect: DefinitelyNotApplied needs a whole-dispatch
-/// certification, and everything else that is not success is indeterminate.
+/// A response status alone never proves a dispatch had no effect: the classifier yields Applied from a matching
+/// corroboration or nothing, and DefinitelyNotApplied comes only from the holder's NotSent or drained history.
 /// </summary>
 public sealed class DispatchOutcomeClassifierTests
 {
@@ -17,7 +17,6 @@ public sealed class DispatchOutcomeClassifierTests
     // The dispatch being classified, and another dispatch of the same admission (a later permit and send).
     private static readonly DispatchScope Scope = new(Guid.NewGuid(), AdmissionId, Guid.NewGuid(), Guid.NewGuid());
     private static readonly DispatchScope OtherDispatch = new(Scope.ActivationId, AdmissionId, Guid.NewGuid(), Guid.NewGuid());
-    private static readonly string Hash = new('e', 64);
 
     [Theory]
     [InlineData(nameof(DispatchInteraction.Create), 409)]
@@ -346,112 +345,12 @@ public sealed class DispatchOutcomeClassifierTests
     }
 
     [Fact]
-    public void CertificationForAnotherDispatch_IsIndeterminate()
-    {
-        var forOther = new WholeDispatchCertification(OtherDispatch, WholeDispatchBasis.AtMostOnceRejection, Hash);
-
-        DispatchOutcomeClassifier.Classify(OtherDispatch, DispatchInteraction.Update, 412, forOther, null).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Update, 412, forOther, null).ShouldBeNull();
-    }
-
-    [Theory]
-    [InlineData(nameof(DispatchInteraction.Create), 409)]
-    [InlineData(nameof(DispatchInteraction.Transaction), 400)]
-    public void SameScopeCertification_WithAForeignCorroboration_IsIndeterminate(string interaction, int status)
-    {
-        DispatchInteraction dispatched = Parse(interaction);
-        WholeDispatchCertification certification = Certified(WholeDispatchBasis.AtMostOnceRejection);
-        DispatchCorroboration foreign = dispatched == DispatchInteraction.Create
-            ? DispatchCorroboration.Created(OtherDispatch, Binding, Reserved, Registry, OkCreate.Location)
-            : DispatchCorroboration.Entries(OtherDispatch, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]);
-
-        DispatchOutcomeClassifier.Classify(Scope, dispatched, status, certification, null).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Scope, dispatched, status, certification, foreign).ShouldBeNull();
-    }
-
-    [Theory]
-    [InlineData(nameof(DispatchInteraction.Create), 201)]
-    [InlineData(nameof(DispatchInteraction.Create), 409)]
-    [InlineData(nameof(DispatchInteraction.Transaction), 200)]
-    [InlineData(nameof(DispatchInteraction.Transaction), 400)]
-    public void ForeignCertification_WithASameScopeCorroboration_IsIndeterminate(string interaction, int status)
-    {
-        DispatchInteraction dispatched = Parse(interaction);
-        var foreign = new WholeDispatchCertification(OtherDispatch, WholeDispatchBasis.AtMostOnceRejection, Hash);
-        DispatchCorroboration corroboration = Corroborating(dispatched)!;
-
-        DispatchOutcomeClassifier.Classify(Scope, dispatched, status, foreign, corroboration).ShouldBeNull();
-    }
-
-    [Theory]
-    [InlineData(nameof(DispatchInteraction.Create), 409)]
-    [InlineData(nameof(DispatchInteraction.Create), 412)]
-    [InlineData(nameof(DispatchInteraction.Update), 412)]
-    [InlineData(nameof(DispatchInteraction.Delete), 404)]
-    [InlineData(nameof(DispatchInteraction.Delete), 410)]
-    [InlineData(nameof(DispatchInteraction.Transaction), 400)]
-    public void CertifiedAtMostOnceRejection_IsDefinitelyNotAppliedOnlyForARejection(string interaction, int status)
-    {
-        WholeDispatchCertification certification = Certified(WholeDispatchBasis.AtMostOnceRejection);
-
-        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), 500, certification, Corroborating(Parse(interaction))).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), null, certification, Corroborating(Parse(interaction))).ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), 200, certification, Corroborating(Parse(interaction))).ShouldBeNull();
-    }
-
-    [Theory]
-    [InlineData(nameof(DispatchInteraction.Create), 409)]
-    [InlineData(nameof(DispatchInteraction.Update), 500)]
-    [InlineData(nameof(DispatchInteraction.Delete), null)]
-    [InlineData(nameof(DispatchInteraction.Transaction), 412)]
-    public void IndependentNoEffectEvidence_IsDefinitelyNotAppliedForAnyNonSuccess(string interaction, int? status)
-    {
-        WholeDispatchCertification certification = Certified(WholeDispatchBasis.IndependentNoEffect);
-
-        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), status, certification, Corroborating(Parse(interaction))).ShouldBe(DispatchFact.DefinitelyNotApplied);
-        DispatchOutcomeClassifier.Classify(Scope, Parse(interaction), 201, certification, Corroborating(Parse(interaction))).ShouldBeNull();
-    }
-
-    [Fact]
-    public void ReadBackAndIdempotencyLookupAreNotCertificationBases()
-    {
-        Enum.GetValues<WholeDispatchBasis>().ShouldBe([WholeDispatchBasis.AtMostOnceRejection, WholeDispatchBasis.IndependentNoEffect]);
-    }
-
-    [Fact]
     public void Classify_RefusesUndefinedInputs()
     {
         Should.Throw<ArgumentNullException>(() => DispatchOutcomeClassifier.Classify(null!, DispatchInteraction.Create, 201, null, null));
         Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(Scope, (DispatchInteraction)0, 200, null, null));
         Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 99, null, null));
         Should.Throw<ArgumentOutOfRangeException>(() => DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Create, 600, null, null));
-    }
-
-    [Fact]
-    public void Certification_IsInternallyConstructedAndBoundToOneDispatch()
-    {
-        typeof(WholeDispatchCertification).GetConstructors().ShouldBeEmpty();
-        Should.Throw<ArgumentNullException>(() => new WholeDispatchCertification(null!, WholeDispatchBasis.IndependentNoEffect, Hash));
-        Should.Throw<ArgumentOutOfRangeException>(() => new WholeDispatchCertification(Scope, (WholeDispatchBasis)0, Hash));
-        Should.Throw<ArgumentException>(() => new WholeDispatchCertification(Scope, WholeDispatchBasis.IndependentNoEffect, "abc"));
-    }
-
-    [Fact]
-    public void DefinitelyNotAppliedEvidence_RequiresAMatchingCertification()
-    {
-        var other = new DispatchScope(Scope.ActivationId, Scope.AdmissionId, Scope.PermitId, Guid.NewGuid());
-
-        Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Hash));
-        Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Hash,
-            new WholeDispatchCertification(other, WholeDispatchBasis.IndependentNoEffect, Hash)));
-        Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.Applied, Hash, Certified(WholeDispatchBasis.IndependentNoEffect)));
-        Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.Finished, Hash, Certified(WholeDispatchBasis.AtMostOnceRejection)));
-        WholeDispatchCertification certification = Certified(WholeDispatchBasis.AtMostOnceRejection);
-        var certified = new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Hash, certification);
-        certified.IsDefinite.ShouldBeTrue();
-        certified.Certification.ShouldBeSameAs(certification);
-        new DispatchEvidence(Scope, DispatchFact.Applied, Hash).Certification.ShouldBeNull();
     }
 
     // east (alias k7q2): https://east.example/fhir; west (alias p9xm): https://west.example/fhir.
@@ -501,6 +400,4 @@ public sealed class DispatchOutcomeClassifierTests
 
     private static DispatchFact? Transaction200(params (int? Status, string? Location)[] responses) =>
         DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null, DispatchCorroboration.Entries(Scope, Binding, Registry, Frozen, responses));
-
-    private static WholeDispatchCertification Certified(WholeDispatchBasis basis) => new(Scope, basis, Hash);
 }

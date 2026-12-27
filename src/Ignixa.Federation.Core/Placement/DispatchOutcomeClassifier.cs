@@ -17,8 +17,8 @@ internal enum DispatchInteraction
 }
 
 /// <summary>
-/// Maps a dispatch response to Applied, DefinitelyNotApplied or indeterminate (<see langword="null"/>). It never
-/// returns <see cref="DispatchFact.Finished"/>.
+/// Maps a dispatch response to Applied or indeterminate (<see langword="null"/>). It never returns
+/// <see cref="DispatchFact.Finished"/> or <see cref="DispatchFact.DefinitelyNotApplied"/>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -51,11 +51,12 @@ internal enum DispatchInteraction
 /// version, or a <c>_history</c> segment in another case.
 /// </para>
 /// <para>
-/// A rejection status alone never proves a dispatch had no effect: a retried, proxied or queued copy may have
-/// applied first, so create 409/412 at the reserved ID, update 412, delete 404/410/412 and transaction rejections
-/// are indeterminate without a <see cref="WholeDispatchCertification"/>. With a certification any <c>2xx</c>
-/// contradicts its no-effect claim and is indeterminate. Indeterminate keeps the operation Dispatched until Unknown
-/// is due, keeps reservations and barriers, and never resends.
+/// A rejection status never proves a dispatch had no effect, on any profile: a retried, proxied or queued copy may
+/// have applied first, so create 409/412 at the reserved ID, update 412, delete 404/410/412 and transaction rejections
+/// are indeterminate. DefinitelyNotApplied comes only from the holder's <see cref="NotSentProof"/> or a covering fence
+/// plus drained history, never from this classifier; a response classified beside any certification is indeterminate.
+/// Indeterminate keeps the operation Dispatched until Unknown is due, keeps reservations and barriers, and never
+/// resends.
 /// </para>
 /// </remarks>
 internal static class DispatchOutcomeClassifier
@@ -67,7 +68,9 @@ internal static class DispatchOutcomeClassifier
     /// </param>
     /// <param name="interaction">The interaction that was dispatched.</param>
     /// <param name="status">The HTTP status, or null when no response arrived.</param>
-    /// <param name="certification">The whole-dispatch certification for the exact scope, if any.</param>
+    /// <param name="certification">
+    /// Never a classification input; any certification makes the response indeterminate. Removed in a later commit.
+    /// </param>
     /// <param name="corroboration">
     /// The response content a create or transaction success needs; ignored for update and delete.
     /// </param>
@@ -93,32 +96,21 @@ internal static class DispatchOutcomeClassifier
         }
 
         // Evidence for another dispatch taints the whole classification: one foreign piece makes the response
-        // indeterminate even beside valid same-scope evidence, before any status rule is considered.
-        if ((corroboration is not null && !corroboration.MatchesScope(scope))
-            || (certification is not null && certification.Scope != scope))
+        // indeterminate even beside valid same-scope evidence, before any status rule is considered. A certification is
+        // never a classification input: DefinitelyNotApplied comes only from the holder's NotSent or drained history,
+        // never from a response, so a response classified beside one fails closed.
+        if ((corroboration is not null && !corroboration.MatchesScope(scope)) || certification is not null)
         {
             return null;
         }
 
-        if (certification is null)
+        bool applied = (interaction, status) switch
         {
-            bool applied = (interaction, status) switch
-            {
-                (DispatchInteraction.Create, 201) => corroboration?.NamesReservedIdentity == true,
-                (DispatchInteraction.Update or DispatchInteraction.Delete, 200 or 204) => true,
-                (DispatchInteraction.Transaction, 200) => corroboration?.EveryFrozenEntryApplied == true,
-                _ => false,
-            };
-            return applied ? DispatchFact.Applied : null;
-        }
-
-        bool success = status is >= 200 and < 300;
-        bool rejection = status is >= 400 and < 500;
-        return certification.Basis switch
-        {
-            WholeDispatchBasis.AtMostOnceRejection when rejection => DispatchFact.DefinitelyNotApplied,
-            WholeDispatchBasis.IndependentNoEffect when !success => DispatchFact.DefinitelyNotApplied,
-            _ => null,
+            (DispatchInteraction.Create, 201) => corroboration?.NamesReservedIdentity == true,
+            (DispatchInteraction.Update or DispatchInteraction.Delete, 200 or 204) => true,
+            (DispatchInteraction.Transaction, 200) => corroboration?.EveryFrozenEntryApplied == true,
+            _ => false,
         };
+        return applied ? DispatchFact.Applied : null;
     }
 }

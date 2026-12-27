@@ -178,47 +178,73 @@ public sealed class ConsumedCapability
 internal enum DispatchFact
 {
     /// <summary>The send has conclusively ended; this says nothing about its effect.</summary>
-    Finished,
+    Finished = 0,
 
     /// <summary>Certified attributable success for the exact scope.</summary>
-    Applied,
+    Applied = 1,
 
     /// <summary>
-    /// An authenticated whole-dispatch fact that no copy applied and none still can. Only a
-    /// <see cref="WholeDispatchCertification"/> establishes it; a rejection status alone never does.
+    /// A whole-dispatch fact that no copy applied and none still can. It has exactly two sources: the original holder's
+    /// <see cref="NotSentProof"/>, or a covering fence plus drained history
+    /// (<see cref="WholeDispatchCertification.FromDrainedHistory"/>). A rejection status never establishes it, on any
+    /// profile.
     /// </summary>
-    DefinitelyNotApplied,
+    DefinitelyNotApplied = 2,
+
+    /// <summary>
+    /// The backend attributably reported that the dispatch succeeded without changing anything. Reserved: it needs a
+    /// certified backend no-op attribution, which no declared profile has.
+    /// </summary>
+    SucceededNoChange = 3,
 }
 
-/// <summary>Why a whole dispatch is certified to have had no effect. Read-back and idempotency lookup are not bases.</summary>
+/// <summary>Why a whole dispatch is known to have had no effect. A rejection, read-back or idempotency lookup is never a basis.</summary>
 internal enum WholeDispatchBasis
 {
-    /// <summary>
-    /// A certified end-to-end at-most-once guarantee across client library, intermediaries, proxies, queues and
-    /// backend, plus an attributable rejection that precedes every effect.
-    /// </summary>
-    AtMostOnceRejection = 1,
+    /// <summary>The original live holder proved it never handed the dispatch to the transport.</summary>
+    HolderNotSent = 1,
 
-    /// <summary>Independent certified evidence that no copy of the dispatch applied and none still can.</summary>
-    IndependentNoEffect = 2,
+    /// <summary>A fence covering the dispatch, plus drained history showing no copy applied.</summary>
+    DrainedHistory = 2,
 }
 
 /// <summary>
 /// Unit-verified certification that one whole dispatch, including every transaction entry and every copy in
-/// flight, had no effect. The only way to construct DefinitelyNotApplied evidence.
+/// flight, had no effect. The only way to construct DefinitelyNotApplied evidence. It is built only from a
+/// <see cref="NotSentProof"/> or from a <see cref="DispatchFenceProof"/> that covers the dispatch.
 /// </summary>
 public sealed class WholeDispatchCertification
 {
-    internal WholeDispatchCertification(DispatchScope scope, WholeDispatchBasis basis, string contentHash)
+    private WholeDispatchCertification(DispatchScope scope, WholeDispatchBasis basis, string contentHash, DispatchFenceProof? fence)
     {
-        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
-        Basis = Enum.IsDefined(basis) ? basis : throw new ArgumentOutOfRangeException(nameof(basis));
+        Scope = scope;
+        Basis = basis;
         ContentHash = EvidenceGuard.Sha256Hex(contentHash, nameof(contentHash));
+        Fence = fence;
     }
 
     internal DispatchScope Scope { get; }
     internal WholeDispatchBasis Basis { get; }
     internal string ContentHash { get; }
+
+    /// <summary>Gets the fence a drained-history certification was built on; <c>Resolve</c> accepts it only with that same fence.</summary>
+    internal DispatchFenceProof? Fence { get; }
+
+    internal static WholeDispatchCertification ForHolderNotSent(NotSentProof proof) =>
+        new(proof.Locked.Scope!, WholeDispatchBasis.HolderNotSent, proof.NotSentRecordHash, fence: null);
+
+    /// <exception cref="ArgumentException"><paramref name="fence"/> does not cover <paramref name="locked"/>.</exception>
+    internal static WholeDispatchCertification FromDrainedHistory(DispatchFenceProof fence, DispatchState locked, string historyHash)
+    {
+        ArgumentNullException.ThrowIfNull(fence);
+        ArgumentNullException.ThrowIfNull(locked);
+        if (!fence.Covers(locked))
+        {
+            throw new ArgumentException("Drained history needs a fence that covers the dispatch.", nameof(fence));
+        }
+
+        return new(locked.Scope!, WholeDispatchBasis.DrainedHistory, historyHash, fence);
+    }
 }
 
 /// <summary>Unit-verified reference to a durable dispatch-finished record or attributable whole-operation outcome.</summary>
@@ -229,10 +255,23 @@ public sealed class DispatchEvidence
     {
     }
 
-    /// <exception cref="ArgumentException">
-    /// DefinitelyNotApplied lacks a certification for this exact scope, or another fact carries one.
-    /// </exception>
     internal DispatchEvidence(DispatchScope scope, DispatchFact fact, string contentHash, WholeDispatchCertification? certification)
+        : this(scope, fact, contentHash, certification, noOpAttribution: null, noOpEvidenceHash: null)
+    {
+    }
+
+    /// <exception cref="ArgumentException">
+    /// DefinitelyNotApplied lacks a certification for this exact scope, or another fact carries one; SucceededNoChange
+    /// lacks a backend-reported attribution with its evidence hash, or another fact carries an attribution or hash; or
+    /// the attribution is a gateway elimination, which is never dispatch evidence.
+    /// </exception>
+    internal DispatchEvidence(
+        DispatchScope scope,
+        DispatchFact fact,
+        string contentHash,
+        WholeDispatchCertification? certification,
+        NoOpAttribution? noOpAttribution,
+        string? noOpEvidenceHash)
     {
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         Fact = fact;
@@ -244,7 +283,24 @@ public sealed class DispatchEvidence
                 nameof(certification));
         }
 
+        if (fact == DispatchFact.SucceededNoChange)
+        {
+            if (noOpAttribution != Placement.NoOpAttribution.BackendReported || noOpEvidenceHash is null)
+            {
+                throw new ArgumentException(
+                    "SucceededNoChange needs a backend-reported no-op attribution and its evidence hash.",
+                    nameof(noOpAttribution));
+            }
+
+            NoOpEvidenceHash = EvidenceGuard.Sha256Hex(noOpEvidenceHash, nameof(noOpEvidenceHash));
+        }
+        else if (noOpAttribution is not null || noOpEvidenceHash is not null)
+        {
+            throw new ArgumentException("Only SucceededNoChange carries a no-op attribution.", nameof(noOpAttribution));
+        }
+
         Certification = certification;
+        NoOpAttribution = noOpAttribution;
     }
 
     internal DispatchScope Scope { get; }
@@ -257,7 +313,11 @@ public sealed class DispatchEvidence
     /// </summary>
     internal WholeDispatchCertification? Certification { get; }
 
-    internal bool IsDefinite => Fact is DispatchFact.Applied or DispatchFact.DefinitelyNotApplied;
+    /// <summary>Gets the backend-reported attribution for SucceededNoChange, otherwise <see langword="null"/>.</summary>
+    internal NoOpAttribution? NoOpAttribution { get; }
+
+    /// <summary>Gets the hash of the backend's no-op report for SucceededNoChange, otherwise <see langword="null"/>.</summary>
+    internal string? NoOpEvidenceHash { get; }
 }
 
 /// <summary>
@@ -464,9 +524,10 @@ public sealed class DispatchState
 
     /// <summary>
     /// Proposes the only Dispatched → Completed transition, for the original live holder's conclusively finished send
-    /// with a certified definite outcome: Applied, or DefinitelyNotApplied backed by a
-    /// <see cref="WholeDispatchCertification"/>. A rejection status alone is indeterminate. The unit verifies the
-    /// holder nonce against the sealed commitment on this exact locked read before constructing the proof.
+    /// with a definite outcome: certified Applied, SucceededNoChange with a backend-reported attribution, or
+    /// DefinitelyNotApplied from the holder's own <see cref="NotSentProof"/>. A rejection status is indeterminate on
+    /// every profile, and drained-history DefinitelyNotApplied belongs to a fenced <see cref="Resolve"/>. The unit
+    /// verifies the holder nonce against the sealed commitment on this exact locked read before constructing the proof.
     /// Indeterminate results have no outcome evidence; the operation stays Dispatched until Unknown is due. Recovery
     /// and other actors have no nonce and go through Unknown and, in this contract version, a fenced resolution instead. Completion lifts the
     /// barrier; after DefinitelyNotApplied a reserved identity stays Reserved.
@@ -476,7 +537,9 @@ public sealed class DispatchState
         ArgumentNullException.ThrowIfNull(proof);
         if (Transition != EvidenceTransitions.Dispatched || proof.Locked != this
             || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
-            || proof.Outcome.Scope != Scope || !proof.Outcome.IsDefinite)
+            || proof.Outcome.Scope != Scope
+            || proof.Outcome is not ({ Fact: DispatchFact.Applied or DispatchFact.SucceededNoChange }
+                or { Fact: DispatchFact.DefinitelyNotApplied, Certification.Basis: WholeDispatchBasis.HolderNotSent }))
         {
             throw new InvalidOperationException("Completion requires the live holder's finished definite outcome.");
         }
@@ -500,9 +563,10 @@ public sealed class DispatchState
     }
 
     /// <summary>
-    /// Requires both valid attribution of a definite outcome, Applied or certified whole-dispatch
-    /// DefinitelyNotApplied, and, in this contract version, a fence verified via <see cref="IDispatchFence"/> (fence
-    /// plus drain), even for Applied or attested outcomes. A later contract version may add other certified
+    /// Requires both valid attribution of a definite outcome, Applied or DefinitelyNotApplied certified from drained
+    /// history on this same fence, and, in this contract version, a fence verified via <see cref="IDispatchFence"/> (fence
+    /// plus drain), even for Applied or attested outcomes. SucceededNoChange and the holder's NotSent are refused here;
+    /// the holder's NotSent resolves through <see cref="ResolveNotSent"/>. A later contract version may add other certified
     /// resolution proofs. Without the fence, an attestation is audit-only and the state remains Unknown. Operator
     /// resolution stays disabled until its audit transition and verification are defined.
     /// </summary>
@@ -519,7 +583,10 @@ public sealed class DispatchState
     {
         ArgumentNullException.ThrowIfNull(outcome);
         if (Transition != EvidenceTransitions.Unknown || proof is null || !proof.Covers(this)
-            || outcome.Scope != Scope || !outcome.IsDefinite)
+            || outcome.Scope != Scope
+            || !(outcome.Fact == DispatchFact.Applied
+                || outcome is { Fact: DispatchFact.DefinitelyNotApplied, Certification: { Basis: WholeDispatchBasis.DrainedHistory } drained }
+                    && ReferenceEquals(drained.Fence, proof)))
         {
             throw new InvalidOperationException("Resolution requires matching drain and outcome evidence.");
         }
@@ -540,6 +607,22 @@ public sealed class DispatchState
             || proof.Success.Scope != Scope || proof.Success.Fact != DispatchFact.Applied)
         {
             throw new InvalidOperationException("Late result cannot settle this dispatch.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Resolved);
+    }
+
+    /// <summary>
+    /// Resolves Unknown → Resolved on the original holder's proof that it never handed the dispatch to the transport,
+    /// so no copy exists to apply. The holder check ran when the unit built the proof on this exact locked read; no
+    /// fence is needed. A competing resolution wins.
+    /// </summary>
+    public DispatchState ResolveNotSent(NotSentProof proof)
+    {
+        ArgumentNullException.ThrowIfNull(proof);
+        if (Transition != EvidenceTransitions.Unknown || proof.Locked != this)
+        {
+            throw new InvalidOperationException("NotSent cannot settle this dispatch.");
         }
 
         return new DispatchState(this, EvidenceTransitions.Resolved);
