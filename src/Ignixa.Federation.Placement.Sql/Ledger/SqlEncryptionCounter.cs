@@ -25,10 +25,11 @@ namespace Ignixa.Federation.Placement.Sql.Ledger;
 /// log is on disk, so a crash could lose a reservation already handed out and used. The <c>UPDATE</c> counts only while
 /// the database's <c>delayed_durability</c> is <c>DISABLED</c> or <c>ALLOWED</c> (an autocommitted statement never opts
 /// in), and the batch's closing read returns the setting with the count, on the same connection and in the same round
-/// trip. FORCED without a grant is <see cref="EncryptionReservation.DurabilityForced"/>. A grant that the closing read finds
-/// FORCED (or cannot read) may not be durable, and a refusal with room for the block means the setting changed between the
-/// statements: both are uncertain, so the block counts as used and is never handed out. A switch to FORCED after the
-/// closing read cannot affect a commit already made.
+/// trip. FORCED at the closing read is <see cref="EncryptionReservation.DurabilityForced"/>, with or without a grant: a
+/// granted block may not be durable, so it counts as used and is never handed out, and the refusal pages. A setting the
+/// closing read cannot read, a grant whose row is missing or lower there, and a refusal with room for the block (the
+/// setting changed between the statements) are uncertain: unavailable, the block counted as used. A switch to FORCED after
+/// the closing read cannot affect a commit already made.
 /// </para>
 /// <para>
 /// Every failure, including a timeout or a lost reply after the server counted, is the payload-free
@@ -127,12 +128,15 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
         bool durable = durability is 0 or 1;
         return (granted, durable) switch
         {
-            ({ } reserved, true) => EncryptionReservation.Granted(reserved),
-            (null, false) when durability == DurabilityForced => EncryptionReservation.DurabilityForced,
+            // The closing read sees this grant or a later one; a missing or lower count contradicts it.
+            ({ } reserved, true) when current >= reserved => EncryptionReservation.Granted(reserved),
+
+            // FORCED, with or without a grant: a granted block counts as used and is never handed out.
+            (_, false) when durability == DurabilityForced => EncryptionReservation.DurabilityForced,
             (null, true) when current is null => EncryptionReservation.Missing,
             (null, true) when current + count > ReplayFactSealing.Limit => EncryptionReservation.LimitReached(current.Value),
 
-            // A grant that may not be durable, a refusal with room for the block, or a setting that cannot be read.
+            // A contradictory grant, a refusal with room for the block, or a setting that cannot be read.
             _ => throw new PlacementUnavailableException(),
         };
     }

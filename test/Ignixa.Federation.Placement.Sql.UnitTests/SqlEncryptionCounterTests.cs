@@ -29,6 +29,13 @@ public sealed class SqlEncryptionCounterTests
     {
         { 16, 0, 16, "Granted 16" },
         { 16, 1, 16, "Granted 16" },
+
+        // Another taker's reservation committed between the UPDATE and the closing read: still this grant.
+        { 16, 0, 24, "Granted 16" },
+
+        // The setting turned FORCED between the statements: the granted block counts as used, never handed out, and is
+        // refused as durability so it pages.
+        { 16, 2, 16, "DurabilityForced 0" },
         { null, 0, null, "Missing 0" },
         { null, 1, ReplayFactSealing.Limit - 4, $"LimitReached {ReplayFactSealing.Limit - 4}" },
         { null, 2, 8, "DurabilityForced 0" },
@@ -44,13 +51,16 @@ public sealed class SqlEncryptionCounterTests
         $"{outcome.Status} {outcome.Count}".ShouldBe(expected);
     }
 
-    // Uncertain, so the block counts as used and is never handed out: a grant whose database forces delayed durability (or
-    // whose setting is not visible) by the closing read may not be durable; a refusal with room for the block means the
-    // setting changed between the statements; a setting that cannot be read proves nothing.
+    // Uncertain, so the block counts as used and is never handed out: a grant whose setting is not visible by the closing
+    // read, or whose row is missing or lower than the grant there; a refusal with room for the block (the setting changed
+    // between the statements); a setting that cannot be read.
     public static TheoryData<long?, int?, long?> Uncertain => new()
     {
-        { 16, 2, 16 },
         { 16, null, 16 },
+
+        // Contradictions: a grant whose row has vanished, or whose count went down, by the closing read.
+        { 16, 0, null },
+        { 16, 0, 8 },
         { 16, 3, 16 },
         { null, 0, 8 },
         { null, null, 8 },

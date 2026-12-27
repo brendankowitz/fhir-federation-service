@@ -238,7 +238,7 @@ public static class PlacementSchema
         try
         {
             await RequireReadCommittedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
-        await RequireDurableCommitsAsync(connection, cancellationToken).ConfigureAwait(false);
+            await RequireDurableCommitsAsync(connection, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<AppliedMigration>? history =
                 await SchemaDatabase.ReadHistoryAsync(connection, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<MigrationScript> pending = catalog.Pending(history ?? []);
