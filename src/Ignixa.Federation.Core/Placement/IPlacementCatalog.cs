@@ -217,7 +217,11 @@ public interface IPlacementCatalog
     /// A pair is identified only through the admission binding's frozen sentinel map
     /// (<see cref="AdmissionBinding.Sentinels"/>), and for a resource key the sentinel's key must also equal the
     /// target's. Its callers check it there: the paired-sentinel check before send compares the row this method
-    /// returns for <c>sentinel.For(target)</c> with the target's, and reconciliation checks every pair afterwards.
+    /// returns for <c>sentinel.For(target)</c> with the target's, and each row's
+    /// <see cref="IdentityRecord.ReservationOwner"/> with the owner derived from that binding by the deterministic rule
+    /// (see <see cref="ReservationOwner"/>), not merely with each other; reconciliation checks every pair the same way
+    /// afterwards. A mismatch there is a payload-free <see cref="PlacementUnavailableException"/>, which this read never
+    /// raises for a pair.
     /// </returns>
     /// <exception cref="PlacementUnavailableException">
     /// Provider failure, an activation or database mismatch, or inconsistent persisted data (see the Failures remarks),
@@ -385,7 +389,9 @@ public interface IPlacementCatalog
     /// nothing is inserted. That admission's own pair is checked through its binding's frozen sentinel map, by its
     /// paired-sentinel check before send and, because that check never runs again once the admission is dispatched, by
     /// reconciliation (see the Create pair reconciliation obligation in the write-placement design); never by
-    /// <see cref="FindIdentityAsync"/>, which never checks a sentinel's pair.
+    /// <see cref="FindIdentityAsync"/>, which never checks a sentinel's pair. Both checks require each row's owner to
+    /// equal the owner derived from that binding (see <see cref="ReservationOwner"/>), so two rows that agree on another
+    /// admission's owner are a payload-free <see cref="PlacementUnavailableException"/>.
     /// </para>
     /// <para>
     /// <b>Unchanged refusals.</b> The sentinel is on the target's shard by construction, so the pair adds no shard case.
