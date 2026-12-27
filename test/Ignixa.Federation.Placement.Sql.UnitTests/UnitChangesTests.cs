@@ -145,6 +145,43 @@ public sealed class UnitChangesTests
         Should.Throw<ArgumentException>(() => UnitChanges.PlanHeads([Draft(KeyA, sequence, EvidenceTransitions.Claimed)], heads));
     }
 
+    // #118: before the first append, each Claimed record's claimFactsHash must be the hash of the ClaimFacts payload that
+    // precedes it, the k-th ClaimFacts pairing with the k-th Claimed.
+    [Fact]
+    public void ClaimFactsAgree_WhenEachClaimedNamesThePrecedingClaimFactsCiphertext()
+    {
+        ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
+
+        UnitChanges.ClaimFactsAgree([ClaimFactsDraft(payload), ClaimedDraft(payload.ComputeCiphertextHash())]).ShouldBeTrue();
+        UnitChanges.ClaimFactsAgree([Draft(KeyA, 1, EvidenceTransitions.Dispatched)]).ShouldBeTrue("no claim, nothing to pair");
+    }
+
+    public static TheoryData<string> ClaimFactsDisagreements =>
+        ["another hash", "Claimed first", "ClaimFacts alone", "Claimed alone", "Claimed without its hash"];
+
+    [Theory]
+    [MemberData(nameof(ClaimFactsDisagreements))]
+    public void ClaimFactsAgree_RefusesAnyOtherPairing(string disagreement)
+    {
+        ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
+        string hash = payload.ComputeCiphertextHash();
+        EvidenceDraft[] drafts = disagreement switch
+        {
+            "another hash" => [ClaimFactsDraft(payload), ClaimedDraft(TestPayloads.Sealed(1, 9).ComputeCiphertextHash())],
+            "Claimed first" => [ClaimedDraft(hash), ClaimFactsDraft(payload)],
+            "ClaimFacts alone" => [ClaimFactsDraft(payload)],
+            "Claimed alone" => [ClaimedDraft(hash)],
+            _ => [ClaimFactsDraft(payload), Draft(KeyB, 1, EvidenceTransitions.Claimed)],
+        };
+
+        UnitChanges.ClaimFactsAgree(drafts).ShouldBeFalse();
+    }
+
+    private static EvidenceDraft ClaimFactsDraft(ProtectedPayload payload) => Draft(KeyA, 1, EvidenceTransitions.ClaimFacts, payload: payload);
+
+    private static EvidenceDraft ClaimedDraft(string claimFactsHash) =>
+        Draft(KeyB, 1, EvidenceTransitions.Claimed, new Dictionary<string, string> { [UnitChanges.ClaimFactsHashFact] = claimFactsHash });
+
     private static UnitChange Change(string key, long sequence, string transition, ProtectedPayload? payload = null) =>
         new(EvidenceStream.Ledger, key, sequence, transition, Target, ClaimFacts, HeadLock(key), payload);
 
