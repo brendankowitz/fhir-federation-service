@@ -26,6 +26,8 @@ public enum EgressMemberState
 /// <see cref="TerminationEvidence"/> on which the member was removed; constructing a member proves nothing about that
 /// evidence. The membership provider owns what this value cannot enforce: joins and removals happen under the exclusive
 /// membership stage, and an incarnation is never added again once removed, so a removed member never rejoins.
+/// <see cref="EgressMemberState.Joined"/> → <see cref="EgressMemberState.Removed"/> happens only after the
+/// incarnation's <see cref="TerminationEvidence"/> has been verified, under the exclusive membership stage (M).
 /// </remarks>
 public sealed record EgressMember
 {
