@@ -29,7 +29,10 @@ public sealed record PermitBinding
     /// <param name="scope">The dispatch identifiers, including the permit ID.</param>
     /// <param name="epoch">The target shard's dispatch epoch the permit is issued under.</param>
     /// <param name="incarnation">The process incarnation that issues and holds the permit.</param>
-    /// <param name="lineage">The target shard's backend lineage the permit is issued under.</param>
+    /// <param name="lineage">
+    /// The dispatch's frozen backend lineage: the target shard's current lineage in the register, read in the
+    /// authorization unit. Every backend proof for the dispatch must equal it.
+    /// </param>
     /// <param name="frozenDispatchDigest">The 64-character lowercase hex digest of the frozen dispatch.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
@@ -67,7 +70,10 @@ public sealed record PermitBinding
     /// <summary>Gets the process incarnation that issues and holds the permit.</summary>
     public ProcessIncarnation Incarnation { get; }
 
-    /// <summary>Gets the target shard's backend lineage.</summary>
+    /// <summary>
+    /// Gets the dispatch's frozen backend lineage: the target shard's current lineage in the register, read in the
+    /// authorization unit. Every backend proof for the dispatch must equal it.
+    /// </summary>
     public BackendLineage Lineage { get; }
 
     /// <summary>Gets the 64-character lowercase hex digest of the frozen dispatch; only its shape is checked.</summary>

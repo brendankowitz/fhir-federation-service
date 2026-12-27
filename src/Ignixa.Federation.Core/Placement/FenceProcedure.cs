@@ -10,10 +10,11 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// The provider persists a procedure in the same unit that closes each shard and advances its epoch to one above its
 /// <see cref="Prior"/> epoch, under exclusive membership and exclusive epoch stages
-/// (<see cref="PlacementControlStages.ForFenceInitiation"/>). The procedure is immutable and survives a coordinator
-/// crash, so the fence resumes rather than reopening. Constructing one proves nothing: it is the plan the
-/// <see cref="DispatchFenceProof"/> must complete, and only <see cref="IDispatchFence.VerifyAsync"/> establishes that a
-/// persisted procedure matches it.
+/// (<see cref="PlacementControlStages.ForFenceInitiation"/>). If any of its shards is already closed, the provider
+/// refuses the whole initiation atomically: no shard is closed or advanced and nothing is persisted. The procedure is
+/// immutable and survives a coordinator crash, so the fence resumes rather than reopening. Constructing one proves
+/// nothing: it is the plan the <see cref="DispatchFenceProof"/> must complete, and only
+/// <see cref="IDispatchFence.VerifyAsync"/> establishes that a persisted procedure matches it.
 /// </remarks>
 public sealed record FenceProcedure
 {

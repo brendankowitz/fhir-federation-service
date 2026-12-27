@@ -181,8 +181,8 @@ public interface IDispatchFence
     /// classified individually. The proof covers those dispatches soundly only because the membership provider refuses
     /// dispatch authorization unless the permit's incarnation is a joined member of the activation, egress sends only
     /// while joined, and a member is removed only after its termination evidence is verified, under exclusive
-    /// membership: every holder of a covered permit is then in the snapshot or already verifiably terminated.
-    /// Suspended, partitioned or unreachable members do not count until they acknowledge or
+    /// membership: every holder of a covered permit is then in the snapshot or already removed on verified
+    /// termination. Suspended, partitioned or unreachable members do not count until they acknowledge or
     /// their termination is verified on the platform. Lease or heartbeat expiry is never termination. Joiners install
     /// the current epochs before their egress opens and cannot hold an older permit. Zero local requests after teardown
     /// or termination does not prove backend drain.
