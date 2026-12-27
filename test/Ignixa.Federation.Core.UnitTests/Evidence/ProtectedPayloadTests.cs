@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Unicode;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
@@ -133,6 +135,87 @@ public sealed class ProtectedPayloadTests
         reader.Read();
         ProtectedPayload.ReadFrom(ref reader).ShouldBe(payload);
         reader.TokenType.ShouldBe(JsonTokenType.EndObject);
+    }
+
+    [Fact]
+    public void WriteTo_WritesTheCanonicalBytesWhateverTheWritersEncoder()
+    {
+        // 0xFB 0xFF encodes as "+/8="; the default encoder would escape "+" in a string it encodes.
+        ProtectedPayload payload = Fixed(7, [0xFB, 0xFF]);
+        byte[] canonical = Write(payload);
+        foreach (JavaScriptEncoder encoder in new[]
+        {
+            JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            JavaScriptEncoder.Create(UnicodeRanges.None),
+        })
+        {
+            var options = new JsonWriterOptions { Encoder = encoder };
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer, options))
+            {
+                payload.WriteTo(writer);
+            }
+
+            buffer.WrittenSpan.ToArray().ShouldBe(canonical);
+            Read(buffer.WrittenSpan.ToArray()).ShouldBe(payload);
+
+            // As a member value, the value's bytes follow the separator verbatim. The name is pre-encoded, so the
+            // writer's encoder touches nothing in this document.
+            var member = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(member, options))
+            {
+                writer.WriteStartObject();
+                writer.WritePropertyName(JsonEncodedText.Encode("p"));
+                payload.WriteTo(writer);
+                writer.WriteEndObject();
+            }
+
+            member.WrittenSpan.ToArray().ShouldBe([.. """{"p":"""u8, .. canonical, .. "}"u8]);
+        }
+    }
+
+    [Fact]
+    public void WriteTo_RefusesAnIndentedWriterBeforeWritingAnything()
+    {
+        ProtectedPayload payload = Fixed(7, [0xFB, 0xFF]);
+        var options = new JsonWriterOptions { Indented = true };
+
+        var top = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(top, options))
+        {
+            Should.Throw<ArgumentException>(() => payload.WriteTo(writer)).ParamName.ShouldBe("writer");
+            writer.BytesPending.ShouldBe(0);
+            writer.BytesCommitted.ShouldBe(0);
+        }
+
+        top.WrittenCount.ShouldBe(0);
+
+        var member = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(member, options))
+        {
+            writer.WriteStartObject();
+            writer.WritePropertyName("p");
+            int pending = writer.BytesPending;
+            Should.Throw<ArgumentException>(() => payload.WriteTo(writer));
+            writer.BytesPending.ShouldBe(pending);
+            writer.BytesCommitted.ShouldBe(0);
+        }
+    }
+
+    [Fact]
+    public void ReadFrom_BoundsTheKeyVersionTokenBeforeParsingIt()
+    {
+        // The largest key version, MaxKeyVersionDigits long, reads across segment boundaries.
+        ReadSegmented(SplitEvery(Document(int.MaxValue, "AAAA"), 3)).KeyVersion.ShouldBe(int.MaxValue);
+
+        // A key version thousands of digits long, split across many segments, is refused on its length before it is
+        // parsed: parsing a multi-segment number would first copy the whole token.
+        ReadOnlySequence<byte> huge = SplitEvery(
+            Encoding.UTF8.GetBytes($$"""{"keyVersion":{{new string('9', 100_000)}},"ciphertext":"AAAA"}"""), 1_000);
+        Should.Throw<InvalidDataException>(() => ReadSegmented(huge)).Message.ShouldBe(ProtectedPayload.MalformedMessage);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Should.Throw<InvalidDataException>(() => ReadSegmented(huge));
+        (GC.GetAllocatedBytesForCurrentThread() - before).ShouldBeLessThan(64 * 1024);
     }
 
     [Fact]
@@ -506,6 +589,25 @@ public sealed class ProtectedPayloadTests
         var first = new Segment(bytes.AsMemory(0, at));
         Segment last = first.Append(bytes.AsMemory(at));
         return new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+    }
+
+    private static ReadOnlySequence<byte> SplitEvery(byte[] bytes, int size)
+    {
+        var first = new Segment(bytes.AsMemory(0, size));
+        Segment last = first;
+        for (int start = size; start < bytes.Length; start += size)
+        {
+            last = last.Append(bytes.AsMemory(start, Math.Min(size, bytes.Length - start)));
+        }
+
+        return new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+    }
+
+    private static ProtectedPayload ReadSegmented(ReadOnlySequence<byte> json)
+    {
+        var reader = new Utf8JsonReader(json);
+        reader.Read();
+        return ProtectedPayload.ReadFrom(ref reader);
     }
 
     private sealed class Segment : ReadOnlySequenceSegment<byte>

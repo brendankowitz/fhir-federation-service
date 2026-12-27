@@ -53,6 +53,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <summary>The length of the canonical base64 text of a <see cref="MaxCiphertextBytes"/> ciphertext.</summary>
     internal const int MaxEncodedCiphertextLength = (MaxCiphertextBytes + 2) / 3 * 4;
 
+    /// <summary>The most digits a positive key version has: those of <see cref="int.MaxValue"/>.</summary>
+    internal const int MaxKeyVersionDigits = 10;
+
     /// <summary>The one message of every stored-payload read failure.</summary>
     internal const string MalformedMessage = "The stored protected payload is malformed or out of bounds.";
 
@@ -238,18 +241,24 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// Writes the canonical <c>protectedPayload</c> value: <c>{"keyVersion":n,"ciphertext":"base64"}</c>, members in
     /// that order, the ciphertext as padded standard base64 with no escapes.
     /// </summary>
-    /// <remarks>The record encoder writes the member name; see <see cref="EvidenceFormat"/>.</remarks>
+    /// <remarks>
+    /// The value is built as its exact canonical bytes and written raw, so the writer's encoder cannot escape a name or
+    /// a base64 character. An indented writer would still put whitespace around the value, which <see cref="ReadFrom"/>
+    /// refuses, so it is refused before anything is written. The record encoder writes the member name; see
+    /// <see cref="EvidenceFormat"/>.
+    /// </remarks>
     /// <param name="writer">The writer of the record's canonical body.</param>
     /// <exception cref="ArgumentNullException"><paramref name="writer"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="writer"/> indents; nothing has been written.</exception>
     public void WriteTo(Utf8JsonWriter writer)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        writer.WriteStartObject();
-        writer.WriteNumber("keyVersion", KeyVersion);
+        if (writer.Options.Indented)
+        {
+            throw new ArgumentException("The protected payload must be written with a non-indented writer.", nameof(writer));
+        }
 
-        // The writer emits base64 values unescaped; the round-trip test pins "+" and "/" in the output.
-        writer.WriteBase64String("ciphertext", ciphertext);
-        writer.WriteEndObject();
+        writer.WriteRawValue(CanonicalBytes(), skipInputValidation: false);
     }
 
     /// <summary>
@@ -289,10 +298,12 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
 
             // JSON's number grammar has no plus sign or leading zero, the > 0 check refuses a minus sign, and
             // TryGetInt32 refuses a fraction or exponent, so a positive key version read here has exactly one text: its
-            // digits.
+            // digits. The token's length is bounded first: parsing a token split across segments copies it.
             Expect(reader.Read() && reader.TokenType == JsonTokenType.Number && reader.TokenStartIndex == next);
+            long keyVersionLength = ValueLength(ref reader);
+            Expect(keyVersionLength <= MaxKeyVersionDigits);
             Expect(reader.TryGetInt32(out int keyVersion) && keyVersion > 0);
-            next += ValueLength(ref reader) + 1;
+            next += keyVersionLength + 1;
 
             ExpectProperty(ref reader, "ciphertext"u8, next);
             next += QuotedNameAndColon("ciphertext"u8);
@@ -340,6 +351,29 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <returns>A redacted description.</returns>
     public override string ToString() =>
         $"ProtectedPayload {{ KeyVersion = {KeyVersion}, Length = {ciphertext.Length}, Ciphertext = <redacted> }}";
+
+    private byte[] CanonicalBytes()
+    {
+        ReadOnlySpan<byte> start = "{\"keyVersion\":"u8;
+        ReadOnlySpan<byte> middle = ",\"ciphertext\":\""u8;
+        ReadOnlySpan<byte> end = "\"}"u8;
+        Span<byte> digits = stackalloc byte[MaxKeyVersionDigits];
+        bool formatted = Utf8Formatter.TryFormat(KeyVersion, digits, out int digitCount);
+        Debug.Assert(formatted, "A positive int has at most MaxKeyVersionDigits digits.");
+        int encodedLength = Base64.GetMaxEncodedToUtf8Length(ciphertext.Length);
+
+        byte[] bytes = new byte[start.Length + digitCount + middle.Length + encodedLength + end.Length];
+        Span<byte> rest = bytes;
+        start.CopyTo(rest);
+        rest = rest[start.Length..];
+        digits[..digitCount].CopyTo(rest);
+        rest = rest[digitCount..];
+        middle.CopyTo(rest);
+        rest = rest[middle.Length..];
+        Base64.EncodeToUtf8(ciphertext, rest, out _, out int written);
+        end.CopyTo(rest[written..]);
+        return bytes;
+    }
 
     private static byte[] DecodeCanonical(ReadOnlySpan<byte> encoded)
     {

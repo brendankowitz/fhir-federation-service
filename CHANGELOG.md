@@ -177,7 +177,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   stored record goes through an internal decoder of the canonical `protectedPayload` member, which checks the canonical
   text itself, down to the bytes between tokens (the content hash proves the bytes are the ones hashed, not that they
   are canonical), and whose every failure is one
-  fixed `InvalidDataException`. Plaintext is at most 1,048,576 bytes, checked before sealing; the protector may add at
+  fixed `InvalidDataException`; the key version's token is bounded to ten digits before it is parsed. `WriteTo` writes
+  the member value's exact canonical bytes whatever the writer's encoder, and refuses an indented writer before writing
+  anything. Plaintext is at most 1,048,576 bytes, checked before sealing; the protector may add at
   most 256 bytes of seal overhead, checked on write, and ciphertext is at most their sum, checked on read before
   decoding. `Ciphertext` is a read-only span, never a memory over the payload's own array; it is a view, not
   isolation (`MemoryMarshal.GetReference`, unsafe by convention but callable without an `unsafe` context, can still
