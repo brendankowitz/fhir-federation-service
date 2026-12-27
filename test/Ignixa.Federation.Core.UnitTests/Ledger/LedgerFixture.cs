@@ -15,7 +15,7 @@ internal sealed class LedgerFixture
 {
     public const string Federation = "federation-test";
     public const string KeyId = "federation-identity.1";
-    // An update: the ledger claims no create, or interaction that may create, until #118.
+    // An update: the ledger claims no create, or interaction that may create, until the catalog slice.
     public const string InteractionKind = "update";
     public const string Alias = "k7q2";
 

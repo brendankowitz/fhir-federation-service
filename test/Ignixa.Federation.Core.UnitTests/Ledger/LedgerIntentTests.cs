@@ -106,8 +106,8 @@ public sealed class LedgerIntentTests
             .ParamName.ShouldBe("binding");
     }
 
-    // No create, or interaction that may create, is claimed until #118, so a kind outside the claim's ordinal vocabulary
-    // is the caller's bad input, refused before any store sees it, whatever binding comes with it.
+    // No create, or interaction that may create, is claimed until the catalog slice, so a kind outside the claim's ordinal
+    // vocabulary is the caller's bad input, refused before any store sees it, whatever binding comes with it.
     [Theory]
     [InlineData("create", DispatchInteraction.Create)]
     [InlineData("create", DispatchInteraction.Transaction)]

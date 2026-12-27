@@ -280,13 +280,13 @@ internal sealed class SqlMutationLedger : IMutationLedger
         // Before anything is written: the intent must be this store's, or ReadAsync could never verify what it wrote.
         intent.RequireBuiltWith(_federation, _keys);
 
-        // This store's own capability limit: no create can be claimed until the Claimed evidence and replay facts are
-        // complete (#118), as they cannot carry a create's frozen sentinels, assigned IDs or reservations yet. Only the
+        // This store's own capability limit: no create can be claimed until the catalog slice, as the Claimed evidence and
+        // replay facts cannot carry a create's frozen sentinels, assigned IDs or reservations yet. Only the
         // frozen interactions that cannot create are admitted (upserts are rejected, V1), and neither binds a sentinel.
         // LedgerIntent.Create admits no other interaction today, so this stays unreachable until that vocabulary widens.
         if (binding.Interaction is not (DispatchInteraction.Update or DispatchInteraction.Delete))
         {
-            throw new ArgumentException("The ledger cannot claim a create, or an interaction that may create, yet (#118).", nameof(intent));
+            throw new ArgumentException("The ledger cannot claim a create, or an interaction that may create, until the catalog slice.", nameof(intent));
         }
 
         ReplayFactsEnvelope envelope;

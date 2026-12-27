@@ -120,8 +120,8 @@ public sealed class LedgerIntent
 
     // The facts' interaction kind, matched ordinally, is the binding's top-level interaction: Create requires it of a claim
     // and Restore rebuilds the binding from it, through this one mapping so the two never drift. A claim admits only kinds
-    // that cannot create (V1 rejects upserts); any other kind is refused, never guessed. #118, or the catalog slice, widens
-    // this vocabulary when it admits more kinds, never before.
+    // that cannot create (V1 rejects upserts); any other kind is refused, never guessed. The catalog slice widens this
+    // vocabulary when it makes creates claimable, never before.
     internal static DispatchInteraction InteractionOf(LedgerReplayFacts facts) => facts.InteractionKind switch
     {
         "update" => DispatchInteraction.Update,
