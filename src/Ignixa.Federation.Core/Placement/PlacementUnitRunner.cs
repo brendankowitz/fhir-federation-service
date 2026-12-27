@@ -6,17 +6,22 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Each attempt opens a fresh unit with <see cref="IPlacementCatalog.BeginAsync"/>, which returns only after it holds
-/// shared F, has verified the activation and database, and holds every lock in the set. The body then runs in full.
-/// When it throws <see cref="PlacementLockWideningRequiredException"/>, the runner disposes the unit (rolling it back
-/// and releasing every lock), opens a new unit under the union of the held set and
-/// <see cref="PlacementLockWideningRequiredException.Required"/>, and runs the whole body again: every read, decision,
-/// authorization and provisional mutation repeats. Locks are never widened while held.
+/// Each attempt opens a fresh unit with <c>IPlacementCatalog.BeginAsync</c>, which returns only after it holds
+/// shared F, has verified the activation and database, and holds every declared control stage and every lock in the
+/// set. The body then runs in full. When it throws <see cref="PlacementLockWideningRequiredException"/>, the runner
+/// disposes the unit (rolling it back and releasing every lock and stage), opens a new unit under the union of the
+/// held set and <see cref="PlacementLockWideningRequiredException.Required"/> and, for control stages, the union of
+/// the held stages and <see cref="PlacementLockWideningRequiredException.RequiredStages"/>, and runs the whole body
+/// again: every read, decision, authorization and provisional mutation repeats. Locks and stages are never widened
+/// while held. A held stage is never dropped or weakened by a restart: the stage union keeps each stage in its
+/// stronger mode. A unit that held no stage begins its restart through the stages overload of <c>BeginAsync</c> once a
+/// widening requires stages; because every lock and stage was released first, the restart still takes F → M → E → K
+/// in order.
 /// </para>
 /// <para>
 /// <b>Pending membership.</b> When the body throws <see cref="PlacementSettlementRequiredException"/> before any
-/// write, the runner disposes the unit first, releasing every lock, then calls the injected settle delegate (the
-/// <see cref="Evidence.IEvidenceRecovery.SettleAsync"/> path) for the predecessor attempt. Settlement takes the
+/// write, the runner disposes the unit first, releasing every lock and stage, then calls the injected settle delegate
+/// (the <see cref="Evidence.IEvidenceRecovery.SettleAsync"/> path) for the predecessor attempt. Settlement takes the
 /// predecessor's complete manifest K in its own transaction, so the restart declares this unit's own lock set, never
 /// the predecessor's keys. The runner checks cancellation before settling. It restarts only when settlement reports
 /// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> or <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>;
@@ -61,6 +66,11 @@ public static class PlacementUnitRunner
     /// Runs <paramref name="body"/> in a unit under <paramref name="initial"/>, restarting on widening or after
     /// settling an unsealed predecessor.
     /// </summary>
+    /// <remarks>
+    /// Attempts open K-only units with <see cref="IPlacementCatalog.BeginAsync(PlacementLockSet, CancellationToken)"/>
+    /// until a widening requires control stages; from then on every attempt opens through the stages overload with
+    /// at least those stages.
+    /// </remarks>
     /// <typeparam name="T">The body's result.</typeparam>
     /// <param name="catalog">The catalog that opens each unit.</param>
     /// <param name="initial">The lock set the first attempt declares.</param>
@@ -96,14 +106,73 @@ public static class PlacementUnitRunner
         ArgumentNullException.ThrowIfNull(initial);
         ArgumentNullException.ThrowIfNull(body);
         ArgumentNullException.ThrowIfNull(settle);
+        return await RunCoreAsync(catalog, stages: null, initial, body, settle, cancellationToken).ConfigureAwait(false);
+    }
 
+    /// <summary>
+    /// Runs <paramref name="body"/> in a unit that holds <paramref name="stages"/> and <paramref name="initial"/>,
+    /// restarting on widening or after settling an unsealed predecessor.
+    /// </summary>
+    /// <remarks>
+    /// Every attempt, each restart included, opens its unit with
+    /// <see cref="IPlacementCatalog.BeginAsync(PlacementControlStages, PlacementLockSet, CancellationToken)"/>. A
+    /// widened restart declares the union of the held stages and
+    /// <see cref="PlacementLockWideningRequiredException.RequiredStages"/>, each stage in its stronger mode, so a restart
+    /// may add or strengthen a stage but never drops or weakens one. A restart after settlement keeps the held stages.
+    /// Restart, settlement, bounds and outcome rules are those of the K-only overload.
+    /// </remarks>
+    /// <typeparam name="T">The body's result.</typeparam>
+    /// <param name="catalog">The catalog that opens each unit.</param>
+    /// <param name="stages">The control stages M and E the first attempt declares; every attempt holds at least these.</param>
+    /// <param name="initial">The lock set the first attempt declares.</param>
+    /// <param name="body">The unit body; it receives the open unit and <paramref name="cancellationToken"/>.</param>
+    /// <param name="settle">Settles a predecessor attempt in its own transaction, as for the K-only overload.</param>
+    /// <param name="cancellationToken">
+    /// Cancels before each attempt, and is passed to the catalog, the body and <paramref name="settle"/>.
+    /// </param>
+    /// <returns>The result of the attempt that completed.</returns>
+    /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
+    /// <exception cref="PlacementUnavailableException">As for the K-only overload.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The body returned while <see cref="IPlacementUnitOfWork.Outcome"/> was not terminal.
+    /// </exception>
+    public static async Task<T> RunAsync<T>(
+        IPlacementCatalog catalog,
+        PlacementControlStages stages,
+        PlacementLockSet initial,
+        Func<IPlacementUnitOfWork, CancellationToken, Task<T>> body,
+        Func<Guid, CancellationToken, Task<Evidence.AttemptOutcome>> settle,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(stages);
+        ArgumentNullException.ThrowIfNull(initial);
+        ArgumentNullException.ThrowIfNull(body);
+        ArgumentNullException.ThrowIfNull(settle);
+        return await RunCoreAsync(catalog, stages, initial, body, settle, cancellationToken).ConfigureAwait(false);
+    }
+
+    // A run holds no stages until its declaration or a widening requires some; once held, a stage is carried into every
+    // later attempt, widened and post-settlement restarts alike, and only ever strengthened.
+    private static async Task<T> RunCoreAsync<T>(
+        IPlacementCatalog catalog,
+        PlacementControlStages? stages,
+        PlacementLockSet initial,
+        Func<IPlacementUnitOfWork, CancellationToken, Task<T>> body,
+        Func<Guid, CancellationToken, Task<Evidence.AttemptOutcome>> settle,
+        CancellationToken cancellationToken)
+    {
         PlacementLockSet locks = initial;
         for (int restarts = 0; ; restarts++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             PlacementLockSet next = locks;
+            PlacementControlStages? nextStages = stages;
             Guid? predecessor = null;
-            IPlacementUnitOfWork unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+            IPlacementUnitOfWork unit = await (stages is null
+                ? catalog.BeginAsync(locks, cancellationToken)
+                : catalog.BeginAsync(stages, locks, cancellationToken)).ConfigureAwait(false);
             await using (unit.ConfigureAwait(false))
             {
                 try
@@ -120,6 +189,10 @@ public static class PlacementUnitRunner
                 {
                     ThrowIfRestartRefused(unit, restarts);
                     next = locks.Union(widening.Required);
+
+                    // Unite with the stages this run holds, not only the body's report, so no held stage is dropped
+                    // even if the body built the exception from the wrong unit's stages.
+                    nextStages = PlacementControlStages.Combine(stages, widening.RequiredStages);
                 }
                 catch (PlacementSettlementRequiredException pending)
                 {
@@ -137,6 +210,7 @@ public static class PlacementUnitRunner
             }
 
             locks = next;
+            stages = nextStages;
         }
     }
 

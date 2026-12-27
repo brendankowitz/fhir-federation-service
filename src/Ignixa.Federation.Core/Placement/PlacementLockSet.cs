@@ -10,7 +10,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="PlacementLockClass.Ledger"/>, <see cref="PlacementLockClass.Placement"/>,
 /// <see cref="PlacementLockClass.Identity"/>, <see cref="PlacementLockClass.EvidenceHead"/>, then ordinal
 /// <see cref="PlacementLockKey.Keyed"/> within a class. Existing immutable assignment lookups need no lock, and the
-/// transactional counter C is never part of K: it is always acquired last.
+/// transactional counter C is never part of K: it is always acquired last. Nor are control stages M and E
+/// (<see cref="PlacementControlStages"/>): they are taken before K, and never appear in a manifest's affected keys.
 /// </para>
 /// <para>
 /// The set holds no reversible bytes, so it can be persisted as a manifest's affected keys and as a pending-seal

@@ -8,12 +8,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Created by <see cref="IPlacementCatalog.BeginAsync"/>, which takes shared activation fence F and verifies the
+/// Created by <c>IPlacementCatalog.BeginAsync</c>, which takes shared activation fence F and verifies the
 /// provider's bound activation and database under it, inside the unit's transaction, before returning the unit; the
 /// lock is held until the transaction ends (see the Activation remarks on <see cref="IPlacementCatalog"/>). A mismatch
 /// or missing value fails closed with <see cref="PlacementUnavailableException"/> and yields no unit. Every call that
 /// receives the unit borrows the same connection and transaction and never commits or disposes it. Reads inside the
-/// unit see its own provisional changes. Follow F → K → C as specified by <see cref="IPlacementCatalog"/>:
+/// unit see its own provisional changes. Follow F → M → E → K → C as specified by <see cref="IPlacementCatalog"/>, where
+/// M and E are taken only when the unit declares <see cref="Stages"/>:
 /// latest committed after the declared <see cref="Locks"/>, restart stale snapshots, and end the whole transaction
 /// before settlement or widening, as <see cref="PlacementUnitRunner"/> does. Bound Blob I/O and abort SQL on timeout.
 /// No Blob I/O under counter lock C.
@@ -68,6 +69,19 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// commit it becomes the manifest's affected keys and the pending-seal obligation, unchanged.
     /// </remarks>
     PlacementLockSet Locks { get; }
+
+    /// <summary>
+    /// Gets the control stages M and E this unit holds for its whole transaction, or <see langword="null"/> for a
+    /// K-only unit.
+    /// </summary>
+    /// <remarks>
+    /// Equals the stages passed to <c>IPlacementCatalog.BeginAsync</c>, unchanged. They are acquired after F and
+    /// before <see cref="Locks"/>, are never part of K or of the manifest's affected keys, and are released with the
+    /// transaction. <see cref="PlacementUnitRunner"/> carries them into every restart. A body that needs a stage this
+    /// unit lacks, or a stronger mode, raises <see cref="PlacementLockWideningRequiredException"/> with these stages
+    /// and the stages it needs.
+    /// </remarks>
+    PlacementControlStages? Stages { get; }
 
     /// <summary>Gets a value indicating whether <see cref="CommitAsync"/> has begun on this unit.</summary>
     /// <remarks>

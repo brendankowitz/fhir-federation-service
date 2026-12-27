@@ -67,6 +67,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   contracts for an external lineage register, the six-step shard recovery order with its witness cross-check, and the
   per-activation alias-to-shard-id binding that refuses renaming or reusing an alias. Contracts only: no register,
   observer or lineage marker exists yet.
+- **Control stages M and E, dispatch epochs and process incarnations (vNext, dispatch still disabled).** Core
+  contracts for the membership stage M and per-shard dispatch-epoch stages E, taken in the order F → M → E → K → C
+  and never held while awaiting egress acknowledgement, drain, shard I/O or any other process; the only I/O under
+  them is the unit's own bounded SQL and Blob evidence work (commit steps 1–4), which aborts the transaction on
+  timeout, as under K. `PlacementControlStages` fixes their modes for
+  dispatch authorization, membership change and fence initiation; `IPlacementCatalog.BeginAsync` gains an overload
+  that takes them. A body that discovers it needs an extra or stronger stage raises
+  `PlacementLockWideningRequiredException` with the stages it needs, and `PlacementUnitRunner` restarts with the
+  union of the held and required stages, never dropping or weakening one. `DispatchEpoch` and
+  `ProcessIncarnation` are added as values. Contracts only: no provider takes M or E yet. See
+  [write-placement](docs/vnext/write-placement.md).
 
 ### Upgrade notes
 

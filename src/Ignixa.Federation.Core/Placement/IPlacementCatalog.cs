@@ -45,7 +45,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and
 /// expected database name; neither is ever read from the store. Every transaction it opens, whether a unit from
-/// <see cref="BeginAsync"/> or a standalone short read, first, before any other work, locks the singleton control row
+/// <c>BeginAsync</c> or a standalone short read, first, before any other work, locks the singleton control row
 /// and holds that activation fence (F) until transaction end. Ordinary units, standalone reads, probes and
 /// single-attempt settlement take shared F. Activation, closure and incarnation-wide recovery require exclusive
 /// F and check authorized source/destination pairs and gate state instead of requiring an open gate. Ordinary
@@ -60,13 +60,18 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="IPlacementUnitOfWork.ActivationId"/>.
 /// </para>
 /// <para>
-/// <b>F → K → C.</b> Under F take transaction-owned exclusive mutation locks K on the full declared
-/// <see cref="PlacementLockSet"/>, including absent keys: ledger, placement, exact identities, evidence heads, then
-/// ordinal <see cref="PlacementLockKey.Keyed"/> within class. An empty set cannot authorize mutation. Existing
-/// immutable assignment lookups need no exclusive lock. <see cref="BeginAsync"/> returns only once F is held, the
-/// activation and database are verified and all of K is held. Require consistent committed reads plus own
-/// changes. Read attempts, pending membership and preconditions latest-committed after lock acquisition; restart
-/// stale snapshots. Before every operation that needs a lock, the provider verifies that
+/// <b>F → M → E → K → C.</b> Under F, a unit that declares <see cref="PlacementControlStages"/> next takes membership
+/// stage M and then each shard's dispatch-epoch stage E in canonical shard order, in the declared modes; a unit that
+/// declares none takes neither. M and E are control stages, never part of K, and are never held while awaiting
+/// egress acknowledgement, drain, shard I/O or any other process; the only I/O under them is the unit's own bounded
+/// SQL and Blob evidence work (commit steps 1–4), which aborts the transaction on timeout, as under K. Then take
+/// transaction-owned exclusive mutation locks K on the full declared <see cref="PlacementLockSet"/>, including absent
+/// keys: ledger, placement, exact identities, evidence heads, then ordinal <see cref="PlacementLockKey.Keyed"/> within
+/// class. An empty set cannot authorize mutation.
+/// Existing immutable assignment lookups need no exclusive lock. Either <c>BeginAsync</c> overload returns only once
+/// F is held, the activation and database are verified, and every declared stage and all of K are held. Require
+/// consistent committed reads plus own changes. Read attempts, pending membership and preconditions latest-committed
+/// after lock acquisition; restart stale snapshots. Before every operation that needs a lock, the provider verifies that
 /// <see cref="IPlacementUnitOfWork.Locks"/> covers it. An undeclared dependency dooms the whole unit before any write
 /// under the missing key and throws <see cref="PlacementLockWideningRequiredException"/>; discovery reads under
 /// <c>READCOMMITTEDLOCK</c> take only statement-duration row locks, never a K application lock. Pending membership
@@ -109,7 +114,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw
 /// <see cref="PlacementConflictException"/>. Provider failure, inconsistent persisted data, an activation or database
 /// mismatch, a lost fence or an unknown commit outcome throw <see cref="PlacementUnavailableException"/>, which callers
-/// must never treat as "absent". Cancelling <see cref="BeginAsync"/>, a read or a mutation surfaces as
+/// must never treat as "absent". Cancelling <c>BeginAsync</c>, a read or a mutation surfaces as
 /// <see cref="OperationCanceledException"/>; none of them commits anything, and a unit it was cancelled in is doomed
 /// and rolls back. Cancellation inside <see cref="IPlacementUnitOfWork.CommitAsync"/> follows that method's phases
 /// instead: before COMMIT is sent it rolls back and surfaces as <see cref="PlacementUnavailableException"/>, and after
@@ -127,7 +132,8 @@ public interface IPlacementCatalog
     /// <returns>
     /// An open unit whose transaction already holds shared F through transaction end, has verified the bound
     /// activation and database under it, and holds every lock in <paramref name="locks"/> in canonical order, so
-    /// <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. Disposing it rolls back only while it
+    /// <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. It holds no control stage, so
+    /// <see cref="IPlacementUnitOfWork.Stages"/> is <see langword="null"/>. Disposing it rolls back only while it
     /// is known not to have committed; see <see cref="IPlacementUnitOfWork"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="locks"/> is <see langword="null"/>.</exception>
@@ -137,6 +143,35 @@ public interface IPlacementCatalog
     /// rolled back and no unit is returned.
     /// </exception>
     Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Opens a unit of work that also holds control stages M and E, for example to authorize a dispatch, change egress
+    /// membership or initiate a dispatch fence.
+    /// </summary>
+    /// <param name="stages">
+    /// The control stages to hold for the whole transaction, in the modes they declare. Run units through
+    /// <see cref="PlacementUnitRunner"/>, which carries them into every restart, united with any stages a widening
+    /// requires.
+    /// </param>
+    /// <param name="locks">The complete declared mutation lock set K, as for <see cref="BeginAsync(PlacementLockSet, CancellationToken)"/>.</param>
+    /// <param name="cancellationToken">Cancels opening the unit.</param>
+    /// <returns>
+    /// An open unit whose transaction has acquired, in the order F → M → E → K → C: shared F, verified the bound
+    /// activation and database under it, then M, then each E in <see cref="PlacementControlStages.Epochs"/> order, then
+    /// every lock in <paramref name="locks"/> in canonical order. <see cref="IPlacementUnitOfWork.Stages"/> equals
+    /// <paramref name="stages"/> and <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. M and E
+    /// are released with the transaction and never held while awaiting egress acknowledgement, drain, shard I/O or any
+    /// other process; the only I/O under them is the unit's own bounded SQL and Blob evidence work (commit steps 1–4),
+    /// which aborts the transaction on timeout, as under K. A caller that must wait for anything else ends the unit
+    /// first. C, when taken at commit, is still last.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="stages"/> or <paramref name="locks"/> is <see langword="null"/>.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// As for <see cref="BeginAsync(PlacementLockSet, CancellationToken)"/>, or a stage could not be acquired. The
+    /// transaction is rolled back and no unit is returned.
+    /// </exception>
+    Task<IPlacementUnitOfWork> BeginAsync(
+        PlacementControlStages stages, PlacementLockSet locks, CancellationToken cancellationToken = default);
 
     /// <summary>Reads the row for one exact identity, for example to resolve a dependency before a routed read.</summary>
     /// <param name="identity">The exact identity.</param>
