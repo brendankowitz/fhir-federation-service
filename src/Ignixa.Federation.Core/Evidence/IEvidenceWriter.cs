@@ -51,13 +51,16 @@ namespace Ignixa.Federation.Core.Evidence;
 /// record names the returned receipt's content hash, which a placement unit binds at commit.
 /// </para>
 /// <para>
-/// A ledger <see cref="EvidenceTransitions.ClaimFacts"/> record's payload is randomized ciphertext. In addition to every
+/// A ledger <see cref="EvidenceTransitions.ClaimFacts"/> record's payload is ciphertext sealed once, before the freeze;
+/// every retry within the attempt writes those frozen bytes, and resealing requires a new attempt. In addition to every
 /// condition of the general adoption rule above, the payload adopts only when
 /// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored ciphertext's SHA-256 (lowercase hex) must
-/// equal the <c>claimFactsHash</c> of the same attempt's frozen <see cref="EvidenceTransitions.Claimed"/> draft, never a
-/// hash recomputed from the stored blob, and the stored and candidate payloads must open to identical plaintext.
-/// Otherwise the conflict is refused. The writer keeps the stored bytes and receipt and never re-encrypts; a payload
-/// that does not open is unavailable, never adoptable.
+/// equal the <c>claimFactsHash</c> of the same attempt's frozen <see cref="EvidenceTransitions.Claimed"/> draft, which is
+/// computed from the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft's ciphertext and never recomputed from
+/// the stored blob, and the stored and candidate payloads must open to identical plaintext. A reseal within the attempt
+/// is refused by the hash check; the plaintext comparison is defence in depth. Otherwise the conflict is refused. The
+/// writer keeps the stored bytes and receipt and never re-encrypts; a payload that does not open is unavailable, never
+/// adoptable.
 /// </para>
 /// </remarks>
 public interface IEvidenceWriter

@@ -67,7 +67,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <summary>Gets a read-only view of the stored ciphertext.</summary>
     /// <remarks>
     /// A span, not a <see cref="ReadOnlyMemory{T}"/>: a memory over the private array would hand that array back
-    /// through <c>MemoryMarshal.TryGetArray</c>, and mutating it would change the payload's hash and equality.
+    /// through <c>MemoryMarshal.TryGetArray</c>. The span is a read-only view, not isolation: unsafe code such as
+    /// <c>MemoryMarshal.GetReference</c> can still reach and mutate the bytes, which would change the payload's hash and
+    /// equality. A caller that needs an isolated copy takes one with <c>ToArray()</c>.
     /// </remarks>
     [DebuggerBrowsable(DebuggerBrowsableState.Never)]
     public ReadOnlySpan<byte> Ciphertext => ciphertext;
@@ -122,16 +124,23 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Ciphertext is randomized, so a retry that reseals the same facts never matches the stored bytes. In addition to
-    /// every condition of the general adoption rule (see <see cref="IEvidenceWriter"/>), the payload adopts only when the
-    /// stored ciphertext's SHA-256 (lowercase hex, see <see cref="ComputeCiphertextHash"/>) equals
+    /// In addition to every condition of the general adoption rule (see <see cref="IEvidenceWriter"/>), the payload
+    /// adopts only when the stored ciphertext's SHA-256 (lowercase hex, see <see cref="ComputeCiphertextHash"/>) equals
     /// <paramref name="claimFactsHash"/>, and both payloads open, each under its own key version and associated data,
     /// to identical plaintext.
     /// </para>
     /// <para>
     /// <paramref name="claimFactsHash"/> is the one the same attempt's frozen <see cref="EvidenceTransitions.Claimed"/>
-    /// draft carries, never a hash recomputed from the stored blob, which would make the check vacuous. That hash was
-    /// computed from the durable stored ciphertext, created or adopted, never from a resealed candidate.
+    /// draft carries, never a hash recomputed from the stored blob, which would make the check vacuous. It is computed
+    /// from the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft's ciphertext. The payload is sealed once,
+    /// before the freeze, and every retry within the attempt writes those frozen bytes; resealing requires a new
+    /// attempt. A stored blob adopts only if its ciphertext hashes to that value, so the durable ciphertext, created or
+    /// adopted, always matches it.
+    /// </para>
+    /// <para>
+    /// Within an attempt a correct writer therefore writes the same frozen bytes, and a reseal within the attempt is
+    /// refused by the hash check. The plaintext comparison is defence in depth for a stored blob whose ciphertext
+    /// hashes to the frozen value.
     /// </para>
     /// <para>
     /// On adoption the caller keeps the stored blob's bytes and its receipt; it never re-encrypts or rewrites them, and
@@ -140,7 +149,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// </remarks>
     /// <param name="stored">The payload read back from the existing blob.</param>
     /// <param name="storedAssociatedData">The associated data <paramref name="stored"/> was sealed with.</param>
-    /// <param name="candidate">The payload this attempt sealed and failed to create.</param>
+    /// <param name="candidate">The frozen payload this attempt sealed once and failed to create.</param>
     /// <param name="candidateAssociatedData">The associated data <paramref name="candidate"/> was sealed with.</param>
     /// <param name="claimFactsHash">
     /// The <c>claimFactsHash</c> from the same attempt's frozen <c>Claimed</c> draft.
