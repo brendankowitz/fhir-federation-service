@@ -87,10 +87,18 @@ internal sealed class SqlPlacementUnits
     /// <param name="keyId">The configured identity-key lineage.</param>
     /// <param name="lockTimeout">How long one lock request (F or a K lock) may wait; sub-millisecond parts round up.</param>
     /// <param name="writer">The evidence writer; required.</param>
+    /// <param name="evidenceTimeout">
+    /// The bound on each evidence store call made while SQL locks are held; 30 seconds when omitted. A call that has not
+    /// finished by then is abandoned and the unit rolls back (503), so a hung store never holds F or K.
+    /// </param>
     /// <exception cref="ArgumentException">An argument is empty, or the activation is <see cref="Guid.Empty"/>.</exception>
     /// <exception cref="InvalidOperationException">No evidence writer is configured (<see cref="NoEvidenceWriter"/>).</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="lockTimeout"/> is not positive or is too long.</exception>
-    public SqlPlacementUnits(string connectionString, string expectedDatabase, Guid expectedActivation, string keyId, TimeSpan lockTimeout, IEvidenceWriter? writer)
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="lockTimeout"/> or <paramref name="evidenceTimeout"/> is not positive or is longer than ten minutes.
+    /// </exception>
+    public SqlPlacementUnits(
+        string connectionString, string expectedDatabase, Guid expectedActivation, string keyId, TimeSpan lockTimeout, IEvidenceWriter? writer,
+        TimeSpan? evidenceTimeout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentException.ThrowIfNullOrEmpty(expectedDatabase);
@@ -103,6 +111,9 @@ internal sealed class SqlPlacementUnits
         Writer = writer ?? throw new InvalidOperationException(NoEvidenceWriter);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(lockTimeout, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(lockTimeout, TimeSpan.FromMinutes(10));
+        EvidenceTimeout = evidenceTimeout ?? TimeSpan.FromSeconds(30);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(EvidenceTimeout, TimeSpan.Zero, nameof(evidenceTimeout));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(EvidenceTimeout, TimeSpan.FromMinutes(10), nameof(evidenceTimeout));
 
         // Its own pool: a unit's session settings never reach another component's pooled connection.
         _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false, ApplicationName = "Ignixa placement unit" }.ConnectionString;
@@ -127,6 +138,28 @@ internal sealed class SqlPlacementUnits
 
     /// <summary>Gets the evidence writer every effective change is appended through before COMMIT.</summary>
     internal IEvidenceWriter Writer { get; }
+
+    /// <summary>Gets the bound on one evidence store call made while SQL locks are held.</summary>
+    internal TimeSpan EvidenceTimeout { get; }
+
+    /// <summary>
+    /// Runs one evidence store call bounded by <see cref="EvidenceTimeout"/>. A call still running then is abandoned,
+    /// whether or not the store honours cancellation, and reported as <see cref="PlacementUnavailableException"/>; the
+    /// caller's own cancellation propagates as <see cref="OperationCanceledException"/>.
+    /// </summary>
+    internal async Task<T> BoundedAsync<T>(Func<CancellationToken, Task<T>> call, CancellationToken cancellationToken)
+    {
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bound.CancelAfter(EvidenceTimeout);
+        try
+        {
+            return await call(bound.Token).WaitAsync(bound.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
 
     /// <summary>Gets the single-attempt settler: the runner's settle delegate and each sealed commit's own settlement.</summary>
     internal SqlAttemptSettler Settler { get; }
@@ -247,7 +280,9 @@ internal sealed class SqlPlacementUnits
     }
 
     // The latest attempt on each locked key (highest AttemptSeq), read latest-committed under K; the first that has no seal
-    // row is unsettled. At most one per key can be: no unit writes on a key before its latest attempt is settled.
+    // row is unsettled. At most one per key can be: no unit writes on a key before its latest attempt is settled. A seal
+    // row's existence is all this reads: its foreign key ties it to the attempt's own manifest, and whether its content
+    // hash is the right seal is settlement's check against the evidence store, not the opener's.
     private async Task<Guid?> FindUnsettledAsync(SqlConnection connection, SqlTransaction transaction, PlacementLockSet locks, CancellationToken cancellationToken)
     {
         foreach (PlacementLockKey key in locks.Keys)

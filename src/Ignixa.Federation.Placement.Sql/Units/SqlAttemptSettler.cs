@@ -59,7 +59,7 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
 
     private const string InsertSeal =
         """
-        INSERT INTO [unit].[Seal] ([AttemptId], [ContentHash]) VALUES (@attempt, @hash);
+        INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) VALUES (@attempt, @manifest, @hash);
         """;
 
     private readonly SqlPlacementUnits _units;
@@ -74,7 +74,8 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
     /// <inheritdoc/>
     public async Task<AttemptOutcome> SettleAsync(Guid attemptId, CancellationToken cancellationToken = default)
     {
-        (EvidenceManifest Manifest, ManifestReceipt Receipt)? found = await _writer.GetManifestAsync(attemptId, cancellationToken).ConfigureAwait(false);
+        (EvidenceManifest Manifest, ManifestReceipt Receipt)? found =
+            await _units.BoundedAsync(token => _writer.GetManifestAsync(attemptId, token), cancellationToken).ConfigureAwait(false);
         if (found is not { } durable || durable.Manifest.AttemptId != attemptId || durable.Receipt.AttemptId != attemptId
             || durable.Manifest.ActivationId != _units.ExpectedActivation)
         {
@@ -124,8 +125,9 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
 
         // Committed SQL that matches the manifest: finish the original seal, adopting one already durable.
         var expected = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(manifest.ActivationId));
-        SealReceipt seal = await _writer.VerifySealAsync(attemptId, cancellationToken).ConfigureAwait(false)
-            ?? await _writer.AppendSealAsync(expected, cancellationToken).ConfigureAwait(false);
+        // Blob I/O under F and K, bounded so a hung store never holds them (no C is taken here).
+        SealReceipt seal = await _units.BoundedAsync(token => _writer.VerifySealAsync(attemptId, token), cancellationToken).ConfigureAwait(false)
+            ?? await _units.BoundedAsync(token => _writer.AppendSealAsync(expected, token), cancellationToken).ConfigureAwait(false);
         if (!seal.Seal.Equals(expected) || (sealRow is not null && !string.Equals(sealRow, seal.ContentHash, StringComparison.Ordinal)))
         {
             return AttemptSettlement.Classify(attemptId, manifest, sql, SealStatus.Invalid);
@@ -135,6 +137,7 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         {
             await using SqlCommand insert = Command(unit, InsertSeal);
             insert.Parameters.Add(Id("@attempt", attemptId));
+            insert.Parameters.Add(Binary("@manifest", Convert.FromHexString(manifestReceipt.ContentHash)));
             insert.Parameters.Add(Binary("@hash", Convert.FromHexString(seal.ContentHash)));
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             await unit.CommitAsync([], cancellationToken).ConfigureAwait(false);

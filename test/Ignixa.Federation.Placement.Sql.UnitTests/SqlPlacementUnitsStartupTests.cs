@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Placement.Sql.Units;
 using Shouldly;
 
@@ -39,6 +40,38 @@ public sealed class SqlPlacementUnitsStartupTests
     {
         new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromTicks(ticks), new NoWriter())
             .LockTimeoutMilliseconds.ShouldBe(milliseconds);
+    }
+
+    [Fact]
+    public async Task AnEvidenceCallThatNeverFinishes_IsAbandonedAtTheBound_As503()
+    {
+        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMilliseconds(200));
+        var never = new TaskCompletionSource<int>();
+
+        // The call ignores its token, as a hung store would: the bound still returns.
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BoundedAsync(_ => never.Task, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task TheCallersCancellation_OfABoundedEvidenceCall_Propagates()
+    {
+        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMinutes(1));
+        using var caller = new CancellationTokenSource();
+        Task<int> call = units.BoundedAsync(_ => new TaskCompletionSource<int>().Task, caller.Token);
+
+        await caller.CancelAsync();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => call);
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(6_000_000_001L)]
+    public void AnEvidenceTimeoutThatIsNotPositiveOrOverTenMinutes_IsRefused(long ticks)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(() =>
+            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromTicks(ticks)));
     }
 
     // Only construction is under test; nothing is ever appended.

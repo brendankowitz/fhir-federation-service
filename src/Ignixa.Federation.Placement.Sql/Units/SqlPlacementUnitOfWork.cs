@@ -416,10 +416,19 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
                 dependencies.TryAdd(head.AttemptId, new ManifestReceipt(head.AttemptId, head.ManifestContentHash));
             }
 
-            EvidenceReceipt receipt = await writer.AppendAsync(draft.Bind(attemptId, predecessor), cancellationToken).ConfigureAwait(false);
+            EvidenceRecord record = draft.Bind(attemptId, predecessor);
+            EvidenceReceipt receipt = await _units.BoundedAsync(token => writer.AppendAsync(record, token), cancellationToken).ConfigureAwait(false);
             if (receipt != EvidenceReceipt.ForRecord(attemptId, draft.Stream, key, draft.Sequence, receipt.ContentHash))
             {
                 // The writer returned a receipt for another position or attempt.
+                throw new PlacementUnavailableException();
+            }
+
+            // The receipt is only a claim until the store reads the bytes it names back and they verify against its hash:
+            // a hash of other bytes fails the read, and the bytes must be this decision.
+            EvidenceRecord durable = await _units.BoundedAsync(token => writer.ReadRecordAsync(receipt, token), cancellationToken).ConfigureAwait(false);
+            if (!SameDecision(durable, record))
+            {
                 throw new PlacementUnavailableException();
             }
 
@@ -429,14 +438,26 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         var manifest = new EvidenceManifest(
             attemptId, ActivationId, bound[0].Facts[UnitChanges.UnitBindingFact], members, Locks.Keys, [.. dependencies.Values]);
-        ManifestReceipt manifestReceipt = await writer.AppendManifestAsync(manifest, cancellationToken).ConfigureAwait(false);
-        if (manifestReceipt.AttemptId != attemptId)
+        ManifestReceipt manifestReceipt = await _units.BoundedAsync(token => writer.AppendManifestAsync(manifest, token), cancellationToken).ConfigureAwait(false);
+
+        // As for records: the receipt must be the one the store reads back for this attempt's durable manifest.
+        (EvidenceManifest Manifest, ManifestReceipt Receipt)? stored =
+            await _units.BoundedAsync(token => writer.GetManifestAsync(attemptId, token), cancellationToken).ConfigureAwait(false);
+        if (manifestReceipt.AttemptId != attemptId || stored is not { } read || read.Receipt != manifestReceipt || read.Manifest.AttemptId != attemptId)
         {
             throw new PlacementUnavailableException();
         }
 
         await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
     }
+
+    // The same decision as the one appended: everything but the time, which adoption may keep from an earlier append.
+    private static bool SameDecision(EvidenceRecord durable, EvidenceRecord appended) =>
+        durable.AttemptId == appended.AttemptId && durable.Stream == appended.Stream && durable.RecordKey == appended.RecordKey
+        && durable.Sequence == appended.Sequence && durable.Transition == appended.Transition && durable.Target == appended.Target
+        && durable.ActivationId == appended.ActivationId && durable.PrevHash == appended.PrevHash
+        && durable.Facts.Count == appended.Facts.Count
+        && durable.Facts.All(fact => appended.Facts.TryGetValue(fact.Key, out string? value) && string.Equals(value, fact.Value, StringComparison.Ordinal));
 
     private async Task<StoredHead?> ReadHeadAsync(EvidenceStream stream, string recordKey, CancellationToken cancellationToken)
     {

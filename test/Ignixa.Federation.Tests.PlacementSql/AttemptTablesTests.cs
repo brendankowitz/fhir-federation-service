@@ -48,6 +48,7 @@ public sealed class AttemptTablesTests(SqlServerContainer sql)
         "membership naming another attempt's sequence",
         "an undefined lock class",
         "a seal for no attempt",
+        "a seal for another manifest of the attempt",
     ];
 
     [Theory]
@@ -70,7 +71,8 @@ public sealed class AttemptTablesTests(SqlServerContainer sql)
             "a second genesis head for a chain" => "INSERT INTO [unit].[ChainHead] VALUES (1, @key, 1, @hash, @a);",
             "membership naming another attempt's sequence" => "INSERT INTO [unit].[PendingMembership] VALUES (1, @key, @seq + 1000, @a);",
             "an undefined lock class" => "INSERT INTO [unit].[PendingMembership] VALUES (5, @key, @seq, @a);",
-            _ => "INSERT INTO [unit].[Seal] VALUES (NEWID(), @hash);",
+            "a seal for no attempt" => "INSERT INTO [unit].[Seal] VALUES (NEWID(), @hash, @hash);",
+            _ => "INSERT INTO [unit].[Seal] VALUES (@a, @hash, @hash);", // the attempt's manifest hash is another value
         };
 
         await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(statement, new SqlParameter("@a", Attempt), new SqlParameter("@seq", seq), Key(1), Hash(3)));
@@ -110,7 +112,7 @@ public sealed class AttemptTablesTests(SqlServerContainer sql)
             INSERT INTO [unit].[Receipt] VALUES (@a, 0, 1, @key, 1, @hash);
             INSERT INTO [unit].[ChainHead] VALUES (1, @key, 1, @hash, @a);
             INSERT INTO [unit].[PendingMembership] VALUES (1, @key, @seq, @a);
-            INSERT INTO [unit].[Seal] VALUES (@a, @hash);
+            INSERT INTO [unit].[Seal] VALUES (@a, @hash, @hash);
             INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
             VALUES (@b, NEWID(), @key, @hash, 0, NULL);
             INSERT INTO [unit].[Receipt] VALUES (@b, 0, 1, @key, 2, @hash);

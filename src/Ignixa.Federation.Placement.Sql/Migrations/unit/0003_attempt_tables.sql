@@ -9,7 +9,10 @@
 --                      a compare-and-set on (Sequence, ContentHash) setting Sequence + 1, ContentHash and AttemptId.
 --   PendingMembership  one row per key of the attempt's frozen lock set; a key's latest attempt (highest AttemptSeq) is
 --                      unsettled while it has no Seal row.
---   Seal               the settled marker: the attempt's verified seal.json content hash.
+--   Seal               the settled marker: the attempt's verified seal.json content hash, beside the manifest hash it
+--                      seals. Its composite foreign key on (AttemptId, ManifestContentHash) means a seal row can never
+--                      exist for a manifest other than the attempt's; whether ContentHash is the right seal is checked by
+--                      settlement against the evidence store, never by SQL and never by a unit opening.
 -- Stream: 0 = Placement, 1 = Ledger. KeyClass: 1 = Ledger, 2 = Placement, 3 = Identity, 4 = EvidenceHead.
 CREATE TABLE [unit].[Attempt]
 (
@@ -23,6 +26,7 @@ CREATE TABLE [unit].[Attempt]
     CONSTRAINT [PK_Attempt] PRIMARY KEY CLUSTERED ([AttemptId]),
     CONSTRAINT [UQ_Attempt_AttemptSeq] UNIQUE ([AttemptSeq]),
     CONSTRAINT [UQ_Attempt_AttemptId_AttemptSeq] UNIQUE ([AttemptId], [AttemptSeq]),
+    CONSTRAINT [UQ_Attempt_AttemptId_Manifest] UNIQUE ([AttemptId], [ManifestContentHash]),
     CONSTRAINT [CK_Attempt_Catalog] CHECK (([CatalogCount] = 0 AND [CatalogFirst] IS NULL) OR ([CatalogCount] > 0 AND [CatalogFirst] >= 1))
 );
 
@@ -71,7 +75,8 @@ CREATE INDEX [IX_PendingMembership_AttemptId] ON [unit].[PendingMembership] ([At
 CREATE TABLE [unit].[Seal]
 (
     [AttemptId] uniqueidentifier NOT NULL,
+    [ManifestContentHash] binary(32) NOT NULL,
     [ContentHash] binary(32) NOT NULL,
     CONSTRAINT [PK_Seal] PRIMARY KEY CLUSTERED ([AttemptId]),
-    CONSTRAINT [FK_Seal_Attempt] FOREIGN KEY ([AttemptId]) REFERENCES [unit].[Attempt] ([AttemptId])
+    CONSTRAINT [FK_Seal_Attempt_Manifest] FOREIGN KEY ([AttemptId], [ManifestContentHash]) REFERENCES [unit].[Attempt] ([AttemptId], [ManifestContentHash])
 );
