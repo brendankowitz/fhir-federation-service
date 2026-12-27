@@ -346,8 +346,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         current = resolver.ResolveDefaultKeyPolicy(now, all).DefaultKey;
         if (current is null)
         {
-            // No usable key now, whatever was loaded before: a failure later in this cycle must not report it usable.
+            // No usable key now, whatever was loaded before. Readiness says so at once, so a later step of this cycle that fails,
+            // or hangs on the share, can't leave the replica reporting a key it no longer has.
             _usableUntil = null;
+            Publish(HealthCheckResult.Unhealthy("The continuation key ring has no usable key."));
 
             // A key created beyond the allowed skew was made by a replica whose clock is ahead of this one; a key created
             // here would split the ring again. A pending successor was created in the past and doesn't count.
@@ -386,7 +388,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             return Created.Done;
         }
 
-        Need need = Assess(keys, resolver, out IKey? current, out string? clock, out _);
+        Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
+
+        // A peer's revocation seen here must reach Data Protection before a write that may fail or hang.
+        Observe(all);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         TimeSpan lifetime = _services.GetRequiredService<IOptions<KeyManagementOptions>>().Value.NewKeyLifetime;
         if (need == Need.First && clock is null)
@@ -483,9 +488,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     /// <summary>
     /// Finds a key file that is a symbolic link, or a plaintext key file (a <c>key</c> element holding its master key
-    /// unencrypted, whatever the certificate setting) that users other than the owner can reach and read through every
-    /// directory above its physical location (Linux). Encrypted keys, revocations and unparseable files are not its
-    /// concern; the cycle handles malformed elements.
+    /// unencrypted, whatever the certificate setting) that other users may read, judged on the file alone (Linux). A key
+    /// the group may read is only logged. Encrypted keys, revocations and unparseable files are not its concern; the
+    /// cycle handles malformed elements.
     /// </summary>
     /// <returns>The offending file's name, or <see langword="null"/>.</returns>
     private string? FindExposedKey()
@@ -495,18 +500,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             return null;
         }
 
-        // The physical directory, every link resolved, as fresh objects: a link can lead out of a private parent into a
-        // public one, and FileSystemInfo caches its first stat while an operator's chmod must be seen on the next cycle.
-        var directory = new DirectoryInfo(PhysicalPath(_settings.Directory!.FullName, depth: 0));
-        bool othersReach = true;
-        bool groupReaches = true;
-        for (DirectoryInfo? step = directory; step is not null; step = step.Parent)
-        {
-            othersReach &= (step.UnixFileMode & UnixFileMode.OtherExecute) != 0;
-            groupReaches &= (step.UnixFileMode & (UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
-        }
-
-        bool groupExposed = false;
+        // The configured path as given, which the repository reads too, so the system resolves both to one directory. A
+        // fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen on the next cycle.
+        var directory = new DirectoryInfo(_settings.Directory!.FullName);
+        bool groupMayRead = false;
         foreach (FileInfo file in directory.EnumerateFiles("*.xml"))
         {
             // A linked key file could live anywhere, with any permissions; the gateway never writes one.
@@ -515,46 +512,26 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 return file.Name;
             }
 
-            if (!IsPlaintextKey(file))
+            UnixFileMode mode = file.UnixFileMode;
+            if ((mode & (UnixFileMode.OtherRead | UnixFileMode.GroupRead)) == 0 || !IsPlaintextKey(file))
             {
                 continue;
             }
 
-            if (othersReach && (file.UnixFileMode & UnixFileMode.OtherRead) != 0)
+            if ((mode & UnixFileMode.OtherRead) != 0)
             {
                 return file.Name;
             }
 
-            groupExposed |= groupReaches && (file.UnixFileMode & UnixFileMode.GroupRead) != 0;
+            groupMayRead = true;
         }
 
-        if (groupExposed)
+        if (groupMayRead)
         {
             LogExposedToGroup(_logger);
         }
 
         return null;
-    }
-
-    /// <summary>Resolves every symbolic link in an absolute path, as <c>realpath</c> does.</summary>
-    /// <exception cref="IOException">The links nest too deeply, or form a loop.</exception>
-    private static string PhysicalPath(string path, int depth)
-    {
-        if (depth > 40)
-        {
-            throw new IOException("Too many levels of symbolic links in the key ring path.");
-        }
-
-        string resolved = System.IO.Path.GetPathRoot(path)!;
-        foreach (string part in path[resolved.Length..].Split(System.IO.Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
-        {
-            var next = new DirectoryInfo(System.IO.Path.Combine(resolved, part));
-            resolved = next.LinkTarget is null
-                ? next.FullName
-                : PhysicalPath(next.ResolveLinkTarget(returnFinalTarget: true)!.FullName, depth + 1);
-        }
-
-        return resolved;
     }
 
     private static bool IsPlaintextKey(FileInfo file)

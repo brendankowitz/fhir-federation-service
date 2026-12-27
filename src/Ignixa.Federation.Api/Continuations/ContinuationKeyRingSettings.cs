@@ -109,6 +109,12 @@ internal sealed class ContinuationKeyRingSettings
             throw Invalid("Path must be an absolute directory, or set Mode = Ephemeral");
         }
 
+        // DirectoryInfo collapses these lexically, which can disagree with the directory symbolic links really lead to.
+        if (path.Split('/', '\\').Any(segment => segment is "." or ".."))
+        {
+            throw Invalid("Path must not contain . or .. segments");
+        }
+
         if (certificate.Exists() == allowUnencrypted)
         {
             throw Invalid(allowUnencrypted

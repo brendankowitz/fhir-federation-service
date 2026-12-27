@@ -152,17 +152,18 @@ public sealed class ContinuationKeyRingRecoveryTests
     public async Task HungShareCall_KeepsTheReplicaReady_OnlyUntilTheLoadedKeyExpires_AndShutdownDoesNotWaitForIt()
     {
         using var ring = new RingDirectory();
-        // Long enough for a cold host to start and load the key before the share call hangs.
-        DateTimeOffset expires = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(20);
+        // Long enough for a cold host on a loaded machine to start and load the key before the share call hangs.
+        DateTimeOffset expires = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(40);
         ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), expires);
         using FileStream peer = ring.HoldLock();
         using var open = new ManualResetEventSlim(initialState: true);
         try
         {
-            SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open));
+            SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast, configureServices: GateKeyReads(open));
             try
             {
                 (await WaitForCheckedHealthAsync(replica)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+                (DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2)).ShouldBeLessThan(expires, "The host took too long to load the key for this test to mean anything.");
 
                 open.Reset();
                 await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
@@ -315,7 +316,7 @@ public sealed class ContinuationKeyRingRecoveryTests
     }
 
     [Fact]
-    public async Task ExposureFoundLater_KeepsTheReplicaNotReady_UntilTheDirectoryIsTightened_OnLinux()
+    public async Task ExposureFoundLater_KeepsTheReplicaNotReady_UntilTheKeyIsTightened_OnLinux()
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
         using var ring = new RingDirectory();
@@ -325,12 +326,196 @@ public sealed class ContinuationKeyRingRecoveryTests
         if (!OperatingSystem.IsWindows())
         {
             File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
-            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
             (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Description.ShouldNotBeNull().ShouldContain("readable by other users");
 
-            // Closing the directory is enough: others can no longer reach the file.
-            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly);
             (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy)).Status.ShouldBe(HealthStatus.Healthy);
+        }
+    }
+
+    [Fact]
+    public void PlaintextKeyReadableByOthers_IsRefused_EvenUnderAPrivateParent_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        }
+
+        Should.Throw<InvalidOperationException>(() => Replica(ring)).Message.ShouldContain("readable by other users");
+    }
+
+    [Fact]
+    public void OwnerOnlyKeyThroughALinkedRingDirectory_Starts_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Symbolic links need no privilege on Linux only.");
+        using var ring = new RingDirectory();
+        DirectoryInfo parent = Directory.CreateTempSubdirectory("ignixa-linked-ring-");
+        try
+        {
+            ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly);
+            }
+
+            string link = Path.Combine(parent.FullName, "ring");
+            Directory.CreateSymbolicLink(link, ring.Path);
+            using SearchHost replica = SearchHost.Start(setup =>
+            {
+                Shared(setup, ring);
+                setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:Path"] = link;
+            });
+
+            ring.KeyFiles.Length.ShouldBe(1);
+        }
+        finally
+        {
+            parent.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task PlaintextKeyReadableByTheGroupOnly_Starts_WithAWarning_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.GroupRead);
+        }
+
+        using var warnings = new LogCapture();
+        using SearchHost replica = Replica(ring, configureServices: services => services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(warnings));
+
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        warnings.Messages.ShouldContain(m => m.Contains("readable by the group", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RevocationSeenUnderTheLock_WhileTheReplacementWriteHangs_IsRefusedAndNotReady()
+    {
+        using var ring = new RingDirectory();
+
+        // Close to expiry, so every cycle goes on to the lock to write a successor.
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var writes = new ManualResetEventSlim(initialState: true);
+        int armed = 0;
+        Guid current = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
+        void RevokeBetweenAssessments()
+        {
+            // Only the read the cycle makes while it holds the ring lock: the one after its first assessment.
+            if (Volatile.Read(ref armed) == 1 && IsLockHeld(ring) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                using ServiceProvider writer = ring.Writer();
+                writer.GetRequiredService<IKeyManager>().RevokeKey(current, "test");
+            }
+        }
+
+        // The peer holds the lock until the replica has issued a link, so no successor exists yet.
+        FileStream peer = ring.HoldLock();
+        SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, writesOpen: writes, onRead: RevokeBetweenAssessments));
+        try
+        {
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            string issued = await FirstNextAsync(replica);
+            writes.Reset();
+            Volatile.Write(ref armed, 1);
+            await peer.DisposeAsync();
+
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+            Volatile.Read(ref armed).ShouldBe(0);
+            CloseRefreshWindow(replica);
+
+            // With its only key revoked and no replacement written, Data Protection can't load a ring at all, so the link
+            // fails as a server error rather than 400. What matters is that it's refused: a ring cached before the
+            // revocation would still redeem it. Readiness can flip a moment before the cache is expired, so poll briefly.
+            using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            guard.CancelAfter(TimeSpan.FromSeconds(10));
+            while ((await replica.FollowAsync(issued)).StatusCode == HttpStatusCode.OK)
+            {
+                await Task.Delay(100, guard.Token);
+            }
+        }
+        finally
+        {
+            await peer.DisposeAsync();
+            writes.Set();
+            replica.Dispose();
+        }
+    }
+
+    [Fact]
+    public void PlaintextKeyReadableAcrossMixedPermissionClasses_IsRefused_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        if (!OperatingSystem.IsWindows())
+        {
+            // The group may search the directory, and "other" may read the key: a member of the directory's group who is
+            // outside the key's group reads it.
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupExecute);
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
+        }
+
+        Should.Throw<InvalidOperationException>(() => Replica(ring)).Message.ShouldContain("readable by other users");
+    }
+
+    [Fact]
+    public void RingReachedThroughALinkWhoseTargetClimbsOutOfAnotherLink_IsJudgedWhereItReallyIs_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        DirectoryInfo root = Directory.CreateTempSubdirectory("ignixa-link-climb-");
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode Public = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+                const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                string publicRing = Directory.CreateDirectory(Path.Combine(root.FullName, "public", "ring"), Public).FullName;
+                Directory.CreateDirectory(Path.Combine(root.FullName, "public", "deep"), Public);
+                File.SetUnixFileMode(Path.Combine(root.FullName, "public"), Public);
+                string decoy = Directory.CreateDirectory(Path.Combine(root.FullName, "private", "ring"), Private).FullName;
+                File.SetUnixFileMode(Path.Combine(root.FullName, "private"), Private);
+                File.SetUnixFileMode(root.FullName, Public);
+                File.WriteAllText(Path.Combine(publicRing, ContinuationKeyRingRepository.MarkerFileName), "ring");
+                File.WriteAllText(Path.Combine(decoy, ContinuationKeyRingRepository.MarkerFileName), "decoy");
+
+                var services = new ServiceCollection();
+                services.AddLogging();
+                services.AddDataProtection().SetApplicationName(ContinuationKeyRing.ApplicationName)
+                    .PersistKeysToFileSystem(new DirectoryInfo(publicRing)).DisableAutomaticKeyGeneration();
+                using (ServiceProvider writer = services.BuildServiceProvider())
+                {
+                    writer.GetRequiredService<IKeyManager>().CreateNewKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+                }
+
+                File.SetUnixFileMode(Directory.GetFiles(publicRing, "key-*.xml").Single(), OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+                // configured -> private/bridge/../ring, with bridge -> public/deep: the kernel opens public/ring, while a
+                // lexical reading lands on the private decoy.
+                File.CreateSymbolicLink(Path.Combine(root.FullName, "private", "bridge"), Path.Combine(root.FullName, "public", "deep"));
+                string configured = Path.Combine(root.FullName, "configured");
+                File.CreateSymbolicLink(configured, "private/bridge/../ring");
+
+                Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
+                {
+                    setup.UseConfiguredKeyRing = true;
+                    setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:Path"] = configured;
+                    setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:AllowUnencryptedKeys"] = "true";
+                })).Message.ShouldContain("readable by other users");
+            }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
         }
     }
 
@@ -504,6 +689,19 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         using SearchHost replica = Replica(ring);
         ring.KeyFiles.Length.ShouldBe(2);
+    }
+
+    private static bool IsLockHeld(RingDirectory ring)
+    {
+        try
+        {
+            using FileStream probe = ring.HoldLock();
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
     }
 
     private static ServiceProvider Compose(

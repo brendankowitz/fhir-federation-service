@@ -84,7 +84,8 @@ If the marker disappears later, for example because the share was unmounted, rep
 - **Unencrypted keys:** `"AllowUnencryptedKeys": true` replaces the certificate, and every start logs a warning.
 - **File permissions (Linux):**
   - The gateway writes every key and the lock file owner-only (`0600`) whatever the umask.
-  - It refuses to start while a plaintext key file, whatever the current certificate setting, is readable by users who can also search every directory above its real location, with symbolic links resolved. It warns when the group can read one.
+  - It refuses to start while a plaintext key file, whatever the current certificate setting, is readable by other users. That is judged on the key file alone, so a 0644 key is refused even under a private parent directory. It warns when the group can read one.
+  - On an SMB mount, where the mount options fix file modes, use a `file_mode` with no "other" access (for example `file_mode=0600`), or a certificate.
   - It also refuses a key file that is itself a symbolic link.
   - If the check can't complete at startup, the replica stays not ready until the cycle completes it.
 - **Locking:**

@@ -125,20 +125,32 @@ internal static class KeyRingRig
     /// Replaces the host's key manager with one whose reads can be held, standing in for a hung share call, and whose key
     /// writes can fail, standing in for a full share.
     /// </summary>
-    public static Action<IServiceCollection> GateKeyReads(ManualResetEventSlim open, Func<bool>? failWrites = null) => services =>
+    /// <param name="open">Holds every read while reset.</param>
+    /// <param name="failWrites">Makes key writes throw while it returns true.</param>
+    /// <param name="writesOpen">Holds every key write while reset.</param>
+    /// <param name="onRead">Runs before each read.</param>
+    public static Action<IServiceCollection> GateKeyReads(
+        ManualResetEventSlim open, Func<bool>? failWrites = null, ManualResetEventSlim? writesOpen = null, Action? onRead = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
-        services.AddSingleton<IKeyManager>(sp => new GatedKeyManager((IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false)));
+        services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead));
     };
 
-    private sealed class GatedKeyManager(IKeyManager inner, ManualResetEventSlim open, Func<bool> failWrites) : IKeyManager
+    private sealed class GatedKeyManager(
+        IKeyManager inner, ManualResetEventSlim open, Func<bool> failWrites, ManualResetEventSlim? writesOpen, Action? onRead) : IKeyManager
     {
-        public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate) =>
-            failWrites() ? throw new IOException("The share is full.") : inner.CreateNewKey(activationDate, expirationDate);
+        public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
+        {
+            writesOpen?.Wait();
+            return failWrites() ? throw new IOException("The share is full.") : inner.CreateNewKey(activationDate, expirationDate);
+        }
 
         public IReadOnlyCollection<IKey> GetAllKeys()
         {
             open.Wait();
+            onRead?.Invoke();
+
             return inner.GetAllKeys();
         }
 
@@ -147,6 +159,33 @@ internal static class KeyRingRig
         public void RevokeAllKeys(DateTimeOffset revocationDate, string? reason = null) => inner.RevokeAllKeys(revocationDate, reason);
 
         public void RevokeKey(Guid keyId, string? reason = null) => inner.RevokeKey(keyId, reason);
+    }
+}
+
+/// <summary>Records the key ring's log messages, for tests that check a warning.</summary>
+internal sealed class LogCapture : Microsoft.Extensions.Logging.ILoggerProvider, Microsoft.Extensions.Logging.ILogger
+{
+    private readonly System.Collections.Concurrent.ConcurrentQueue<string> _messages = new();
+
+    public IReadOnlyCollection<string> Messages => [.. _messages];
+
+    public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) =>
+        categoryName == typeof(ContinuationKeyRing).FullName ? this : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
+    public IDisposable? BeginScope<TState>(TState state)
+        where TState : notnull => null;
+
+    public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+    public void Log<TState>(
+        Microsoft.Extensions.Logging.LogLevel logLevel,
+        Microsoft.Extensions.Logging.EventId eventId,
+        TState state,
+        Exception? exception,
+        Func<TState, Exception?, string> formatter) => _messages.Enqueue(formatter(state, exception));
+
+    public void Dispose()
+    {
     }
 }
 
@@ -252,7 +291,19 @@ internal sealed class RingDirectory : IDisposable
             File.SetAttributes(file, FileAttributes.Normal);
         }
 
-        _directory.Delete(recursive: true);
+        // A replica released by the test may still be finishing a cycle on these files.
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                _directory.Delete(recursive: true);
+                return;
+            }
+            catch (IOException) when (attempt < 20)
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 
     private void Deny(int windows, UnixFileMode unix)

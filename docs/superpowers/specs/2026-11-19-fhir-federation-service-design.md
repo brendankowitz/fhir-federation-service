@@ -221,7 +221,8 @@ Shared directory:
   - Making it primary first breaks any replica not yet updated as soon as a key written with it becomes the default. That replica reports Unhealthy and refuses the links protected with that key.
 - **Files and permissions (Linux):**
   - The gateway writes every key and its lock file owner-only (`0600`), whatever the process umask, and publishes a key under its final name in one step.
-  - Startup refuses a plaintext key that users other than the owner can reach and read: one stored unencrypted, whatever the current certificate setting. "Reach" means every directory above the file lets them search it, judged on the physical path with every symbolic link resolved.
+  - Startup refuses a plaintext key (one stored unencrypted, whatever the current certificate setting) whose file mode lets other users read it. It is judged on the key file alone, wherever it sits: directory permissions and symbolic links in the path aren't used to excuse it. The files are enumerated through the configured path as given, which is the path the repository reads.
+  - A plaintext key at 0644 under a private parent is therefore refused. SMB mounts, where the mount fixes file modes, need a `file_mode` with no "other" access (for example `0600`), or a certificate.
   - Startup warns when the group can read a plaintext key.
   - Encrypted keys, revocations and malformed files are not judged here.
   - If the check can't run (an I/O error, or 10 seconds without an answer), startup carries on. The cycle repeats the check before the replica becomes ready, and reports Unhealthy while a key is exposed.

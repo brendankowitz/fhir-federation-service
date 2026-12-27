@@ -275,6 +275,7 @@ public sealed class ContinuationKeyRingTests
     [InlineData("Mode=Ephemeral;Path={ring}")]
     [InlineData("Mode=ephemeral")]
     [InlineData("Path={ring};AllowUnencryptedKeys=true;Retention=1")]
+    [InlineData("Path={ring}/../ring;AllowUnencryptedKeys=true")]
     public void InvalidOrContradictorySettings_RefuseStartup(string settings)
     {
         using var ring = new RingDirectory();
