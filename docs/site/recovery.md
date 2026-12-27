@@ -8,7 +8,7 @@ sidebar_position: 16
 
 Each scenario below has been drilled against the real host: the drills in [`test/Ignixa.Federation.Tests.Integration/Drills`][drills] run in the ordinary test suite. Each gives its detection signal, what callers see, the operator's steps, how to verify, and the times the drill measured.
 
-**About the times.** Every measured time comes from **in-process replicas, one machine, not a production RTO**. Replicas are in-process hosts, and the store, shards and identity provider are test fixtures. Where the gateway's own schedule dominates (refresh intervals, the breaker's break, the key-ring check), the drill ran that schedule on a simulated or shortened clock, and the table says so. Azure timings (Redis failover, Azure Files restore, Entra key rollover, pod restarts) are **not measured**.
+**About the times.** Every measured time comes from **in-process replicas, one machine, not a production RTO**. Replicas are in-process hosts, and the store, shards and identity provider are test fixtures. Where the gateway's own schedule dominates (refresh intervals, the breaker's break, the key-ring check), the drill ran that schedule on a simulated or shortened clock, and the table says so. Azure timings (a Redis restart, Azure Files restore, Entra key rollover, pod restarts) are **not measured**.
 
 For the alert rules themselves, see [observability](observability.md#alerts-and-runbook) and [`alerts.yaml`][alerts]. Prometheus does not run in the drills. Each drill asserts the metric or readiness series an alert reads, and the promtool fixtures in [`alerts.test.yaml`][alerts-tests] prove the rules fire on such series.
 
@@ -38,8 +38,8 @@ For the alert rules themselves, see [observability](observability.md#alerts-and-
 - If the store fails part-way through a redemption (its read, the successor's write, or the predecessor's shortening), that attempt is 503 `transient`. This holds whether the store operation never happened or its response was lost. Retrying the same link serves the page: no entry is duplicated or skipped across the whole chain. Drilled for every step in both forms, with a second caller's chain interleaved.
 
 **Operator's steps.**
-1. Restore the store: fail over, restart, or fix the network path. Do not restart gateway replicas; they need nothing. Do not flush keys by hand.
-2. If the store came back **with its data** (persistence or a replica promoted), outstanding links redeem as before.
+1. Restore the store as a standalone, unreplicated Redis server: restart it, restore it from its own persistence, or fix the network path. Do not fail over to a replica: the stock adapter refuses a replicated server, including a promoted replica that keeps its replication history, so readiness and cached paging would stay failed ([Server paging](server-paging.md#configure-stock-redis-paging) excludes failover). Do not restart gateway replicas; they need nothing. Do not flush keys by hand.
+2. If the store came back **with its data** (from its persistence), outstanding links redeem as before.
 3. If it came back **empty**, outstanding cached links answer **410 Gone** (`not-found`). Callers restart their searches. Nothing else is needed.
 
 **Verification.**

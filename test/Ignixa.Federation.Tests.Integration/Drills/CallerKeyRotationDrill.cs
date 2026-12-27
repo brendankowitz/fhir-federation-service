@@ -50,6 +50,9 @@ public sealed class CallerKeyRotationDrill
         }
 
         log.MeasureSimulated("new_key_published_to_gateway_holds_it", published);
+
+        // The documented window: a key change reaches the gateway within one scheduled fetch, 5 minutes.
+        published.ShouldBeLessThanOrEqualTo(TimeSpan.FromMinutes(5));
         string newKeyToken;
         using (log.Phase(DrillPhase.Impact, "the issuer signs with the new key: accepted without a restart; the old key's tokens still work"))
         {
@@ -72,6 +75,7 @@ public sealed class CallerKeyRotationDrill
         }
 
         log.MeasureSimulated("old_key_retired_to_its_tokens_refused", retired);
+        retired.ShouldBeLessThanOrEqualTo(TimeSpan.FromMinutes(5));
         using (log.Phase(DrillPhase.Verify, "old-key tokens are 401 with a Bearer challenge; new-key tokens are served; the replica stays ready"))
         {
             SearchResult refused = await replica.GetAsync(SearchPath, oldKeyToken);
