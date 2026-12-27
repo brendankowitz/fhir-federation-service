@@ -85,8 +85,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
         """;
 
     // Every read that feeds a replay decision is a locking read (READCOMMITTEDLOCK), never a row version: under
-    // READ_COMMITTED_SNAPSHOT a row-versioned read would see a first claim still in flight as absent, and a replay could
-    // then claim again. A locking read waits for that claim to commit or roll back, bounded by the command timeout (503).
+    // READ_COMMITTED_SNAPSHOT a row-versioned read would see a first claim still in flight as absent, and the replay would
+    // report an operation in flight as absent. (It could not claim again: the claim takes UPDLOCK, HOLDLOCK.) A locking
+    // read waits for that claim to commit or roll back, bounded by the command timeout (503).
     private const string ReadIntent =
         """
         SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]
@@ -114,8 +115,10 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// them against its Claimed record and the replay facts.
     /// </param>
     /// <param name="evidenceTimeout">
-    /// The bound on one evidence read, 30 seconds when omitted: a read still running then is abandoned, whether or not the
-    /// store honours cancellation, and the ledger read is 503.
+    /// The bound on one evidence read, 30 seconds when omitted: a read whose task is still running then is abandoned,
+    /// whether or not the store honours cancellation, and the ledger read is 503. It bounds only the task the store
+    /// returns; a store that blocks before returning it breaks the <see cref="IEvidenceWriter"/> contract and is not
+    /// bounded.
     /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="keys"/> or <paramref name="evidence"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="evidenceTimeout"/> is not positive.</exception>
