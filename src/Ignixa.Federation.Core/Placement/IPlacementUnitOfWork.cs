@@ -245,7 +245,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// never admits a proof from an older <see cref="BackendLineage"/> generation. A backend-dependent proof or
     /// outcome must also have been observed under a <see cref="BackendLineage"/> equal to both the dispatch's frozen
     /// lineage and the register's current lineage (<see cref="IBackendLineageAuthority.CurrentAsync"/>), compared
-    /// by equality and rechecked under F+K before sealing. Neither proofs nor dispatch records carry a lineage yet,
+    /// by equality and rechecked before sealing. F+K alone does not exclude a lineage advance between that read and
+    /// COMMIT, and the exclusion for holder completion and resolution is not yet specified (issue #139). Neither
+    /// proofs nor dispatch records carry a lineage yet,
     /// so this is an obligation, not enforced; until it is, backend-dependent completion and resolution stay
     /// unavailable.
     /// </para>

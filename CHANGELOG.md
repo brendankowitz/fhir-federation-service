@@ -236,7 +236,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the unit is not acceptable, because a recovery can advance between that read and the commit. The unit-body contracts
   (spec "Lock sets and restart" item 10 and the `PlacementUnitRunner` remarks) and the stage-contract XML
   (`IPlacementCatalog`, `PlacementControlStages`) state the same exception in the same
-  words: the read is authorization-only, and if it times out the unit's transaction aborts and the unit rolls back. See
+  words: the read is authorization-only, and if it times out the unit's transaction aborts and the unit rolls back.
+  Whether the stages exclude an advance is still open: nothing yet ties lineage recovery's closure to exclusive E or
+  exclusive F. Holder completion and resolution hold only F+K, which alone does not exclude an advance between their
+  lineage read and COMMIT, so backend-dependent completion and resolution stay fail-closed until
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139) specifies the exclusion. See
   [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 ### Upgrade notes

@@ -31,7 +31,11 @@ public enum WriteCapability
     /// </summary>
     MonotonicIfMatchUpdateApplied = 2,
 
-    /// <summary>A read showing the create's sentinel at the reserved identity proves the create applied.</summary>
+    /// <summary>
+    /// Reserved. The observation is not defined yet: the sentinel is a catalog reservation used in a search criterion,
+    /// not an attribution marker stored at the create target, so no backend read of it has a defined meaning. No proof
+    /// class consumes it, and certifying it settles nothing until a later spec defines that observation.
+    /// </summary>
     MonotonicSentinelCreateApplied = 3,
 
     /// <summary>A read showing every frozen entry's effect, attributed to this dispatch, proves the transaction applied.</summary>

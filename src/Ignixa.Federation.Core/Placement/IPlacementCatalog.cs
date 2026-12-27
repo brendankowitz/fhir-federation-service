@@ -70,6 +70,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after its
 /// stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken before
 /// the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and the commit.
+/// Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to exclusive E or
+/// exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder completion and resolution
+/// do not share this exception; how their units read current lineage is part of issue #139.
 /// Then take
 /// transaction-owned exclusive mutation locks K on the full declared <see cref="PlacementLockSet"/>, including absent
 /// keys: ledger, placement, exact identities, evidence heads, then ordinal <see cref="PlacementLockKey.Keyed"/> within
@@ -186,7 +189,10 @@ public interface IPlacementCatalog
     /// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after
     /// its stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken
     /// before the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and
-    /// the commit. A caller that must wait for anything else ends the unit first. C, when taken at commit, is still last.
+    /// the commit. Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to
+    /// exclusive E or exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder
+    /// completion and resolution do not share this exception; how their units read current lineage is part of issue
+    /// #139. A caller that must wait for anything else ends the unit first. C, when taken at commit, is still last.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="stages"/> or <paramref name="locks"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
