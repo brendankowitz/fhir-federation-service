@@ -2,7 +2,7 @@ namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
 /// Runs a placement unit body under a declared lock set and restarts it from scratch when the body discovers an
-/// undeclared dependency or an unsealed predecessor.
+/// undeclared dependency or an unsealed predecessor, or when the store chose the unit as a deadlock victim.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,13 +25,18 @@ namespace Ignixa.Federation.Core.Placement;
 /// send permit.
 /// </para>
 /// <para>
+/// <b>Deadlock victims.</b> When opening the unit or the live body throws <see cref="PlacementDeadlockVictimException"/>,
+/// the store has already rolled the transaction back, so the runner disposes the unit (when there is one) and opens a
+/// fresh unit under the same set. Like widening, this happens only before <see cref="IPlacementUnitOfWork.CommitStarted"/>.
+/// </para>
+/// <para>
 /// <b>What survives a restart.</b> Only values the caller froze outside the body, such as the request fingerprint,
 /// allocated POST identifiers and frozen transaction mappings. Snapshots, provisional results, locked-read proofs
 /// and attempt GUIDs never survive; each unit assigns its own attempt GUID.
 /// </para>
 /// <para>
-/// <b>Bounds.</b> Widening and settlement share one budget: at most <see cref="MaxRestarts"/> restarts follow the
-/// first attempt, all under the caller's cancellation and deadline; one more request of either kind throws a
+/// <b>Bounds.</b> Widening, settlement and deadlock restarts share one budget: at most <see cref="MaxRestarts"/> restarts
+/// follow the first attempt, all under the caller's cancellation and deadline; one more request of any kind throws a
 /// payload-free <see cref="PlacementUnavailableException"/> (503). Only a request thrown by the live body restarts or
 /// settles, only before <see cref="IPlacementUnitOfWork.CommitStarted"/>, which the runner reads before disposing the
 /// unit, and only after the unit's disposal succeeds. Once commit has begun COMMIT may have been sent, so a request
@@ -54,7 +59,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// </remarks>
 public static class PlacementUnitRunner
 {
-    /// <summary>The number of restarts, for widening and settlement together, allowed after the first attempt.</summary>
+    /// <summary>The number of restarts, for widening, settlement and deadlock victims together, allowed after the first attempt.</summary>
     public const int MaxRestarts = 3;
 
     /// <summary>
@@ -103,7 +108,18 @@ public static class PlacementUnitRunner
             cancellationToken.ThrowIfCancellationRequested();
             PlacementLockSet next = locks;
             Guid? predecessor = null;
-            IPlacementUnitOfWork unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+            IPlacementUnitOfWork unit;
+            try
+            {
+                unit = await catalog.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+            }
+            catch (PlacementDeadlockVictimException)
+            {
+                // The provider rolled the opening transaction back before throwing, so nothing is held: restart as is.
+                ThrowIfRestartRefused(unit: null, restarts);
+                continue;
+            }
+
             await using (unit.ConfigureAwait(false))
             {
                 try
@@ -126,6 +142,10 @@ public static class PlacementUnitRunner
                     ThrowIfRestartRefused(unit, restarts);
                     predecessor = pending.PredecessorAttemptId;
                 }
+                catch (PlacementDeadlockVictimException)
+                {
+                    ThrowIfRestartRefused(unit, restarts);
+                }
             }
 
             // Reached only when the live body asked to widen or settle and disposal then succeeded, so no lock is
@@ -142,9 +162,9 @@ public static class PlacementUnitRunner
 
     // Read the phase while the unit is live: once commit has begun COMMIT may have been sent, so the outcome goes to
     // settlement by the caller, never to a restart here.
-    private static void ThrowIfRestartRefused(IPlacementUnitOfWork unit, int restarts)
+    private static void ThrowIfRestartRefused(IPlacementUnitOfWork? unit, int restarts)
     {
-        if (unit.CommitStarted || restarts == MaxRestarts)
+        if (unit?.CommitStarted == true || restarts == MaxRestarts)
         {
             throw new PlacementUnavailableException();
         }

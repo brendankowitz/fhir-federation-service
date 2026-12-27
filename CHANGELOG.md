@@ -61,6 +61,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
   [write-placement](docs/vnext/write-placement.md).
 
+- **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
+  when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.
+  `PlacementUnitRunner` restarts on it from `BeginAsync` (nothing held) or from the live body (after disposal), under
+  the same lock set, within the budget of three restarts it shares with widening and settlement, and never once
+  `CommitStarted` is set.
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
