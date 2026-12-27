@@ -13,8 +13,10 @@ namespace Ignixa.Federation.Placement.Sql;
 /// <para>
 /// Compared: every object SQL Server lists in the schema (tables, views, modules, constraints, triggers, sequences,
 /// synonyms), user-defined types and table types; each column's type, collation, identity, computed definition,
-/// <c>SPARSE</c>, <c>ROWGUIDCOL</c>, <c>FILESTREAM</c> and masked flags and nullability, and the column order; each
-/// index on a table or view with its kind, uniqueness, keys and their direction, included columns in their declared
+/// <c>SPARSE</c>, <c>ROWGUIDCOL</c>, <c>FILESTREAM</c> and masked flags and nullability, and the column order; a rule
+/// or standalone default (<c>sp_bindrule</c>, <c>sp_bindefault</c>) bound to a column, wherever that object lives,
+/// which no clean install has, so the binding is read into the column and refused; each index on a table or view with
+/// its kind, uniqueness, keys and their direction, included columns in their declared
 /// order, filter, disabled state, and the options that change behaviour (<c>IGNORE_DUP_KEY</c>,
 /// <c>ALLOW_ROW_LOCKS</c>, <c>ALLOW_PAGE_LOCKS</c>); each check, default and foreign key constraint's definition,
 /// enabled and trusted state; each module's text; and whether a trigger is disabled.
@@ -36,10 +38,11 @@ namespace Ignixa.Federation.Placement.Sql;
 /// two cases look the same.
 /// </para>
 /// <para>
-/// Fail closed: a value the reader cannot resolve (a column whose type, a constraint whose column, a foreign key whose
-/// referenced table, or a trigger whose state the identity cannot see) is read as an <c>(unresolved ...)</c> marker in
-/// place of the value, never dropped, so it differs from the manifest. Each schema is matched by id and its name is
-/// compared ordinally, so a case-insensitive catalog cannot pass <c>[Placement]</c> for <c>placement</c>. Objects
+/// Fail closed: a value the reader cannot resolve (a column whose type, bound rule or bound default, a constraint whose
+/// column, a foreign key whose referenced table, or a trigger whose state the identity cannot see) is read as an
+/// <c>(unresolved ...)</c> marker in place of the value, never dropped, so it differs from the manifest. Each schema is
+/// matched by id and its name is compared ordinally, so a case-insensitive catalog cannot pass <c>[Placement]</c> for
+/// <c>placement</c>. Objects
 /// flagged <c>is_ms_shipped</c> are read like any other. A backstop then compares two counts per schema with what the
 /// read produced, and reports a gap as a discrepancy of the schema. The object count uses the read's own predicates,
 /// so it catches a row the read lost, not an object the read does not select. The column count covers every column
@@ -52,16 +55,18 @@ internal static class SchemaShapeReader
     // One row per object (part NULL) and one per part, keyed by schema id; then one row per requested schema with its
     // id, its name as the catalog spells it, and the catalog's object and column counts. Schemas are matched by id, as
     // in SchemaDatabase.FindNonBinaryColumnsAsync, because SCHEMA_ID resolves under the catalog collation; the spelled
-    // name is compared in C#. The joins that resolve a value (types, columns, referenced objects, trigger state) are
-    // outer joins whose miss yields a marker; the joins that select an arm's rows stay inner, because a part they drop
-    // reads as "expected ..., found none". Nothing filters on is_ms_shipped: a clean install ships no such object in
-    // these schemas, and sp_MS_marksystemobject must not hide one from verification. A table type's columns hang off
-    // its type_table_object_id, whose sys.objects row has a generated name, so table types come from
-    // sys.table_types and their 'TT' rows are skipped. A table type's constraints hang off that same row and are named
-    // by the server too, so they are skipped as well: any name of theirs would differ in every install. The catalog
-    // views mix collations (the *_desc columns are Latin1_General_CI_AS_KS_WS, names follow the catalog collation), so
-    // every concatenation starts with an explicitly collated empty string, which settles its result's collation instead
-    // of raising a conflict.
+    // name is compared in C#. The joins that resolve a value (types, columns, referenced objects, bound rules and
+    // defaults, trigger state) are outer joins whose miss yields a marker; the joins that select an arm's rows stay
+    // inner, because a part they drop reads as "expected ..., found none". A column's binding to a rule or to a
+    // standalone default (one that is not a default constraint on that column) is appended to its spelling only when
+    // present, so a clean install, which binds none, reads exactly as before. Nothing filters on is_ms_shipped: a clean
+    // install ships no such object in these schemas, and sp_MS_marksystemobject must not hide one from verification. A
+    // table type's columns hang off its type_table_object_id, whose sys.objects row has a generated name, so table
+    // types come from sys.table_types and their 'TT' rows are skipped. A table type's constraints hang off that same
+    // row and are named by the server too, so they are skipped as well: any name of theirs would differ in every
+    // install. The catalog views mix collations (the *_desc columns are Latin1_General_CI_AS_KS_WS, names follow the
+    // catalog collation), so every concatenation starts with an explicitly collated empty string, which settles its
+    // result's collation instead of raising a conflict.
     private const string ShapeQuery =
         """
         WITH [schemas] AS
@@ -124,10 +129,40 @@ internal static class SchemaShapeReader
                     IIF([c].[is_rowguidcol] = 1, N' ROWGUIDCOL', N''),
                     IIF([c].[is_filestream] = 1, N' FILESTREAM', N''),
                     IIF([c].[is_masked] = 1, N' MASKED', N''),
-                    IIF([c].[is_nullable] = 1, N' NULL', N' NOT NULL')) AS [spelling]
+                    IIF([c].[is_nullable] = 1, N' NULL', N' NOT NULL'),
+                    IIF(
+                        [c].[rule_object_id] = 0,
+                        N'',
+                        CONCAT(N' BOUND RULE ',
+                            IIF(
+                                [br].[object_id] IS NULL,
+                                CONCAT(N'(unresolved rule: object_id ', [c].[rule_object_id], N')'),
+                                CONCAT(
+                                    ISNULL(
+                                        QUOTENAME(SCHEMA_NAME([br].[schema_id])),
+                                        CONCAT(N'(unresolved schema: schema_id ', [br].[schema_id], N')')),
+                                    N'.', QUOTENAME([br].[name]))))),
+                    IIF(
+                        [c].[default_object_id] = 0 OR [dc].[object_id] IS NOT NULL,
+                        N'',
+                        CONCAT(N' BOUND DEFAULT ',
+                            IIF(
+                                [bd].[object_id] IS NULL,
+                                CONCAT(N'(unresolved default: object_id ', [c].[default_object_id], N')'),
+                                CONCAT(
+                                    ISNULL(
+                                        QUOTENAME(SCHEMA_NAME([bd].[schema_id])),
+                                        CONCAT(N'(unresolved schema: schema_id ', [bd].[schema_id], N')')),
+                                    N'.', QUOTENAME([bd].[name])))))) AS [spelling]
             FROM [objects] AS [o]
             JOIN [sys].[columns] AS [c] ON [c].[object_id] = [o].[object_id]
             LEFT JOIN [sys].[types] AS [t] ON [t].[user_type_id] = [c].[user_type_id]
+            LEFT JOIN [sys].[default_constraints] AS [dc]
+                ON [dc].[object_id] = [c].[default_object_id]
+                AND [dc].[parent_object_id] = [c].[object_id]
+                AND [dc].[parent_column_id] = [c].[column_id]
+            LEFT JOIN [sys].[objects] AS [br] ON [br].[object_id] = [c].[rule_object_id]
+            LEFT JOIN [sys].[objects] AS [bd] ON [bd].[object_id] = [c].[default_object_id]
             LEFT JOIN [sys].[identity_columns] AS [ic]
                 ON [ic].[object_id] = [c].[object_id] AND [ic].[column_id] = [c].[column_id]
             LEFT JOIN [sys].[computed_columns] AS [cc]

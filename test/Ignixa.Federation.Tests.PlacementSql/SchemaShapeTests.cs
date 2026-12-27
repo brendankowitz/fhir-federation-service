@@ -8,8 +8,9 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// <summary>
 /// Verification compares the live schemas with the clean-install manifest the binary embeds (issue #97): a clean
 /// install verifies, and a change made outside the runner to a compared property (a column, key, index or index option,
-/// constraint or object in a registered schema) is refused as <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>,
-/// also for the runtime identity with only its documented grants.
+/// constraint or object in a registered schema, or a rule or standalone default bound to a registered column) is
+/// refused as <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>, also for the runtime identity with only its
+/// documented grants.
 /// </summary>
 public sealed class SchemaShapeTests(SqlServerContainer sql)
 {
@@ -99,6 +100,23 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
     [InlineData(
         "CREATE TABLE [placement].[Extra] ([Id] int NOT NULL);",
         "[placement].[Extra] (USER_TABLE): found, not in the manifest")]
+    [InlineData(
+        // A rule outside the registered schemas, bound to a registered column. CREATE RULE must be alone in its batch.
+        """
+        EXEC (N'CREATE RULE [dbo].[Positive] AS @value > 0;');
+        EXEC sys.sp_bindrule N'dbo.Positive', N'ledger.Intent.FactsKeyVersion';
+        """,
+        "[ledger].[Intent] (USER_TABLE) column [FactsKeyVersion]: " +
+        "expected 'int NOT NULL', found 'int NOT NULL BOUND RULE [dbo].[Positive]'")]
+    [InlineData(
+        // A standalone default outside the registered schemas, bound to a registered column that has no default
+        // constraint. CREATE DEFAULT must be alone in its batch.
+        """
+        EXEC (N'CREATE DEFAULT [dbo].[One] AS 1;');
+        EXEC sys.sp_bindefault N'dbo.One', N'ledger.Intent.TargetEpoch';
+        """,
+        "[ledger].[Intent] (USER_TABLE) column [TargetEpoch]: " +
+        "expected 'bigint NOT NULL', found 'bigint NOT NULL BOUND DEFAULT [dbo].[One]'")]
     [InlineData(
         // ALTER INDEX cannot set IGNORE_DUP_KEY on a constraint's index, so the constraint is re-created with it.
         """
@@ -273,6 +291,21 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         EXEC (N'ALTER TABLE [ledger].[Intent] ADD [Extra] [dbo].[Counter] NULL;');
         """,
         "[ledger].[Intent] (USER_TABLE) column [Extra]: expected none, found '(unresolved type: user_type_id ")]
+    [InlineData(
+        // The runtime identity cannot see [dbo].[Positive], so the binding reads as a marker, never as no binding.
+        """
+        EXEC (N'CREATE RULE [dbo].[Positive] AS @value > 0;');
+        EXEC sys.sp_bindrule N'dbo.Positive', N'ledger.Intent.FactsKeyVersion';
+        """,
+        "[ledger].[Intent] (USER_TABLE) column [FactsKeyVersion]: " +
+        "expected 'int NOT NULL', found 'int NOT NULL BOUND RULE (unresolved rule: object_id ")]
+    [InlineData(
+        """
+        EXEC (N'CREATE DEFAULT [dbo].[One] AS 1;');
+        EXEC sys.sp_bindefault N'dbo.One', N'ledger.Intent.TargetEpoch';
+        """,
+        "[ledger].[Intent] (USER_TABLE) column [TargetEpoch]: " +
+        "expected 'bigint NOT NULL', found 'bigint NOT NULL BOUND DEFAULT (unresolved default: object_id ")]
     public async Task TheRuntimeIdentity_WithOnlyItsDocumentedGrants_SeesAndRefusesAChange(
         string change,
         string difference)
