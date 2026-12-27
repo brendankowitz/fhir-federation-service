@@ -1,9 +1,9 @@
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography.X509Certificates;
+using System.Xml;
+using System.Xml.Linq;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.DataProtection.KeyManagement.Internal;
-using Microsoft.AspNetCore.DataProtection.Repositories;
 using Microsoft.AspNetCore.DataProtection.XmlEncryption;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
@@ -13,8 +13,9 @@ namespace Ignixa.Federation.Api.Continuations;
 /// <summary>
 /// The continuation key ring (design §7.4.1). In <see cref="ContinuationKeyRingMode.Shared"/> mode Data Protection's own
 /// key generation is off and this service creates every key, first or successor, only while it holds the OS lock on
-/// <see cref="LockFileName"/> in the ring directory, so replicas starting together can't each create a key and then refuse
-/// each other's links for up to a day. Readiness reads the result of the last cycle and never touches the ring.
+/// <see cref="LockFileName"/> in a provisioned ring directory, so replicas starting together can't each create a key and
+/// then refuse each other's links for up to a day. Readiness reads the last cycle's result, and the time the loaded key
+/// stays usable, without touching the ring.
 /// </summary>
 internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCheck
 {
@@ -26,19 +27,31 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <summary>The application discriminator; instances that share a key ring and this name redeem each other's tokens.</summary>
     public const string ApplicationName = "Ignixa.Federation";
 
+    /// <summary>Consecutive cycles a successor may wait for the lock before readiness reports it; one is ordinary contention.</summary>
+    public const int SuccessorLockMissesReported = 3;
+
     // Data Protection's internal constants: a replica refreshes its cached ring at least daily, and a successor must reach
     // every replica 2 days before it activates. Its resolver accepts a key activating up to 5 minutes in the future.
     private static readonly TimeSpan SuccessorLead = TimeSpan.FromDays(1) + TimeSpan.FromDays(2);
     private static readonly TimeSpan MaxClockSkew = TimeSpan.FromMinutes(5);
+
+    /// <summary>How long startup waits for the permission check before leaving it to the cycle.</summary>
+    private static readonly TimeSpan StartupCheckLimit = TimeSpan.FromSeconds(10);
+
     private const string ProbePurpose = "Ignixa.Federation.KeyRing.Probe";
+    private const string ExposedKeyMessage =
+        "A plaintext continuation key is readable by other users; restrict the ring directory and its key files to the gateway's user.";
 
     private readonly ContinuationKeyRingSettings _settings;
     private readonly IServiceProvider _services;
-    private readonly ILogger<ContinuationKeyRing> _logger;
     private readonly ContinuationKeyRingTiming _timing;
-    private StrongBox<HealthCheckResult> _result;
+    private readonly ILogger<ContinuationKeyRing> _logger;
+    private Snapshot _snapshot = new(HealthCheckResult.Unhealthy("The continuation key ring hasn't been checked yet."), null);
+
+    // Owned by the cycle, which runs one pass at a time.
     private string? _seenKeys;
-    private DateTimeOffset? _knownDefaultExpires;
+    private DateTimeOffset? _usableUntil;
+    private int _successorLockMisses;
 
     private ContinuationKeyRing(
         ContinuationKeyRingSettings settings, IServiceProvider services, ContinuationKeyRingTiming timing, ILogger<ContinuationKeyRing> logger)
@@ -47,14 +60,20 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         _services = services;
         _timing = timing;
         _logger = logger;
-        _result = new(HealthCheckResult.Unhealthy("The continuation key ring hasn't been checked yet."));
     }
+
+    private ProviderRegistration? Registration { get; init; }
 
     /// <summary>Registers Data Protection and the ring chosen by <c>Federation:KeyRing</c>.</summary>
     /// <exception cref="InvalidOperationException">The settings are invalid or a certificate is unusable.</exception>
     public static void Add(IServiceCollection services, IConfiguration configuration)
     {
         ContinuationKeyRingSettings settings = ContinuationKeyRingSettings.Read(configuration);
+
+        // AddDataProtection keeps a provider registered before it, so one registered earlier is only visible now. The
+        // framework's own registration (authentication adds it too) is a factory from Data Protection itself.
+        bool providerBefore = services.Any(d => d.ServiceType == typeof(IDataProtectionProvider)
+            && d.ImplementationFactory?.Method.DeclaringType?.Assembly != typeof(KeyManagementOptions).Assembly);
         IDataProtectionBuilder dataProtection = services.AddDataProtection().SetApplicationName(ApplicationName);
         if (settings.Mode == ContinuationKeyRingMode.Ephemeral)
         {
@@ -62,12 +81,18 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
         else if (settings.Mode == ContinuationKeyRingMode.Shared)
         {
-            services.AddSingleton(sp => new SharedRing(new FileSystemXmlRepository(settings.Directory!, sp.GetRequiredService<ILoggerFactory>())));
-            services.AddOptions<KeyManagementOptions>().Configure<SharedRing, ILoggerFactory>((options, ring, loggers) =>
+            services.AddSingleton(sp =>
+            {
+                ILoggerFactory loggers = sp.GetRequiredService<ILoggerFactory>();
+                return new SharedRing(
+                    new ContinuationKeyRingRepository(settings.Directory!, loggers),
+                    settings.Certificate is { } certificate ? new CertificateXmlEncryptor(certificate, loggers) : null);
+            });
+            services.AddOptions<KeyManagementOptions>().Configure<SharedRing>((options, ring) =>
             {
                 ring.Replaced |= options.XmlRepository is not null || options.XmlEncryptor is not null;
                 options.XmlRepository = ring.Repository;
-                options.XmlEncryptor = settings.Certificate is { } certificate ? new CertificateXmlEncryptor(certificate, loggers) : null;
+                options.XmlEncryptor = ring.Encryptor;
                 options.AutoGenerateKeys = false;
             });
             if (settings.Certificate is not null)
@@ -85,31 +110,40 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             services.AddSingleton<IKeyManager>(sp => sp.GetRequiredService<RefreshableKeyManager>());
         }
 
-        // The provider registration this host expects; a later one means the host supplied its own.
+        // The provider registration this host expects; an earlier or later one means the host supplied its own.
         ServiceDescriptor expected = services.Last(d => d.ServiceType == typeof(IDataProtectionProvider));
         services.AddSingleton(ContinuationKeyRingTiming.Default);
         services.AddSingleton(sp => new ContinuationKeyRing(
             settings, sp, sp.GetRequiredService<ContinuationKeyRingTiming>(), sp.GetRequiredService<ILogger<ContinuationKeyRing>>())
         {
-            Registration = new ProviderRegistration(services, expected),
+            Registration = new ProviderRegistration(services, expected, providerBefore),
         });
         services.AddHostedService(sp => sp.GetRequiredService<ContinuationKeyRing>());
         services.AddHealthChecks().AddCheck<ContinuationKeyRing>(HealthCheckName, tags: ["ready"]);
     }
 
-    private ProviderRegistration? Registration { get; init; }
-
     /// <inheritdoc />
-    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default) =>
-        Task.FromResult(Volatile.Read(ref _result).Value);
-
-    /// <inheritdoc />
-    public override Task StartAsync(CancellationToken cancellationToken)
+    /// <remarks>
+    /// No I/O: a cycle stuck on the share leaves the replica ready only while the key it last loaded stays usable.
+    /// </remarks>
+    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
-        IXmlRepository? repository = _services.GetRequiredService<IOptions<KeyManagementOptions>>().Value.XmlRepository;
+        Snapshot snapshot = Volatile.Read(ref _snapshot);
+        return Task.FromResult(
+            snapshot.Result.Status != HealthStatus.Unhealthy && snapshot.UsableUntil <= DateTimeOffset.UtcNow
+                ? HealthCheckResult.Unhealthy("The loaded continuation key has expired and the ring hasn't been read since.")
+                : snapshot.Result);
+    }
+
+    /// <inheritdoc />
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        KeyManagementOptions options = _services.GetRequiredService<IOptions<KeyManagementOptions>>().Value;
         bool hostSupplied = Registration!.HostSuppliedProvider || (_settings.Mode == ContinuationKeyRingMode.Shared
-            ? _services.GetRequiredService<SharedRing>() is var ring && (ring.Replaced || !ReferenceEquals(repository, ring.Repository))
-            : repository is not null);
+            ? _services.GetRequiredService<SharedRing>() is var ring
+                && (ring.Replaced || !ReferenceEquals(options.XmlRepository, ring.Repository)
+                    || !ReferenceEquals(options.XmlEncryptor, ring.Encryptor) || options.AutoGenerateKeys)
+            : options.XmlRepository is not null);
         switch (_settings.Mode)
         {
             case ContinuationKeyRingMode.Unset when hostSupplied:
@@ -129,7 +163,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 Publish(HealthCheckResult.Healthy("Ephemeral continuation keys, acknowledged: links die with this process."));
                 break;
             default:
-                CheckStoredKeyPermissions();
+                await RefuseExposedKeysAtStartupAsync(cancellationToken).ConfigureAwait(false);
                 if (_settings.AllowUnencryptedKeys)
                 {
                     LogUnencrypted(_logger);
@@ -143,7 +177,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 break;
         }
 
-        return base.StartAsync(cancellationToken);
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -160,16 +194,21 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             HealthCheckResult result;
             try
             {
-                result = Cycle();
+                // Off the host's start path, and abandoned at shutdown: a share call can hang, and neither may wait on it.
+                result = await Task.Run(Cycle, CancellationToken.None).WaitAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
                 // Any failure, including a malformed element another writer left in the ring, must leave the host running
                 // and retrying. The exception can name the share or describe key material; its type is enough.
                 LogCycleFailed(_logger, ex.GetType().Name);
-                // Data Protection still holds the ring it last loaded; while that ring's default key is valid this replica
-                // keeps serving, so a share outage must not take every replica out of readiness at once.
-                result = _knownDefaultExpires > DateTimeOffset.UtcNow
+                // Data Protection still holds the ring it last loaded; while that ring's key is valid this replica keeps
+                // serving, so a share outage must not take every replica out of readiness at once.
+                result = _usableUntil > DateTimeOffset.UtcNow
                     ? HealthCheckResult.Degraded("The continuation key ring can't be read; serving with the keys already loaded.")
                     : HealthCheckResult.Unhealthy("The continuation key ring can't be read or used.");
             }
@@ -181,52 +220,78 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     private static DateTime CertificateWarningAt => DateTime.UtcNow + ContinuationKeyRingSettings.CertificateWarningLead;
 
-    private void Publish(HealthCheckResult result) => Volatile.Write(ref _result, new StrongBox<HealthCheckResult>(result));
+    private string LockPath => System.IO.Path.Combine(_settings.Directory!.FullName, LockFileName);
+
+    private void Publish(HealthCheckResult result) => Volatile.Write(ref _snapshot, new Snapshot(result, _usableUntil));
 
     /// <summary>One pass: create a needed key under the lock, load the ring, and report.</summary>
     private HealthCheckResult Cycle()
     {
+        ContinuationKeyRingRepository repository = _services.GetRequiredService<SharedRing>().Repository;
+        if (!repository.IsProvisioned)
+        {
+            // An unmounted share leaves its mountpoint behind; nothing is written there. While the loaded key is valid the
+            // replica serves on, as in any outage.
+            return _usableUntil > DateTimeOffset.UtcNow
+                ? HealthCheckResult.Degraded($"{ContinuationKeyRingRepository.NotProvisioned} Serving with the keys already loaded.")
+                : HealthCheckResult.Unhealthy(ContinuationKeyRingRepository.NotProvisioned);
+        }
+
+        // A filesystem error here is a failed cycle like any other. A key positively found exposed keeps the replica out
+        // of readiness until the files are fixed.
+        if (FindExposedKey() is { } exposed)
+        {
+            LogExposedKey(_logger, exposed);
+            return HealthCheckResult.Unhealthy(ExposedKeyMessage);
+        }
+
         IKeyManager keys = _services.GetRequiredService<IKeyManager>();
         IDefaultKeyResolver resolver = _services.GetRequiredService<IDefaultKeyResolver>();
         bool writable = CanWrite();
 
         Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
+        Observe(all);
+        bool successorWaiting = false;
         if (need != Need.Nothing && clock is null && writable)
         {
             switch (TryCreateUnderLock(keys, resolver))
             {
                 case Created.Busy when need == Need.First:
+                    _usableUntil = null;
                     return HealthCheckResult.Unhealthy("Waiting for another replica to create the first continuation key.");
+                case Created.Busy:
+                    successorWaiting = true;
+                    break;
                 case Created.Unwritable:
                     writable = false;
                     break;
             }
 
             need = Assess(keys, resolver, out current, out clock, out all);
+            Observe(all);
         }
 
+        _successorLockMisses = successorWaiting && need == Need.Successor ? _successorLockMisses + 1 : 0;
         if (need == Need.First)
         {
+            _usableUntil = null;
             return HealthCheckResult.Unhealthy(clock
                 ?? (writable ? "The continuation key ring has no usable key." : "The continuation key ring has no usable key and can't be written."));
         }
 
-        // Data Protection may have cached a ring before this key existed (at startup, or for an early request). Expire it
-        // whenever the keys change, so this replica reads every key its peers protect with.
-        string seen = string.Join(',', all.Select(k => k.KeyId).Order());
-        if (!string.Equals(seen, _seenKeys, StringComparison.Ordinal))
-        {
-            _services.GetRequiredService<RefreshableKeyManager>().ExpireCachedRing();
-            _seenKeys = seen;
-        }
-
         IDataProtector probe = _services.GetRequiredService<IDataProtectionProvider>().CreateProtector(ProbePurpose);
         _ = probe.Unprotect(probe.Protect([1]));
-        _knownDefaultExpires = current!.ExpirationDate;
+        _usableUntil = UsableUntil(current!, all, resolver);
 
         if (!writable)
         {
             return HealthCheckResult.Degraded("The continuation key ring is read-only: the next key can't be written.");
+        }
+
+        if (_successorLockMisses >= SuccessorLockMissesReported)
+        {
+            return HealthCheckResult.Degraded(
+                $"The next continuation key is due but the ring lock has been unavailable for {_successorLockMisses} checks; the current key expires at {current!.ExpirationDate:O}.");
         }
 
         if (_settings.DecryptionCertificates.Any(c => c.NotAfter.ToUniversalTime() < CertificateWarningAt))
@@ -236,6 +301,27 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         return HealthCheckResult.Healthy();
     }
+
+    /// <summary>
+    /// Data Protection may have cached a ring before a key existed (at startup, or for an early request) or before a peer
+    /// revoked one. Expire that cache whenever the keys or their revocation change, so within one cycle this replica reads
+    /// every key its peers protect with and refuses every key they revoked.
+    /// </summary>
+    private void Observe(IReadOnlyCollection<IKey> all)
+    {
+        string seen = string.Join(',', all.Select(k => $"{k.KeyId:N}:{(k.IsRevoked ? 'r' : 'a')}").Order(StringComparer.Ordinal));
+        if (!string.Equals(seen, _seenKeys, StringComparison.Ordinal))
+        {
+            _services.GetRequiredService<RefreshableKeyManager>().ExpireCachedRing();
+            _seenKeys = seen;
+        }
+    }
+
+    /// <summary>When the loaded keys stop covering protection: the default key's expiry, or its loaded successor's.</summary>
+    private static DateTimeOffset UsableUntil(IKey current, IReadOnlyCollection<IKey> all, IDefaultKeyResolver resolver) =>
+        resolver.ResolveDefaultKeyPolicy(current.ExpirationDate, all).DefaultKey is { } next && next.ExpirationDate > current.ExpirationDate
+            ? next.ExpirationDate
+            : current.ExpirationDate;
 
     /// <summary>Decides whether the ring needs its first usable key or a successor, as Data Protection would.</summary>
     private static Need Assess(IKeyManager keys, IDefaultKeyResolver resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all)
@@ -271,7 +357,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             return refused;
         }
 
-        // Another replica may have created the key between the first look and the lock.
+        // The share may have been unmounted, and another replica may have created the key, since the first look.
+        if (!_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
+        {
+            return Created.Done;
+        }
+
         Need need = Assess(keys, resolver, out IKey? current, out string? clock, out _);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         TimeSpan lifetime = _services.GetRequiredService<IOptions<KeyManagementOptions>>().Value.NewKeyLifetime;
@@ -295,8 +386,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         try
         {
             // FileShare.None is a share mode on Windows and flock on Linux; either ends with the holder's process.
-            return new FileStream(
-                System.IO.Path.Combine(_settings.Directory!.FullName, LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return ContinuationKeyRingRepository.CreateOwnerOnly(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
         catch (UnauthorizedAccessException)
         {
@@ -310,51 +400,117 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         return null;
     }
 
+    /// <summary>Whether this replica can write a key: a probe file can be created and the lock file opened for writing.</summary>
     private bool CanWrite()
     {
         try
         {
-            Directory.CreateDirectory(_settings.Directory!.FullName);
-            using var probe = new FileStream(
-                System.IO.Path.Combine(_settings.Directory.FullName, $"probe-{Guid.NewGuid():N}.tmp"),
-                FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
-            return true;
+            using (new FileStream(
+                System.IO.Path.Combine(_settings.Directory!.FullName, $"probe-{Guid.NewGuid():N}.tmp"),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return false;
         }
+
+        try
+        {
+            using FileStream lockFile = ContinuationKeyRingRepository.CreateOwnerOnly(
+                LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            // Held by a peer creating a key: writable, and only briefly busy.
+        }
+
+        return true;
     }
 
-    /// <summary>Refuses an unencrypted ring others can read, and warns when it is merely exposed (Linux).</summary>
-    private void CheckStoredKeyPermissions()
+    /// <summary>Refuses startup when a plaintext key is positively exposed; a filesystem error or a hang leaves it to the cycle.</summary>
+    private async Task RefuseExposedKeysAtStartupAsync(CancellationToken cancellationToken)
     {
-        if (OperatingSystem.IsWindows())
+        string? exposed;
+        try
         {
+            exposed = await Task.Run(FindExposedKey, CancellationToken.None).WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
+        {
+            // The ring may be briefly unreachable; the cycle checks again before the replica is ready.
+            LogCycleFailed(_logger, ex.GetType().Name);
             return;
         }
 
+        if (exposed is not null)
+        {
+            throw new InvalidOperationException($"{ContinuationKeyRingSettings.SectionName}: {ExposedKeyMessage}");
+        }
+    }
+
+    /// <summary>
+    /// Finds a plaintext key file (a <c>key</c> element holding its master key unencrypted, whatever the certificate
+    /// setting) that users other than the owner can reach and read, through every directory above it (Linux).
+    /// Encrypted keys, revocations and unparseable files are not its concern; the cycle handles malformed elements.
+    /// </summary>
+    /// <returns>The exposed file's name, or <see langword="null"/>.</returns>
+    private string? FindExposedKey()
+    {
         DirectoryInfo directory = _settings.Directory!;
-        if (_settings.Certificate is not null || !directory.Exists)
+        if (OperatingSystem.IsWindows() || !_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
         {
-            return;
+            return null;
         }
 
-        bool exposed = (directory.UnixFileMode & UnixFileMode.OtherRead) != 0;
-        foreach (FileInfo key in directory.EnumerateFiles("*.xml"))
+        bool othersReach = true;
+        bool groupReaches = true;
+        for (DirectoryInfo? step = directory; step is not null; step = step.Parent)
         {
-            if ((key.UnixFileMode & UnixFileMode.OtherRead) != 0)
+            othersReach &= (step.UnixFileMode & UnixFileMode.OtherExecute) != 0;
+            groupReaches &= (step.UnixFileMode & (UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+        }
+
+        bool groupExposed = false;
+        foreach (FileInfo file in directory.EnumerateFiles("*.xml"))
+        {
+            if (!IsPlaintextKey(file))
             {
-                throw new InvalidOperationException(
-                    $"{ContinuationKeyRingSettings.SectionName}: an unencrypted key file is readable by other users; restrict the ring to the gateway's user.");
+                continue;
             }
 
-            exposed |= (key.UnixFileMode & UnixFileMode.GroupRead) != 0;
+            if (othersReach && (file.UnixFileMode & UnixFileMode.OtherRead) != 0)
+            {
+                return file.Name;
+            }
+
+            groupExposed |= groupReaches && (file.UnixFileMode & UnixFileMode.GroupRead) != 0;
         }
 
-        if (exposed)
+        if (groupExposed)
         {
-            LogExposed(_logger);
+            LogExposedToGroup(_logger);
+        }
+
+        return null;
+    }
+
+    private static bool IsPlaintextKey(FileInfo file)
+    {
+        try
+        {
+            using FileStream stream = file.OpenRead();
+            XElement root = XElement.Load(stream);
+            return root.Name.LocalName == "key" && root.Descendants().Any(e => e.Name.LocalName == "masterKey");
+        }
+        catch (XmlException)
+        {
+            return false;
         }
     }
 
@@ -367,8 +523,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     [LoggerMessage(Level = LogLevel.Warning, Message = "Continuation keys are stored unencrypted (Federation:KeyRing:AllowUnencryptedKeys = true). Anyone who can read the ring can forge next links.")]
     private static partial void LogUnencrypted(ILogger logger);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "The unencrypted continuation key ring directory or its key files are readable by the group or other users.")]
-    private static partial void LogExposed(ILogger logger);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "A plaintext continuation key file is readable by the group.")]
+    private static partial void LogExposedToGroup(ILogger logger);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Plaintext continuation key file {File} is readable by other users; this replica stays out of readiness.")]
+    private static partial void LogExposedKey(ILogger logger, string file);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Key ring certificate {Thumbprint} has expired or expires soon ({NotAfter:O}); it still decrypts, so the host starts.")]
     private static partial void LogCertificateExpiring(ILogger logger, string thumbprint, DateTime notAfter);
@@ -393,83 +552,23 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         Unwritable,
     }
 
-    /// <summary>Data Protection's key manager, with a cache expiration the cycle can trigger.</summary>
-    private sealed class RefreshableKeyManager(IKeyManager inner) : IKeyManager, IDisposable
+    /// <summary>The last cycle's result, and when the key it loaded stops being usable.</summary>
+    private sealed record Snapshot(HealthCheckResult Result, DateTimeOffset? UsableUntil);
+
+    /// <summary>The shared ring's repository and encryptor, and whether something else had already configured key storage.</summary>
+    private sealed class SharedRing(ContinuationKeyRingRepository repository, IXmlEncryptor? encryptor)
     {
-        private readonly Lock _gate = new();
-        private CancellationTokenSource _expire = new();
-        private CancellationToken _followed;
-        private CancellationTokenRegistration _following;
-        private bool _disposed;
+        public ContinuationKeyRingRepository Repository { get; } = repository;
 
-        /// <summary>Makes Data Protection read the ring again on its next use.</summary>
-        public void ExpireCachedRing()
-        {
-            CancellationTokenSource expired;
-            lock (_gate)
-            {
-                // A callback that was already waiting when the host disposed this has nothing left to expire.
-                if (_disposed)
-                {
-                    return;
-                }
-
-                expired = _expire;
-                _expire = new CancellationTokenSource();
-            }
-
-            expired.Cancel();
-            expired.Dispose();
-        }
-
-        public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate) => inner.CreateNewKey(activationDate, expirationDate);
-
-        public IReadOnlyCollection<IKey> GetAllKeys() => inner.GetAllKeys();
-
-        public CancellationToken GetCacheExpirationToken()
-        {
-            // The framework's own expiration (a key created or revoked through this process) expires the ring too.
-            CancellationToken framework = inner.GetCacheExpirationToken();
-            lock (_gate)
-            {
-                if (framework != _followed)
-                {
-                    // Unregister doesn't wait for a running callback, which takes this lock; Dispose would deadlock.
-                    _following.Unregister();
-                    _followed = framework;
-                    _following = framework.Register(static state => ((RefreshableKeyManager)state!).ExpireCachedRing(), this);
-                }
-
-                return _expire.Token;
-            }
-        }
-
-        public void RevokeKey(Guid keyId, string? reason = null) => inner.RevokeKey(keyId, reason);
-
-        public void RevokeAllKeys(DateTimeOffset revocationDate, string? reason = null) => inner.RevokeAllKeys(revocationDate, reason);
-
-        public void Dispose()
-        {
-            lock (_gate)
-            {
-                _disposed = true;
-                _following.Unregister();
-                _expire.Dispose();
-            }
-        }
-    }
-
-    /// <summary>The shared ring's repository, and whether something else had already configured key storage.</summary>
-    private sealed class SharedRing(IXmlRepository repository)
-    {
-        public IXmlRepository Repository { get; } = repository;
+        public IXmlEncryptor? Encryptor { get; } = encryptor;
 
         public bool Replaced { get; set; }
     }
 
-    /// <summary>What the host registered: a provider registered after ours means the host supplies its own.</summary>
-    private sealed class ProviderRegistration(IServiceCollection services, ServiceDescriptor expected)
+    /// <summary>What the host registered: a provider registered before or after ours means the host supplies its own.</summary>
+    private sealed class ProviderRegistration(IServiceCollection services, ServiceDescriptor expected, bool registeredBefore)
     {
-        public bool HostSuppliedProvider => !ReferenceEquals(services.Last(d => d.ServiceType == typeof(IDataProtectionProvider)), expected);
+        public bool HostSuppliedProvider =>
+            registeredBefore || !ReferenceEquals(services.Last(d => d.ServiceType == typeof(IDataProtectionProvider)), expected);
     }
 }

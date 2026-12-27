@@ -57,29 +57,63 @@ A shared directory, encrypted at rest with a certificate (PKCS #12, RSA, with it
 }
 ```
 
+### Provision the directory once
+
+**Create the directory and the marker `ignixa-keyring.id` on the shared storage, once.**
+- Without the marker a replica never writes there. It stays not ready, and `continuation-keys` names the missing marker and the setting.
+- The marker is what stops a share that isn't mounted, which leaves an empty but writable mountpoint, from silently becoming a private, per-replica ring.
+- The image runs as the .NET images' non-root `app` user (`APP_UID`, 1654 in current images). The directory must belong to it, mode `0700`.
+
+| Platform | One-time step |
+| --- | --- |
+| Docker Compose (named volume `keyring`) | `docker run --rm -v keyring:/keys busybox sh -c 'mkdir -p /keys/continuation && touch /keys/continuation/ignixa-keyring.id && chown -R 1654:1654 /keys/continuation && chmod 0700 /keys/continuation'` |
+| AKS (Azure Files or another RWX volume mounted at `/keys`) | `kubectl exec deploy/ignixa-federation -- sh -c 'mkdir -p /keys/continuation && touch /keys/continuation/ignixa-keyring.id'`, with the volume's mount options giving uid and gid 1654 and directory mode `0700` |
+| Azure Container Apps (Azure Files share mounted at `/keys`) | `az storage directory create --account-name <account> --share-name <share> --name continuation && az storage file upload --account-name <account> --share-name <share> --path continuation/ignixa-keyring.id --source ./ignixa-keyring.id` (any file content) |
+
+If the marker disappears later, for example because the share was unmounted, replicas keep serving with the keys they loaded (Degraded) and never write a key until it's back.
+
+### What the gateway enforces
+
 - **Certificate:**
   - Startup refuses a certificate it can't load, that has no usable RSA private key, or that fails an encrypt-and-decrypt round trip.
   - A certificate that has expired or expires within 30 days only warns and reports Degraded: it still decrypts, and a restart must not fail.
-  - After changing certificates, list the old ones under `PreviousCertificates` (each with `Path` and the optional `PasswordEnvironmentVariable`) until no key encrypted to them is still needed.
-- **Unencrypted keys:** `"AllowUnencryptedKeys": true` replaces the certificate, and every start logs a warning. On Linux, startup refuses an unencrypted key file readable by other users and warns when the directory is readable by others or key files by the group.
-- **Directory ownership:** the image runs as the .NET images' non-root `app` user (`APP_UID`, 1654 in current images). Give that user ownership of the directory and mode `0700`.
+- **Rotating the certificate takes two phases.** A replica can't read a key written with a certificate it doesn't have:
+  1. Add the new certificate to `PreviousCertificates` (each with `Path` and the optional `PasswordEnvironmentVariable`) on **every** replica, and roll that out.
+  2. Make the new certificate `Certificate` and move the old one to `PreviousCertificates`. Keep it there until no key encrypted to it is still needed.
+  - Doing step 2 first breaks every replica not yet updated as soon as a key written with the new certificate becomes the default. That replica turns not ready and answers 400 to links protected with that key.
+- **Unencrypted keys:** `"AllowUnencryptedKeys": true` replaces the certificate, and every start logs a warning.
+- **File permissions (Linux):**
+  - The gateway writes every key and the lock file owner-only (`0600`) whatever the umask.
+  - It refuses to start while a plaintext key file, whatever the current certificate setting, is readable by users who can also search every directory above it. It warns when the group can read one.
+  - If the check can't complete at startup, the replica stays not ready until the cycle completes it.
 - **Locking:**
   - Data Protection's own key generation is off. A replica creates the first key, and each successor 3 days before the current key expires, only while it holds the OS lock on `ignixa-keyring.lock` in the directory. Windows enforces that lock as a share mode, and .NET on Linux as `flock`.
   - A killed holder releases the lock with its process.
-  - The storage must enforce the lock across hosts. Local disk, SMB from Windows hosts and NFS v4 do. For an SMB share mounted on Linux, check that your kernel's client sends `flock` to the server rather than keeping it local. NFS mounted with `nolock` or `local_lock=all` doesn't enforce it. The gateway can't detect such a mount, and replicas on it can each create a first key and refuse each other's links for up to a day. [Ring][ring].
+  - A successor that can't take the lock for 3 checks in a row reports Degraded, with the current key's expiry. One miss is a peer creating it.
+  - The storage must enforce the lock across hosts. **Tested:** local disk. **Not tested:** SMB/Azure Files and NFS v4, which are expected to enforce it. For an SMB share mounted on Linux, check that your kernel's client sends `flock` to the server rather than keeping it local.
+  - NFS mounted with `nolock` or `local_lock=all` doesn't enforce it. The gateway can't detect such a mount, and replicas on it can each create a first key and refuse each other's links for up to a day. [Ring][ring].
 - **Starting together:**
   - Replicas can start in any order. A replica without a usable key stays not ready and retries every 2 seconds, and creates no key outside the lock.
   - A ring left with only expired, revoked or undecryptable keys, for example after restoring an old backup, gets one new key the same way.
   - A ring whose only candidate key was created more than 5 minutes after a replica's clock makes that replica Unhealthy, with the clock named. Fix time synchronisation; the replica won't create a competing key. A pending successor doesn't count, so revoking the current key gets a new one at once.
-  - If the share becomes unreadable, or holds a malformed file, replicas keep running and retry. They stay ready (Degraded) while the key they already loaded is valid.
-- **Health cost:** a background cycle reads the directory every 60 seconds (every 2 while not ready) and readiness reports its cached result; probes never touch the share.
+- **Outages and readiness:**
+  - Each check reads the directory every 60 seconds, or every 2 while not ready. Readiness reports the cached result plus the time the loaded key stays usable, and probes never touch the share.
+  - If the share becomes unreadable, holds a malformed file, or a call to it hangs, replicas keep running and retrying. They stay ready (Degraded) while the key they already loaded is valid, and become not ready the moment it expires.
+  - Shutdown never waits for a hung share call.
+- **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds.
 - **Rotation and backup:**
   - Keys are never deleted.
-  - Back up the directory together with every certificate's private key, and restrict who can read both: anyone who holds them can forge continuation links for this deployment.
+  - Back up the directory, including its marker, together with every certificate's private key. Restrict who can read both: anyone who holds them can forge continuation links for this deployment.
 - **Compromise:**
-  1. Replace the directory with an empty one, and the certificate with a new one.
+  1. Replace the directory with a new, provisioned one, and the certificate with a new one.
   2. Restart every replica.
   3. Expect every outstanding next link to get 400, and clients to restart their searches.
+  - Without the restart, a replica that hasn't run its next check yet (up to 60 seconds) can refuse links protected with the replacement key.
+- **Known limits:**
+  - Expiring Data Protection's cache and a local protect-and-unprotect round trip don't prove which key the framework actually loaded.
+  - Locking on live SMB and NFS shares hasn't been tested.
+  - A follow-up issue tracks both.
+
 ## Size and expiration
 
 | `Federation:Tokens` setting | Default | Operational meaning |

@@ -1,0 +1,362 @@
+using System.Diagnostics;
+using System.Net;
+using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
+using Ignixa.Federation.Api.Continuations;
+using Ignixa.Federation.Tests.Integration.Search;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.KeyManagement.Internal;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.Integration.Continuations;
+
+/// <summary>Hosts and fixtures for the shared continuation key ring tests (design §7.4.1).</summary>
+internal static class KeyRingRig
+{
+    public const string PagedQuery = "/Patient?name=Orchid&_count=1";
+
+    /// <summary>A cycle fast enough for a test to watch several passes.</summary>
+    public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100));
+
+    public static SearchHost Replica(
+        RingDirectory ring,
+        CertificateFile? certificate = null,
+        bool waitForReadiness = true,
+        ContinuationKeyRingTiming? timing = null,
+        CertificateFile[]? previous = null,
+        Action<IServiceCollection>? configureServices = null) =>
+        SearchHost.Start(setup =>
+        {
+            setup.WaitForReadiness = waitForReadiness;
+            Shared(setup, ring, certificate, previous);
+            setup.ConfigureServices = services =>
+            {
+                if (timing is not null)
+                {
+                    services.AddSingleton(timing);
+                }
+
+                configureServices?.Invoke(services);
+            };
+        });
+
+    public static void Shared(SearchHostSetup setup, RingDirectory ring, CertificateFile? certificate = null, CertificateFile[]? previous = null)
+    {
+        string section = ContinuationKeyRingSettings.SectionName;
+        setup.UseConfiguredKeyRing = setup.Protection is null;
+        setup.Settings[$"{section}:Path"] = ring.Path;
+        if (certificate is null)
+        {
+            setup.Settings[$"{section}:AllowUnencryptedKeys"] = "true";
+            return;
+        }
+
+        setup.Settings[$"{section}:Certificate:Path"] = certificate.Path;
+        setup.Settings[$"{section}:Certificate:PasswordEnvironmentVariable"] = certificate.PasswordVariable;
+        for (int i = 0; i < (previous?.Length ?? 0); i++)
+        {
+            setup.Settings[$"{section}:PreviousCertificates:{i}:Path"] = previous![i].Path;
+            setup.Settings[$"{section}:PreviousCertificates:{i}:PasswordEnvironmentVariable"] = previous[i].PasswordVariable;
+        }
+    }
+
+    /// <summary>
+    /// Data Protection refreshes its cached ring on an unknown key only for two minutes after start; close that window,
+    /// which has no public setting, so an unshared key fails here as it would after two minutes.
+    /// </summary>
+    public static void CloseRefreshWindow(SearchHost replica)
+    {
+        object provider = replica.Services.GetRequiredService<IKeyRingProvider>();
+        provider.GetType().GetProperty("AutoRefreshWindowEnd", BindingFlags.Instance | BindingFlags.NonPublic)
+            .ShouldNotBeNull().SetValue(provider, DateTime.MinValue);
+    }
+
+    public static async Task ShouldRedeemEachOthersLinksAsync(SearchHost[] replicas)
+    {
+        Array.ForEach(replicas, CloseRefreshWindow);
+        for (int i = 0; i < replicas.Length; i++)
+        {
+            SearchHost issuer = replicas[i];
+            SearchHost redeemer = replicas[(i + 1) % replicas.Length];
+            SearchResult next = await redeemer.FollowAsync(await FirstNextAsync(issuer));
+            next.StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+    }
+
+    public static async Task<string> FirstNextAsync(SearchHost host)
+    {
+        SearchResult first = await host.GetAsync(PagedQuery);
+        first.StatusCode.ShouldBe(HttpStatusCode.OK);
+        return first.Link("next").ShouldNotBeNull();
+    }
+
+    public static async Task<HealthCheckResult> KeyRingHealthAsync(SearchHost host)
+    {
+        HealthReport report = await host.Services.GetRequiredService<HealthCheckService>()
+            .CheckHealthAsync(r => r.Name == ContinuationKeyRing.HealthCheckName, TestContext.Current.CancellationToken);
+        HealthReportEntry entry = report.Entries[ContinuationKeyRing.HealthCheckName];
+        return new HealthCheckResult(entry.Status, entry.Description);
+    }
+
+    /// <summary>Waits until the first cycle has reported, which readiness alone doesn't show for a Degraded ring.</summary>
+    public static Task<HealthCheckResult> WaitForCheckedHealthAsync(SearchHost host) =>
+        WaitForHealthAsync(host, h => h.Status != HealthStatus.Unhealthy);
+
+    public static async Task<HealthCheckResult> WaitForHealthAsync(SearchHost host, Func<HealthCheckResult, bool> until, int seconds = 30)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(seconds));
+        HealthCheckResult health;
+        while (!until(health = await KeyRingHealthAsync(host)))
+        {
+            await Task.Delay(50, guard.Token);
+        }
+
+        return health;
+    }
+
+    /// <summary>Replaces the host's key manager with one whose reads can be held, standing in for a hung share call.</summary>
+    public static Action<IServiceCollection> GateKeyReads(ManualResetEventSlim open) => services =>
+    {
+        ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
+        services.AddSingleton<IKeyManager>(sp => new GatedKeyManager((IKeyManager)ring.ImplementationFactory!(sp), open));
+    };
+
+    private sealed class GatedKeyManager(IKeyManager inner, ManualResetEventSlim open) : IKeyManager
+    {
+        public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate) => inner.CreateNewKey(activationDate, expirationDate);
+
+        public IReadOnlyCollection<IKey> GetAllKeys()
+        {
+            open.Wait();
+            return inner.GetAllKeys();
+        }
+
+        public CancellationToken GetCacheExpirationToken() => inner.GetCacheExpirationToken();
+
+        public void RevokeAllKeys(DateTimeOffset revocationDate, string? reason = null) => inner.RevokeAllKeys(revocationDate, reason);
+
+        public void RevokeKey(Guid keyId, string? reason = null) => inner.RevokeKey(keyId, reason);
+    }
+}
+
+/// <summary>A temporary ring directory, provisioned with the operator's marker unless asked not to be.</summary>
+internal sealed class RingDirectory : IDisposable
+{
+    private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("ignixa-shared-ring-");
+    // FileSystemRights values (Windows only): ListDirectory, CreateFiles (also WriteData), CreateDirectories (also AppendData).
+    private const int ListDirectory = 1;
+    private const int CreateFiles = 2;
+    private const int CreateDirectories = 4;
+
+    private FileSystemAccessRule? _deny;
+
+    public RingDirectory(bool provisioned = true)
+    {
+        if (provisioned)
+        {
+            File.WriteAllText(MarkerPath, "test ring");
+        }
+    }
+
+    public string Path => _directory.FullName;
+
+    public string MarkerPath => System.IO.Path.Combine(Path, ContinuationKeyRingRepository.MarkerFileName);
+
+    public string LockPath => System.IO.Path.Combine(Path, ContinuationKeyRing.LockFileName);
+
+    public string[] KeyFiles => Directory.GetFiles(Path, "key-*.xml");
+
+    /// <summary>A separate Data Protection instance over the ring, standing in for another replica or an old backup.</summary>
+    public ServiceProvider Writer(X509Certificate2? certificate = null)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        IDataProtectionBuilder builder = services.AddDataProtection()
+            .SetApplicationName(ContinuationKeyRing.ApplicationName)
+            .PersistKeysToFileSystem(_directory)
+            .DisableAutomaticKeyGeneration();
+        if (certificate is not null)
+        {
+            builder.ProtectKeysWithCertificate(certificate);
+        }
+
+        return services.BuildServiceProvider();
+    }
+
+    public IKey CreateKey(DateTimeOffset activation, DateTimeOffset expiration, X509Certificate2? certificate = null)
+    {
+        using ServiceProvider writer = Writer(certificate);
+        return writer.GetRequiredService<IKeyManager>().CreateNewKey(activation, expiration);
+    }
+
+    /// <summary>
+    /// Writes the key a replica whose clock runs <paramref name="ahead"/> would create on an empty ring: created and
+    /// activated at that replica's time.
+    /// </summary>
+    public void CreateKeyFromAClockAhead(TimeSpan ahead)
+    {
+        DateTimeOffset then = DateTimeOffset.UtcNow + ahead;
+        Guid id = CreateKey(then, then + TimeSpan.FromDays(90)).KeyId;
+        string file = System.IO.Path.Combine(Path, $"key-{id:D}.xml");
+        var key = System.Xml.Linq.XDocument.Load(file);
+        key.Root!.Element("creationDate")!.Value = System.Xml.XmlConvert.ToString(then);
+        key.Save(file);
+    }
+
+    /// <summary>Takes the ring lock in this process, as a peer creating a key would.</summary>
+    public FileStream HoldLock() => new(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+    public void MakeUnreadable() => Deny(ListDirectory | CreateFiles, UnixFileMode.None);
+
+    public void MakeReadOnly() =>
+        Deny(CreateFiles | CreateDirectories,
+            UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+    /// <summary>Makes the directory searchable but not listable, as a share whose listing is denied.</summary>
+    public void DenyListing() => Deny(ListDirectory, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+    public void Restore()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (_deny is not null)
+            {
+                DirectorySecurity security = _directory.GetAccessControl();
+                security.RemoveAccessRule(_deny);
+                _directory.SetAccessControl(security);
+                _deny = null;
+            }
+        }
+        else
+        {
+            File.SetUnixFileMode(Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    public void Dispose()
+    {
+        Restore();
+        foreach (string file in Directory.GetFiles(Path))
+        {
+            File.SetAttributes(file, FileAttributes.Normal);
+        }
+
+        _directory.Delete(recursive: true);
+    }
+
+    private void Deny(int windows, UnixFileMode unix)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            _deny = new FileSystemAccessRule(
+                WindowsIdentity.GetCurrent().User!, (FileSystemRights)windows, InheritanceFlags.None, PropagationFlags.None, AccessControlType.Deny);
+            DirectorySecurity security = _directory.GetAccessControl();
+            security.AddAccessRule(_deny);
+            _directory.SetAccessControl(security);
+        }
+        else
+        {
+            Assert.SkipWhen(Environment.UserName == "root", "Root ignores directory permissions.");
+            File.SetUnixFileMode(Path, unix);
+        }
+    }
+}
+
+/// <summary>A PKCS #12 file and its password variable, as an operator would supply them.</summary>
+internal sealed class CertificateFile : IDisposable
+{
+    private readonly string _password = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+
+    public CertificateFile(X509Certificate2 certificate)
+    {
+        using (certificate)
+        {
+            PasswordVariable = $"IGNIXA_TEST_KEYRING_{Guid.NewGuid():N}";
+            Environment.SetEnvironmentVariable(PasswordVariable, _password);
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ignixa-ring-{Guid.NewGuid():N}.pfx");
+            File.WriteAllBytes(Path, certificate.Export(X509ContentType.Pfx, _password));
+        }
+    }
+
+    public string Path { get; }
+
+    public string PasswordVariable { get; }
+
+    /// <summary>Loads the certificate with its private key, for a writer standing in for another replica.</summary>
+    public X509Certificate2 Load() => X509CertificateLoader.LoadPkcs12FromFile(Path, _password, X509KeyStorageFlags.EphemeralKeySet);
+
+    public void Dispose()
+    {
+        File.Delete(Path);
+        Environment.SetEnvironmentVariable(PasswordVariable, null);
+    }
+}
+
+internal static class TestCertificate
+{
+    public static X509Certificate2 Create(DateTimeOffset? notAfter = null)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=Ignixa key ring test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), notAfter ?? DateTimeOffset.UtcNow + TimeSpan.FromDays(365));
+    }
+
+    public static X509Certificate2 CreateEcdsa()
+    {
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=Ignixa key ring test", ecdsa, HashAlgorithmName.SHA256);
+        return request.CreateSelfSigned(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(365));
+    }
+
+    public static X509Certificate2 PublicOnly(X509Certificate2 full)
+    {
+        using (full)
+        {
+            return X509CertificateLoader.LoadCertificate(full.RawData);
+        }
+    }
+}
+
+/// <summary>Another process holding the ring lock the way the gateway does, so the test can kill it.</summary>
+internal static class LockHolder
+{
+    public static Process Start(string lockPath)
+    {
+        ProcessStartInfo start = OperatingSystem.IsWindows()
+            ? new ProcessStartInfo("powershell.exe")
+            {
+                ArgumentList =
+                {
+                    "-NoProfile", "-NonInteractive", "-Command",
+                    $"$s = [IO.File]::Open('{lockPath.Replace("'", "''", StringComparison.Ordinal)}', 'OpenOrCreate', 'ReadWrite', 'None'); [Console]::Out.WriteLine('locked'); [Console]::Out.Flush(); Start-Sleep -Seconds 600",
+                },
+            }
+            : new ProcessStartInfo("flock") { ArgumentList = { "-x", lockPath, "-c", "echo locked; sleep 600" } };
+        start.RedirectStandardOutput = true;
+        start.UseShellExecute = false;
+        Process process = Process.Start(start) ?? throw new InvalidOperationException("The lock holder didn't start.");
+        try
+        {
+            Task<string?> line = process.StandardOutput.ReadLineAsync(TestContext.Current.CancellationToken).AsTask();
+            if (!line.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken) || line.Result != "locked")
+            {
+                throw new InvalidOperationException("The lock holder didn't take the lock.");
+            }
+
+            return process;
+        }
+        catch
+        {
+            process.Kill(entireProcessTree: true);
+            process.Dispose();
+            throw;
+        }
+    }
+}

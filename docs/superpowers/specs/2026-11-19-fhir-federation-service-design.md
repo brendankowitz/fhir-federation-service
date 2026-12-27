@@ -194,41 +194,72 @@ Every replica that can redeem a link must hold the key that protected it. Settin
 | **Host-supplied** | No `Federation:KeyRing` settings, and the host configured its own Data Protection key repository or registered its own provider | Healthy. The host owns storage, protection and rotation. |
 | **Unconfigured** | None of the above | Degraded, with a startup warning. Data Protection's defaults apply: each replica keeps its own ring, so a link issued on one replica fails with 400 on another or after a restart. |
 
-- **Ambiguity:** `Path` or `Mode = Ephemeral` together with a host-supplied repository or provider fails startup, and so do `Path` with `Mode = Ephemeral` or a `Mode` other than `Ephemeral`.
+- **Ambiguity:**
+  - `Path` or `Mode = Ephemeral` together with a host-supplied Data Protection setup fails startup.
+  - A host-supplied setup is any of: a provider registered before or after the gateway's own, a different key repository, a different key encryptor, or key generation turned back on.
+  - `Path` with `Mode = Ephemeral`, or a `Mode` other than `Ephemeral`, also fails startup.
+  - With no `Federation:KeyRing`, any of those means the host owns the ring.
 - **Not detectable:** the gateway can't tell that several replicas all run Ephemeral or Unconfigured; each one sees only itself. The deployment guide says so.
 
 Shared directory:
 
-- **At rest:** `Certificate:Path` (PKCS #12) and the optional `Certificate:PasswordEnvironmentVariable` encrypt keys with the certificate's RSA key. `PreviousCertificates` (each with `Path` and the optional `PasswordEnvironmentVariable`) only decrypt, for keys written before a certificate change. Without a certificate, startup fails unless `AllowUnencryptedKeys = true`, which logs a warning on every start. A certificate together with `AllowUnencryptedKeys` is refused as contradictory.
+- **Provisioning:**
+  - The operator creates the directory (owner-only, `0700`, owned by the gateway's user) and, once, a marker file `ignixa-keyring.id` in it on the shared storage.
+  - Without the marker the gateway never creates the directory, a key or the lock file. This is how a share that isn't mounted, leaving an empty but writable mountpoint, is kept from becoming a private ring.
+  - Without the marker the replica stays Unhealthy and retries, naming the missing marker and the setting, not the path. The lock holder checks for the marker again before creating a key.
+  - If the marker disappears later, the replica treats it as a storage outage (below).
+- **At rest:**
+  - `Certificate:Path` (PKCS #12) and the optional `Certificate:PasswordEnvironmentVariable` encrypt new keys with the certificate's RSA key.
+  - `PreviousCertificates` (each with `Path` and the optional `PasswordEnvironmentVariable`) only decrypt.
+  - Without a certificate, startup fails unless `AllowUnencryptedKeys = true`, which logs a warning on every start. A certificate together with `AllowUnencryptedKeys` is refused as contradictory.
 - **Certificate checks at startup:**
   - A certificate that can't be loaded, has no private key, isn't RSA, or fails an encrypt-and-decrypt round trip refuses startup. The same applies to each previous certificate.
   - One that has expired, or expires within 30 days, starts with a warning and a Degraded check. A restart must not fail while the certificate still decrypts.
-- **Permissions (Linux):** with unencrypted keys, startup fails if any key file is readable by others, and warns if the directory is readable by others or key files by the group. The image runs as a non-root user, which must own the directory.
+- **Certificate rotation is two-phase**, because a key written with the new certificate can't be read by a replica that doesn't have it:
+  1. Add the new certificate to `PreviousCertificates` on **every** replica.
+  2. Then make it `Certificate` and keep the old one in `PreviousCertificates` until no key encrypted to it is still needed.
+  - Making it primary first breaks any replica not yet updated as soon as a key written with it becomes the default. That replica reports Unhealthy and refuses the links protected with that key.
+- **Files and permissions (Linux):**
+  - The gateway writes every key and its lock file owner-only (`0600`), whatever the process umask, and publishes a key under its final name in one step.
+  - Startup refuses a plaintext key that users other than the owner can reach and read: one stored unencrypted, whatever the current certificate setting. "Reach" means every directory above the file lets them search it.
+  - Startup warns when the group can read a plaintext key.
+  - Encrypted keys, revocations and malformed files are not judged here.
+  - If the check can't run (an I/O error, or 10 seconds without an answer), startup carries on. The cycle repeats the check before the replica becomes ready, and reports Unhealthy while a key is exposed.
 - **Key creation is locked:**
   - Data Protection's own key generation is off. Every key, first or successor, is created by the gateway while it holds an OS lock on `ignixa-keyring.lock` in the ring directory: a handle opened with `FileShare.None`, which Windows enforces as a share mode and .NET on Linux as `flock`.
   - The lock ends with its holder's process, so a killed holder never blocks the others.
   - After taking the lock, the gateway reads the ring again and creates a key only if one is still needed.
-  - The storage must enforce that lock across every replica that mounts it: local disks, SMB from Windows and NFS v4 do. A mount without cross-host locking isn't supported, and the gateway can't detect it. Examples are NFS with `nolock` or `local_lock=all`, or a Linux SMB client that keeps `flock` local.
+  - The storage must enforce that lock across every replica that mounts it. A mount without cross-host locking isn't supported, and the gateway can't detect it. Examples are NFS with `nolock` or `local_lock=all`, or a Linux SMB client that keeps `flock` local.
 - **When a key is needed:**
   - **First key:** needed when the ring has no usable default key, as Data Protection's resolver decides at the current time. That covers an empty ring and one holding only expired, revoked or undecryptable keys, for example after restoring an old backup.
   - **Successor:** a ring whose default key expires within 3 days (Data Protection's 24-hour refresh plus its 2-day propagation window) and has no later key also needs one. The successor activates when the current key expires.
-  - **Clock skew:** with no usable default key, a ring that holds an unrevoked key *created* more than 5 minutes (Data Protection's allowed clock skew) after this replica's clock came from a replica whose clock is ahead. This replica creates nothing, reports Unhealthy and names the clock. Data Protection itself accepts smaller skew. A pending successor activates in the future but was created in the past, so it doesn't count: a ring whose current key was revoked gets a new key at once.
+    - A successor that can't take the lock for 3 consecutive cycles reports Degraded, naming the current key's expiry. A single miss is ordinary contention with a peer that is creating it.
+  - **Clock skew:**
+    - With no usable default key, a ring that holds an unrevoked key *created* more than 5 minutes (Data Protection's allowed clock skew) after this replica's clock came from a replica whose clock is ahead. This replica creates nothing, reports Unhealthy and names the clock.
+    - Data Protection itself accepts smaller skew.
+    - A pending successor activates in the future but was created in the past, so it doesn't count: a ring whose current key was revoked gets a new key at once.
 - **Start and readiness:**
-  - Startup never waits for the ring.
+  - Startup never waits for the ring, and shutdown never waits for a cycle: each cycle runs off the start path and is abandoned at shutdown, so a hung share call blocks neither.
   - A background cycle runs at once, then every 60 seconds while the ring has a usable default key, and every 2 seconds while it doesn't.
-  - Data Protection loads and caches its ring at startup, possibly before the first key exists, and keeps a cached ring for up to a day. So whenever the cycle sees the set of keys change, it expires that cache, through the key manager's cache-expiration token.
+  - Data Protection loads and caches its ring at startup, possibly before the first key exists, and keeps a cached ring for up to a day. So whenever the cycle sees a key appear or a revocation change, it expires that cache, through the key manager's cache-expiration token, on every path through the cycle. A key revoked on the share therefore stops working on every replica within one cycle.
   - Once the ring has a usable default key, the cycle loads the ring with one protect-and-unprotect round trip. Until then the check is Unhealthy, so the replica isn't ready.
-  - Readiness probes read the cycle's cached result and never touch the share.
+  - **Usable until:** with each result the cycle publishes the time the loaded keys stop covering protection: the default key's expiry, or its loaded successor's.
+    - Readiness probes read only that published state and the clock, never the share. A cycle stuck on the share therefore leaves the replica ready while its loaded key is valid, and Unhealthy from the moment it expires.
   - A replica that can't create a key never falls back to an unlocked one: protecting a link fails instead (500), and the check stays Unhealthy while the cycle retries.
-- **Read-only ring:** a ring that can be read but not written (a probe file can't be created) is Degraded while it still has a usable default key, because the next successor can't be written. Without one it's Unhealthy.
-- **Unreadable ring:**
-  - When a cycle fails, whether the share is unreachable or a malformed element is in the ring, the host keeps running and retries.
-  - It reports Degraded while the default key it last loaded hasn't expired, because Data Protection still serves from that ring. A share outage therefore doesn't take every replica out of readiness at once.
+- **Read-only ring:** a ring that can be read but not written (a probe file can't be created, or the lock file can't be opened for writing) is Degraded while it still has a usable default key, because the next successor can't be written. Without one it's Unhealthy.
+- **Storage outage:**
+  - When a cycle fails, the host keeps running and retries. Failures include an unreachable share, a missing marker and a malformed element in the ring.
+  - It reports Degraded while the keys it last loaded are usable, because Data Protection still serves from that ring. A share outage therefore doesn't take every replica out of readiness at once.
   - Otherwise it reports Unhealthy.
 - **Rotation, backup and compromise:**
   - Keys are never deleted, so outstanding links stay redeemable until they expire.
   - Back up the directory and every certificate's private key together. Anyone who can read both can forge continuation links for this deployment.
-  - On compromise, replace the directory and the certificate, then restart every replica. Every outstanding link then fails with 400 and clients restart their searches.
+  - On compromise, replace the directory (with a new marker) and the certificate, then restart every replica. Every outstanding link then fails with 400 and clients restart their searches.
+  - After a live key is revoked, or the ring is replaced without a restart, a replica that hasn't run its next cycle yet (up to 60 seconds) can refuse links protected with the replacement key.
+- **Known limits:**
+  - Expiring the cache and a local round trip don't prove which key Data Protection actually loaded.
+  - SMB and NFS locking haven't been tested on live shares; only local disks have been.
+  - A follow-up issue tracks both.
 - **Blob or Key Vault storage** is out of scope for v1; a follow-up issue tracks it.
 
 ### 7.5 Chains and `_has` (depth 1)
