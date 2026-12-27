@@ -67,6 +67,66 @@ public sealed class LockTests(SqlServerContainer sql)
     }
 
     [Fact]
+    public async Task TriggerThatReleasesTheApplockDuringTheHistoryInsert_IsLockLost_AndNeitherTheScriptNorItsHistoryRowCommits()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(Catalogs.For("base"), db.ConnectionString, new PlacementMigrationOptions(), Ct);
+
+        // Created by the test's own setup: the build gate refuses CREATE TRIGGER in a migration script. It fires on the
+        // runner's INSERT of the next script's history row, after the runner's pre-record lock check has passed.
+        await db.ExecuteAsync(
+            $"""
+            CREATE TRIGGER [control].[ReleaseApplockOnRecord] ON [control].[SchemaMigration] AFTER INSERT AS
+            BEGIN
+                EXEC [sys].[sp_releaseapplock] @Resource = N'{PlacementSchema.LockResource}', @LockOwner = N'Session', @DbPrincipal = N'db_owner';
+            END;
+            """);
+        try
+        {
+            PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+                () => PlacementSchema.MigrateAsync(Catalogs.For("grown"), db.ConnectionString, new PlacementMigrationOptions(), Ct));
+
+            error.Kind.ShouldBe(PlacementSchemaFailure.LockLost);
+            error.Message.ShouldContain("demo/0003_second_table");
+            (await db.ExistsAsync("[demo].[U]")).ShouldBeFalse();
+            (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1", "demo/2"]);
+        }
+        finally
+        {
+            await db.ExecuteAsync("DROP TRIGGER [control].[ReleaseApplockOnRecord];");
+        }
+    }
+
+    [Fact]
+    public async Task TriggerThatCommitsAndBeginsAnotherTransactionDuringTheHistoryInsert_IsScriptChangedSession_NotACommitFailure()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(Catalogs.For("base"), db.ConnectionString, new PlacementMigrationOptions(), Ct);
+
+        // Keeps @@TRANCOUNT and XACT_STATE() at 1, so only the transaction id shows that the runner's transaction ended.
+        await db.ExecuteAsync(
+            """
+            CREATE TRIGGER [control].[ReplaceTransactionOnRecord] ON [control].[SchemaMigration] AFTER INSERT AS
+            BEGIN
+                COMMIT TRANSACTION;
+                BEGIN TRANSACTION;
+            END;
+            """);
+        try
+        {
+            PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+                () => PlacementSchema.MigrateAsync(Catalogs.For("grown"), db.ConnectionString, new PlacementMigrationOptions(), Ct));
+
+            error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
+            error.Message.ShouldContain("A trigger on the history table ended the runner's transaction");
+        }
+        finally
+        {
+            await db.ExecuteAsync("DROP TRIGGER [control].[ReplaceTransactionOnRecord];");
+        }
+    }
+
+    [Fact]
     public async Task ScriptBlockedByAnUndrainedWriter_FailsAfterTheStatementLockTimeout_AndRollsBack()
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();

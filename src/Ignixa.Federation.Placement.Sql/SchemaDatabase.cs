@@ -14,6 +14,11 @@ internal static class SchemaDatabase
     /// <summary>The history table's two-part name, as <c>OBJECT_ID</c> takes it.</summary>
     internal const string HistoryTable = "[control].[SchemaMigration]";
 
+    /// <summary>Reads <c>DB_NAME()</c>: the database the server put the session in, spelled as the server stores it.</summary>
+    public static async Task<string> ReadDatabaseNameAsync(SqlConnection connection, CancellationToken cancellationToken) =>
+        (await ScalarAsync(connection, transaction: null, "SELECT ISNULL(DB_NAME(), N'');", cancellationToken).ConfigureAwait(false)) as string
+        ?? string.Empty;
+
     /// <summary>Reads the database's READ_COMMITTED_SNAPSHOT setting; <see langword="null"/> when the row is not visible.</summary>
     /// <remarks>A connection can always see its own database's row in <c>sys.databases</c>, so this needs no grant.</remarks>
     public static async Task<bool?> ReadCommittedSnapshotAsync(SqlConnection connection, CancellationToken cancellationToken)

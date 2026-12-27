@@ -39,6 +39,16 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   blank, which would run against the login's default database, possibly another application's, or names `master`,
   `model`, `msdb` or `tempdb` (in any case, with brackets or surrounding whitespace). Both also force `Enlist=false`, so
   the runner never joins a caller's ambient `TransactionScope` and its rollback cannot undo applied scripts.
+- **Placement.Sql: refuses a system database by the server's answer, not only the caller's spelling.** The
+  connection-string check compares `Initial Catalog` ordinally, but SQL Server resolves names by the instance
+  collation, so an accent- or width-equivalent spelling of `master` passed it. Straight after the connection opens, and
+  before the applock, any check or any DDL, `MigrateAsync` and `VerifyAsync` now run `SELECT DB_NAME()` and refuse
+  `master`, `model`, `msdb` and `tempdb` with the new `PlacementSchemaFailure.SystemDatabase`.
+- **Placement.Sql: rechecks the applock and the session after the history inserts (closes #103).** A trigger on the
+  history table runs inside the runner's `INSERT`, outside the build gate, and could release the applock before the
+  runner committed. The runner now repeats the transaction, database and transaction-id check and the `APPLOCK_MODE`
+  check after the inserts and immediately before the commit; a lost lock rolls the script and its history rows back and
+  fails with `LockLost`, and a disturbed session fails with `ScriptChangedSession`. The checks before the inserts stay.
 - **Placement.Sql gate: refuses every procedure call and trigger in a migration script.** A call runs a body the gate
   never checks inside the runner's transaction, including a procedure an earlier migration created, so `EXEC` of a
   named or variable procedure, a bare procedure name and `INSERT … EXEC` are refused outside a procedure body, except

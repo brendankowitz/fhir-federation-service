@@ -47,9 +47,11 @@ public static class PlacementSchema
     /// <param name="cancellationToken">Cancels waiting for the lock or running a script; the running script rolls back.</param>
     /// <returns>The applied scripts' identifiers, such as <c>control/0001_control_schema</c>, in order; empty when current.</returns>
     /// <exception cref="PlacementSchemaException">
-    /// The identity is not a migrator, READ_COMMITTED_SNAPSHOT is off, the history shows drift, a newer database or a broken
-    /// history, a character column is not _BIN2, a script changed its transaction or database, or the session lost the
-    /// applock. Nothing further is applied; scripts committed earlier in the same run stay applied. A script that ended the
+    /// The server puts the session in a system database (<see cref="PlacementSchemaFailure.SystemDatabase"/>, the second of
+    /// two checks), the identity is not a migrator, READ_COMMITTED_SNAPSHOT is off, the history shows drift, a newer database or a broken
+    /// history, a character column is not _BIN2, a script or the history-table inserts changed the transaction or database, or the session lost the
+    /// applock, including to a trigger on the history table that releases it during those inserts (rechecked just before
+    /// the commit). Nothing further is applied; scripts committed earlier in the same run stay applied. A script that ended the
     /// runner's transaction may leave work committed without a history row: one that did so in its own statements, or
     /// through an EXEC or procedure call that kept the transaction count (a COMMIT then a BEGIN TRAN), is found after it
     /// runs by the changed transaction count or <c>CURRENT_TRANSACTION_ID()</c>; one whose EXEC or procedure call changed
@@ -59,7 +61,8 @@ public static class PlacementSchema
     /// <exception cref="ArgumentException">
     /// <paramref name="connectionString"/> is blank or does not parse, or does not name an application database: its
     /// <c>Initial Catalog</c> is missing, blank or a system database (<c>master</c>, <c>model</c>, <c>msdb</c> or
-    /// <c>tempdb</c>). Thrown before any connection is opened.
+    /// <c>tempdb</c>). This is the first of two system-database checks and compares only the caller's spelling, thrown
+    /// before any connection is opened; the second is <see cref="PlacementSchemaFailure.SystemDatabase"/>.
     /// </exception>
     /// <exception cref="PlacementMigrationLockException">The applock was not granted, usually because another migrator held it for the whole timeout.</exception>
     /// <exception cref="SqlException">
@@ -101,9 +104,15 @@ public static class PlacementSchema
     /// <exception cref="ArgumentException">
     /// <paramref name="connectionString"/> is blank or does not parse, or does not name an application database: its
     /// <c>Initial Catalog</c> is missing, blank or a system database (<c>master</c>, <c>model</c>, <c>msdb</c> or
-    /// <c>tempdb</c>). Thrown before any connection is opened.
+    /// <c>tempdb</c>). This is the first of two system-database checks and compares only the caller's spelling, thrown
+    /// before any connection is opened; the second is <see cref="PlacementSchemaFailure.SystemDatabase"/>.
     /// </exception>
-    /// <exception cref="PlacementSchemaException">The database does not match; <see cref="PlacementSchemaException.Kind"/> says how.</exception>
+    /// <exception cref="PlacementSchemaException">
+    /// The database does not match; <see cref="PlacementSchemaException.Kind"/> says how. That includes
+    /// <see cref="PlacementSchemaFailure.SystemDatabase"/>, when the server reports that the opened session is in
+    /// <c>master</c>, <c>model</c>, <c>msdb</c> or <c>tempdb</c>: the second check, made straight after the connection
+    /// opens and before anything else is read, because the server resolves the name by its own collation.
+    /// </exception>
     /// <exception cref="SqlException">The connection or a metadata query failed.</exception>
     public static Task VerifyAsync(string connectionString, CancellationToken cancellationToken = default)
     {
@@ -149,6 +158,22 @@ public static class PlacementSchema
         }
     }
 
+    // The connection-string check above compares the caller's spelling, but SQL Server resolves a database name by the
+    // instance collation, so an accent- or width-equivalent spelling of a system database passes it. Asked straight after
+    // the open, before the applock, any check or any DDL, the server's own answer is canonical.
+    private static async Task RequireNotSystemDatabaseAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        string database = await SchemaDatabase.ReadDatabaseNameAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (SystemDatabases.Contains(database, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new PlacementSchemaException(
+                PlacementSchemaFailure.SystemDatabase,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"The connection is in the system database '{database}'; it must be the placement database. Nothing was read or changed."));
+        }
+    }
+
     /// <summary>Applies <paramref name="catalog"/>; the public overload passes <see cref="MigrationCatalog.Default"/>.</summary>
     /// <param name="catalog">The sets to apply.</param>
     /// <param name="connectionString">A migrator identity's connection string.</param>
@@ -169,6 +194,7 @@ public static class PlacementSchema
         builder.ConnectRetryCount = 0;
         await using var connection = new SqlConnection(builder.ConnectionString);
         await ConnectionOpener.OpenAsync(connection, cancellationToken).ConfigureAwait(false);
+        await RequireNotSystemDatabaseAsync(connection, cancellationToken).ConfigureAwait(false);
         string database = connection.Database;
 
         if (!await SchemaDatabase.IsMigratorAsync(connection, cancellationToken).ConfigureAwait(false))
@@ -229,6 +255,7 @@ public static class PlacementSchema
     {
         await using var connection = new SqlConnection(Unenlisted(connectionString).ConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await RequireNotSystemDatabaseAsync(connection, cancellationToken).ConfigureAwait(false);
 
         await RequireReadCommittedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<AppliedMigration> history =
@@ -301,7 +328,7 @@ public static class PlacementSchema
                         error);
                 }
 
-                await RequireIntactSessionAsync(connection, transaction, transactionId, script, database, cancellationToken)
+                await RequireIntactSessionAsync(connection, transaction, transactionId, script, database, afterRecording: false, cancellationToken)
                     .ConfigureAwait(false);
                 unrecorded.Add(script);
 
@@ -314,18 +341,22 @@ public static class PlacementSchema
 
                 await RequireBinaryCollationsAsync(connection, transaction, catalog, cancellationToken).ConfigureAwait(false);
 
-                // Without the lock, another migrator may have read the same history and be applying the same scripts.
-                if (!await SchemaDatabase.HoldsMigrationLockAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
-                {
-                    throw new PlacementSchemaException(
-                        PlacementSchemaFailure.LockLost,
-                        $"The migration session no longer holds the applock '{LockResource}' after running '{script.Id}', so another migrator could be running. '{script.Id}' was rolled back; scripts committed earlier in this run stay applied. Rerun the migration.");
-                }
+                // Without the lock, another migrator may have read the same history and be applying the same scripts. Also
+                // checked after the inserts below; this earlier check keeps a session that lost the lock from running
+                // history-table triggers at all.
+                await RequireLockHeldAsync(connection, transaction, script, "running", cancellationToken).ConfigureAwait(false);
 
                 foreach (MigrationScript row in unrecorded)
                 {
                     await SchemaDatabase.RecordAsync(connection, transaction, row, cancellationToken).ConfigureAwait(false);
                 }
+
+                // A trigger on the history table ran inside those inserts, outside the build gate: it could have released
+                // the lock or ended or replaced the runner's transaction. Last look before the commit, so the checks
+                // above are not stale by the time it happens.
+                await RequireIntactSessionAsync(connection, transaction, transactionId, script, database, afterRecording: true, cancellationToken)
+                    .ConfigureAwait(false);
+                await RequireLockHeldAsync(connection, transaction, script, "recording", cancellationToken).ConfigureAwait(false);
 
                 // Past this point the script is applied; cancelling the commit could only leave its outcome unknown.
                 await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -353,12 +384,29 @@ public static class PlacementSchema
         }
     }
 
+    // Without the lock, another migrator may be running the same scripts, so nothing may commit.
+    private static async Task RequireLockHeldAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        MigrationScript script,
+        string after,
+        CancellationToken cancellationToken)
+    {
+        if (!await SchemaDatabase.HoldsMigrationLockAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+        {
+            throw new PlacementSchemaException(
+                PlacementSchemaFailure.LockLost,
+                $"The migration session no longer holds the applock '{LockResource}' after {after} '{script.Id}', so another migrator could be running. '{script.Id}' was rolled back; scripts committed earlier in this run stay applied. Rerun the migration.");
+        }
+    }
+
     private static async Task RequireIntactSessionAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         long transactionId,
         MigrationScript script,
         string database,
+        bool afterRecording,
         CancellationToken cancellationToken)
     {
         (int count, int state, string current, long currentId) = await SchemaDatabase
@@ -373,20 +421,29 @@ public static class PlacementSchema
             return;
         }
 
-        // When it ended, SqlClient has already abandoned the runner's SqlTransaction, so nothing is recorded or committed
-        // and nothing of the script's can be rolled back; any transaction still open is the script's, and closing the
-        // connection rolls that back. Otherwise the runner's own transaction rolls back with the script.
-        string outcome = ended
-            ? (count == 0
-                ? "The script ended the runner's transaction itself."
-                : "The script ended the runner's transaction itself and began another.")
-                + " Its work, before its COMMIT or after its ROLLBACK, may be committed without a history row. Nothing is recorded for it. Inspect the set's schema and repair by hand before rerunning."
-            : "Its transaction was rolled back; scripts committed earlier in this run stay applied.";
+        // When it ended, SqlClient has already abandoned the runner's SqlTransaction, so nothing further is recorded or
+        // committed and nothing of the script's can be rolled back; any transaction still open is the script's, and
+        // closing the connection rolls that back. Otherwise the runner's own transaction rolls back with the script.
+        // After the history inserts only a trigger on the history table could have ended it, and the script's work and
+        // history rows before that may be committed.
+        string outcome = (ended, afterRecording) switch
+        {
+            (false, false) => "Its transaction was rolled back; scripts committed earlier in this run stay applied.",
+            (false, true) => "Its transaction was rolled back, history rows included; scripts committed earlier in this run stay applied.",
+            (true, false) => (count == 0
+                    ? "The script ended the runner's transaction itself."
+                    : "The script ended the runner's transaction itself and began another.")
+                + " Its work, before its COMMIT or after its ROLLBACK, may be committed without a history row. Nothing is recorded for it. Inspect the set's schema and repair by hand before rerunning.",
+            (true, true) => (count == 0
+                    ? "A trigger on the history table ended the runner's transaction."
+                    : "A trigger on the history table ended the runner's transaction and began another.")
+                + " The script and its history rows may be committed. Inspect the set's schema and the history, and repair by hand before rerunning.",
+        };
         throw new PlacementSchemaException(
             PlacementSchemaFailure.ScriptChangedSession,
             string.Create(
                 CultureInfo.InvariantCulture,
-                $"Script '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', CURRENT_TRANSACTION_ID() {currentId}, where the runner expects 1, 1, '{database}' and {transactionId}. A script never controls its transaction or changes database. {outcome}"));
+                $"{(afterRecording ? "Recording" : "Script")} '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', CURRENT_TRANSACTION_ID() {currentId}, where the runner expects 1, 1, '{database}' and {transactionId}. A script never controls its transaction or changes database. {outcome}"));
     }
 
     private static async Task RequireReadCommittedSnapshotAsync(SqlConnection connection, CancellationToken cancellationToken)

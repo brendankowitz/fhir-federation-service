@@ -1,4 +1,5 @@
 using Ignixa.Federation.Placement.Sql;
+using Microsoft.Data.SqlClient;
 using Shouldly;
 
 namespace Ignixa.Federation.Tests.PlacementSql;
@@ -113,6 +114,40 @@ public sealed class FailClosedTests(SqlServerContainer sql)
 
         error.Kind.ShouldBe(PlacementSchemaFailure.Pending);
         error.Message.ShouldContain("demo/0003_second_table");
+    }
+
+    // The internal overloads skip the connection-string preflight, so these reach the check that asks the server which
+    // database the session landed in: the one that still refuses a system database the preflight's string comparison missed.
+    [Fact]
+    public async Task Migrate_OnASystemDatabase_IsRefusedByTheServersAnswer_AndCreatesNothing()
+    {
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(MigrationCatalog.Default, sql.ConnectionString("master"), Options, Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.SystemDatabase);
+        error.Message.ShouldContain("master");
+        await RequireNothingCreatedInMasterAsync();
+    }
+
+    [Fact]
+    public async Task Verify_OnASystemDatabase_IsRefusedByTheServersAnswer_AndCreatesNothing()
+    {
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.VerifyAsync(MigrationCatalog.Default, sql.ConnectionString("master"), Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.SystemDatabase);
+        error.Message.ShouldContain("master");
+        await RequireNothingCreatedInMasterAsync();
+    }
+
+    private async Task RequireNothingCreatedInMasterAsync()
+    {
+        await using var master = new SqlConnection(sql.ConnectionString("master"));
+        await master.OpenAsync(Ct);
+        await using var command = new SqlCommand(
+            "SELECT CONCAT(ISNULL(SCHEMA_ID(N'control'), 0), ISNULL(OBJECT_ID(N'[control].[SchemaMigration]'), 0));",
+            master);
+        (await command.ExecuteScalarAsync(Ct)).ShouldBe("00", "neither the control schema nor the history table may exist in master");
     }
 
     /// <summary>

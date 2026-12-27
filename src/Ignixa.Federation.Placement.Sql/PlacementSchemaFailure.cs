@@ -31,8 +31,9 @@ public enum PlacementSchemaFailure
     NotMigrator,
 
     /// <summary>
-    /// The migration session no longer held the migration applock when a script was about to be recorded, so another
-    /// migrator could have run concurrently. That script rolled back; earlier scripts of the run stay committed.
+    /// The migration session no longer held the migration applock when a script was about to be recorded, or when its
+    /// history rows had been inserted, right before the commit, so another migrator could have run concurrently. That
+    /// script rolled back; earlier scripts of the run stay committed.
     /// </summary>
     LockLost,
 
@@ -42,7 +43,17 @@ public enum PlacementSchemaFailure
     /// changed the transaction count (SQL Server error 266, the inner exception). Usually that script rolled back and
     /// earlier scripts of the run stay committed. When the count is 0, the transaction id changed or error 266 was raised,
     /// the script ended the runner's transaction itself, or may have: its work may be committed without a history row.
-    /// Inspect the set's schema and repair by hand before rerunning.
+    /// Inspect the set's schema and repair by hand before rerunning. The same session checks run again just before the
+    /// commit, after the history inserts, where only a trigger on the history table could have changed the session; if
+    /// that trigger ended the transaction, the history rows may be committed with the script.
     /// </summary>
     ScriptChangedSession,
+
+    /// <summary>
+    /// The server reports that the session's database (<c>DB_NAME()</c>) is <c>master</c>, <c>model</c>, <c>msdb</c> or
+    /// <c>tempdb</c>, which is never the placement store. The server resolves the connection string's name by its own
+    /// collation, so a spelling the connection-string check did not recognize can still land here. Nothing was read or
+    /// changed.
+    /// </summary>
+    SystemDatabase,
 }
