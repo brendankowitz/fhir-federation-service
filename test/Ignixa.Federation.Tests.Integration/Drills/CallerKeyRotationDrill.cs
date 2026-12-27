@@ -101,6 +101,7 @@ public sealed class CallerKeyRotationDrill
         TimeSpan stale;
         using (log.Phase(DrillPhase.Detect, "discovery fails; the last fetched keys serve for an hour, then caller-signing is unhealthy and /health/ready is 503"))
         {
+            int attemptsBefore = DiscoveryAttempts(issuer);
             issuer.BeforeResponse = (_, _, _) => throw new HttpRequestException("discovery is down");
             time.Advance(TimeSpan.FromMinutes(5));
 
@@ -110,6 +111,16 @@ public sealed class CallerKeyRotationDrill
             stale = TimeSpan.FromMinutes(5) + await AdvanceUntilAsync(
                 time, async () => await ReadyAsync(replica) == HttpStatusCode.ServiceUnavailable, "the replica is not ready", step: TimeSpan.FromMinutes(1), limitMinutes: 70);
             (await CheckAsync(replica, SigningConfiguration.HealthCheckName)).ShouldBe(HealthStatus.Unhealthy);
+
+            // #133: every failed attempt is counted once. Each one fails at the discovery document, which the issuer
+            // records; the clock no longer moves, so the last attempt is the last one there will be until it does. Wait
+            // until it has been counted, then require exactly one count per attempt.
+            int attempts = DiscoveryAttempts(issuer) - attemptsBefore;
+            attempts.ShouldBeGreaterThan(0);
+            await UntilAsync(() => Task.FromResult(metrics.Failures() - failuresBefore >= attempts), "every failed attempt is counted");
+            (metrics.Failures() - failuresBefore).ShouldBe(attempts);
+            (DiscoveryAttempts(issuer) - attemptsBefore).ShouldBe(attempts);
+            log.Note($"Failed refreshes while discovery was down: {attempts} attempts at the issuer, {attempts} counted.");
         }
 
         log.MeasureSimulated("discovery_down_to_not_ready", stale);
@@ -119,12 +130,8 @@ public sealed class CallerKeyRotationDrill
         stale.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromMinutes(55));
         stale.ShouldBeLessThanOrEqualTo(TimeSpan.FromMinutes(61));
 
-        // #133: every failed attempt is counted, and the last-success time the alerts read has not moved. Attempts are 30 s
-        // apart; this drill's clock moves a minute at a time and each step lets one retry run, so it sees at least one
-        // failure per simulated minute.
-        (metrics.Failures() - failuresBefore).ShouldBeGreaterThanOrEqualTo(50);
+        // The last-success time the alerts read has not moved.
         metrics.LastSuccess().ShouldBe(lastSuccess);
-        log.Note($"Failed refreshes counted while discovery was down: {metrics.Failures() - failuresBefore}.");
         using (log.Phase(DrillPhase.Impact, "no token is verified on stale keys: every search is 503 transient, before any shard call"))
         {
             int calls = replica.Shards.Calls.Count;
@@ -157,6 +164,9 @@ public sealed class CallerKeyRotationDrill
         log.Note("Not driven here: the 10 s fetch deadline and a hung discovery call (SigningReadinessTests covers both). "
             + "The FederationReplicaNotReady alert reads federation_health_check_status{check=\"caller-signing\"}, the status checked above.");
     }
+
+    private static int DiscoveryAttempts(SyntheticIdentityProvider issuer) =>
+        issuer.Requests.Count(uri => uri == SyntheticIdentityProvider.MetadataAddress);
 
     private static int JwksFetches(SyntheticIdentityProvider issuer) => issuer.Requests.Count(uri => uri == issuer.JwksAddress);
 

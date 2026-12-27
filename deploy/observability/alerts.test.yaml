@@ -898,9 +898,10 @@ tests:
         alertname: FederationNoReadyReplicas
         exp_alerts: []
 
-  # 18. Caller signing-key refresh (#133). r1 last fetched its keys at time 0 and every fetch since has failed: a ticket
-  # once 15 minutes have passed (from 16m, after its 1m for), a page at 40 (from 41m). r2 fetches every 5 minutes and
-  # fires neither.
+  # 18. Caller signing-key refresh (#133). r1 last fetched its keys at time 0 and every fetch since has failed. The ticket's
+  # condition (over 15 minutes, strictly) first holds at 16m, so after its 1m for it fires at 17m, not 16m; the page's
+  # (over 40) first holds at 41m and fires at 42m, about 18 minutes before the keys expire. r2 fetches every 5 minutes
+  # and fires neither.
   - interval: 1m
     input_series:
       - series: 'federation_caller_signing_last_success_seconds{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
@@ -908,7 +909,7 @@ tests:
       - series: 'federation_caller_signing_last_success_seconds{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2"}'
         values: '0 0 0 0 0 300 300 300 300 300 600 600 600 600 600 900 900 900 900 900 1200 1200 1200 1200 1200 1500 1500 1500 1500 1500 1800 1800 1800 1800 1800 2100 2100 2100 2100 2100 2400 2400 2400 2400 2400 2700 2700 2700 2700 2700 3000'
     alert_rule_test:
-      - eval_time: 15m
+      - eval_time: 16m
         alertname: FederationCallerSigningRefreshFailing
         exp_alerts: []
       - eval_time: 17m
@@ -920,7 +921,7 @@ tests:
               instance: r1
             exp_annotations:
               summary: "Replica r1 has not refreshed its caller signing keys for over 15 minutes."
-      - eval_time: 40m
+      - eval_time: 41m
         alertname: FederationCallerSigningKeysExpiring
         exp_alerts: []
       - eval_time: 42m
@@ -931,4 +932,4 @@ tests:
               job: ignixa-federation
               instance: r1
             exp_annotations:
-              summary: "Replica r1 will refuse every caller within 20 minutes: its signing keys are over 40 minutes old."
+              summary: "Replica r1 will refuse every caller in about 18 minutes: its signing keys are over 40 minutes old."

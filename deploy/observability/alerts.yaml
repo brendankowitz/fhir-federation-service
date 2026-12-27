@@ -119,9 +119,12 @@ groups:
           summary: "Replica {{ $labels.instance }} is degraded: check {{ $labels.check }}."
 
       # A replica trusts the caller signing keys it fetched for 1 hour; then caller-signing is unhealthy and it refuses
-      # every caller. Fetches run every 5 minutes, retried 30 s apart while failing. Three missed fetches ticket; 40 minutes
-      # without one pages, leaving 20 before the replica turns not ready. A replica that never fetched them has no
-      # last-success series: it is not ready from the start, and FederationReplicaNotReady reports it.
+      # every caller. Fetches run every 5 minutes, retried 30 s apart while failing. Past 15 minutes without one (three
+      # missed fetches) tickets, firing about 17 minutes after the last success once its 1m for has passed; past 40 pages,
+      # at about 42, about 18 minutes before the replica turns not ready. The gauge is the replica's wall clock and time()
+      # is Prometheus's, while trust expires on the replica's elapsed time: the lead time holds only while the two clocks
+      # agree, and a replica clock running N minutes ahead delays both alerts by N. A replica that never fetched its keys
+      # has no last-success series: it is not ready from the start, and FederationReplicaNotReady reports it.
       - alert: FederationCallerSigningRefreshFailing
         expr: |
           time() - max by (job, instance) (federation_caller_signing_last_success_seconds) > 900
@@ -138,7 +141,7 @@ groups:
         labels:
           severity: page
         annotations:
-          summary: "Replica {{ $labels.instance }} will refuse every caller within 20 minutes: its signing keys are over 40 minutes old."
+          summary: "Replica {{ $labels.instance }} will refuse every caller in about 18 minutes: its signing keys are over 40 minutes old."
 
       # STARTING: a principal is throttled only past 1,200 a minute (burst 100) or 4 concurrent, which a normal pager
       # never reaches; a sustained second of refusals each second deserves a look.
