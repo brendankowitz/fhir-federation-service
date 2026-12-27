@@ -81,6 +81,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the same lock set, within the budget of three restarts it shares with widening and settlement, and never once
   `CommitStarted` is set.
 
+- **Core evidence: `EvidenceReceipt.ForRecord` (vNext A3.3a; public).** Builds a record's receipt from its typed
+  position (attempt, stream, 32-byte record key, sequence, content hash) through the one blob-name formatter the writer
+  uses, and refuses an empty attempt, an undefined stream, a key of another length, a sequence below 1 or a malformed
+  hash with `ArgumentException`. `EvidenceReceipt.Chain` and `Sequence` are now public. A receipt grants no authority:
+  it is a claimed reference until the evidence store reads and verifies the bytes it names.
+- **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
+  enlisted in a placement unit of work and sealed with it, never committed on its own connection.
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails

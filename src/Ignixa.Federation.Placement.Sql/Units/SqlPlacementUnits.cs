@@ -9,7 +9,7 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 
 /// <summary>
 /// Opens SQL placement units bound to one configured activation, database and identity-key lineage, and runs unit bodies
-/// through <see cref="PlacementUnitRunner"/> (A3.2: locks and runner only).
+/// through <see cref="PlacementUnitRunner"/>, with <see cref="SqlAttemptSettler"/> as its settle delegate (A3.3a).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,7 +22,7 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// never make two names equal), the stored activation to be the expected one, the gate to be open and the stored key
 /// lineage to be the configured one. Anything else, a missing row included, rolls back and throws
 /// <see cref="PlacementUnavailableException"/> before any catalog or ledger read and before any K lock. M (membership)
-/// and E (epoch) are reserved slots between F and K and take nothing yet; C (the counter) arrives with sealing in A3.3.
+/// and E (epoch) are reserved slots between F and K and take nothing yet; C (the counter) arrives with catalog changes.
 /// K is one transaction-owned exclusive application lock per key, named <see cref="PlacementLockKey.LockName"/>, taken
 /// one at a time in <see cref="PlacementLockSet"/>'s canonical order.
 /// </para>
@@ -238,8 +238,9 @@ internal sealed class SqlPlacementUnits
     /// </summary>
     /// <remarks>
     /// SQL errors from the body are payload-free here: a deadlock victim before commit started restarts, anything else
-    /// is <see cref="PlacementUnavailableException"/>. Settlement is a stub that never sends anything: A3.2 writes no
-    /// seals, so a pending predecessor is never one this slice can settle, and the request fails closed with 503.
+    /// is <see cref="PlacementUnavailableException"/>. A unit that opened over an unsettled attempt asks for its
+    /// settlement before the body runs; <see cref="SqlAttemptSettler.SettleAsync"/> settles it, and only a sealed (or,
+    /// from A3.4, proven rolled back) predecessor lets the runner restart.
     /// </remarks>
     /// <typeparam name="T">The body's result.</typeparam>
     /// <param name="initial">The lock set the first attempt declares.</param>
