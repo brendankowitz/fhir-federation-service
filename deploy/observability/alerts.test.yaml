@@ -717,3 +717,31 @@ tests:
         alertname: FederationErrorRatio
         exp_alerts: []
 
+  # 17. The export interval must stay below Prometheus's lookback (5m by default). A healthy deployment exporting every
+  # 7 minutes has no readiness sample in the lookback for part of each interval and pages; one exporting every 2 minutes
+  # (the margin the runbook asks for) never does.
+  - interval: 7m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '2 2 2 2'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: ignixa-federation
+            exp_annotations:
+              summary: "No federation replica of ignixa-federation is ready."
+  - interval: 2m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '2+0x15'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+
