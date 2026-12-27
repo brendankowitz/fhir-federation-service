@@ -214,6 +214,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   restored `LedgerRecord` exposes them. A claim spends two counted encryptions per body run, appends `ClaimFacts` before
   `Claimed`, and a read requires the stored ciphertext's hash to match both `Claimed` and the replay facts, or it is 503.
   Creates stay refused before any encryption. `ReplayFactSealing` takes a `refillTimeout`: the shared refill's own deadline.
+  Every ledger read feeding a replay is `READCOMMITTEDLOCK`, so a claim in flight is waited for (bounded by the command
+  timeout, then 503), never read as absent. `SqlMutationLedger` takes an `evidenceTimeout` (default 30 s) bounding each
+  evidence read; only the caller's cancellation is cancellation, anything else is 503. The identity map is capped at
+  1,000 elements in total, references included; dispatch must refuse a larger request with a client error. Replay-fact
+  plaintext is zeroed after sealing and opening.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
