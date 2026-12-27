@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <!-- Parses the shipped migration scripts for the transaction-control gate; test-only, never shipped. -->
+    <PackageReference Include="Microsoft.SqlServer.TransactSql.ScriptDom" />
     <!-- FakeTimeProvider for the connection-open retry tests; test-only, never shipped. -->
     <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
     <PackageReference Include="Shouldly" />

@@ -5,13 +5,15 @@ namespace Ignixa.Federation.Placement.Sql;
 
 /// <summary>
 /// Applies and verifies the placement store's forward-only schema. There is no repair, no down script and no automatic
-/// fix: every mismatch between the database and this binary is refused. A refused Verify changes nothing. A refused
-/// Migrate applies nothing further, but scripts committed earlier in the run stay applied.
+/// fix: every mismatch the checks can see, in the applied history, the binary-collation rule or READ_COMMITTED_SNAPSHOT,
+/// is refused. They do not compare table structure (see <see cref="VerifyAsync(string, CancellationToken)"/>). A refused
+/// Verify changes nothing. A refused Migrate applies nothing further, but scripts committed earlier in the run stay applied.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Migration is a deployment step run by a migrator identity (a member of <c>db_owner</c>) after writers stop and
-/// before the new version starts. A host never migrates on startup; it calls
+/// Migration is a deployment step run by a migrator identity after writers stop and before the new version starts. This
+/// runner requires the migrator to be a member of <c>db_owner</c>: it checks the membership first, and its applock uses
+/// the <c>db_owner</c> principal. SQL Server itself needs less for the DDL. A host never migrates on startup; it calls
 /// <see cref="VerifyAsync(string, CancellationToken)"/> with its read-only runtime identity and refuses to serve when
 /// verification fails.
 /// </para>
@@ -35,14 +37,18 @@ public static class PlacementSchema
     /// <returns>The applied scripts' identifiers, such as <c>control/0001_control_schema</c>, in order; empty when current.</returns>
     /// <exception cref="PlacementSchemaException">
     /// The identity is not a migrator, READ_COMMITTED_SNAPSHOT is off, the history shows drift, a newer database or a broken
-    /// history, a character column is not _BIN2, a script changed its transaction or database, or the session lost the
-    /// applock. Nothing further is applied; scripts committed earlier in the same run stay applied, and a script that ended
-    /// the runner's transaction itself may leave work committed without a history row.
+    /// history, a character column is not _BIN2, a script changed its transaction or database (including ending the
+    /// runner's transaction and beginning another), or the session lost the applock. Nothing further is applied; scripts
+    /// committed earlier in the same run stay applied, and a script that ended the runner's transaction itself may leave
+    /// work committed without a history row.
     /// </exception>
     /// <exception cref="PlacementMigrationLockException">The applock was not granted, usually because another migrator held it for the whole timeout.</exception>
     /// <exception cref="SqlException">
     /// A script or the connection failed, including a statement that waited longer than
-    /// <see cref="PlacementMigrationOptions.StatementLockTimeout"/> for a lock (error 1222); that script's transaction rolled back.
+    /// <see cref="PlacementMigrationOptions.StatementLockTimeout"/> for a lock (error 1222); that script's transaction rolled
+    /// back. The exception is a connection loss while a script commits: the commit may have succeeded, so read the history
+    /// again, with <see cref="VerifyAsync(string, CancellationToken)"/> or by rerunning this method, rather than assume
+    /// the script failed.
     /// </exception>
     public static Task<IReadOnlyList<string>> MigrateAsync(
         string connectionString,
@@ -54,10 +60,15 @@ public static class PlacementSchema
     }
 
     /// <summary>
-    /// Checks, read-only, that the database matches this binary exactly: every embedded script is applied with the same
-    /// checksum and nothing else is, READ_COMMITTED_SNAPSHOT is on, and every character column in a registered schema
-    /// compares exactly.
+    /// Checks, read-only, the applied history and the rules this binary can check: every embedded script is applied with
+    /// the same checksum, in order, and nothing else is; READ_COMMITTED_SNAPSHOT is on; and every character column in a
+    /// registered schema compares exactly (_BIN2).
     /// </summary>
+    /// <remarks>
+    /// It does not prove the tables are unaltered: it compares no columns, keys, constraints or indexes against what the
+    /// scripts create. A structural check against a clean-install manifest is a required follow-up (issue #97) before the
+    /// ledger is used.
+    /// </remarks>
     /// <param name="connectionString">
     /// The runtime identity's connection string. It needs <c>SELECT</c> on <c>[control].[SchemaMigration]</c> and
     /// <c>VIEW DEFINITION</c> on each registered schema that has applied scripts.
@@ -95,7 +106,7 @@ public static class PlacementSchema
         {
             throw new PlacementSchemaException(
                 PlacementSchemaFailure.NotMigrator,
-                "Migration needs a migrator identity: a member of db_owner in this database. The runtime identity can only verify the schema.");
+                "Migration needs a migrator identity: a member of db_owner in this database, which this runner requires. The runtime identity can only verify the schema.");
         }
 
         int lockResult = await SchemaDatabase.GetMigrationLockAsync(connection, options.LockTimeout, cancellationToken)
@@ -189,14 +200,24 @@ public static class PlacementSchema
         // one transaction with the script that creates the table.
         var unrecorded = new List<MigrationScript>();
         SqlTransaction? transaction = null;
+
+        // The runner's transaction, by id: a script that ends it and begins another restores @@TRANCOUNT, not this.
+        long transactionId = 0;
         try
         {
             foreach (MigrationScript script in pending)
             {
-                transaction ??= (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                if (transaction is null)
+                {
+                    transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                    transactionId = await SchemaDatabase.ReadTransactionIdAsync(connection, transaction, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 await SchemaDatabase.ExecuteScriptAsync(connection, transaction, script, statementLockTimeout, cancellationToken)
                     .ConfigureAwait(false);
-                await RequireIntactSessionAsync(connection, transaction, script, database, cancellationToken).ConfigureAwait(false);
+                await RequireIntactSessionAsync(connection, transaction, transactionId, script, database, cancellationToken)
+                    .ConfigureAwait(false);
                 unrecorded.Add(script);
 
                 historyExists = historyExists
@@ -250,11 +271,13 @@ public static class PlacementSchema
     private static async Task RequireIntactSessionAsync(
         SqlConnection connection,
         SqlTransaction transaction,
+        long transactionId,
         MigrationScript script,
         string database,
         CancellationToken cancellationToken)
     {
-        (int count, int state, string current) = await SchemaDatabase.ReadSessionStateAsync(connection, transaction, cancellationToken)
+        (int count, int state, string current, long currentId) = await SchemaDatabase
+            .ReadSessionStateAsync(connection, transaction, cancellationToken)
             .ConfigureAwait(false);
         if (count != 1 || state != 1 || !string.Equals(current, database, StringComparison.Ordinal))
         {
@@ -267,6 +290,18 @@ public static class PlacementSchema
                 string.Create(
                     CultureInfo.InvariantCulture,
                     $"Script '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', where the runner expects 1, 1 and '{database}'. A script never controls its transaction or changes database. {outcome}"));
+        }
+
+        // Checked second: when the count is 0 the message above says more. SqlClient has already abandoned the runner's
+        // SqlTransaction here, so nothing is recorded or committed; the open transaction is the script's, and closing the
+        // connection rolls it back.
+        if (currentId != transactionId)
+        {
+            throw new PlacementSchemaException(
+                PlacementSchemaFailure.ScriptChangedSession,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Script '{script.Id}' ended the runner's transaction and began another: @@TRANCOUNT and XACT_STATE() are back to 1, but CURRENT_TRANSACTION_ID() was {transactionId} before the script and is {currentId} after it. A script never controls its transaction. Its work before that may be committed without a history row. Nothing is recorded for it. Inspect the set's schema and repair by hand before rerunning."));
         }
     }
 

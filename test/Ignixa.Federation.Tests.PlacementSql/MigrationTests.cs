@@ -5,7 +5,7 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 
 /// <summary>
 /// The runner applies what is pending, one transaction per script with its history row, sends each script as one
-/// batch, and leaves nothing behind when a script fails or changes its transaction or database.
+/// batch, leaves nothing behind when a script fails, and refuses a script that changes its transaction or database.
 /// </summary>
 public sealed class MigrationTests(SqlServerContainer sql)
 {
@@ -88,12 +88,15 @@ public sealed class MigrationTests(SqlServerContainer sql)
         (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
     }
 
-    // A mid-line COMMIT or ROLLBACK ends the runner's transaction, so work before the COMMIT, or after the ROLLBACK, is
-    // already committed when the check runs. The runner refuses and says the schema needs inspecting; no history row is written.
+    // Detection, not accepted behaviour: the build gate (TransactionControlGate in the unit tests) keeps a script with a
+    // COMMIT or ROLLBACK from shipping, and these test-only catalogs bypass it on purpose. A mid-line COMMIT or ROLLBACK
+    // ends the runner's transaction, so work before the COMMIT, or after the ROLLBACK, is already committed when the
+    // post-script check runs; the runner cannot undo it. It refuses, says the schema needs inspecting, and writes no
+    // history row.
     [Theory]
     [InlineData("committed", "[demo].[Committed]", null)]
     [InlineData("rolledback", "[demo].[Orphan]", "[demo].[Discarded]")]
-    public async Task ScriptThatEndsTheRunnersTransaction_IsRefused_AndLeavesItsCommittedWorkUnrecorded(
+    public async Task ScriptThatEndsTheRunnersTransaction_IsDetected_WhichTheBuildGatePrevents_ItsCommittedWorkStaysUnrecorded(
         string @case,
         string committedTable,
         string? discardedTable)
@@ -114,6 +117,25 @@ public sealed class MigrationTests(SqlServerContainer sql)
             (await db.ExistsAsync(discardedTable)).ShouldBeFalse();
         }
 
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
+    }
+
+    // Detection, not accepted behaviour, as above. COMMIT; BEGIN TRAN; leaves @@TRANCOUNT and XACT_STATE() at 1, so only
+    // CURRENT_TRANSACTION_ID() shows that the runner's transaction ended and another began.
+    [Fact]
+    public async Task ScriptThatCommitsAndBeginsAnotherTransaction_IsDetectedByItsTransactionId_ItsCommittedWorkStaysUnrecorded()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For("recommitted"), db.ConnectionString, Options, Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
+        error.Message.ShouldMatch(@"CURRENT_TRANSACTION_ID\(\) was \d+ before the script and is \d+ after it");
+        error.Message.ShouldContain("ended the runner's transaction and began another");
+        error.Message.ShouldContain("Nothing is recorded for it.");
+        error.Message.ShouldContain("Inspect the set's schema and repair by hand before rerunning.");
+        (await db.ExistsAsync("[demo].[Recommitted]")).ShouldBeTrue();
         (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
     }
 }

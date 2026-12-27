@@ -24,7 +24,10 @@ public enum PlacementSchemaFailure
     /// <summary>The identity cannot read the metadata of a registered schema, so the collation rule cannot be checked.</summary>
     MetadataNotVisible,
 
-    /// <summary>Migration was attempted by an identity that is not a member of <c>db_owner</c>.</summary>
+    /// <summary>
+    /// Migration was attempted by an identity that is not a member of <c>db_owner</c>, which this runner requires of a
+    /// migrator; SQL Server itself needs less for the DDL.
+    /// </summary>
     NotMigrator,
 
     /// <summary>
@@ -34,10 +37,11 @@ public enum PlacementSchemaFailure
     LockLost,
 
     /// <summary>
-    /// A script ended with a different transaction count, a doomed or missing transaction, or a different current database
-    /// than it started with. Usually that script rolled back and earlier scripts of the run stay committed. When the count
-    /// is 0, the script ended the runner's transaction itself: work before its COMMIT, or after its ROLLBACK, may be
-    /// committed without a history row. Inspect the set's schema and repair by hand before rerunning.
+    /// A script ended with a different transaction count, a doomed or missing transaction, a different current database,
+    /// or a different transaction (<c>CURRENT_TRANSACTION_ID()</c>) than it started with. Usually that script rolled back
+    /// and earlier scripts of the run stay committed. When the count is 0, or the transaction id changed, the script ended
+    /// the runner's transaction itself (and in the second case began another): its work may be committed without a
+    /// history row. Inspect the set's schema and repair by hand before rerunning.
     /// </summary>
     ScriptChangedSession,
 }

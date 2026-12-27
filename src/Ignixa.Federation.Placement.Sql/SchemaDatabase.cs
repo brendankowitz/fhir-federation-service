@@ -209,10 +209,21 @@ internal static class SchemaDatabase
     }
 
     /// <summary>
-    /// Reads the session's transaction count, <c>XACT_STATE()</c> and current database, to prove a script left the
-    /// session as the runner set it up: one open, committable transaction on the migration database.
+    /// Reads <c>CURRENT_TRANSACTION_ID()</c>, which identifies the open transaction: a script that commits or rolls back
+    /// the runner's and begins another leaves <c>@@TRANCOUNT</c> and <c>XACT_STATE()</c> at 1, but not this.
     /// </summary>
-    public static async Task<(int TransactionCount, int TransactionState, string Database)> ReadSessionStateAsync(
+    public static async Task<long> ReadTransactionIdAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        CancellationToken cancellationToken) =>
+        (long)(await ScalarAsync(connection, transaction, "SELECT CURRENT_TRANSACTION_ID();", cancellationToken)
+            .ConfigureAwait(false))!;
+
+    /// <summary>
+    /// Reads the session's transaction count, <c>XACT_STATE()</c>, current database and transaction id, to prove a script
+    /// left the session as the runner set it up: the same open, committable transaction on the migration database.
+    /// </summary>
+    public static async Task<(int TransactionCount, int TransactionState, string Database, long TransactionId)> ReadSessionStateAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         CancellationToken cancellationToken)
@@ -220,10 +231,10 @@ internal static class SchemaDatabase
         await using SqlCommand command = Command(
             connection,
             transaction,
-            "SELECT @@TRANCOUNT, CONVERT(int, XACT_STATE()), ISNULL(DB_NAME(), N'');");
+            "SELECT @@TRANCOUNT, CONVERT(int, XACT_STATE()), ISNULL(DB_NAME(), N''), CURRENT_TRANSACTION_ID();");
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        return (reader.GetInt32(0), reader.GetInt32(1), reader.GetString(2));
+        return (reader.GetInt32(0), reader.GetInt32(1), reader.GetString(2), reader.GetInt64(3));
     }
 
     /// <summary>

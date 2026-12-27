@@ -19,6 +19,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the placement store: embedded per-set scripts, a `MigrateAsync` serialized by an applock, and a read-only
   `VerifyAsync`. Both refuse drift, an ahead or broken history, READ_COMMITTED_SNAPSHOT off and character columns that do
   not compare exactly. See [placement-sql](docs/vnext/placement-sql.md).
+- **Placement.Sql: refuses a script that ends the runner's transaction and begins another.** After each script the
+  runner also compares `CURRENT_TRANSACTION_ID()` with the id it read when it began the transaction, and refuses a
+  change with `ScriptChangedSession`. Before, `COMMIT; BEGIN TRAN;` passed the count check and failed only at commit,
+  with an `InvalidOperationException`. A ScriptDom unit-test gate keeps shipped scripts from controlling their
+  transaction, session or applock at all.
 - **`PlacementFrame` and `EvidenceChainKind` (Core; vNext placement).** `PlacementFrame` is a public sealed, opaque
   type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
   and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
