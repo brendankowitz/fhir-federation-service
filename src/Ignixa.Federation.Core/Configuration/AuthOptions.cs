@@ -2,7 +2,8 @@ namespace Ignixa.Federation.Core.Configuration;
 
 /// <summary>
 /// The federation's read-only credential for one shard, as configured (design spec §10.2). There is deliberately no
-/// secret property: <see cref="SecretName"/> names a secret held elsewhere.
+/// secret property: <see cref="SecretName"/> names a secret held elsewhere. The section is checked as written before it is
+/// bound: it may hold only these fields, and each present field must be one non-blank value; omit a field to leave it unset.
 /// </summary>
 public sealed class AuthOptions
 {
@@ -13,8 +14,9 @@ public sealed class AuthOptions
     public string? Resource { get; set; }
 
     /// <summary>
-    /// Gets or sets the client id: optional for <c>ManagedIdentity</c> (a user-assigned identity), required for
-    /// <c>ClientCredentials</c> (design spec §10.2).
+    /// Gets or sets the client id: optional for <c>ManagedIdentity</c> (a user-assigned identity; omit it, rather than
+    /// writing <c>null</c> or an empty value, for the system-assigned one), required for <c>ClientCredentials</c> (design
+    /// spec §10.2).
     /// </summary>
     public string? ClientId { get; set; }
 

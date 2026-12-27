@@ -72,7 +72,7 @@ Content-Type: application/x-www-form-urlencoded; charset=utf-8
 family=Orchid&name=Or%20chid
 ```
 
-The host reads URL parameters first and then body parameters. Both `name` occurrences survive; a dictionary
+The `charset` parameter may be quoted (`charset="utf-8"`); any charset other than UTF-8 is refused with 415. The host reads URL parameters first and then body parameters. Both `name` occurrences survive; a dictionary
 with one slot per name would silently lose a predicate. The `self` link describes the combined search.
 This POST is a **search**, not a write. Sending a Patient JSON body instead of form data gets `415`.
 Follow subsequent pages with GET, even after POST.

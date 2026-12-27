@@ -1,5 +1,6 @@
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Credentials;
 using Ignixa.Federation.Shards.Http;
 using Microsoft.Extensions.Configuration;
@@ -117,19 +118,43 @@ public static class PrototypeShardBackendExtensions
     /// <remarks>
     /// Secret values are not read here; credential resolution stays deferred to the first call. Numeric collection keys
     /// are treated as indexes, so gaps in a configured list are tolerated and failures name the configured key.
-    /// Omit <c>LinkBaseAliases</c> or use an empty JSON array when a shard has no additional bases.
+    /// Omit <c>LinkBaseAliases</c> or use an empty JSON array when a shard has no additional bases. The shard rows are read
+    /// once, with the same reader as the stock host's capture; a section alone cannot tell which configuration source set
+    /// a key, so this reads merged values, and a credential cleared by a higher-priority source can still be inherited from
+    /// a lower one. The stock host (<c>Federation:Backend:Mode=PrototypeCatalog</c>) registers from its security capture,
+    /// which applies the layering rule.
     /// Omit <c>Timeouts:BackendCall</c>, <c>Timeouts:Request</c> or <c>Limits:MaxResponseBytes</c> to use its default;
-    /// an explicit null is refused.
+    /// an explicit null is refused. The call deadline and response limit the transport was built with are registered as
+    /// a <see cref="ShardTransportCapture"/>, so a host that reads the same settings again later can tell whether they
+    /// changed in between.
     /// </remarks>
     public static IServiceCollection AddPrototypeShardBackend(this IServiceCollection services, IConfigurationSection federationSection)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(federationSection);
 
-        PrototypeShardBackendSettings settings = PrototypeShardBackendSettings.Read(federationSection);
+        return services.AddPrototypeShardBackend(federationSection, shards: null);
+    }
+
+    /// <summary>
+    /// Registers the prototype shard backend from a federation section, taking every <c>Shards</c> row from
+    /// <paramref name="shards"/>, a capture taken once with the layering rule, instead of the live section. The transport and
+    /// mount settings are read from <paramref name="federationSection"/>.
+    /// </summary>
+    /// <param name="services">The service collection to register into.</param>
+    /// <param name="federationSection">The federation section.</param>
+    /// <param name="shards">The capture holding the shard rows, or <see langword="null"/> to capture them from the section.</param>
+    /// <returns>The same collection, for chaining.</returns>
+    internal static IServiceCollection AddPrototypeShardBackend(this IServiceCollection services, IConfigurationSection federationSection, ConfigurationCapture? shards)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(federationSection);
+
+        PrototypeShardBackendSettings settings = PrototypeShardBackendSettings.Read(federationSection, shards);
         try
         {
-            return services.AddPrototypeShardBackend(settings.Options, settings.WireLimits, settings.SecretMountRoot, settings.SecretFiles);
+            services.AddPrototypeShardBackend(settings.Options, settings.WireLimits, settings.SecretMountRoot, settings.SecretFiles);
+            return services.AddSingleton(new ShardTransportCapture(settings.Options.Timeouts.BackendCall, settings.Options.Limits.MaxResponseBytes));
         }
         catch (OptionsValidationException ex)
         {
