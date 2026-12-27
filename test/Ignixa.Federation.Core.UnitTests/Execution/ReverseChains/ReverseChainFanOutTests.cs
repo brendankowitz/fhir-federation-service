@@ -39,17 +39,27 @@ public sealed class ReverseChainFanOutTests
     public async Task SubqueryDeadlineFailsEvenIfAClientReturnsALateSuccess(bool honorsCancellation)
     {
         var fixture = new ReverseChainFixture();
+        bool sawCancellation = false;
+        bool answeredLate = false;
         fixture.Client.OnSearch(East, async (_, token) =>
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2), token);
+                // Answer only once the deadline has cancelled the call, so the success is late however slowly the
+                // deadline's timer runs; the bound only stops a broken deadline from hanging the run.
+                await Task.Delay(TimeSpan.FromSeconds(30), token);
             }
-            catch (OperationCanceledException) when (!honorsCancellation)
+            catch (OperationCanceledException)
             {
-                // Simulate a backend that completed successfully as the deadline expired.
+                Volatile.Write(ref sawCancellation, true);
+                if (honorsCancellation)
+                {
+                    throw;
+                }
             }
 
+            // Simulate a backend that completed successfully as the deadline expired.
+            Volatile.Write(ref answeredLate, true);
             return Page(null);
         });
         fixture.Client.OnSearch(West, Page(null));
@@ -59,6 +69,10 @@ public sealed class ReverseChainFanOutTests
         exception.Reason.ShouldBe(ShardFailureReason.Timeout);
         exception.Shard.ShouldBe(East);
         fixture.Client.InFlight.ShouldBe(0);
+
+        // The call was made and saw the deadline's cancellation; when it ignores it, it really answered with a success.
+        Volatile.Read(ref sawCancellation).ShouldBeTrue();
+        Volatile.Read(ref answeredLate).ShouldBe(!honorsCancellation);
     }
 
     [Theory]

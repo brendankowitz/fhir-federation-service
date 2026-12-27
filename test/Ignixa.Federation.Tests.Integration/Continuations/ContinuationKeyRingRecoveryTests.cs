@@ -28,12 +28,12 @@ public sealed class ContinuationKeyRingRecoveryTests
     {
         using var ring = new RingDirectory(provisioned: false);
         using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
-        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
 
-        HealthCheckResult health = await KeyRingHealthAsync(replica);
+        // Wait for the cycle that found the marker missing, not just the first not-ready report.
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
         health.Status.ShouldBe(HealthStatus.Unhealthy);
-        health.Description.ShouldNotBeNull().ShouldContain(ContinuationKeyRingRepository.MarkerFileName);
-        health.Description.ShouldContain($"{ContinuationKeyRingSettings.SectionName}:Path");
+        health.Description.ShouldNotBeNull().ShouldContain($"{ContinuationKeyRingSettings.SectionName}:Path");
         health.Description.ShouldNotContain(ring.Path);
         Directory.GetFileSystemEntries(ring.Path).ShouldBeEmpty();
 
@@ -69,9 +69,11 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         File.Delete(ring.MarkerPath);
 
-        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status != HealthStatus.Healthy);
+        // A cycle that was reading the marker as it was deleted can first report a read error; wait for the report that
+        // names the missing marker.
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
         health.Status.ShouldBe(HealthStatus.Degraded);
-        health.Description.ShouldNotBeNull().ShouldContain(ContinuationKeyRingRepository.MarkerFileName);
         (await replica.GetAsync(PagedQuery)).StatusCode.ShouldBe(HttpStatusCode.OK);
         ring.KeyFiles.Length.ShouldBe(1);
     }
@@ -80,14 +82,23 @@ public sealed class ContinuationKeyRingRecoveryTests
     public async Task KeyRevokedOnTheShare_StopsWorkingOnEveryReplica_WithinACycle()
     {
         using var ring = new RingDirectory();
-        using SearchHost first = Replica(ring, timing: Fast);
-        using SearchHost second = Replica(ring, timing: Fast);
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var firstChecks = new CheckGate();
+        using var secondChecks = new CheckGate();
+        CheckGate[] checks = [firstChecks, secondChecks];
+        using SearchHost first = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: checks[0].OnRead));
+        using SearchHost second = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: checks[1].OnRead));
         string issued = await FirstNextAsync(first);
         Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
 
-        // A replacement already on the share, so the revocation is the only change the replicas see afterwards.
-        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
-        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        // With a peer holding the ring lock no check can take it, so each check reads the ring exactly once.
+        using FileStream peer = ring.HoldLock();
+
+        // A replacement already on the share and loaded by both replicas (each issues under it), so the revocation is the
+        // only change the replicas see afterwards.
+        Guid replacement = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(first, replacement);
+        await IssuedUnderAsync(second, replacement);
         (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
         using (ServiceProvider writer = ring.Writer())
@@ -95,9 +106,29 @@ public sealed class ContinuationKeyRingRecoveryTests
             writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
         }
 
-        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
-        (await first.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
-        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        // Within one check: each replica runs exactly one check that began after the revocation and is held at the start
+        // of the next, and the very next request there is refused.
+        try
+        {
+            foreach (CheckGate check in checks)
+            {
+                check.AllowOneCheck();
+            }
+
+            for (int replica = 0; replica < checks.Length; replica++)
+            {
+                await checks[replica].OneCheckCompleted.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+                (await new[] { first, second }[replica].FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            }
+        }
+        finally
+        {
+            foreach (CheckGate check in checks)
+            {
+                check.Release();
+            }
+        }
+
         await ShouldRedeemEachOthersLinksAsync([first, second]);
         ring.KeyFiles.Length.ShouldBe(2);
     }
@@ -131,17 +162,28 @@ public sealed class ContinuationKeyRingRecoveryTests
         string next = await FirstNextAsync(upgraded);
 
         // Reloading a ring with a key it can't decrypt costs Data Protection's retry delays, which can outlast a request
-        // deadline; retry until the ring is loaded, so the link is judged on the ring rather than on the deadline.
+        // deadline, and the replica answers 503 while it is still loading the ring. Retry both until the ring is loaded, so
+        // the link is judged on the ring rather than on the deadline or the load.
         SearchResult? redeemed = null;
-        for (int attempt = 0; redeemed is null && attempt < 5; attempt++)
+        using (var loaded = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
         {
-            try
+            loaded.CancelAfter(TimeSpan.FromSeconds(30));
+            while (true)
             {
-                redeemed = await notYet.FollowAsync(next);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !TestContext.Current.CancellationToken.IsCancellationRequested)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+                try
+                {
+                    redeemed = await notYet.FollowAsync(next).WaitAsync(loaded.Token);
+                    if (redeemed.StatusCode != HttpStatusCode.ServiceUnavailable)
+                    {
+                        break;
+                    }
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !TestContext.Current.CancellationToken.IsCancellationRequested)
+                {
+                    redeemed = null;
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(1), loaded.Token);
             }
         }
 
@@ -196,8 +238,9 @@ public sealed class ContinuationKeyRingRecoveryTests
         using FileStream peer = ring.HoldLock();
         using SearchHost replica = Replica(ring, timing: Fast);
 
-        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
-        health.Description.ShouldNotBeNull().ShouldContain("ring lock");
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Status == HealthStatus.Degraded && h.Description?.Contains("ring lock", StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Degraded);
         ring.KeyFiles.Length.ShouldBe(1);
     }
 
@@ -883,8 +926,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             writer.GetRequiredService<IKeyManager>().RevokeKey(current, "test");
         }
 
-        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
-        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+        (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Status.ShouldBe(HealthStatus.Unhealthy);
     }
 
     [Fact]
@@ -901,7 +943,8 @@ public sealed class ContinuationKeyRingRecoveryTests
             File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
         }
 
-        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        await WaitForHealthAsync(
+            replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("readable by other users", StringComparison.Ordinal) == true);
         File.Delete(ring.MarkerPath);
         await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
 
@@ -1041,5 +1084,43 @@ public sealed class ContinuationKeyRingRecoveryTests
     {
         public Microsoft.AspNetCore.DataProtection.XmlEncryption.EncryptedXmlInfo Encrypt(System.Xml.Linq.XElement plaintextElement) =>
             throw new NotSupportedException();
+    }
+
+    // Lets exactly one of a replica's own ring checks run, then holds the next one at its start. Reads by Data Protection's
+    // refreshes don't count. Each check must read the ring once (no check can take the lock while a peer holds it).
+    private sealed class CheckGate : IDisposable
+    {
+        private readonly ManualResetEventSlim _held = new(initialState: true);
+        private readonly TaskCompletionSource _completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _armed;
+        private int _reads;
+
+        public Task OneCheckCompleted => _completed.Task;
+
+        public void OnRead()
+        {
+            if (Volatile.Read(ref _armed) == 0 || Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            // The first read after arming began after the revocation; the second starts the next check, so the first check
+            // has finished. Hold that one until the test has made its request.
+            if (Interlocked.Increment(ref _reads) == 2)
+            {
+                _completed.TrySetResult();
+                _held.Wait(TimeSpan.FromSeconds(60));
+            }
+        }
+
+        public void AllowOneCheck()
+        {
+            _held.Reset();
+            Volatile.Write(ref _armed, 1);
+        }
+
+        public void Release() => _held.Set();
+
+        public void Dispose() => _held.Dispose();
     }
 }

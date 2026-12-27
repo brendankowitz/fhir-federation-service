@@ -557,8 +557,11 @@ public sealed class FederationMetricsTests
     public async Task DisposingTheProviderUnderAFlush_AfterAnExpiredShutdownToken_NeverThrows_AndIsBounded()
     {
         const int Runs = 3;
-        int unobserved = 0;
-        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) => Interlocked.Increment(ref unobserved);
+
+        // The event is process-wide, so another test's leftover task can surface here too. Until the source of the faults
+        // seen in CI is known, any unobserved exception fails this test, with every one printed in full in the failure.
+        var unobserved = new ConcurrentQueue<Exception>();
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) => unobserved.Enqueue(e.Exception);
         TaskScheduler.UnobservedTaskException += OnUnobserved;
         var disposals = new List<TimeSpan>();
         try
@@ -622,7 +625,9 @@ public sealed class FederationMetricsTests
 
         TestContext.Current.SendDiagnosticMessage(
             $"Disposal under a flush (s): {string.Join(", ", disposals.Select(d => d.TotalSeconds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)))}");
-        unobserved.ShouldBe(0);
+        string[] faults = [.. unobserved.Select(f => f.ToString())];
+        faults.ShouldBeEmpty(
+            $"unobserved task exceptions, each with its full stack:{Environment.NewLine}{string.Join(Environment.NewLine + "-----" + Environment.NewLine, faults)}");
         disposals.Max().ShouldBeLessThan(TimeSpan.FromSeconds(10), "the SDK waits about 5 s per provider, not the 60 s export timeout");
     }
 
