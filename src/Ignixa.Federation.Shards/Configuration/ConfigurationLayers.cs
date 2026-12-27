@@ -68,18 +68,11 @@ internal static class ConfigurationLayers
             throw new InvalidOperationException(SectionOverlay(path));
         }
 
-        bool setAbove = false;
         for (int i = providers.Count - 1; i >= 0; i--)
         {
             // A source that sets the key beside children of its own merges; only one that sets it alone clears.
-            if (!providers[i].TryGet(path, out string? set))
+            if (!providers[i].TryGet(path, out string? set) || HasChildren(providers[i], path))
             {
-                continue;
-            }
-
-            if (HasChildren(providers[i], path))
-            {
-                setAbove = true;
                 continue;
             }
 
@@ -92,18 +85,45 @@ internal static class ConfigurationLayers
                 }
             }
 
-            // When it is the highest source that sets the key, its own value wins, even an explicit null that a nested root's
-            // chained provider reports as absent, which would let the merged view fall through to a lower value.
-            if (!setAbove && !string.Equals(set, configuration[path], StringComparison.Ordinal))
-            {
-                value = set;
-                return true;
-            }
-
             return false;
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// The node's own value as its highest source sets it, an explicit <see langword="null"/> included, for a node
+    /// <see cref="OverridesInheritedChildren"/> did not override. A nested root's chained provider reports an explicit
+    /// <c>null</c> or empty value as absent, so the merged view would fall through to a lower source's value: a group
+    /// (<c>null</c> beside its own children) would read as the lower scalar, and a leaf's <c>null</c> clear as the lower
+    /// value. The highest source that sets the key decides instead: with children of its own under the node, the node is
+    /// that group with its value; without, its value is the clear.
+    /// </summary>
+    /// <param name="configuration">The configuration; only a root's sources are inspected.</param>
+    /// <param name="path">The node's full configuration path.</param>
+    /// <param name="merged">The node's value in the merged view, returned when no source sets the key or there is no root.</param>
+    /// <returns>The node's own value.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="configuration"/> or <paramref name="path"/> is <see langword="null"/>.</exception>
+    public static string? OwnValue(IConfiguration configuration, string path, string? merged)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(path);
+        if (configuration is not IConfigurationRoot root)
+        {
+            return merged;
+        }
+
+        var providers = new List<IConfigurationProvider>();
+        Expand(root, providers, opaque: [], new HashSet<IConfigurationRoot>(ReferenceEqualityComparer.Instance));
+        for (int i = providers.Count - 1; i >= 0; i--)
+        {
+            if (providers[i].TryGet(path, out string? set))
+            {
+                return set;
+            }
+        }
+
+        return merged;
     }
 
     /// <summary>
@@ -143,7 +163,7 @@ internal static class ConfigurationLayers
                 continue;
             }
 
-            string? value = node.Value;
+            string? value = layers is null ? node.Value : OwnValue(layers, node.Path, node.Value);
             bool leaf = true;
             foreach (IConfigurationSection child in node.GetChildren())
             {

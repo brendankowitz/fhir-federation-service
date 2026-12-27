@@ -138,13 +138,16 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
             // A node at or under a grant or credential section that a higher-priority source clears reads as the clear alone,
             // at any depth, so the copy and its shape checks agree that none of the cleared children is in force
             // (ConfigurationLayers).
-            if (IsUnderGrantOrCredential(section.Path)
-                && ConfigurationLayers.OverridesInheritedChildren(configuration, section.Path, out string? overriding))
+            bool layered = IsUnderGrantOrCredential(section.Path);
+            if (layered && ConfigurationLayers.OverridesInheritedChildren(configuration, section.Path, out string? overriding))
             {
                 settings.Add(new(section.Path[prefix..], overriding));
                 continue;
             }
 
+            // Under a grant or credential, the node's own value is its highest source's, as a nested root's explicit null
+            // would otherwise read as a lower value (ConfigurationLayers.OwnValue).
+            string? value = layered ? ConfigurationLayers.OwnValue(configuration, section.Path, section.Value) : section.Value;
             bool leaf = true;
             foreach (IConfigurationSection child in section.GetChildren())
             {
@@ -152,9 +155,9 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
                 pending.Push(child);
             }
 
-            if (leaf || section.Value is not null)
+            if (leaf || value is not null)
             {
-                settings.Add(new(section.Path[prefix..], section.Value));
+                settings.Add(new(section.Path[prefix..], value));
             }
         }
 

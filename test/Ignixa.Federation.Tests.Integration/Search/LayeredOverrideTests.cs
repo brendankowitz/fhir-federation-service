@@ -325,6 +325,42 @@ public sealed class LayeredOverrideTests
     }
 
     /// <summary>
+    /// A higher source that sets a grant or credential node to an explicit <c>null</c> beside children of its own is a
+    /// group, whether it is added directly or inside a nested root: the node has no value, not a lower source's scalar
+    /// (which a nested root's chained provider would otherwise let the merged view fall through to), so the group is read
+    /// and the host starts.
+    /// </summary>
+    [Theory]
+    [InlineData("Roles", false)]
+    [InlineData("Roles", true)]
+    [InlineData("Auth", false)]
+    [InlineData("Auth", true)]
+    public async Task ANullParentWithItsOwnChildren_IsAGroup_NotALowerScalar(string section, bool nested)
+    {
+        KeyValuePair<string, string?>[] group = section == "Roles"
+            ? [Pair("Federation:Host:Roles", null), Pair("Federation:Host:Roles:Federation.Reader:0", "Patient"), Pair("Federation:Host:Roles:Federation.Reader:1", "Observation")]
+            : [Pair("Federation:Shards:0:Auth", null), Pair("Federation:Shards:0:Auth:Type", "ManagedIdentity"), Pair("Federation:Shards:0:Auth:Resource", "https://fhir.example")];
+
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            // The lower source holds the node as a scalar.
+            JsonObject parent = section == "Roles" ? (JsonObject)settings["Federation"]!["Host"]! : (JsonObject)settings["Federation"]!["Shards"]!["0"]!;
+            parent[section] = "legacy-scalar";
+            AddJson(outer, settings);
+            if (nested)
+            {
+                outer.AddConfiguration(new ConfigurationBuilder().AddInMemoryCollection(group).Build());
+            }
+            else
+            {
+                outer.AddInMemoryCollection(group);
+            }
+        });
+
+        failure.ShouldBeNull($"{section} as a null parent with its own children, {(nested ? "nested" : "direct")}");
+    }
+
+    /// <summary>
     /// A chained source that cannot be expanded (an overlay over a section of another configuration) cannot show its
     /// layers, so it is refused if it supplies anything at or below <c>Roles</c>, <c>WriteRoles</c>, <c>Auth</c> or
     /// <c>WriteAuth</c>: a value, an explicit <c>null</c>, an empty value or an empty parent marker. The message names the
