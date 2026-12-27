@@ -117,7 +117,12 @@ startup with the path-only message shown, which never echoes a value. Fix the co
 - **Unread shard fields in the catalog backend's section reader.** `AddPrototypeShardBackend(IServiceCollection,
   IConfigurationSection)` records a shard row field it does not use (anything other than `Id`, `Alias`, `BaseUrl`,
   `Profile`, `Auth`, `LinkBaseAliases` and `WireLimits`, including `WriteAuth`) by presence alone and never reads it, so
-  a source that fails on such a field no longer stops registration. Every `Auth` field is still read and checked.
+  a source that fails on such a field no longer stops registration. Every `Auth` field is still read and checked. The
+  reader also captures the shard rows only when the section's reload token did not fire during the capture, retrying
+  up to three times: a reload in between used to be able to mix two generations' credential fields (the old fields with
+  a new `Resource`, selecting a system-assigned identity). A section that keeps reloading now refuses registration with
+  `Federation:Shards changed while it was being read; register the backend once its configuration is stable.` A source
+  that changes without signalling its reload token is not detected.
 - **Write-only settings with writes disabled.** With `Federation:Writes:Enabled` off, `Federation:Host:WriteRoles` and
   each shard's `WriteAuth` are now recorded only as present and never read. No shape error fired for them with writes
   off before either, so none is lost; but a configuration source that failed, or kept signalling reloads, when they were
