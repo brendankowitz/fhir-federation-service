@@ -481,8 +481,8 @@ tests:
         exp_alerts: []
 
   # Ledger encryption counter: a key version whose reserved count reached 2^27 (134217728) on any replica tickets for
-  # rotation; one just below does not. A refill refused at the 2^28 limit or for a missing counter row pages; an
-  # unavailable counter (a failed or uncertain reservation) is not this alert.
+  # rotation; one just below does not. Deployments (job) are never merged: two deployments can number their key versions
+  # alike, and only the one at the threshold alerts.
   - interval: 1m
     input_series:
       - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
@@ -491,15 +491,21 @@ tests:
         values: '134216704+0x20'
       - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="2"}'
         values: '134217727+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation-eu",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+        values: '1024+0x20'
     alert_rule_test:
       - eval_time: 10m
         alertname: FederationLedgerEncryptionRotationDue
         exp_alerts:
           - exp_labels:
               severity: ticket
+              job: ignixa-federation
               key_version: "3"
             exp_annotations:
-              summary: "Replay key version 3 has reserved at least 2^27 encryptions; make a new key version current."
+              summary: "Replay key version 3 of ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
+
+  # A refill refused at the 2^28 limit or for a missing counter row pages; an unavailable counter (a failed or uncertain
+  # reservation) is not this alert. A refusal counted from 0 pages through its increase.
   - interval: 1m
     input_series:
       - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="4",reason="missing"}'
@@ -512,7 +518,51 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: page
+              job: ignixa-federation
               key_version: "4"
               reason: missing
             exp_annotations:
-              summary: "Replay key version 4 refuses encryptions (missing); ledger writes under it fail."
+              summary: "Replay key version 4 of ignixa-federation refuses encryptions (missing); ledger writes under it fail."
+
+  # The counter is created by its first refusal, so its first exported sample is already 1 and increase() sees no change:
+  # a series above 0 that did not exist 10 minutes earlier still pages, and clears once it has existed for 10 minutes
+  # without growing. Another deployment numbering its key versions alike, with no refusal, does not alert.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5",reason="limit"}'
+        values: '1+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation-eu",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5"}'
+        values: '2048+0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: ignixa-federation
+              key_version: "5"
+              reason: limit
+            exp_annotations:
+              summary: "Replay key version 5 of ignixa-federation refuses encryptions (limit); ledger writes under it fail."
+      - eval_time: 15m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts: []
+
+  # Two deployments share key version 6; only the one whose refill was refused pages.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
+        values: '0 0 0 1 1 1 1'
+      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation-eu",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
+        values: '0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: ignixa-federation
+              key_version: "6"
+              reason: missing
+            exp_annotations:
+              summary: "Replay key version 6 of ignixa-federation refuses encryptions (missing); ledger writes under it fail."

@@ -184,21 +184,32 @@ groups:
       # The replay-fact encryption counter (vNext A3.3b; docs/vnext/write-placement.md): every encryption is reserved
       # before it happens, and a key version refuses new encryptions at 2^28. At 2^27 (134217728) the version must be
       # rotated: provision a new version's counter row, then make that version current. The gauge is each replica's
-      # last-seen reserved count for a version, so the highest replica decides.
+      # last-seen reserved count for a version, so the highest replica decides. Key versions are numbered per deployment,
+      # so job is kept: two deployments' version 3 are different keys.
       - alert: FederationLedgerEncryptionRotationDue
         expr: |
-          max by (key_version) (federation_ledger_encryption_reserved) >= 134217728
+          max by (job, key_version) (federation_ledger_encryption_reserved) >= 134217728
         labels:
           severity: ticket
         annotations:
-          summary: "Replay key version {{ $labels.key_version }} has reserved at least 2^27 encryptions; make a new key version current."
+          summary: "Replay key version {{ $labels.key_version }} of {{ $labels.job }} has reserved at least 2^27 encryptions; make a new key version current."
 
       # A refill refused because the key version reached 2^28 (limit) or has no provisioned counter row (missing): every
-      # ledger write sealed under that version fails with 503 until a new, provisioned version is current.
+      # ledger write sealed under that version fails with 503 until a new, provisioned version is current. Each series is
+      # tested before aggregating: one that grew in 10 minutes, or one above 0 that did not exist 10 minutes ago. The
+      # counter is created by its first refusal, so its first exported sample is already 1 and increase() alone would
+      # never see that refusal.
       - alert: FederationLedgerEncryptionRefused
         expr: |
-          sum by (key_version, reason) (increase(federation_ledger_encryption_refusals_total{reason=~"limit|missing"}[10m])) > 0
+          sum by (job, key_version, reason) (
+            (increase(federation_ledger_encryption_refusals_total{reason=~"limit|missing"}[10m]) > 0)
+            or
+            (
+              federation_ledger_encryption_refusals_total{reason=~"limit|missing"} > 0
+              unless federation_ledger_encryption_refusals_total{reason=~"limit|missing"} offset 10m
+            )
+          ) > 0
         labels:
           severity: page
         annotations:
-          summary: "Replay key version {{ $labels.key_version }} refuses encryptions ({{ $labels.reason }}); ledger writes under it fail."
+          summary: "Replay key version {{ $labels.key_version }} of {{ $labels.job }} refuses encryptions ({{ $labels.reason }}); ledger writes under it fail."
