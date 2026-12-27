@@ -34,6 +34,23 @@ public sealed class ClaimFactsTests
         decoded.Encode().ShouldBe(facts.Encode());
     }
 
+    // #151 (Copilot JaJLM): the lists are read-only views over private copies, so a caller cannot cast one back to its array
+    // and replace a validated entry after construction (and after a claim was built or a record verified from them).
+    [Fact]
+    public void TheLists_CannotBeChangedThroughTheirInterfaces()
+    {
+        ClaimFacts facts = Facts(entries: 2);
+        IdentityMapEntry first = facts.IdentityMap[0];
+
+        facts.IdentityMap.ShouldNotBeAssignableTo<IdentityMapEntry[]>();
+        facts.Targets.ShouldNotBeAssignableTo<ClaimTarget[]>();
+        facts.Expectations.ShouldNotBeAssignableTo<ClaimExpectation[]>();
+        Should.Throw<NotSupportedException>(() => ((IList<IdentityMapEntry>)facts.IdentityMap)[0] = facts.IdentityMap[1]);
+        Should.Throw<NotSupportedException>(() => ((IList<ClaimTarget>)facts.Targets)[0] = facts.Targets[1]);
+        Should.Throw<NotSupportedException>(() => ((IList<ClaimExpectation>)facts.Expectations)[0] = facts.Expectations[1]);
+        facts.IdentityMap[0].ShouldBe(first);
+    }
+
     [Fact]
     public void TheFraming_IsStrict()
     {
