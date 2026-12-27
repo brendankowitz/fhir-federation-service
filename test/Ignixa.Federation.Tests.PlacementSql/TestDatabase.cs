@@ -93,8 +93,14 @@ public sealed class TestDatabase : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        // Pooled sessions would keep the database in use.
-        SqlConnection.ClearAllPools();
+        // ROLLBACK IMMEDIATE below disconnects every session in the database, pooled or not. Clear only this database's own
+        // pool, never every pool in the process: tests running in parallel hold idle pooled connections they rely on (a
+        // relay test arms on its warmed connection), and clearing them would make those tests reconnect mid-scenario.
+        using (var own = new SqlConnection(ConnectionString))
+        {
+            SqlConnection.ClearPool(own);
+        }
+
         await using var master = new SqlConnection(_server.ConnectionString("master"));
         await master.OpenAsync(CancellationToken.None);
         await ExecuteAsync(master, $"ALTER DATABASE [{Name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{Name}];");

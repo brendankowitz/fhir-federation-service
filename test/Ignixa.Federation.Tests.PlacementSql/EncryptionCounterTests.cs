@@ -21,8 +21,6 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
     private const string Runtime = "counter_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
 
-    private static readonly TimeSpan Long = TimeSpan.FromSeconds(60);
-
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
@@ -62,8 +60,12 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[EncryptionCounter];")).ShouldBe(1, "the runtime never inserts a row");
     }
 
-    // Repeated in the test body so one CI run exercises the cut several times; each round uses its own relay.
+    // Repeated in the test body so one CI run exercises the cut several times; each attempt uses its own relay. An attempt
+    // whose reservation went out on a connection opened after arming is not a cut: the relay lets it through and the attempt
+    // is repeated, up to MaxAttempts. A test where no attempt cut the reservation fails; it never passes without a cut.
     private const int Rounds = 5;
+    private const int MaxAttempts = 4 * Rounds;
+    private const string Reservation = "UPDATE [ledger].[EncryptionCounter]";
 
     /// <summary>
     /// The reservation's whole reply is withheld and the connection cut after its last packet: the batch ran to its end, so
@@ -74,15 +76,12 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
     public async Task AReservationWhoseWholeReplyIsLost_CountsAsUsed_AndTheNextTakerReservesAgain()
     {
         await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
-        for (int round = 0; round < Rounds; round++)
+        await RepeatCutsAsync(db, TdsCommitCutter.CutMode.AfterNextReplyCompletes, (round, before, cut) =>
         {
-            long before = await ReservedAsync(db, 1);
-            (CountingCounter counter, long lost) = await TakeThroughACutAsync(db, TdsCommitCutter.CutMode.AfterNextReplyCompletes);
-
-            lost.ShouldBe(before + 16, $"round {round}: the warm-up block and the block whose complete reply was lost are both counted");
-            counter.Calls.ShouldBe(2, $"round {round}: the next take reserved again, so nothing entered memory");
-            (await ReservedAsync(db, 1)).ShouldBe(before + 24, $"round {round}: the lost block was never handed out; a fresh one was reserved");
-        }
+            cut.AfterCut.ShouldBe(before + 16, $"round {round}: the warm-up block and the block whose complete reply was lost are both counted");
+            cut.Calls.ShouldBe(2, $"round {round}: the next take reserved again, so nothing entered memory");
+            cut.AfterNextTake.ShouldBe(before + 24, $"round {round}: the lost block was never handed out; a fresh one was reserved");
+        });
     }
 
     /// <summary>
@@ -94,22 +93,42 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
     public async Task AReservationCutBeforeItsReplyIsComplete_Is503_AndIsNeverHandedOut()
     {
         await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
-        for (int round = 0; round < Rounds; round++)
+        await RepeatCutsAsync(db, TdsCommitCutter.CutMode.AfterNextReplyStarts, (round, before, cut) =>
         {
-            long before = await ReservedAsync(db, 1);
-            (CountingCounter counter, long afterCut) = await TakeThroughACutAsync(db, TdsCommitCutter.CutMode.AfterNextReplyStarts);
-
-            afterCut.ShouldBeOneOf([before + 8, before + 16], $"round {round}: the warm-up block, and the cut block only if it committed");
-            counter.Calls.ShouldBe(2, $"round {round}: the next take reserved again, so nothing entered memory");
-            (await ReservedAsync(db, 1)).ShouldBe(afterCut + 8, $"round {round}: whatever was counted, a fresh block was reserved and handed out");
-        }
+            cut.AfterCut.ShouldBeOneOf([before + 8, before + 16], $"round {round}: the warm-up block, and the cut block only if it committed");
+            cut.Calls.ShouldBe(2, $"round {round}: the next take reserved again, so nothing entered memory");
+            cut.AfterNextTake.ShouldBe(cut.AfterCut + 8, $"round {round}: whatever was counted, a fresh block was reserved and handed out");
+        });
     }
 
-    // One round: a relayed counter reserves a warm-up block (opening the pooled relayed connection), the relay is armed
-    // while that connection is idle, and a sealing's take is cut in the given mode (503). Returns the counter after the cut,
-    // read from a fresh connection once the cut is complete, and then takes again through the same sealing, whose counter
-    // now reaches the database directly: its call count shows whether the first take left anything in memory.
-    private static async Task<(CountingCounter Counter, long AfterCut)> TakeThroughACutAsync(TestDatabase db, TdsCommitCutter.CutMode mode)
+    // Runs attempts until Rounds of them cut the reservation, or MaxAttempts have run; checks each cut round. Fails unless
+    // at least one attempt cut it.
+    private static async Task RepeatCutsAsync(TestDatabase db, TdsCommitCutter.CutMode mode, Action<int, long, CutRound> check)
+    {
+        int exercised = 0;
+        int attempts = 0;
+        while (exercised < Rounds && attempts < MaxAttempts)
+        {
+            attempts++;
+            long before = await ReservedAsync(db, 1);
+            if (await TakeThroughACutAsync(db, mode) is { } cut)
+            {
+                check(exercised, before, cut);
+                exercised++;
+            }
+        }
+
+        TestContext.Current.TestOutputHelper?.WriteLine($"{mode}: {exercised} of {attempts} attempts cut the reservation");
+        exercised.ShouldBeGreaterThan(0, $"none of {attempts} attempts cut the reservation: each went out on a connection opened after arming");
+    }
+
+    // One attempt: a relayed counter reserves a warm-up block (opening the pooled relayed connection), the relay is armed
+    // while that connection is idle, and a sealing's take is cut in the given mode (503). The relay cuts only that warmed
+    // connection; if the pool replaced it, the take goes through uncut and the attempt returns null (not exercised).
+    // Otherwise it checks the cut request was the reservation, reads the counter from a fresh connection, and takes again
+    // through the same sealing, whose counter now reaches the database directly: its call count shows whether the first
+    // take left anything in memory.
+    private static async Task<CutRound?> TakeThroughACutAsync(TestDatabase db, TdsCommitCutter.CutMode mode)
     {
         await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, mode);
         var relayed = new SqlEncryptionCounter(cutter.Through(db.ConnectionString, pooled: true));
@@ -118,8 +137,25 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         var counter = new CountingCounter(relayed, new SqlEncryptionCounter(db.ConnectionString));
         var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 8);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
-        await cutter.Cut.WaitAsync(Long, Ct);
+        EncryptionAllotment? uncut = null;
+        try
+        {
+            uncut = await sealing.TakeAsync(1, Ct);
+        }
+        catch (PlacementUnavailableException) when (cutter.Cut.IsCompleted)
+        {
+            // The cut: a 503 with no cut is a failure, so it is not caught.
+        }
+
+        if (uncut is not null)
+        {
+            uncut.Dispose();
+            cutter.Cut.IsCompleted.ShouldBeFalse("a take that was granted was not cut");
+            return null;
+        }
+
+        TdsRequest cutRequest = cutter.CutRequest.ShouldNotBeNull();
+        cutRequest.Carries(Reservation).ShouldBeTrue("the request whose reply was cut is the reservation");
         long afterCut = await ReservedAsync(db, 1);
 
         using (EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct))
@@ -127,8 +163,11 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
             allotment.Remaining.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
         }
 
-        return (counter, afterCut);
+        return new CutRound(counter.Calls, afterCut, await ReservedAsync(db, 1));
     }
+
+    // What one cut round observed: the counter's calls, and Reserved after the cut and after the next take.
+    private sealed record CutRound(int Calls, long AfterCut, long AfterNextTake);
 
     /// <summary>Sends the first reservation through <paramref name="first"/> and every later one through <paramref name="rest"/>, counting calls.</summary>
     private sealed class CountingCounter(IEncryptionCounter first, IEncryptionCounter rest) : IEncryptionCounter

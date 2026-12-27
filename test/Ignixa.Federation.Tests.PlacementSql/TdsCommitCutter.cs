@@ -22,6 +22,14 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// manager request) whose request type, read after its ALL_HEADERS block, is <c>TM_COMMIT_XACT</c> (7). That is the
 /// request <see cref="SqlTransaction.Commit()"/> sends; a SQL batch containing the word COMMIT never matches.
 /// </para>
+/// <para>
+/// Only a connection accepted before <see cref="Arm"/> is watched: the one the test warmed or holds open. A connection
+/// opened after arming (say, because the pool discarded the warmed one) is relayed untouched, so its prelogin or login
+/// reply is never mistaken for the request under test; <see cref="Cut"/> then never completes, and the test must count
+/// the round as not exercised rather than pass. The reply modes cut only a SQL batch (<c>0x01</c>) or RPC
+/// (<c>0x03</c>) request; any other request passes. <see cref="CutRequest"/> holds the request that was cut, so a test
+/// can assert it was the statement under test.
+/// </para>
 /// </remarks>
 internal sealed class TdsCommitCutter : IAsyncDisposable
 {
@@ -29,6 +37,8 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
     private const ushort CommitTransaction = 7;
     private const int HeaderLength = 8;
     private const byte EndOfMessage = 0x01;
+    private const byte SqlBatch = 0x01;
+    private const byte RemoteProcedureCall = 0x03;
 
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly IPEndPoint _server;
@@ -37,6 +47,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource _cut = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile bool _armed;
+    private volatile TdsRequest? _cutRequest;
     private Task? _accepting;
 
     private TdsCommitCutter(IPEndPoint server, CutMode mode)
@@ -71,8 +82,14 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
         AfterNextReplyStarts,
     }
 
-    /// <summary>Completes once the connection has been cut at a COMMIT.</summary>
+    /// <summary>
+    /// Completes once a watched connection has been cut. It completes before the sockets close, so a client that has
+    /// seen the cut can rely on <c>Cut.IsCompleted</c>.
+    /// </summary>
     public Task Cut => _cut.Task;
+
+    /// <summary>The request whose COMMIT or reply was cut, once <see cref="Cut"/> has completed.</summary>
+    public TdsRequest? CutRequest => _cutRequest;
 
     /// <summary>Starts a relay to the SQL Server named by <paramref name="connectionString"/>.</summary>
     public static TdsCommitCutter Start(string connectionString, CutMode mode)
@@ -98,7 +115,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
         ConnectRetryCount = 0,
     }.ConnectionString;
 
-    /// <summary>Starts watching for COMMIT. Call only while the relayed connection is idle.</summary>
+    /// <summary>Starts watching the connections already open, and only those. Call only while the relayed connection is idle.</summary>
     public void Arm() => _armed = true;
 
     public async ValueTask DisposeAsync()
@@ -136,16 +153,20 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                 _sockets.Add(server);
             }
 
+            // A connection accepted once armed was opened after the request under test was meant to go out: relay it untouched.
+            bool watched = !_armed;
             var commitForwarded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _ = Task.Run(() => ClientToServerAsync(client, server, commitForwarded));
+            _ = Task.Run(() => ClientToServerAsync(client, server, commitForwarded, watched));
             _ = Task.Run(() => ServerToClientAsync(server, client, commitForwarded.Task));
         }
     }
 
-    private async Task ClientToServerAsync(Socket client, Socket server, TaskCompletionSource commitForwarded)
+    private async Task ClientToServerAsync(Socket client, Socket server, TaskCompletionSource commitForwarded, bool watched)
     {
         byte[] buffer = new byte[64 * 1024];
         var pending = new List<byte>();
+        var request = new List<byte>();
+        byte requestType = 0;
         try
         {
             while (true)
@@ -156,7 +177,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                     return;
                 }
 
-                if (!_armed)
+                if (!_armed || !watched)
                 {
                     await SendAllAsync(server, buffer.AsMemory(0, read));
                     continue;
@@ -174,20 +195,38 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
 
                     byte[] packet = [.. pending.GetRange(0, length)];
                     pending.RemoveRange(0, length);
-                    if (_mode is CutMode.AfterNextReplyCompletes or CutMode.AfterNextReplyStarts)
+                    if (commitForwarded.Task.IsCompleted)
                     {
-                        // The last packet of the next request (end-of-message status bit): its reply is what is dropped.
+                        // The request under test has gone; anything after it (an attention, say) passes.
+                    }
+                    else if (_mode is CutMode.AfterNextReplyCompletes or CutMode.AfterNextReplyStarts)
+                    {
+                        // The next SQL batch or RPC, whole: on its last packet (end-of-message status bit), its reply is
+                        // what is dropped. Any other request passes with its reply.
+                        if (request.Count == 0)
+                        {
+                            requestType = packet[0];
+                        }
+
+                        request.AddRange(packet.AsSpan(HeaderLength));
                         if ((packet[1] & EndOfMessage) != 0)
                         {
-                            commitForwarded.TrySetResult();
+                            if (requestType is SqlBatch or RemoteProcedureCall)
+                            {
+                                _cutRequest = new TdsRequest(requestType, [.. request]);
+                                commitForwarded.TrySetResult();
+                            }
+
+                            request.Clear();
                         }
                     }
                     else if (IsCommit(packet))
                     {
+                        _cutRequest = new TdsRequest(TransactionManagerRequest, packet[HeaderLength..]);
                         if (_mode == CutMode.BeforeCommitReachesTheServer)
                         {
-                            CloseAll();
                             _cut.TrySetResult();
+                            CloseAll();
                             return;
                         }
 
@@ -229,8 +268,8 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                 if (_mode is CutMode.AfterCommitReachesTheServer or CutMode.AfterNextReplyStarts
                     || (_mode == CutMode.AfterNextReplyCompletes && EndsAReply(withheld, buffer.AsSpan(0, read))))
                 {
-                    CloseAll();
                     _cut.TrySetResult();
+                    CloseAll();
                     return;
                 }
             }
@@ -308,4 +347,14 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
             _sockets.Clear();
         }
     }
+}
+
+/// <summary>A whole TDS request the relay cut: its packet type and its payload, packet headers removed.</summary>
+internal sealed class TdsRequest(byte type, byte[] payload)
+{
+    /// <summary>The TDS packet type: <c>0x01</c> SQL batch, <c>0x03</c> RPC, <c>0x0E</c> transaction manager request.</summary>
+    public byte Type { get; } = type;
+
+    /// <summary>Whether the request carries <paramref name="text"/>, as SQL text or a string parameter (UTF-16LE).</summary>
+    public bool Carries(string text) => payload.AsSpan().IndexOf(System.Text.Encoding.Unicode.GetBytes(text)) >= 0;
 }
