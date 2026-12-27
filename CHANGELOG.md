@@ -28,6 +28,28 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the placement store: embedded per-set scripts, a `MigrateAsync` serialized by an applock, and a read-only
   `VerifyAsync`. Both refuse drift, an ahead or broken history, READ_COMMITTED_SNAPSHOT off and character columns that do
   not compare exactly. See [placement-sql](docs/vnext/placement-sql.md).
+- **Placement.Sql: `VerifyAsync` compares the schema shape with a clean-install manifest (#97).** The binary embeds
+  `schema-manifest.json`, generated from a clean install: every object in each registered schema with its columns,
+  keys, indexes and their behavioural options, constraints, module text and types. Verification refuses any difference
+  in the compared properties, such as a column dropped or an index added by hand, with the new
+  `PlacementSchemaFailure.SchemaShapeMismatch`, naming the first differences; the properties it does not compare are
+  listed in placement-sql.md. The manifest records each set's last script and a hash over all its scripts, and the
+  catalog refuses to load a stale or malformed one with `MigrationCatalogException`; a container test fails when it is
+  out of date, regenerates it on request, and in CI publishes the regenerated one as an artifact. A new
+  `placement/0001_placement_schema` script creates the `placement` schema, so the runtime identity now also needs
+  `GRANT VIEW DEFINITION ON SCHEMA::[placement]`, and a table added to it is refused like any other. A rule or a
+  standalone default (`sp_bindrule`, `sp_bindefault`) bound to a registered column is refused wherever it lives and
+  whether or not the identity can resolve its name. Reading
+  fails closed: a value the identity cannot resolve (such as an alias type, rule or default it cannot see) reads as an
+  `(unresolved ...)` marker and is refused, schemas are matched by id and their spelling compared, so a re-created
+  `[Placement]` is refused on a case-insensitive catalog, objects flagged as shipped are verified like any other, and a
+  backstop refuses a gap between the catalog's object and column counts and what the read placed. The history table's
+  decoded columns are compared before its rows are read, so drift there is a `SchemaShapeMismatch` rather than a failed
+  query, while a missing or hidden history table still reads as `Pending`. The check detects accidental drift, not
+  objects hidden from it: the verifying identity must hold no object-level `DENY` in a registered schema, because an
+  extra object hidden by one passes and an expected one is refused as drift. CI's container tests now run whenever the
+  build succeeds, so a migration PR whose unit tests fail on a stale manifest still gets the regenerated one as an
+  artifact.
 - **Placement.Sql: refuses a script that ends the runner's transaction and begins another.** After each script the
   runner also compares `CURRENT_TRANSACTION_ID()` with the id it read when it began the transaction, and refuses a
   change with `ScriptChangedSession`. Before, `COMMIT; BEGIN TRAN;` passed the count check and failed only at commit,

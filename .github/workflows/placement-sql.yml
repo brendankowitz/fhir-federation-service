@@ -54,6 +54,7 @@ jobs:
           global-json-file: global.json
 
       - name: Build
+        id: build
         run: |
           dotnet build test/Ignixa.Federation.Placement.Sql.UnitTests/Ignixa.Federation.Placement.Sql.UnitTests.csproj -c Release -warnaserror
           dotnet build test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj -c Release -warnaserror
@@ -63,10 +64,26 @@ jobs:
         run: >-
           dotnet test --project test/Ignixa.Federation.Placement.Sql.UnitTests/Ignixa.Federation.Placement.Sql.UnitTests.csproj
           --configuration Release --no-build --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 337
+          --minimum-expected-tests 415
 
+      # When the embedded schema manifest differs from a clean install, the freshness test writes the regenerated one
+      # here and still fails; the next step publishes it for review, so it can be committed without a local Docker run.
+      # The container tests run even when a unit test failed, as long as the build succeeded, so a migration PR whose
+      # unit tests fail still gets its regenerated manifest; the job fails either way.
       - name: Container tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          IGNIXA_SCHEMA_MANIFEST_OUT: ${{ runner.temp }}/schema-manifest.json
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 175
+          --minimum-expected-tests 208
+
+      - name: Upload the regenerated schema manifest
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: schema-manifest
+          path: ${{ runner.temp }}/schema-manifest.json
+          if-no-files-found: ignore
+          retention-days: 7

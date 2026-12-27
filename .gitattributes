@@ -2,6 +2,7 @@
 *.sh eol=lf
 assets/architecture/*.svg eol=lf
 src/Ignixa.Federation.Placement.Sql/Migrations/**/*.sql text eol=lf
+src/Ignixa.Federation.Placement.Sql/schema-manifest.json text eol=lf
 *.cs diff=csharp
 
 *.png binary
