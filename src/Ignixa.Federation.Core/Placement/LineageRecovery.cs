@@ -11,7 +11,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// Immutable: each step returns the next recovery and leaves this one unchanged. The value only orders steps and
 /// checks their shape; trust comes from <see cref="IBackendLineageAuthority"/>, which verifies each step's sealed
-/// evidence and records it durably.
+/// evidence and records it durably. A step takes effect only when the register records it: a value built here or by
+/// <see cref="Restore"/> authorizes nothing, including reopening.
 /// </remarks>
 public sealed class LineageRecovery
 {
@@ -31,8 +32,8 @@ public sealed class LineageRecovery
     public BackendLineage From { get; }
 
     /// <summary>
-    /// Gets the advanced lineage, from <see cref="LineageRecoveryStep.GenerationAdvanced"/> on: always
-    /// <see cref="From"/> with its generation plus one; otherwise <see langword="null"/>.
+    /// Gets the lineage the generation advance targets, from <see cref="LineageRecoveryStep.GenerationAdvanced"/> on:
+    /// always <see cref="From"/> with its generation plus one; otherwise <see langword="null"/>.
     /// </summary>
     public BackendLineage? To { get; }
 
@@ -42,10 +43,10 @@ public sealed class LineageRecovery
     /// <summary>Gets one evidence hash per step reached, in step order.</summary>
     public IReadOnlyList<string> StepEvidence { get; }
 
-    /// <summary>Gets whether the shard may reopen: only at <see cref="LineageRecoveryStep.Reopened"/>.</summary>
-    public bool AuthorizesReopening => Step == LineageRecoveryStep.Reopened;
-
-    /// <summary>Begins a recovery by closing the shard's write activation.</summary>
+    /// <summary>
+    /// Builds the first step request, <see cref="LineageRecoveryStep.Closed"/>, for closing the shard's write
+    /// activation.
+    /// </summary>
     /// <param name="recoveryId">The recovery's identifier.</param>
     /// <param name="from">The shard's current lineage.</param>
     /// <param name="closureEvidenceHash">The SHA-256 hex of the closure evidence.</param>
@@ -62,7 +63,7 @@ public sealed class LineageRecovery
             [EvidenceGuard.Sha256Hex(closureEvidenceHash, nameof(closureEvidenceHash))]);
     }
 
-    /// <summary>Records that old execution is excluded.</summary>
+    /// <summary>Builds the <see cref="LineageRecoveryStep.Excluded"/> step request.</summary>
     /// <param name="exclusionEvidenceHash">The SHA-256 hex of the exclusion evidence.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.Excluded"/>.</returns>
     /// <remarks>The evidence must show old execution is technically excluded (not a runbook step).</remarks>
@@ -71,7 +72,10 @@ public sealed class LineageRecovery
     public LineageRecovery Exclude(string exclusionEvidenceHash) =>
         Advance(LineageRecoveryStep.Excluded, exclusionEvidenceHash, nameof(exclusionEvidenceHash));
 
-    /// <summary>Advances to <c>From.Generation + 1</c>; the caller cannot choose the generation.</summary>
+    /// <summary>
+    /// Builds the <see cref="LineageRecoveryStep.GenerationAdvanced"/> step request, to <c>From.Generation + 1</c>; the
+    /// caller cannot choose the generation.
+    /// </summary>
     /// <param name="advanceEvidenceHash">The SHA-256 hex of the advance request's sealed evidence.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.GenerationAdvanced"/>, with <see cref="To"/> set.</returns>
     /// <remarks>
@@ -86,13 +90,17 @@ public sealed class LineageRecovery
     public LineageRecovery AdvanceGeneration(string advanceEvidenceHash) =>
         Advance(LineageRecoveryStep.GenerationAdvanced, advanceEvidenceHash, nameof(advanceEvidenceHash));
 
-    /// <summary>Records the witness's confirmation of the advanced lineage.</summary>
+    /// <summary>
+    /// Builds the <see cref="LineageRecoveryStep.WitnessVerified"/> step request, refusing a witness whose lineage is
+    /// not <see cref="To"/>.
+    /// </summary>
     /// <param name="witness">The observation of the shard's lineage marker.</param>
     /// <param name="observationHash">The SHA-256 hex of the observation evidence.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.WitnessVerified"/>.</returns>
     /// <remarks>
-    /// Checks the observed lineage only. The register's <see cref="IBackendLineageAuthority.RecordAsync"/> also refuses
-    /// the step unless the witness's marker is the shard's registered current marker.
+    /// Grants nothing: it is a lineage consistency check only. The register verifies the witness itself, including the
+    /// exact registered marker, before <see cref="IBackendLineageAuthority.RecordAsync"/> records
+    /// <see cref="LineageRecoveryStep.WitnessVerified"/>.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="witness"/> is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
@@ -109,7 +117,9 @@ public sealed class LineageRecovery
             : throw new InvalidOperationException("The witness does not confirm the advanced lineage.");
     }
 
-    /// <summary>Records the seal over the recovery's evidence.</summary>
+    /// <summary>
+    /// Builds the <see cref="LineageRecoveryStep.Sealed"/> step request, carrying the seal over the recovery's evidence.
+    /// </summary>
     /// <param name="evidenceSealHash">The SHA-256 hex of the evidence seal.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.Sealed"/>.</returns>
     /// <exception cref="InvalidOperationException">The recovery is not at <see cref="LineageRecoveryStep.WitnessVerified"/>.</exception>
@@ -117,13 +127,22 @@ public sealed class LineageRecovery
     public LineageRecovery Seal(string evidenceSealHash) =>
         Advance(LineageRecoveryStep.Sealed, evidenceSealHash, nameof(evidenceSealHash));
 
-    /// <summary>Records the authorization to reopen the shard.</summary>
-    /// <param name="reopenAuthorizationHash">The SHA-256 hex of the reopen authorization.</param>
-    /// <returns>The recovery at <see cref="LineageRecoveryStep.Reopened"/>, which authorizes reopening.</returns>
+    /// <summary>
+    /// Builds the <see cref="LineageRecoveryStep.Reopened"/> step request only. The shard may reopen only on the
+    /// register's durable record of <see cref="LineageRecoveryStep.Reopened"/>. A
+    /// <see cref="IBackendLineageAuthority.RecordAsync"/> whose outcome is unknown doesn't count: the shard stays closed
+    /// until the register confirms the record (issue #109).
+    /// </summary>
+    /// <param name="reopenEvidenceHash">The SHA-256 hex of the reopen evidence.</param>
+    /// <returns>
+    /// The recovery at <see cref="LineageRecoveryStep.Reopened"/>: a request for the register, which authorizes
+    /// nothing. No <see cref="LineageRecovery"/> value, including one rebuilt by <see cref="Restore"/>, authorizes
+    /// reopening.
+    /// </returns>
     /// <exception cref="InvalidOperationException">The recovery is not at <see cref="LineageRecoveryStep.Sealed"/>.</exception>
     /// <exception cref="ArgumentException">The hash is not 64 lowercase hex characters.</exception>
-    public LineageRecovery Reopen(string reopenAuthorizationHash) =>
-        Advance(LineageRecoveryStep.Reopened, reopenAuthorizationHash, nameof(reopenAuthorizationHash));
+    public LineageRecovery Reopen(string reopenEvidenceHash) =>
+        Advance(LineageRecoveryStep.Reopened, reopenEvidenceHash, nameof(reopenEvidenceHash));
 
     /// <summary>Rebuilds a persisted recovery, checking consistency only; trust comes from the authority.</summary>
     /// <param name="recoveryId">The recovery's identifier.</param>

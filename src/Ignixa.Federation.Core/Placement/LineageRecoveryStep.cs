@@ -5,37 +5,47 @@ namespace Ignixa.Federation.Core.Placement;
 /// <summary>
 /// The steps of a shard's lineage recovery, in their only legal order. The values are persisted tags and never change.
 /// </summary>
-/// <remarks>Each value is also the number of evidence hashes a recovery at that step carries.</remarks>
+/// <remarks>
+/// Each value is also the number of evidence hashes a recovery at that step carries. A step value grants nothing: only
+/// the register's durable record of a step (<see cref="IBackendLineageAuthority.RecordAsync"/>) takes effect.
+/// </remarks>
 [SuppressMessage(
     "Design",
     "CA1008:Enums should have zero value",
     Justification = "Zero is deliberately undefined so a default value is never a recovery step.")]
 public enum LineageRecoveryStep
 {
-    /// <summary>The shard's write activation is closed; its evidence attests that no new mutation is authorized.</summary>
+    /// <summary>
+    /// The closure step; its evidence must show the shard's write activation closed, so that no new mutation is
+    /// authorized.
+    /// </summary>
     Closed = 1,
 
     /// <summary>
-    /// Old execution is excluded; its evidence attests a technical control (not a runbook step) that keeps every
+    /// The exclusion step; its evidence must show a technical control (not a runbook step) that keeps every
     /// pre-recovery writer from reaching the backend.
     /// </summary>
     Excluded = 2,
 
     /// <summary>
-    /// The register advanced the generation by one; its evidence is the advance request's sealed evidence. The
-    /// register's durable record of this step is the advance itself, a compare-and-set on the previous generation.
+    /// The generation advance by one; its evidence is the advance request's sealed evidence. Only the register's
+    /// durable record of this step is the advance, a compare-and-set on the previous generation.
     /// </summary>
     GenerationAdvanced = 3,
 
     /// <summary>
-    /// The lineage marker was installed and observed; its evidence attests that a primary-only, authenticated
-    /// observation confirmed the advanced lineage.
+    /// The witness step; its evidence must show the lineage marker installed and a primary-only, authenticated
+    /// observation of the advanced lineage. The register verifies it, including the exact registered marker, before
+    /// recording this step.
     /// </summary>
     WitnessVerified = 4,
 
-    /// <summary>The recovery's evidence is sealed; its evidence is the seal over every earlier step's evidence.</summary>
+    /// <summary>The sealing step; its evidence is the seal over every earlier step's evidence.</summary>
     Sealed = 5,
 
-    /// <summary>The shard may reopen; its evidence is the reopen authorization.</summary>
+    /// <summary>
+    /// The reopen step; its evidence is the reopen evidence the register verifies. The shard may reopen only on the
+    /// register's durable record of this step.
+    /// </summary>
     Reopened = 6,
 }

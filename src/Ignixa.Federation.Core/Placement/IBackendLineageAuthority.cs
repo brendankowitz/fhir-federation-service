@@ -80,6 +80,11 @@ public interface IBackendLineageAuthority
     /// the loser gets <see cref="InvalidOperationException"/>, or <see cref="PlacementUnavailableException"/> when its
     /// outcome is unknown.
     /// </para>
+    /// <para>
+    /// Likewise, only the durable record of the <see cref="LineageRecoveryStep.Reopened"/> step lets the shard reopen. A
+    /// call whose outcome is unknown doesn't count: the shard stays closed until the register confirms the record
+    /// (issue #109).
+    /// </para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery, is a new recovery while

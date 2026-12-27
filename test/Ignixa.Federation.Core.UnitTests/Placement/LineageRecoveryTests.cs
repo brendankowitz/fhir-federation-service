@@ -56,7 +56,6 @@ public sealed class LineageRecoveryTests
         path.ShouldAllBe(recovery => recovery.RecoveryId == RecoveryId && recovery.From == From);
         path.Select(recovery => recovery.StepEvidence.Count).ShouldBe([1, 2, 3, 4, 5, 6]);
         reopened.StepEvidence.ShouldBe([Hash(1), Hash(2), Hash(3), Hash(4), Hash(5), Hash(6)]);
-        path.Select(recovery => recovery.AuthorizesReopening).ShouldBe([false, false, false, false, false, true]);
         closed.To.ShouldBeNull();
         excluded.To.ShouldBeNull();
         path.Skip(2).ShouldAllBe(recovery => recovery.To == Advanced);
@@ -101,13 +100,12 @@ public sealed class LineageRecoveryTests
 
     [Theory]
     [MemberData(nameof(EveryStep))]
-    public void Restore_AuthorizesReopeningOnlyAtReopened(LineageRecoveryStep step)
+    public void Restore_RebuildsTheStepEvidenceAndTarget(LineageRecoveryStep step)
     {
         LineageRecovery restored = LineageRecovery.Restore(RecoveryId, From, step, Evidence(step));
 
         restored.Step.ShouldBe(step);
         restored.StepEvidence.ShouldBe(Evidence(step));
-        restored.AuthorizesReopening.ShouldBe(step == LineageRecoveryStep.Reopened);
         restored.To.ShouldBe(step >= LineageRecoveryStep.GenerationAdvanced ? Advanced : null);
     }
 

@@ -5,9 +5,13 @@ using Ignixa.Federation.Core.Shards;
 namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
-/// The alias-to-<see cref="ShardId"/> bindings persisted with one write activation. Once writes have been activated an
-/// alias is never renamed or reused: a renamed shard is a new shard with a new lineage.
+/// One write activation's alias-to-<see cref="ShardId"/> bindings, as the activation persists them. Once writes have
+/// been activated an alias is never renamed or reused: a renamed shard is a new shard with a new lineage.
 /// </summary>
+/// <remarks>
+/// The checks only refuse, and they mean something only for bindings read from the activation's persisted record;
+/// constructing a value binds nothing.
+/// </remarks>
 public sealed class ActivationShardBindings
 {
     private readonly FrozenDictionary<ShardAlias, ShardId> _idByAlias;
@@ -38,7 +42,7 @@ public sealed class ActivationShardBindings
         _aliasById = all.ToFrozenDictionary(binding => binding.Shard, binding => binding.Alias);
     }
 
-    /// <summary>Gets the write activation these bindings were persisted with.</summary>
+    /// <summary>Gets the write activation the bindings belong to.</summary>
     public Guid ActivationId { get; }
 
     /// <summary>Gets the bindings in ordinal alias order.</summary>

@@ -82,7 +82,10 @@ public sealed class AdmissionBinding
     /// <summary>Gets the sentinel frozen for each create target; empty when there is none.</summary>
     public FrozenDictionary<QualifiedIdentity, SentinelId> Sentinels { get; }
 
-    /// <summary>Gets each sentinel's exact identity, reserved in the same unit as its target and never committed.</summary>
+    /// <summary>
+    /// Gets each sentinel's exact identity, on its target's shard and type; the catalog reserves it with its target
+    /// and never commits it.
+    /// </summary>
     public IEnumerable<QualifiedIdentity> SentinelIdentities => Sentinels.Select(pair => pair.Value.For(pair.Key));
 }
 
