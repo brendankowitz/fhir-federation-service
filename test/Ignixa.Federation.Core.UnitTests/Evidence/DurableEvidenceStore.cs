@@ -93,10 +93,40 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         }
     }
 
+    /// <summary>
+    /// Gets or sets a hook awaited at the start of every append, before cancellation is checked: a test uses it to act
+    /// at an exact point of a commit sequence (cancel, or change SQL under the unit) before the append proceeds.
+    /// </summary>
+    public Func<Boundary, Task>? BeforeAppend { get; set; }
+
     /// <inheritdoc/>
-    public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default)
+    public async Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(record);
+        await HookAsync(Boundary.Record).ConfigureAwait(false);
+        return await AppendRecord(record, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        await HookAsync(Boundary.Manifest).ConfigureAwait(false);
+        return await AppendManifest(manifest, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(seal);
+        await HookAsync(Boundary.Seal).ConfigureAwait(false);
+        return await AppendSeal(seal, cancellationToken).ConfigureAwait(false);
+    }
+
+    private Task HookAsync(Boundary boundary) => BeforeAppend is { } hook ? hook(boundary) : Task.CompletedTask;
+
+    private Task<EvidenceReceipt> AppendRecord(EvidenceRecord record, CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         byte[] bytes = Canonical(record, withTime: true);
         string decision = Encoding.UTF8.GetString(Canonical(record, withTime: false));
@@ -122,10 +152,8 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         }
     }
 
-    /// <inheritdoc/>
-    public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
+    private Task<ManifestReceipt> AppendManifest(EvidenceManifest manifest, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(manifest);
         cancellationToken.ThrowIfCancellationRequested();
         string canonical = Canonical(manifest);
         var candidate = new ManifestReceipt(manifest.AttemptId, Hash(Encoding.UTF8.GetBytes(canonical)));
@@ -173,10 +201,8 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         }
     }
 
-    /// <inheritdoc/>
-    public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default)
+    private Task<SealReceipt> AppendSeal(CommitSeal seal, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(seal);
         cancellationToken.ThrowIfCancellationRequested();
         Guid attempt = seal.Manifest.AttemptId;
         DateTimeOffset utc = Clock.GetUtcNow();
