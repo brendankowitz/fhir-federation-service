@@ -329,7 +329,10 @@ public interface IPlacementCatalog
     /// is always a canonical sentinel on the target's shard and type.
     /// </param>
     /// <param name="placementKey">The key the target is placed by.</param>
-    /// <param name="reservationOwner">The ledger-derived owner of both rows; never a raw caller key.</param>
+    /// <param name="reservationOwner">
+    /// The ledger-derived owner of both rows; never a raw caller key. It is provisional until freeze verifies it (see
+    /// the remarks).
+    /// </param>
     /// <param name="unit">The live unit the pair joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the reservation.</param>
     /// <returns>
@@ -380,13 +383,24 @@ public interface IPlacementCatalog
     /// ahead of every conflict and is never repaired: no missing row is inserted.
     /// </para>
     /// <para>
-    /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one create (a batch
-    /// child has its own owner; see <see cref="ReservationOwner"/>), and that create's admission binding froze
-    /// <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation that create makes for that target is
-    /// this pair, so a target the same owner holds without that sentinel can only be a broken half of it. The owner is
-    /// derived from the ledger kind and lookup, not from the admission, so this holds only because a lookup is never
-    /// admitted again while catalog rows it owns exist: pruning keeps a tombstone that refuses it (see the Ledger key
-    /// tombstones obligation in the write-placement design).
+    /// <b>The owner is verified at freeze.</b> The provider may insert <paramref name="reservationOwner"/> as supplied;
+    /// it is provisional until the unit freezes. At freeze, before evidence append, every newly reserved pair is matched
+    /// bijectively to its owning create entry in the same unit's winning <c>Claimed</c> binding, irrespective of
+    /// enlistment order; the expected owner is derived from that entry's ledger kind and lookup, or its stable keyed
+    /// child key, and both provisional rows and any pair index the provider keeps are verified against that owner and
+    /// the frozen sentinel map. A missing, ambiguous or differing binding aborts the unit. An existing admission reuses
+    /// its frozen reservations and never reserves again. Census-owned identities use their separate deterministic
+    /// derivation and do not establish create pairs. No provider implements this yet, and create commits may not be
+    /// enabled until one does (see the Expected owner obligation in the write-placement design).
+    /// </para>
+    /// <para>
+    /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one create for this
+    /// target (a batch child has its own owner; see <see cref="ReservationOwner"/>), and that create's admission
+    /// binding froze <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation that create makes for
+    /// that target is this pair, so a target the same owner holds without that sentinel can only be a broken half of
+    /// it. The owner is derived from the ledger kind and lookup, not from the admission, so this holds only because a
+    /// lookup is never admitted again while catalog rows it owns exist: pruning keeps a tombstone that refuses it (see
+    /// the Ledger key tombstones obligation in the write-placement design).
     /// </para>
     /// <para>
     /// <b>Limit: another owner's half pair is not detected here.</b> The provider identifies a pair only through

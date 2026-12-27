@@ -287,7 +287,7 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   [Lineage exclusion](docs/vnext/write-placement.md#lineage-exclusion).
 
 - **Core placement: addendum 9 rulings carried in the #139 PR, catalog obligations for pending membership, doom,
-  the counter after a restore and the commit refusal (vNext
+  the counter after a restore, the commit refusal, pruned keys and the create pair's expected owner (vNext
   [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML only).**
   Every read, standalone or enlisted, checks pending membership for every dependency it consumes, immutable
   assignments outside K included. Any failed catalog operation dooms its unit, including cancellation and failures
@@ -300,8 +300,18 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   identity, under closed F and exclusive C, sets the catalog counter to the fully accounted H, never decrements it,
   and keeps recovery closed when the counter is above H or H is below a verified watermark; the next mutation gets
   H+1. The catalog commit refusal stays until every enabled transition can bind, protect, seal, reopen and verify its
-  replay facts, recovery from zero surviving SQL included. See
-  [Placement catalog contract](docs/vnext/write-placement.md#placement-catalog-contract-proposed).
+  replay facts, recovery from zero surviving SQL included. After authorization, reuse of an authenticated tombstoned
+  (pruned) key returns `422` `invalid` with its own message, whatever the submitted fingerprint, without `Retry-After`,
+  admission or dispatch, and never as a fingerprint mismatch; until authenticated tombstone reads exist, or if one does
+  not verify, the answer is a payload-free `503`. The owner a create's reservation is given is provisional: at freeze,
+  before evidence append, every newly reserved pair is matched bijectively to its create entry in the unit's winning
+  `Claimed` binding and checked against the owner derived from that entry, and a missing, ambiguous or differing
+  binding aborts the unit; a restore rebuilds pairs from the frozen sentinel map, never by grouping rows with equal
+  owners, and create commits may not be enabled until this is implemented. A reservation owner names one create for
+  this target. The pre-send check and the pair inventory count only admissions whose commit is confirmed, so durable
+  evidence from a proven rollback needs no pair. See
+  [Placement catalog contract](docs/vnext/write-placement.md#placement-catalog-contract-proposed) and
+  [Provider obligations not yet demonstrated](docs/vnext/write-placement.md#provider-obligations-not-yet-demonstrated).
 
 - **Core placement: the admission binding freezes the request's top-level interaction (vNext
   [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139)).** `AdmissionBinding` takes a required
