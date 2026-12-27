@@ -38,6 +38,10 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// The most <see cref="IReplayFactProtector.Seal"/> may add to the plaintext, in bytes: nonce, tag and any
     /// algorithm or key-version header. AES-256-GCM adds 28.
     /// </summary>
+    /// <remarks>
+    /// A crypto-shredding erasure decision with a per-record wrapped key may need more overhead than this; evidence
+    /// format v1 is not frozen, so the bound can still change.
+    /// </remarks>
     public const int MaxSealOverheadBytes = 256;
 
     /// <summary>The largest ciphertext accepted on write or read, in bytes.</summary>
@@ -45,6 +49,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
 
     /// <summary>The length of the canonical base64 text of a <see cref="MaxCiphertextBytes"/> ciphertext.</summary>
     internal const int MaxEncodedCiphertextLength = (MaxCiphertextBytes + 2) / 3 * 4;
+
+    /// <summary>The one message of every stored-payload read failure.</summary>
+    internal const string MalformedMessage = "The stored protected payload is malformed or out of bounds.";
 
     private readonly byte[] ciphertext;
 
@@ -58,8 +65,12 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     public int KeyVersion { get; }
 
     /// <summary>Gets a read-only view of the stored ciphertext.</summary>
+    /// <remarks>
+    /// A span, not a <see cref="ReadOnlyMemory{T}"/>: a memory over the private array would hand that array back
+    /// through <c>MemoryMarshal.TryGetArray</c>, and mutating it would change the payload's hash and equality.
+    /// </remarks>
     [DebuggerBrowsable(DebuggerBrowsableState.Never)]
-    public ReadOnlyMemory<byte> Ciphertext => ciphertext;
+    public ReadOnlySpan<byte> Ciphertext => ciphertext;
 
     /// <summary>Gets the ciphertext length in bytes.</summary>
     public int Length => ciphertext.Length;
@@ -76,7 +87,8 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <paramref name="plaintext"/> exceeds <see cref="MaxPlaintextBytes"/>; the protector is not called.
     /// </exception>
     /// <exception cref="CryptographicException">
-    /// The protector failed, or returned an empty result or one longer than <see cref="MaxCiphertextBytes"/>.
+    /// The protector failed, or returned an empty result or one more than <see cref="MaxSealOverheadBytes"/> longer
+    /// than the plaintext (and so possibly longer than <see cref="MaxCiphertextBytes"/>).
     /// </exception>
     public static ProtectedPayload Seal(
         IReplayFactProtector protector,
@@ -91,11 +103,13 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
             throw new ArgumentException($"The plaintext must be at most {MaxPlaintextBytes} bytes.", nameof(plaintext));
         }
 
+        // The plaintext is within MaxPlaintextBytes, so the relative bound also keeps the output within
+        // MaxCiphertextBytes.
         byte[]? sealedBytes = protector.Seal(keyVersion, plaintext, associatedData);
-        if (sealedBytes is null || sealedBytes.Length == 0 || sealedBytes.Length > MaxCiphertextBytes)
+        if (sealedBytes is null || sealedBytes.Length == 0 || sealedBytes.Length - plaintext.Length > MaxSealOverheadBytes)
         {
             throw new CryptographicException(
-                $"The protector must return 1 to {MaxCiphertextBytes} bytes of ciphertext.");
+                $"The protector must return a non-empty ciphertext at most {MaxSealOverheadBytes} bytes longer than the plaintext.");
         }
 
         // The protector may keep its array; the payload owns its own copy.
@@ -103,32 +117,38 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     }
 
     /// <summary>
-    /// Decides whether an existing <see cref="EvidenceTransitions.ClaimFacts"/> blob can be adopted after a
-    /// create-only conflict, in place of a freshly sealed candidate for the same record.
+    /// Decides whether the payload of an existing <see cref="EvidenceTransitions.ClaimFacts"/> blob permits adoption
+    /// after a create-only conflict; the caller still checks every other field.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Ciphertext is randomized, so a retry that reseals the same facts never matches the stored bytes. Adoption
-    /// therefore compares plaintext: it holds only when the stored ciphertext's SHA-256 (lowercase hex, see
-    /// <see cref="ComputeCiphertextHash"/>) equals <paramref name="claimFactsHash"/>, the hash the same manifest's
-    /// <see cref="EvidenceTransitions.Claimed"/> record carries, and both payloads open, each under its own key
-    /// version and associated data, to identical plaintext.
+    /// Ciphertext is randomized, so a retry that reseals the same facts never matches the stored bytes. In addition to
+    /// every condition of the general adoption rule (see <see cref="IEvidenceWriter"/>), the payload adopts only when the
+    /// stored ciphertext's SHA-256 (lowercase hex, see <see cref="ComputeCiphertextHash"/>) equals
+    /// <paramref name="claimFactsHash"/>, and both payloads open, each under its own key version and associated data,
+    /// to identical plaintext.
+    /// </para>
+    /// <para>
+    /// <paramref name="claimFactsHash"/> is the one the same attempt's frozen <see cref="EvidenceTransitions.Claimed"/>
+    /// draft carries, never a hash recomputed from the stored blob, which would make the check vacuous. That hash was
+    /// computed from the durable stored ciphertext, created or adopted, never from a resealed candidate.
     /// </para>
     /// <para>
     /// On adoption the caller keeps the stored blob's bytes and its receipt; it never re-encrypts or rewrites them, and
-    /// the candidate is discarded. The <c>claimFactsHash</c> is always computed from the durable stored ciphertext,
-    /// never from a resealed candidate. Both plaintexts are cleared before returning.
+    /// the candidate is discarded. Both plaintexts are cleared before returning.
     /// </para>
     /// </remarks>
     /// <param name="stored">The payload read back from the existing blob.</param>
     /// <param name="storedAssociatedData">The associated data <paramref name="stored"/> was sealed with.</param>
     /// <param name="candidate">The payload this attempt sealed and failed to create.</param>
     /// <param name="candidateAssociatedData">The associated data <paramref name="candidate"/> was sealed with.</param>
-    /// <param name="claimFactsHash">The <c>claimFactsHash</c> from the same manifest's <c>Claimed</c> record.</param>
+    /// <param name="claimFactsHash">
+    /// The <c>claimFactsHash</c> from the same attempt's frozen <c>Claimed</c> draft.
+    /// </param>
     /// <param name="protector">The replay fact protector that can open both key versions.</param>
     /// <returns>
-    /// <see langword="true"/> to adopt the stored blob; <see langword="false"/> to refuse the conflict, because the
-    /// stored ciphertext does not match <paramref name="claimFactsHash"/> or the plaintexts differ.
+    /// <see langword="true"/> when the payload permits adoption; <see langword="false"/> to refuse the conflict,
+    /// because the stored ciphertext does not match <paramref name="claimFactsHash"/> or the plaintexts differ.
     /// </returns>
     /// <exception cref="ArgumentNullException">A payload, the hash or the protector is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="claimFactsHash"/> is not 64 lowercase hex characters.</exception>
@@ -209,31 +229,47 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// value's start token and is left on its end token.
     /// </summary>
     /// <remarks>
-    /// This is the only path that builds a payload from bytes, and it accepts only the stored document form: exactly
-    /// the two members in canonical order, a positive key version, and unescaped canonical base64 whose encoded length
-    /// is checked before it is decoded. It does not authenticate: the record's content hash covers these bytes, and
-    /// <see cref="Open"/> authenticates the ciphertext.
+    /// <para>
+    /// This is the only path that builds a payload from bytes. It enforces the member set, the member order and the
+    /// value forms: exactly the two members in canonical order with unescaped names, a positive integer key version,
+    /// and unescaped canonical base64 whose encoded length is checked before it is decoded. It does not enforce the
+    /// byte-level canonical form of the object (whitespace between tokens, or comments when the caller's reader skips
+    /// them): the caller guarantees that by verifying the record's content hash over the raw stored bytes before
+    /// decoding. It does not authenticate either; <see cref="Open"/> authenticates the ciphertext.
+    /// </para>
+    /// <para>
+    /// Every failure, including malformed JSON the reader itself rejects, is an <see cref="InvalidDataException"/> with
+    /// one fixed message and no inner exception, so no stored byte or position leaks.
+    /// </para>
     /// </remarks>
     /// <param name="reader">The reader over the stored record.</param>
     /// <returns>The rehydrated payload.</returns>
-    /// <exception cref="InvalidDataException">The value is not a canonical, in-bounds stored payload.</exception>
+    /// <exception cref="InvalidDataException">The value is not a well-formed, in-bounds stored payload.</exception>
     internal static ProtectedPayload ReadFrom(ref Utf8JsonReader reader)
     {
-        Expect(reader.TokenType == JsonTokenType.StartObject);
-        ExpectProperty(ref reader, "keyVersion"u8);
-        Expect(reader.Read() && reader.TokenType == JsonTokenType.Number);
-        Expect(reader.TryGetInt32(out int keyVersion) && keyVersion > 0);
+        try
+        {
+            Expect(reader.TokenType == JsonTokenType.StartObject);
+            ExpectProperty(ref reader, "keyVersion"u8);
+            Expect(reader.Read() && reader.TokenType == JsonTokenType.Number);
+            Expect(reader.TryGetInt32(out int keyVersion) && keyVersion > 0);
 
-        ExpectProperty(ref reader, "ciphertext"u8);
-        // An escaped value is refused too: its raw text holds '\', which is not in the base64 alphabet.
-        Expect(reader.Read() && reader.TokenType == JsonTokenType.String);
-        long encodedLength = reader.HasValueSequence ? reader.ValueSequence.Length : reader.ValueSpan.Length;
-        Expect(encodedLength is > 0 and <= MaxEncodedCiphertextLength);
-        byte[] ciphertext = DecodeCanonical(
-            reader.HasValueSequence ? reader.ValueSequence.ToArray() : reader.ValueSpan);
+            ExpectProperty(ref reader, "ciphertext"u8);
+            // An escaped value is refused too: its raw text holds '\', which is not in the base64 alphabet.
+            Expect(reader.Read() && reader.TokenType == JsonTokenType.String);
+            long encodedLength = reader.HasValueSequence ? reader.ValueSequence.Length : reader.ValueSpan.Length;
+            Expect(encodedLength is > 0 and <= MaxEncodedCiphertextLength);
+            byte[] ciphertext = DecodeCanonical(
+                reader.HasValueSequence ? reader.ValueSequence.ToArray() : reader.ValueSpan);
 
-        Expect(reader.Read() && reader.TokenType == JsonTokenType.EndObject);
-        return new ProtectedPayload(keyVersion, ciphertext);
+            Expect(reader.Read() && reader.TokenType == JsonTokenType.EndObject);
+            return new ProtectedPayload(keyVersion, ciphertext);
+        }
+        catch (JsonException)
+        {
+            // The reader's message names a stored byte and its position; neither leaves this method.
+            throw Malformed();
+        }
     }
 
     /// <summary>
@@ -288,7 +324,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     {
         if (!condition)
         {
-            throw new InvalidDataException("The stored protected payload is malformed or out of bounds.");
+            throw Malformed();
         }
     }
+
+    private static InvalidDataException Malformed() => new(MalformedMessage);
 }

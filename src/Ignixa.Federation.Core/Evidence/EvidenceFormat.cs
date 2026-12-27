@@ -12,8 +12,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <para>
 /// Writers emit <see cref="Version"/>. Readers dispatch on the persisted value before decoding anything else and pass
 /// it to <see cref="EnsureReadable"/>. A later format is added beside this one as a new version; this build never
-/// reinterprets a document under a version it does not know, and version 1 documents stay readable after a later
-/// version ships. Keyed identifiers and digest domains are versioned separately, through
+/// reinterprets a document under a version it does not know. Once version 1 is frozen, version 1 documents stay
+/// readable after a later version ships, and any change to their shape ships as version 2. Keyed identifiers and digest
+/// domains are versioned separately, through
 /// <see cref="Placement.PlacementLockKey.FormatVersion"/> and their <c>/v1</c> purpose domains.
 /// </para>
 /// <para>
@@ -27,7 +28,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </para>
 /// <para>
 /// Version 1 is NOT FROZEN. The owner's pending decision on erasure of protected claim facts (crypto-shredding the
-/// key version or deleting the blob) may change this envelope's shape before version 1 is relied on.
+/// key version or deleting the blob) may change this envelope's shape before version 1 is frozen. Until then no
+/// production evidence is written (dispatch is disabled and no shard is write-activated), so a change to version 1's
+/// shape breaks no stored document. After the freeze, any shape change ships as version 2.
 /// </para>
 /// </remarks>
 public static class EvidenceFormat

@@ -41,7 +41,7 @@ public sealed class ProtectedPayloadTests
 
         var aes = new TestReplayFactProtector();
         ProtectedPayload sealedFacts = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        Contains(sealedFacts.Ciphertext.Span, Facts).ShouldBeFalse();
+        Contains(sealedFacts.Ciphertext, Facts).ShouldBeFalse();
         sealedFacts.Open(aes, Aad).ShouldBe(Facts);
         Should.Throw<CryptographicException>(() => sealedFacts.Open(aes, "other"u8));
     }
@@ -94,8 +94,25 @@ public sealed class ProtectedPayloadTests
 
         payload.Ciphertext.ToArray().ShouldBe(before);
         typeof(ProtectedPayload).GetProperty(nameof(ProtectedPayload.Ciphertext))!.PropertyType
-            .ShouldBe(typeof(ReadOnlyMemory<byte>));
+            .ShouldBe(typeof(ReadOnlySpan<byte>));
         typeof(ProtectedPayload).GetProperties().ShouldAllBe(property => !property.CanWrite);
+
+        // No public property hands out a memory or array that could reach the payload's own bytes.
+        typeof(ProtectedPayload).GetProperties()
+            .Select(property => property.PropertyType)
+            .ShouldAllBe(type => type != typeof(ReadOnlyMemory<byte>) && type != typeof(Memory<byte>) && type != typeof(byte[]));
+    }
+
+    [Fact]
+    public void Seal_BoundsTheOverheadRelativeToThePlaintextAtTheEdge()
+    {
+        var atLimit = new StubProtector(overhead: ProtectedPayload.MaxSealOverheadBytes);
+        ProtectedPayload.Seal(atLimit, 1, Facts, Aad).Length.ShouldBe(Facts.Length + ProtectedPayload.MaxSealOverheadBytes);
+
+        // Far below the absolute ciphertext bound, but one byte more overhead than a protector may add.
+        var overLimit = new StubProtector(overhead: ProtectedPayload.MaxSealOverheadBytes + 1);
+        Should.Throw<CryptographicException>(() => ProtectedPayload.Seal(overLimit, 1, Facts, Aad));
+        Should.Throw<CryptographicException>(() => ProtectedPayload.Seal(overLimit, 1, [], Aad));
     }
 
     [Fact]
@@ -161,13 +178,27 @@ public sealed class ProtectedPayloadTests
     public void ReadFrom_RefusesAnythingButTheCanonicalStoredForm(string json) =>
         Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
 
+    [Theory]
+    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA")]
+    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA\"")]
+    [InlineData("{\"keyVersion\":1,\"ciph")]
+    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA\u0001AAA\"}")]
+    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA\",}")]
+    public void ReadFrom_TurnsMalformedJsonIntoTheFixedErrorWithoutTheReadersDetail(string json)
+    {
+        InvalidDataException error = Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
+
+        error.Message.ShouldBe("The stored protected payload is malformed or out of bounds.");
+        error.InnerException.ShouldBeNull();
+    }
+
     [Fact]
     public void Redaction_NamesOnlyTheKeyVersionAndLength()
     {
         var aes = new TestReplayFactProtector();
         ProtectedPayload payload = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        string base64 = Convert.ToBase64String(payload.Ciphertext.Span);
-        string hex = Convert.ToHexString(payload.Ciphertext.Span);
+        string base64 = Convert.ToBase64String(payload.Ciphertext);
+        string hex = Convert.ToHexString(payload.Ciphertext);
         string plaintext = Encoding.UTF8.GetString(Facts);
 
         foreach (string text in new[] { payload.ToString(), ClaimFactsDraft(payload).ToString() })
@@ -211,7 +242,7 @@ public sealed class ProtectedPayloadTests
         RecordHash(sameBytesV1).ShouldNotBe(RecordHash(sameBytesV2));
 
         // The claimFactsHash binds the ciphertext alone.
-        first.ComputeCiphertextHash().ShouldBe(Convert.ToHexStringLower(SHA256.HashData(first.Ciphertext.Span)));
+        first.ComputeCiphertextHash().ShouldBe(Convert.ToHexStringLower(SHA256.HashData(first.Ciphertext)));
         sameBytesV1.ComputeCiphertextHash().ShouldBe(sameBytesV2.ComputeCiphertextHash());
         first.ComputeCiphertextHash().ShouldNotBe(resealed.ComputeCiphertextHash());
     }
@@ -225,6 +256,9 @@ public sealed class ProtectedPayloadTests
         EvidenceTransitions.IsKnown(EvidenceStream.Placement, EvidenceTransitions.ClaimFacts).ShouldBeFalse();
 
         Should.Throw<ArgumentException>(() => ClaimFactsDraft(null));
+        Should.Throw<ArgumentOutOfRangeException>(
+            () => Draft(EvidenceStream.Ledger, EvidenceTransitions.ClaimFacts, payload, sequence: 2));
+        Draft(EvidenceStream.Ledger, EvidenceTransitions.Claimed, null, sequence: 2).Sequence.ShouldBe(2);
         foreach (string transition in new[]
         {
             EvidenceTransitions.Claimed, EvidenceTransitions.Dispatched, EvidenceTransitions.Completed,
@@ -324,8 +358,9 @@ public sealed class ProtectedPayloadTests
     private static EvidenceDraft ClaimFactsDraft(ProtectedPayload? payload) =>
         Draft(EvidenceStream.Ledger, EvidenceTransitions.ClaimFacts, payload);
 
-    private static EvidenceDraft Draft(EvidenceStream stream, string transition, ProtectedPayload? payload) =>
-        new(stream, Key, transition, Target, Activation, 1, Now, new Dictionary<string, string>(), payload);
+    private static EvidenceDraft Draft(
+        EvidenceStream stream, string transition, ProtectedPayload? payload, long sequence = 1) =>
+        new(stream, Key, transition, Target, Activation, sequence, Now, new Dictionary<string, string>(), payload);
 
     private static ProtectedPayload Fixed(int keyVersion, byte[] ciphertext) =>
         ProtectedPayload.Seal(new StubProtector(output: _ => ciphertext), keyVersion, [], []);

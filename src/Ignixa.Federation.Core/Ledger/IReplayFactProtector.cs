@@ -20,7 +20,8 @@ namespace Ignixa.Federation.Core.Ledger;
 /// </para>
 /// <para>
 /// When the protector seals a <see cref="Evidence.ProtectedPayload"/>, its output must be at most
-/// <see cref="Evidence.ProtectedPayload.MaxSealOverheadBytes"/> longer than the plaintext; a longer result is refused.
+/// <see cref="Evidence.ProtectedPayload.MaxSealOverheadBytes"/> longer than the plaintext;
+/// <see cref="Evidence.ProtectedPayload.Seal"/> refuses a longer result.
 /// That payload's associated data is built by the claim-facts envelope's codec, the same way
 /// <see cref="LedgerReplayFacts"/> builds its own.
 /// </para>

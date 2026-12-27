@@ -34,7 +34,7 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </param>
 /// <param name="Payload">
 /// The sealed claim facts. Required on, and allowed only on, the <see cref="EvidenceStream.Ledger"/> stream's
-/// <see cref="EvidenceTransitions.ClaimFacts"/> record; null for every other record.
+/// <see cref="EvidenceTransitions.ClaimFacts"/> record, which must be at sequence 1; null for every other record.
 /// </param>
 public sealed record EvidenceDraft(
     EvidenceStream Stream,
@@ -91,10 +91,10 @@ public sealed record EvidenceDraft(
 
     /// <summary>Gets the sealed claim facts of a ledger <see cref="EvidenceTransitions.ClaimFacts"/> record, otherwise null.</summary>
     /// <remarks>
-    /// The record's sequence is not checked here, as for every transition: the claim-facts envelope is sequence 1 on
-    /// its own chain, and providers write it only there.
+    /// The claim-facts envelope is sequence 1 on its own chain, so a ledger <see cref="EvidenceTransitions.ClaimFacts"/>
+    /// draft at any other sequence is refused.
     /// </remarks>
-    public ProtectedPayload? Payload { get; } = GatePayload(Stream, Transition, Payload);
+    public ProtectedPayload? Payload { get; } = GatePayload(Stream, Transition, Sequence, Payload);
 
     /// <summary>
     /// Binds the validated draft to the locked head or actual earlier in-unit receipt, absent only at genesis.
@@ -170,9 +170,19 @@ public sealed record EvidenceDraft(
             : throw new ArgumentException("Unknown transition for the stream.", nameof(transition));
     }
 
-    private static ProtectedPayload? GatePayload(EvidenceStream stream, string transition, ProtectedPayload? payload)
+    private static ProtectedPayload? GatePayload(
+        EvidenceStream stream,
+        string transition,
+        long sequence,
+        ProtectedPayload? payload)
     {
         bool claimFacts = stream == EvidenceStream.Ledger && transition == EvidenceTransitions.ClaimFacts;
+        if (claimFacts && sequence != 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(sequence), sequence, "The ledger ClaimFacts record is sequence 1 on its own chain.");
+        }
+
         return (payload is not null) == claimFacts
             ? payload
             : throw new ArgumentException(
