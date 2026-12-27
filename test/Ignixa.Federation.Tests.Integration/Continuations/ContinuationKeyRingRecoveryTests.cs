@@ -326,11 +326,19 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         if (!OperatingSystem.IsWindows())
         {
+            string issued = await FirstNextAsync(replica);
             File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
             (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Description.ShouldNotBeNull().ShouldContain("readable by other users");
 
+            // A key known to be exposed is not honoured: nothing is redeemed or issued with it.
+            CloseRefreshWindow(replica);
+            (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+            (await replica.GetAsync(PagedQuery)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+
             File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly);
             (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy)).Status.ShouldBe(HealthStatus.Healthy);
+            (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+            (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
         }
     }
 

@@ -288,7 +288,14 @@ internal sealed class RingDirectory : IDisposable
         Restore();
         foreach (string file in Directory.GetFiles(Path))
         {
-            File.SetAttributes(file, FileAttributes.Normal);
+            try
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+            catch (FileNotFoundException)
+            {
+                // A replica released by the test removed its temporary file meanwhile.
+            }
         }
 
         // A replica released by the test may still be finishing a cycle on these files.

@@ -50,7 +50,6 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     // Owned by the cycle, which runs one pass at a time.
     private string? _seenKeys;
-    private DateTimeOffset? _usableUntil;
     private int _successorLockMisses;
 
     private ContinuationKeyRing(
@@ -228,7 +227,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 LogCycleFailed(_logger, ex.GetType().Name);
                 // Data Protection still holds the ring it last loaded; while that ring's key is valid this replica keeps
                 // serving, so a share outage must not take every replica out of readiness at once.
-                result = _usableUntil > DateTimeOffset.UtcNow
+                result = UsableUntil() > DateTimeOffset.UtcNow
                     ? HealthCheckResult.Degraded("The continuation key ring can't be read; serving with the keys already loaded.")
                     : HealthCheckResult.Unhealthy("The continuation key ring can't be read or used.");
             }
@@ -242,7 +241,19 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     private string LockPath => System.IO.Path.Combine(_settings.Directory!.FullName, LockFileName);
 
-    private void Publish(HealthCheckResult result) => Volatile.Write(ref _snapshot, new Snapshot(result, _usableUntil));
+    private void Publish(HealthCheckResult result) => Volatile.Write(ref _snapshot, new Snapshot(result, UsableUntil()));
+
+    /// <summary>When the loaded key stops being usable, as the gate holds it, or <see langword="null"/> when there is none.</summary>
+    private DateTimeOffset? UsableUntil() => _services.GetService<ContinuationKeyGate>()?.UsableUntil;
+
+    /// <summary>
+    /// The one place readiness and the gate learn that this replica holds no usable key: links are refused and the replica
+    /// isn't ready until a clean scan and a key load call <see cref="KeyLoaded"/>.
+    /// </summary>
+    private void NoUsableKey() => _services.GetRequiredService<ContinuationKeyGate>().UsableUntil = null;
+
+    /// <summary>The one place readiness and the gate learn that a clean scan loaded a key, usable until the given time.</summary>
+    private void KeyLoaded(DateTimeOffset usableUntil) => _services.GetRequiredService<ContinuationKeyGate>().UsableUntil = usableUntil;
 
     /// <summary>One pass: create a needed key under the lock, load the ring, and report.</summary>
     private HealthCheckResult Cycle()
@@ -252,7 +263,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         {
             // An unmounted share leaves its mountpoint behind; nothing is written there. While the loaded key is valid the
             // replica serves on, as in any outage.
-            return _usableUntil > DateTimeOffset.UtcNow
+            return UsableUntil() > DateTimeOffset.UtcNow
                 ? HealthCheckResult.Degraded($"{ContinuationKeyRingRepository.NotProvisioned} Serving with the keys already loaded.")
                 : HealthCheckResult.Unhealthy(ContinuationKeyRingRepository.NotProvisioned);
         }
@@ -261,8 +272,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         // of readiness until the files are fixed.
         if (FindExposedKey() is { } exposed)
         {
-            // Not usable again until a clean scan and a key load: an outage path must not restore readiness meanwhile.
-            _usableUntil = null;
+            // A known-exposed key is not honoured: not usable again until a clean scan and a key load, so an outage path
+            // can't restore readiness, nor the gate let links through, meanwhile.
+            NoUsableKey();
             LogExposedKey(_logger, exposed);
             return HealthCheckResult.Unhealthy(ExposedKeyMessage);
         }
@@ -279,7 +291,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             switch (TryCreateUnderLock(keys, resolver))
             {
                 case Created.Busy when need == Need.First:
-                    _usableUntil = null;
+                    NoUsableKey();
                     return HealthCheckResult.Unhealthy("Waiting for another replica to create the first continuation key.");
                 case Created.Busy:
                     successorWaiting = true;
@@ -296,16 +308,14 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         _successorLockMisses = successorWaiting && need == Need.Successor ? _successorLockMisses + 1 : 0;
         if (need == Need.First)
         {
-            _usableUntil = null;
+            NoUsableKey();
             return HealthCheckResult.Unhealthy(clock
                 ?? (writable ? "The continuation key ring has no usable key." : "The continuation key ring has no usable key and can't be written."));
         }
 
-        ContinuationKeyGate gate = _services.GetRequiredService<ContinuationKeyGate>();
-        IDataProtector probe = gate.Inner.CreateProtector(ProbePurpose);
+        IDataProtector probe = _services.GetRequiredService<ContinuationKeyGate>().Inner.CreateProtector(ProbePurpose);
         _ = probe.Unprotect(probe.Protect([1]));
-        _usableUntil = UsableUntil(current!, all, resolver);
-        gate.Usable = true;
+        KeyLoaded(LoadedUntil(current!, all, resolver));
 
         if (!writable)
         {
@@ -342,7 +352,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     /// <summary>When the loaded keys stop covering protection: the default key's expiry, or its loaded successor's.</summary>
-    private static DateTimeOffset UsableUntil(IKey current, IReadOnlyCollection<IKey> all, IDefaultKeyResolver resolver) =>
+    private static DateTimeOffset LoadedUntil(IKey current, IReadOnlyCollection<IKey> all, IDefaultKeyResolver resolver) =>
         resolver.ResolveDefaultKeyPolicy(current.ExpirationDate, all).DefaultKey is { } next && next.ExpirationDate > current.ExpirationDate
             ? next.ExpirationDate
             : current.ExpirationDate;
@@ -359,8 +369,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             // No usable key now, whatever was loaded before. Readiness says so at once, so a later step of this cycle that fails,
             // or hangs on the share, can't leave the replica reporting a key it no longer has; and links are refused at once,
             // whatever ring the framework still has cached.
-            _usableUntil = null;
-            _services.GetRequiredService<ContinuationKeyGate>().Usable = false;
+            NoUsableKey();
             Publish(HealthCheckResult.Unhealthy("The continuation key ring has no usable key."));
 
             // A key created beyond the allowed skew was made by a replica whose clock is ahead of this one; a key created

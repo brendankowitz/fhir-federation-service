@@ -166,17 +166,24 @@ internal sealed class RefreshableKeyManager(IKeyManager inner) : IKeyManager, ID
 /// </summary>
 internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IDataProtectionProvider
 {
-    private volatile bool _usable;
+    // UTC ticks of the time the loaded key stops being usable; 0 when no usable key is loaded.
+    private long _usableUntilTicks;
 
     /// <summary>Gets the framework's provider, which the cycle's own probe uses.</summary>
     public IDataProtectionProvider Inner { get; } = inner;
 
-    /// <summary>Gets or sets a value indicating whether the latest assessment found a usable key that this replica loaded.</summary>
-    public bool Usable
+    /// <summary>
+    /// Gets or sets when the key the cycle last loaded stops being usable, or <see langword="null"/> when its latest
+    /// assessment found none. Readiness publishes the same value, so the two can't disagree.
+    /// </summary>
+    public DateTimeOffset? UsableUntil
     {
-        get => _usable;
-        set => _usable = value;
+        get => Interlocked.Read(ref _usableUntilTicks) is var ticks and not 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
+        set => Interlocked.Exchange(ref _usableUntilTicks, value?.UtcTicks ?? 0);
     }
+
+    /// <summary>Gets a value indicating whether links may be protected and redeemed now.</summary>
+    public bool Usable => UsableUntil > DateTimeOffset.UtcNow;
 
     /// <inheritdoc />
     public IDataProtector CreateProtector(string purpose) => new GatedProtector(Inner.CreateProtector(purpose), this);
