@@ -34,6 +34,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // The outer bound on a wait a test expects to end: a replay blocked or stalled past it has hung.
+    private static readonly TimeSpan Long = TimeSpan.FromSeconds(60);
+
     [Fact]
     public async Task FreshDatabase_AppliesTheDefaultCatalog_CreatesTheUnitAndLedgerTables_AndVerifies()
     {
@@ -591,6 +594,93 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
         StoreFor(db.ConnectionString).Count(DurableEvidenceStore.Boundary.Record).ShouldBe(0);
+    }
+
+    // #118 (Juniper): every read feeding a replay is a locking read, so under READ_COMMITTED_SNAPSHOT a replay that meets a
+    // first claim still in flight waits for it instead of seeing L as absent: once the claim commits it gets the record (or
+    // 503 while the attempt is unsettled), never null; once it rolls back, L is absent.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReplayMeetingAFirstClaimInFlight_WaitsForIt_AndNeverSeesItAbsent(bool commits)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = fixture.Intent();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        Task<LedgerRecord?>? replay = null;
+
+        Task<int> claim = units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+            replay = Ledger(db.ConnectionString).ReadAsync(fixture.LedgerKey, Ct);
+            await Task.Delay(TimeSpan.FromSeconds(1), token);
+            replay.IsCompleted.ShouldBeFalse("the replay waits on the claim in flight");
+            if (!commits)
+            {
+                throw new ClaimAbandonedException();
+            }
+
+            await unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), token);
+            return 0;
+        }, Ct);
+
+        if (commits)
+        {
+            await claim;
+            try
+            {
+                (await replay!.WaitAsync(Long, Ct)).ShouldNotBeNull("a committed claim is never absent");
+            }
+            catch (PlacementUnavailableException)
+            {
+                // The attempt was not settled yet when the replay read it: 503, which is allowed; absence is not.
+            }
+        }
+        else
+        {
+            await Should.ThrowAsync<ClaimAbandonedException>(() => claim);
+            (await replay!.WaitAsync(Long, Ct)).ShouldBeNull("the claim rolled back");
+        }
+    }
+
+    // #118 (Juniper): the wait on a claim in flight is bounded by the command timeout and ends in 503.
+    [Fact]
+    public async Task AReplayBlockedPastTheCommandTimeout_Is503()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = fixture.Intent();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        SqlMutationLedger impatient = Ledger(new SqlConnectionStringBuilder(db.ConnectionString) { CommandTimeout = 2 }.ConnectionString);
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await Should.ThrowAsync<ClaimAbandonedException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+            await Should.ThrowAsync<PlacementUnavailableException>(() => impatient.ReadAsync(fixture.LedgerKey, Ct).WaitAsync(Long, Ct));
+            throw new ClaimAbandonedException();
+        }, Ct));
+    }
+
+    private sealed class ClaimAbandonedException : Exception
+    {
+        public ClaimAbandonedException()
+        {
+        }
+
+        public ClaimAbandonedException(string message)
+            : base(message)
+        {
+        }
+
+        public ClaimAbandonedException(string message, Exception innerException)
+            : base(message, innerException)
+        {
+        }
     }
 
     // #118: an update or a delete writes its ClaimFacts record before its Claimed record, in one attempt, and a read opens

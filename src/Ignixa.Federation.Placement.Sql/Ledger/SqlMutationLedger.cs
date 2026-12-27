@@ -64,14 +64,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
         SELECT COUNT_BIG(*),
                COALESCE(SUM(CASE WHEN [AdmissionId] = @admissionId THEN 1 ELSE 0 END), 0),
                HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), [IdentityKey], 2)), '') WITHIN GROUP (ORDER BY [IdentityKey]))
-        FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;
+        FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
     // The latest attempt on the ledger key's lock and whether it is settled (has a seal row).
     private const string LatestLedgerAttempt =
         """
-        SELECT TOP (1) CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
-        FROM [unit].[PendingMembership] p
+        SELECT TOP (1) CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
+        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK)
         WHERE p.[KeyClass] = 1 AND p.[Keyed] = @keyed
         ORDER BY p.[AttemptSeq] DESC;
         """;
@@ -84,11 +84,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
         WHERE [Stream] = @stream AND [Sequence] = 1 AND [RecordKey] IN (@claimed, @claimFacts);
         """;
 
+    // Every read that feeds a replay decision is a locking read (READCOMMITTEDLOCK), never a row version: under
+    // READ_COMMITTED_SNAPSHOT a row-versioned read would see a first claim still in flight as absent, and a replay could
+    // then claim again. A locking read waits for that claim to commit or roll back, bounded by the command timeout (503).
     private const string ReadIntent =
         """
         SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]
-        FROM [ledger].[Intent] WHERE [LedgerKey] = @ledgerKey;
-        SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;
+        FROM [ledger].[Intent] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
+        SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
     private readonly string _connectionString;
