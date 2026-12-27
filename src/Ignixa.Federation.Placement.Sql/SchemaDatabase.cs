@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Data;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -13,6 +14,12 @@ internal static class SchemaDatabase
 {
     /// <summary>The history table's two-part name, as <c>OBJECT_ID</c> takes it.</summary>
     internal const string HistoryTable = "[control].[SchemaMigration]";
+
+    /// <summary>The history table's name within the control schema, unquoted.</summary>
+    internal const string HistoryTableName = "SchemaMigration";
+
+    /// <summary>The history columns <see cref="ReadHistoryAsync"/> decodes, in the order it selects them.</summary>
+    internal static readonly ImmutableArray<string> HistoryColumns = ["Set", "Version", "Name", "Sha256", "Sequence"];
 
     /// <summary>Reads <c>DB_NAME()</c>: the database the server put the session in, spelled as the server stores it.</summary>
     public static async Task<string> ReadDatabaseNameAsync(SqlConnection connection, CancellationToken cancellationToken) =>
@@ -66,7 +73,7 @@ internal static class SchemaDatabase
         await using SqlCommand command = Command(
             connection,
             transaction: null,
-            $"SELECT [Set], [Version], [Name], [Sha256], [Sequence] FROM {HistoryTable};");
+            $"SELECT {string.Join(", ", HistoryColumns.Select(column => $"[{column}]"))} FROM {HistoryTable};");
         await using SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var rows = new List<AppliedMigration>();
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))

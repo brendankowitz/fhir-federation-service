@@ -218,6 +218,33 @@ public sealed class SchemaManifestTests
         expected.Differences(expected).ShouldBeEmpty();
     }
 
+    [Fact]
+    public void Differences_ReportTheFoundShapesDiscrepanciesFirst()
+    {
+        SchemaShape expected = Shape("ledger", Table("Kept", ("column [A]", "int NOT NULL")));
+        var found = new SchemaShape(
+            "ledger",
+            [Table("Kept", ("column [A]", "int NULL"))],
+            ["[ledger] (SCHEMA) name: expected 'ledger', found 'Ledger'"]);
+
+        expected.Differences(found).ShouldBe(
+        [
+            "[ledger] (SCHEMA) name: expected 'ledger', found 'Ledger'",
+            "[ledger].[Kept] (USER_TABLE) column [A]: expected 'int NOT NULL', found 'int NULL'",
+        ]);
+    }
+
+    [Fact]
+    public void Create_RefusesShapesWithDiscrepancies_RatherThanDropThem()
+    {
+        IReadOnlyList<MigrationSet> sets = ValidSets();
+        SchemaShape unresolved =
+            new("demo", [], ["[demo] (SCHEMA) column count: the catalog lists 1, the shape holds 0"]);
+
+        Should.Throw<ArgumentException>(() => SchemaManifest.Create(sets, [Shape("control"), unresolved]))
+            .Message.ShouldContain("[demo] (SCHEMA) column count: the catalog lists 1, the shape holds 0");
+    }
+
     private static IReadOnlyList<MigrationSet> ValidSets() =>
         MigrationCatalog.Load(Fixtures, "Fixtures/valid", ["control", "demo"]);
 

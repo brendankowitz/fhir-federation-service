@@ -114,6 +114,21 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         "[ledger].[Intent] (USER_TABLE) index [PK_Intent]: " +
         "expected 'PRIMARY KEY CLUSTERED ([LedgerKey] ASC)', " +
         "found 'PRIMARY KEY CLUSTERED ([LedgerKey] ASC) NO_PAGE_LOCKS'")]
+    [InlineData(
+        // The test database's collation is case-insensitive, so SCHEMA_ID(N'placement') finds [Placement]. The empty
+        // schema is re-created through EXEC because CREATE SCHEMA must begin its batch.
+        """
+        DROP SCHEMA [placement];
+        EXEC (N'CREATE SCHEMA [Placement] AUTHORIZATION [dbo];');
+        """,
+        "[placement] (SCHEMA) name: expected 'placement', found 'Placement'")]
+    [InlineData(
+        """
+        DROP SCHEMA [placement];
+        EXEC (N'CREATE SCHEMA [Placement] AUTHORIZATION [dbo];');
+        EXEC (N'CREATE TABLE [Placement].[Extra] ([Id] int NOT NULL);');
+        """,
+        "[placement].[Extra] (USER_TABLE): found, not in the manifest")]
     public async Task AChangeOutsideTheRunner_IsASchemaShapeMismatch(string change, string difference)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
@@ -249,6 +264,15 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
     [InlineData(
         "CREATE TABLE [placement].[Extra] ([Id] int NOT NULL);",
         "[placement].[Extra] (USER_TABLE): found, not in the manifest")]
+    [InlineData(
+        // The runtime identity holds no permission on [dbo].[Counter], so it cannot see the column's type; the column
+        // still reads, with a marker in place of the type. ALTER TABLE goes through EXEC because the batch compiles
+        // before the type exists.
+        """
+        CREATE TYPE [dbo].[Counter] FROM int;
+        EXEC (N'ALTER TABLE [ledger].[Intent] ADD [Extra] [dbo].[Counter] NULL;');
+        """,
+        "[ledger].[Intent] (USER_TABLE) column [Extra]: expected none, found '(unresolved type: user_type_id ")]
     public async Task TheRuntimeIdentity_WithOnlyItsDocumentedGrants_SeesAndRefusesAChange(
         string change,
         string difference)
@@ -276,5 +300,60 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
             () => PlacementSchema.VerifyAsync(runtime, Ct));
         error.Kind.ShouldBe(PlacementSchemaFailure.SchemaShapeMismatch);
         error.Message.ShouldContain(difference);
+    }
+
+    [Fact]
+    public async Task AHistoryTableThatLostADecodedColumn_IsASchemaShapeMismatch_NotAFailedQuery()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        await db.ExecuteAsync("ALTER TABLE [control].[SchemaMigration] DROP COLUMN [Name];");
+
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.VerifyAsync(db.ConnectionString, Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.SchemaShapeMismatch);
+        error.Message.ShouldContain("The history table [control].[SchemaMigration], whose rows verification reads");
+        error.Message.ShouldContain(
+            "[control].[SchemaMigration] (USER_TABLE) column [Name]: " +
+            "expected 'varchar(128) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL', found none");
+    }
+
+    [Fact]
+    public async Task TheRuntimeIdentity_WithoutSelectOrViewDefinition_IsStillPending_UnderTheManifest()
+    {
+        // The history table is hidden from this identity, so the preflight leaves it to the history read, which names
+        // the missing grant. FailClosedTests covers the unmigrated database under the default catalog.
+        await using TestDatabase db = await sql.CreateDatabaseAsync(contained: true);
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        await db.ExecuteAsync($"CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';");
+
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.VerifyAsync(db.ConnectionStringFor(Runtime, Password), Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.Pending);
+        error.Message.ShouldContain("SELECT");
+    }
+
+    [Fact]
+    public async Task TheRuntimeIdentity_WithViewDefinitionButNoSelect_StillFailsReadingTheHistory_UnderTheManifest()
+    {
+        // The preflight sees a correct history table, so the history read runs and fails on the missing SELECT.
+        const int PermissionDenied = 229;
+        await using TestDatabase db = await sql.CreateDatabaseAsync(contained: true);
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        await db.ExecuteAsync(
+            $"""
+            CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
+            GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [{Runtime}];
+            """);
+
+        SqlException error = await Should.ThrowAsync<SqlException>(
+            () => PlacementSchema.VerifyAsync(db.ConnectionStringFor(Runtime, Password), Ct));
+
+        error.Number.ShouldBe(PermissionDenied);
     }
 }

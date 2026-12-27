@@ -58,14 +58,27 @@ internal sealed class SchemaManifest
     /// Creates the manifest for <paramref name="sets"/> from the shapes a clean install of them produced.
     /// </summary>
     /// <param name="sets">The catalog's sets, in application order.</param>
-    /// <param name="shapes">One shape per set, in the same order.</param>
-    /// <exception cref="ArgumentException">The shapes do not name the sets, in order.</exception>
+    /// <param name="shapes">One shape per set, in the same order, each fully resolved.</param>
+    /// <exception cref="ArgumentException">
+    /// The shapes do not name the sets, in order, or one has <see cref="SchemaShape.Discrepancies"/>: a manifest holds
+    /// objects only, so writing it would drop them, and a clean install that the reader cannot fully resolve is a
+    /// reader defect.
+    /// </exception>
     public static SchemaManifest Create(IReadOnlyList<MigrationSet> sets, IReadOnlyList<SchemaShape> shapes)
     {
         if (!sets.Select(set => set.Name).SequenceEqual(shapes.Select(shape => shape.Set), StringComparer.Ordinal))
         {
             throw new ArgumentException(
                 "The shapes must name the catalog's sets, in application order.", nameof(shapes));
+        }
+
+        string[] discrepancies = [.. shapes.SelectMany(shape => shape.Discrepancies)];
+        if (discrepancies.Length > 0)
+        {
+            throw new ArgumentException(
+                "The shapes are not fully resolved, so no manifest can record them: " +
+                $"{string.Join("; ", discrepancies)}.",
+                nameof(shapes));
         }
 
         return new SchemaManifest([.. sets.Zip(shapes, SchemaManifestSet.For)]);

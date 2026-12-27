@@ -92,6 +92,7 @@ public static class PlacementSchema
     /// produces, as recorded in the embedded schema manifest.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The shape check compares the objects in each registered schema with the manifest: columns (type, collation,
     /// identity, computed definition, nullability and order), keys and indexes (with <c>IGNORE_DUP_KEY</c> and the
     /// row and page lock options), check, default and foreign key constraints (definition, enabled and trusted state),
@@ -101,6 +102,17 @@ public static class PlacementSchema
     /// <c>NOT FOR REPLICATION</c>, XML schema collections, row-level security predicates defined in another schema, or
     /// anything else outside the registered schemas; docs/vnext/placement-sql.md, "What verification proves", lists
     /// them all.
+    /// </para>
+    /// <para>
+    /// The checks run in this order: system database, READ_COMMITTED_SNAPSHOT, the history table's shape, the applied
+    /// history, metadata visibility, exact collations, then the full shape. The history table is compared first, on
+    /// the columns verification decodes, so drift there is a <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>
+    /// rather than a failed query; a history table that is missing or hidden from the identity still reads as
+    /// <see cref="PlacementSchemaFailure.Pending"/>. A value the identity cannot resolve, such as a column of a type it
+    /// cannot see, a schema spelled in another case on a case-insensitive catalog, or an object or column the catalog
+    /// lists but the read could not place, is a <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/> too, never a
+    /// silent omission.
+    /// </para>
     /// </remarks>
     /// <param name="connectionString">
     /// The runtime identity's connection string, naming the placement database with <c>Initial Catalog</c> or
@@ -267,6 +279,11 @@ public static class PlacementSchema
         await RequireNotSystemDatabaseAsync(connection, cancellationToken).ConfigureAwait(false);
 
         await RequireReadCommittedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (catalog.Manifest is { } historyManifest)
+        {
+            await RequireReadableHistoryAsync(connection, historyManifest, cancellationToken).ConfigureAwait(false);
+        }
+
         IReadOnlyList<AppliedMigration> history =
             await SchemaDatabase.ReadHistoryAsync(connection, cancellationToken).ConfigureAwait(false) ?? [];
         IReadOnlyList<MigrationScript> pending = catalog.Pending(history);
@@ -294,6 +311,58 @@ public static class PlacementSchema
         }
     }
 
+    /// <summary>
+    /// Refuses a history table whose decoded columns differ from the manifest's before the history is read, so drift
+    /// there is a <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/> rather than a failed query.
+    /// </summary>
+    /// <remarks>
+    /// Only an existing table this identity can see is compared. A table that is missing, or hidden because the
+    /// identity has neither <c>SELECT</c> on it nor <c>VIEW DEFINITION</c> on its schema, is left to the history read,
+    /// which reports <see cref="PlacementSchemaFailure.Pending"/> and names the missing grant. Only the columns
+    /// <see cref="SchemaDatabase.ReadHistoryAsync"/> decodes are compared, so a later script that adds a history column
+    /// still reads as pending on a database that lacks it; the full check compares the rest.
+    /// </remarks>
+    private static async Task RequireReadableHistoryAsync(
+        SqlConnection connection,
+        SchemaManifest manifest,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<SchemaShape> read = await SchemaShapeReader
+            .ReadAsync(connection, [MigrationCatalog.ControlSet], cancellationToken)
+            .ConfigureAwait(false);
+        if (HistoryTable(read[0]) is not { } found)
+        {
+            return;
+        }
+
+        SchemaShape expected = manifest.Sets.First(set => set.Name == MigrationCatalog.ControlSet).Shape;
+        SchemaObjectShape wanted = HistoryTable(expected)
+            ?? throw new InvalidOperationException(
+                $"The schema manifest's '{MigrationCatalog.ControlSet}' set has no {SchemaDatabase.HistoryTable}.");
+        string[] differences =
+        [
+            .. new SchemaShape(MigrationCatalog.ControlSet, [DecodedColumns(wanted)])
+                .Differences(new SchemaShape(MigrationCatalog.ControlSet, [DecodedColumns(found)])),
+        ];
+        if (differences.Length > 0)
+        {
+            throw ShapeMismatch(
+                $"The history table {SchemaDatabase.HistoryTable}, whose rows verification reads, differs from the " +
+                "clean-install schema manifest",
+                differences);
+        }
+
+        static SchemaObjectShape? HistoryTable(SchemaShape shape) =>
+            shape.Objects.FirstOrDefault(o => o.Name == SchemaDatabase.HistoryTableName && o.Type == "USER_TABLE");
+
+        static SchemaObjectShape DecodedColumns(SchemaObjectShape table) =>
+            new(
+                table.Name,
+                table.Type,
+                table.Parts.Where(part =>
+                    SchemaDatabase.HistoryColumns.Any(column => part.Key == $"column [{column}]")));
+    }
+
     private static async Task RequireManifestShapeAsync(
         SqlConnection connection,
         SchemaManifest manifest,
@@ -303,19 +372,22 @@ public static class PlacementSchema
             .ReadAsync(connection, [.. manifest.Sets.Select(set => set.Name)], cancellationToken)
             .ConfigureAwait(false);
         string[] differences = [.. manifest.Differences(found)];
-        if (differences.Length == 0)
+        if (differences.Length > 0)
         {
-            return;
+            throw ShapeMismatch("The placement schemas differ from the clean-install schema manifest", differences);
         }
+    }
 
+    private static PlacementSchemaException ShapeMismatch(string subject, string[] differences)
+    {
         const int Shown = 5;
         string count = differences.Length.ToString(CultureInfo.InvariantCulture);
         string more = differences.Length > Shown
             ? $"; and {(differences.Length - Shown).ToString(CultureInfo.InvariantCulture)} more"
             : string.Empty;
-        throw new PlacementSchemaException(
+        return new PlacementSchemaException(
             PlacementSchemaFailure.SchemaShapeMismatch,
-            $"The placement schemas differ from the clean-install schema manifest in {count} place(s): " +
+            $"{subject} in {count} place(s): " +
             $"{string.Join("; ", differences.Take(Shown))}{more}. The schema changes only through migration scripts; " +
             "undo the change made outside them, or rebuild the database from the migrations.");
     }

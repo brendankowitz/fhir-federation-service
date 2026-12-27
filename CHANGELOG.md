@@ -28,7 +28,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   catalog refuses to load a stale or malformed one with `MigrationCatalogException`; a container test fails when it is
   out of date, regenerates it on request, and in CI publishes the regenerated one as an artifact. A new
   `placement/0001_placement_schema` script creates the `placement` schema, so the runtime identity now also needs
-  `GRANT VIEW DEFINITION ON SCHEMA::[placement]`, and a table added to it is refused like any other.
+  `GRANT VIEW DEFINITION ON SCHEMA::[placement]`, and a table added to it is refused like any other. Reading fails
+  closed: a value the identity cannot resolve (such as a column of an alias type it cannot see) reads as an
+  `(unresolved ...)` marker and is refused, schemas are matched by id and their spelling compared, so a re-created
+  `[Placement]` is refused on a case-insensitive catalog, and a backstop refuses any object or column the catalog
+  lists but the read did not place. The history table's decoded columns are compared before its rows are read, so
+  drift there is a `SchemaShapeMismatch` rather than a failed query, while a missing or hidden history table still
+  reads as `Pending`. CI's container tests now run whenever the build succeeds, so a migration PR whose unit tests fail
+  on a stale manifest still gets the regenerated one as an artifact.
 - **Placement.Sql: refuses a script that ends the runner's transaction and begins another.** After each script the
   runner also compares `CURRENT_TRANSACTION_ID()` with the id it read when it began the transaction, and refuses a
   change with `ScriptChangedSession`. Before, `COMMIT; BEGIN TRAN;` passed the count check and failed only at commit,
