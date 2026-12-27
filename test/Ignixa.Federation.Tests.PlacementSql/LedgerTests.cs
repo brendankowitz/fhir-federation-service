@@ -666,6 +666,23 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }, Ct));
     }
 
+    // #118 (Juniper): a replay's evidence reads are bounded, whatever the store does: one that never answers and one that
+    // cancels itself are both a prompt, payload-free 503, never a hang or a TaskCanceledException.
+    [Theory]
+    [InlineData("never answers")]
+    [InlineData("cancels itself")]
+    public async Task AnEvidenceReadThatHangsOrCancelsItself_Is503(string behaviour)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        IEvidenceWriter evidence = new StallingEvidence(StoreFor(db.ConnectionString), behaviour == "never answers");
+        var ledger = new SqlMutationLedger(
+            db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence, evidenceTimeout: TimeSpan.FromMilliseconds(500));
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct).WaitAsync(Long, Ct));
+    }
+
     private sealed class ClaimAbandonedException : Exception
     {
         public ClaimAbandonedException()
@@ -681,6 +698,23 @@ public sealed class LedgerTests(SqlServerContainer sql)
             : base(message, innerException)
         {
         }
+    }
+
+    // An evidence store whose record reads never answer (ignoring cancellation) or cancel themselves.
+    private sealed class StallingEvidence(DurableEvidenceStore inner, bool neverAnswers) : IEvidenceWriter
+    {
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) => inner.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) => inner.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.GetManifestAsync(attemptId, cancellationToken);
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
+            neverAnswers ? new TaskCompletionSource<EvidenceRecord>().Task : Task.FromCanceled<EvidenceRecord>(new CancellationToken(canceled: true));
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) => inner.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.VerifySealAsync(attemptId, cancellationToken);
     }
 
     // #118: an update or a delete writes its ClaimFacts record before its Claimed record, in one attempt, and a read opens

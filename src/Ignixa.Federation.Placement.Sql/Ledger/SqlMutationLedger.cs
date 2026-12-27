@@ -99,6 +99,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
     private readonly IPlacementKeyProtector _keys;
     private readonly IReplayFactProtector _opener;
     private readonly IEvidenceWriter _evidence;
+    private readonly TimeSpan _evidenceTimeout;
 
     /// <param name="connectionString">The runtime identity's connection string.</param>
     /// <param name="federation">The configured federation identity, from which every read rebuilds L.</param>
@@ -112,15 +113,23 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// The evidence store the claim's units write to: a read opens the claim facts from its ClaimFacts record and checks
     /// them against its Claimed record and the replay facts.
     /// </param>
+    /// <param name="evidenceTimeout">
+    /// The bound on one evidence read, 30 seconds when omitted: a read still running then is abandoned, whether or not the
+    /// store honours cancellation, and the ledger read is 503.
+    /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="keys"/> or <paramref name="evidence"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="evidenceTimeout"/> is not positive.</exception>
     /// <exception cref="InvalidOperationException">No replay fact sealing is configured (<see cref="NoReplayFactSealing"/>).</exception>
-    public SqlMutationLedger(string connectionString, string federation, IPlacementKeyProtector keys, ReplayFactSealing? sealing, IEvidenceWriter evidence)
+    public SqlMutationLedger(
+        string connectionString, string federation, IPlacementKeyProtector keys, ReplayFactSealing? sealing, IEvidenceWriter evidence, TimeSpan? evidenceTimeout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         ArgumentException.ThrowIfNullOrEmpty(federation);
         ArgumentNullException.ThrowIfNull(keys);
         ArgumentNullException.ThrowIfNull(evidence);
         _evidence = evidence;
+        _evidenceTimeout = evidenceTimeout ?? TimeSpan.FromSeconds(30);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_evidenceTimeout, TimeSpan.Zero, nameof(evidenceTimeout));
         _connectionString = connectionString;
         _federation = federation;
         _keys = keys;
@@ -437,7 +446,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         {
             await using var connection = new SqlConnection(_connectionString);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            return await ReadAsync(ledgerKey, connection, transaction: null, cancellationToken).ConfigureAwait(false);
+            return await ReadAsync(ledgerKey, connection, cancellationToken).ConfigureAwait(false);
         }
         catch (SqlException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -445,23 +454,16 @@ internal sealed class SqlMutationLedger : IMutationLedger
         }
     }
 
-    /// <summary>
-    /// Reads L on a caller's connection (and transaction, if any). A short read is never trusted: the stored identities
-    /// must be exactly the ones the sealed facts recompute, so a result truncated by the session's settings is refused as
-    /// unavailable rather than returned as a smaller set.
-    /// </summary>
-    internal async Task<LedgerRecord?> ReadAsync(string ledgerKey, SqlConnection connection, SqlTransaction? transaction, CancellationToken cancellationToken)
+    // Reads L on the read's own connection, outside any transaction, so its locking reads hold nothing across the evidence
+    // reads after them. A short read is never trusted: the stored identities must be exactly the ones the sealed facts
+    // recompute, so a result truncated by the session's settings is refused as unavailable, never a smaller set.
+    private async Task<LedgerRecord?> ReadAsync(string ledgerKey, SqlConnection connection, CancellationToken cancellationToken)
     {
-        if (!IsSha256Hex(ledgerKey))
-        {
-            throw new ArgumentException("Must be 64 lowercase hex characters.", nameof(ledgerKey));
-        }
-
         StoredIntent? stored;
         var identities = new List<(string Key, Guid AdmissionId)>();
         try
         {
-            await using var read = new SqlCommand(ReadIntent, connection, transaction);
+            await using var read = new SqlCommand(ReadIntent, connection);
             read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
             await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             stored = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
@@ -497,7 +499,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
         try
         {
-            await using var latest = new SqlCommand(LatestLedgerAttempt, connection, transaction);
+            await using var latest = new SqlCommand(LatestLedgerAttempt, connection);
             latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
             {
                 Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
@@ -512,7 +514,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new PlacementUnavailableException();
         }
 
-        ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, stored.AdmissionId, facts, connection, transaction, cancellationToken).ConfigureAwait(false);
+        ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, stored.AdmissionId, facts, connection, cancellationToken).ConfigureAwait(false);
         return Verify(_federation, _keys, ledgerKey, stored, facts, target, claimFacts, identities);
     }
 
@@ -521,14 +523,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // the claim facts opened, under associated data rebuilt from the record's path (its record key), L and the stored
     // admission: never from its time or fact strings, so a record adopted on 412 opens too.
     private async Task<ClaimFacts> ReadClaimFactsAsync(
-        string ledgerKey, Guid admissionId, LedgerReplayFacts facts, SqlConnection connection, SqlTransaction? transaction, CancellationToken cancellationToken)
+        string ledgerKey, Guid admissionId, LedgerReplayFacts facts, SqlConnection connection, CancellationToken cancellationToken)
     {
         string claimedKey = LedgerRecordKey(facts);
         string claimFactsKey = ClaimFactsRecordKey(facts);
         var receipts = new Dictionary<string, EvidenceReceipt>(StringComparer.Ordinal);
         try
         {
-            await using var read = new SqlCommand(ReadClaimReceipts, connection, transaction);
+            await using var read = new SqlCommand(ReadClaimReceipts, connection);
             read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)EvidenceStream.Ledger });
             read.Parameters.Add(new SqlParameter("@claimed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimedKey) });
             read.Parameters.Add(new SqlParameter("@claimFacts", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
@@ -579,13 +581,19 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // One record read back for its receipt: it must be the receipt's attempt, position and transition, or the read is 503.
     private async Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, string transition, CancellationToken cancellationToken)
     {
+        // Bounded whatever the store does: a read still running at the bound is abandoned, even if the store ignores
+        // cancellation. Only the caller's own cancellation is cancellation; anything else, the store's own timeout or
+        // cancellation included, is the payload-free 503.
         EvidenceRecord record;
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bound.CancelAfter(_evidenceTimeout);
         try
         {
-            record = await _evidence.ReadRecordAsync(receipt, cancellationToken).ConfigureAwait(false);
+            record = await _evidence.ReadRecordAsync(receipt, bound.Token).WaitAsync(bound.Token).ConfigureAwait(false);
         }
-        catch (Exception failure) when (failure is not OperationCanceledException and not OutOfMemoryException)
+        catch (Exception failure) when (failure is not OutOfMemoryException)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             throw new PlacementUnavailableException();
         }
 
