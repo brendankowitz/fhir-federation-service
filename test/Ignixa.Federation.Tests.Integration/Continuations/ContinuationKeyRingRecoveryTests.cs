@@ -83,11 +83,16 @@ public sealed class ContinuationKeyRingRecoveryTests
     {
         using var ring = new RingDirectory();
         using var open = new ManualResetEventSlim(initialState: true);
-        var cycles = new CycleReads[] { new(), new() };
-        using SearchHost first = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: cycles[0].OnRead));
-        using SearchHost second = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: cycles[1].OnRead));
+        using var firstChecks = new CheckGate();
+        using var secondChecks = new CheckGate();
+        CheckGate[] checks = [firstChecks, secondChecks];
+        using SearchHost first = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: checks[0].OnRead));
+        using SearchHost second = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: checks[1].OnRead));
         string issued = await FirstNextAsync(first);
         Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
+
+        // With a peer holding the ring lock no check can take it, so each check reads the ring exactly once.
+        using FileStream peer = ring.HoldLock();
 
         // A replacement already on the share and loaded by both replicas (each issues under it), so the revocation is the
         // only change the replicas see afterwards.
@@ -101,11 +106,29 @@ public sealed class ContinuationKeyRingRecoveryTests
             writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
         }
 
-        // Within one check: once each replica has completed a check that read the ring after the revocation, the very next
-        // request is refused there.
-        await CycleReads.CompletedAfterAsync(cycles);
-        (await first.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
-        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        // Within one check: each replica runs exactly one check that began after the revocation and is held at the start
+        // of the next, and the very next request there is refused.
+        try
+        {
+            foreach (CheckGate check in checks)
+            {
+                check.AllowOneCheck();
+            }
+
+            for (int replica = 0; replica < checks.Length; replica++)
+            {
+                await checks[replica].OneCheckCompleted.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+                (await new[] { first, second }[replica].FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            }
+        }
+        finally
+        {
+            foreach (CheckGate check in checks)
+            {
+                check.Release();
+            }
+        }
+
         await ShouldRedeemEachOthersLinksAsync([first, second]);
         ring.KeyFiles.Length.ShouldBe(2);
     }
@@ -1063,30 +1086,41 @@ public sealed class ContinuationKeyRingRecoveryTests
             throw new NotSupportedException();
     }
 
-    // Counts a replica's own ring checks by their reads of the share, leaving out Data Protection's refreshes.
-    private sealed class CycleReads
+    // Lets exactly one of a replica's own ring checks run, then holds the next one at its start. Reads by Data Protection's
+    // refreshes don't count. Each check must read the ring once (no check can take the lock while a peer holds it).
+    private sealed class CheckGate : IDisposable
     {
+        private readonly ManualResetEventSlim _held = new(initialState: true);
+        private readonly TaskCompletionSource _completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _armed;
         private int _reads;
+
+        public Task OneCheckCompleted => _completed.Task;
 
         public void OnRead()
         {
-            if (!Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            if (Volatile.Read(ref _armed) == 0 || Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
             {
-                Interlocked.Increment(ref _reads);
+                return;
+            }
+
+            // The first read after arming began after the revocation; the second starts the next check, so the first check
+            // has finished. Hold that one until the test has made its request.
+            if (Interlocked.Increment(ref _reads) == 2)
+            {
+                _completed.TrySetResult();
+                _held.Wait(TimeSpan.FromSeconds(60));
             }
         }
 
-        // Waits until every replica has completed a check whose read began after this call. Checks run one at a time and
-        // one that takes the ring lock reads twice, so a third read means the first check that began afterwards is done.
-        public static async Task CompletedAfterAsync(CycleReads[] replicas)
+        public void AllowOneCheck()
         {
-            int[] from = [.. replicas.Select(r => Volatile.Read(ref r._reads))];
-            using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-            guard.CancelAfter(TimeSpan.FromSeconds(30));
-            while (replicas.Select((r, i) => Volatile.Read(ref r._reads) - from[i]).Any(d => d < 3))
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(20), guard.Token);
-            }
+            _held.Reset();
+            Volatile.Write(ref _armed, 1);
         }
+
+        public void Release() => _held.Set();
+
+        public void Dispose() => _held.Dispose();
     }
 }
