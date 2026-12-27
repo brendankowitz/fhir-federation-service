@@ -82,7 +82,12 @@ public sealed class EvidenceManifest
 
             heads[chain] = member.Receipt;
         }
+
+        CatalogMutations = Array.AsReadOnly(Members.Select(m => m.Receipt).Where(r => r.Chain.StartsWith(CatalogChainPrefix, StringComparison.Ordinal)).ToArray());
     }
+
+    // The chain prefix of the Placement stream's records: the catalog's effective changes.
+    private const string CatalogChainPrefix = "placement/";
 
     /// <summary>Gets the physical attempt.</summary>
     public Guid AttemptId { get; }
@@ -106,6 +111,13 @@ public sealed class EvidenceManifest
 
     /// <summary>Gets the exact prior manifests this unit relies on.</summary>
     public IReadOnlyList<ManifestReceipt> Dependencies { get; }
+
+    /// <summary>
+    /// Gets the receipts of the Placement-stream members, the catalog's effective changes, in manifest order. Their count
+    /// is n, the number of catalog versions the unit's committed range must cover (version First + i maps to the i-th);
+    /// it is derived here, never supplied by a caller. Empty for a ledger-only unit.
+    /// </summary>
+    public IReadOnlyList<EvidenceReceipt> CatalogMutations { get; }
 
     /// <summary>
     /// Computes the unit binding that every record of a frozen unit carries: SHA-256 over the length-prefixed domain
