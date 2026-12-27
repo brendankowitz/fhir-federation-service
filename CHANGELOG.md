@@ -207,6 +207,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `FederationLedgerEncryptionRefused` pages on; every refusal reason now starts at 0 per key version (#131).
   `ReplayFactSealing` refuses a take its last-seen capacity cannot cover before any refill, and a taker whose refill
   failed takes an allotment returned meanwhile.
+- **Core ledger: protected claim facts for update and delete claims (part of #118).** `ClaimFacts` (public) holds what a
+  claim froze beyond its replay facts: the identity map, each entry's pinned target and each entry's expectation, sealed
+  once per attempt as the payload of the claim's `ClaimFacts` evidence record, under associated data that excludes the
+  record's time and fact strings. `LedgerIntent.Create` takes them, `LedgerReplayFacts` carries `ClaimFactsHash`, and a
+  restored `LedgerRecord` exposes them. A claim spends two counted encryptions per body run, appends `ClaimFacts` before
+  `Claimed`, and a read requires the stored ciphertext's hash to match both `Claimed` and the replay facts, or it is 503.
+  Creates stay refused before any encryption. `ReplayFactSealing` takes a `refillTimeout`: the shared refill's own deadline.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
