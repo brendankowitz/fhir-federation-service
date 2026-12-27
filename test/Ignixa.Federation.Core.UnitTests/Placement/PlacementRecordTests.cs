@@ -77,6 +77,42 @@ public sealed class PlacementRecordTests
     }
 
     [Fact]
+    public void IdentityRecord_HoldsACanonicalSentinelOnlyAsReserved()
+    {
+        QualifiedIdentity sentinel = SentinelId.New().For(Identity);
+
+        new IdentityRecord(sentinel, Partition, 1, IdentityState.Reserved, Owner).Identity.ShouldBe(sentinel);
+        Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Committed, Owner))
+            .ParamName.ShouldBe("Identity");
+        Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Retired, Owner))
+            .ParamName.ShouldBe("Identity");
+    }
+
+    [Theory]
+    [InlineData("ixfed-m-0123456789abcdef0123456789abcdef")]
+    [InlineData("ixfed-x-0123456789abcdef0123456789abcdef")]
+    [InlineData("ixfed-")]
+    [InlineData("IXFED-S-0123456789ABCDEF0123456789ABCDEF")]
+    [InlineData("ixfed-s-0123456789ABCDEF0123456789abcdef")]
+    [InlineData("ixfed-s-0123456789abcdef")]
+    public void IdentityRecord_RefusesAnyOtherReservedIdEvenAsReserved(string id)
+    {
+        var reserved = new QualifiedIdentity(East, Patient, ResourceId.Parse(id));
+
+        Should.Throw<ArgumentException>(() => new IdentityRecord(reserved, Partition, 1, IdentityState.Reserved, Owner))
+            .ParamName.ShouldBe("Identity");
+    }
+
+    [Theory]
+    [InlineData(IdentityState.Reserved)]
+    [InlineData(IdentityState.Committed)]
+    [InlineData(IdentityState.Retired)]
+    public void IdentityRecord_AcceptsAnOrdinaryIdInEveryState(IdentityState state)
+    {
+        new IdentityRecord(Identity, Key, 1, state, Owner).State.ShouldBe(state);
+    }
+
+    [Fact]
     public void CreatePlacement_AcceptsItsOwnResourceKeyOrAPartitionKey()
     {
         new CreatePlacement(Patient, A1, Key, RequestedShard: null).Key.ShouldBe(Key);
