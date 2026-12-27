@@ -70,14 +70,24 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 - **Control stages M and E, dispatch epochs and process incarnations (vNext, dispatch still disabled).** Core
   contracts for the membership stage M and per-shard dispatch-epoch stages E, taken in the order F → M → E → K → C
   and never held while awaiting egress acknowledgement, drain, shard I/O or any other process; the only I/O under
-  them is the unit's own bounded SQL and Blob evidence work (commit steps 1–4), which aborts the transaction on
-  timeout, as under K. `PlacementControlStages` fixes their modes for
+  them is the unit's own bounded SQL and Blob evidence work
+  ([freeze, append, commit and seal steps 1–4](docs/vnext/write-placement.md#freeze-append-commit-seal)), which aborts
+  the transaction on timeout, as under K. `PlacementControlStages` fixes their modes for
   dispatch authorization, membership change and fence initiation; `IPlacementCatalog.BeginAsync` gains an overload
   that takes them. A body that discovers it needs an extra or stronger stage raises
   `PlacementLockWideningRequiredException` with the stages it needs, and `PlacementUnitRunner` restarts with the
   union of the held and required stages, never dropping or weakening one. `DispatchEpoch` and
   `ProcessIncarnation` are added as values. Contracts only: no provider takes M or E yet. See
   [write-placement](docs/vnext/write-placement.md).
+- **Single-version (V2) permit commitment bound to the whole dispatch authority (vNext, dispatch still disabled).**
+  `DispatchState.PermitCommitment` is now a `PermitCommitment` carrying an explicit `permitCommitmentVersion` beside
+  its digest. The only valid version is `2`: `PermitCommitment.Parse` refuses every other value, including `0` and
+  `1`, and the v1 frame is removed. The digest binds a new `PermitBinding` (the `DispatchScope` with its permit ID,
+  the dispatch epoch, the process incarnation, the backend lineage and the frozen dispatch digest) to the holder
+  nonce, so a change to any of them fails verification. `DispatchState.Authority` holds the binding;
+  `DispatchState.Restore` takes the commitment and authority instead of a scope and refuses one without the other,
+  and both `Restore` and `Authorize` refuse an authority for another admission or shard. See
+  [write-placement](docs/vnext/write-placement.md#permit-commitment).
 
 ### Upgrade notes
 

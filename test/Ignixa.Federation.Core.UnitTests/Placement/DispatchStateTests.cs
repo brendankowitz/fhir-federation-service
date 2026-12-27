@@ -17,6 +17,11 @@ public sealed class DispatchStateTests
     private static readonly string LedgerKey = new('b', 64);
     private static readonly string ConsumptionHash = new('d', 64);
     private static readonly DispatchScope Scope = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+    private static readonly DispatchEpoch Epoch = new(East, 4);
+    private static readonly ProcessIncarnation Incarnation = ProcessIncarnation.New();
+    private static readonly BackendLineage Lineage = new(East, Guid.NewGuid(), 2);
+    private static readonly string FrozenDigest = new('f', 64);
+    private static readonly PermitBinding Authority = AuthorityFor(Scope);
     private static readonly DateTimeOffset Deadline = DateTimeOffset.UnixEpoch.AddHours(1);
     private static readonly TimeSpan Skew = TimeSpan.FromSeconds(10);
     private static readonly DateTimeOffset After = Deadline.Add(Skew).AddTicks(1);
@@ -87,6 +92,7 @@ public sealed class DispatchStateTests
         typeof(CompletionProof).GetConstructors().ShouldBeEmpty();
         typeof(ConsumedCapability).GetConstructors().ShouldBeEmpty();
         typeof(ClaimAuthorization).GetConstructors().ShouldBeEmpty();
+        typeof(PermitCommitment).GetConstructors().ShouldBeEmpty();
         typeof(DispatchEvidence).GetConstructors().ShouldBeEmpty();
         typeof(WholeDispatchCertification).GetConstructors().ShouldBeEmpty();
     }
@@ -109,11 +115,11 @@ public sealed class DispatchStateTests
     {
         DispatchState claimed = Claim(X);
         claimed.Blocks([X]).ShouldBeFalse();
-        var authorization = new ClaimAuthorization(claimed, Scope, Fingerprint);
+        var authorization = new ClaimAuthorization(claimed, Authority, Fingerprint);
         Should.Throw<InvalidOperationException>(() => Claim(Y).Authorize(authorization, Deadline));
         Should.Throw<InvalidOperationException>(() => Claim(X).Authorize(authorization, Deadline));
-        Should.Throw<InvalidOperationException>(() => claimed.Authorize(new(claimed, Scope, new string('c', 64)), Deadline));
-        Should.Throw<InvalidOperationException>(() => claimed.Authorize(new(claimed, OtherScope(1), Fingerprint), Deadline));
+        Should.Throw<InvalidOperationException>(() => claimed.Authorize(new(claimed, Authority, new string('c', 64)), Deadline));
+        Should.Throw<InvalidOperationException>(() => claimed.Authorize(new(claimed, AuthorityFor(OtherScope(1)), Fingerprint), Deadline));
         DispatchState dispatched = claimed.Authorize(authorization, Deadline);
         dispatched.Transition.ShouldBe(EvidenceTransitions.Dispatched);
         dispatched.Blocks([X]).ShouldBeTrue();
@@ -122,7 +128,7 @@ public sealed class DispatchStateTests
         dispatched.Binding.Target.ShouldBe(Owner);
         dispatched.Binding.Fingerprint.ShouldBe(Fingerprint);
         dispatched.Binding.AdmissionId.ShouldBe(Scope.AdmissionId);
-        Should.Throw<InvalidOperationException>(() => dispatched.Authorize(new(dispatched, OtherScope(2), Fingerprint), Deadline));
+        Should.Throw<InvalidOperationException>(() => dispatched.Authorize(new(dispatched, AuthorityFor(OtherScope(2)), Fingerprint), Deadline));
     }
 
     [Fact]
@@ -138,7 +144,7 @@ public sealed class DispatchStateTests
         unknown.Scope.ShouldBe(Scope);
         unknown.PermitCommitment.ShouldBe(dispatched.PermitCommitment);
         unknown.Blocks([X]).ShouldBeTrue();
-        Should.Throw<InvalidOperationException>(() => unknown.Authorize(new(unknown, OtherScope(2), Fingerprint), Deadline));
+        Should.Throw<InvalidOperationException>(() => unknown.Authorize(new(unknown, AuthorityFor(OtherScope(2)), Fingerprint), Deadline));
         Should.Throw<InvalidOperationException>(() => unknown.RecordUnknown(After, Skew));
         typeof(DispatchState).GetMethod(nameof(DispatchState.RecordUnknown))!.ReturnType.ShouldBe(typeof(DispatchState));
     }
@@ -161,9 +167,9 @@ public sealed class DispatchStateTests
     public void LateApplied_DurableRecordsAloneCannotReleaseTheBarrier()
     {
         DispatchState unknown = Dispatch(X).RecordUnknown(After, Skew);
-        Should.Throw<ArgumentException>(() => new ConsumedCapability(unknown.Scope!, ConsumptionHash, []));
-        var reconstructed = new ConsumedCapability(unknown.Scope!, ConsumptionHash,
-            Convert.FromHexString(unknown.PermitCommitment!));
+        Should.Throw<ArgumentException>(() => new ConsumedCapability(unknown.Authority!, ConsumptionHash, []));
+        var reconstructed = new ConsumedCapability(unknown.Authority!, ConsumptionHash,
+            Convert.FromHexString(unknown.PermitCommitment!.Digest));
         Should.Throw<InvalidOperationException>(() =>
             new LateAppliedProof(unknown, reconstructed, Finished(Scope), Applied(Scope)));
         unknown.Blocks([X]).ShouldBeTrue();
@@ -188,7 +194,7 @@ public sealed class DispatchStateTests
     public void Consumption_CannotIssueASecondWitness()
     {
         DispatchState claimed = Claim(X);
-        var authorization = new ClaimAuthorization(claimed, Scope, Fingerprint);
+        var authorization = new ClaimAuthorization(claimed, Authority, Fingerprint);
         DispatchState dispatched = claimed.Authorize(authorization, Deadline);
         authorization.Permit.Consume(ConsumptionHash).Matches(dispatched.PermitCommitment!).ShouldBeTrue();
         Should.Throw<InvalidOperationException>(() => authorization.Permit.Consume(ConsumptionHash));
@@ -198,7 +204,7 @@ public sealed class DispatchStateTests
     public void Consumption_RejectsAMalformedHashWithoutLosingTheHoldersWitness()
     {
         DispatchState claimed = Claim(X);
-        var authorization = new ClaimAuthorization(claimed, Scope, Fingerprint);
+        var authorization = new ClaimAuthorization(claimed, Authority, Fingerprint);
         DispatchState dispatched = claimed.Authorize(authorization, Deadline);
         Should.Throw<ArgumentNullException>(() => authorization.Permit.Consume(null!));
         Should.Throw<ArgumentException>(() => authorization.Permit.Consume(ConsumptionHash.ToUpperInvariant()));
@@ -207,18 +213,26 @@ public sealed class DispatchStateTests
     }
 
     [Fact]
-    public void PermitCommitment_MatchesCanonicalV1VectorOnlyForTheExactScope()
+    public void Authorize_IssuesAV2CommitmentBoundToTheWholeAuthority()
     {
-        var scope = new DispatchScope(
-            Guid.Parse("00010203-0405-0607-0809-0a0b0c0d0e0f"),
-            Guid.Parse("10111213-1415-1617-1819-1a1b1c1d1e1f"),
-            Guid.Parse("20212223-2425-2627-2829-2a2b2c2d2e2f"),
-            Guid.Parse("30313233-3435-3637-3839-3a3b3c3d3e3f"));
-        byte[] nonce = Enumerable.Range(64, 32).Select(i => (byte)i).ToArray();
-        const string Expected = "df3faadaa58235e90c90a0aec5ba21b0533e7188f55cbb6a434d5fbca1268380";
-        new ConsumedCapability(scope, ConsumptionHash, nonce).Matches(Expected).ShouldBeTrue();
-        var other = new DispatchScope(scope.ActivationId, scope.AdmissionId, scope.DispatchId, scope.PermitId);
-        new ConsumedCapability(other, ConsumptionHash, nonce).Matches(Expected).ShouldBeFalse();
+        DispatchState claimed = Claim(X);
+        var authorization = new ClaimAuthorization(claimed, Authority, Fingerprint);
+        DispatchState dispatched = claimed.Authorize(authorization, Deadline);
+
+        dispatched.Authority.ShouldBe(Authority);
+        dispatched.Scope.ShouldBe(Scope);
+        dispatched.PermitCommitment!.Version.ShouldBe(PermitCommitmentVersion.V2);
+        authorization.Permit.Consume(ConsumptionHash).Matches(dispatched.PermitCommitment).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Authorize_RefusesAnAuthorityForAShardOtherThanTheTarget()
+    {
+        DispatchState claimed = Claim(X);
+        var elsewhere = new ClaimAuthorization(claimed, AuthorityOn(ShardAlias.Parse("p9xm")), Fingerprint);
+
+        Should.Throw<InvalidOperationException>(() => claimed.Authorize(elsewhere, Deadline));
+        claimed.Transition.ShouldBe(EvidenceTransitions.Claimed);
     }
 
     [Fact]
@@ -273,7 +287,7 @@ public sealed class DispatchStateTests
     {
         (DispatchState dispatched, _) = LiveDispatch();
         (DispatchState another, ConsumedCapability different) = LiveDispatch();
-        var reconstructed = new ConsumedCapability(Scope, ConsumptionHash, Convert.FromHexString(dispatched.PermitCommitment!));
+        var reconstructed = new ConsumedCapability(Authority, ConsumptionHash, Convert.FromHexString(dispatched.PermitCommitment!.Digest));
         Should.Throw<InvalidOperationException>(() =>
             new CompletionProof(dispatched, reconstructed, Finished(Scope), Applied(Scope)));
         Should.Throw<InvalidOperationException>(() =>
@@ -362,67 +376,63 @@ public sealed class DispatchStateTests
     [InlineData("claimed", "bare")]
     [InlineData("Dispatched ", "full")]
     [InlineData(EvidenceTransitions.Claimed, "full")]
-    [InlineData(EvidenceTransitions.Claimed, "scope")]
+    [InlineData(EvidenceTransitions.Claimed, "authority")]
     [InlineData(EvidenceTransitions.Claimed, "deadline")]
     [InlineData(EvidenceTransitions.Claimed, "commitment")]
     [InlineData(EvidenceTransitions.Dispatched, "bare")]
-    [InlineData(EvidenceTransitions.Dispatched, "no-scope")]
+    [InlineData(EvidenceTransitions.Dispatched, "authority")]
+    [InlineData(EvidenceTransitions.Dispatched, "commitment")]
+    [InlineData(EvidenceTransitions.Dispatched, "no-authority")]
     [InlineData(EvidenceTransitions.Dispatched, "no-deadline")]
     [InlineData(EvidenceTransitions.Dispatched, "no-commitment")]
     [InlineData(EvidenceTransitions.Dispatched, "other-admission")]
+    [InlineData(EvidenceTransitions.Dispatched, "other-shard")]
     [InlineData(EvidenceTransitions.Dispatched, "offset")]
-    [InlineData(EvidenceTransitions.Dispatched, "upper")]
-    [InlineData(EvidenceTransitions.Dispatched, "short")]
-    [InlineData(EvidenceTransitions.Dispatched, "long")]
-    [InlineData(EvidenceTransitions.Dispatched, "nonhex")]
     [InlineData(EvidenceTransitions.Unknown, "bare")]
-    [InlineData(EvidenceTransitions.Unknown, "no-scope")]
+    [InlineData(EvidenceTransitions.Unknown, "no-authority")]
     [InlineData(EvidenceTransitions.Unknown, "no-deadline")]
     [InlineData(EvidenceTransitions.Unknown, "no-commitment")]
     [InlineData(EvidenceTransitions.Unknown, "other-admission")]
+    [InlineData(EvidenceTransitions.Unknown, "other-shard")]
     [InlineData(EvidenceTransitions.Unknown, "offset")]
-    [InlineData(EvidenceTransitions.Unknown, "upper")]
     [InlineData(EvidenceTransitions.Completed, "bare")]
+    [InlineData(EvidenceTransitions.Completed, "no-authority")]
     [InlineData(EvidenceTransitions.Completed, "no-commitment")]
     [InlineData(EvidenceTransitions.Completed, "other-admission")]
     [InlineData(EvidenceTransitions.Completed, "offset")]
-    [InlineData(EvidenceTransitions.Completed, "short")]
     [InlineData(EvidenceTransitions.Resolved, "bare")]
-    [InlineData(EvidenceTransitions.Resolved, "no-scope")]
+    [InlineData(EvidenceTransitions.Resolved, "no-authority")]
     [InlineData(EvidenceTransitions.Resolved, "no-deadline")]
     [InlineData(EvidenceTransitions.Resolved, "other-admission")]
-    [InlineData(EvidenceTransitions.Resolved, "nonhex")]
+    [InlineData(EvidenceTransitions.Resolved, "other-shard")]
     public void Restore_RejectsAnyInconsistentPersistedRecord(string transition, string defect)
     {
-        DispatchScope? scope = Scope;
+        PermitBinding? authority = Authority;
         DateTimeOffset? deadline = Deadline;
-        string? commitment = new('e', 64);
+        PermitCommitment? commitment = PermitCommitment.Parse(2, new string('e', 64));
         switch (defect)
         {
-            case "bare": (scope, deadline, commitment) = (null, null, null); break;
-            case "scope": (deadline, commitment) = (null, null); break;
-            case "deadline": (scope, commitment) = (null, null); break;
-            case "commitment": (scope, deadline) = (null, null); break;
-            case "no-scope": scope = null; break;
+            case "bare": (authority, deadline, commitment) = (null, null, null); break;
+            case "authority": (deadline, commitment) = (null, null); break;
+            case "deadline": (authority, commitment) = (null, null); break;
+            case "commitment": (authority, deadline) = (null, null); break;
+            case "no-authority": authority = null; break;
             case "no-deadline": deadline = null; break;
             case "no-commitment": commitment = null; break;
-            case "other-admission": scope = OtherScope(1); break;
+            case "other-admission": authority = AuthorityFor(OtherScope(1)); break;
+            case "other-shard": authority = AuthorityOn(ShardAlias.Parse("p9xm")); break;
             case "offset": deadline = Deadline.ToOffset(TimeSpan.FromHours(13)); break;
-            case "upper": commitment = new('E', 64); break;
-            case "short": commitment = new('e', 63); break;
-            case "long": commitment = new('e', 66); break;
-            case "nonhex": commitment = new('g', 64); break;
         }
 
         Should.Throw<ArgumentException>(() =>
-            DispatchState.Restore(Claim(X).Binding, transition, scope, deadline, commitment));
+            DispatchState.Restore(Claim(X).Binding, transition, deadline, commitment, authority));
     }
 
     [Fact]
     public void Restore_ClaimedNeedsItsOwnUnitIssuedAuthorizationAndReturnsOnlyState()
     {
         DispatchState original = Claim(X);
-        var stale = new ClaimAuthorization(original, Scope, Fingerprint);
+        var stale = new ClaimAuthorization(original, Authority, Fingerprint);
         Should.Throw<ArgumentNullException>(() =>
             DispatchState.Restore(null!, EvidenceTransitions.Claimed, null, null, null));
         Should.Throw<ArgumentNullException>(() => DispatchState.Restore(original.Binding, null!, null, null, null));
@@ -434,7 +444,7 @@ public sealed class DispatchStateTests
         restored.PermitCommitment.ShouldBeNull();
         restored.Blocks([X]).ShouldBeFalse();
         Should.Throw<InvalidOperationException>(() => restored.Authorize(stale, Deadline));
-        restored.Authorize(new ClaimAuthorization(restored, Scope, Fingerprint), Deadline)
+        restored.Authorize(new ClaimAuthorization(restored, Authority, Fingerprint), Deadline)
             .Transition.ShouldBe(EvidenceTransitions.Dispatched);
         typeof(DispatchState).GetMethod(nameof(DispatchState.Restore))!.ReturnType.ShouldBe(typeof(DispatchState));
     }
@@ -454,6 +464,7 @@ public sealed class DispatchStateTests
         restored.Transition.ShouldBe(transition);
         restored.Binding.ShouldBeSameAs(original.Binding);
         restored.Scope.ShouldBe(original.Scope);
+        restored.Authority.ShouldBe(original.Authority);
         restored.SendDeadline.ShouldBe(original.SendDeadline);
         restored.PermitCommitment.ShouldBe(original.PermitCommitment);
         QualifiedIdentity[][] probes =
@@ -496,12 +507,12 @@ public sealed class DispatchStateTests
     public void Restore_FabricatedCommitmentCannotBeSettledThroughTheHolderPath()
     {
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
-        string fabricated = new('e', 64);
+        PermitCommitment fabricated = PermitCommitment.Parse(2, new string('e', 64));
         DispatchState unknown = DispatchState.Restore(
-            dispatched.Binding, EvidenceTransitions.Unknown, Scope, Deadline, fabricated);
+            dispatched.Binding, EvidenceTransitions.Unknown, Deadline, fabricated, Authority);
         DispatchState restored = DispatchState.Restore(
-            dispatched.Binding, EvidenceTransitions.Dispatched, Scope, Deadline, fabricated);
-        var reconstructed = new ConsumedCapability(Scope, ConsumptionHash, Convert.FromHexString(fabricated));
+            dispatched.Binding, EvidenceTransitions.Dispatched, Deadline, fabricated, Authority);
+        var reconstructed = new ConsumedCapability(Authority, ConsumptionHash, Convert.FromHexString(fabricated.Digest));
         Should.Throw<InvalidOperationException>(() =>
             new LateAppliedProof(unknown, holder, Finished(Scope), Applied(Scope)));
         Should.Throw<InvalidOperationException>(() =>
@@ -519,7 +530,7 @@ public sealed class DispatchStateTests
     {
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
         DispatchState restored = DispatchState.Restore(
-            dispatched.Binding, transition, Scope, dispatched.SendDeadline, dispatched.PermitCommitment);
+            dispatched.Binding, transition, dispatched.SendDeadline, dispatched.PermitCommitment, dispatched.Authority);
         restored.Blocks([X]).ShouldBeFalse();
         Should.Throw<InvalidOperationException>(() => restored.RecordUnknown(After, Skew));
         Should.Throw<InvalidOperationException>(() => restored.Resolve(Fence(Scope), Applied(Scope)));
@@ -555,15 +566,20 @@ public sealed class DispatchStateTests
         changed == 2 ? Guid.NewGuid() : Scope.PermitId,
         changed == 3 ? Guid.NewGuid() : Scope.DispatchId);
 
+    private static PermitBinding AuthorityFor(DispatchScope scope) => new(scope, Epoch, Incarnation, Lineage, FrozenDigest);
+
+    private static PermitBinding AuthorityOn(ShardAlias shard) =>
+        new(Scope, new DispatchEpoch(shard, 4), Incarnation, new BackendLineage(shard, Lineage.LineageToken, 2), FrozenDigest);
+
     private static DispatchFenceProof Fence(DispatchScope scope) => new(scope, [LedgerKey], Fingerprint);
 
     private static DispatchState Restore(DispatchState persisted) => DispatchState.Restore(
-        persisted.Binding, persisted.Transition, persisted.Scope, persisted.SendDeadline, persisted.PermitCommitment);
+        persisted.Binding, persisted.Transition, persisted.SendDeadline, persisted.PermitCommitment, persisted.Authority);
 
     private static (DispatchState Dispatched, ConsumedCapability Consumed) LiveDispatch()
     {
         DispatchState claimed = Claim(X);
-        var authorization = new ClaimAuthorization(claimed, Scope, Fingerprint);
+        var authorization = new ClaimAuthorization(claimed, Authority, Fingerprint);
         DispatchState dispatched = claimed.Authorize(authorization, Deadline);
         return (dispatched, authorization.Permit.Consume(ConsumptionHash));
     }
@@ -591,7 +607,7 @@ public sealed class DispatchStateTests
     private static DispatchState Dispatch(params QualifiedIdentity[] identities)
     {
         DispatchState claimed = Claim(identities);
-        return claimed.Authorize(new(claimed, Scope, Fingerprint), Deadline);
+        return claimed.Authorize(new(claimed, Authority, Fingerprint), Deadline);
     }
 
     private static QualifiedIdentity Patient(string id) => new(East, ResourceType.Parse("Patient"), ResourceId.Parse(id));

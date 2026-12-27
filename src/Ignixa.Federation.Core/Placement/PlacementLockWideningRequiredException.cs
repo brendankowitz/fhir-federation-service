@@ -11,7 +11,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// This is the only precommit condition that restarts a unit. It is raised before any write under the missing key.
 /// Discovery reads may already have run; under <c>READCOMMITTEDLOCK</c> they take only statement-duration row locks,
-/// never a K application lock, so nothing outside K is held.
+/// never a K application lock, so no lock beyond the unit's declared F, stages and K is held.
 /// </para>
 /// <para>
 /// A body also raises it, through the constructor that takes stages, when it discovers it needs an extra or stronger

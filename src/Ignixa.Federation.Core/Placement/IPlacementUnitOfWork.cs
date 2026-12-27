@@ -152,9 +152,11 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <c>interactionKind</c>. The fingerprint and caller scope are keyed HMACs from
     /// <see cref="IPlacementKeyProtector"/>, each under its own versioned purpose domain, never plain hashes. It also
     /// derives the provider's fresh admission ID, fixed IDs and mappings for <c>Claimed</c>
-    /// or the exact <see cref="DispatchScope"/>, <c>permitCommitment</c> and sealed UTC <c>sendDeadline</c>
-    /// for <c>Dispatched</c>. At issuance generate a fresh cryptographically random 32-byte holder nonce.
-    /// Persist only its scope-bound <see cref="DispatchState.PermitCommitment"/>. The nonce stays in the live
+    /// or, for <c>Dispatched</c>, the sealed <see cref="PermitBinding"/> authority (the exact
+    /// <see cref="DispatchScope"/> with its PermitId, dispatch epoch, process incarnation, backend lineage and frozen
+    /// dispatch digest), the <c>permitCommitment</c> with its explicit <c>permitCommitmentVersion</c> and the sealed
+    /// UTC <c>sendDeadline</c>. At issuance generate a fresh cryptographically random 32-byte holder nonce.
+    /// Persist only its authority-bound <see cref="DispatchState.PermitCommitment"/>. The nonce stays in the live
     /// holder's memory; never log, transmit or include it in ledger, evidence or any other durable state.
     /// Admission, authorization and outcome each use separate attempts and seals. Only the original live
     /// authorization execution may consume the one-use capability after successful commit and seal.
@@ -173,7 +175,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <c>Unknown</c> requires neither a receipt nor a reason. Only <c>Resolved</c> can follow it. Even for a
     /// ledger-only change, <c>Resolved</c> requires the sanitized outcome and a reference to attributable proof of
     /// that outcome for the same ledger key and operation. Certified proof kinds establish that outcome. Enforce
-    /// <see cref="DispatchState"/> under F+K after pending settlement and authoritative reread. Recording Unknown
+    /// <see cref="DispatchState"/> under F+K after pending settlement and authoritative reread; authorization also
+    /// takes the <see cref="PlacementControlStages.ForAuthorization"/> stages (shared M plus shared E[shard]).
+    /// Recording Unknown
     /// after deadline plus skew retains every binding, reservation, expectation and cross-key barrier without
     /// fencing. In this contract version every resolution, even Applied or attested, requires matching
     /// <see cref="IDispatchFence"/> proof plus drain or the original live holder's certified final Applied proof for this exact consumed and finished
@@ -184,7 +188,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// implementation exists this path fails closed, as does declaring holder loss. For <c>Completed</c> and for
     /// late Applied independently authenticate durable consumption, conclusive dispatch finish and the certified
     /// outcome: definite for <c>Completed</c>, final success for late Applied. Under F+K recompute the commitment
-    /// from the exact original scope and consumed capability's private nonce and compare in fixed time with the
+    /// from the sealed <see cref="PermitBinding"/> authority and consumed capability's private nonce and compare in
+    /// fixed time with the
     /// original sealed Dispatched value on the locked read. Missing or mismatched commitment or nonce refuses
     /// <c>Completed</c> and late Applied. Loss of the live holder permanently loses both paths: recovery has
     /// only the commitment, records Unknown when due and, in this contract version, requires a fence verified via

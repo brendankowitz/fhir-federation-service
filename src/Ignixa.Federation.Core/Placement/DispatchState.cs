@@ -100,16 +100,16 @@ public sealed class AdmissionBinding
 /// </summary>
 public sealed class ClaimAuthorization
 {
-    internal ClaimAuthorization(DispatchState claim, DispatchScope scope, string fingerprint)
+    internal ClaimAuthorization(DispatchState claim, PermitBinding authority, string fingerprint)
     {
         Claim = claim ?? throw new ArgumentNullException(nameof(claim));
-        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Authority = authority ?? throw new ArgumentNullException(nameof(authority));
         Fingerprint = EvidenceGuard.Sha256Hex(fingerprint, nameof(fingerprint));
-        Permit = new PermitSecret(scope);
+        Permit = new PermitSecret(authority);
     }
 
     internal DispatchState Claim { get; }
-    internal DispatchScope Scope { get; }
+    internal PermitBinding Authority { get; }
     internal string Fingerprint { get; }
     internal PermitSecret Permit { get; }
 }
@@ -117,18 +117,17 @@ public sealed class ClaimAuthorization
 /// <summary>Holder-only nonce for one issuance. Never serialize, log or send it to a backend.</summary>
 internal sealed class PermitSecret
 {
-    internal const int NonceSize = 32;
-    private readonly DispatchScope _scope;
+    private readonly PermitBinding _authority;
     private byte[]? _nonce;
 
-    internal PermitSecret(DispatchScope scope)
+    internal PermitSecret(PermitBinding authority)
     {
-        _scope = scope;
-        _nonce = RandomNumberGenerator.GetBytes(NonceSize);
-        Commitment = Convert.ToHexStringLower(Compute(scope, _nonce));
+        _authority = authority;
+        _nonce = RandomNumberGenerator.GetBytes(PermitCommitment.NonceSize);
+        Commitment = PermitCommitment.Create(_nonce, authority);
     }
 
-    internal string Commitment { get; }
+    internal PermitCommitment Commitment { get; }
 
     /// <summary>Transfer the secret once, only after verifying irreversible consumption of this sealed permit.</summary>
     /// <remarks>Validates the hash before taking the nonce, so a malformed reference never destroys the witness.</remarks>
@@ -137,26 +136,7 @@ internal sealed class PermitSecret
         EvidenceGuard.Sha256Hex(consumptionHash, nameof(consumptionHash));
         byte[] nonce = Interlocked.Exchange(ref _nonce, null)
             ?? throw new InvalidOperationException("Permit already consumed.");
-        return new ConsumedCapability(_scope, consumptionHash, nonce);
-    }
-
-    internal static byte[] Compute(DispatchScope scope, byte[] nonce)
-    {
-        byte[] frame = PlacementFraming.Frame(
-            "Ignixa.Federation/permitCommitment/v1"u8.ToArray(),
-            scope.ActivationId.ToByteArray(bigEndian: true),
-            scope.AdmissionId.ToByteArray(bigEndian: true),
-            scope.PermitId.ToByteArray(bigEndian: true),
-            scope.DispatchId.ToByteArray(bigEndian: true),
-            nonce);
-        try
-        {
-            return SHA256.HashData(frame);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(frame);
-        }
+        return new ConsumedCapability(_authority, consumptionHash, nonce);
     }
 }
 
@@ -170,23 +150,25 @@ public sealed class ConsumedCapability
 {
     private readonly byte[] _nonce;
 
-    internal ConsumedCapability(DispatchScope scope, string consumptionHash, byte[] nonce)
+    internal ConsumedCapability(PermitBinding authority, string consumptionHash, byte[] nonce)
     {
-        Scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        Authority = authority ?? throw new ArgumentNullException(nameof(authority));
         ConsumptionHash = EvidenceGuard.Sha256Hex(consumptionHash, nameof(consumptionHash));
-        _nonce = nonce is { Length: PermitSecret.NonceSize } ? nonce
+        _nonce = nonce is { Length: PermitCommitment.NonceSize } ? nonce
             : throw new ArgumentException("Expected the holder's 32-byte nonce.", nameof(nonce));
     }
 
-    internal DispatchScope Scope { get; }
+    internal PermitBinding Authority { get; }
     internal string ConsumptionHash { get; }
 
-    internal bool Matches(string commitment) =>
-        CryptographicOperations.FixedTimeEquals(PermitSecret.Compute(Scope, _nonce), Convert.FromHexString(commitment));
+    internal bool Matches(PermitCommitment commitment) => commitment.Verify(_nonce, Authority);
 
-    /// <summary>Whether this is the witness of the permit sealed on <paramref name="locked"/>, compared in fixed time.</summary>
+    /// <summary>
+    /// Whether this is the witness of the permit sealed on <paramref name="locked"/>: the same whole authority and,
+    /// compared in fixed time, the same commitment.
+    /// </summary>
     internal bool Holds(DispatchState locked) =>
-        locked.Scope == Scope && locked.PermitCommitment is { } commitment && Matches(commitment);
+        locked.Authority == Authority && locked.PermitCommitment is { } commitment && Matches(commitment);
 }
 
 /// <summary>
@@ -353,7 +335,7 @@ public sealed class DispatchState
     {
         Binding = prior.Binding;
         Transition = transition;
-        Scope = prior.Scope;
+        Authority = prior.Authority;
         SendDeadline = prior.SendDeadline;
         PermitCommitment = prior.PermitCommitment;
     }
@@ -364,17 +346,23 @@ public sealed class DispatchState
     /// <summary>Gets the current ledger transition: Claimed, Dispatched, Unknown, Completed or Resolved.</summary>
     public string Transition { get; }
 
-    /// <summary>Gets the original dispatch identifiers after authorization.</summary>
-    public DispatchScope? Scope { get; private init; }
+    /// <summary>Gets the original dispatch identifiers after authorization: <see cref="Authority"/>'s scope.</summary>
+    public DispatchScope? Scope => Authority?.Scope;
+
+    /// <summary>
+    /// Gets the whole authority the permit was issued under after authorization, on the admission's target shard;
+    /// <see cref="PermitCommitment"/> covers every field of it.
+    /// </summary>
+    public PermitBinding? Authority { get; private init; }
 
     /// <summary>Gets the sealed UTC deadline after authorization, never proof of revocation.</summary>
     public DateTimeOffset? SendDeadline { get; private init; }
 
     /// <summary>
-    /// Gets the sealed Dispatched <c>permitCommitment</c>, retained through Unknown and recovery, never the nonce.
-    /// Lowercase SHA-256 of the framed v1 domain, four original network-order scope GUIDs and holder nonce.
+    /// Gets the sealed Dispatched <c>permitCommitment</c> with its version, retained through Unknown and recovery,
+    /// never the nonce. It binds <see cref="Authority"/> and the holder nonce; see <see cref="Placement.PermitCommitment"/>.
     /// </summary>
-    public string? PermitCommitment { get; private init; }
+    public PermitCommitment? PermitCommitment { get; private init; }
 
     /// <summary>
     /// Rebuilds a persisted ledger state after a restart so a provider can apply <see cref="Blocks"/>,
@@ -383,27 +371,39 @@ public sealed class DispatchState
     /// </summary>
     /// <remarks>
     /// The inputs must come from the authenticated, sealed ledger record the provider has verified; Restore checks
-    /// only their consistency. Claimed carries no scope, deadline or commitment. Dispatched, Unknown, Completed and
-    /// Resolved carry all three: a scope for this binding's admission, a UTC deadline and a 64-character lowercase
-    /// hex commitment. A restored state grants nothing. Authorizing a restored Claimed needs a unit-issued
-    /// <see cref="ClaimAuthorization"/> for that instance, and the holder paths need the live holder's nonce to match
-    /// the restored commitment, so in this contract version a fabricated commitment is settled only through a fence
-    /// verified via <see cref="IDispatchFence"/>.
+    /// only their consistency. Claimed carries no deadline, commitment or authority. Dispatched, Unknown, Completed
+    /// and Resolved carry all three: a UTC deadline, a commitment (<see cref="Placement.PermitCommitment.Parse"/>
+    /// refuses every version but 2) and its authority, for this binding's admission and on its target shard. A
+    /// commitment without its authority, or an authority without its commitment, is refused. A restored state grants
+    /// nothing. Authorizing a restored Claimed needs a unit-issued <see cref="ClaimAuthorization"/> for that
+    /// instance, and the holder paths need the live holder's nonce and authority to match the restored commitment,
+    /// so in this contract version a fabricated commitment is settled only through a fence verified via
+    /// <see cref="IDispatchFence"/>.
     /// </remarks>
+    /// <param name="binding">The sealed admission.</param>
+    /// <param name="transition">The persisted ledger transition.</param>
+    /// <param name="sendDeadline">The sealed UTC send deadline; <see langword="null"/> for Claimed.</param>
+    /// <param name="permitCommitment">The sealed commitment; <see langword="null"/> for Claimed.</param>
+    /// <param name="authority">The authority the commitment binds; <see langword="null"/> for Claimed.</param>
+    /// <returns>The restored state.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="binding"/> or <paramref name="transition"/> is null.</exception>
     /// <exception cref="ArgumentException">
     /// The transition is not a dispatch ledger transition, or the other inputs are inconsistent with it.
     /// </exception>
     public static DispatchState Restore(
-        AdmissionBinding binding, string transition, DispatchScope? scope, DateTimeOffset? sendDeadline, string? permitCommitment)
+        AdmissionBinding binding,
+        string transition,
+        DateTimeOffset? sendDeadline,
+        PermitCommitment? permitCommitment,
+        PermitBinding? authority)
     {
         ArgumentNullException.ThrowIfNull(binding);
         ArgumentNullException.ThrowIfNull(transition);
         if (transition == EvidenceTransitions.Claimed)
         {
-            return scope is null && sendDeadline is null && permitCommitment is null
+            return sendDeadline is null && permitCommitment is null && authority is null
                 ? new DispatchState(binding)
-                : throw new ArgumentException("A Claimed record carries no scope, deadline or commitment.", nameof(transition));
+                : throw new ArgumentException("A Claimed record carries no deadline, commitment or authority.", nameof(transition));
         }
 
         if (transition is not (EvidenceTransitions.Dispatched or EvidenceTransitions.Unknown
@@ -412,14 +412,15 @@ public sealed class DispatchState
             throw new ArgumentException("Not a dispatch ledger transition.", nameof(transition));
         }
 
-        if (scope is null || sendDeadline is not { } deadline || permitCommitment is null)
+        if (sendDeadline is not { } deadline || permitCommitment is null || authority is null)
         {
-            throw new ArgumentException("A dispatched record carries its scope, deadline and commitment.", nameof(transition));
+            throw new ArgumentException(
+                "A dispatched record carries its deadline, its commitment and the authority it binds.", nameof(transition));
         }
 
-        if (scope.AdmissionId != binding.AdmissionId)
+        if (authority.Scope.AdmissionId != binding.AdmissionId || authority.Shard != binding.Target.ShardAlias)
         {
-            throw new ArgumentException("The scope belongs to another admission.", nameof(scope));
+            throw new ArgumentException("The authority belongs to another admission or shard.", nameof(authority));
         }
 
         if (deadline.Offset != TimeSpan.Zero)
@@ -429,9 +430,9 @@ public sealed class DispatchState
 
         return new DispatchState(binding, transition)
         {
-            Scope = scope,
+            Authority = authority,
             SendDeadline = deadline,
-            PermitCommitment = EvidenceGuard.Sha256Hex(permitCommitment, nameof(permitCommitment)),
+            PermitCommitment = permitCommitment,
         };
     }
 
@@ -439,19 +440,23 @@ public sealed class DispatchState
     /// Proposes the only Claimed → Dispatched transition. For an abandoned claim exclusively fence the prior
     /// claimant under the <c>Ledger:{Keyed}</c> applock; reauthorize the original grant, profile, epoch, target,
     /// exact reservations, frozen mappings and conditions. Active duplicates return 409. Never reclaim or reissue a dispatched permit.
+    /// The sealed commitment is always <see cref="PermitCommitmentVersion.V2"/>, over the authorization's whole
+    /// <see cref="PermitBinding"/>, which must be for this admission and on its target shard.
     /// </summary>
     public DispatchState Authorize(ClaimAuthorization authorization, DateTimeOffset sendDeadline)
     {
         ArgumentNullException.ThrowIfNull(authorization);
         if (Transition != EvidenceTransitions.Claimed || authorization.Claim != this
-            || authorization.Scope.AdmissionId != Binding.AdmissionId || authorization.Fingerprint != Binding.Fingerprint)
+            || authorization.Authority.Scope.AdmissionId != Binding.AdmissionId
+            || authorization.Authority.Shard != Binding.Target.ShardAlias
+            || authorization.Fingerprint != Binding.Fingerprint)
         {
             throw new InvalidOperationException("Authorization requires the exclusively held original claim.");
         }
 
         return new DispatchState(this, EvidenceTransitions.Dispatched)
         {
-            Scope = authorization.Scope,
+            Authority = authorization.Authority,
             SendDeadline = sendDeadline.ToUniversalTime(),
             PermitCommitment = authorization.Permit.Commitment,
         };
