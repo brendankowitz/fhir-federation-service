@@ -11,10 +11,11 @@ namespace Ignixa.Federation.Core.Ledger;
 /// <remarks>Immutable and thread-safe. It holds the replay facts in plaintext; a store seals them before writing.</remarks>
 public sealed class LedgerIntent
 {
-    private LedgerIntent(AdmissionBinding binding, LedgerReplayFacts facts, string[] identityKeys)
+    private LedgerIntent(AdmissionBinding binding, LedgerReplayFacts facts, ClaimFacts claimFacts, string[] identityKeys)
     {
         Binding = binding;
         Facts = facts;
+        ClaimFacts = claimFacts;
 
         // A read-only view over a private copy: no cast or write through the exposed list can change a validated key.
         IdentityKeys = Array.AsReadOnly<string>([.. identityKeys]);
@@ -23,8 +24,11 @@ public sealed class LedgerIntent
     /// <summary>Gets the sealed admission binding: L, admission ID, fingerprint, target and exact identities.</summary>
     public AdmissionBinding Binding { get; }
 
-    /// <summary>Gets the replay facts, which a store persists only sealed.</summary>
+    /// <summary>Gets the replay facts, which a store persists only sealed. They carry no claim-facts hash yet.</summary>
     public LedgerReplayFacts Facts { get; }
+
+    /// <summary>Gets the claim facts (#118), which a store seals once into the claim's ClaimFacts evidence record.</summary>
+    public ClaimFacts ClaimFacts { get; }
 
     /// <summary>
     /// Gets one operation identity key per exact identity, in ordinal order: 64 lowercase hex characters each, from
@@ -38,19 +42,22 @@ public sealed class LedgerIntent
     /// </summary>
     /// <param name="federation">The configured federation identity, never taken from the facts.</param>
     /// <param name="binding">The sealed admission binding.</param>
-    /// <param name="facts">The replay facts.</param>
+    /// <param name="facts">The replay facts, with no claim-facts hash: the store adds it after sealing the claim facts.</param>
+    /// <param name="claimFacts">The claim facts.</param>
     /// <param name="keys">The federation identity key protector.</param>
     /// <returns>The intent.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// The facts name another admission, fingerprint or identity set, rebuild another ledger key than the binding's, or
-    /// carry an interaction kind that is not <c>update</c> or <c>delete</c> (ordinal); or the binding's interaction is not
-    /// the one the facts' kind names.
+    /// carry an interaction kind that is not <c>update</c> or <c>delete</c> (ordinal), or already carry a claim-facts hash;
+    /// or the binding's interaction is not the one the facts' kind names; or the claim facts name another admission or
+    /// interaction kind, other identities than the binding's, or another target.
     /// </exception>
-    public static LedgerIntent Create(string federation, AdmissionBinding binding, LedgerReplayFacts facts, IPlacementKeyProtector keys)
+    public static LedgerIntent Create(string federation, AdmissionBinding binding, LedgerReplayFacts facts, ClaimFacts claimFacts, IPlacementKeyProtector keys)
     {
         ArgumentNullException.ThrowIfNull(binding);
         ArgumentNullException.ThrowIfNull(facts);
+        ArgumentNullException.ThrowIfNull(claimFacts);
         ArgumentNullException.ThrowIfNull(keys);
         RequireAgreement(federation, binding.LedgerKey, binding.AdmissionId, facts, keys);
         if (facts.Fingerprint != binding.Fingerprint || !facts.Identities.SetEquals(binding.Identities))
@@ -63,7 +70,21 @@ public sealed class LedgerIntent
             throw new ArgumentException("The binding's interaction is not the claimed interaction kind.", nameof(binding));
         }
 
-        return new LedgerIntent(binding, facts, IdentityKeysOf(facts, keys));
+        if (facts.ClaimFactsHash is not null)
+        {
+            throw new ArgumentException("The replay facts of an admission carry no claim-facts hash; the store sets it.", nameof(facts));
+        }
+
+        if (claimFacts.AdmissionId != binding.AdmissionId
+            || !string.Equals(claimFacts.InteractionKind, facts.InteractionKind, StringComparison.Ordinal)
+            || !claimFacts.EntryIdentities.ToHashSet().SetEquals(binding.Identities)
+            || claimFacts.EntryIdentities.Count() != binding.Identities.Count
+            || claimFacts.Targets.Any(target => target.Target != binding.Target))
+        {
+            throw new ArgumentException("The claim facts belong to another admission.", nameof(claimFacts));
+        }
+
+        return new LedgerIntent(binding, facts, claimFacts, IdentityKeysOf(facts, keys));
     }
 
     /// <summary>

@@ -81,5 +81,17 @@ internal sealed class LedgerFixture
     // A claim-facts hash for facts that are sealed or encoded directly.
     public static string ClaimFactsHash { get; } = new('e', 64);
 
-    public LedgerIntent Intent() => LedgerIntent.Create(Federation, Binding(), Facts(), Keys);
+    public LedgerIntent Intent() => LedgerIntent.Create(Federation, Binding(), Facts(), ClaimFactsFor(), Keys);
+
+    // The claim facts of an update over the given identities, one entry each in ordinal order, all on this fixture's target.
+    public ClaimFacts ClaimFactsFor(Guid? admissionId = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, Target? target = null)
+    {
+        QualifiedIdentity[] entries = [.. (identities ?? Identities).OrderBy(id => id.ToString(), StringComparer.Ordinal)];
+        return new ClaimFacts(
+            admissionId ?? AdmissionId,
+            Interaction,
+            [.. entries.Select((identity, i) => new IdentityMapEntry(i, 0, identity))],
+            [.. entries.Select((_, i) => new ClaimTarget(i, target ?? Target))],
+            [.. entries.Select((_, i) => ClaimExpectation.None(i))]);
+    }
 }

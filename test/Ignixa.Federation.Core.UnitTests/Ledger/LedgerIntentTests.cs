@@ -75,8 +75,8 @@ public sealed class LedgerIntentTests
     {
         var fixture = new LedgerFixture();
 
-        Should.Throw<ArgumentException>(() => LedgerIntent.Create("another-federation", fixture.Binding(), fixture.Facts(), LedgerFixture.Keys));
-        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(stableCaller: "another-caller"), LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create("another-federation", fixture.Binding(), fixture.Facts(), fixture.ClaimFactsFor(), LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(stableCaller: "another-caller"), fixture.ClaimFactsFor(), LedgerFixture.Keys));
     }
 
     [Fact]
@@ -85,9 +85,9 @@ public sealed class LedgerIntentTests
         var fixture = new LedgerFixture();
         QualifiedIdentity other = new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Patient"), ResourceId.Parse("other"));
 
-        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(admissionId: Guid.NewGuid()), LedgerFixture.Keys));
-        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(fingerprint: new string('e', 64)), LedgerFixture.Keys));
-        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(identities: [other]), LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(admissionId: Guid.NewGuid()), fixture.ClaimFactsFor(), LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(fingerprint: new string('e', 64)), fixture.ClaimFactsFor(), LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(identities: [other]), fixture.ClaimFactsFor(), LedgerFixture.Keys));
     }
 
     // The claimed kind is what a read restores as the binding's interaction, so a binding that disagrees with it is refused
@@ -102,7 +102,7 @@ public sealed class LedgerIntentTests
         var fixture = new LedgerFixture(interactionKind: kind);
         var binding = new AdmissionBinding(fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, interaction, fixture.Identities);
 
-        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys))
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), fixture.ClaimFactsFor(), LedgerFixture.Keys))
             .ParamName.ShouldBe("binding");
     }
 
@@ -122,7 +122,7 @@ public sealed class LedgerIntentTests
         var binding = new AdmissionBinding(
             fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, interaction, fixture.Identities, sentinels);
 
-        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys))
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), fixture.ClaimFactsFor(), LedgerFixture.Keys))
             .Message.ShouldStartWith("The interaction kind is not one a claim admits.");
     }
 
@@ -193,5 +193,36 @@ public sealed class LedgerIntentTests
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(
             LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, facts, keys, 1, LedgerFixture.Keys))
             .ParamName.ShouldBe("facts");
+    }
+
+    public static TheoryData<string> MismatchedClaimFacts => ["admission", "interaction kind", "identities", "target", "hash already set"];
+
+    // The claim facts belong to the binding: its admission, the facts' interaction kind, exactly its identities and its
+    // pinned target. Replay facts that already carry a claim-facts hash are refused: only the store sets it, after sealing.
+    [Theory]
+    [MemberData(nameof(MismatchedClaimFacts))]
+    public void Create_RefusesClaimFactsThatDoNotBelongToTheBinding(string mismatch)
+    {
+        var fixture = new LedgerFixture();
+        QualifiedIdentity other = new(fixture.Identities[0].ShardAlias, fixture.Identities[0].Type, ResourceId.Parse("other-identity"));
+        ClaimFacts claimFacts = mismatch switch
+        {
+            "admission" => fixture.ClaimFactsFor(admissionId: Guid.NewGuid()),
+            "interaction kind" => new ClaimFacts(fixture.AdmissionId, "delete", fixture.ClaimFactsFor().IdentityMap, fixture.ClaimFactsFor().Targets, fixture.ClaimFactsFor().Expectations),
+            "identities" => fixture.ClaimFactsFor(identities: [other]),
+            "target" => fixture.ClaimFactsFor(target: new Target(fixture.Target.ShardAlias, fixture.Target.Generation + 1, fixture.Target.PlacementEpoch)),
+            _ => fixture.ClaimFactsFor(),
+        };
+        LedgerReplayFacts facts = mismatch == "hash already set" ? fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash) : fixture.Facts();
+
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), facts, claimFacts, LedgerFixture.Keys));
+    }
+
+    [Fact]
+    public void Create_KeepsTheClaimFacts()
+    {
+        var fixture = new LedgerFixture();
+
+        fixture.Intent().ClaimFacts.EntryIdentities.ShouldBe(fixture.Identities, ignoreOrder: true);
     }
 }

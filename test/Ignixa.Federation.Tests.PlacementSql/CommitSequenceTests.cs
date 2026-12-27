@@ -947,6 +947,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             LedgerFixture.Federation,
             new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, identities),
             fixture.Facts(admissionId: admission, identities: identities),
+            fixture.ClaimFactsFor(admission, identities),
             LedgerFixture.Keys);
     }
 

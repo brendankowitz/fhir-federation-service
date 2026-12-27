@@ -794,6 +794,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             LedgerFixture.Federation,
             new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, frozen),
             fixture.Facts(admissionId: admission, identities: frozen),
+            fixture.ClaimFactsFor(admission, frozen),
             LedgerFixture.Keys);
     }
 
@@ -807,7 +808,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var facts = new LedgerReplayFacts(
             fixture.StableCaller, LedgerFixture.InteractionKind, token, fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, fixture.AdmissionId, fixture.Identities);
         return LedgerIntent.Create(
-            federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, DispatchInteraction.Update, fixture.Identities), facts, keys);
+            federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, DispatchInteraction.Update, fixture.Identities), facts, fixture.ClaimFactsFor(), keys);
     }
 
     /// <summary>The fixture's protector, except that deriving a chain's record key fails.</summary>
