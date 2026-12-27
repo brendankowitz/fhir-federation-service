@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <!-- Parses the shipped migration scripts for the transaction-control gate; test-only, never shipped. -->
+    <PackageReference Include="Microsoft.SqlServer.TransactSql.ScriptDom" />
+    <!-- FakeTimeProvider for the connection-open retry tests; test-only, never shipped. -->
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Ignixa.Federation.Placement.Sql\Ignixa.Federation.Placement.Sql.csproj" />
+  </ItemGroup>
+
+  <!-- Catalog-loading cases: Fixtures/{case}/{set}/{file}, embedded under that path like the production Migrations. Every
+       file is embedded, whatever its name, so the cases for misnamed files (wrong extension or case) reach the loader. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Fixtures\**\*" WithCulture="false" LogicalName="Fixtures/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

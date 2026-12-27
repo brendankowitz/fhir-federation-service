@@ -84,6 +84,32 @@ public abstract record ShardAuth
         || (ClientIdOf(this) is { } mine && ClientIdOf(other) is { } theirs
             && string.Equals(mine.Trim(), theirs.Trim(), StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>
+    /// Whether this credential and <paramref name="other"/> read as the same principal, for checking that a transport or
+    /// view reads a shard as the configured identity. Stricter than <see cref="NamesSamePrincipalAs"/>, which errs towards
+    /// "same" to keep write identities apart: this errs towards "different", so a mismatch fails closed.
+    /// </summary>
+    /// <remarks>
+    /// Two system-assigned managed identities are the host's one identity; two user-assigned ones are the same when their
+    /// client ids are. Client credentials are the same only with the same client id and the same tenant, because a
+    /// multitenant app has a separate service principal in each tenant; a tenant spelled as a domain in one and as a GUID
+    /// in the other cannot be matched offline, so it is not the same. Identifiers compare case-insensitively, trimmed. A
+    /// managed identity and an app registration are never the same. Audience and secret reference are not compared.
+    /// </remarks>
+    /// <param name="other">The credential to compare with.</param>
+    /// <returns><see langword="true"/> when both read as the same principal.</returns>
+    internal bool ReadsAsSamePrincipalAs(ShardAuth other) => (this, other) switch
+    {
+        (ManagedIdentityAuth { ClientId: null }, ManagedIdentityAuth { ClientId: null }) => true,
+        (ManagedIdentityAuth { ClientId: { } mine }, ManagedIdentityAuth { ClientId: { } theirs }) => SameIdentifier(mine, theirs),
+        (ClientCredentialsAuth mine, ClientCredentialsAuth theirs) =>
+            SameIdentifier(mine.ClientId, theirs.ClientId) && SameIdentifier(mine.TenantId, theirs.TenantId),
+        _ => false,
+    };
+
+    private static bool SameIdentifier(string mine, string theirs) =>
+        string.Equals(mine.Trim(), theirs.Trim(), StringComparison.OrdinalIgnoreCase);
+
     private static string? ClientIdOf(ShardAuth auth) => auth switch
     {
         ManagedIdentityAuth managed => managed.ClientId,

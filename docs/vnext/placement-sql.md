@@ -1,0 +1,183 @@
+# Placement SQL schema
+
+**Status:** P1a. The migration runner and its checks are implemented; the `unit`, `ledger` and `placement` sets are empty, and no host calls the runner yet.
+
+The placement store keeps its state in one Azure SQL database. Its schema is forward-only: scripts embedded in the binary are applied in a fixed order, each exactly once, and every mismatch the checks can see between the database and the binary is refused rather than repaired. There are no down scripts, no repair command and no automatic fix. The checks cover the applied history, the exact-comparison rule and READ_COMMITTED_SNAPSHOT, not the structure of the tables; see [What verification proves](#what-verification-proves).
+
+## Projects
+
+| Project | What it is |
+|---|---|
+| `src/Ignixa.Federation.Placement.Sql` | The scripts (embedded resources), the set catalog, and `PlacementSchema.MigrateAsync` and `PlacementSchema.VerifyAsync`. It references `Ignixa.Federation.Core` and `Microsoft.Data.SqlClient` only. |
+| `test/Ignixa.Federation.Placement.Sql.UnitTests` | Pure tests in the solution: script parsing, checksums, the batch rule, catalog loading and the history checks. No Docker. |
+| `test/Ignixa.Federation.Tests.PlacementSql` | The runner against a real SQL Server through Testcontainers. It needs Docker, is not in `Ignixa.Federation.slnx`, and runs in `.github/workflows/placement-sql.yml`. |
+
+## Sets and scripts
+
+A script lives at `src/Ignixa.Federation.Placement.Sql/Migrations/{set}/{NNNN}_{name}.sql`: `NNNN` is four digits, contiguous from `0001` within the set, and `name` is lowercase letters and digits in words joined by single underscores. Each set owns the SQL schema of the same name. Sets run in this fixed order, and each has one owner:
+
+| Set | Owner | Contents |
+|---|---|---|
+| `control` | Linden | `0001_control_schema` creates the schema `control`; `0002_schema_migration` creates the history table `[control].[SchemaMigration]`. |
+| `unit` | Rowan | Empty. |
+| `ledger` | Rowan | Empty. |
+| `placement` | Linden | Empty. |
+
+No foreign key crosses sets: a set's objects reference only its own schema, so each owner numbers and evolves their set independently.
+
+**To add a script**, add the next-numbered file to the set's folder. Never edit, rename or renumber an applied script; add a new one instead. The file must be named exactly `{NNNN}_{name}.sql`, with a lowercase `.sql` extension.
+
+**Every file under `Migrations` is embedded, and any nonconforming one is refused at load.** The project embeds `Migrations\**\*`, not just `*.sql`, and the loader refuses, naming the resource, any embedded resource under `Migrations/` that is not exactly `Migrations/{set}/{NNNN}_{name}.sql` with a registered `{set}`: a wrong extension (`.sql.bak`, `.SQL`, `.txt`), a wrong-case or malformed name (`0002_B.sql`), a file directly under `Migrations/` with no set folder, an unknown set folder, or a folder nested under a set (`ledger/sub/0001_x.sql`). A non-`.sql` file is never hashed or run. The reason: if the build skipped a misnamed file, a migration could vanish while the gap check passed (a misnamed last script leaves no gap) and `VerifyAsync` reported success without it. A unit test compares the shipped assembly's `Migrations/` resources with the files in the source tree, so a build change that stops embedding a file also fails.
+
+**To add a set**, create its folder and add one line, its name, to `MigrationCatalog.RegisteredSets`, in the position it should run. Its first script creates its schema. The catalog is static: no reflection or assembly scanning discovers sets. Loading fails fast on a nonconforming file name or extension, a duplicate or missing number, a file with no set folder or nested below one, or a script under a folder that is not a registered set.
+
+Each script commits in its own transaction with its history row. The exception is the `control` set's bootstrap: `0001_control_schema` and `0002_schema_migration` run before the history table exists, so they commit together, with both history rows, in one transaction. Use only DDL that is legal inside a user transaction.
+
+The runner owns each script's transaction and database. A script never begins, commits, rolls back or saves a transaction, and never changes database. Three layers enforce this. The [build gate](#build-gate) parses every shipped script and fails the unit tests on any such statement outside a procedure body. The loader rejects any line that starts, after optional whitespace, with `BEGIN TRAN`, `BEGIN TRANSACTION`, `BEGIN DISTRIBUTED`, `COMMIT`, `ROLLBACK`, `SAVE TRAN`, `SAVE TRANSACTION` or `USE`, case-insensitive. At run time, the runner reads `CURRENT_TRANSACTION_ID()` when it begins each transaction, and after each script, in its transaction, reads `@@TRANCOUNT`, `XACT_STATE()`, `DB_NAME()` and `CURRENT_TRANSACTION_ID()`. It refuses with `ScriptChangedSession` unless they are 1, 1, the database it connected to and the same transaction id. That catches the same statements placed mid-line, and a pair that ends and restarts the transaction without changing the count, whether in the script or inside an `EXEC` or a called procedure (`EXEC(N'COMMIT; BEGIN TRAN')`). When the count is 0, or the id changed, the script ended the runner's transaction on the server before the check ran: work before its `COMMIT`, or after its `ROLLBACK`, may be committed without a history row, whatever the count, state or database it then left (`COMMIT; BEGIN TRAN; BEGIN TRAN;` leaves a count of 2). Without the id check, a count and state back to 1 would pass, and SqlClient would then fail the commit with an `InvalidOperationException`. Otherwise (a count above 0 with the id unchanged, a doomed transaction, or only the database changed) the script's transaction rolls back.
+
+An `EXEC` or procedure call that changes the count (`EXEC(N'COMMIT')`, or a procedure that commits) never reaches that check. SQL Server raises error 266 when the call returns, keeps running the rest of the script even under `XACT_ABORT`, and SqlClient throws the error once the batch ends. The runner converts a `SqlException` carrying error 266 to `ScriptChangedSession`, with the `SqlException` as its inner exception: the rest of the script may have run with no transaction, so its work may be committed without a history row. The applock is released as on any other failure.
+
+In every case where the *script* ended the runner's transaction, nothing is recorded for it, and the message says to inspect the set's schema and repair by hand before rerunning. Two cases still surface as a plain `SqlException`: a script that ends the runner's transaction and then fails in the same batch (`COMMIT;` followed by a failing statement), and a trigger that ends it (SQL Server error 3609, which aborts the batch); in both, work before the failure may be committed. A trigger on the history table that ends the transaction while the runner records the script is a different case: the history rows may be committed, as described under [Applock and timeout](#applock-and-timeout). These runtime refusals are detection after the fact, which is why the build gate and the loader keep such statements from shipping.
+
+**Known limits of the line rule.** The build gate is the token-aware check for shipped scripts; the loader's line rule stays as a cheap check on whatever is embedded:
+
+- it reads raw line starts, not tokens, so it refuses such a word at the start of a line inside a block comment or string, and lets one through after a leading comment or mid-line (the build gate and the runtime check catch those);
+- it has no exemption for a `CREATE PROCEDURE`, `CREATE TRIGGER` or `CREATE FUNCTION` body, so a procedure body with a line that starts with `BEGIN TRAN` or `COMMIT` is refused at load even though the build gate allows it; the loader needs that exemption added before the first such procedure ships, as its message says.
+
+### Build gate
+
+`TransactionControlGate` in `test/Ignixa.Federation.Placement.Sql.UnitTests` parses every script in `MigrationCatalog.Default` (the same embedded scripts the runner loads) with `Microsoft.SqlServer.TransactSql.ScriptDom`, a test-only package, and `TransactionControlGateTests` fails the unit-test job in CI on any violation, one theory case per script id, naming the line and statement. A script that does not parse also fails. Outside a procedure body it refuses:
+
+- `BEGIN TRAN`/`BEGIN TRANSACTION`, `BEGIN DISTRIBUTED TRANSACTION`, `COMMIT`, `ROLLBACK` and `SAVE TRAN`/`SAVE TRANSACTION`, in any form, wherever they appear: mid-line, after a comment, inside `IF`/`WHILE`/`BEGIN…END`/`TRY…CATCH`, and inside trigger and function bodies;
+- `USE`;
+- every session SET statement, `SETUSER`, `EXECUTE AS` and `REVERT`, with any value, at top level and inside an `EXEC` literal (a procedure body is exempt, as for everything in this list): a session setting or security context outlives the script and changes the runner's own statements after it. `SET XACT_ABORT`, `SET IMPLICIT_TRANSACTIONS`, `SET ANSI_DEFAULTS` (which sets implicit transactions with it) and `SET LOCK_TIMEOUT` would undo what the runner set (`XACT_ABORT ON` and `PlacementMigrationOptions.StatementLockTimeout`); `SET ROWCOUNT` would truncate the runner's metadata checks, such as the non-`BIN2` column check, so a column it should refuse would commit; `EXECUTE AS` would run those checks as another principal. The gate refuses the whole class rather than judging options one by one, labelling each statement by its keyword and each option of a multi-option `SET` separately. `SET @variable = …` is allowed, since it assigns a local variable. A short allow-list of labels in the gate, each with why it cannot affect the runner, is empty because no shipped script sets one. ScriptDom has no common base for SET statements, so a unit test enumerates its statement types by name and base type (every concrete type named `Set…`, every `SetOnOffStatement` subtype, and `ExecuteAsStatement` and `RevertStatement`) and fails when a parser upgrade adds one there that the gate neither refuses under its label nor allows; a session statement type named otherwise would not be found. The `ALTER DATABASE … SET` family is persistent DDL, not a session setting, and is outside this rule;
+- every procedure call: `EXEC` or `EXECUTE` of a named procedure under any schema, quoting or case, a bare procedure name as the batch's first statement, `EXEC @variable`, `EXEC @r = …` and `INSERT … EXEC`, wherever it appears, including inside `IF`/`WHILE`/`BEGIN…END`/`TRY…CATCH` and inside an `EXEC` literal. The called procedure's body runs inside the runner's transaction and the gate never sees it, even when an earlier migration created it, so the gate refuses the call. `sp_releaseapplock` is named in the message, since it would release the runner's migration lock. The only exceptions are `sp_executesql` (next item) and a short allow-list of system procedures in the gate, each with why it cannot touch the transaction; the list is empty because no shipped script calls one. Both match only an unqualified or `sys`-qualified name with no database or server part, so `[demo].[sp_executesql]`, `master..sp_executesql` or a linked-server name is refused as a call;
+- `EXEC` of anything but a single string literal (a concatenation or a variable), and `sp_executesql` with a statement that is not a single string literal. A literal is parsed and checked by the same rules, so `EXEC(N'COMMIT')` is refused and `EXEC(N'SELECT ''COMMIT''')` is allowed;
+- `EXEC` of the other system procedures that run a string or a prepared statement, outright, under any schema, quoting or case: `sp_sqlexec`, `sp_prepare`, `sp_prepexec`, `sp_execute`, `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec` and `sp_cursorexecute`;
+- `CREATE SYNONYM` for any of those procedures, `sp_releaseapplock` or `sp_executesql`, under any schema or quoting. A call through any synonym is refused as a call anyway; this names the mistake where it is made;
+- `CREATE TRIGGER`, `ALTER TRIGGER` and `CREATE OR ALTER TRIGGER` at any scope (a table or view, `ON DATABASE`, `ON ALL SERVER`), `ENABLE TRIGGER` and `ALTER TABLE … ENABLE TRIGGER`. A trigger runs inside the transaction of the statement that fires it, including a later migration's, so a shipped script cannot create or enable one directly. A procedure body is not analysed, so a procedure that would create a trigger when called, `CREATE PROCEDURE [demo].[P] AS EXEC(N'CREATE TRIGGER … AS COMMIT');`, passes; closing that is a follow-up. `DISABLE TRIGGER` is allowed.
+
+The body of a `CREATE PROCEDURE`, `ALTER PROCEDURE` or `CREATE OR ALTER PROCEDURE` is exempt: a procedure runs later in its caller's transaction and may manage it, which the ledger's procedures need. Calls inside the body are allowed too, since defining a procedure runs nothing; the refusal falls on the script that calls it, so `EXEC(N'CREATE PROCEDURE [demo].[P] AS COMMIT;'); EXEC [demo].[P];` is refused at the call, and a later script's `EXEC [demo].[P];` is refused in that script. A trigger's body is still walked after the trigger is refused, so a `COMMIT` in it is reported as well; a function cannot contain transaction control at all. Every set's scripts, including the ledger set's, must pass this gate.
+
+The gate checks only the migration scripts. A trigger or procedure that exists outside them (created by hand, or by another tool) is out of its scope; if one ends the runner's transaction during a migration, the runtime check is the second line: a procedure call that changes the count raises error 266, which the runner converts to `ScriptChangedSession`; a trigger that changes it raises error 3609 and aborts the batch, which surfaces as a plain `SqlException`; and either one that commits and begins again is caught by the transaction id. All of these are detection after the fact, with the work possibly committed.
+
+### History
+
+`[control].[SchemaMigration]` has one row per applied script: `Set`, `Version`, `Name`, `Sha256`, `Sequence` and `AppliedAtUtc`. `Sequence` is an identity, so it records the order the rows were inserted; within a set, versions must have strictly increasing `Sequence` values, or the history is `BrokenHistory`. `AppliedAtUtc` is information only: server clocks can move back, so no check depends on it.
+
+### Batch rule
+
+Each script is one T-SQL batch and must not contain `GO`: the loader refuses any line whose first token is `GO`, whatever follows it (nothing, a count, `--`, `/* */`, `;` or anything else), case-insensitive. The token ends at the end of the line or at any character that cannot continue an identifier, so `GOTO label` and `GOVERNOR` load while `GO;`, `GO--x` and `go 5` are refused. A false refusal at load is harmless, whereas a missed separator fails partway through a migration, after earlier scripts may have committed. `CREATE SCHEMA`, `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE VIEW` and `CREATE TRIGGER` must each be the first statement in a batch, so a script that creates one of them contains only that one statement. Anything else may be combined.
+
+The runner sends the script text unchanged. It sends `SET XACT_ABORT ON; SET LOCK_TIMEOUT <StatementLockTimeout>;` as its own command before the script, and the session check and history insert as separate commands after it, all in the script's transaction.
+
+### Checksum rule
+
+The recorded checksum is SHA-256 over the script's UTF-8 bytes after a leading byte-order mark is removed and CRLF and lone CR line endings become LF. A checkout with CRLF line endings therefore hashes the same as one with LF, and `.gitattributes` keeps `Migrations/**/*.sql` at LF regardless. Any other change, even one character, changes the checksum, and both migration and verification refuse it as drift.
+
+## Exact comparison
+
+FHIR ids are case-sensitive; the default collation of a database usually is not. The rule for every set:
+
+> Every character column in our schemas (`control`, and later `unit`, `ledger`, `placement`) declares an explicit `_BIN2` collation (`Latin1_General_100_BIN2`, or `Latin1_General_100_BIN2_UTF8` for varchar). Persisted keys and identity bytes use `varbinary`/`binary`.
+
+Both entry points enforce it through `sys.columns`, `sys.objects`, `sys.table_types` and `sys.schemas`. A `char`, `varchar`, `nchar` or `nvarchar` column of a table, view, inline or multi-statement table-valued function, or user-defined table type in a registered schema, whose collation ends in neither `_BIN2` nor `_BIN2_UTF8`, fails with `NonBinaryCollation`. Migration checks the whole schema once after reading the history, even when nothing is pending, and again before each script commits, so a script that adds a folding column commits nothing. Verification checks the whole schema. Both therefore catch a column added outside the runner.
+
+## Identities and grants
+
+Two identities use the database. Neither needs a server-level permission.
+
+Both connection strings must name the placement database with `Initial Catalog` (or `Database`). Two checks keep the runner out of a system database. First, `MigrateAsync` and `VerifyAsync` throw `ArgumentException`, before opening any connection, when the name is missing, empty or blank, because the session would otherwise use the login's default database, which may belong to another application, or when it is `master`, `model`, `msdb` or `tempdb`, compared case-insensitively after removing surrounding whitespace and one pair of enclosing brackets. That compares only the caller's spelling, and SQL Server resolves names by the instance collation, so an accent- or width-equivalent spelling can pass it. Second, straight after the connection opens, and before the applock, any check or any DDL, both methods run `SELECT DB_NAME()` and throw `PlacementSchemaException` with `SystemDatabase` when the server's answer is one of those four names, compared ordinally and ignoring case. Nothing has been read or changed by then.
+
+The **migrator** runs `MigrateAsync` as a deployment step. This runner requires it to be a member of `db_owner`: it checks the membership first and refuses anyone else with `NotMigrator`, and its applock uses the `db_owner` principal (see [Applock and timeout](#applock-and-timeout)). That is the runner's rule, not SQL Server's; the DDL itself needs less.
+
+```sql
+ALTER ROLE [db_owner] ADD MEMBER [migrator];
+```
+
+The **runtime** identity runs `VerifyAsync` and nothing else here. It needs `SELECT` on the history and `VIEW DEFINITION` on each registered schema that has applied scripts, and no object-level `DENY` in a registered schema, which would hide objects from the check just as a missing grant does. Without `VIEW DEFINITION`, `sys.columns` silently hides the tables, so the collation check would pass on columns it cannot see; verification refuses with `MetadataNotVisible` instead. READ_COMMITTED_SNAPSHOT is read from the current database's row in `sys.databases`, which every user can see, so it needs no grant.
+
+```sql
+GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [runtime];
+GRANT VIEW DEFINITION ON SCHEMA::[control] TO [runtime];
+-- When the unit, ledger and placement sets gain scripts, also:
+-- GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [runtime];
+-- GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [runtime];
+-- GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [runtime];
+```
+
+A runtime identity without `SELECT` on the history fails either way:
+
+- without `VIEW DEFINITION` on `[control]` either, it cannot see the table, so it reads as an unmigrated database and verification fails with `Pending`; the message names the missing grant as a possible cause;
+- with `VIEW DEFINITION` on `[control]`, it sees the table, and reading it fails with `SqlException` 229 (permission denied).
+
+## Applock and timeout
+
+`MigrateAsync` opens its own connection with `Pooling=false`, `ConnectRetryCount=0` and `Enlist=false`, whatever the caller's connection string says, so closing it always ends the session and a dropped connection is never silently replaced by a new session that does not hold the lock. The runner never joins an ambient `System.Transactions` transaction: inside a caller's `TransactionScope`, each script still commits in the runner's own transaction, and the scope's rollback does not undo it; `VerifyAsync` also opens its connection with `Enlist=false`. `ConnectRetryCount=0` also turns off SqlClient's retry of a failed open, so the runner retries the open itself: at most three attempts, 1 s and then 3 s apart, and only after a transient error (an unavailable, busy or throttled database: 4060, 40197, 40501, 40613, 49918 to 49920, 10928, 10929; or a network failure or timeout: -2, 233, 10053, 10054, 10060). Cancellation stops it at once. The retry covers only the open, before the lock or any transaction exists; nothing after it is retried. It then takes:
+
+```sql
+EXEC sp_getapplock @Resource = 'Ignixa.Federation/migrate', @LockMode = 'Exclusive', @LockOwner = 'Session',
+    @LockTimeout = <PlacementMigrationOptions.LockTimeout>, @DbPrincipal = 'db_owner';
+```
+
+The lock uses the `db_owner` principal so that only members of `db_owner` can request it; an identity that is not an owner cannot take the lock first and block every migration.
+
+`LockTimeout` defaults to 60 seconds and accepts 1 ms up to `int.MaxValue` ms. A negative return code throws `PlacementMigrationLockException`, whose message names the resource, the timeout and the return code, and says why: -1, another migrator held it for the whole timeout; -2, the request was cancelled; -3, it was a deadlock victim; -999, a parameter or call error. Nothing was read or changed, and the caller may retry. The lock is held while the history is read and every pending script applies, and is released with `sp_releaseapplock` in a `finally`, including after a failure, before the connection closes. Two concurrent migrators therefore serialize: one applies the scripts, and the other then finds nothing pending.
+
+The runner checks with `APPLOCK_MODE` that its session still holds the lock at two points for each script. The first is after the script runs, before its history rows are inserted. The second is after those inserts and immediately before the commit, together with the same transaction, database and transaction-id check that follows the script. The second look matters because a trigger on the history table runs inside the inserts, outside the build gate, and could release the lock (`sp_releaseapplock`) or end or replace the runner's transaction. If the lock is gone at either point, for example because a script or such a trigger released it, the script rolls back without its history row and the run fails with `LockLost`; another migrator could be running, so rerun the migration. If a history-table trigger disturbs the session instead, the run fails with `ScriptChangedSession`; if that trigger ended the runner's transaction, the script and its history rows may already be committed, so inspect and repair by hand.
+
+Each statement of a script waits at most `PlacementMigrationOptions.StatementLockTimeout` for a lock, such as the schema-modification lock an `ALTER TABLE` needs; it defaults to 60 seconds and accepts 1 ms up to `int.MaxValue` ms. A script blocked longer, typically by a writer that was not drained, fails with `SqlException` 1222 and rolls back, rather than holding the applock indefinitely. Drain writers before migrating; this timeout only bounds the damage when that was missed.
+
+## Fail-closed checks
+
+| Failure (`PlacementSchemaFailure`) | Cause | Migrate | Verify |
+|---|---|---|---|
+| `Drift` | An applied script's name or checksum differs from the embedded one. | Refuses | Refuses |
+| `Ahead` | The history has a set, or a version within a set, that this binary does not know. | Refuses | Refuses |
+| `BrokenHistory` | A set's history has a gap, or records a later version with a lower or equal `Sequence` than an earlier one. | Refuses | Refuses |
+| `ReadCommittedSnapshotOff` | READ_COMMITTED_SNAPSHOT is OFF. It must be ON, the Azure SQL Database default; the migrator never changes it. | Refuses | Refuses |
+| `NonBinaryCollation` | A character column of a table, view, table-valued function or table type in a registered schema is not `_BIN2`. | Refuses, before any script or before the offending script commits | Refuses |
+| `NotMigrator` | The identity is not a member of `db_owner`, which this runner requires of a migrator. | Refuses | — |
+| `Pending` | An embedded script is not applied: the database is behind the binary. | Applies it | Refuses |
+| `MetadataNotVisible` | The identity lacks `VIEW DEFINITION` on a schema with applied scripts. | — | Refuses |
+| `ScriptChangedSession` | After a script, or after the history inserts just before the commit, the session's transaction count, transaction state, database or transaction id is not what the runner set up. | Refuses the script; with a count of 0 or a changed transaction id its work may already be committed, so inspect and repair by hand | — |
+| `LockLost` | After a script runs, or after its history rows are inserted and just before the commit, the session no longer holds the migration applock. | Refuses the script | — |
+| `SystemDatabase` | The server reports (`SELECT DB_NAME()`) that the session is in `master`, `model`, `msdb` or `tempdb`. Made straight after the connection opens, after the connection-string check. | Refuses, before anything else | Refuses, before anything else |
+
+All of these throw `PlacementSchemaException` with the `Kind` above. For scripts that keep the transaction rule, a refusal never leaves a script committed without its history row, and never partial DDL: the refused script, or a script that fails part-way, rolls back with its history row. A Migrate refusal or failure after some scripts of the same run have committed leaves those scripts committed and recorded; rerunning applies the rest. A refusal before any script, and every `VerifyAsync` call, changes nothing.
+
+A connection lost while a script commits is the exception to "failed means rolled back": the `SqlException` cannot say whether the commit, with its history row, reached the server. Read the history again, with `VerifyAsync` or by rerunning `MigrateAsync` (which applies only what is still pending), rather than assume the script failed.
+
+### What verification proves
+
+`VerifyAsync` proves the applied history and the rules above: every embedded script is applied, by id and checksum, in order, and nothing else is; READ_COMMITTED_SNAPSHOT is on; and every character column in a registered schema is `_BIN2`. It does not prove the tables are unaltered: it compares no columns, keys, constraints or indexes against what the scripts create, so a column dropped or an index added by hand passes. A structural check against a clean-install manifest is a required follow-up ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)) before the ledger is used.
+
+## Upgrade order
+
+An older binary refuses a database that is ahead of it (`Ahead`), and a newer binary refuses to serve a database that is behind it (`Pending`). Deploy in this order:
+
+1. stop or drain writers, so no script waits on their locks;
+2. run the migration with the migrator identity;
+3. start the new version, which verifies with the runtime identity before it serves.
+
+P1a has no rolling-upgrade support. Never migrate on host startup.
+
+## Running the tests
+
+From the repository root:
+
+```sh
+dotnet test --project test/Ignixa.Federation.Placement.Sql.UnitTests/Ignixa.Federation.Placement.Sql.UnitTests.csproj -c Release
+dotnet test --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj -c Release
+```
+
+The second needs Docker. It starts one SQL Server container (`mcr.microsoft.com/mssql/server:2025-CU2-ubuntu-24.04`, pinned by digest) on a loopback port, and each test creates its own database with the case-insensitive collation `SQL_Latin1_General_CP1_CI_AS` and READ_COMMITTED_SNAPSHOT ON, unless the test is about the opposite. The identity tests use contained database users that hold exactly the grants above.
+
+## What only Azure can prove
+
+The container tests use SQL authentication against SQL Server on Linux. These need an Azure SQL Database run:
+
+- Microsoft Entra and managed identities for the migrator and the runtime, and that the grants above are sufficient for them. Entra authentication, such as a managed identity, needs SqlClient's separate Azure authentication package, `Microsoft.Data.SqlClient.Extensions.Azure` (the 8.0.x line matches SqlClient 8.0.0), which P1b adds and pins;
+- failover: a session applock is lost when the session is, so a migrator that loses its connection mid-migration must be rerun, and the history must show only fully committed scripts;
+- point-in-time and geo restore, after which the restored database's history is verified like any other;
+- Blob immutability for the placement evidence, which this project does not touch.

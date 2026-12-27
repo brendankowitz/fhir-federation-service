@@ -16,7 +16,9 @@ public sealed class IdentityRedactionTests
     private static readonly string RawOwner = "7f3c" + new string('e', 60);
 
     private static readonly string[] Namespaces = ["Ignixa.Federation.Core.Placement", "Ignixa.Federation.Core.Evidence"];
-    private static readonly Type[] RawIdentityRoots = [typeof(ResourceId), typeof(ReservationOwner)];
+
+    // A frame holds an identity's encoded bytes, so it counts as a raw identity even though its field is a byte array.
+    private static readonly Type[] RawIdentityRoots = [typeof(ResourceId), typeof(ReservationOwner), typeof(PlacementFrame)];
 
     private static readonly PlacementScope Scope = PlacementScope.Parse("east");
     private static readonly ResourceType Patient = ResourceType.Parse("Patient");
@@ -37,6 +39,7 @@ public sealed class IdentityRedactionTests
         [typeof(ControlMarkerId)] = Marker,
         [typeof(LineageWitness)] = new LineageWitness(
             Marker.For(Identity.ShardAlias, Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1)),
+        [typeof(PlacementFrame)] = PlacementFrame.Exact(Identity),
         [typeof(CreatePlacement)] = new CreatePlacement(Patient, Id, Key, RequestedShard: null),
         [typeof(ReplacePlacement)] = new ReplacePlacement(Identity, Key),
         [typeof(DeletePlacement)] = new DeletePlacement(Identity),
@@ -83,6 +86,7 @@ public sealed class IdentityRedactionTests
         Identity.ToString().ShouldBe("QualifiedIdentity { ShardAlias = k7q2, Type = Patient, Id = <redacted> }");
         Samples[typeof(CreatePlacement)].ToString()
             .ShouldBe("CreatePlacement { Type = Patient, Id = <redacted>, Key = PlacementKey { Kind = Resource }, RequestedShard =  }");
+        Samples[typeof(PlacementFrame)].ToString().ShouldBe("PlacementFrame { Kind = ExactIdentity }");
     }
 
     [Fact]

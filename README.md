@@ -217,11 +217,14 @@ src/
   Ignixa.Federation.Core/     Domain logic, no HTTP or hosting
   Ignixa.Federation.Shards/   Backend transport (verified HTTPS shard backend)
   Ignixa.Federation.Api/      ASP.NET Core host (search and health endpoints)
+  Ignixa.Federation.Placement.Sql/   vNext: placement store SQL schema (migrations and verification)
 test/
   Ignixa.Federation.Core.UnitTests/
   Ignixa.Federation.Shards.UnitTests/
   Ignixa.Federation.Tests.Integration/
   Ignixa.Federation.SampleClient.UnitTests/
+  Ignixa.Federation.Placement.Sql.UnitTests/   vNext
+  Ignixa.Federation.Tests.PlacementSql/        vNext; needs Docker, not in the solution
 tools/         Developer scripts
 ```
 

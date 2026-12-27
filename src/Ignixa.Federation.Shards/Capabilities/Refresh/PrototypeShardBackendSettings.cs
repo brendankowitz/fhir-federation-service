@@ -6,6 +6,7 @@ using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 
 namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 
@@ -25,6 +26,9 @@ namespace Ignixa.Federation.Shards.Capabilities.Refresh;
 internal sealed partial class PrototypeShardBackendSettings
 {
     private const string FallbackPrefix = "Federation";
+
+    // The most captures of the shard rows before a section that keeps reloading refuses registration, as for the policy copy.
+    private const int SettleAttempts = 3;
 
     // The row fields ReadShards reads; every other field of a row is recorded by presence alone.
     private static readonly HashSet<string> ReadRowFields =
@@ -73,8 +77,7 @@ internal sealed partial class PrototypeShardBackendSettings
         // as present, so the row stays a row, and nothing in it is read; every field the backend reads, all of Auth
         // included, is read in full.
         string shardsPath = section.Path.Length == 0 ? "Shards" : ConfigurationPath.Combine(section.Path, "Shards");
-        IConfigurationSection captured = shards?.GetSection(section.Path)
-            ?? ConfigurationLayers.Capture(section, "Shards", layers: null, presenceOnly: path => IsUnreadRowField(shardsPath, path));
+        IConfigurationSection captured = shards?.GetSection(section.Path) ?? CaptureSettled(section, shardsPath);
         settings.ReadShards(captured.GetSection("Shards"));
         settings.ReadTransport(section);
         if (settings.Options.Shards.Any(shard => shard.Auth?.Type == "ClientCredentials"))
@@ -109,6 +112,32 @@ internal sealed partial class PrototypeShardBackendSettings
     private static partial Regex OwnedPath();
 
     private static bool TryIndex(string key, out int index) => ConfigurationIndex.TryParse(key, out index);
+
+    /// <summary>
+    /// Captures the shard rows from the live section once, accepting the capture only when the section's reload token did
+    /// not fire from before the capture until after it: a reload in between could otherwise leave a credential holding one
+    /// generation's fields and another's, such as the old fields with a new <c>Resource</c>, which selects an identity no
+    /// generation configured. A changed capture is retried, at most <see cref="SettleAttempts"/> times in all, and then
+    /// registration is refused naming only the path. A provider that changes without signalling its reload token is not
+    /// detected.
+    /// </summary>
+    private static IConfigurationSection CaptureSettled(IConfigurationSection section, string shardsPath)
+    {
+        for (int attempt = 0; attempt < SettleAttempts; attempt++)
+        {
+            IChangeToken reload = section.GetReloadToken();
+            IConfigurationSection captured = ConfigurationLayers.Capture(section, "Shards", layers: null, presenceOnly: path => IsUnreadRowField(shardsPath, path));
+            if (!reload.HasChanged)
+            {
+                return captured;
+            }
+        }
+
+        throw new OptionsValidationException(
+            nameof(FederationOptions),
+            typeof(FederationOptions),
+            [$"{shardsPath} changed while it was being read; register the backend once its configuration is stable."]);
+    }
 
     // Shards:{row}:{field} for a field ReadShards does not read.
     private static bool IsUnreadRowField(string shardsPath, string path)

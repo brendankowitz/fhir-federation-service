@@ -540,6 +540,37 @@ public sealed class PrototypeShardBackendConfigurationTests
         Should.Throw<InvalidOperationException>(() => new ServiceCollection().AddPrototypeShardBackend(config.GuardedSection("Federation:Shards:0:Auth:Resource")));
     }
 
+    // A reload that lands while the standalone reader captures the shard rows (here, right after it reads Auth:Resource,
+    // adding a ClientId and changing the Resource) signals the section's reload token. The reader retries, so the
+    // credential is one generation's, never the old fields with the new Resource (a system-assigned identity nobody
+    // configured); a section that keeps changing is refused, naming only the path.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AReloadDuringTheStandaloneCapture_IsRetried_NeverMixingCredentials(bool once)
+    {
+        Cfg first = new Cfg().Managed(0, "east", IgnixaProfile);
+        Cfg second = new Cfg().Managed(0, "east", IgnixaProfile);
+        second["Shards:0:Auth:Resource"] = "api://second-generation";
+        second["Shards:0:Auth:ClientId"] = "second-generation-client";
+        var source = new SwappingSource(first.Prefixed("Federation"), second.Prefixed("Federation"), "Federation:Shards:0:Auth:Resource", once);
+        IConfigurationSection section = new ConfigurationBuilder().Add(source).Build().GetSection("Federation");
+        var services = new ServiceCollection();
+
+        if (!once)
+        {
+            OptionsValidationException refused = Should.Throw<OptionsValidationException>(() => services.AddPrototypeShardBackend(section));
+            refused.Message.ShouldBe("Federation:Shards changed while it was being read; register the backend once its configuration is stable.");
+            return;
+        }
+
+        services.AddPrototypeShardBackend(section);
+        using IHost host = Build(services);
+        ManagedIdentityAuth auth = host.Services.GetRequiredService<ShardRegistry>().Shards[0].Auth.ShouldBeOfType<ManagedIdentityAuth>();
+        (auth.Resource, auth.ClientId).ShouldBe(("api://second-generation", "second-generation-client"));
+        source.Swaps.ShouldBe(1);
+    }
+
     [Fact]
     public void ManagedIdentityIgnoresAMalformedMountEvenWhenInMemory()
     {
@@ -1079,6 +1110,39 @@ public sealed class PrototypeShardBackendConfigurationTests
             {
                 _read = true;
                 Data[key] = string.Empty;
+            }
+
+            return found;
+        }
+    }
+
+    // Swaps to the other generation, and signals its reload token, each time the trigger key is read (or only the first time).
+    private sealed class SwappingSource(Dictionary<string, string?> first, Dictionary<string, string?> second, string trigger, bool once) : IConfigurationSource
+    {
+        private readonly SwappingProvider _provider = new(first, second, trigger, once);
+
+        public int Swaps => _provider.Swaps;
+
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => _provider;
+    }
+
+    private sealed class SwappingProvider(Dictionary<string, string?> first, Dictionary<string, string?> second, string trigger, bool once) : ConfigurationProvider
+    {
+        private bool _onSecond;
+
+        public int Swaps { get; private set; }
+
+        public override void Load() => Data = new Dictionary<string, string?>(first, StringComparer.OrdinalIgnoreCase);
+
+        public override bool TryGet(string key, out string? value)
+        {
+            bool found = base.TryGet(key, out value);
+            if (string.Equals(key, trigger, StringComparison.OrdinalIgnoreCase) && (!once || Swaps == 0))
+            {
+                Swaps++;
+                _onSecond = !_onSecond;
+                Data = new Dictionary<string, string?>(_onSecond ? second : first, StringComparer.OrdinalIgnoreCase);
+                OnReload();
             }
 
             return found;
