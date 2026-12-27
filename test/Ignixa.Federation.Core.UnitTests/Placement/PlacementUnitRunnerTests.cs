@@ -532,6 +532,27 @@ public sealed class PlacementUnitRunnerTests
         error.InnerException.ShouldBeNull();
     }
 
+    // A deadlock while reopening after a widening restarts under the widened set, never the initial one.
+    [Fact]
+    public async Task Run_ADeadlockOnTheRestartAfterAWidening_ReopensUnderTheWidenedSet()
+    {
+        var catalog = new FakeCatalog { DeadlockOnBegin = attempt => attempt == 2 };
+        PlacementLockSet widened = PlacementLockSet.Create([Ledger, Placement]);
+        int calls = 0;
+
+        int result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1
+                ? throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger])
+                : FinishAsync(unit, unit.Locks.Keys.Count, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        result.ShouldBe(2);
+        catalog.Begun.ShouldBe([Initial, widened, widened]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
     [Fact]
     public async Task Run_GivesUpWhenOpeningKeepsDeadlocking()
     {

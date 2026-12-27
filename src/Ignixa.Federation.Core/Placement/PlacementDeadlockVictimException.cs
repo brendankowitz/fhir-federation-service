@@ -10,6 +10,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
+/// Only <see cref="IPlacementCatalog.BeginAsync"/> and operations on an open unit raise it; every other catalog, recovery
+/// or settlement entry point reports a deadlock as <see cref="PlacementUnavailableException"/>.
 /// A provider raises it only for a deadlock it observed before COMMIT was sent, translated from its own error (on SQL
 /// Server, <c>sp_getapplock</c> returning <c>-3</c> or error <c>1205</c>). Once <see cref="IPlacementUnitOfWork.CommitStarted"/>
 /// is set the runner never restarts on it: the outcome goes to settlement as a payload-free <c>503</c>, like widening

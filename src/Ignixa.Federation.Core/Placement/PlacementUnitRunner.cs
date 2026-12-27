@@ -27,7 +27,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// <b>Deadlock victims.</b> When opening the unit or the live body throws <see cref="PlacementDeadlockVictimException"/>,
 /// the store has already rolled the transaction back, so the runner disposes the unit (when there is one) and opens a
-/// fresh unit under the same set. Like widening, this happens only before <see cref="IPlacementUnitOfWork.CommitStarted"/>.
+/// fresh unit under the same set (after a widening, the widened set). Like widening, this happens only before
+/// <see cref="IPlacementUnitOfWork.CommitStarted"/>. Only <see cref="IPlacementCatalog.BeginAsync"/> and operations on an
+/// open unit raise it; every other catalog, recovery or settlement entry point reports a deadlock as the payload-free
+/// <see cref="PlacementUnavailableException"/>, so a settle delegate's deadlock is a 503, never a restart.
 /// </para>
 /// <para>
 /// <b>What survives a restart.</b> Only values the caller froze outside the body, such as the request fingerprint,
@@ -63,8 +66,8 @@ public static class PlacementUnitRunner
     public const int MaxRestarts = 3;
 
     /// <summary>
-    /// Runs <paramref name="body"/> in a unit under <paramref name="initial"/>, restarting on widening or after
-    /// settling an unsealed predecessor.
+    /// Runs <paramref name="body"/> in a unit under <paramref name="initial"/>, restarting on widening, after settling an
+    /// unsealed predecessor, or when the unit was chosen as a deadlock victim.
     /// </summary>
     /// <typeparam name="T">The body's result.</typeparam>
     /// <param name="catalog">The catalog that opens each unit.</param>
@@ -82,7 +85,8 @@ public static class PlacementUnitRunner
     /// <returns>The result of the attempt that completed.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
-    /// The body still required widening or settlement after <see cref="MaxRestarts"/> restarts, required either after
+    /// Opening the unit or the body still required widening, settlement or a deadlock-victim restart after
+    /// <see cref="MaxRestarts"/> restarts, the body required any of the three after
     /// <see cref="IPlacementUnitOfWork.CommitStarted"/>, or settlement threw or reported any outcome other than
     /// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> or <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>.
     /// </exception>
