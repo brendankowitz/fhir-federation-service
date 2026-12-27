@@ -20,13 +20,19 @@ public enum EncryptionReservationStatus
     Missing = 3,
 
     /// <summary>
-    /// Nothing was reserved: the database acknowledges commits before they are durable (<c>DELAYED_DURABILITY = FORCED</c>),
-    /// so a crash could lose a reservation already handed out (#141).
+    /// No block is handed out: the database acknowledges commits before they are durable (<c>DELAYED_DURABILITY = FORCED</c>),
+    /// so a crash could lose a reservation already handed out (#141). It can follow a grant, when the batch's closing read
+    /// finds the setting FORCED: that block may already be counted, and it must never be reclaimed or reused.
+    /// <see cref="EncryptionReservation.Count"/> is 0, which is not the stored count.
     /// </summary>
     DurabilityForced = 4,
 }
 
-/// <summary>The definite outcome of one counter reservation. An uncertain outcome is never one of these: it throws.</summary>
+/// <summary>
+/// The definite outcome of one counter reservation: a grant, or a definite refusal to hand out a block. A refusal says
+/// nothing was handed out, not that nothing was counted (<see cref="EncryptionReservationStatus.DurabilityForced"/> can
+/// follow a counted block). An uncertain outcome is never one of these: it throws.
+/// </summary>
 public sealed record EncryptionReservation
 {
     private EncryptionReservation(EncryptionReservationStatus status, long count)
@@ -38,7 +44,10 @@ public sealed record EncryptionReservation
     /// <summary>Gets the outcome when the key version has no counter.</summary>
     public static EncryptionReservation Missing { get; } = new(EncryptionReservationStatus.Missing, 0);
 
-    /// <summary>Gets the outcome when the database forces delayed durability.</summary>
+    /// <summary>
+    /// Gets the outcome when the database forces delayed durability: no block handed out, any block already counted never
+    /// reclaimed, and a <see cref="Count"/> of 0 that is not the stored count.
+    /// </summary>
     public static EncryptionReservation DurabilityForced { get; } = new(EncryptionReservationStatus.DurabilityForced, 0);
 
     /// <summary>Gets what happened.</summary>
