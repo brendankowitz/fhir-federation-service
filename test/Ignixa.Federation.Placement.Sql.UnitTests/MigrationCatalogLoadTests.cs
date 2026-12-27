@@ -22,7 +22,9 @@ public sealed class MigrationCatalogLoadTests
 
         catalog.Sets.Select(set => set.Name).ShouldBe(["control", "unit", "ledger", "placement"]);
         catalog.Sets[0].Scripts.Select(script => script.Id).ShouldBe(["control/0001_control_schema", "control/0002_schema_migration"]);
-        catalog.Sets.Skip(1).ShouldAllBe(set => set.Scripts.Count == 0);
+        catalog.Sets[1].Scripts.Select(script => script.Id).ShouldBe(["unit/0001_unit_schema", "unit/0002_activation"]);
+        catalog.Sets[2].Scripts.Select(script => script.Id).ShouldBe(["ledger/0001_ledger_schema", "ledger/0002_intent"]);
+        catalog.Sets[3].Scripts.ShouldBeEmpty();
     }
 
     [Fact]
@@ -33,6 +35,14 @@ public sealed class MigrationCatalogLoadTests
         MigrationCatalog.Default.Sets[0].Scripts
             .Select(script => Convert.ToHexString(script.Sha256.AsSpan()))
             .ShouldBe([ControlSchemaSha256, SchemaMigrationSha256]);
+    }
+
+    [Theory]
+    [InlineData(1, "unit")]
+    [InlineData(2, "ledger")]
+    public void Default_UnitAndLedgerSchemaScripts_CreateTheirSchemaAlone(int set, string schema)
+    {
+        MigrationCatalog.Default.Sets[set].Scripts[0].Text.ShouldBe($"EXEC (N'CREATE SCHEMA [{schema}] AUTHORIZATION [dbo];');\n");
     }
 
     [Fact]

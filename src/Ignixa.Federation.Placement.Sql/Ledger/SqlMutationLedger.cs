@@ -1,0 +1,221 @@
+using System.Buffers.Binary;
+using System.Data;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using Ignixa.Federation.Core.Ledger;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
+using Microsoft.Data.SqlClient;
+
+namespace Ignixa.Federation.Placement.Sql.Ledger;
+
+/// <summary>
+/// The SQL Server mutation ledger, minimal for A3.1: a <c>Claimed</c> insert and a read by ledger key L, each in its own
+/// connection and transaction, over <c>[ledger].[Intent]</c> and <c>[ledger].[OperationIdentity]</c>. A3.2 moves both
+/// into the placement unit of work under F+K; nothing here dispatches, locks across calls or writes evidence.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The replay facts are sealed with the <see cref="IReplayFactProtector"/> before they reach SQL and opened and verified
+/// on every read: a record whose envelope does not authenticate for its L and key version, whose facts do not rebuild L
+/// from the configured federation, or whose stored operation identities differ from the facts is unavailable, never
+/// absent. There is no production protector yet, so no host can construct this store.
+/// </para>
+/// <para>
+/// Every failure is reported as the payload-free <see cref="PlacementUnavailableException"/>: SQL errors can quote key
+/// values. Cancellation surfaces as <see cref="OperationCanceledException"/>. Thread-safe; each call opens its own
+/// connection.
+/// </para>
+/// </remarks>
+internal sealed class SqlMutationLedger : IMutationLedger
+{
+    /// <summary>The refusal when no replay fact protector is configured.</summary>
+    internal const string NoReplayFactProtector =
+        "The mutation ledger needs a replay fact protector (IReplayFactProtector) to seal its replay facts, and none is configured. "
+        + "The ledger never stores replay facts unencrypted; production replay key custody is not implemented yet.";
+
+    // SQL Server allows 2100 parameters per command; each identity row takes one.
+    private const int IdentitiesPerBatch = 1000;
+
+    private const string InsertIntent =
+        """
+        SET XACT_ABORT ON;
+        INSERT INTO [ledger].[Intent] ([LedgerKey], [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts])
+        SELECT @ledgerKey, 'Claimed', @admissionId, @alias, @generation, @epoch, @keyVersion, @facts
+        WHERE NOT EXISTS (SELECT 1 FROM [ledger].[Intent] WITH (UPDLOCK, HOLDLOCK) WHERE [LedgerKey] = @ledgerKey);
+        """;
+
+    private const string ReadIntent =
+        """
+        SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]
+        FROM [ledger].[Intent] WHERE [LedgerKey] = @ledgerKey;
+        SELECT [IdentityKey], [AdmissionId] FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;
+        """;
+
+    private readonly string _connectionString;
+    private readonly string _federation;
+    private readonly IPlacementKeyProtector _keys;
+    private readonly IReplayFactProtector _replayFacts;
+
+    /// <param name="connectionString">The runtime identity's connection string.</param>
+    /// <param name="federation">The configured federation identity, from which every read rebuilds L.</param>
+    /// <param name="keys">The federation identity key protector.</param>
+    /// <param name="replayFacts">The replay fact protector; required.</param>
+    /// <exception cref="ArgumentException"><paramref name="connectionString"/> or <paramref name="federation"/> is empty.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="keys"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">No replay fact protector is configured (<see cref="NoReplayFactProtector"/>).</exception>
+    public SqlMutationLedger(string connectionString, string federation, IPlacementKeyProtector keys, IReplayFactProtector? replayFacts)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        ArgumentException.ThrowIfNullOrEmpty(federation);
+        ArgumentNullException.ThrowIfNull(keys);
+        _connectionString = connectionString;
+        _federation = federation;
+        _keys = keys;
+        _replayFacts = replayFacts ?? throw new InvalidOperationException(NoReplayFactProtector);
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> TryClaimAsync(LedgerIntent intent, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(intent);
+        AdmissionBinding binding = intent.Binding;
+        ReplayFactsEnvelope envelope;
+        try
+        {
+            envelope = intent.Facts.Seal(_replayFacts, binding.LedgerKey);
+        }
+        catch (CryptographicException)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        byte[] ledgerKey = Convert.FromHexString(binding.LedgerKey);
+        try
+        {
+            await using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = (SqlTransaction)await connection
+                .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+
+            await using (var insert = new SqlCommand(InsertIntent, connection, transaction))
+            {
+                insert.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
+                insert.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = binding.AdmissionId });
+                insert.Parameters.Add(new SqlParameter("@alias", SqlDbType.VarChar, 32) { Value = binding.Target.ShardAlias.Value });
+                insert.Parameters.Add(new SqlParameter("@generation", SqlDbType.BigInt) { Value = binding.Target.Generation });
+                insert.Parameters.Add(new SqlParameter("@epoch", SqlDbType.BigInt) { Value = binding.Target.PlacementEpoch });
+                insert.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = envelope.KeyVersion });
+                insert.Parameters.Add(new SqlParameter("@facts", SqlDbType.VarBinary, -1) { Value = envelope.Ciphertext.ToArray() });
+                if (await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                {
+                    // L already has a record: nothing was written.
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                    return false;
+                }
+            }
+
+            foreach (string[] batch in intent.IdentityKeys.Chunk(IdentitiesPerBatch))
+            {
+                await using SqlCommand identities = InsertIdentities(connection, transaction, ledgerKey, binding.AdmissionId, batch);
+                await identities.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            // Past this point the claim may be committed; a failure leaves its outcome unknown, reported as unavailable.
+            await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+            return true;
+        }
+        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<LedgerRecord?> ReadAsync(string ledgerKey, CancellationToken cancellationToken)
+    {
+        if (!IsSha256Hex(ledgerKey))
+        {
+            throw new ArgumentException("Must be 64 lowercase hex characters.", nameof(ledgerKey));
+        }
+
+        StoredIntent? stored;
+        var identities = new List<(string Key, Guid AdmissionId)>();
+        try
+        {
+            await using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var read = new SqlCommand(ReadIntent, connection);
+            read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
+            await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            stored = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                ? new StoredIntent(
+                    reader.GetString(0),
+                    reader.GetGuid(1),
+                    reader.GetString(2),
+                    reader.GetInt64(3),
+                    reader.GetInt64(4),
+                    reader.GetInt32(5),
+                    (byte[])reader.GetValue(6),
+                    BinaryPrimitives.ReadUInt64BigEndian((byte[])reader.GetValue(7)))
+                : null;
+            await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                identities.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
+            }
+        }
+        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        if (stored is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (identities.Any(identity => identity.AdmissionId != stored.AdmissionId))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            LedgerReplayFacts facts = LedgerReplayFacts.Open(_replayFacts, ledgerKey, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
+            var target = new Target(ShardAlias.Parse(stored.Alias), stored.Generation, stored.Epoch);
+            return LedgerRecord.Restore(
+                _federation, ledgerKey, stored.State, target, stored.AdmissionId, facts, [.. identities.Select(identity => identity.Key)], stored.Version, _keys);
+        }
+        catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
+        {
+            // The stored row does not verify: tampered, sealed for another L, or inconsistent with its facts.
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    private static SqlCommand InsertIdentities(SqlConnection connection, SqlTransaction transaction, byte[] ledgerKey, Guid admissionId, string[] identityKeys)
+    {
+        var text = new StringBuilder("INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey]) VALUES ");
+        var command = new SqlCommand { Connection = connection, Transaction = transaction };
+        command.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
+        command.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = admissionId });
+        for (int i = 0; i < identityKeys.Length; i++)
+        {
+            text.Append(i == 0 ? string.Empty : ", ").Append(CultureInfo.InvariantCulture, $"(@ledgerKey, @admissionId, @identity{i})");
+            command.Parameters.Add(new SqlParameter($"@identity{i}", SqlDbType.Binary, 32) { Value = Convert.FromHexString(identityKeys[i]) });
+        }
+
+        // Only parameter names are composed into the text; every value is a parameter.
+#pragma warning disable CA2100
+        command.CommandText = text.Append(';').ToString();
+#pragma warning restore CA2100
+        return command;
+    }
+
+    private static bool IsSha256Hex(string? value) =>
+        value is { Length: 64 } && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    private sealed record StoredIntent(string State, Guid AdmissionId, string Alias, long Generation, long Epoch, int KeyVersion, byte[] Facts, ulong Version);
+}
