@@ -170,6 +170,10 @@ internal sealed class SqlPlacementUnits
     /// <param name="body">The unit body; it completes its unit with <see cref="IPlacementUnitOfWork.CommitAsync"/>.</param>
     /// <param name="cancellationToken">Cancels the run.</param>
     /// <returns>The result of the attempt that completed.</returns>
+    /// <exception cref="NotSupportedException">
+    /// The body raised a widening that requires control stages: this provider takes no M or E yet, so it refuses to
+    /// open a staged unit rather than open one without the stages it declares.
+    /// </exception>
     public Task<T> RunAsync<T>(
         PlacementLockSet initial, Func<SqlPlacementUnitOfWork, CancellationToken, Task<T>> body, CancellationToken cancellationToken)
     {

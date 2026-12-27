@@ -179,13 +179,13 @@ public interface IDispatchFence
     /// coordinator crash; no SQL lock is held while it waits. An Unknown dispatch does not start a fence on its own:
     /// unresolved dispatches on a shard are batched into a scheduled fence, and every dispatch the fence covers is still
     /// classified individually. The proof covers those dispatches soundly only because the membership provider refuses
-    /// dispatch authorization unless the permit's incarnation is a joined member of the activation, egress sends only
-    /// while joined, and a member is removed only after its termination evidence is verified, under exclusive
-    /// membership: every holder of a covered permit is then in the snapshot or already removed on verified
-    /// termination. Suspended, partitioned or unreachable members do not count until they acknowledge or
-    /// their termination is verified on the platform. Lease or heartbeat expiry is never termination. Joiners install
-    /// the current epochs before their egress opens and cannot hold an older permit. Zero local requests after teardown
-    /// or termination does not prove backend drain.
+    /// dispatch authorization unless the permit's incarnation is a joined member of the activation, and a member is
+    /// removed only after its termination evidence is verified, under exclusive membership: every holder of a covered
+    /// permit is then in the snapshot or already removed on verified termination. That egress sends only while joined
+    /// is a local guard on the send path, not part of this argument. Suspended, partitioned or unreachable members do
+    /// not count until they acknowledge or their termination is verified on the platform. Lease or heartbeat expiry is
+    /// never termination. Joiners install the current epochs before their egress opens and cannot hold an older permit.
+    /// Zero local requests after teardown or termination does not prove backend drain.
     /// Require authoritative backend quiescence or equivalent proof. Elapsed time is sufficient only with
     /// certified enforceable upper bounds on credential acceptance and all accepted execution including queues:
     /// old credentials cannot renew or be accepted and prior mutations cannot commit later. Identity rotation

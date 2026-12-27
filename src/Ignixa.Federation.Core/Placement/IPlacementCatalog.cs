@@ -143,6 +143,9 @@ public interface IPlacementCatalog
     /// <paramref name="locks"/> comes from an identity-key lineage other than the configured one. The transaction is
     /// rolled back and no unit is returned.
     /// </exception>
+    /// <exception cref="PlacementDeadlockVictimException">
+    /// The opening transaction was chosen as a deadlock victim; it was rolled back and nothing is held.
+    /// </exception>
     Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -170,6 +173,9 @@ public interface IPlacementCatalog
     /// <exception cref="PlacementUnavailableException">
     /// As for <see cref="BeginAsync(PlacementLockSet, CancellationToken)"/>, or a stage could not be acquired. The
     /// transaction is rolled back and no unit is returned.
+    /// </exception>
+    /// <exception cref="PlacementDeadlockVictimException">
+    /// The opening transaction was chosen as a deadlock victim; it was rolled back and nothing is held.
     /// </exception>
     Task<IPlacementUnitOfWork> BeginAsync(
         PlacementControlStages stages, PlacementLockSet locks, CancellationToken cancellationToken = default);
