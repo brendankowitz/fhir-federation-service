@@ -89,6 +89,30 @@ internal static class KeyRingRig
         }
     }
 
+    /// <summary>The key id an inline link's token was protected under, read from its Data Protection payload header.</summary>
+    public static Guid KeyIdOf(string link)
+    {
+        string token = System.Web.HttpUtility.ParseQueryString(new Uri(link, UriKind.Absolute).Query)["ct"].ShouldNotBeNull();
+        return ContinuationKeyGate.KeyId(System.Buffers.Text.Base64Url.DecodeFromChars(token)).ShouldNotBeNull();
+    }
+
+    /// <summary>Issues first pages until one is protected under the given key, as the replica's provider loads it.</summary>
+    public static async Task<string> IssuedUnderAsync(SearchHost host, Guid key)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            string link = await FirstNextAsync(host);
+            if (KeyIdOf(link) == key)
+            {
+                return link;
+            }
+
+            await Task.Delay(100, guard.Token);
+        }
+    }
+
     public static async Task<string> FirstNextAsync(SearchHost host)
     {
         SearchResult first = await host.GetAsync(PagedQuery);
@@ -130,16 +154,21 @@ internal static class KeyRingRig
     /// <param name="writesOpen">Holds every key write while reset.</param>
     /// <param name="onRead">Runs before each read.</param>
     /// <param name="frameworkRefreshesOpen">Holds only Data Protection's own ring refreshes while reset, not the cycle's reads.</param>
+    /// <param name="failFrameworkRefreshes">
+    /// Makes only Data Protection's own ring refreshes throw while it returns true, not the cycle's reads. The framework then
+    /// puts back the ring it had cached, for about 2 minutes at a time.
+    /// </param>
     public static Action<IServiceCollection> GateKeyReads(
         ManualResetEventSlim open,
         Func<bool>? failWrites = null,
         ManualResetEventSlim? writesOpen = null,
         Action? onRead = null,
-        ManualResetEventSlim? frameworkRefreshesOpen = null) => services =>
+        ManualResetEventSlim? frameworkRefreshesOpen = null,
+        Func<bool>? failFrameworkRefreshes = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
         services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
-            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen));
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes));
     };
 
     private sealed class GatedKeyManager(
@@ -148,7 +177,8 @@ internal static class KeyRingRig
         Func<bool> failWrites,
         ManualResetEventSlim? writesOpen,
         Action? onRead,
-        ManualResetEventSlim? frameworkRefreshesOpen) : IKeyManager
+        ManualResetEventSlim? frameworkRefreshesOpen,
+        Func<bool>? failFrameworkRefreshes) : IKeyManager
     {
         public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
         {
@@ -162,9 +192,14 @@ internal static class KeyRingRig
             onRead?.Invoke();
 
             // Data Protection's own ring provider reads keys when it refreshes its cache; the cycle reads them directly.
-            if (frameworkRefreshesOpen is not null && Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            if ((frameworkRefreshesOpen is not null || failFrameworkRefreshes is not null)
+                && Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
             {
-                frameworkRefreshesOpen.Wait();
+                frameworkRefreshesOpen?.Wait();
+                if (failFrameworkRefreshes?.Invoke() == true)
+                {
+                    throw new IOException("The share is unreachable.");
+                }
             }
 
             return inner.GetAllKeys();

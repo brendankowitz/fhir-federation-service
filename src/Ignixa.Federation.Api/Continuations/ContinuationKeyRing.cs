@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Security.Cryptography.X509Certificates;
 using System.Xml;
 using System.Xml.Linq;
@@ -390,9 +389,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     {
         byte[] protectedProbe = probe.Protect([1]);
         _ = probe.Unprotect(protectedProbe);
-        return protectedProbe.Length >= 20 && BinaryPrimitives.ReadUInt32BigEndian(protectedProbe) == 0x09F0C9F0
-            ? new Guid(protectedProbe.AsSpan(4, 16))
-            : throw new InvalidOperationException("The Data Protection payload has no key id header.");
+        return ContinuationKeyGate.KeyId(protectedProbe) ?? throw new InvalidOperationException("The Data Protection payload has no key id header.");
     }
 
     /// <summary>Decides whether the ring needs its first usable key or a successor, as Data Protection would.</summary>
@@ -401,6 +398,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         clock = null;
         DateTimeOffset now = DateTimeOffset.UtcNow;
         all = keys.GetAllKeys();
+
+        // At once after each successful read, so a revocation is refused before anything else this cycle does, whatever
+        // ring the framework still holds.
+        _services.GetRequiredService<ContinuationKeyGate>().ObserveRevocations(all);
         current = resolver.ResolveDefaultKeyPolicy(now, all).DefaultKey;
         if (current is null)
         {

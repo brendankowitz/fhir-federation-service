@@ -16,7 +16,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `ignixa-keyring.id` marker, so an unmounted share never becomes a private ring; keys are written owner-only;
   readiness follows the loaded key's validity without touching the share. `Mode` = `Ephemeral` acknowledges a single in-memory ring.
   A new `continuation-keys` readiness check is Degraded, with a startup warning, when no ring is configured, and
-  Unhealthy while a shared ring has no usable key.
+  Unhealthy while a shared ring has no usable key. A link under a key revoked on the share is refused within one check
+  on every replica, from the key id in the link, whatever ring Data Protection still has cached.
 - **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
   independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must name a different principal from
   `Auth`; while writes are disabled both are ignored, so stale write settings cannot affect a read-only host. Enabled,

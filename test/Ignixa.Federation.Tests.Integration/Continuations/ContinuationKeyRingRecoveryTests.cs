@@ -624,42 +624,91 @@ public sealed class ContinuationKeyRingRecoveryTests
         }
     }
 
+    // A failed framework refresh puts back the ring it had cached before the revocation, for about 2 minutes at a time. The
+    // gate refuses a revoked key's links itself, from the payload's key id, so the cached ring can't honour them.
+    [Fact]
+    public async Task NonDefaultKeyRevokedWhileTheDefaultIsHeld_RefusesItsLinks_WhileFrameworkRefreshesFail()
+    {
+        using var ring = new RingDirectory();
+        Guid older = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(2), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        int failing = 0;
+        int failed = 0;
+        int reads = 0;
+        using var open = new ManualResetEventSlim(initialState: true);
+        using FileStream peer = ring.HoldLock();
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(
+            open,
+            onRead: () => Interlocked.Increment(ref reads),
+            failFrameworkRefreshes: () => Volatile.Read(ref failing) == 1 && Interlocked.Increment(ref failed) > 0));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        string underOlder = await FirstNextAsync(replica);
+        KeyIdOf(underOlder).ShouldBe(older);
+
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+        (await replica.FollowAsync(underOlder)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        Volatile.Write(ref failing, 1);
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(older, "test");
+        }
+
+        // Revocation takes effect within one check: let the cycle read the ring a few times first.
+        int revokedAt = Volatile.Read(ref reads);
+        using (var cycled = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+        {
+            cycled.CancelAfter(TimeSpan.FromSeconds(30));
+            while (Volatile.Read(ref reads) < revokedAt + 5)
+            {
+                await Task.Delay(50, cycled.Token);
+            }
+        }
+
+        for (int attempt = 0; attempt < 15; attempt++)
+        {
+            (await replica.FollowAsync(underOlder)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+            (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        Volatile.Read(ref failed).ShouldBeGreaterThan(0, "the framework's own refresh failed while the links were tried");
+    }
+
     [Fact]
     public async Task ReplicaStillServingARevokedKey_WhileAUsableOneExists_IsNotReady_AndRefusesItsLinks()
     {
         using var ring = new RingDirectory();
         Guid revoked = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        int failing = 0;
+        int failed = 0;
         using var open = new ManualResetEventSlim(initialState: true);
-        using var refreshes = new ManualResetEventSlim(initialState: true);
-        try
+        using FileStream peer = ring.HoldLock();
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, failFrameworkRefreshes: () =>
+            Volatile.Read(ref failing) == 1 && Interlocked.Increment(ref failed) > 0));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        string issued = await FirstNextAsync(replica);
+
+        // A peer writes a usable replacement and revokes the old key; this provider's own refreshes fail, so it keeps
+        // serving the ring it had, with only the old key.
+        Volatile.Write(ref failing, 1);
+        Guid replacement = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromHours(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        using (ServiceProvider writer = ring.Writer())
         {
-            using FileStream peer = ring.HoldLock();
-            using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, frameworkRefreshesOpen: refreshes));
-            (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
-            string issued = await FirstNextAsync(replica);
-
-            // A peer writes a usable replacement and revokes the old key; this provider's own refresh is stalled, so it
-            // still serves the old key.
-            refreshes.Reset();
-            ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromHours(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
-            using (ServiceProvider writer = ring.Writer())
-            {
-                writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
-            }
-
-            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
-            (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
-
-            refreshes.Set();
-            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
-            CloseRefreshWindow(replica);
-            (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
-            (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
+            writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
         }
-        finally
-        {
-            refreshes.Set();
-        }
+
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+        Volatile.Read(ref failed).ShouldBeGreaterThan(0);
+
+        // The framework holds the ring it put back for about 2 minutes before it refreshes again.
+        Volatile.Write(ref failing, 0);
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy, seconds: 180);
+        (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        string fresh = await IssuedUnderAsync(replica, replacement);
+        (await replica.FollowAsync(fresh)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     [Fact]

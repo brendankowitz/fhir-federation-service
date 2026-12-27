@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Collections.Frozen;
 using System.Security.Cryptography;
 using System.Xml.Linq;
 using Microsoft.AspNetCore.DataProtection;
@@ -160,14 +162,21 @@ internal sealed class RefreshableKeyManager(IKeyManager inner) : IKeyManager, ID
 }
 
 /// <summary>
-/// Data Protection for continuations, refused while the key ring cycle's latest assessment found no usable key. A failed
-/// framework refresh can bring back a ring cached before a revocation for minutes at a time, so in that state links are
-/// refused here rather than by the framework's cache. The replica is not ready meanwhile, so no valid link is lost.
+/// Data Protection for continuations, refused while the key ring cycle's latest assessment found no usable key, and for
+/// any payload under a key the cycle last read as revoked. A failed framework refresh can bring back a ring cached before
+/// a revocation for minutes at a time, so both are decided here rather than by the framework's cache.
 /// </summary>
 internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IDataProtectionProvider
 {
+    // Data Protection's payload header: a 4-byte magic value, big-endian, then the 16-byte key id.
+    private const uint PayloadMagic = 0x09F0C9F0;
+    private const int HeaderLength = 20;
+
     // UTC ticks of the time the loaded key stops being usable; 0 when no usable key is loaded.
     private long _usableUntilTicks;
+
+    // The ids the cycle's latest successful read of the ring found revoked; replaced whole, never edited.
+    private FrozenSet<Guid> _revoked = FrozenSet<Guid>.Empty;
 
     /// <summary>Gets the framework's provider, which the cycle's own probe uses.</summary>
     public IDataProtectionProvider Inner { get; } = inner;
@@ -185,6 +194,27 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
     /// <summary>Gets a value indicating whether links may be protected and redeemed now.</summary>
     public bool Usable => UsableUntil > DateTimeOffset.UtcNow;
 
+    /// <summary>
+    /// The key id a Data Protection payload names in its header, or <see langword="null"/> when it has no readable header.
+    /// </summary>
+    /// <param name="payload">A protected payload.</param>
+    /// <returns>The key id, or <see langword="null"/>.</returns>
+    public static Guid? KeyId(ReadOnlySpan<byte> payload) =>
+        payload.Length >= HeaderLength && BinaryPrimitives.ReadUInt32BigEndian(payload) == PayloadMagic
+            ? new Guid(payload.Slice(4, 16))
+            : null;
+
+    /// <summary>
+    /// Replaces the revoked key ids with those of a ring the cycle has just read in full. Only a successful read calls this,
+    /// so an outage never shrinks the set.
+    /// </summary>
+    /// <param name="all">Every key the read found.</param>
+    public void ObserveRevocations(IEnumerable<IKey> all) =>
+        Volatile.Write(ref _revoked, all.Where(k => k.IsRevoked).Select(k => k.KeyId).ToFrozenSet());
+
+    private bool IsRevoked(ReadOnlySpan<byte> payload) =>
+        KeyId(payload) is { } id && Volatile.Read(ref _revoked).Contains(id);
+
     /// <inheritdoc />
     public IDataProtector CreateProtector(string purpose) => new GatedProtector(Inner.CreateProtector(purpose), this);
 
@@ -192,10 +222,18 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
     {
         public IDataProtector CreateProtector(string purpose) => new GatedProtector(inner.CreateProtector(purpose), gate);
 
-        public byte[] Protect(byte[] plaintext) =>
-            gate.Usable ? inner.Protect(plaintext) : throw new InvalidOperationException("The continuation key ring has no usable key.");
+        public byte[] Protect(byte[] plaintext)
+        {
+            byte[] protectedData = gate.Usable ? inner.Protect(plaintext) : throw new InvalidOperationException("The continuation key ring has no usable key.");
+            return gate.IsRevoked(protectedData)
+                ? throw new InvalidOperationException("Data Protection protected with a revoked continuation key.")
+                : protectedData;
+        }
 
+        // A payload without a readable header goes to the framework, which refuses it.
         public byte[] Unprotect(byte[] protectedData) =>
-            gate.Usable ? inner.Unprotect(protectedData) : throw new CryptographicException("The continuation key ring has no usable key.");
+            !gate.Usable ? throw new CryptographicException("The continuation key ring has no usable key.")
+            : gate.IsRevoked(protectedData) ? throw new CryptographicException("The continuation key has been revoked.")
+            : inner.Unprotect(protectedData);
     }
 }
