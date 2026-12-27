@@ -24,6 +24,10 @@ public static class PlacementSchema
     /// <summary>The database applock every migrator takes, exclusively and session-owned, before reading the history.</summary>
     public const string LockResource = "Ignixa.Federation/migrate";
 
+    // "Transaction count after EXECUTE indicates a mismatching number of BEGIN and COMMIT statements": raised when an EXEC
+    // or procedure call returns with a different @@TRANCOUNT. It does not stop the batch, even under XACT_ABORT.
+    private const int TransactionCountMismatch = 266;
+
     /// <summary>
     /// Applies the scripts this binary embeds that the database has not yet applied, in set order and then version order.
     /// Each script commits atomically with its history row.
@@ -37,18 +41,23 @@ public static class PlacementSchema
     /// <returns>The applied scripts' identifiers, such as <c>control/0001_control_schema</c>, in order; empty when current.</returns>
     /// <exception cref="PlacementSchemaException">
     /// The identity is not a migrator, READ_COMMITTED_SNAPSHOT is off, the history shows drift, a newer database or a broken
-    /// history, a character column is not _BIN2, a script changed its transaction or database (including ending the
-    /// runner's transaction and beginning another), or the session lost the applock. Nothing further is applied; scripts
-    /// committed earlier in the same run stay applied, and a script that ended the runner's transaction itself may leave
-    /// work committed without a history row.
+    /// history, a character column is not _BIN2, a script changed its transaction or database, or the session lost the
+    /// applock. Nothing further is applied; scripts committed earlier in the same run stay applied. A script that ended the
+    /// runner's transaction may leave work committed without a history row: one that did so in its own statements, or
+    /// through an EXEC or procedure call that kept the transaction count (a COMMIT then a BEGIN TRAN), is found after it
+    /// runs by the changed transaction count or <c>CURRENT_TRANSACTION_ID()</c>; one whose EXEC or procedure call changed
+    /// the count raises SQL Server error 266, which is converted here, with that <see cref="SqlException"/> as the inner
+    /// exception.
     /// </exception>
     /// <exception cref="PlacementMigrationLockException">The applock was not granted, usually because another migrator held it for the whole timeout.</exception>
     /// <exception cref="SqlException">
     /// A script or the connection failed, including a statement that waited longer than
     /// <see cref="PlacementMigrationOptions.StatementLockTimeout"/> for a lock (error 1222); that script's transaction rolled
-    /// back. The exception is a connection loss while a script commits: the commit may have succeeded, so read the history
-    /// again, with <see cref="VerifyAsync(string, CancellationToken)"/> or by rerunning this method, rather than assume
-    /// the script failed.
+    /// back. Two exceptions: a connection loss while a script commits, where the commit may have succeeded, so read the
+    /// history again, with <see cref="VerifyAsync(string, CancellationToken)"/> or by rerunning this method, rather than
+    /// assume the script failed; and a script that ended the runner's transaction and then failed in the same batch (a
+    /// <c>COMMIT</c> followed by a failing statement), whose work before the failure may be committed. The build gate
+    /// refuses such scripts.
     /// </exception>
     public static Task<IReadOnlyList<string>> MigrateAsync(
         string connectionString,
@@ -214,8 +223,24 @@ public static class PlacementSchema
                         .ConfigureAwait(false);
                 }
 
-                await SchemaDatabase.ExecuteScriptAsync(connection, transaction, script, statementLockTimeout, cancellationToken)
-                    .ConfigureAwait(false);
+                try
+                {
+                    await SchemaDatabase.ExecuteScriptAsync(connection, transaction, script, statementLockTimeout, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (SqlException error) when (error.Errors.Cast<SqlError>().Any(sqlError => sqlError.Number == TransactionCountMismatch))
+                {
+                    // A COMMIT, ROLLBACK or BEGIN TRAN inside EXEC or a called procedure: SQL Server ran the rest of the
+                    // batch after the error, so the post-script check is skipped and the outcome is unknown. Leaving the
+                    // try releases the transaction and, in MigrateAsync, the lock, as for any other failure.
+                    throw new PlacementSchemaException(
+                        PlacementSchemaFailure.ScriptChangedSession,
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Script '{script.Id}' changed the transaction count across an EXECUTE (SQL Server error 266: {error.Message}). A script never controls its transaction, including through EXEC or a procedure it calls. SQL Server runs the rest of the script after that error, so its work, before the call or after it, may be committed without a history row. Nothing is recorded for it. Inspect the set's schema and repair by hand before rerunning."),
+                        error);
+                }
+
                 await RequireIntactSessionAsync(connection, transaction, transactionId, script, database, cancellationToken)
                     .ConfigureAwait(false);
                 unrecorded.Add(script);
@@ -279,30 +304,29 @@ public static class PlacementSchema
         (int count, int state, string current, long currentId) = await SchemaDatabase
             .ReadSessionStateAsync(connection, transaction, cancellationToken)
             .ConfigureAwait(false);
-        if (count != 1 || state != 1 || !string.Equals(current, database, StringComparison.Ordinal))
+
+        // The runner's transaction ended inside the script when none is left, or when another one is open: a script that
+        // commits and begins again can then leave any count, state or database, so the id decides, not the count.
+        bool ended = count == 0 || currentId != transactionId;
+        if (!ended && count == 1 && state == 1 && string.Equals(current, database, StringComparison.Ordinal))
         {
-            // With no transaction left, the script's own COMMIT or ROLLBACK ended the runner's: there is nothing to roll back.
-            string outcome = count == 0
-                ? "The script ended the runner's transaction itself. Work before its COMMIT, or after its ROLLBACK, may be committed without a history row. Inspect the set's schema and repair by hand before rerunning."
-                : "Its transaction was rolled back; scripts committed earlier in this run stay applied.";
-            throw new PlacementSchemaException(
-                PlacementSchemaFailure.ScriptChangedSession,
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Script '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', where the runner expects 1, 1 and '{database}'. A script never controls its transaction or changes database. {outcome}"));
+            return;
         }
 
-        // Checked second: when the count is 0 the message above says more. SqlClient has already abandoned the runner's
-        // SqlTransaction here, so nothing is recorded or committed; the open transaction is the script's, and closing the
-        // connection rolls it back.
-        if (currentId != transactionId)
-        {
-            throw new PlacementSchemaException(
-                PlacementSchemaFailure.ScriptChangedSession,
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Script '{script.Id}' ended the runner's transaction and began another: @@TRANCOUNT and XACT_STATE() are back to 1, but CURRENT_TRANSACTION_ID() was {transactionId} before the script and is {currentId} after it. A script never controls its transaction. Its work before that may be committed without a history row. Nothing is recorded for it. Inspect the set's schema and repair by hand before rerunning."));
-        }
+        // When it ended, SqlClient has already abandoned the runner's SqlTransaction, so nothing is recorded or committed
+        // and nothing of the script's can be rolled back; any transaction still open is the script's, and closing the
+        // connection rolls that back. Otherwise the runner's own transaction rolls back with the script.
+        string outcome = ended
+            ? (count == 0
+                ? "The script ended the runner's transaction itself."
+                : "The script ended the runner's transaction itself and began another.")
+                + " Its work, before its COMMIT or after its ROLLBACK, may be committed without a history row. Nothing is recorded for it. Inspect the set's schema and repair by hand before rerunning."
+            : "Its transaction was rolled back; scripts committed earlier in this run stay applied.";
+        throw new PlacementSchemaException(
+            PlacementSchemaFailure.ScriptChangedSession,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Script '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', CURRENT_TRANSACTION_ID() {currentId}, where the runner expects 1, 1, '{database}' and {transactionId}. A script never controls its transaction or changes database. {outcome}"));
     }
 
     private static async Task RequireReadCommittedSnapshotAsync(SqlConnection connection, CancellationToken cancellationToken)

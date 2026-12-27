@@ -121,21 +121,60 @@ public sealed class MigrationTests(SqlServerContainer sql)
     }
 
     // Detection, not accepted behaviour, as above. COMMIT; BEGIN TRAN; leaves @@TRANCOUNT and XACT_STATE() at 1, so only
-    // CURRENT_TRANSACTION_ID() shows that the runner's transaction ended and another began.
-    [Fact]
-    public async Task ScriptThatCommitsAndBeginsAnotherTransaction_IsDetectedByItsTransactionId_ItsCommittedWorkStaysUnrecorded()
+    // CURRENT_TRANSACTION_ID() shows that the runner's transaction ended and another began. Whatever the script does
+    // after that (another BEGIN TRAN, a USE), the changed id means its work may be committed, never that it rolled back.
+    [Theory]
+    [InlineData("recommitted", "[demo].[Recommitted]", "CURRENT_TRANSACTION_ID()")]
+    [InlineData("recommittedtwice", "[demo].[RecommittedTwice]", "@@TRANCOUNT 2")]
+    [InlineData("recommittedswitched", "[demo].[RecommittedSwitched]", "database 'master'")]
+    public async Task ScriptThatCommitsAndBeginsAnotherTransaction_IsDetectedByItsTransactionId_ItsCommittedWorkStaysUnrecorded(
+        string @case,
+        string committedTable,
+        string observed)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
 
         PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
-            () => PlacementSchema.MigrateAsync(Catalogs.For("recommitted"), db.ConnectionString, Options, Ct));
+            () => PlacementSchema.MigrateAsync(Catalogs.For(@case), db.ConnectionString, Options, Ct));
 
         error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
-        error.Message.ShouldMatch(@"CURRENT_TRANSACTION_ID\(\) was \d+ before the script and is \d+ after it");
-        error.Message.ShouldContain("ended the runner's transaction and began another");
+        error.Message.ShouldContain(observed);
+        error.Message.ShouldContain("may be committed without a history row");
         error.Message.ShouldContain("Nothing is recorded for it.");
         error.Message.ShouldContain("Inspect the set's schema and repair by hand before rerunning.");
-        (await db.ExistsAsync("[demo].[Recommitted]")).ShouldBeTrue();
+        error.Message.ShouldNotContain("was rolled back");
+        (await db.ExistsAsync(committedTable)).ShouldBeTrue();
         (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
+    }
+
+    // Detection, not accepted behaviour, as above. A COMMIT reached through EXEC or a procedure call changes the
+    // transaction count across that EXECUTE, so SQL Server raises error 266, which SqlClient throws once the batch ends.
+    // The batch runs on after the error, even under XACT_ABORT, so the table created after the call is committed in
+    // autocommit. The post-script check never runs; the runner converts the error instead.
+    [Theory]
+    [InlineData("execcommitted", "[demo].[ExecCommitted]")]
+    [InlineData("proccommitted", "[demo].[ProcCommitted]")]
+    public async Task ScriptThatCommitsThroughAnExecute_IsRefusedFromError266_ItsCommittedWorkStaysUnrecorded_AndTheLockIsReleased(
+        string @case,
+        string tableAfterTheCall)
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For(@case), db.ConnectionString, Options, Ct));
+
+        error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
+        error.Message.ShouldContain("error 266");
+        error.Message.ShouldContain("may be committed without a history row");
+        error.Message.ShouldContain("Nothing is recorded for it.");
+        error.Message.ShouldContain("Inspect the set's schema and repair by hand before rerunning.");
+        error.InnerException.ShouldBeOfType<Microsoft.Data.SqlClient.SqlException>().Errors
+            .Cast<Microsoft.Data.SqlClient.SqlError>().ShouldContain(sqlError => sqlError.Number == 266);
+        (await db.ExistsAsync(tableAfterTheCall)).ShouldBeTrue();
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1"]);
+
+        // The refused migrator's session has ended or released the lock, so a 1 ms wait is enough to take it.
+        var shortWait = new PlacementMigrationOptions { LockTimeout = TimeSpan.FromMilliseconds(1) };
+        (await PlacementSchema.MigrateAsync(Catalogs.For("base"), db.ConnectionString, shortWait, Ct)).ShouldBe(["demo/0002_table"]);
     }
 }

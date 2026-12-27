@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 
@@ -14,13 +15,18 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// <para>
 /// Refused anywhere outside a procedure body, including inside <c>IF</c>, <c>WHILE</c>, <c>BEGIN…END</c> and
 /// <c>TRY…CATCH</c>: <c>BEGIN [DISTRIBUTED] TRAN[SACTION]</c>, <c>COMMIT</c>, <c>ROLLBACK</c> and <c>SAVE TRAN</c> in
-/// every form, <c>USE</c>, <c>SET XACT_ABORT</c>, <c>SET IMPLICIT_TRANSACTIONS</c>, and <c>EXEC</c> of
-/// <c>sp_releaseapplock</c> under any schema, quoting or case. A script that does not parse is refused too.
+/// every form, <c>USE</c>, <c>SET XACT_ABORT</c>, <c>SET IMPLICIT_TRANSACTIONS</c>, <c>SET ANSI_DEFAULTS</c> (which
+/// sets implicit transactions with it), and <c>EXEC</c> of <c>sp_releaseapplock</c> under any schema, quoting or case.
+/// A script that does not parse is refused too.
 /// </para>
 /// <para>
 /// Dynamic SQL is checked by the same rules: <c>EXEC('…')</c> and <c>sp_executesql N'…'</c> are parsed and checked
 /// recursively when the string is a single literal. Any other string (a variable, a concatenation) and a procedure
-/// named by a variable are refused, because the gate cannot see what they run.
+/// named by a variable are refused, because the gate cannot see what they run. The other system procedures that run a
+/// string or a prepared statement (<c>sp_sqlexec</c>, <c>sp_prepare</c>, <c>sp_prepexec</c>, <c>sp_execute</c>,
+/// <c>sp_cursoropen</c>, <c>sp_cursorprepare</c>, <c>sp_cursorprepexec</c>, <c>sp_cursorexecute</c>) are refused
+/// outright under any schema, quoting or case, and so is <c>CREATE SYNONYM</c> for any of them, for
+/// <c>sp_releaseapplock</c> or for <c>sp_executesql</c>, since a call through it would escape these name checks.
 /// </para>
 /// <para>
 /// A <c>CREATE</c>, <c>ALTER</c> or <c>CREATE OR ALTER PROCEDURE</c> body is exempt and not walked: creating the
@@ -30,8 +36,12 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// <c>COMMIT</c> or <c>ROLLBACK</c> would end that transaction; T-SQL functions cannot contain these statements at all.
 /// </para>
 /// <para>
-/// The gate does not follow calls: a script that executes a procedure runs that procedure's body at the top level of the
-/// migration. The runner's post-script session check is the second line for that and for anything else this misses.
+/// The gate does not follow calls: a script that executes a procedure runs that procedure's body inside the runner's
+/// transaction, including a procedure the script itself creates, so
+/// <c>EXEC(N'CREATE PROCEDURE [demo].[P] AS COMMIT;'); EXEC [demo].[P];</c> passes. Only the runner catches that, after
+/// the fact and with the work possibly committed. A call that changes the transaction count raises SQL Server error 266,
+/// which the runner converts to <c>ScriptChangedSession</c>; one that keeps the count (a <c>COMMIT</c> followed by
+/// <c>BEGIN TRAN</c>) reaches the post-script check, which sees the changed <c>CURRENT_TRANSACTION_ID()</c>.
 /// </para>
 /// </remarks>
 internal static class TransactionControlGate
@@ -60,6 +70,25 @@ internal static class TransactionControlGate
     private sealed class Visitor : TSqlFragmentVisitor
     {
         private const string RunnerOwnsTransaction = "the runner owns the script's transaction";
+
+        private const string RunsAString = "it runs a string or prepared statement the gate cannot check";
+
+        // Refused outright under any schema, quoting or case, by canonical name with why. sp_executesql is checked
+        // instead, because the gate can follow its literal statement; the others run a string or a prepared handle it
+        // cannot follow.
+        private static readonly FrozenDictionary<string, (string Name, string Reason)> RefusedProcedures =
+            new (string Name, string Reason)[]
+            {
+                ("sp_releaseapplock", "the runner holds the migration applock for the whole run"),
+                ("sp_sqlexec", RunsAString),
+                ("sp_prepare", RunsAString),
+                ("sp_prepexec", RunsAString),
+                ("sp_execute", RunsAString),
+                ("sp_cursoropen", RunsAString),
+                ("sp_cursorprepare", RunsAString),
+                ("sp_cursorprepexec", RunsAString),
+                ("sp_cursorexecute", RunsAString),
+            }.ToFrozenDictionary(procedure => procedure.Name, StringComparer.OrdinalIgnoreCase);
 
         public List<string> Violations { get; } = [];
 
@@ -98,6 +127,22 @@ internal static class TransactionControlGate
             {
                 Refuse(node, "SET IMPLICIT_TRANSACTIONS", RunnerOwnsTransaction);
             }
+
+            // ANSI_DEFAULTS ON sets IMPLICIT_TRANSACTIONS ON with it.
+            if (node.Options.HasFlag(SetOptions.AnsiDefaults))
+            {
+                Refuse(node, "SET ANSI_DEFAULTS", RunnerOwnsTransaction);
+            }
+        }
+
+        // A call through a synonym would reach a refused procedure under a name the gate does not know.
+        public override void Visit(CreateSynonymStatement node)
+        {
+            string? target = node.ForName?.BaseIdentifier?.Value;
+            if (target is not null && (RefusedProcedures.ContainsKey(target) || IsExecuteSql(target)))
+            {
+                Refuse(node, "CREATE SYNONYM for " + target, "a call through the synonym would escape the gate");
+            }
         }
 
         // ExecuteSpecification, not ExecuteStatement, so INSERT … EXEC is covered too.
@@ -120,11 +165,11 @@ internal static class TransactionControlGate
         private void CheckProcedure(ExecuteSpecification node, ExecutableProcedureReference procedure)
         {
             string? name = procedure.ProcedureReference?.ProcedureReference?.Name?.BaseIdentifier?.Value;
-            if (string.Equals(name, "sp_releaseapplock", StringComparison.OrdinalIgnoreCase))
+            if (name is not null && RefusedProcedures.TryGetValue(name, out (string Name, string Reason) refused))
             {
-                Refuse(node, "EXEC sp_releaseapplock", "the runner holds the migration applock for the whole run");
+                Refuse(node, "EXEC " + refused.Name, refused.Reason);
             }
-            else if (string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase))
+            else if (name is not null && IsExecuteSql(name))
             {
                 // The statement is the first parameter, by position or as @stmt.
                 ExecuteParameter? statement = procedure.Parameters.FirstOrDefault(parameter =>
@@ -145,6 +190,8 @@ internal static class TransactionControlGate
             string at = string.Create(CultureInfo.InvariantCulture, $"in the {form} string at line {node.StartLine}, ");
             Violations.AddRange(Check(literal.Value).Select(violation => at + violation));
         }
+
+        private static bool IsExecuteSql(string name) => string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase);
 
         private void Refuse(TSqlFragment node, string statement, string reason) =>
             Violations.Add(string.Create(CultureInfo.InvariantCulture, $"line {node.StartLine}: {statement}: {reason}."));

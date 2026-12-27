@@ -67,6 +67,21 @@ public sealed class TransactionControlGateTests
     [InlineData("CREATE TABLE x (a int;", "parse error")]
     [InlineData("EXEC('SELECT FROM WHERE');", "parse error")]
     [InlineData("sp_releaseapplock @Resource = N'r';", "sp_releaseapplock")]
+    [InlineData("EXEC sp_sqlexec N'COMMIT';", "sp_sqlexec")]
+    [InlineData("DECLARE @h int; EXEC [sys].[sp_prepare] @h OUTPUT, NULL, N'COMMIT';", "sp_prepare")]
+    [InlineData("DECLARE @h int; EXEC SP_PREPEXEC @h OUTPUT, NULL, N'COMMIT';", "sp_prepexec")]
+    [InlineData("EXEC [master].[sys].[sp_execute] 1;", "sp_execute")]
+    [InlineData("DECLARE @c int; EXEC sys.sp_cursoropen @c OUTPUT, N'SELECT 1';", "sp_cursoropen")]
+    [InlineData("DECLARE @h int; EXEC \"sp_cursorprepare\" @h OUTPUT, NULL, N'SELECT 1', 1;", "sp_cursorprepare")]
+    [InlineData("DECLARE @h int, @c int; EXEC sp_cursorprepexec @h OUTPUT, @c OUTPUT, NULL, N'SELECT 1';", "sp_cursorprepexec")]
+    [InlineData("DECLARE @c int; EXECUTE [Sp_CursorExecute] 1, @c OUTPUT;", "sp_cursorexecute")]
+    [InlineData("EXEC(N'EXEC sp_sqlexec N''SELECT 1'';')", "sp_sqlexec")]
+    [InlineData("SET ANSI_DEFAULTS ON;", "SET ANSI_DEFAULTS")]
+    [InlineData("SET ANSI_DEFAULTS OFF;", "SET ANSI_DEFAULTS")]
+    [InlineData("CREATE SYNONYM [demo].[Run] FOR sp_executesql;", "CREATE SYNONYM")]
+    [InlineData("CREATE SYNONYM [demo].[Run] FOR [master].[sys].[SP_RELEASEAPPLOCK];", "CREATE SYNONYM")]
+    [InlineData("CREATE SYNONYM [demo].[Run] FOR \"sys\".\"sp_prepexec\";", "CREATE SYNONYM")]
+    [InlineData("EXEC(N'CREATE SYNONYM [demo].[Run] FOR sys.sp_cursoropen;')", "CREATE SYNONYM")]
     public void Check_RefusesTransactionSessionOrApplockControlOutsideAProcedureBody(string sql, string expected)
     {
         IReadOnlyList<string> violations = TransactionControlGate.Check(sql);
@@ -88,6 +103,8 @@ public sealed class TransactionControlGateTests
     [InlineData("EXEC sp_executesql N'SELECT 1;'")]
     [InlineData("EXEC [demo].[Answer];")]
     [InlineData("EXEC sp_getapplock @Resource = N'r', @LockMode = N'Shared';")]
+    [InlineData("CREATE SYNONYM [demo].[XAlias] FOR [demo].[X];")]
+    [InlineData("EXEC sp_executesql_helper;")]
     [InlineData(
         """
         CREATE PROCEDURE [demo].[Append] AS

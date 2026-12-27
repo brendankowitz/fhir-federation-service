@@ -38,10 +38,11 @@ public enum PlacementSchemaFailure
 
     /// <summary>
     /// A script ended with a different transaction count, a doomed or missing transaction, a different current database,
-    /// or a different transaction (<c>CURRENT_TRANSACTION_ID()</c>) than it started with. Usually that script rolled back
-    /// and earlier scripts of the run stay committed. When the count is 0, or the transaction id changed, the script ended
-    /// the runner's transaction itself (and in the second case began another): its work may be committed without a
-    /// history row. Inspect the set's schema and repair by hand before rerunning.
+    /// or a different transaction (<c>CURRENT_TRANSACTION_ID()</c>) than it started with, or an EXEC or procedure call in it
+    /// changed the transaction count (SQL Server error 266, the inner exception). Usually that script rolled back and
+    /// earlier scripts of the run stay committed. When the count is 0, the transaction id changed or error 266 was raised,
+    /// the script ended the runner's transaction itself, or may have: its work may be committed without a history row.
+    /// Inspect the set's schema and repair by hand before rerunning.
     /// </summary>
     ScriptChangedSession,
 }

@@ -16,7 +16,7 @@ namespace Ignixa.Federation.Placement.Sql;
 [SuppressMessage(
     "Design",
     "CA1032:Implement standard exception constructors",
-    Justification = "Every refusal carries a kind; there is no inner exception to wrap.")]
+    Justification = "Every refusal carries a kind; only the runner wraps a cause, through the internal constructor.")]
 public sealed class PlacementSchemaException : Exception
 {
     /// <summary>Initializes a new instance of the <see cref="PlacementSchemaException"/> class.</summary>
@@ -24,6 +24,16 @@ public sealed class PlacementSchemaException : Exception
     /// <param name="message">What was found, naming the set, script, column or schema.</param>
     public PlacementSchemaException(PlacementSchemaFailure kind, string message)
         : base(message)
+    {
+        Kind = kind;
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="PlacementSchemaException"/> class for a refusal the server reported.</summary>
+    /// <param name="kind">Why the database was refused.</param>
+    /// <param name="message">What was found, naming the set, script, column or schema.</param>
+    /// <param name="innerException">The server's error that revealed it.</param>
+    internal PlacementSchemaException(PlacementSchemaFailure kind, string message, Exception innerException)
+        : base(message, innerException)
     {
         Kind = kind;
     }

@@ -22,8 +22,10 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 - **Placement.Sql: refuses a script that ends the runner's transaction and begins another.** After each script the
   runner also compares `CURRENT_TRANSACTION_ID()` with the id it read when it began the transaction, and refuses a
   change with `ScriptChangedSession`. Before, `COMMIT; BEGIN TRAN;` passed the count check and failed only at commit,
-  with an `InvalidOperationException`. A ScriptDom unit-test gate keeps shipped scripts from controlling their
-  transaction, session or applock at all.
+  with an `InvalidOperationException`. A script whose `EXEC` or called procedure changes the transaction count (SQL
+  Server error 266) is refused with `ScriptChangedSession` too, rather than a raw `SqlException`, and either refusal
+  says the work may be committed whenever the runner's transaction ended. A ScriptDom unit-test gate keeps shipped
+  scripts from controlling their transaction, session or applock at all.
 - **`PlacementFrame` and `EvidenceChainKind` (Core; vNext placement).** `PlacementFrame` is a public sealed, opaque
   type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
   and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
