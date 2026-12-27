@@ -587,8 +587,10 @@ public sealed class ContinuationKeyRingRecoveryTests
         (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
+    // A replica that has seen the successor in the ring, which peers already issue links under, but whose provider hasn't
+    // loaded it, can't redeem those links: before the old key ends it must either redeem them or be not ready.
     [Fact]
-    public async Task ReplicaWhoseFrameworkRefreshStalls_IsNotReadyAfterItsLoadedKeyEnds_AndRedeemsPeersLinksOnceItLoadsTheSuccessor()
+    public async Task ReplicaWhoseFrameworkRefreshStalls_NeverServesReadyWhileItCantRedeemPeersLinks_AndRedeemsThemOnceItLoadsTheSuccessor()
     {
         using var ring = new RingDirectory();
         DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(45);
@@ -604,10 +606,27 @@ public sealed class ContinuationKeyRingRecoveryTests
             (await WaitForCheckedHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
             (await WaitForCheckedHealthAsync(stalled)).Status.ShouldNotBe(HealthStatus.Unhealthy);
 
+            // Without the startup window, the receiver can't refresh on demand when it meets an unknown key.
+            CloseRefreshWindow(stalled);
             refreshes.Reset();
-            ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
-            await WaitForHealthAsync(warm, h => h.Status != HealthStatus.Unhealthy && h.Description?.Contains("hasn't loaded", StringComparison.Ordinal) != true);
-            string issued = await FirstNextAsync(warm);
+            Guid successor = ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+            string issued = await IssuedUnderAsync(warm, successor);
+
+            bool redeemedOrNotReady = false;
+            while (DateTimeOffset.UtcNow < handover - TimeSpan.FromSeconds(2))
+            {
+                if ((await KeyRingHealthAsync(stalled)).Status == HealthStatus.Unhealthy
+                    || (await stalled.FollowAsync(issued)).StatusCode == HttpStatusCode.OK)
+                {
+                    redeemedOrNotReady = true;
+                    break;
+                }
+
+                await Task.Delay(200, TestContext.Current.CancellationToken);
+            }
+
+            redeemedOrNotReady.ShouldBeTrue("a replica that can't redeem a peer's link under the current key isn't ready");
+            (await KeyRingHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
 
             await Task.Delay(handover - DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
             (await KeyRingHealthAsync(stalled)).Status.ShouldBe(HealthStatus.Unhealthy);
@@ -615,7 +634,6 @@ public sealed class ContinuationKeyRingRecoveryTests
 
             refreshes.Set();
             await WaitForHealthAsync(stalled, h => h.Status != HealthStatus.Unhealthy);
-            CloseRefreshWindow(stalled);
             (await stalled.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
         }
         finally
@@ -624,8 +642,6 @@ public sealed class ContinuationKeyRingRecoveryTests
         }
     }
 
-    // A failed framework refresh puts back the ring it had cached before the revocation, for about 2 minutes at a time. The
-    // gate refuses a revoked key's links itself, from the payload's key id, so the cached ring can't honour them.
     [Fact]
     public async Task NonDefaultKeyRevokedWhileTheDefaultIsHeld_RefusesItsLinks_WhileFrameworkRefreshesFail()
     {
@@ -723,6 +739,46 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         while (DateTimeOffset.UtcNow < handover + TimeSpan.FromSeconds(5))
         {
+            (await KeyRingHealthAsync(first)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await KeyRingHealthAsync(second)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        ring.KeyFiles.Length.ShouldBe(2);
+        (await second.FollowAsync(before)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await ShouldRedeemEachOthersLinksAsync([first, second]);
+    }
+
+    // Data Protection refreshes in the background, so a slow but working share delays each replica's view of the successor
+    // by a moment. Readiness must not drop on every replica at once at each rotation because of it.
+    [Fact]
+    public async Task NormalRotation_WithASlowButWorkingRefresh_NeverDropsReadiness()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(40);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using var open = new ManualResetEventSlim(initialState: true);
+        Action<IServiceCollection> slow = GateKeyReads(open, frameworkRefreshDelay: TimeSpan.FromSeconds(1));
+
+        // The successor appears while both replicas are watched, written by a peer: each replica sees it in the ring before
+        // its provider's background refresh has loaded it.
+        using FileStream peer = ring.HoldLock();
+        using SearchHost first = Replica(ring, timing: Fast, configureServices: slow);
+        using SearchHost second = Replica(ring, timing: Fast, configureServices: slow);
+        (await WaitForCheckedHealthAsync(first)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+        (await WaitForCheckedHealthAsync(second)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+        string before = await FirstNextAsync(first);
+        DateTimeOffset successorAt = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+        bool written = false;
+
+        while (DateTimeOffset.UtcNow < handover + TimeSpan.FromSeconds(5))
+        {
+            if (!written && DateTimeOffset.UtcNow >= successorAt)
+            {
+                ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+                written = true;
+            }
+
             (await KeyRingHealthAsync(first)).Status.ShouldNotBe(HealthStatus.Unhealthy);
             (await KeyRingHealthAsync(second)).Status.ShouldNotBe(HealthStatus.Unhealthy);
             await Task.Delay(200, TestContext.Current.CancellationToken);

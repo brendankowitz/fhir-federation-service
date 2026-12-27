@@ -158,17 +158,19 @@ internal static class KeyRingRig
     /// Makes only Data Protection's own ring refreshes throw while it returns true, not the cycle's reads. The framework then
     /// puts back the ring it had cached, for about 2 minutes at a time.
     /// </param>
+    /// <param name="frameworkRefreshDelay">Slows only Data Protection's own ring refreshes by this much, as a slow share would.</param>
     public static Action<IServiceCollection> GateKeyReads(
         ManualResetEventSlim open,
         Func<bool>? failWrites = null,
         ManualResetEventSlim? writesOpen = null,
         Action? onRead = null,
         ManualResetEventSlim? frameworkRefreshesOpen = null,
-        Func<bool>? failFrameworkRefreshes = null) => services =>
+        Func<bool>? failFrameworkRefreshes = null,
+        TimeSpan? frameworkRefreshDelay = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
         services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
-            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes));
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay));
     };
 
     private sealed class GatedKeyManager(
@@ -178,7 +180,8 @@ internal static class KeyRingRig
         ManualResetEventSlim? writesOpen,
         Action? onRead,
         ManualResetEventSlim? frameworkRefreshesOpen,
-        Func<bool>? failFrameworkRefreshes) : IKeyManager
+        Func<bool>? failFrameworkRefreshes,
+        TimeSpan? frameworkRefreshDelay) : IKeyManager
     {
         public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
         {
@@ -192,10 +195,15 @@ internal static class KeyRingRig
             onRead?.Invoke();
 
             // Data Protection's own ring provider reads keys when it refreshes its cache; the cycle reads them directly.
-            if ((frameworkRefreshesOpen is not null || failFrameworkRefreshes is not null)
+            if ((frameworkRefreshesOpen is not null || failFrameworkRefreshes is not null || frameworkRefreshDelay is not null)
                 && Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
             {
                 frameworkRefreshesOpen?.Wait();
+                if (frameworkRefreshDelay is { } delay)
+                {
+                    Thread.Sleep(delay);
+                }
+
                 if (failFrameworkRefreshes?.Invoke() == true)
                 {
                     throw new IOException("The share is unreachable.");

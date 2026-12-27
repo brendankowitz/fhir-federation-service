@@ -7,4 +7,11 @@ internal sealed record ContinuationKeyRingTiming(TimeSpan Check, TimeSpan Retry)
 {
     /// <summary>Gets the stock timing: every 60 seconds with a usable key, every 2 seconds without.</summary>
     public static ContinuationKeyRingTiming Default { get; } = new(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(2));
+
+    /// <summary>
+    /// Gets how long one cycle waits for Data Protection to load the current key after its cache is expired. The framework
+    /// refreshes in the background and serves its old ring meanwhile, so without this wait every replica would report not
+    /// ready at once at each rotation.
+    /// </summary>
+    public TimeSpan Settle { get; init; } = TimeSpan.FromSeconds(5);
 }

@@ -38,6 +38,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <summary>How long startup waits for the permission check before leaving it to the cycle.</summary>
     private static readonly TimeSpan StartupCheckLimit = TimeSpan.FromSeconds(10);
 
+    // How often a cycle re-probes while it waits for Data Protection's background refresh to load the current key.
+    private static readonly TimeSpan SettlePoll = TimeSpan.FromMilliseconds(100);
+
     private const string ProbePurpose = "Ignixa.Federation.KeyRing.Probe";
     private const string ExposedKeyMessage =
         "A continuation key file is a symbolic link, or a plaintext key is readable by other users; keep real key files in the ring directory and restrict them to the gateway's user.";
@@ -52,6 +55,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private string? _seenKeys;
     private int _successorLockMisses;
     private bool _lagging;
+    private CancellationToken _stopping;
 
     private ContinuationKeyRing(
         ContinuationKeyRingSettings settings, IServiceProvider services, ContinuationKeyRingTiming timing, ILogger<ContinuationKeyRing> logger)
@@ -203,6 +207,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _stopping = stoppingToken;
         if (_settings.Mode != ContinuationKeyRingMode.Shared)
         {
             return;
@@ -320,30 +325,38 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         // The deadline comes only from a key the serving provider shows it holds: the key id its own probe payload carries.
         // A ring cached before the current default existed (a refresh stalled, failed or not yet run) still answers with
         // its old key, so expire it and look again; the resolver already prefers a successor within 5 minutes of its
-        // activation, so a 60-second cycle meets it there before the old key ends.
+        // activation, so a 60-second cycle meets it there before the old key ends. The framework refreshes an expired ring
+        // in the background and serves the old one meanwhile, so wait briefly for it, here and off the request path.
         IDataProtector probe = _services.GetRequiredService<ContinuationKeyGate>().Inner.CreateProtector(ProbePurpose);
+        IKey head = current!;
+        bool Behind(Guid key) => key != head.KeyId && (all.FirstOrDefault(k => k.KeyId == key)?.ActivationDate ?? DateTimeOffset.MinValue) <= head.ActivationDate;
         Guid loaded = ProbeKeyId(probe);
-        if (loaded != current!.KeyId)
+        if (Behind(loaded))
         {
             _services.GetRequiredService<RefreshableKeyManager>().ExpireCachedRing();
-            loaded = ProbeKeyId(probe);
+            DateTimeOffset settleBy = DateTimeOffset.UtcNow + _timing.Settle;
+            while (Behind(loaded = ProbeKeyId(probe)) && DateTimeOffset.UtcNow < settleBy && !_stopping.WaitHandle.WaitOne(SettlePoll))
+            {
+            }
         }
 
-        _lagging = loaded != current.KeyId;
+        _lagging = Behind(loaded);
         if (all.FirstOrDefault(k => k.KeyId == loaded) is not { IsRevoked: false } held || held.ExpirationDate <= DateTimeOffset.UtcNow)
         {
             // The provider serves a key that is gone, revoked or expired, whatever else the ring now holds: its links
             // must not be honoured, so close the gate until it loads a usable one.
             NoUsableKey();
-            return HealthCheckResult.Unhealthy($"Data Protection still protects with key {loaded}, which is no longer usable; it hasn't loaded the current key {current.KeyId} yet.");
+            return HealthCheckResult.Unhealthy($"Data Protection still protects with key {loaded}, which is no longer usable; it hasn't loaded the current key {head.KeyId} yet.");
         }
 
         KeyLoaded(held.ExpirationDate);
 
         if (_lagging)
         {
-            // Extended only to the end of the older key this provider still serves; the gate closes when that passes.
-            return HealthCheckResult.Degraded($"Data Protection still protects with key {loaded}; it hasn't loaded the current key {current.KeyId} yet.");
+            // This replica has seen the current key, which peers already issue links under, but can't redeem those links:
+            // not ready. The gate stays open until the older key this provider still serves ends, for the links it can
+            // redeem. An outage, where the ring can't be read at all, saw no handover and stays Degraded.
+            return HealthCheckResult.Unhealthy($"Data Protection still protects with key {loaded}; it hasn't loaded the current key {head.KeyId} yet.");
         }
 
         if (!writable)
