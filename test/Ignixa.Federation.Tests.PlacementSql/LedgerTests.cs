@@ -351,12 +351,14 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
 
-    public static TheoryData<string> MissingClaimLocks => ["the ledger lock", "one identity lock", "the evidence head lock"];
+    public static TheoryData<string> MissingClaimLocks =>
+        ["the ledger lock", "one identity lock", "the ledger chain head lock", "the claim-facts chain head lock"];
 
     /// <summary>
     /// An enlisted claim writes only under its own locks: without the ledger-frame lock, the lock of its exact identity,
-    /// or its ledger chain's evidence head lock, it asks to widen before any SQL, dooms the unit and writes nothing. Opened with BeginAsync, so
-    /// no runner retries it under the wider set.
+    /// or either evidence head lock (its ledger chain's or its claim-facts chain's), it asks to widen before any SQL, dooms
+    /// the unit and writes nothing. Opened with BeginAsync, so no runner retries it under the wider set. Each lock dropped
+    /// is the exact derived value: a claim holds two evidence head locks, so the class alone does not name one.
     /// </summary>
     [Theory]
     [MemberData(nameof(MissingClaimLocks))]
@@ -367,12 +369,16 @@ public sealed class LedgerTests(SqlServerContainer sql)
         // A standalone update, which binds exactly one identity, so its claim takes exactly one identity lock.
         LedgerIntent intent = new LedgerFixture().Intent();
         PlacementLockKey[] all = [.. ClaimLocks(intent).Keys];
+        PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, intent.Facts.StableCaller, intent.Facts.InteractionKind, intent.Facts.IdempotencyToken);
         PlacementLockKey dropped = missing switch
         {
-            "the ledger lock" => all.Single(key => key.Class == PlacementLockClass.Ledger),
-            "one identity lock" => all.Single(key => key.Class == PlacementLockClass.Identity),
-            _ => all.Single(key => key.Class == PlacementLockClass.EvidenceHead),
+            "the ledger lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame),
+            "one identity lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(intent.Facts.Identities.Single())),
+            "the ledger chain head lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Ledger, frame)),
+            "the claim-facts chain head lock" => LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, frame)),
+            _ => throw new ArgumentOutOfRangeException(nameof(missing), missing, null),
         };
+        all.Count(key => key == dropped).ShouldBe(1, "the claim's lock set holds exactly this lock once");
         SqlPlacementUnits units = await UnitsAsync(db);
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
         using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
@@ -975,7 +981,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static readonly Guid UnitActivation = Guid.Parse("7c1d9e2a-4b3f-4e8a-9c6d-1f2e3a4b5c6d");
 
     // The locks an enlisted claim needs, derived as the store derives them: the ledger-frame lock, each identity lock and
-    // the evidence head lock of the claim's ledger chain.
+    // the evidence head locks of the claim's ledger chain and claim-facts chain.
     private static PlacementLockSet ClaimLocks(LedgerIntent intent)
     {
         PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, intent.Facts.StableCaller, intent.Facts.InteractionKind, intent.Facts.IdempotencyToken);
