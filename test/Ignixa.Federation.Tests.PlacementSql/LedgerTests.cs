@@ -269,32 +269,60 @@ public sealed class LedgerTests(SqlServerContainer sql)
     }
 
     /// <summary>
-    /// SET ROWCOUNT 1 on the claim's session silently truncates the two-row identity insert. The claim checks what it
-    /// actually wrote and fails, dooming its unit; a fresh connection finds neither the intent nor any identity.
+    /// A claim whose identity insert silently writes other than it asked, here forced by a test-owned trigger on
+    /// <c>[ledger].[OperationIdentity]</c>, checks what it actually wrote and fails, dooming its unit: the inserted row
+    /// swallowed (too few) or written with a second row under another identity key (too many). The unit's own session
+    /// sees the wrong count, which is what the check reads; a fresh connection finds neither the intent nor any identity.
     /// </summary>
     /// <remarks>
-    /// Skipped until #118: every claimable V1 intent is a standalone update or delete, which binds exactly one identity,
-    /// so no consistent claim has a multi-row identity insert for ROWCOUNT to truncate. The check stays in the claim.
+    /// Every claimable intent binds exactly one identity until the catalog slice makes creates claimable, so SET ROWCOUNT
+    /// cannot truncate a claim's identity insert yet; the multi-identity SET ROWCOUNT versions of this test and of the read
+    /// below return in the catalog slice.
     /// </remarks>
-    [Fact(Skip = "Unreachable until #118 admits a multi-identity claim: every V1 claim binds one identity, so ROWCOUNT 1 truncates nothing.")]
-    public async Task ARowcountOnTheClaimSession_FailsTheClaim_AndNothingCommits()
+    [Theory]
+    [InlineData(
+        """
+        CREATE TRIGGER [ledger].[SwallowIdentityInsert] ON [ledger].[OperationIdentity] INSTEAD OF INSERT AS SET NOCOUNT ON;
+        """,
+        0)]
+    [InlineData(
+        """
+        CREATE TRIGGER [ledger].[DuplicateIdentityInsert] ON [ledger].[OperationIdentity] INSTEAD OF INSERT AS
+        BEGIN
+            SET NOCOUNT ON;
+            INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey])
+            SELECT [LedgerKey], [AdmissionId], [IdentityKey] FROM inserted
+            UNION ALL
+            SELECT [LedgerKey], [AdmissionId], CONVERT(binary(32), HASHBYTES('SHA2_256', [IdentityKey])) FROM inserted;
+        END;
+        """,
+        2)]
+    public async Task AClaimWhoseIdentityInsertWritesOtherThanItAsked_FailsTheClaim_AndNothingCommits(string trigger, int written)
     {
         await using TestDatabase db = await MigratedAsync();
-        var fixture = new LedgerFixture();
+        LedgerIntent intent = new LedgerFixture().Intent();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        LedgerIntent twoIdentities = IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]);
         SqlPlacementUnits units = await UnitsAsync(db);
         Exception? claimFailure = null;
+        int? seenByTheClaim = null;
         using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(ClaimLocks(twoIdentities), async (unit, token) =>
+        // Created by the test's own setup, after the migration, as LockTests does: no migration script may create a
+        // trigger. The database is the test's own, so the trigger goes with it.
+        await db.ExecuteAsync(trigger);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
         {
-            await SetOnUnitSessionAsync(unit, "SET ROWCOUNT 1;", token);
-            claimFailure = await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(twoIdentities, unit, allotment, token));
+            claimFailure = await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(intent, unit, allotment, token));
+
+            // What the claim's own check read, on its session and transaction, before the unit is disposed.
+            seenByTheClaim = await IdentityRowsOnUnitSessionAsync(unit, intent, token);
             throw claimFailure;
         }, Ct));
 
         claimFailure.ShouldNotBeNull();
+        intent.IdentityKeys.Count.ShouldBe(1);
+        seenByTheClaim.ShouldBe(written);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
@@ -447,22 +475,29 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
 
-    // A read truncated by the session's ROWCOUNT is refused, never returned as a smaller identity set: the stored identities
-    // must be exactly the ones the sealed facts recompute. Skipped until #118, as for the claim: a V1 record holds one
-    // identity row, which ROWCOUNT 1 does not truncate. SqlMutationLedgerTests covers the refusal without SQL.
-    [Fact(Skip = "Unreachable until #118 admits a multi-identity claim; SqlMutationLedgerTests.ARowWithFewerIdentityRowsThanItsFacts_IsUnavailable covers it.")]
-    public async Task ARowcountOnTheReadSession_IsRefused_AsUnavailable()
+    // A read whose identity rows are not exactly the ones the sealed facts recompute is refused, never returned as a smaller
+    // or larger identity set: one row too few (as a truncated read would see) or one too many. The rows are changed after
+    // a committed one-identity claim; the SET ROWCOUNT version of this test returns with multi-identity claims in the
+    // catalog slice.
+    [Theory]
+    [InlineData("DELETE FROM [ledger].[OperationIdentity];")]
+    [InlineData(
+        """
+        INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey])
+        SELECT [LedgerKey], [AdmissionId], CONVERT(binary(32), HASHBYTES('SHA2_256', [IdentityKey])) FROM [ledger].[OperationIdentity];
+        """)]
+    public async Task AReadWhoseIdentityRowsDifferFromTheFacts_IsRefused_AsUnavailable(string change)
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        (await ClaimSealedAsync(await UnitsAsync(db), ledger, IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]))).ShouldBeTrue();
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(2);
-        await using var connection = new SqlConnection(db.ConnectionString);
-        await connection.OpenAsync(Ct);
-        await TestDatabase.ExecuteAsync(connection, "SET ROWCOUNT 1;");
+        (await ClaimSealedAsync(await UnitsAsync(db), ledger, fixture.Intent())).ShouldBeTrue();
+        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, connection, transaction: null, Ct));
+        await db.ExecuteAsync(change);
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldNotBe(1);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
     }
 
     // The store rebuilds L and the identity keys with its own federation and key protector before writing anything.
@@ -672,13 +707,20 @@ public sealed class LedgerTests(SqlServerContainer sql)
         SqlCommand command = setting switch
         {
             "SET NOCOUNT ON;" => new SqlCommand("SET NOCOUNT ON;", unit.Connection, unit.Transaction),
-            "SET ROWCOUNT 1;" => new SqlCommand("SET ROWCOUNT 1;", unit.Connection, unit.Transaction),
             _ => throw new ArgumentOutOfRangeException(nameof(setting)),
         };
         await using (command)
         {
             await command.ExecuteNonQueryAsync(token);
         }
+    }
+
+    // The identity rows under the intent's L as the unit's own session and transaction see them, uncommitted writes included.
+    private static async Task<int> IdentityRowsOnUnitSessionAsync(ISqlUnitContext unit, LedgerIntent intent, CancellationToken token)
+    {
+        await using var count = new SqlCommand("SELECT COUNT(*) FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;", unit.Connection, unit.Transaction);
+        count.Parameters.Add(new SqlParameter("@ledgerKey", System.Data.SqlDbType.Binary, 32) { Value = Convert.FromHexString(intent.Binding.LedgerKey) });
+        return (int)(await count.ExecuteScalarAsync(token))!;
     }
 
     private async Task<TestDatabase> MigratedAsync()
@@ -711,7 +753,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         QualifiedIdentity[] frozen = identities ?? fixture.Identities;
 
         // The fixture's kind is "update", a standalone update that binds one identity. A claim of more is a transaction's,
-        // which no V1 claim admits (#118); only the skipped ROWCOUNT tests ask for one.
+        // which no claim admits until the catalog slice.
         return LedgerIntent.Create(
             LedgerFixture.Federation,
             new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, frozen),
