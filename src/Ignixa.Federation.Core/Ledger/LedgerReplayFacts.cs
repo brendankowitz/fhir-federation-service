@@ -174,7 +174,8 @@ public sealed class LedgerReplayFacts
         }
         finally
         {
-            // The decoded facts are their own copies; the plaintext is never left in memory.
+            // Clears the opened buffer only. The decoded values (strings, identities) are managed copies the caller holds,
+            // and are not cleared.
             CryptographicOperations.ZeroMemory(plaintext);
         }
     }
@@ -213,7 +214,8 @@ public sealed class LedgerReplayFacts
         }
         finally
         {
-            // The encoding is the plaintext: never left in memory once sealed.
+            // Clears the final encoded buffer only. The per-field arrays Encode built it from, and the facts' own values,
+            // are not cleared.
             CryptographicOperations.ZeroMemory(encoded);
         }
     }
