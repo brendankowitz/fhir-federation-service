@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Shards;
 
 namespace Ignixa.Federation.Core.Placement;
 
@@ -143,8 +144,8 @@ internal sealed class PermitSecret
 /// <summary>
 /// Non-transferable witness retained only by the original live execution after irreversible consumption.
 /// It cannot send. Neither the consumption record nor the sealed commitment contains the private nonce.
-/// Losing it permanently closes the holder-only path; in this contract version recovery then needs a fence verified
-/// via <see cref="IDispatchFence"/>.
+/// Losing it permanently closes the holder-only paths; recovery then needs another certified resolution basis: a fence
+/// verified via <see cref="IDispatchFence"/>, or a monotonic proof under a certified write capability.
 /// </summary>
 public sealed class ConsumedCapability
 {
@@ -433,8 +434,19 @@ public sealed class DispatchState
     public PermitCommitment? PermitCommitment { get; private init; }
 
     /// <summary>
+    /// Gets the certified basis of the Unknown → Resolved transition that produced this state, recorded by the resolve
+    /// method itself. Held in memory only: the ledger does not persist it yet.
+    /// </summary>
+    /// <remarks>
+    /// <see langword="null"/> means only that no basis is known on this instance: it was not produced by a resolve, or it
+    /// was rebuilt by <see cref="Restore"/>, which cannot know an unpersisted basis. It never means that a resolution
+    /// needed no basis; every Resolved state had one.
+    /// </remarks>
+    internal ResolutionBasis? ResolutionBasis { get; private init; }
+
+    /// <summary>
     /// Rebuilds a persisted ledger state after a restart so a provider can apply <see cref="Blocks"/>,
-    /// <see cref="RecordUnknown"/>, <see cref="Resolve"/> and the holder paths. Returns state only: it never returns
+    /// <see cref="RecordUnknown"/>, the <c>Resolve</c> overloads and the holder paths. Returns state only: it never returns
     /// or creates a capability, nonce, authorization or proof.
     /// </summary>
     /// <remarks>
@@ -445,8 +457,9 @@ public sealed class DispatchState
     /// commitment without its authority, or an authority without its commitment, is refused. A restored state grants
     /// nothing. Authorizing a restored Claimed needs a unit-issued <see cref="ClaimAuthorization"/> for that
     /// instance, and the holder paths need the live holder's nonce and authority to match the restored commitment,
-    /// so in this contract version a fabricated commitment is settled only through a fence verified via
-    /// <see cref="IDispatchFence"/>.
+    /// so a fabricated commitment is settled only through a non-holder basis: a fence verified via
+    /// <see cref="IDispatchFence"/>, or a monotonic proof under a certified write capability. A restored state's
+    /// <see cref="ResolutionBasis"/> is <see langword="null"/>: the basis is not yet persisted.
     /// </remarks>
     /// <param name="binding">The sealed admission.</param>
     /// <param name="transition">The persisted ledger transition.</param>
@@ -535,11 +548,12 @@ public sealed class DispatchState
     /// with a definite outcome: certified Applied, SucceededNoChange with a backend-reported attribution, or
     /// DefinitelyNotApplied from the holder's own <see cref="NotSentProof"/> built on this exact locked read, with the
     /// same consumed capability and Finished record as the completion proof. A rejection status is indeterminate on
-    /// every profile, and drained-history DefinitelyNotApplied belongs to a fenced <see cref="Resolve"/>. The unit
+    /// every profile, and drained-history DefinitelyNotApplied belongs to a fenced <see cref="Resolve(DispatchFenceProof, DispatchEvidence)"/>. The unit
     /// verifies the holder nonce against the sealed commitment on this exact locked read before constructing the proof.
     /// Indeterminate results have no outcome evidence; the operation stays Dispatched until Unknown is due. Recovery
-    /// and other actors have no nonce and go through Unknown and, in this contract version, a fenced resolution instead. Completion lifts the
-    /// barrier; after DefinitelyNotApplied a reserved identity stays Reserved.
+    /// and other actors have no nonce and go through Unknown and a non-holder resolution instead: a fence, or a
+    /// monotonic proof under a certified write capability. Completion lifts the barrier; after DefinitelyNotApplied a
+    /// reserved identity stays Reserved.
     /// </summary>
     public DispatchState Complete(CompletionProof proof)
     {
@@ -579,12 +593,13 @@ public sealed class DispatchState
     }
 
     /// <summary>
-    /// Requires both valid attribution of a definite outcome, Applied or DefinitelyNotApplied certified from drained
-    /// history on this same fence, and, in this contract version, a fence verified via <see cref="IDispatchFence"/> (fence
-    /// plus drain), even for Applied or attested outcomes. SucceededNoChange and the holder's NotSent are refused here;
-    /// the holder's NotSent resolves through <see cref="ResolveNotSent"/>. A later contract version may add other certified
-    /// resolution proofs. Without the fence, an attestation is audit-only and the state remains Unknown. Operator
-    /// resolution stays disabled until its audit transition and verification are defined.
+    /// Resolves Unknown → Resolved on the physical basis (<see cref="Placement.ResolutionBasis.Physical"/>): valid
+    /// attribution of a definite outcome, Applied or DefinitelyNotApplied certified from drained history on this same
+    /// fence, together with a fence verified via <see cref="IDispatchFence"/> (fence plus drain), even for Applied or
+    /// attested outcomes. SucceededNoChange and the holder's NotSent are refused here; the holder's NotSent resolves
+    /// through <see cref="ResolveNotSent"/>, and a monotonic proof through <see cref="Resolve(MonotonicDispatchProof, BackendLineage, WriteProfileManifest)"/>. Without a certified basis, an
+    /// attestation is audit-only and the state remains Unknown. Operator resolution stays disabled until its audit
+    /// transition and verification are defined.
     /// </summary>
     /// <remarks>
     /// Call this on a freshly locked read of the <c>Unknown</c> row, in the unit that commits the transition. Unlike a
@@ -607,7 +622,45 @@ public sealed class DispatchState
             throw new InvalidOperationException("Resolution requires matching drain and outcome evidence.");
         }
 
-        return new DispatchState(this, EvidenceTransitions.Resolved);
+        return new DispatchState(this, EvidenceTransitions.Resolved) { ResolutionBasis = Placement.ResolutionBasis.Physical };
+    }
+
+    /// <summary>
+    /// Resolves Unknown → Resolved as Applied on the monotonic basis (<see cref="Placement.ResolutionBasis.Monotonic"/>):
+    /// a read that only this dispatch's success could produce, interpreted under a write profile that certifies the
+    /// proof's capability. No fence is needed, and the identities change nothing beyond what Applied already means.
+    /// Fails closed unless all of these hold: the proof is for this exact scope; <paramref name="profile"/> is the build
+    /// the proof was read under and marks the proof's capability <see cref="CapabilityStatus.Certified"/>; the proof's
+    /// lineage, the lineage the permit was authorized against, and <paramref name="current"/> are the same; and
+    /// everything the proof names belongs to this binding.
+    /// </summary>
+    /// <remarks>
+    /// Call this on a freshly locked read of the <c>Unknown</c> row, in the unit that verified the read and commits the
+    /// transition. <paramref name="current"/> is the shard's lineage as that unit reads it: a backend restored, replaced
+    /// or advanced to another generation since authorization may have lost or re-applied the write, so its reads
+    /// settle nothing for this dispatch. A competing resolution wins.
+    /// </remarks>
+    /// <param name="proof">The unit-verified monotonic proof.</param>
+    /// <param name="current">The target shard's current backend lineage.</param>
+    /// <param name="profile">The write profile of the pinned build the shard runs.</param>
+    /// <returns>The Resolved state.</returns>
+    /// <exception cref="ArgumentNullException">An argument is null.</exception>
+    /// <exception cref="InvalidOperationException">Any of the conditions above fails.</exception>
+    public DispatchState Resolve(MonotonicDispatchProof proof, BackendLineage current, WriteProfileManifest profile)
+    {
+        ArgumentNullException.ThrowIfNull(proof);
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(profile);
+        if (Transition != EvidenceTransitions.Unknown || Authority is not { } authority
+            || proof.Scope != Scope
+            || proof.ProfilePin != profile.Pin || !profile.IsCertified(proof.RequiredCapability)
+            || proof.Lineage != authority.Lineage || current != authority.Lineage
+            || !proof.IsWithin(Binding))
+        {
+            throw new InvalidOperationException("Monotonic resolution requires a certified proof on the authorized lineage.");
+        }
+
+        return new DispatchState(this, EvidenceTransitions.Resolved) { ResolutionBasis = Placement.ResolutionBasis.Monotonic };
     }
 
     /// <summary>
@@ -625,7 +678,7 @@ public sealed class DispatchState
             throw new InvalidOperationException("Late result cannot settle this dispatch.");
         }
 
-        return new DispatchState(this, EvidenceTransitions.Resolved);
+        return new DispatchState(this, EvidenceTransitions.Resolved) { ResolutionBasis = Placement.ResolutionBasis.HolderLateApplied };
     }
 
     /// <summary>
@@ -641,7 +694,7 @@ public sealed class DispatchState
             throw new InvalidOperationException("NotSent cannot settle this dispatch.");
         }
 
-        return new DispatchState(this, EvidenceTransitions.Resolved);
+        return new DispatchState(this, EvidenceTransitions.Resolved) { ResolutionBasis = Placement.ResolutionBasis.HolderNotSent };
     }
 
     /// <summary>One overlapping exact identity blocks the entire competing mutation, regardless of key or interaction.</summary>

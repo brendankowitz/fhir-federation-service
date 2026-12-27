@@ -173,6 +173,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   DispatchState: DefinitelyNotApplied comes only from the holder's NotSent proof or a covering fence plus drained
   history; SucceededNoChange reserved. `NotSentProof` (public, internal constructor) and `DispatchState.ResolveNotSent`
   are new; a rejection status is never negative evidence on any profile.
+- **Core placement: monotonic resolution is gated on certified write capabilities (vNext; dispatch still disabled).**
+  Write profiles (`WriteProfileManifest`) declare capability status, and everything ships Candidate; update outcomes
+  need attributable new-version evidence; the classifier never returns DefinitelyNotApplied and attributes a delete
+  success only under a certified `Delete` capability; monotonic resolution (`DispatchState.Resolve` with a
+  `MonotonicDispatchProof`) needs a Certified capability on the authorized, current lineage.
 
 ### Upgrade notes
 

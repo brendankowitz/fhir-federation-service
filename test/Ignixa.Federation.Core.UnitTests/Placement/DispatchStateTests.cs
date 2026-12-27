@@ -299,9 +299,14 @@ public sealed class DispatchStateTests
         Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Guid.NewGuid(), Epoch.Value), Applied(Scope)));
         Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Scope.ActivationId, Epoch.Value - 1), Applied(Scope)));
         Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(), Finished(Scope)));
-        unknown.Resolve(Fence(), Applied(Scope)).Transition.ShouldBe(EvidenceTransitions.Resolved);
+        DispatchState applied = unknown.Resolve(Fence(), Applied(Scope));
+        applied.Transition.ShouldBe(EvidenceTransitions.Resolved);
+        applied.ResolutionBasis.ShouldBe(ResolutionBasis.Physical);
         DispatchFenceProof fence = Fence();
-        unknown.Resolve(fence, Drained(fence, unknown)).Transition.ShouldBe(EvidenceTransitions.Resolved);
+        DispatchState drained = unknown.Resolve(fence, Drained(fence, unknown));
+        drained.Transition.ShouldBe(EvidenceTransitions.Resolved);
+        drained.ResolutionBasis.ShouldBe(ResolutionBasis.Physical);
+        unknown.ResolutionBasis.ShouldBeNull();
     }
 
     [Fact]
@@ -327,8 +332,9 @@ public sealed class DispatchStateTests
         var otherProof = new LateAppliedProof(another, different, Finished(Scope), Applied(Scope));
         Should.Throw<InvalidOperationException>(() => original.ResolveLateApplied(otherProof));
         original.Blocks([X]).ShouldBeTrue();
-        original.ResolveLateApplied(new LateAppliedProof(original, holder, Finished(Scope), Applied(Scope)))
-            .Transition.ShouldBe(EvidenceTransitions.Resolved);
+        DispatchState resolved = original.ResolveLateApplied(new LateAppliedProof(original, holder, Finished(Scope), Applied(Scope)));
+        resolved.Transition.ShouldBe(EvidenceTransitions.Resolved);
+        resolved.ResolutionBasis.ShouldBe(ResolutionBasis.HolderLateApplied);
     }
 
     [Fact]
@@ -445,9 +451,9 @@ public sealed class DispatchStateTests
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
         NotSentProof notSent = NotSent(dispatched, holder);
 
-        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Update, 412, certification: null, corroboration: null)
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Update, 412, corroboration: null, WriteProfileManifest.IgnixaPinned)
             .ShouldBeNull();
-        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Update, 412, notSent.Certification, corroboration: null)
+        DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Update, 412, corroboration: null, WriteProfileManifest.MsFhir5284)
             .ShouldBeNull();
         Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Fingerprint));
         dispatched.Blocks([X]).ShouldBeTrue();
@@ -633,6 +639,11 @@ public sealed class DispatchStateTests
             Should.Throw<InvalidOperationException>(() => restored.Resolve(null, Applied(Scope)));
             restored.Resolve(Fence(), Applied(Scope)).Blocks([X]).ShouldBeFalse();
         }
+
+        // A restored state's basis is not yet persisted, whatever the original carried.
+        restored.ResolutionBasis.ShouldBeNull();
+        Restore(original.Transition == EvidenceTransitions.Unknown ? original.Resolve(Fence(), Applied(Scope)) : original)
+            .ResolutionBasis.ShouldBeNull();
     }
 
     [Fact]

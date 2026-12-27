@@ -35,9 +35,11 @@ public sealed class NotSentProofTests
         DispatchState resolved = unknown.ResolveNotSent(NotSent(unknown, holder));
 
         resolved.Transition.ShouldBe(EvidenceTransitions.Resolved);
+        resolved.ResolutionBasis.ShouldBe(ResolutionBasis.HolderNotSent);
         resolved.Binding.ShouldBeSameAs(unknown.Binding);
         resolved.Blocks([X]).ShouldBeFalse();
         unknown.Blocks([X]).ShouldBeTrue();
+        unknown.ResolutionBasis.ShouldBeNull();
     }
 
     [Fact]

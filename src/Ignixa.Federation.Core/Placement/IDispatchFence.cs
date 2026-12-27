@@ -148,10 +148,10 @@ public sealed class ActivationFenceProof
 
 /// <summary>
 /// Enforceable revocation plus drain for declaring holder loss, resolving Unknown or fixing a restore cut.
-/// Recording Unknown needs no fence. In this contract version, resolving Unknown requires a fence verified via
-/// <see cref="VerifyAsync"/>, except that original-holder certified late success supplies its own operation-specific
-/// fence and drain. A later contract version may add other certified resolution proofs. No implementation is
-/// supplied; production writes stay off.
+/// Recording Unknown needs no fence. Resolving Unknown needs one certified basis: a fence verified via
+/// <see cref="VerifyAsync"/>; a monotonic proof under a certified write capability on the authorized backend lineage;
+/// or the original holder's NotSent or certified late success, each of which supplies its own operation-specific
+/// evidence. No implementation is supplied; production writes stay off.
 /// </summary>
 /// <remarks>
 /// Only egress holds the mutation client and write credential. Under the send-registry lock, register
@@ -170,6 +170,7 @@ public sealed class ActivationFenceProof
 /// <para>
 /// Every proof and evidence constructor (<see cref="DispatchFenceProof"/>, <see cref="ActivationFenceProof"/>,
 /// <see cref="CompletionProof"/>, <see cref="LateAppliedProof"/>, <see cref="NotSentProof"/>,
+/// <see cref="MonotonicDispatchProof"/>, <see cref="IfMatchUpdateApplied"/>, <see cref="ConditionConsumedEvidence"/>,
 /// <see cref="ClaimAuthorization"/> and <see cref="DispatchEvidence"/>) stays internal, so code outside Core
 /// cannot fabricate one. <see cref="WholeDispatchCertification"/> has only a private constructor: it is built from a
 /// <see cref="NotSentProof"/> or from a <see cref="DispatchFenceProof"/> that covers the dispatch. When the provider
@@ -221,8 +222,8 @@ public interface IDispatchFence
     /// </summary>
     /// <remarks>
     /// A fence is irreversible for every dispatch it covers, so its proof is not bound to one locked read and may outlive
-    /// a reread or come from an earlier unit. Before <see cref="DispatchState.Resolve"/>, the resolving unit freshly locks
-    /// and reads the <c>Unknown</c> row and calls this in that same unit; <see cref="DispatchState.Resolve"/> then
+    /// a reread or come from an earlier unit. Before <see cref="DispatchState.Resolve(DispatchFenceProof, DispatchEvidence)"/>, the resolving unit freshly locks
+    /// and reads the <c>Unknown</c> row and calls this in that same unit; <see cref="DispatchState.Resolve(DispatchFenceProof, DispatchEvidence)"/> then
     /// refuses a proof that does not cover that row.
     /// </remarks>
     /// <exception cref="PlacementUnavailableException">Any required evidence cannot be authenticated.</exception>
