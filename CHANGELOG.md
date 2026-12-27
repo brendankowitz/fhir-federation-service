@@ -222,6 +222,16 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   words: the read is authorization-only, and if it times out the unit's transaction aborts and the unit rolls back. See
   [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
+### Changed
+
+- **A continuation store outage keeps the replica ready (#132).** With stock Redis paging configured, a Redis outage now
+  makes `continuation-redis` Degraded instead of Unhealthy, so `/health/ready` stays 200: reads and searches whose
+  links fit inline keep working, and only creating or following a cached link answers 503 `transient`. There is no
+  setting to restore the old behaviour. `FederationContinuationStoreDown` now fires on anything short of healthy, so the
+  outage still pages, and `FederationReplicaDegraded` no longer raises a second ticket for this check. Load the updated
+  rules when you upgrade; with the old rules a store outage pages nothing. Readiness alone no longer shows that a
+  replica can reach Redis (for example after a password rotation): check `continuation-redis` itself.
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails

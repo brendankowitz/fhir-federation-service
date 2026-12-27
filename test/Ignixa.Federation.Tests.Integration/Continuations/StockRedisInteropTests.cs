@@ -28,7 +28,7 @@ public sealed class StockRedisInteropTests
         using var fixture = new PrivateRedis();
         await fixture.StartAsync(disableInfo: true);
         using SearchHost host = fixture.Host(trustRoot: true);
-        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
+        await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         fixture.Stop();
         await fixture.StartAsync();
@@ -49,7 +49,7 @@ public sealed class StockRedisInteropTests
         cache.Set("owned", [1], expiry);
 
         fixture.Stop();
-        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
+        await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         (await host.FollowAsync(bookmark)).StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
         await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("owned", token), fixture.ClientCredential);
@@ -73,7 +73,7 @@ public sealed class StockRedisInteropTests
         using var fixture = new PrivateRedis(correctName);
         await fixture.StartAsync(requiresPassword: requiresPassword);
         using SearchHost host = fixture.Host(trustRoot, correctPassword);
-        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
+        await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         IContinuationCache cache = host.Services.GetRequiredService<IContinuationCache>();
         await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("owned", TestContext.Current.CancellationToken), fixture.ClientCredential);

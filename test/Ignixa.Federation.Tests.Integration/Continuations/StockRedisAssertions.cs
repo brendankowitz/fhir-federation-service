@@ -23,7 +23,9 @@ internal static class StockRedisAssertions
         (error is ContinuationCacheUnavailableException).ShouldBeTrue();
     }
 
-    internal static async Task OnlyRedisFailsReadyAsync(SearchHost host, string credential)
+    // A store outage leaves the replica ready (#132): continuation-redis is Degraded, everything else Healthy, and
+    // /health/ready answers 200, so reads and inline paging keep being served while cached links get 503.
+    internal static async Task OnlyRedisIsDegradedAsync(SearchHost host, string credential)
     {
         using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         guard.CancelAfter(TimeSpan.FromSeconds(15));
@@ -42,7 +44,7 @@ internal static class StockRedisAssertions
         }
 
         HealthReport report = await health.CheckHealthAsync(r => r.Tags.Contains("ready"), guard.Token);
-        report.Entries["continuation-redis"].Status.ShouldBe(HealthStatus.Unhealthy);
+        report.Entries["continuation-redis"].Status.ShouldBe(HealthStatus.Degraded);
         foreach (var (name, entry) in report.Entries)
         {
             Redacted(entry.Exception?.ToString() ?? string.Empty, credential);
@@ -56,6 +58,6 @@ internal static class StockRedisAssertions
         live.StatusCode.ShouldBe(HttpStatusCode.OK);
         using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), guard.Token);
         Redacted(await ready.Content.ReadAsStringAsync(guard.Token), credential);
-        ready.StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
+        ready.StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 }

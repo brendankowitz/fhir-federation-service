@@ -70,7 +70,7 @@ public sealed class StockRedisTests
     }
 
     [Fact]
-    public async Task ConfiguredUnresponsiveEndpoint_IsUnavailableNotMissing_AndOnlyFailsReady()
+    public async Task ConfiguredUnresponsiveEndpoint_IsUnavailableNotMissing_AndOnlyDegradesReadiness()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -87,7 +87,13 @@ public sealed class StockRedisTests
                 s.Settings[Section + "PasswordEnvironmentVariable"] = variable;
             });
             CancellationToken token = TestContext.Current.CancellationToken;
-            await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, credential);
+            await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, credential);
+
+            // The replica stays in service: a search whose link fits inline needs no store, and pages.
+            SearchResult first = await host.GetAsync("/Patient?name=Orchid&_count=1");
+            first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+            (await host.FollowAsync(first.Link("next").ShouldNotBeNull())).StatusCode.ShouldBe(HttpStatusCode.OK);
+
             IContinuationCache cache = host.Services.GetRequiredService<IContinuationCache>();
             cache.ShouldBeOfType<RedisContinuationCache>();
             await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("private-key", token), credential);

@@ -219,7 +219,7 @@ tests:
               summary: "No federation replica of ignixa-federation is ready."
 
   # 6. Per check: an unhealthy check pages nothing on its own but tickets after 5m; a degraded one after 15m; the stock
-  # Redis check down pages as the continuation store.
+  # Redis check down (Degraded since #132) pages as the continuation store, and raises no degraded-check ticket too.
   - interval: 1m
     input_series:
       - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",check="search-capabilities"}'
@@ -257,7 +257,7 @@ tests:
   - interval: 1m
     input_series:
       - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",check="continuation-redis"}'
-        values: '0+0x20'
+        values: '1+0x20'
       - series: 'federation_health_check_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",check="continuation-redis"}'
         values: '2+0x20'
     alert_rule_test:
@@ -270,6 +270,12 @@ tests:
               instance: r1
             exp_annotations:
               summary: "Replica r1 cannot reach the continuation store."
+      - eval_time: 4m
+        alertname: FederationContinuationStoreDown
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: FederationReplicaDegraded
+        exp_alerts: []
 
   # 7. Callers throttled: sustained per-principal refusals above one a second fire; replica-capacity refusals do not
   # count here, and a lower rate does not fire.
