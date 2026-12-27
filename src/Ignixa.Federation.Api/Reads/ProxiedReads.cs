@@ -1,3 +1,4 @@
+using Ignixa.Federation.Api.Diagnostics;
 using System.Collections.Frozen;
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Authorization;
@@ -108,12 +109,14 @@ internal sealed class ProxiedReads
                 budget.Checkpoint();
             }
         }
-        catch (RequestTooCostlyException)
+        catch (RequestTooCostlyException ex)
         {
+            FederationMetrics.RecordBudgetExhausted(ex.Resource);
             return SearchOutcome.TooCostly();
         }
         catch (RequestDeadlineExceededException)
         {
+            FederationMetrics.RecordBudgetExhausted("deadline");
             http.Response.Headers.Remove(HeaderNames.WWWAuthenticate);
             return SearchOutcome.TimedOut();
         }
@@ -182,6 +185,8 @@ internal sealed class ProxiedReads
         catch (ShardFailureException ex)
         {
             // Only the selected alias is named: the exception's own shard identity and text are not trusted to reach the caller.
+            FederationMetrics.RecordShardFailure(
+                shard.Alias.Value, ex.Reason switch { ShardFailureReason.Timeout => "timeout", ShardFailureReason.ContractViolation => "contract_violation", _ => "failed" });
             return ex.Reason == ShardFailureReason.Timeout
                 ? SearchOutcome.Error(StatusCodes.Status504GatewayTimeout, "timeout", $"Shard {shard.Alias.Value} did not respond in time.")
                 : BadGateway(shard);

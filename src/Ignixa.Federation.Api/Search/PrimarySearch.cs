@@ -1,3 +1,4 @@
+using Ignixa.Federation.Api.Diagnostics;
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -332,16 +333,19 @@ internal sealed class PrimarySearch
         }
         catch (Exception ex) when (ex is RequestTooCostlyException or FetchBudgetExhaustedException)
         {
+            FederationMetrics.RecordBudgetExhausted(ex is RequestTooCostlyException costly ? costly.Resource == BudgetResource.ResponseBytes ? "bytes" : "calls" : "fetches");
             return SearchOutcome.TooCostly();
         }
         catch (RequestDeadlineExceededException)
         {
+            FederationMetrics.RecordBudgetExhausted("deadline");
             http.Response.Headers.Remove(HeaderNames.WWWAuthenticate);
             return SearchOutcome.TimedOut();
         }
         catch (ShardFailureException ex)
         {
             string alias = _registry.TryGetById(ex.Shard, out ShardDescriptor? shard) ? shard.Alias.Value : "unknown";
+            FederationMetrics.RecordShardFailure(alias, Reason(ex.Reason));
             return ShardFailureOutcome.For(ex, alias);
         }
         catch (ContinuationAnchorMissingException)
@@ -427,7 +431,7 @@ internal sealed class PrimarySearch
             return query.Occurrences.Count > 1 ? SearchOutcome.Invalid("A continuation token must be the only parameter.")
                 : ct.Value.Length == 0 ? SearchOutcome.Invalid("The continuation is not valid.")
                 : post ? SearchOutcome.Invalid("A continuation is followed with GET, not POST.")
-                : await ContinueAsync(type, access, binding, ct.Raw.Value, budget);
+                : await ContinueMeasuredAsync(http, type, access, binding, ct.Raw.Value, budget);
         }
 
         SearchPlanResult planned = _planner.Plan(type, query);
@@ -705,6 +709,51 @@ internal sealed class PrimarySearch
 
     private static IResult StrategyViolation() =>
         SearchOutcome.Error(StatusCodes.Status500InternalServerError, "exception", "The distributed forward strategy returned streams this host cannot execute.");
+
+    // Every redemption is counted once, when the request ends (FederationMetrics), by the outcome of the page it produced
+    // and the store its token names. Only the response status is read.
+    private async Task<IResult> ContinueMeasuredAsync(
+        HttpContext http, ResourceType type, CallerAccess access, ContinuationBinding binding, string token, RequestBudget budget)
+    {
+        string store = token.StartsWith(ContinuationTokenService.ReferencePrefix, StringComparison.Ordinal) ? "cache" : "inline";
+        string outcome = "failed";
+        try
+        {
+            IResult result = await ContinueAsync(type, access, binding, token, budget);
+            outcome = (result as IStatusCodeHttpResult)?.StatusCode switch
+            {
+                null or (>= 200 and < 300) => "redeemed",
+                StatusCodes.Status400BadRequest => "invalid",
+                StatusCodes.Status403Forbidden => "forbidden",
+                StatusCodes.Status410Gone => "gone",
+                StatusCodes.Status503ServiceUnavailable => "unavailable",
+                StatusCodes.Status504GatewayTimeout => "timeout",
+                _ => "failed",
+            };
+            return result;
+        }
+        catch (ContinuationAnchorMissingException)
+        {
+            outcome = "gone";
+            throw;
+        }
+        catch (RequestDeadlineExceededException)
+        {
+            outcome = "timeout";
+            throw;
+        }
+        finally
+        {
+            FederationMetrics.SetContinuation(http, store, outcome);
+        }
+    }
+
+    private static string Reason(ShardFailureReason reason) => reason switch
+    {
+        ShardFailureReason.Timeout => "timeout",
+        ShardFailureReason.ContractViolation => "contract_violation",
+        _ => "failed",
+    };
 
     private async Task<IResult> ContinueAsync(ResourceType type, CallerAccess access, ContinuationBinding binding, string token, RequestBudget budget)
     {
@@ -1117,6 +1166,11 @@ internal sealed class PrimarySearch
         catch (ArgumentException)
         {
             return SearchOutcome.Error(StatusCodes.Status502BadGateway, "exception", "A shard returned a resource the federation cannot serve.");
+        }
+
+        if (staged.Outcomes.Any(outcome => outcome.Equals(IncludeOutcomes.Incomplete)))
+        {
+            FederationMetrics.RecordIncludesTruncated();
         }
 
         Uri? next = null;

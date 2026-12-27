@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Ignixa.Federation.Api.Diagnostics;
 
 namespace Ignixa.Federation.Api.Search;
 
@@ -50,6 +51,18 @@ internal static class SearchOutcome
             writer.WriteEndObject();
         }
 
-        return Results.Text(buffer.ToArray(), ContentType, statusCode);
+        return new OutcomeResult(Results.Text(buffer.ToArray(), ContentType, statusCode), statusCode, code);
+    }
+
+    // Writes the outcome and records its issue code for the request metrics; the code is one the host chose.
+    private sealed class OutcomeResult(IResult inner, int statusCode, string code) : IResult, IStatusCodeHttpResult
+    {
+        public int? StatusCode => statusCode;
+
+        public Task ExecuteAsync(HttpContext httpContext)
+        {
+            FederationMetrics.SetIssue(httpContext, code);
+            return inner.ExecuteAsync(httpContext);
+        }
     }
 }

@@ -87,15 +87,91 @@ public sealed class CallerTransmissionTests
         Encoding.ASCII.GetString(received.GetBuffer(), 0, 15).ShouldBe("HTTP/1.1 200 OK");
     }
 
-    private static SearchHost Start(byte[] resource, SettableClock? clock, string requestTimeout) =>
+    // Over HTTP/2 the deadline aborts the stalled stream, not the connection: a sibling stream opened before the abort,
+    // part-read and held open across it, is finished afterwards, a new stream is served, and only one connection is ever
+    // used (issue #90).
+    [Fact]
+    public async Task OverHttp2_AbortingAStalledStream_LeavesItsSiblingStreamsWorking()
+    {
+        const int size = 8 * 1024 * 1024;
+        var clock = new SettableClock(DateTimeOffset.UtcNow) { FreezeTimestamps = true };
+        using SearchHost host = Start(LargeResource(size), clock, "00:00:30", concurrency: 2, http2Only: true);
+        HttpClient http2 = host.Client;
+        http2.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", host.Token());
+
+        // The stalled stream: its headers arrive, then its body is never read, so flow control blocks the server.
+        using HttpResponseMessage stalled = await OpenAsync(http2);
+
+        // The sibling opens 20 s into the stalled stream's 30 s bound, so the abort at 30 s is not its own deadline. Part of
+        // its body is read, then it is held open across the abort.
+        clock.Now = clock.Now.AddSeconds(20);
+        using HttpResponseMessage sibling = await OpenAsync(http2);
+        await using Stream siblingBody = await sibling.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+        var head = new byte[64 * 1024];
+        await siblingBody.ReadExactlyAsync(head, TestContext.Current.CancellationToken);
+
+        clock.Now = clock.Now.AddSeconds(10);
+        using (var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+        {
+            guard.CancelAfter(TimeSpan.FromSeconds(30));
+            Exception? reset = null;
+            try
+            {
+                await using Stream body = await stalled.Content.ReadAsStreamAsync(guard.Token);
+                await body.CopyToAsync(Stream.Null, guard.Token);
+            }
+            catch (IOException ex)
+            {
+                reset = ex;
+            }
+
+            reset.ShouldNotBeNull("the stalled stream should be reset, not completed").ShouldBeAssignableTo<HttpIOException>();
+        }
+
+        // The sibling, held across the abort, finishes whole; then a new stream is served, all on the one connection.
+        long rest = 0;
+        var buffer = new byte[64 * 1024];
+        int read;
+        while ((read = await siblingBody.ReadAsync(buffer, TestContext.Current.CancellationToken)) > 0)
+        {
+            rest += read;
+        }
+
+        (head.Length + rest).ShouldBe(size);
+
+        // Both earlier streams' permits come back when the server finishes them, slightly after the client has them.
+        await host.WaitForPermitsAsync(0);
+        await DrainAsync(http2);
+        host.Connections.ShouldBe(1);
+    }
+
+    private static async Task<HttpResponseMessage> OpenAsync(HttpClient http2)
+    {
+        HttpResponseMessage response = await http2.GetAsync(new Uri(Read, UriKind.Relative), HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        response.Version.ShouldBe(HttpVersion.Version20);
+        return response;
+    }
+
+    private static async Task DrainAsync(HttpClient http2)
+    {
+        using HttpResponseMessage response = await http2.GetAsync(new Uri(Read, UriKind.Relative), HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        response.Version.ShouldBe(HttpVersion.Version20);
+        byte[] body = await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken);
+        body.Length.ShouldBe(8 * 1024 * 1024);
+    }
+
+    private static SearchHost Start(byte[] resource, SettableClock? clock, string requestTimeout, int concurrency = 1, bool http2Only = false) =>
         SearchHost.Start(setup =>
         {
             setup.UseKestrel = true;
+            setup.Http2Only = http2Only;
             setup.Time = clock;
             setup.Settings["Federation:Timeouts:Request"] = requestTimeout;
             setup.Settings["Federation:Timeouts:BackendCall"] = "00:00:05";
             setup.Settings["Federation:Timeouts:ChainSubquery"] = "00:00:05";
-            setup.Settings["Federation:Limits:Callers:MaxConcurrentRequests"] = "1";
+            setup.Settings["Federation:Limits:Callers:MaxConcurrentRequests"] = $"{concurrency}";
             var binding = new ScriptedReadBinding
             {
                 Script = call => ShardReadResult.Found(new ShardEntry(call.Key, null, null, resource)),

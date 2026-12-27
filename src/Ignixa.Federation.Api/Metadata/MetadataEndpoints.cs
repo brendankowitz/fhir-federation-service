@@ -1,3 +1,4 @@
+using Ignixa.Federation.Api.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -13,14 +14,15 @@ internal static partial class MetadataEndpoints
     private const string SoftwareName = "Ignixa Federation";
 
     // The release component of the host build's version; any +build metadata (such as a source revision) is not published.
-    private static readonly string? SoftwareVersion = PublishedVersion(typeof(MetadataEndpoints).Assembly
+    internal static readonly string? SoftwareVersion = PublishedVersion(typeof(MetadataEndpoints).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
 
     public static void MapFederatedMetadata(this WebApplication app)
     {
         if (app.Services.GetService<SearchHostSettings>() is null)
         {
-            app.MapGet("/metadata", () => SearchOutcome.Unavailable("Federation capabilities are not configured on this host."));
+            app.MapGet("/metadata", () => SearchOutcome.Unavailable("Federation capabilities are not configured on this host."))
+                .WithMetadata(new FederationRoute("metadata"));
             return;
         }
 
@@ -48,7 +50,7 @@ internal static partial class MetadataEndpoints
             }
 
             return Results.Bytes(ready.Statement, "application/fhir+json; charset=utf-8");
-        });
+        }).WithMetadata(new FederationRoute("metadata"));
     }
 
     /// <summary>
