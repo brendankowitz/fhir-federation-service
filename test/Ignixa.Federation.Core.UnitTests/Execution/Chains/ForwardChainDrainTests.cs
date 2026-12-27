@@ -16,6 +16,9 @@ namespace Ignixa.Federation.Core.UnitTests.Execution.Chains;
 /// </summary>
 public sealed class ForwardChainDrainTests
 {
+    // Every wait on the code under test is bounded, so a defect fails its test instead of hanging the run.
+    private static readonly TimeSpan Bound = TimeSpan.FromSeconds(30);
+
     private const string Chain = "subject:Patient.name=Orchid";
     private const string TwoChains = "subject:Patient.name=Orchid&performer:Practitioner.name=Doc";
 
@@ -215,7 +218,7 @@ public sealed class ForwardChainDrainTests
         await caller.CancelAsync();
         await late.ShouldHoldAsync(resolving, client);
 
-        OperationCanceledException thrown = await Should.ThrowAsync<OperationCanceledException>(resolving);
+        OperationCanceledException thrown = await Should.ThrowAsync<OperationCanceledException>(Bounded(resolving));
         thrown.CancellationToken.ShouldBe(caller.Token);
         client.InFlight.ShouldBe(0);
     }
@@ -272,20 +275,32 @@ public sealed class ForwardChainDrainTests
     [InlineData(LateOutcome.Fault)]
     public async Task ChainSubqueryDeadline_WaitsForTheCallsToEnd_AndFailsWithTheChainOrdinal(LateOutcome outcome)
     {
-        ShardRegistry registry = Registry();
-        var client = new FakeShardClient();
-        var late = new LateCall();
-        late.Serve(client, East, Practitioner, outcome, otherwise: "p1");
-        late.Serve(client, West, Practitioner, outcome);
-        var timeouts = new TimeoutOptions { ChainSubquery = TimeSpan.FromMilliseconds(100), BackendCall = TimeSpan.FromMinutes(1) };
+        // The chain deadline runs on the real clock from the chain's start. If it fires before a held call has started, the
+        // resolver rightly sends none and the run proves nothing, so it is repeated with a longer deadline.
+        foreach (TimeSpan chainSubquery in new[] { TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10) })
+        {
+            ShardRegistry registry = Registry();
+            var client = new FakeShardClient();
+            var late = new LateCall();
+            late.Serve(client, East, Practitioner, outcome, otherwise: "p1");
+            late.Serve(client, West, Practitioner, outcome);
+            var timeouts = new TimeoutOptions { ChainSubquery = chainSubquery, BackendCall = TimeSpan.FromMinutes(1) };
 
-        Task<ForwardChainResolution> resolving = Resolver(client, registry, timeouts: timeouts).ResolveAsync(Plan(registry, TwoChains), Token);
-        await late.ShouldHoldAsync(resolving, client);
+            Task<ForwardChainResolution> resolving = Resolver(client, registry, timeouts: timeouts).ResolveAsync(Plan(registry, TwoChains), Token);
+            if (!await late.TryHoldAsync(resolving, client))
+            {
+                await Should.ThrowAsync<ChainSubqueryTimeoutException>(Bounded(resolving));
+                continue;
+            }
 
-        ChainSubqueryTimeoutException thrown = await Should.ThrowAsync<ChainSubqueryTimeoutException>(resolving);
-        thrown.Ordinal.ShouldBe(1);
-        thrown.ShouldBeAssignableTo<TimeoutException>();
-        client.InFlight.ShouldBe(0);
+            ChainSubqueryTimeoutException thrown = await Should.ThrowAsync<ChainSubqueryTimeoutException>(Bounded(resolving));
+            thrown.Ordinal.ShouldBe(1);
+            thrown.ShouldBeAssignableTo<TimeoutException>();
+            client.InFlight.ShouldBe(0);
+            return;
+        }
+
+        throw new ShouldAssertException("No attempt started a held call before the chain deadline, even at 10 s.");
     }
 
     [Theory]
@@ -364,7 +379,7 @@ public sealed class ForwardChainDrainTests
         Task<ForwardChainResolution> resolving = Resolver(client, registry, timeouts: timeouts).ResolveAsync(Plan(registry, Chain), Token);
         await late.ShouldHoldAsync(resolving, client);
 
-        ShardFailureException thrown = await Should.ThrowAsync<ShardFailureException>(resolving);
+        ShardFailureException thrown = await Should.ThrowAsync<ShardFailureException>(Bounded(resolving));
         (thrown.Shard, thrown.Reason).ShouldBe((East, ShardFailureReason.Timeout));
         client.InFlight.ShouldBe(0);
     }
@@ -430,10 +445,12 @@ public sealed class ForwardChainDrainTests
         client.Calls.Count.ShouldBe(2);
         gate.SetResult();
 
-        (await resolving).ShouldBeOfType<ForwardChainEmpty>();
+        (await Bounded(resolving)).ShouldBeOfType<ForwardChainEmpty>();
         client.Calls.Count.ShouldBe(4);
         client.MaxInFlight.ShouldBe(2);
     }
+
+    private static Task<T> Bounded<T>(Task<T> task) => task.WaitAsync(Bound, Token);
 
     /// <summary>Serves <paramref name="pages"/> of <paramref name="type"/> on <paramref name="shard"/>, linked by owned cursors.</summary>
     private static void ServePages(FakeShardClient client, ShardId shard, ResourceType type, params string[][] pages) =>
@@ -480,6 +497,7 @@ public sealed class ForwardChainDrainTests
     /// </summary>
     private sealed class LateCall
     {
+        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -492,6 +510,7 @@ public sealed class ForwardChainDrainTests
                     return Witness(shard, request.Type, null, otherwise);
                 }
 
+                _held.TrySetResult();
                 using (ct.Register(() => _cancelled.TrySetResult()))
                 {
                     await _release.Task;
@@ -511,11 +530,31 @@ public sealed class ForwardChainDrainTests
         /// </summary>
         public async Task ShouldHoldAsync(Task resolving, FakeShardClient client)
         {
+            if (!await TryHoldAsync(resolving, client))
+            {
+                throw new ShouldAssertException("The resolver finished before any held call started.");
+            }
+        }
+
+        /// <summary>
+        /// As <see cref="ShouldHoldAsync"/>, but returns <see langword="false"/> when <paramref name="resolving"/> finished
+        /// before any held call started, which proves nothing about waiting for one. Every wait is bounded.
+        /// </summary>
+        public async Task<bool> TryHoldAsync(Task resolving, FakeShardClient client)
+        {
             try
             {
-                await _cancelled.Task.WaitAsync(Token);
+                Task first = await Task.WhenAny(_cancelled.Task, resolving).WaitAsync(Bound, Token);
+                if (first != _cancelled.Task)
+                {
+                    // A held call never returns before release, so a finished resolver that had started one did not wait.
+                    _held.Task.IsCompleted.ShouldBeFalse("The resolver finished while a held call was still running.");
+                    return false;
+                }
+
                 (await Task.WhenAny(resolving, Task.Delay(100, Token))).ShouldNotBe(resolving);
                 client.InFlight.ShouldBeGreaterThan(0);
+                return true;
             }
             finally
             {

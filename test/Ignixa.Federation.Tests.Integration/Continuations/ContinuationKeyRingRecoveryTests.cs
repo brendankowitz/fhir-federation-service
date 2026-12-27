@@ -69,9 +69,11 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         File.Delete(ring.MarkerPath);
 
-        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status != HealthStatus.Healthy);
+        // A cycle that was reading the marker as it was deleted can first report a read error; wait for the report that
+        // names the missing marker.
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
         health.Status.ShouldBe(HealthStatus.Degraded);
-        health.Description.ShouldNotBeNull().ShouldContain(ContinuationKeyRingRepository.MarkerFileName);
         (await replica.GetAsync(PagedQuery)).StatusCode.ShouldBe(HttpStatusCode.OK);
         ring.KeyFiles.Length.ShouldBe(1);
     }

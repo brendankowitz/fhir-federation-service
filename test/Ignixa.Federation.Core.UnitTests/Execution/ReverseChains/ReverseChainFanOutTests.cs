@@ -43,7 +43,9 @@ public sealed class ReverseChainFanOutTests
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2), token);
+                // Answer only once the deadline has cancelled the call, so the success is late however slowly the
+                // deadline's timer runs; the bound only stops a broken deadline from hanging the run.
+                await Task.Delay(TimeSpan.FromSeconds(30), token);
             }
             catch (OperationCanceledException) when (!honorsCancellation)
             {

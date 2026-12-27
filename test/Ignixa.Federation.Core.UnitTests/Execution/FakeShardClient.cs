@@ -125,7 +125,10 @@ internal sealed class FakeShardClient : IShardClient
         OnSearch(Fixture.Shard(ordinal), (request, _) => Task.FromResult(Slice(request, backend, ids, 0, overReturn)));
     }
 
-    /// <summary>Completes when at least <paramref name="count"/> calls have started.</summary>
+    /// <summary>
+    /// Completes when at least <paramref name="count"/> calls have started; fails after 30 seconds, so a call that never
+    /// starts fails its test instead of hanging the run.
+    /// </summary>
     public Task WhenStarted(int count)
     {
         lock (_lock)
@@ -137,7 +140,7 @@ internal sealed class FakeShardClient : IShardClient
 
             var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _startWaiters.Add((count, reached));
-            return reached.Task;
+            return reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
         }
     }
 
