@@ -264,12 +264,25 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   completion and monotonic, physical and late-Applied resolution alike; `FindRecoveryAsync` is for recovery only,
   never for ordinary authorization. The register also requires, before `Excluded`, that the closure still holds and
   that SQL fencing, evidence-writer revocation, egress exclusion and backend drain are authenticated, and before
-  `GenerationAdvanced` a verified completed restore, replacement or re-pointing with no authority for any of them
-  outstanding (whether a recovery with none may advance is an open owner question; until then it may not); SQL opens
+  `GenerationAdvanced`, in v1, authenticated completion of an authorized restore, replacement or route re-point after
+  verified exclusion, with no authority for any of them outstanding; a witness mismatch alone never permits
+  advancement, marker repair or reopening, and the shard keeps its closure, reservations and barriers; SQL opens
   only after the confirmed `Reopened`. A `Closed` step names the recovery it supersedes, or none when no recovery is
   open. Backend-dependent completion and resolution are now admissible by contract but stay
   unreachable until a provider meets the new **Lineage exclusion** obligations, and writes stay disabled. See
   [Lineage exclusion](docs/vnext/write-placement.md#lineage-exclusion).
+
+- **Core placement: catalog obligations for pending membership, doom, the counter after a restore and the commit
+  refusal (vNext [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML only).**
+  Every read, standalone or enlisted, checks pending membership for every dependency it consumes, immutable
+  assignments outside K included. A unit registers its effective change after its locked read decides to mutate and
+  before the mutation; a decided loss registers nothing, any failure from registration onward dooms the unit, and a
+  compare-and-set known only at execution records only after a confirmed win. After a restore only the recovery
+  identity, under closed F and exclusive C, sets the catalog counter to the fully accounted H, never decrements it,
+  and keeps recovery closed when the counter is above H or H is below a verified watermark; the next mutation gets
+  H+1. The catalog commit refusal stays until every enabled transition can bind, protect, seal, reopen and verify its
+  replay facts, recovery from zero surviving SQL included. See
+  [Placement catalog contract](docs/vnext/write-placement.md#placement-catalog-contract-proposed).
 
 - **Core placement: the admission binding freezes the request's top-level interaction (vNext
   [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139)).** `AdmissionBinding` takes a required

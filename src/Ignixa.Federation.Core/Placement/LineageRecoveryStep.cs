@@ -34,10 +34,11 @@ public enum LineageRecoveryStep
 
     /// <summary>
     /// The generation advance by one; its evidence is the advance request's sealed evidence. Only the register's
-    /// durable record of this step is the advance, a compare-and-set on the previous generation, and the register
-    /// records it only for the same unsuperseded recovery at <see cref="Excluded"/>, with its restore, replacement or
-    /// re-pointing verified completed and no authority for any restore, replacement or re-pointing that could land
-    /// later. Whether a recovery that makes none may advance is open for the owner; until then the register refuses it.
+    /// durable record of this step is the advance, a compare-and-set on the previous generation. In v1 the register
+    /// records it only on authenticated completion of an authorized restore, replacement or route re-point after
+    /// verified exclusion: the same unsuperseded recovery at <see cref="Excluded"/>, and no authority for any restore,
+    /// replacement or route re-point that could land later. A witness mismatch alone never permits advancement, marker
+    /// repair or reopening; absent that proof the shard keeps its closure, reservations and outstanding barriers.
     /// </summary>
     GenerationAdvanced = 3,
 

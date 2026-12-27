@@ -38,9 +38,15 @@ namespace Ignixa.Federation.Core.Placement;
 /// back or fails, the caller publishes a <c>409</c> or <c>410</c> from it only if that conflict was decided from
 /// sealed committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
 /// <c>503</c>. A standalone read sees committed rows only but must still apply the pending-seal barrier; it never
-/// publishes status from an unsealed row. A unit from another catalog, provider or database, or one
+/// publishes status from an unsealed row. Every read, standalone or enlisted, checks pending membership for every
+/// dependency it consumes, including immutable assignments outside the unit's lock set; unresolved membership requires
+/// settlement before publication or dependent mutation. A unit from another catalog, provider or database, or one
 /// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
-/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
+/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit. A mutation
+/// registers its effective change after its locked read has decided to mutate and before it is attempted; a decided
+/// loss registers nothing. Any failure from registration onward dooms the unit, cancellation included, and a
+/// compare-and-set whose outcome is known only at execution records its change only after a confirmed win, inside
+/// the same doom scope.
 /// </para>
 /// <para>
 /// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and

@@ -112,10 +112,11 @@ public interface IBackendLineageAuthority
     /// unconfirmed COMMIT is not enough. Before <see cref="LineageRecoveryStep.Excluded"/> it requires that the closure
     /// still holds; that SQL fencing, evidence-writer revocation, egress exclusion on every instance and backend drain
     /// (queued and deferred effects included) are authenticated; and that superseded restores have completed or been
-    /// stopped. Before <see cref="LineageRecoveryStep.GenerationAdvanced"/> it requires the same unsuperseded recovery at
-    /// <see cref="LineageRecoveryStep.Excluded"/>, its restore, replacement or re-pointing verified completed, and no
-    /// authority for any restore, replacement or re-pointing that could land later. Whether a recovery that makes none
-    /// may advance is open for the owner; until it is decided the register refuses that advance. SQL opens only after
+    /// stopped. Before <see cref="LineageRecoveryStep.GenerationAdvanced"/> it requires, in v1, authenticated completion
+    /// of an authorized restore, replacement or route re-point after verified exclusion: the same unsuperseded recovery
+    /// at <see cref="LineageRecoveryStep.Excluded"/>, and no authority for any restore, replacement or route re-point that
+    /// could land later. A witness mismatch alone never permits advancement, marker repair or reopening; absent that
+    /// proof the shard keeps its closure, reservations and outstanding barriers. SQL opens only after
     /// the confirmed <see cref="LineageRecoveryStep.Reopened"/>, the witness, sealed evidence, the census and
     /// reconciliation approval (issue #139).
     /// </para>
@@ -158,8 +159,9 @@ public interface IBackendLineageAuthority
     /// names none while one is open), its step's sealed evidence does not verify, it advances from a generation that is
     /// no longer current, or its witness's marker or observed lineage does not match exactly. Also refused: a
     /// <see cref="LineageRecoveryStep.Closed"/> step without authenticated evidence of a committed closure under
-    /// exclusive F, and a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step without a verified completed restore,
-    /// replacement or re-pointing, or with authority for any of them still outstanding.
+    /// exclusive F, and a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step without authenticated completion of
+    /// an authorized restore, replacement or route re-point, including one after a witness mismatch alone, or with
+    /// authority for any of them still outstanding.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<LineageRecovery> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);
