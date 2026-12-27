@@ -932,4 +932,4 @@ tests:
               job: ignixa-federation
               instance: r1
             exp_annotations:
-              summary: "Replica r1 will refuse every caller in about 18 minutes: its signing keys are over 40 minutes old."
+              summary: "Replica r1 last refreshed its caller signing keys over 40 minutes ago; it refuses every caller once they are 1 hour old."

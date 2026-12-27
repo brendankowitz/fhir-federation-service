@@ -113,7 +113,7 @@ With no `Federation` settings, both health endpoints return 200. The host maps t
 
 ## Telemetry
 
-* `Ignixa.Federation.Core.Diagnostics.FederationTelemetry` owns the `ActivitySource` and the `Meter`.
+* `Ignixa.Federation.Core.Diagnostics.FederationTelemetry` owns the `ActivitySource` and the `Meter`. A metric that belongs to one host (the caller-signing refresh metrics) uses a meter of the same name and version from the host's `IMeterFactory` instead, so tests can tell hosts apart; `AddMeter("Ignixa.Federation")` captures both.
 * `Ignixa.Federation.Shards.Diagnostics.ShardActivity.StartBackendCall(alias, stage)` starts the span for one backend call.
 
 ## Docker

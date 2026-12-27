@@ -141,7 +141,7 @@ groups:
         labels:
           severity: page
         annotations:
-          summary: "Replica {{ $labels.instance }} will refuse every caller in about 18 minutes: its signing keys are over 40 minutes old."
+          summary: "Replica {{ $labels.instance }} last refreshed its caller signing keys over 40 minutes ago; it refuses every caller once they are 1 hour old."
 
       # STARTING: a principal is throttled only past 1,200 a minute (burst 100) or 4 concurrent, which a normal pager
       # never reaches; a sustained second of refusals each second deserves a look.

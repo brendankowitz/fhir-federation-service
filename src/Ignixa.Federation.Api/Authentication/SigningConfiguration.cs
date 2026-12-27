@@ -92,7 +92,7 @@ internal sealed partial class SigningConfiguration(
         };
 
         // The host's IMeterFactory owns this meter and releases it with the host; disposing it here does nothing.
-        using Meter meter = meters.Create(FederationTelemetry.Name);
+        using Meter meter = meters.Create(new MeterOptions(FederationTelemetry.Name) { Version = FederationTelemetry.Meter.Version });
         _failures = meter.CreateCounter<long>(RefreshFailuresName, "{refresh}", "Failed caller signing-key refreshes.");
         meter.CreateObservableGauge(
             LastSuccessName, ObserveLastSuccess, "s", "Wall-clock time of the last successful caller signing-key refresh, in Unix seconds.");

@@ -97,12 +97,16 @@ public sealed class CallerKeyRotationDrill
         using var metrics = new RefreshMetrics(replica);
         double lastSuccess = metrics.LastSuccess().ShouldNotBeNull();
         double failuresBefore = metrics.Failures();
+        int failedAtTheIssuer = 0;
         string token = replica.Token();
         TimeSpan stale;
         using (log.Phase(DrillPhase.Detect, "discovery fails; the last fetched keys serve for an hour, then caller-signing is unhealthy and /health/ready is 503"))
         {
-            int attemptsBefore = DiscoveryAttempts(issuer);
-            issuer.BeforeResponse = (_, _, _) => throw new HttpRequestException("discovery is down");
+            issuer.BeforeResponse = (_, _, _) =>
+            {
+                Interlocked.Increment(ref failedAtTheIssuer);
+                throw new HttpRequestException("discovery is down");
+            };
             time.Advance(TimeSpan.FromMinutes(5));
 
             // Inside the hour a discovery outage changes nothing a caller sees.
@@ -111,16 +115,6 @@ public sealed class CallerKeyRotationDrill
             stale = TimeSpan.FromMinutes(5) + await AdvanceUntilAsync(
                 time, async () => await ReadyAsync(replica) == HttpStatusCode.ServiceUnavailable, "the replica is not ready", step: TimeSpan.FromMinutes(1), limitMinutes: 70);
             (await CheckAsync(replica, SigningConfiguration.HealthCheckName)).ShouldBe(HealthStatus.Unhealthy);
-
-            // #133: every failed attempt is counted once. Each one fails at the discovery document, which the issuer
-            // records; the clock no longer moves, so the last attempt is the last one there will be until it does. Wait
-            // until it has been counted, then require exactly one count per attempt.
-            int attempts = DiscoveryAttempts(issuer) - attemptsBefore;
-            attempts.ShouldBeGreaterThan(0);
-            await UntilAsync(() => Task.FromResult(metrics.Failures() - failuresBefore >= attempts), "every failed attempt is counted");
-            (metrics.Failures() - failuresBefore).ShouldBe(attempts);
-            (DiscoveryAttempts(issuer) - attemptsBefore).ShouldBe(attempts);
-            log.Note($"Failed refreshes while discovery was down: {attempts} attempts at the issuer, {attempts} counted.");
         }
 
         log.MeasureSimulated("discovery_down_to_not_ready", stale);
@@ -159,14 +153,19 @@ public sealed class CallerKeyRotationDrill
             (await replica.GetAsync(SearchPath, replica.Token())).StatusCode.ShouldBe(HttpStatusCode.OK);
             (await replica.GetAsync(SearchPath, oldKeyToken)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
             metrics.LastSuccess().ShouldNotBeNull().ShouldBeGreaterThan(lastSuccess);
+
+            // #133: every failed attempt is counted exactly once. The issuer counted each failure as it refused it; the
+            // worker is serial, so once its next successful refresh is published (the replica is ready again), every
+            // earlier failure has been counted too.
+            int failed = Volatile.Read(ref failedAtTheIssuer);
+            failed.ShouldBeGreaterThan(0);
+            (metrics.Failures() - failuresBefore).ShouldBe(failed);
+            log.Note($"Failed refreshes while discovery was down: {failed} refused by the issuer, {metrics.Failures() - failuresBefore} counted.");
         }
 
         log.Note("Not driven here: the 10 s fetch deadline and a hung discovery call (SigningReadinessTests covers both). "
             + "The FederationReplicaNotReady alert reads federation_health_check_status{check=\"caller-signing\"}, the status checked above.");
     }
-
-    private static int DiscoveryAttempts(SyntheticIdentityProvider issuer) =>
-        issuer.Requests.Count(uri => uri == SyntheticIdentityProvider.MetadataAddress);
 
     private static int JwksFetches(SyntheticIdentityProvider issuer) => issuer.Requests.Count(uri => uri == issuer.JwksAddress);
 
