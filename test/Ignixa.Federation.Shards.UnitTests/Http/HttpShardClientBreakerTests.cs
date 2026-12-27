@@ -696,7 +696,7 @@ public sealed class HttpShardClientBreakerTests
 
         await metrics.Observe(() =>
         {
-            ShardMetrics.RepeatBaselines();
+            ShardMetrics.RepeatBaselines(trackedAfter: 0);
             return Task.FromResult(0);
         });
 

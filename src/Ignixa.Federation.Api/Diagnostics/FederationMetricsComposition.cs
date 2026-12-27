@@ -1,5 +1,7 @@
 using Ignixa.Federation.Api.Metadata;
+using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Diagnostics;
+using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Diagnostics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
@@ -42,7 +44,8 @@ internal static class FederationMetricsComposition
     /// <summary>The <c>service.name</c> the exporter reports.</summary>
     public const string ServiceName = "ignixa-federation";
 
-    // The configured shards, whose count sizes the shard instruments' series limits.
+    // The configured shard rows, in the search composition's security capture, whose count sizes the shard instruments'
+    // series limits.
     private const string ShardsKey = "Federation:Shards";
 
     // The SDK's series limit per instrument, kept as the floor.
@@ -103,12 +106,27 @@ internal static class FederationMetricsComposition
                     .AddMeter(ExportedMeters)
                     .SetExemplarFilter(ExemplarFilterType.AlwaysOff)
                     .AddOtlpExporter();
-                AddShardViews(metrics, builder.Configuration.GetSection(ShardsKey).GetChildren().Count());
+
+                // When the provider is built, after the search composition captured its configuration.
+                ((IDeferredMeterProviderBuilder)metrics).Configure((_, deferred) => AddShardViews(deferred, CapturedShards(builder)));
             });
 
-        // Registered after the OpenTelemetry host service, so it starts once the meter provider listens.
-        builder.Services.AddHostedService(sp => new BaselineExport(timeout => sp.GetRequiredService<MeterProvider>().ForceFlush(timeout)));
+        // Registered after the OpenTelemetry host service, so it starts once the meter provider listens. Breakers tracked
+        // before this host was composed belong to another host in the process.
+        long composedAt = ShardMetrics.BreakersTracked;
+        builder.Services.AddHostedService(sp => new BaselineExport(timeout => sp.GetRequiredService<MeterProvider>().ForceFlush(timeout), composedAt));
     }
+
+    /// <summary>
+    /// The shard rows the read host's security capture holds, never read from live configuration; 0 on a host with no read
+    /// host, whose startup skips shard rows, so its limits stay at the SDK's default.
+    /// </summary>
+    private static int CapturedShards(IHostApplicationBuilder builder) =>
+        builder.Properties.TryGetValue(typeof(ConfigurationCapture), out object? value)
+            && value is ConfigurationCapture capture
+            && SearchHostSettings.IsReadHost(capture.Configuration)
+                ? capture.GetSection(ShardsKey).GetChildren().Count()
+                : 0;
 
     /// <summary>
     /// Sizes the series limit of every instrument tagged with <c>shard</c> for twice the configured shards, so a registry
@@ -197,9 +215,12 @@ internal static class FederationMetricsComposition
     // background, never awaited by startup, readiness or a request, and is best effort: a collector that is down only
     // loses this early zero, as it would any export. Requests that arrive while one runs are coalesced into one more.
     /// <param name="flush">Exports what the provider holds now, within the given milliseconds.</param>
-    internal sealed class BaselineExport(Func<int, bool> flush) : IHostedService
+    /// <param name="trackedAfter">The breakers this host owns are those tracked after it (<see cref="ShardMetrics.BreakersTracked"/>).</param>
+    internal sealed class BaselineExport(Func<int, bool> flush, long trackedAfter = long.MaxValue) : IHostedService
     {
-        private const int FlushTimeoutMilliseconds = 10_000;
+        // How long the worker, and so shutdown, waits for one flush. The export itself carries on to its own OTLP timeout;
+        // only the wait is bounded, so a collector that never answers adds at most this to shutdown.
+        private const int FlushTimeoutMilliseconds = 2_000;
 
         // One lock admits a worker, publishes its task and takes the shutdown snapshot, so shutdown always sees the
         // running worker and nothing starts after it; flushing and awaiting happen outside it.
@@ -215,7 +236,7 @@ internal static class FederationMetricsComposition
 
             // Shards baselined before the provider listened are recorded again now that it does, with the request and
             // continuation series the ratio alerts read.
-            ShardMetrics.RepeatBaselines();
+            ShardMetrics.RepeatBaselines(trackedAfter);
             FederationMetrics.RecordBaselines();
             Request();
             return Task.CompletedTask;

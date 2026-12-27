@@ -81,17 +81,36 @@ public sealed class FederationMetricsExportTests
     {
         await using Collector collector = await Collector.StartAsync();
         await using var rig = new CatalogBackendRig();
-        using SearchHost host = rig.Start(setup =>
+
+        // Every owner request (startup metadata and admission probes) is held until the zero export is captured, so no
+        // call has moved a counter off zero by then.
+        using var owners = new ManualResetEventSlim();
+        rig.Owners.Override = (_, _) =>
         {
-            setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
-            setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+            owners.Wait();
+            return null;
+        };
+        Export export;
+        try
+        {
+            using SearchHost host = rig.Start(setup =>
+            {
+                setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
+                setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
 
-            // An hour: only the startup export can arrive within the wait below.
-            setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
-        });
+                // An hour: only the startup export can arrive within the wait below.
+                setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+                setup.WaitForReadiness = false;
+            });
+            string[] held = [.. rig.Registry.Shards.Select(s => s.Alias.Value)];
+            export = await collector.WaitForAsync(e => held.All(alias => Zero(e, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.UnsentCallsName, alias, ("reason", "credential_unavailable"))));
+        }
+        finally
+        {
+            owners.Set();
+        }
+
         string[] aliases = [.. rig.Registry.Shards.Select(s => s.Alias.Value)];
-
-        Export export = await collector.WaitForAsync(e => aliases.All(alias => Zero(e, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.UnsentCallsName, alias, ("reason", "credential_unavailable"))));
 
         foreach (string alias in aliases)
         {
@@ -121,6 +140,34 @@ public sealed class FederationMetricsExportTests
                 Zero(export, FederationMetrics.ContinuationsName, ("store", store), ("outcome", outcome)).ShouldBeTrue($"{store}/{outcome}");
             }
         }
+    }
+
+    // A host repeats the zero baselines only for its own shards: breakers that an earlier host left alive in the same process
+    // (here 80) must neither appear in this host's startup export nor push its default series limit into overflow.
+    [Fact]
+    public async Task AHostRepeatsOnlyItsOwnShardsBaselines_NotThoseAnEarlierHostLeftInTheProcess()
+    {
+        ShardRegistry earlier = ManyShards(80);
+        List<ShardResilience> breakers = [.. earlier.Shards.Select(shard => new ShardResilience(shard))];
+        HashSet<string> earlierAliases = [.. earlier.Shards.Select(shard => shard.Alias.Value)];
+        await using Collector collector = await Collector.StartAsync();
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
+            setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+            setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+        });
+
+        Export export = await collector.WaitForAsync(e => e.Metrics.ContainsKey(FederationMetrics.RequestResultsName));
+
+        export.Points.ShouldNotContain(p => p.Tags.ContainsKey("otel.metric.overflow"), "no series folded into the overflow series");
+        // The breaker-state gauge observes every breaker alive in the process, which these are; the repeated zero baselines
+        // are this host's own only.
+        string[] repeated = [ShardMetrics.CallsName, ShardMetrics.UnsentCallsName, ShardMetrics.BreakerTransitionsName];
+        export.Points.ShouldNotContain(
+            p => repeated.Contains(p.Metric) && p.Tags.ContainsKey("shard") && earlierAliases.Contains(p.Tags["shard"]),
+            "an earlier host's shards in this host's repeated baselines");
+        GC.KeepAlive(breakers);
     }
 
     // Past the SDK's default of 2,000 series per instrument, a shard's series lose their tags and fold into one overflow

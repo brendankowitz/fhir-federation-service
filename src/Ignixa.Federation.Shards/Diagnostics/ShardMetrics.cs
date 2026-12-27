@@ -65,7 +65,11 @@ public static class ShardMetrics
     private static readonly Counter<long> BreakerTransitions = FederationTelemetry.Meter.CreateCounter<long>(
         BreakerTransitionsName, "{transition}", "Circuit-breaker transitions, by shard alias and target state.");
 
-    private static readonly ConditionalWeakTable<ShardResilience, object?> Breakers = new();
+    // Each live breaker with the sequence number it was tracked under, so a host can tell its own breakers from those of
+    // hosts composed before it in the same process.
+    private static readonly ConditionalWeakTable<ShardResilience, StrongBox<long>> Breakers = new();
+
+    private static long _tracked;
 
     private static readonly string[] Stages = ["metadata", "search", "read"];
 
@@ -115,14 +119,18 @@ public static class ShardMetrics
     /// </summary>
     public static event EventHandler? BaselinesAdded;
 
+    /// <summary>Gets the sequence number of the last breaker tracked; a host composed now owns only breakers after it.</summary>
+    public static long BreakersTracked => Interlocked.Read(ref _tracked);
+
     /// <summary>
-    /// Records the zero series again for the shard of every breaker still alive, for a meter listener that started after
-    /// they were first recorded. A shard whose breakers have all been collected, such as one from a host that has gone, is
-    /// left out. Adding zero changes no count.
+    /// Records the zero series again, for a meter listener that started after they were first recorded, for the shard of
+    /// every breaker still alive that was tracked after <paramref name="trackedAfter"/>: a host's own, not those of a host
+    /// composed earlier in the same process. Adding zero changes no count.
     /// </summary>
-    public static void RepeatBaselines()
+    /// <param name="trackedAfter">The <see cref="BreakersTracked"/> value when the host was composed.</param>
+    public static void RepeatBaselines(long trackedAfter)
     {
-        foreach (string shard in Breakers.Select(b => b.Key.Observe().Alias).Distinct(StringComparer.Ordinal))
+        foreach (string shard in Breakers.Where(b => b.Value.Value > trackedAfter).Select(b => b.Key.Observe().Alias).Distinct(StringComparer.Ordinal))
         {
             Record(shard);
         }
@@ -160,7 +168,7 @@ public static class ShardMetrics
     /// <summary>Includes a breaker in the state gauge for as long as it is alive, and baselines its shard's alerted series.</summary>
     internal static void Track(ShardResilience breaker)
     {
-        Breakers.AddOrUpdate(breaker, null);
+        Breakers.AddOrUpdate(breaker, new StrongBox<long>(Interlocked.Increment(ref _tracked)));
         Baseline(breaker.Observe().Alias);
     }
 
@@ -211,7 +219,7 @@ public static class ShardMetrics
     {
         // Several breakers for one alias can be alive across a registry change; the worst state is reported.
         var states = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (KeyValuePair<ShardResilience, object?> entry in Breakers)
+        foreach (KeyValuePair<ShardResilience, StrongBox<long>> entry in Breakers)
         {
             (string alias, int state) = entry.Key.Observe();
             if (!states.TryGetValue(alias, out int seen) || Severity(state) > Severity(seen))

@@ -3,6 +3,8 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Sockets;
 using Ignixa.Federation.Api.Diagnostics;
+using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Shards.UnitTests.Capabilities;
 using Ignixa.Federation.Shards.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -10,7 +12,11 @@ using Microsoft.AspNetCore.Http.Features;
 using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Tests.Integration.Reads;
 using Ignixa.Federation.Tests.Integration.Authentication;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
@@ -456,14 +462,17 @@ public sealed class FederationMetricsTests
         await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
         using var hang = new ManualResetEventSlim();
+        using var hungEntered = new ManualResetEventSlim();
         try
         {
             var hung = new FederationMetricsComposition.BaselineExport(_ =>
             {
+                hungEntered.Set();
                 hang.Wait();
                 return true;
             });
             hung.Request();
+            hungEntered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ShouldBeTrue("the flush that hangs is running");
             using var shutdown = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
             await hung.StopAsync(shutdown.Token).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
         }
@@ -512,6 +521,105 @@ public sealed class FederationMetricsTests
             await Task.Delay(5, TestContext.Current.CancellationToken);
             Volatile.Read(ref afterStop).ShouldBe(0, $"round {round}: a flush started after shutdown");
         }
+    }
+
+    // The real provider and OTLP exporter against a collector that accepts and never answers: a host whose shutdown token
+    // has already expired stops the baseline export at once, so the provider is disposed while its flush still runs. A
+    // flush may outlive StopAsync only on an expired token. Nothing throws, into the host or as an unobserved task
+    // exception, and disposal stays bounded.
+    [Fact]
+    public async Task DisposingTheProviderUnderAFlush_AfterAnExpiredShutdownToken_NeverThrows_AndIsBounded()
+    {
+        const int Runs = 3;
+        int unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) => Interlocked.Increment(ref unobserved);
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        var disposals = new List<TimeSpan>();
+        try
+        {
+            for (int run = 0; run < Runs; run++)
+            {
+                using var silent = new TcpListener(IPAddress.Loopback, 0);
+                silent.Start();
+                var held = new System.Collections.Concurrent.ConcurrentBag<TcpClient>();
+                using var accepting = new CancellationTokenSource();
+                Task acceptor = Task.Run(
+                    async () =>
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                held.Add(await silent.AcceptTcpClientAsync(accepting.Token));
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                    },
+                    TestContext.Current.CancellationToken);
+
+                // Disposed below, where the disposal is what's timed.
+#pragma warning disable CA2000
+                SearchHost host = SearchHost.Start(setup =>
+                {
+                    setup.Settings[FederationMetricsComposition.EndpointKey] = $"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}";
+                    setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+                    setup.Settings["OTEL_EXPORTER_OTLP_TIMEOUT"] = "60000";
+                    setup.ConfigureServices = services => services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.Zero);
+                });
+#pragma warning restore CA2000
+                SpinWait.SpinUntil(() => !held.IsEmpty, TimeSpan.FromSeconds(10)).ShouldBeTrue($"run {run}: the startup flush reached the collector");
+
+                var disposing = System.Diagnostics.Stopwatch.StartNew();
+                Should.NotThrow(host.Dispose);
+                disposals.Add(disposing.Elapsed);
+
+                await accepting.CancelAsync();
+                foreach (TcpClient client in held)
+                {
+                    client.Dispose();
+                }
+
+                await acceptor;
+            }
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        TestContext.Current.SendDiagnosticMessage(
+            $"Disposal under a flush (s): {string.Join(", ", disposals.Select(d => d.TotalSeconds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)))}");
+        unobserved.ShouldBe(0);
+        disposals.Max().ShouldBeLessThan(TimeSpan.FromSeconds(10), "the SDK waits about 5 s per provider, not the 60 s export timeout");
+    }
+
+    // A host with no read host never reads shard rows, export on or not: the shard series limits are sized from the search
+    // composition's capture, never from live configuration, so a configuration that refuses the shard subtree can't stop
+    // a health-only host from starting.
+    [Fact]
+    public async Task AHealthOnlyHostWithExportOn_NeverReadsShardRows()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        ((IConfigurationBuilder)builder.Configuration).Add(new RefusingShardRows($"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}"));
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddFederationMetrics();
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+
+        host.Services.GetService<MeterProvider>().ShouldNotBeNull("export is on");
+        await host.StopAsync(TestContext.Current.CancellationToken);
     }
 
     // Shutdown with a collector that never answers is bounded by the SDK's own shutdown wait, not the export timeout.
@@ -669,5 +777,22 @@ public sealed class FederationMetricsTests
         private void Add<T>(Instrument instrument, T value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
             where T : struct =>
             _all.Enqueue((instrument.Meter.Name, instrument.Name, tags.ToArray(), Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    // Export on, a shard row present, and any listing of the shard subtree refused.
+    private sealed class RefusingShardRows : ConfigurationProvider, IConfigurationSource
+    {
+        public RefusingShardRows(string endpoint)
+        {
+            Data[FederationMetricsComposition.EndpointKey] = endpoint;
+            Data["Federation:Shards:0:Alias"] = "k7q2";
+        }
+
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => this;
+
+        public override IEnumerable<string> GetChildKeys(IEnumerable<string> earlierKeys, string? parentPath) =>
+            parentPath?.StartsWith("Federation:Shards", StringComparison.OrdinalIgnoreCase) == true
+                ? throw new InvalidOperationException("The shard rows can't be listed.")
+                : base.GetChildKeys(earlierKeys, parentPath);
     }
 }

@@ -555,6 +555,24 @@ tests:
             exp_annotations:
               summary: "More than 5% of searches and reads are failing with 5xx."
 
+  # 14b. A deployment that dies before its first readiness publication (only its startup request-result zeros were
+  # exported) is still expected, and pages even while another deployment is healthy.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1"}'
+        values: '2+0x15'
+      - series: 'federation_requests_results_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1",route="search",result="ok"}'
+        values: '0 0'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-b/ignixa-federation
+            exp_annotations:
+              summary: "No federation replica of team-b/ignixa-federation is ready."
+
   # 15. First bursts in the ratio alerts: the request, shard-call and continuation series start at zero, so a burst of
   # failures in the first export after startup, and no more traffic, is counted by rate() and increase().
   - interval: 1m
