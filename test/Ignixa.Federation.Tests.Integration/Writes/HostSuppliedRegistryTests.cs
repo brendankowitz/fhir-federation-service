@@ -92,6 +92,45 @@ public sealed class HostSuppliedRegistryTests
         resolved.ShouldBe(2, "a registry known not to be registered is never resolved");
     }
 
+    // A container that cannot say whether a registry is registered gets the configured rows checked before anything is resolved;
+    // the failure says why a host that may register no registry was checked at all.
+    [Fact]
+    public void WhenTheContainerCannotSayWhatIsRegistered_AnInvalidRowIsRefusedSayingWhy_WithoutResolvingAnything()
+    {
+        var setup = new SearchHostSetup();
+        setup.Settings["Federation:Shards:0:Profile"] = " ";
+        IConfigurationRoot configuration = new ConfigurationBuilder().AddInMemoryCollection(setup.Settings).Build();
+        BuilderCaptures captures = BuilderCaptures.None with
+        {
+            Host = SearchHostSettings.Read(configuration),
+            ReadTransport = () => throw new InvalidOperationException("the factory must not run"),
+            ReadTransportRegistered = null,
+        };
+
+        FederationPolicy.Capture(configuration, captures).Failures.ShouldBe(
+        [
+            "Federation:Shards:0:Profile: must name a supplied backend profile (checked at startup because the service container "
+                + "cannot report whether a read transport is registered).",
+        ]);
+    }
+
+    [Fact]
+    public void WhenTheContainerCannotSayWhatIsRegistered_AColdHostWithValidRowsAndNoRegistry_IsAccepted()
+    {
+        var setup = new SearchHostSetup();
+        IConfigurationRoot configuration = new ConfigurationBuilder().AddInMemoryCollection(setup.Settings).Build();
+        int resolved = 0;
+        BuilderCaptures captures = BuilderCaptures.None with
+        {
+            Host = SearchHostSettings.Read(configuration),
+            ReadTransport = () => { resolved++; return null; },
+            ReadTransportRegistered = null,
+        };
+
+        FederationPolicy.Capture(configuration, captures).Failures.ShouldBeEmpty();
+        resolved.ShouldBe(1, "the provider is asked, and has none");
+    }
+
     // A cold host configures no shards. Not knowing whether a registry is registered must not make the empty list an error:
     // the provider is asked, and only a registry it returns is compared.
     [Fact]

@@ -108,7 +108,11 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   `ShardRegistry` is registered (no `IServiceProviderIsService`): the configured shard rows get the checks that need no
   profile, then the container is asked and only a registry it returns is compared. A cold host with no shards starts as
   before; one with shard rows that fail those checks now fails startup even if it registers no registry, because the
-  container cannot say so without running a factory.
+  container cannot say so without running a factory. The message names the row and setting and says why, for example
+  `Federation:Shards:0:Profile: must name a supplied backend profile (checked at startup because the service container
+  cannot report whether a read transport is registered).` This applies only to a container without
+  `IServiceProviderIsService`; every v1 shape still starts on the stock host and any container that implements it. Fix:
+  correct the named setting, or use such a container.
 - **A custom read transport with an invalid shard** (#95). With a host-supplied `ShardRegistry` registered, a shard that
   fails a check needing no backend profile (an over-long id, a malformed base URL or alias, an unsupported credential
   type) used to reach the registry's factory, which could fail first with its own error, or be reported as

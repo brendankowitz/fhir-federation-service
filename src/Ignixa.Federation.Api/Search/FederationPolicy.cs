@@ -304,7 +304,8 @@ internal sealed partial class FederationPolicy
                 : ShardRegistry.CheckWithoutProfiles(options.Shards, writes.Enabled);
             if (shardFailures.Count > 0)
             {
-                changed.AddRange(ConfiguredPaths(shardFailures, settings));
+                string[] rowFailures = ConfiguredPaths(shardFailures, settings);
+                changed.AddRange(built.ReadTransportRegistered is null ? rowFailures.Select(CheckedWithoutRegistrations) : rowFailures);
             }
             else if (built.ReadTransport() is { } readTransport && !WriteSettings.DescribesReadTransport(options.Shards, readTransport))
             {
@@ -318,6 +319,10 @@ internal sealed partial class FederationPolicy
         string[] failures = [.. writeFailures, .. ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings), .. changed];
         return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
     }
+
+    // A host on such a container may register no read transport, so its rows' failures say why they were checked at all.
+    private static string CheckedWithoutRegistrations(string failure) =>
+        $"{failure.TrimEnd('.')} (checked at startup because the service container cannot report whether a read transport is registered).";
 
     private const string BackendCallPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Timeouts)}:{nameof(TimeoutOptions.BackendCall)}";
     private const string MaxResponseBytesPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Limits)}:{nameof(LimitOptions.MaxResponseBytes)}";
