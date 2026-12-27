@@ -216,8 +216,8 @@ public interface IPlacementCatalog
     /// key's kind, partition or resource, without checking its pair: a sentinel row alone never identifies its target.
     /// A pair is identified only through the admission binding's frozen sentinel map
     /// (<see cref="AdmissionBinding.Sentinels"/>), and for a resource key the sentinel's key must also equal the
-    /// target's. Its caller checks it there: the paired-sentinel check before send compares the row this method
-    /// returns for <c>sentinel.For(target)</c> with the target's.
+    /// target's. Its callers check it there: the paired-sentinel check before send compares the row this method
+    /// returns for <c>sentinel.For(target)</c> with the target's, and reconciliation checks every pair afterwards.
     /// </returns>
     /// <exception cref="PlacementUnavailableException">
     /// Provider failure, an activation or database mismatch, or inconsistent persisted data (see the Failures remarks),
@@ -382,8 +382,10 @@ public interface IPlacementCatalog
     /// <c>sentinel.For(target)</c>, takes its ordinary outcome even when that owner's own sentinel is missing. This
     /// cannot cause a wrong create: a target held in any state is refused as <see cref="PlacementRejectReason.Occupied"/>,
     /// <see cref="PlacementRejectReason.Retired"/>, <see cref="PlacementRejectReason.ShardMismatch"/> or unavailable, and
-    /// nothing is inserted. That admission's own pair is checked by its paired-sentinel check before send, through its
-    /// binding's frozen sentinel map, not by <see cref="FindIdentityAsync"/>, which never checks a sentinel's pair.
+    /// nothing is inserted. That admission's own pair is checked through its binding's frozen sentinel map, by its
+    /// paired-sentinel check before send and, because that check never runs again once the admission is dispatched, by
+    /// reconciliation (see the Create pair reconciliation obligation in the write-placement design); never by
+    /// <see cref="FindIdentityAsync"/>, which never checks a sentinel's pair.
     /// </para>
     /// <para>
     /// <b>Unchanged refusals.</b> The sentinel is on the target's shard by construction, so the pair adds no shard case.
