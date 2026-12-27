@@ -93,18 +93,20 @@ public static class PlacementSchema
     /// </summary>
     /// <remarks>
     /// The shape check compares the objects in each registered schema with the manifest: columns (type, collation,
-    /// identity, computed definition, nullability and order), keys, indexes, check, default and foreign key constraints
-    /// (definition, enabled and trusted state), modules and triggers, user-defined types and table types. Any object
-    /// added, removed or changed outside the migration scripts is refused as
-    /// <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>. It does not compare permissions, statistics, storage
-    /// options, sequence properties, alias-type definitions, indexes on table types, or anything outside the registered
-    /// schemas.
+    /// identity, computed definition, nullability and order), keys and indexes (with <c>IGNORE_DUP_KEY</c> and the
+    /// row and page lock options), check, default and foreign key constraints (definition, enabled and trusted state),
+    /// modules and triggers, user-defined types and table types. It refuses any difference in the compared properties
+    /// as <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>. It does not compare, among others, permissions,
+    /// statistics, storage options, sequence properties, alias-type definitions, indexes on table types,
+    /// <c>NOT FOR REPLICATION</c>, XML schema collections, row-level security predicates defined in another schema, or
+    /// anything else outside the registered schemas; docs/vnext/placement-sql.md, "What verification proves", lists
+    /// them all.
     /// </remarks>
     /// <param name="connectionString">
     /// The runtime identity's connection string, naming the placement database with <c>Initial Catalog</c> or
     /// <c>Database</c>. It needs <c>SELECT</c> on <c>[control].[SchemaMigration]</c> and <c>VIEW DEFINITION</c> on each
-    /// registered schema that has applied scripts. The connection never joins an ambient <c>System.Transactions</c>
-    /// transaction (<c>Enlist=false</c>, whatever the string says).
+    /// registered schema (<c>control</c>, <c>unit</c>, <c>ledger</c> and <c>placement</c>). The connection never joins
+    /// an ambient <c>System.Transactions</c> transaction (<c>Enlist=false</c>, whatever the string says).
     /// </param>
     /// <param name="cancellationToken">Cancels the checks.</param>
     /// <exception cref="ArgumentException">

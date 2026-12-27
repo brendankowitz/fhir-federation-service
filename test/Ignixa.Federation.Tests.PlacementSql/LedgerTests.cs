@@ -302,6 +302,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
             """);
@@ -333,6 +334,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
 
         await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, "CREATE TABLE [ledger].[Extra] ([Id] int NOT NULL);"));
+        await Should.ThrowAsync<SqlException>(
+            () => TestDatabase.ExecuteAsync(connection, "CREATE TABLE [placement].[Extra] ([Id] int NOT NULL);"));
     }
 
     [Fact]

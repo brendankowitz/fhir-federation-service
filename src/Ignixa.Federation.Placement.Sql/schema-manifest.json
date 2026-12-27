@@ -3,7 +3,7 @@
     {
       "name": "control",
       "lastScript": "control/0002_schema_migration",
-      "lastScriptSha256": "fcd6517bc32fa9ab1bfbe89d87fc2b24920e79546e5014e537ab4c0624c511a5",
+      "scriptsSha256": "ad180fd41a590f2e980bc1e1a5c68faedec2518be1e7ef4c5a85cca0d7232485",
       "objects": [
         {
           "name": "CK_SchemaMigration_Version",
@@ -39,7 +39,7 @@
     {
       "name": "unit",
       "lastScript": "unit/0002_activation",
-      "lastScriptSha256": "64ab2cc9edfdf594a02e835ae12919ffa7d5df02e5ceda9276b3e71f560c7046",
+      "scriptsSha256": "deca5fe64c6b11693ad760643172f60f0bd4f2319eb2f508210bd5099529abf6",
       "objects": [
         {
           "name": "Activation",
@@ -107,7 +107,7 @@
     {
       "name": "ledger",
       "lastScript": "ledger/0002_intent",
-      "lastScriptSha256": "7706977d75f06136f755aa15c72efcec0fd99f2ea51bf9ef44034552cfbc8c70",
+      "scriptsSha256": "98abb196df477e54d36563e27292bdc74a2723a2ace660dfff40a060b58af44a",
       "objects": [
         {
           "name": "CK_Intent_Facts",
@@ -204,8 +204,8 @@
     },
     {
       "name": "placement",
-      "lastScript": null,
-      "lastScriptSha256": null,
+      "lastScript": "placement/0001_placement_schema",
+      "scriptsSha256": "ab7defb7aa571a0789620234d53d2f3ffd1ee20aa2d0fddb8781cf4262ee0d87",
       "objects": []
     }
   ]

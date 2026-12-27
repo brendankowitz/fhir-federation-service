@@ -62,14 +62,14 @@ internal sealed partial class MigrationCatalog
 
     /// <param name="sets">The sets in application order; the first is <see cref="ControlSet"/>, and names are distinct.</param>
     /// <param name="manifest">
-    /// The shape a clean install of <paramref name="sets"/> produces, which verification then requires; null skips the
-    /// shape check, as the test-only catalogs do.
+    /// The shape a clean install of <paramref name="sets"/> produces, which verification then requires. Required so
+    /// that skipping the shape check is a visible choice: only test catalogs, whose sets have no manifest, pass null.
     /// </param>
     /// <exception cref="MigrationCatalogException">
     /// The first set is not <see cref="ControlSet"/>, a name repeats, or <paramref name="manifest"/> does not name
-    /// exactly these sets, each tied to its current last script.
+    /// exactly these sets, each tied to its current scripts.
     /// </exception>
-    public MigrationCatalog(IReadOnlyList<MigrationSet> sets, SchemaManifest? manifest = null)
+    public MigrationCatalog(IReadOnlyList<MigrationSet> sets, SchemaManifest? manifest)
     {
         if (sets.Count == 0 || sets[0].Name != ControlSet)
         {

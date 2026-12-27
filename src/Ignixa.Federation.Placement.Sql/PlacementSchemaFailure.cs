@@ -58,10 +58,12 @@ public enum PlacementSchemaFailure
     SystemDatabase,
 
     /// <summary>
-    /// The fully applied schemas differ from the clean-install manifest this binary embeds: an object in a registered
-    /// schema was added, dropped or changed outside the runner. That covers objects by name and type, and table
-    /// columns, keys, indexes, check, default and foreign key constraints, and module definitions. Only verification
-    /// checks this; the message names the first differences, expected against found.
+    /// The fully applied schemas differ from the clean-install manifest this binary embeds in a compared property: an
+    /// object in a registered schema was added or dropped, or a compared property of one changed, outside the runner.
+    /// The compared properties are objects by name and type; columns; keys and indexes, with their behavioural options;
+    /// check, default and foreign key constraints; and module definitions. Some properties are not compared; see
+    /// docs/vnext/placement-sql.md, "What verification proves". Only verification checks this; the message names the
+    /// first differences, expected against found.
     /// </summary>
     SchemaShapeMismatch,
 }

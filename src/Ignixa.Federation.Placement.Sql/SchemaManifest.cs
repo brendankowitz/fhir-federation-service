@@ -8,8 +8,8 @@ namespace Ignixa.Federation.Placement.Sql;
 
 /// <summary>
 /// The schema a clean install produces: for each registered set, in application order, its objects and their parts,
-/// tied to the set's last script. <see cref="PlacementSchema.VerifyAsync(string, CancellationToken)"/> compares a
-/// database with it and refuses any difference.
+/// tied to the set's scripts. <see cref="PlacementSchema.VerifyAsync(string, CancellationToken)"/> compares a
+/// database with it and refuses any difference in the compared properties (<see cref="SchemaShapeReader"/>).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -97,8 +97,8 @@ internal sealed class SchemaManifest
     }
 
     /// <summary>
-    /// Refuses this manifest unless it names exactly <paramref name="sets"/>, in order, each tied to its current last
-    /// script.
+    /// Refuses this manifest unless it names exactly <paramref name="sets"/>, in order, each tied to its current
+    /// scripts.
     /// </summary>
     /// <param name="sets">The catalog's sets, in application order.</param>
     /// <exception cref="MigrationCatalogException">The manifest is stale or names other sets.</exception>
@@ -119,7 +119,7 @@ internal sealed class SchemaManifest
             var now = set.Scripts.Count == 0 ? "no script" : $"'{set.Scripts[^1].Id}'";
             throw new MigrationCatalogException(
                 $"The embedded {ResourceName} was generated with set '{set.Name}' ending at {was}, but the set now " +
-                $"ends at {now}, or that script changed. Regenerate it: {RegenerateCommand}");
+                $"ends at {now}, or one of its scripts changed. Regenerate it: {RegenerateCommand}");
         }
     }
 
@@ -144,7 +144,7 @@ internal sealed class SchemaManifest
                 writer.WriteStartObject();
                 writer.WriteString("name", set.Name);
                 writer.WriteString("lastScript", set.LastScript);
-                writer.WriteString("lastScriptSha256", set.LastScriptSha256);
+                writer.WriteString("scriptsSha256", set.ScriptsSha256);
                 writer.WriteStartArray("objects");
                 foreach (var shape in set.Shape.Objects)
                 {
@@ -182,7 +182,7 @@ internal sealed class SchemaManifest
                 Property(element, "parts", JsonValueKind.Object).EnumerateObject().Select(part =>
                     KeyValuePair.Create(part.Name, Text(part.Value, $"part '{part.Name}'")))));
         return new SchemaManifestSet(
-            NullableString(set, "lastScript"), NullableString(set, "lastScriptSha256"), new SchemaShape(name, objects));
+            NullableString(set, "lastScript"), NullableString(set, "scriptsSha256"), new SchemaShape(name, objects));
     }
 
     private static JsonElement Property(JsonElement element, string name, JsonValueKind kind)

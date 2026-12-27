@@ -24,7 +24,7 @@ public sealed class MigrationCatalogLoadTests
         catalog.Sets[0].Scripts.Select(script => script.Id).ShouldBe(["control/0001_control_schema", "control/0002_schema_migration"]);
         catalog.Sets[1].Scripts.Select(script => script.Id).ShouldBe(["unit/0001_unit_schema", "unit/0002_activation"]);
         catalog.Sets[2].Scripts.Select(script => script.Id).ShouldBe(["ledger/0001_ledger_schema", "ledger/0002_intent"]);
-        catalog.Sets[3].Scripts.ShouldBeEmpty();
+        catalog.Sets[3].Scripts.Select(script => script.Id).ShouldBe(["placement/0001_placement_schema"]);
     }
 
     [Fact]
@@ -182,9 +182,9 @@ public sealed class MigrationCatalogLoadTests
     {
         IReadOnlyList<MigrationSet> sets = MigrationCatalog.Load(Fixtures, "Fixtures/valid", ["control", "demo"]);
 
-        Should.Throw<MigrationCatalogException>(() => new MigrationCatalog([sets[1], sets[0]]));
-        Should.Throw<MigrationCatalogException>(() => new MigrationCatalog([]));
-        new MigrationCatalog(sets).Sets.Count.ShouldBe(2);
+        Should.Throw<MigrationCatalogException>(() => new MigrationCatalog([sets[1], sets[0]], manifest: null));
+        Should.Throw<MigrationCatalogException>(() => new MigrationCatalog([], manifest: null));
+        new MigrationCatalog(sets, manifest: null).Sets.Count.ShouldBe(2);
     }
 
     [Fact]
@@ -192,7 +192,7 @@ public sealed class MigrationCatalogLoadTests
     {
         IReadOnlyList<MigrationSet> sets = MigrationCatalog.Load(Fixtures, "Fixtures/valid", ["control", "demo"]);
 
-        Should.Throw<MigrationCatalogException>(() => new MigrationCatalog([sets[0], sets[1], sets[1]]))
+        Should.Throw<MigrationCatalogException>(() => new MigrationCatalog([sets[0], sets[1], sets[1]], manifest: null))
             .Message.ShouldContain("demo");
     }
 }

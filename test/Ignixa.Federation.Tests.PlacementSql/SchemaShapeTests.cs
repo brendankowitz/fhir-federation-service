@@ -7,12 +7,20 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 
 /// <summary>
 /// Verification compares the live schemas with the clean-install manifest the binary embeds (issue #97): a clean
-/// install verifies, and every change made outside the runner to a column, key, index, constraint or object in a
-/// registered schema is refused as <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>, also for the runtime
-/// identity.
+/// install verifies, and a change made outside the runner to a compared property (a column, key, index or index option,
+/// constraint or object in a registered schema) is refused as <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>,
+/// also for the runtime identity with only its documented grants.
 /// </summary>
 public sealed class SchemaShapeTests(SqlServerContainer sql)
 {
+    /// <summary>
+    /// When set, the freshness test writes the manifest a clean install produces to this path whenever it differs from
+    /// the embedded one, so CI can publish it as an artifact to review and commit.
+    /// </summary>
+    private const string ManifestOutputVariable = "IGNIXA_SCHEMA_MANIFEST_OUT";
+
+    private const int ShownDifferences = 20;
+
     private const string Runtime = "shape_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
 
@@ -89,9 +97,13 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         "DROP TABLE [ledger].[OperationIdentity];",
         "[ledger].[OperationIdentity] (USER_TABLE): expected, not found")]
     [InlineData(
-        "EXEC (N'CREATE SCHEMA [placement] AUTHORIZATION [dbo];'); " +
         "CREATE TABLE [placement].[Extra] ([Id] int NOT NULL);",
         "[placement].[Extra] (USER_TABLE): found, not in the manifest")]
+    [InlineData(
+        "ALTER INDEX [UQ_Intent_AdmissionId] ON [ledger].[Intent] REBUILD WITH (IGNORE_DUP_KEY = ON);",
+        "[ledger].[Intent] (USER_TABLE) index [UQ_Intent_AdmissionId]: " +
+        "expected 'UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC)', " +
+        "found 'UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC) IGNORE_DUP_KEY'")]
     public async Task AChangeOutsideTheRunner_IsASchemaShapeMismatch(string change, string difference)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
@@ -115,7 +127,7 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         IReadOnlyList<MigrationSet> sets = MigrationCatalog.Load(
             typeof(MigrationCatalog).Assembly, MigrationCatalog.ResourceRoot, MigrationCatalog.RegisteredSets);
         await using TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(new MigrationCatalog(sets), db.ConnectionString, new(), Ct);
+        await PlacementSchema.MigrateAsync(new MigrationCatalog(sets, manifest: null), db.ConnectionString, new(), Ct);
 
         // A system-named constraint gets a different generated name in every install, so no manifest could match it.
         (await db.ColumnAsync(
@@ -152,13 +164,47 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         }
 
         string embedded = ReadEmbeddedManifest();
-        SchemaManifest.Parse(Encoding.UTF8.GetBytes(embedded)).Differences(shapes).ShouldBeEmpty(
-            $"The embedded {SchemaManifest.ResourceName} differs from a clean install. Regenerate it: " +
-            SchemaManifest.RegenerateCommand);
-        embedded.ShouldBe(
-            generated,
-            $"The embedded {SchemaManifest.ResourceName} is not in canonical form, or its ties are stale. " +
-            $"Regenerate it: {SchemaManifest.RegenerateCommand}");
+        if (embedded == generated)
+        {
+            return;
+        }
+
+        // Written before the embedded manifest is parsed, so even a malformed one leaves CI a replacement to publish.
+        string? output = Environment.GetEnvironmentVariable(ManifestOutputVariable);
+        string written = string.Empty;
+        if (!string.IsNullOrEmpty(output))
+        {
+            var noBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            await File.WriteAllTextAsync(output, generated, noBom, Ct);
+            written = $" A clean install's manifest was written to {output}.";
+        }
+
+        List<string> differences =
+            [.. SchemaManifest.Parse(Encoding.UTF8.GetBytes(embedded)).Differences(shapes).Take(ShownDifferences + 1)];
+        string shown = differences.Count == 0
+            ? "No object differs, so a set's tie or the canonical form does."
+            : "First differences, expected against found:\n  " +
+              string.Join("\n  ", differences.Take(ShownDifferences)) +
+              (differences.Count > ShownDifferences ? "\n  ..." : string.Empty);
+        Assert.Fail(
+            $"The embedded {SchemaManifest.ResourceName} differs from a clean install.{written}\n{shown}\n" +
+            $"{FirstDifferingLine(embedded, generated)}\nRegenerate it: {SchemaManifest.RegenerateCommand}");
+    }
+
+    private static string FirstDifferingLine(string embedded, string generated)
+    {
+        string[] expected = embedded.Split('\n');
+        string[] found = generated.Split('\n');
+        int line = 0;
+        while (line < expected.Length && line < found.Length && expected[line] == found[line])
+        {
+            line++;
+        }
+
+        return $"First differing line {line + 1}: " +
+               $"embedded '{Line(expected, line)}', clean install '{Line(found, line)}'.";
+
+        static string Line(string[] lines, int index) => index < lines.Length ? lines[index].Trim() : "<end of file>";
     }
 
     private static string ReadEmbeddedManifest()
@@ -186,11 +232,22 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         throw new InvalidOperationException("Ignixa.Federation.slnx was not found above " + AppContext.BaseDirectory);
     }
 
-    [Fact]
-    public async Task TheRuntimeIdentity_WithOnlyItsDocumentedGrants_SeesAndRefusesAChange()
+    [Theory]
+    [InlineData(
+        "CREATE INDEX [IX_Intent_State] ON [ledger].[Intent] ([State]);",
+        "[ledger].[Intent] (USER_TABLE) index [IX_Intent_State]: expected none")]
+    [InlineData(
+        "CREATE TABLE [placement].[Extra] ([Id] int NOT NULL);",
+        "[placement].[Extra] (USER_TABLE): found, not in the manifest")]
+    public async Task TheRuntimeIdentity_WithOnlyItsDocumentedGrants_SeesAndRefusesAChange(
+        string change,
+        string difference)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync(contained: true);
         await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+
+        // The runtime grants docs/vnext/placement-sql.md documents for verification: VIEW DEFINITION scoped to each
+        // registered schema, never database-wide.
         await db.ExecuteAsync(
             $"""
             CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
@@ -198,15 +255,16 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
             GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [{Runtime}];
             """);
         string runtime = db.ConnectionStringFor(Runtime, Password);
         await PlacementSchema.VerifyAsync(runtime, Ct);
 
-        await db.ExecuteAsync("CREATE INDEX [IX_Intent_State] ON [ledger].[Intent] ([State]);");
+        await db.ExecuteAsync(change);
 
         PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
             () => PlacementSchema.VerifyAsync(runtime, Ct));
         error.Kind.ShouldBe(PlacementSchemaFailure.SchemaShapeMismatch);
-        error.Message.ShouldContain("[ledger].[Intent] (USER_TABLE) index [IX_Intent_State]");
+        error.Message.ShouldContain(difference);
     }
 }

@@ -5,9 +5,9 @@ using Shouldly;
 namespace Ignixa.Federation.Placement.Sql.UnitTests;
 
 /// <summary>
-/// The schema manifest (issue #97) is generated, canonical and tied to each set's last script: the catalog refuses a
-/// malformed, mismatched or stale manifest when it loads, before a database is touched, and the shape comparison names
-/// every missing object, extra object and differing part.
+/// The schema manifest (issue #97) is generated, canonical and tied to each set's scripts, every one of them: the
+/// catalog refuses a malformed, mismatched or stale manifest when it loads, before a database is touched, and the shape
+/// comparison names every missing object, extra object and differing part.
 /// </summary>
 public sealed class SchemaManifestTests
 {
@@ -21,6 +21,14 @@ public sealed class SchemaManifestTests
         catalog.Manifest.ShouldNotBeNull();
         catalog.Manifest.Sets.Select(set => set.Name).ShouldBe(MigrationCatalog.RegisteredSets);
         catalog.Manifest.Sets.Zip(catalog.Sets).ShouldAllBe(pair => pair.First.IsTiedTo(pair.Second));
+    }
+
+    [Fact]
+    public void Default_GivesEveryRegisteredSetAScript_SoVerificationNeedsViewDefinitionOnEverySchema()
+    {
+        // Each set's first script creates its schema. A set without one would leave its schema unread by verification
+        // whenever it is missing, and unguarded by the grants the docs require.
+        MigrationCatalog.Default.Sets.ShouldAllBe(set => set.Scripts.Count > 0);
     }
 
     [Fact]
@@ -47,7 +55,7 @@ public sealed class SchemaManifestTests
         SchemaManifest manifest = SchemaManifest.Create(sets, [.. sets.Select(set => Shape(set.Name))]);
 
         new MigrationCatalog(sets, manifest).Manifest.ShouldBeSameAs(manifest);
-        new MigrationCatalog(sets).Manifest.ShouldBeNull();
+        new MigrationCatalog(sets, manifest: null).Manifest.ShouldBeNull();
     }
 
     [Theory]
@@ -55,7 +63,7 @@ public sealed class SchemaManifestTests
     [InlineData(
         "demo/0002_two",
         true,
-        "ending at 'demo/0002_two', but the set now ends at 'demo/0002_two', or that script changed")]
+        "ending at 'demo/0002_two', but the set now ends at 'demo/0002_two', or one of its scripts changed")]
     [InlineData(null, false, "ending at no script")]
     public void Catalog_RefusesAStaleManifest(string? lastScript, bool otherChecksum, string expected)
     {
@@ -72,6 +80,21 @@ public sealed class SchemaManifestTests
         error.Message.ShouldContain(expected);
         error.Message.ShouldContain("now ends at 'demo/0002_two'");
         error.Message.ShouldContain(SchemaManifest.RegenerateCommand);
+    }
+
+    [Fact]
+    public void Catalog_RefusesAManifest_WhenAnEarlierScriptChanged()
+    {
+        IReadOnlyList<MigrationSet> sets = ValidSets();
+        SchemaManifest manifest = SchemaManifest.Create(sets, [.. sets.Select(set => Shape(set.Name))]);
+        MigrationScript edited = MigrationScript.Parse(
+            "demo", "0001_one.sql", Encoding.UTF8.GetBytes(sets[1].Scripts[0].Text + "\n-- edited\n"));
+        IReadOnlyList<MigrationSet> changed = [sets[0], new MigrationSet("demo", [edited, sets[1].Scripts[1]])];
+
+        SchemaManifestSet.ScriptsHash(changed[1]).ShouldNotBe(SchemaManifestSet.ScriptsHash(sets[1]));
+        Should.Throw<MigrationCatalogException>(() => new MigrationCatalog(changed, manifest)).Message.ShouldContain(
+            "set 'demo' ending at 'demo/0002_two', but the set now ends at 'demo/0002_two', " +
+            "or one of its scripts changed");
     }
 
     [Fact]
@@ -93,31 +116,31 @@ public sealed class SchemaManifestTests
     [InlineData("{}", "lacks 'sets'")]
     [InlineData("""{"sets":{}}""", "'sets' is not a JSON Array")]
     [InlineData("""{"sets":[],"sets":[]}""", "malformed")]
-    [InlineData("""{"sets":[{"name":"control","lastScript":null,"objects":[]}]}""", "lacks 'lastScriptSha256'")]
+    [InlineData("""{"sets":[{"name":"control","lastScript":null,"objects":[]}]}""", "lacks 'scriptsSha256'")]
     [InlineData(
-        """{"sets":[{"name":"control","lastScript":"control/0001_a","lastScriptSha256":null,"objects":[]}]}""",
+        """{"sets":[{"name":"control","lastScript":"control/0001_a","scriptsSha256":null,"objects":[]}]}""",
         "or neither")]
     [InlineData(
-        """{"sets":[{"name":"control","lastScript":"control/0001_a","lastScriptSha256":"ABC","objects":[]}]}""",
+        """{"sets":[{"name":"control","lastScript":"control/0001_a","scriptsSha256":"ABC","objects":[]}]}""",
         "not 64 lowercase hex digits")]
     [InlineData(
-        """{"sets":[{"name":"","lastScript":null,"lastScriptSha256":null,"objects":[]}]}""",
+        """{"sets":[{"name":"","lastScript":null,"scriptsSha256":null,"objects":[]}]}""",
         "'name' is not a non-empty string")]
     [InlineData(
-        """{"sets":[{"name":"control","lastScript":null,"lastScriptSha256":null,"objects":[""" +
+        """{"sets":[{"name":"control","lastScript":null,"scriptsSha256":null,"objects":[""" +
         """{"name":"T","type":"USER_TABLE","parts":{"column [A]":""}}]}]}""",
         "part 'column [A]' is not a non-empty string")]
     [InlineData(
-        """{"sets":[{"name":"control","lastScript":null,"lastScriptSha256":null,"objects":[""" +
+        """{"sets":[{"name":"control","lastScript":null,"scriptsSha256":null,"objects":[""" +
         """{"name":"T","type":"USER_TABLE","parts":{"a":"x","a":"y"}}]}]}""",
         "malformed")]
     [InlineData(
-        """{"sets":[{"name":"control","lastScript":null,"lastScriptSha256":null,"objects":[""" +
+        """{"sets":[{"name":"control","lastScript":null,"scriptsSha256":null,"objects":[""" +
         """{"name":"T","type":"USER_TABLE","parts":{}},{"name":"T","type":"USER_TABLE","parts":{}}]}]}""",
         "names [control].[T] (USER_TABLE) twice")]
     [InlineData(
-        """{"sets":[{"name":"control","lastScript":null,"lastScriptSha256":null,"objects":[]},""" +
-        """{"name":"control","lastScript":null,"lastScriptSha256":null,"objects":[]}]}""",
+        """{"sets":[{"name":"control","lastScript":null,"scriptsSha256":null,"objects":[]},""" +
+        """{"name":"control","lastScript":null,"scriptsSha256":null,"objects":[]}]}""",
         "set 'control' appears more than once")]
     public void Parse_RefusesAMalformedManifest_NamingTheProblemAndTheFix(string json, string expected)
     {
@@ -147,7 +170,7 @@ public sealed class SchemaManifestTests
             .ShouldBeLessThan(json.IndexOf("\"b\"", StringComparison.Ordinal));
         json.IndexOf("column [A]", StringComparison.Ordinal)
             .ShouldBeLessThan(json.IndexOf("column [Z]", StringComparison.Ordinal));
-        json.ShouldContain("\"lastScriptSha256\": \"" + Sha(sets[0]) + "\"");
+        json.ShouldContain("\"scriptsSha256\": \"" + Sha(sets[0]) + "\"");
         json.ShouldNotContain("\r");
     }
 
@@ -198,7 +221,8 @@ public sealed class SchemaManifestTests
     private static IReadOnlyList<MigrationSet> ValidSets() =>
         MigrationCatalog.Load(Fixtures, "Fixtures/valid", ["control", "demo"]);
 
-    private static string Sha(MigrationSet set) => Convert.ToHexStringLower(set.Scripts[^1].Sha256.AsSpan());
+    private static string Sha(MigrationSet set) =>
+        SchemaManifestSet.ScriptsHash(set) ?? throw new InvalidOperationException($"Set '{set.Name}' has no scripts.");
 
     private static SchemaShape Shape(string set, params SchemaObjectShape[] objects) => new(set, objects);
 
@@ -206,7 +230,7 @@ public sealed class SchemaManifestTests
         new(name, "USER_TABLE", parts.Select(part => KeyValuePair.Create(part.Key, part.Value)));
 
     private static string Set(string name, string? lastScript, string? sha256) =>
-        $$"""{"name":"{{name}}","lastScript":{{Json(lastScript)}},"lastScriptSha256":{{Json(sha256)}},"objects":[]}""";
+        $$"""{"name":"{{name}}","lastScript":{{Json(lastScript)}},"scriptsSha256":{{Json(sha256)}},"objects":[]}""";
 
     private static string Json(string? value) => value is null ? "null" : $"\"{value}\"";
 

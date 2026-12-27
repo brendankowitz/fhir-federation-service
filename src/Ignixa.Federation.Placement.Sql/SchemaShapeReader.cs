@@ -13,14 +13,22 @@ namespace Ignixa.Federation.Placement.Sql;
 /// Compared: every object SQL Server lists in the schema (tables, views, modules, constraints, triggers, sequences,
 /// synonyms), user-defined types and table types; each column's type, collation, identity, computed definition and
 /// nullability, and the column order; each index on a table or view with its kind, uniqueness, keys and their
-/// direction, included columns, filter and disabled state; each check, default and foreign key constraint's definition,
-/// enabled and trusted state; each module's text; and whether a trigger is disabled.
+/// direction, included columns in their declared order, filter, disabled state, and the options that change behaviour
+/// (<c>IGNORE_DUP_KEY</c>, <c>ALLOW_ROW_LOCKS</c>, <c>ALLOW_PAGE_LOCKS</c>); each check, default and foreign key
+/// constraint's definition, enabled and trusted state; each module's text; and whether a trigger is disabled.
 /// </para>
 /// <para>
-/// Not compared: permissions, statistics, storage (fill factor, compression, partitioning, filegroups), sequence
-/// properties, alias-type definitions, indexes on table types (their names are generated), and anything outside the
-/// registered schemas. An identity sees only what it may: verification first requires <c>VIEW DEFINITION</c> on every
-/// schema with applied scripts, so a schema with no scripts, such as <c>placement</c> today, may read as empty.
+/// Not compared: permissions and ownership; statistics; storage (fill factor, padding, compression, partitioning,
+/// filegroups, data and text-image spaces); the other index options (<c>OPTIMIZE_FOR_SEQUENTIAL_KEY</c>,
+/// <c>STATISTICS_NORECOMPUTE</c>); sequence properties; alias-type definitions; indexes on table types (their names
+/// are generated); <c>NOT FOR REPLICATION</c> on identities, constraints and triggers; module options (schema binding,
+/// <c>EXECUTE AS</c>, ANSI settings) except as they appear in the module's text; extended properties; XML schema
+/// collections; full-text, XML and spatial index details; column encryption and masking functions; temporal and
+/// ledger-table settings; change tracking; database- and DDL-level triggers; row-level security predicates (a security
+/// policy in a registered schema is compared only as an object, and one in another schema is not seen, even when it
+/// binds a table here); and anything else outside the registered schemas. An identity sees only what it may:
+/// verification first requires <c>VIEW DEFINITION</c> on every schema with applied scripts, which is every registered
+/// set, because each set's first script creates its schema.
 /// </para>
 /// </remarks>
 internal static class SchemaShapeReader
@@ -126,7 +134,10 @@ internal static class SchemaShapeReader
                     N' (' + [k].[keys] + N')',
                     N' INCLUDE (' + [n].[includes] + N')',
                     N' WHERE ' + [i].[filter_definition],
-                    IIF([i].[is_disabled] = 1, N' DISABLED', N''))
+                    IIF([i].[is_disabled] = 1, N' DISABLED', N''),
+                    IIF([i].[ignore_dup_key] = 1, N' IGNORE_DUP_KEY', N''),
+                    IIF([i].[allow_row_locks] = 0, N' NO_ROW_LOCKS', N''),
+                    IIF([i].[allow_page_locks] = 0, N' NO_PAGE_LOCKS', N''))
             FROM [objects] AS [o]
             JOIN [sys].[indexes] AS [i] ON [i].[object_id] = [o].[object_id]
             OUTER APPLY
@@ -144,7 +155,7 @@ internal static class SchemaShapeReader
             OUTER APPLY
             (
                 SELECT STRING_AGG(CONVERT(nvarchar(max), QUOTENAME([c].[name])), N', ')
-                    WITHIN GROUP (ORDER BY [c].[name]) AS [includes]
+                    WITHIN GROUP (ORDER BY [x].[index_column_id]) AS [includes]
                 FROM [sys].[index_columns] AS [x]
                 JOIN [sys].[columns] AS [c] ON [c].[object_id] = [x].[object_id] AND [c].[column_id] = [x].[column_id]
                 WHERE [x].[object_id] = [i].[object_id] AND [x].[index_id] = [i].[index_id] AND [x].[key_ordinal] = 0
