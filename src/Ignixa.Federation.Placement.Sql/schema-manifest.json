@@ -1,0 +1,433 @@
+{
+  "sets": [
+    {
+      "name": "control",
+      "lastScript": "control/0002_schema_migration",
+      "scriptsSha256": "ad180fd41a590f2e980bc1e1a5c68faedec2518be1e7ef4c5a85cca0d7232485",
+      "objects": [
+        {
+          "name": "CK_SchemaMigration_Version",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Version]>=(1))",
+            "table": "[SchemaMigration]"
+          }
+        },
+        {
+          "name": "PK_SchemaMigration",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[SchemaMigration]"
+          }
+        },
+        {
+          "name": "SchemaMigration",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AppliedAtUtc]": "datetime2(7) NOT NULL",
+            "column [Name]": "varchar(128) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [Sequence]": "bigint IDENTITY(1, 1) NOT NULL",
+            "column [Set]": "varchar(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [Sha256]": "binary(32) NOT NULL",
+            "column [Version]": "int NOT NULL",
+            "column order": "[Set], [Version], [Name], [Sha256], [Sequence], [AppliedAtUtc]",
+            "index [PK_SchemaMigration]": "PRIMARY KEY CLUSTERED ([Set] ASC, [Version] ASC)"
+          }
+        }
+      ]
+    },
+    {
+      "name": "unit",
+      "lastScript": "unit/0003_attempt_tables",
+      "scriptsSha256": "0ccd241c959454de8a95821aba7a0f9ca7625dae8e447697d79b3eb38bfce9c7",
+      "objects": [
+        {
+          "name": "Activation",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [ActivationId]": "uniqueidentifier NOT NULL",
+            "column [DatabaseName]": "nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL",
+            "column [GateState]": "varchar(16) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [KeyId]": "varchar(64) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [PublishedWatermark]": "bigint NOT NULL",
+            "column [Singleton]": "tinyint NOT NULL",
+            "column order": "[Singleton], [ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]",
+            "index [PK_Activation]": "PRIMARY KEY CLUSTERED ([Singleton] ASC)"
+          }
+        },
+        {
+          "name": "Attempt",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [ActivationId]": "uniqueidentifier NOT NULL",
+            "column [AttemptId]": "uniqueidentifier NOT NULL",
+            "column [AttemptSeq]": "bigint IDENTITY(1, 1) NOT NULL",
+            "column [CatalogCount]": "int NOT NULL",
+            "column [CatalogFirst]": "bigint NULL",
+            "column [ManifestContentHash]": "binary(32) NOT NULL",
+            "column [UnitBinding]": "binary(32) NOT NULL",
+            "column order": "[AttemptId], [AttemptSeq], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]",
+            "index [PK_Attempt]": "PRIMARY KEY CLUSTERED ([AttemptId] ASC)",
+            "index [UQ_Attempt_AttemptId_AttemptSeq]": "UNIQUE CONSTRAINT NONCLUSTERED ([AttemptId] ASC, [AttemptSeq] ASC)",
+            "index [UQ_Attempt_AttemptId_Manifest]": "UNIQUE CONSTRAINT NONCLUSTERED ([AttemptId] ASC, [ManifestContentHash] ASC)",
+            "index [UQ_Attempt_AttemptSeq]": "UNIQUE CONSTRAINT NONCLUSTERED ([AttemptSeq] ASC)"
+          }
+        },
+        {
+          "name": "CK_Activation_GateState",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([GateState]='Open' OR [GateState]='Closed')",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_KeyId",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (len([KeyId])>=(1) AND len([KeyId])<=(64) AND NOT [KeyId] like '%[^A-Za-z0-9._-]%')",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_PublishedWatermark",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([PublishedWatermark]>=(0))",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_Singleton",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Singleton]=(1))",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Attempt_Catalog",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([CatalogCount]=(0) AND [CatalogFirst] IS NULL OR [CatalogCount]>(0) AND [CatalogFirst] IS NOT NULL AND [CatalogFirst]>=(1))",
+            "table": "[Attempt]"
+          }
+        },
+        {
+          "name": "CK_ChainHead_Sequence",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Sequence]>=(1))",
+            "table": "[ChainHead]"
+          }
+        },
+        {
+          "name": "CK_ChainHead_Stream",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Stream]=(1) OR [Stream]=(0))",
+            "table": "[ChainHead]"
+          }
+        },
+        {
+          "name": "CK_PendingMembership_KeyClass",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([KeyClass]>=(1) AND [KeyClass]<=(4))",
+            "table": "[PendingMembership]"
+          }
+        },
+        {
+          "name": "CK_Receipt_Ordinal",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Ordinal]>=(0))",
+            "table": "[Receipt]"
+          }
+        },
+        {
+          "name": "CK_Receipt_Sequence",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Sequence]>=(1))",
+            "table": "[Receipt]"
+          }
+        },
+        {
+          "name": "CK_Receipt_Stream",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Stream]=(1) OR [Stream]=(0))",
+            "table": "[Receipt]"
+          }
+        },
+        {
+          "name": "ChainHead",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AttemptId]": "uniqueidentifier NOT NULL",
+            "column [ContentHash]": "binary(32) NOT NULL",
+            "column [RecordKey]": "binary(32) NOT NULL",
+            "column [Sequence]": "bigint NOT NULL",
+            "column [Stream]": "tinyint NOT NULL",
+            "column order": "[Stream], [RecordKey], [Sequence], [ContentHash], [AttemptId]",
+            "index [PK_ChainHead]": "PRIMARY KEY CLUSTERED ([Stream] ASC, [RecordKey] ASC)"
+          }
+        },
+        {
+          "name": "DF_Activation_Singleton",
+          "type": "DEFAULT_CONSTRAINT",
+          "parts": {
+            "definition": "DEFAULT ((1)) FOR [Singleton]",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "FK_ChainHead_Attempt",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([AttemptId]) REFERENCES [unit].[Attempt] ([AttemptId]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[ChainHead]"
+          }
+        },
+        {
+          "name": "FK_PendingMembership_Attempt",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([AttemptId], [AttemptSeq]) REFERENCES [unit].[Attempt] ([AttemptId], [AttemptSeq]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[PendingMembership]"
+          }
+        },
+        {
+          "name": "FK_Receipt_Attempt",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([AttemptId]) REFERENCES [unit].[Attempt] ([AttemptId]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[Receipt]"
+          }
+        },
+        {
+          "name": "FK_Seal_Attempt_Manifest",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([AttemptId], [ManifestContentHash]) REFERENCES [unit].[Attempt] ([AttemptId], [ManifestContentHash]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[Seal]"
+          }
+        },
+        {
+          "name": "PK_Activation",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "PK_Attempt",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Attempt]"
+          }
+        },
+        {
+          "name": "PK_ChainHead",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[ChainHead]"
+          }
+        },
+        {
+          "name": "PK_PendingMembership",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[PendingMembership]"
+          }
+        },
+        {
+          "name": "PK_Receipt",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Receipt]"
+          }
+        },
+        {
+          "name": "PK_Seal",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Seal]"
+          }
+        },
+        {
+          "name": "PendingMembership",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AttemptId]": "uniqueidentifier NOT NULL",
+            "column [AttemptSeq]": "bigint NOT NULL",
+            "column [KeyClass]": "tinyint NOT NULL",
+            "column [Keyed]": "binary(32) NOT NULL",
+            "column order": "[KeyClass], [Keyed], [AttemptSeq], [AttemptId]",
+            "index [IX_PendingMembership_AttemptId]": "NONCLUSTERED ([AttemptId] ASC)",
+            "index [PK_PendingMembership]": "PRIMARY KEY CLUSTERED ([KeyClass] ASC, [Keyed] ASC, [AttemptSeq] ASC)"
+          }
+        },
+        {
+          "name": "Receipt",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AttemptId]": "uniqueidentifier NOT NULL",
+            "column [ContentHash]": "binary(32) NOT NULL",
+            "column [Ordinal]": "int NOT NULL",
+            "column [RecordKey]": "binary(32) NOT NULL",
+            "column [Sequence]": "bigint NOT NULL",
+            "column [Stream]": "tinyint NOT NULL",
+            "column order": "[AttemptId], [Ordinal], [Stream], [RecordKey], [Sequence], [ContentHash]",
+            "index [PK_Receipt]": "PRIMARY KEY CLUSTERED ([AttemptId] ASC, [Ordinal] ASC)",
+            "index [UQ_Receipt_Position]": "UNIQUE CONSTRAINT NONCLUSTERED ([Stream] ASC, [RecordKey] ASC, [Sequence] ASC)"
+          }
+        },
+        {
+          "name": "Seal",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AttemptId]": "uniqueidentifier NOT NULL",
+            "column [ContentHash]": "binary(32) NOT NULL",
+            "column [ManifestContentHash]": "binary(32) NOT NULL",
+            "column order": "[AttemptId], [ManifestContentHash], [ContentHash]",
+            "index [PK_Seal]": "PRIMARY KEY CLUSTERED ([AttemptId] ASC)"
+          }
+        },
+        {
+          "name": "UQ_Attempt_AttemptId_AttemptSeq",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[Attempt]"
+          }
+        },
+        {
+          "name": "UQ_Attempt_AttemptId_Manifest",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[Attempt]"
+          }
+        },
+        {
+          "name": "UQ_Attempt_AttemptSeq",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[Attempt]"
+          }
+        },
+        {
+          "name": "UQ_Receipt_Position",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[Receipt]"
+          }
+        }
+      ]
+    },
+    {
+      "name": "ledger",
+      "lastScript": "ledger/0002_intent",
+      "scriptsSha256": "98abb196df477e54d36563e27292bdc74a2723a2ace660dfff40a060b58af44a",
+      "objects": [
+        {
+          "name": "CK_Intent_Facts",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (datalength([Facts])>=(1) AND datalength([Facts])<=(1048576))",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "CK_Intent_FactsKeyVersion",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([FactsKeyVersion]>(0))",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "CK_Intent_State",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([State]='Resolved' OR [State]='Completed' OR [State]='Unknown' OR [State]='Dispatched' OR [State]='Claimed')",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "CK_Intent_Target",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([TargetGeneration]>(0) AND [TargetEpoch]>(0) AND len([TargetShardAlias])>=(1))",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "FK_OperationIdentity_Intent",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([LedgerKey]) REFERENCES [ledger].[Intent] ([LedgerKey]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[OperationIdentity]"
+          }
+        },
+        {
+          "name": "Intent",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AdmissionId]": "uniqueidentifier NOT NULL",
+            "column [FactsKeyVersion]": "int NOT NULL",
+            "column [Facts]": "varbinary(max) NOT NULL",
+            "column [LedgerKey]": "binary(32) NOT NULL",
+            "column [RowVersion]": "timestamp NOT NULL",
+            "column [State]": "varchar(16) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [TargetEpoch]": "bigint NOT NULL",
+            "column [TargetGeneration]": "bigint NOT NULL",
+            "column [TargetShardAlias]": "varchar(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column order": "[LedgerKey], [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]",
+            "index [PK_Intent]": "PRIMARY KEY CLUSTERED ([LedgerKey] ASC)",
+            "index [UQ_Intent_AdmissionId]": "UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC)"
+          }
+        },
+        {
+          "name": "OperationIdentity",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AdmissionId]": "uniqueidentifier NOT NULL",
+            "column [IdentityKey]": "binary(32) NOT NULL",
+            "column [LedgerKey]": "binary(32) NOT NULL",
+            "column order": "[LedgerKey], [AdmissionId], [IdentityKey]",
+            "index [IX_OperationIdentity_IdentityKey]": "NONCLUSTERED ([IdentityKey] ASC) INCLUDE ([AdmissionId])",
+            "index [PK_OperationIdentity]": "PRIMARY KEY CLUSTERED ([LedgerKey] ASC, [IdentityKey] ASC)"
+          }
+        },
+        {
+          "name": "PK_Intent",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "PK_OperationIdentity",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[OperationIdentity]"
+          }
+        },
+        {
+          "name": "UQ_Intent_AdmissionId",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[Intent]"
+          }
+        }
+      ]
+    },
+    {
+      "name": "placement",
+      "lastScript": "placement/0001_placement_schema",
+      "scriptsSha256": "ab7defb7aa571a0789620234d53d2f3ffd1ee20aa2d0fddb8781cf4262ee0d87",
+      "objects": []
+    }
+  ]
+}

@@ -28,4 +28,10 @@
     <EmbeddedResource Include="Migrations\**\*" WithCulture="false" LogicalName="Migrations/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <!-- The clean-install schema manifest that verification compares a database with. It sits outside Migrations, whose
+       every file must be a script. Generated, never edited: see SchemaManifest.RegenerateCommand. -->
+  <ItemGroup>
+    <EmbeddedResource Include="schema-manifest.json" LogicalName="schema-manifest.json" />
+  </ItemGroup>
+
 </Project>
