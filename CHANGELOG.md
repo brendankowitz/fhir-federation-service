@@ -26,12 +26,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   Server error 266) is refused with `ScriptChangedSession` too, rather than a raw `SqlException`, and either refusal
   says the work may be committed whenever the runner's transaction ended. A ScriptDom unit-test gate keeps shipped
   scripts from controlling their transaction, session or applock at all.
-- **Placement.Sql gate: refuses every session SET statement and `EXECUTE AS`/`REVERT`, outside procedure bodies.** A
-  session setting outlives the script: `SET ROWCOUNT 1` would truncate the runner's non-`BIN2` column check, so a
-  column it should refuse commits with its history row, and `EXECUTE AS` would run the check as another principal. The
-  gate refuses the whole class (including `SET XACT_ABORT`, `SET LOCK_TIMEOUT` and `SETUSER`, at top level and inside
-  an `EXEC` literal) with an empty allow-list; `SET @variable` and any SET inside a procedure body stay allowed. A unit
-  test enumerates ScriptDom's statement types so a parser upgrade cannot add an unchecked SET.
+- **Placement.Sql gate: refuses every session SET statement, `SETUSER`, `EXECUTE AS` and `REVERT`, at top level and
+  inside `EXEC` literals, outside procedure bodies.** A session setting outlives the script: `SET ROWCOUNT 1` would
+  truncate the runner's non-`BIN2` column check, so a column it should refuse commits with its history row, and
+  `EXECUTE AS` would run the check as another principal. The whole class is refused, including `SET XACT_ABORT` and
+  `SET LOCK_TIMEOUT`, each statement labelled by its keyword, with an empty allow-list; `SET @variable` and any of the
+  class inside a procedure body stay allowed. A unit test enumerates ScriptDom's statement types named `Set…`, every
+  `SetOnOffStatement` subtype, and `EXECUTE AS` and `REVERT`, and fails if a parser upgrade adds one there that the
+  gate neither refuses nor allows.
 - **Placement.Sql: `MigrateAsync` and `VerifyAsync` require the connection string to name an application database.**
   They throw `ArgumentException` before opening any connection when `Initial Catalog`/`Database` is missing, empty or
   blank, which would run against the login's default database, possibly another application's, or names `master`,

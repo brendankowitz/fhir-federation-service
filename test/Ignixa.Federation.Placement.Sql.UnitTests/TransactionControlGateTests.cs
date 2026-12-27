@@ -88,6 +88,12 @@ public sealed class TransactionControlGateTests
     [InlineData("SET NOCOUNT ON; SET ANSI_NULLS ON;", "SET ANSI_NULLS")]
     [InlineData("SET DATEFORMAT dmy;", "SET DATEFORMAT")]
     [InlineData("SET DEADLOCK_PRIORITY /* low */ LOW, CONTEXT_INFO 0x01;", "SET CONTEXT_INFO")]
+    [InlineData("SET STATISTICS IO ON;", ": SET STATISTICS: ")]
+    [InlineData("SET /* plan */ STATISTICS XML OFF;", ": SET STATISTICS: ")]
+    [InlineData("SET OFFSETS SELECT ON;", ": SET OFFSETS: ")]
+    [InlineData("SET IDENTITY_INSERT [demo].[X] ON;", ": SET IDENTITY_INSERT: ")]
+    [InlineData("SET TEXTSIZE 10;", ": SET TEXTSIZE: ")]
+    [InlineData("SET ERRLVL 1;", ": SET ERRLVL: ")]
     [InlineData("SET DEADLOCK_PRIORITY LOW; SET LANGUAGE us_english;", "SET LANGUAGE")]
     [InlineData("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;", "SET TRANSACTION ISOLATION LEVEL")]
     [InlineData("SETUSER;", "SETUSER")]
@@ -192,36 +198,41 @@ public sealed class TransactionControlGateTests
         TransactionControlGate.Check(sql).ShouldBeEmpty();
     }
 
-    // Each ScriptDom statement type that sets session state or the security context, with a sample that parses to it.
-    // The gate must refuse every one outside a procedure body.
-    private static readonly Dictionary<Type, string> SessionStatementSamples = new()
+    // Each ScriptDom statement type that sets session state or the security context, with a sample that parses to it and
+    // the label the gate must refuse it under. Allow-list entries match that label, so it must name the option.
+    private static readonly Dictionary<Type, (string Sql, string Label)> SessionStatementSamples = new()
     {
-        [typeof(PredicateSetStatement)] = "SET NOCOUNT ON;",
-        [typeof(SetStatisticsStatement)] = "SET STATISTICS IO ON;",
-        [typeof(SetOffsetsStatement)] = "SET OFFSETS SELECT ON;",
-        [typeof(SetIdentityInsertStatement)] = "SET IDENTITY_INSERT [demo].[X] ON;",
-        [typeof(SetRowCountStatement)] = "SET ROWCOUNT 1;",
-        [typeof(SetTextSizeStatement)] = "SET TEXTSIZE 10;",
-        [typeof(SetTransactionIsolationLevelStatement)] = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
-        [typeof(SetCommandStatement)] = "SET DATEFORMAT dmy;",
-        [typeof(SetErrorLevelStatement)] = "SET ERRLVL 1;",
-        [typeof(SetUserStatement)] = "SETUSER;",
-        [typeof(ExecuteAsStatement)] = "EXECUTE AS CALLER;",
-        [typeof(RevertStatement)] = "REVERT;",
+        [typeof(PredicateSetStatement)] = ("SET NOCOUNT ON;", "SET NOCOUNT"),
+        [typeof(SetStatisticsStatement)] = ("SET STATISTICS IO ON;", "SET STATISTICS"),
+        [typeof(SetOffsetsStatement)] = ("SET OFFSETS SELECT ON;", "SET OFFSETS"),
+        [typeof(SetIdentityInsertStatement)] = ("SET IDENTITY_INSERT [demo].[X] ON;", "SET IDENTITY_INSERT"),
+        [typeof(SetRowCountStatement)] = ("SET ROWCOUNT 1;", "SET ROWCOUNT"),
+        [typeof(SetTextSizeStatement)] = ("SET TEXTSIZE 10;", "SET TEXTSIZE"),
+        [typeof(SetTransactionIsolationLevelStatement)] =
+            ("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;", "SET TRANSACTION ISOLATION LEVEL"),
+        [typeof(SetCommandStatement)] = ("SET DATEFORMAT dmy;", "SET DATEFORMAT"),
+        [typeof(SetErrorLevelStatement)] = ("SET ERRLVL 1;", "SET ERRLVL"),
+        [typeof(SetUserStatement)] = ("SETUSER;", "SETUSER"),
+        [typeof(ExecuteAsStatement)] = ("EXECUTE AS CALLER;", "EXECUTE AS"),
+        [typeof(RevertStatement)] = ("REVERT;", "REVERT"),
     };
 
-    // SET-named statement types that are not session state, each with why and a sample the gate must allow.
+    // Statement types the enumeration below finds that are not session state, each with why and a sample the gate must
+    // allow.
     private static readonly Dictionary<Type, string> AllowedSetStatementSamples = new()
     {
         // SET @variable assigns a local variable, which ends with the batch.
         [typeof(SetVariableStatement)] = "DECLARE @v int; SET @v = 1;",
     };
 
-    // ScriptDom has no common base for SET statements, so this enumerates them: every concrete statement type named
-    // Set..., every SetOnOffStatement (PredicateSetStatement is one), and EXECUTE AS and REVERT. A type a parser upgrade
-    // adds fails here until it has a sample above and the gate refuses it, or it is listed as allowed.
+    // ScriptDom has no common base for SET statements, so this enumerates them by name and base type: every concrete
+    // statement type whose name starts with Set, every SetOnOffStatement subtype (PredicateSetStatement is one), and
+    // ExecuteAsStatement and RevertStatement. A type a parser upgrade adds under those names fails here until it has a
+    // sample above that the gate refuses under its label, or it is listed as allowed. A session statement named
+    // otherwise would not be found; ALTER DATABASE … SET and the other Alter…Set… types are persistent DDL, not session
+    // settings, and are not enumerated.
     [Fact]
-    public void EverySessionStatementTypeInScriptDom_IsRefusedOrExplicitlyAllowed()
+    public void EverySessionStatementTypeInScriptDom_IsRefusedUnderItsLabelOrExplicitlyAllowed()
     {
         Type[] found =
         [
@@ -240,18 +251,18 @@ public sealed class TransactionControlGateTests
             "Every SET-style statement type needs a refused or allowed sample.");
         foreach (Type type in found)
         {
-            bool allowed = AllowedSetStatementSamples.TryGetValue(type, out string? sql);
-            sql ??= SessionStatementSamples[type];
+            if (AllowedSetStatementSamples.TryGetValue(type, out string? allowedSql))
+            {
+                LastStatement(allowedSql).ShouldBeOfType(type, allowedSql);
+                TransactionControlGate.Check(allowedSql).ShouldBeEmpty(allowedSql);
+                continue;
+            }
+
+            (string sql, string label) = SessionStatementSamples[type];
             LastStatement(sql).ShouldBeOfType(type, sql);
-            IReadOnlyList<string> violations = TransactionControlGate.Check(sql);
-            if (allowed)
-            {
-                violations.ShouldBeEmpty(sql);
-            }
-            else
-            {
-                violations.ShouldNotBeEmpty(sql);
-            }
+            TransactionControlGate.Check(sql).ShouldContain(
+                violation => violation.Contains(": " + label + ": ", StringComparison.Ordinal),
+                $"{sql} must be refused as {label}.");
         }
     }
 

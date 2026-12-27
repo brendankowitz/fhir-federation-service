@@ -24,11 +24,15 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// it: <c>SET XACT_ABORT</c>, <c>SET IMPLICIT_TRANSACTIONS</c>, <c>SET ANSI_DEFAULTS</c> (which sets implicit
 /// transactions with it) and <c>SET LOCK_TIMEOUT</c> undo what the runner set, <c>SET ROWCOUNT</c> would truncate its
 /// metadata checks, and <c>EXECUTE AS</c>, <c>REVERT</c> or <c>SETUSER</c> would run them as another principal. Rather
-/// than judge options one by one, every SET statement ScriptDom parses is refused, naming each option, except
-/// <c>SET @variable</c>, which assigns a local variable, and the options on
+/// than judge options one by one, the gate refuses the whole class (every session SET statement, <c>SETUSER</c>,
+/// <c>EXECUTE AS</c> and <c>REVERT</c>) at top level and inside an <c>EXEC</c> literal, outside procedure bodies,
+/// labelling each by its keyword and each option of a multi-option SET separately. The exceptions are
+/// <c>SET @variable</c>, which assigns a local variable, and the labels on
 /// <see cref="Visitor.AllowedSessionSettings"/>, each listed with why it cannot affect the runner. ScriptDom has no
-/// common base for SET statements, so the unit tests enumerate its statement types and fail when a parser upgrade adds
-/// one the gate neither refuses nor allows.
+/// common base for SET statements, so a unit test enumerates its statement types by name and base type (every concrete
+/// type named <c>Set…</c>, every <c>SetOnOffStatement</c> subtype, and <c>ExecuteAsStatement</c> and
+/// <c>RevertStatement</c>) and fails when a parser upgrade adds one there that the gate neither refuses under its label
+/// nor allows. A session statement type named otherwise would not be found.
 /// </para>
 /// <para>
 /// A procedure call runs a body the gate never sees inside the runner's transaction, including one an earlier
@@ -209,23 +213,15 @@ internal static class TransactionControlGate
                 }
             }
 
-            RefuseSetting(node, "SET " + node.ScriptTokenStream[node.FirstTokenIndex + 1].Text.ToUpperInvariant());
+            RefuseSetting(node, "SET " + SignificantToken(node.ScriptTokenStream, node.FirstTokenIndex + 1, 1));
         }
 
         public override void Visit(SetCommandStatement node)
         {
-            // A command's fragment covers only its value, so the option is the nearest token before it that is not
-            // whitespace or a comment.
+            // A command's fragment covers only its value, so the option is the significant token before it.
             foreach (SetCommand command in node.Commands)
             {
-                int index = command.FirstTokenIndex - 1;
-                while (node.ScriptTokenStream[index].TokenType
-                    is TSqlTokenType.WhiteSpace or TSqlTokenType.SingleLineComment or TSqlTokenType.MultilineComment)
-                {
-                    index--;
-                }
-
-                RefuseSetting(node, "SET " + node.ScriptTokenStream[index].Text.ToUpperInvariant());
+                RefuseSetting(node, "SET " + SignificantToken(node.ScriptTokenStream, command.FirstTokenIndex - 1, -1));
             }
         }
 
@@ -353,6 +349,19 @@ internal static class TransactionControlGate
         }
 
         private static bool IsExecuteSql(string name) => string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase);
+
+        // The text, upper-cased, of the first token from index in the direction of step that is not whitespace or a
+        // comment, so a label names the keyword however the script spaces or comments it.
+        private static string SignificantToken(IList<TSqlParserToken> tokens, int index, int step)
+        {
+            while (tokens[index].TokenType
+                is TSqlTokenType.WhiteSpace or TSqlTokenType.SingleLineComment or TSqlTokenType.MultilineComment)
+            {
+                index += step;
+            }
+
+            return tokens[index].Text.ToUpperInvariant();
+        }
 
         private void RefuseSetting(TSqlFragment node, string setting)
         {
