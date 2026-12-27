@@ -23,6 +23,20 @@ internal static class StockRedisAssertions
         (error is ContinuationCacheUnavailableException).ShouldBeTrue();
     }
 
+    // Aggregate readiness no longer proves the store is usable (a store outage is only Degraded, #132), so a test that
+    // needs the store waits, within a bound, for the store's own check to be Healthy, and for the replica to be ready.
+    internal static async Task StoreHealthyAsync(SearchHost host)
+    {
+        await host.WaitForReadinessAsync();
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        var health = host.Services.GetRequiredService<HealthCheckService>();
+        while ((await health.CheckHealthAsync(r => r.Name == "continuation-redis", guard.Token)).Status != HealthStatus.Healthy)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(50), guard.Token);
+        }
+    }
+
     // A store outage leaves the replica ready (#132): continuation-redis is Degraded, everything else Healthy, and
     // /health/ready answers 200, so reads and inline paging keep being served while cached links get 503.
     internal static async Task OnlyRedisIsDegradedAsync(SearchHost host, string credential)
