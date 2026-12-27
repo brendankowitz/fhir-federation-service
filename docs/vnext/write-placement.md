@@ -418,7 +418,11 @@ A3.2 adds the one SQL unit of work the catalog and the ledger share, its F and K
   - `-1` (timeout) and anything else: 503.
 
   The F wait is bounded by the same lock timeout. M (membership) and E (epoch) are reserved slots between F and K and take nothing yet; C, the counter, arrives with sealing in A3.3.
-- **Restarts.** `PlacementUnitRunner` restarts on widening, settlement and deadlock victims, sharing one budget of three restarts, then 503. A deadlock victim is `sp_getapplock` returning `-3`, or SQL error 1205 before commit starts, translated to the payload-free `PlacementDeadlockVictimException` (a Core addition). A restart rolls back, releases everything and reruns the whole body; no state carries over. Widening (`RequireLocks`) is raised before any write under the missing key. Settlement is a stub that never sends: A3.2 writes no seals, so any pending predecessor fails closed with 503.
+- **Outstanding F requirements.** F in A3.2 checks the database, the activation, the gate and the key lineage only.
+  - The contract's other conditions for ordinary work, *reconciled state* and *pinned registry, policy and generation*, have no columns in `[unit].[Activation]` yet, so A3.2 cannot check them. They arrive with the activation and reconciliation slices, and no unit may be used for live writes before then.
+  - Exclusive F, for activation, closure and incarnation-wide recovery, must lock the same row with `UPDLOCK` or `XLOCK` plus `HOLDLOCK` (and `ROWLOCK`), so it waits for every open unit's shared F and every later unit waits behind it. A3.2's tests close the gate that way; no product code takes exclusive F yet.
+- **Restarts.** `PlacementUnitRunner` restarts on widening, settlement and deadlock victims, sharing one budget of three restarts, then 503. Restarts are immediate, with no jitter between them. Deadlocks are rare under canonical order, so jitter is deferred until load tests show deadlock bursts; it would stay inside the same budget and deadline. A deadlock victim is `sp_getapplock` returning `-3`, or SQL error 1205 before commit starts, translated to the payload-free `PlacementDeadlockVictimException` (a Core addition). A restart rolls back, releases everything and reruns the whole body; no state carries over. Widening (`RequireLocks`) is raised before any write under the missing key. Settlement is a stub that never sends: A3.2 writes no seals, so any pending predecessor fails closed with 503.
+- **A body that swallows a deadlock** cannot report success. A unit marked a deadlock victim repeats the restart signal from `CommitAsync` before commit starts, so the runner restarts. A body that swallows the raw 1205 itself finds its transaction gone at commit: `CommitAsync` checks `XACT_STATE()` first and reports the transaction rolled back, with 503, not as an unknown commit. Once its transaction has ended, the unit's connection is no longer handed out, so no statement can run outside it in autocommit.
 - **Commit.** `CommitAsync` sets `CommitStarted` before any statement that could commit. It refuses every unit that recorded an effective catalog or ledger change, and any non-empty evidence list, rolling back without sending COMMIT; there is no switch or seam around this. A COMMIT that gets no confirmation, for example because the connection was killed, is Unknown: never reported as rolled back and never restarted. With settlement stubbed nothing can decide it, so the caller gets 503.
 - **Grants.** One new grant: `SELECT` on `[unit].[Activation]`, because F is the first runtime read of that row (A3.1 grants nothing on it). `sp_getapplock` is open to every database user. See [Permission sets](placement-sql.md#permission-sets).
 - **Evidence.** The container tests (SQL Server 2025, READ_COMMITTED_SNAPSHOT ON, a CI_AS database) prove SQL Server locking only, not Azure SQL failover or restore:
@@ -431,6 +435,9 @@ A3.2 adds the one SQL unit of work the catalog and the ledger share, its F and K
   - both deadlock-victim paths restart (1205 in the body, `-3` while taking K);
   - a lock timeout is 503;
   - an uncertain COMMIT is Unknown and 503;
+  - a body that swallows a deadlock gets 503 (raw 1205) or a restart (the victim signal), never success;
+  - F is a real shared lock held to transaction end, so a writer to the activation row waits;
+  - closing the gate with exclusive F waits for open units, and units opened behind or after it get 503;
   - the settlement stub returns 503;
   - the runtime identity works with A3.1's grants plus A3.2's one new grant, and is refused F without it.
 

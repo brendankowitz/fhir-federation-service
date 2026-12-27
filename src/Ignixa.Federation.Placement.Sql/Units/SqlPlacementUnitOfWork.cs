@@ -32,6 +32,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private readonly SqlTransaction _transaction;
     private State _state = State.Open;
     private int _effectiveChanges;
+    private bool _deadlockVictim;
     private bool _commitStarted;
     private PlacementUnitOutcome _outcome;
 
@@ -116,6 +117,17 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
     }
 
+    /// <summary>
+    /// Records that a statement on the unit was chosen as a deadlock victim, so the server has rolled the transaction
+    /// back. The unit is doomed; a later <see cref="CommitAsync"/>, from a body that caught the signal, repeats it before
+    /// commit starts, so the runner restarts rather than report anything committed.
+    /// </summary>
+    internal void MarkDeadlockVictim()
+    {
+        _deadlockVictim = true;
+        Doom();
+    }
+
     /// <summary>Marks the unit doomed after a statement on it failed; it can then only be disposed.</summary>
     internal void Doom()
     {
@@ -129,6 +141,12 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     public async Task CommitAsync(IReadOnlyList<EvidenceDraft> evidence, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(evidence);
+        if (_deadlockVictim && _state == State.Doomed)
+        {
+            // Nothing can commit: the deadlock rolled the transaction back. Repeat the restart signal before commit starts.
+            throw new PlacementDeadlockVictimException();
+        }
+
         if (_state != State.Open)
         {
             throw new InvalidOperationException("The placement unit is no longer usable.");
@@ -154,6 +172,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         if (cancellationToken.IsCancellationRequested)
         {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        if (!await IsLiveAsync().ConfigureAwait(false))
+        {
+            // The transaction already ended without COMMIT, as after a deadlock or error the body swallowed: known not
+            // committed, so a rollback, never an unknown outcome and never success.
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -214,6 +240,30 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
     }
 
+    // Whether the unit's transaction is still the one open on the session. After a deadlock or an error under XACT_ABORT the
+    // server has rolled it back and SqlClient detaches it, so a statement would otherwise run outside the unit.
+    private async Task<bool> IsLiveAsync()
+    {
+        if (_transaction.Connection is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            await using var state = new SqlCommand("SELECT XACT_STATE();", _connection, _transaction);
+            return Convert.ToInt32(await state.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) == 1;
+        }
+        catch (Exception failure) when (failure is SqlException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    // Usable only while open and while its transaction has not ended underneath it: a provider never gets a connection
+    // whose transaction is gone, on which its statements would run in autocommit.
     private SqlPlacementUnitOfWork Usable() =>
-        _state == State.Open ? this : throw new InvalidOperationException("The placement unit is no longer usable.");
+        _state == State.Open && _transaction.Connection is not null
+            ? this
+            : throw new InvalidOperationException("The placement unit is no longer usable.");
 }

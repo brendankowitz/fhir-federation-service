@@ -355,6 +355,196 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         bodies.ShouldBe(1, "the victim never reached its body; its restart did");
     }
 
+    /// <summary>
+    /// A body that swallows SQL Server's 1205 and still commits cannot report success: the deadlock already rolled its
+    /// transaction back, so the unit sees the transaction is gone, reports it rolled back (not an unknown commit) and fails
+    /// with 503. The other unit commits.
+    /// </summary>
+    [Fact]
+    public async Task ABodyThatSwallowsADeadlock_AndCommits_Is503_RolledBack_NeverSuccess()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await db.ExecuteAsync("INSERT INTO [dbo].[UnitProbe] ([Id], [Attempt]) VALUES (1, 0), (2, 0);");
+        SqlPlacementUnits units = Units(db);
+        var firstHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var victims = new List<(SqlUnitCommit Commit, PlacementUnitOutcome Outcome)>();
+        int bodies = 0;
+
+        Task<int> Run(PlacementLockKey key, int mine, int theirs, TaskCompletionSource held, TaskCompletionSource other) =>
+            units.RunAsync(Set(key), async (unit, token) =>
+            {
+                Interlocked.Increment(ref bodies);
+                await UpdateProbeAsync(unit, mine, 1, token);
+                held.TrySetResult();
+                await other.Task.WaitAsync(Long, token);
+                bool swallowed = false;
+                try
+                {
+                    await UpdateProbeAsync(unit, theirs, 1, token);
+                }
+                catch (SqlException deadlock) when (deadlock.Number == SqlPlacementUnits.DeadlockVictimError)
+                {
+                    swallowed = true;
+                }
+
+                try
+                {
+                    await unit.CommitAsync([], token);
+                }
+                finally
+                {
+                    if (swallowed)
+                    {
+                        lock (victims)
+                        {
+                            victims.Add((unit.Commit, unit.Outcome));
+                        }
+                    }
+                }
+
+                return 0;
+            }, Ct);
+
+        Task<int>[] runs =
+        [
+            Run(Key(PlacementLockClass.Identity, '1'), 1, 2, firstHolds, secondHolds),
+            Run(Key(PlacementLockClass.Identity, '2'), 2, 1, secondHolds, firstHolds),
+        ];
+        await Task.WhenAll(runs.Select(run => run.ContinueWith(_ => { }, TaskScheduler.Default))).WaitAsync(TimeSpan.FromMinutes(2), Ct);
+
+        runs.Count(run => run.IsCompletedSuccessfully).ShouldBe(1);
+        runs.Single(run => !run.IsCompletedSuccessfully).Exception!.InnerException.ShouldBeOfType<PlacementUnavailableException>();
+        victims.ShouldBe([(SqlUnitCommit.RolledBack, PlacementUnitOutcome.NotFinished)]);
+        bodies.ShouldBe(2, "a swallowed deadlock is not a restart");
+    }
+
+    /// <summary>
+    /// A provider that translates 1205 marks its unit a deadlock victim. If the body catches that signal and commits
+    /// anyway, the commit repeats the signal before commit starts, so the runner restarts the whole body.
+    /// </summary>
+    [Fact]
+    public async Task ABodyThatCatchesTheDeadlockSignal_AndCommits_IsRestarted()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await db.ExecuteAsync("INSERT INTO [dbo].[UnitProbe] ([Id], [Attempt]) VALUES (1, 0), (2, 0);");
+        SqlPlacementUnits units = Units(db);
+        var firstHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int bodies = 0;
+
+        Task<int> Run(PlacementLockKey key, int mine, int theirs, TaskCompletionSource held, TaskCompletionSource other)
+        {
+            int attempt = 0;
+            return units.RunAsync(Set(key), async (unit, token) =>
+            {
+                Interlocked.Increment(ref bodies);
+                attempt++;
+                await UpdateProbeAsync(unit, mine, attempt, token);
+                if (attempt == 1)
+                {
+                    held.TrySetResult();
+                    await other.Task.WaitAsync(Long, token);
+                }
+
+                try
+                {
+                    // As a provider does: translate 1205, marking the unit, and throw the payload-free signal.
+                    try
+                    {
+                        await UpdateProbeAsync(unit, theirs, attempt, token);
+                    }
+                    catch (SqlException deadlock) when (deadlock.Number == SqlPlacementUnits.DeadlockVictimError)
+                    {
+                        unit.MarkDeadlockVictim();
+                        throw new PlacementDeadlockVictimException();
+                    }
+                }
+                catch (PlacementDeadlockVictimException)
+                {
+                    // Swallowed by a careless body.
+                }
+
+                await unit.CommitAsync([], token);
+                return attempt;
+            }, Ct);
+        }
+
+        int[] attempts = await Task.WhenAll(
+            Run(Key(PlacementLockClass.Identity, '1'), 1, 2, firstHolds, secondHolds),
+            Run(Key(PlacementLockClass.Identity, '2'), 2, 1, secondHolds, firstHolds)).WaitAsync(TimeSpan.FromMinutes(2), Ct);
+
+        attempts.Order().ToArray().ShouldBe([1, 2]);
+        bodies.ShouldBe(3);
+    }
+
+    /// <summary>
+    /// F is a real shared lock under READ_COMMITTED_SNAPSHOT, held to the end of the unit's transaction: a plain write to
+    /// the activation row waits for the open unit, which a versioned read would never make it do.
+    /// </summary>
+    [Fact]
+    public async Task FenceF_IsALockedReadHeldToTransactionEnd_SoAWriterWaits()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnitOfWork unit = await Units(db).BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        Task writer;
+        try
+        {
+            writer = db.ExecuteAsync("UPDATE [unit].[Activation] SET [PublishedWatermark] = [PublishedWatermark] + 1;");
+            await WaitForRowLockWaitAsync(db);
+            writer.IsCompleted.ShouldBeFalse("the writer waits on the unit's shared F");
+            await unit.CommitAsync([], Ct);
+        }
+        finally
+        {
+            await unit.DisposeAsync();
+        }
+
+        await writer.WaitAsync(Long, Ct);
+        (await db.ScalarAsync<long>("SELECT [PublishedWatermark] FROM [unit].[Activation];")).ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Closing the gate takes exclusive F (an exclusive, held lock on the same row) and waits for every open unit holding
+    /// shared F to end; a unit that opens while the close is pending waits behind it, and then, like any unit opened after
+    /// the close, gets 503.
+    /// </summary>
+    [Fact]
+    public async Task ClosingTheGate_WaitsForOpenUnits_AndUnitsAfterItGet503()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        Task close;
+        Task<SqlPlacementUnitOfWork> waiting;
+        try
+        {
+            close = db.ExecuteAsync(
+                """
+                SET XACT_ABORT ON;
+                BEGIN TRANSACTION;
+                SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;
+                UPDATE [unit].[Activation] SET [GateState] = 'Closed' WHERE [Singleton] = 1;
+                WAITFOR DELAY '00:00:01';
+                COMMIT;
+                """);
+            await WaitForRowLockWaitAsync(db);
+            close.IsCompleted.ShouldBeFalse("the close waits for the open unit's shared F");
+
+            await open.CommitAsync([], Ct);
+        }
+        finally
+        {
+            await open.DisposeAsync();
+        }
+
+        // The close now holds exclusive F for its last second: a unit opening now waits behind it, then reads it closed.
+        waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
+        await close.WaitAsync(Long, Ct);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '3')), Ct));
+    }
+
     [Fact]
     public async Task ALockTimeout_Is503_WithoutRestartOrBody()
     {
@@ -427,10 +617,10 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         bodies.ShouldBe(1);
     }
 
-    // The runtime identity needs nothing beyond A3.1's documented grants: SELECT on the activation row for F, and
-    // sp_getapplock, which every database user may run.
+    // The runtime identity needs A3.1's documented grants plus A3.2's one new grant, SELECT on the activation row for F;
+    // sp_getapplock is open to every database user. Without that SELECT, F cannot be taken and the unit is 503.
     [Fact]
-    public async Task TheRuntimeIdentity_OpensAndCommitsUnits_WithTheExistingGrants()
+    public async Task TheRuntimeIdentity_OpensAndCommitsUnits_WithA32sGrants()
     {
         await using TestDatabase db = await ActivatedAsync(contained: true);
         await db.ExecuteAsync(
@@ -440,13 +630,18 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
-            GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
             """);
         var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, KeyId, Long);
+        PlacementLockSet locks = Set(Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Identity, '1'));
 
-        int result = await units.RunAsync(Set(Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Identity, '1')), async (unit, token) =>
+        // A3.1's grants alone: F is refused.
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(locks, Ct));
+
+        // A3.2's one new grant.
+        await db.ExecuteAsync($"GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];");
+        int result = await units.RunAsync(locks, async (unit, token) =>
         {
             await unit.CommitAsync([], token);
             return 5;
@@ -496,6 +691,24 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE [resource_type] = 'APPLICATION' AND [request_status] = 'WAIT' AND [resource_database_id] = DB_ID();") == 0)
         {
             deadline.Elapsed.ShouldBeLessThan(Long, "a unit should be waiting on an application lock");
+            await Task.Delay(50, Ct);
+        }
+    }
+
+    // Waits until some session is blocked on a row lock on the activation row: the observed state, not elapsed time. An
+    // UPDATE holds a U lock (compatible with F's S) and waits to convert it to X, so a CONVERT request counts as blocked.
+    private static async Task WaitForRowLockWaitAsync(TestDatabase db)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (await db.ScalarAsync<int>(
+            """
+            SELECT COUNT(*) FROM sys.dm_tran_locks l
+            JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+            WHERE l.[resource_type] = 'KEY' AND l.[request_status] IN ('WAIT', 'CONVERT') AND l.[resource_database_id] = DB_ID()
+              AND p.[object_id] = OBJECT_ID(N'[unit].[Activation]');
+            """) == 0)
+        {
+            deadline.Elapsed.ShouldBeLessThan(Long, "a session should be waiting on the activation row");
             await Task.Delay(50, Ct);
         }
     }

@@ -179,8 +179,14 @@ internal sealed class SqlPlacementUnits
         catch (SqlException sql) when (!cancellationToken.IsCancellationRequested)
         {
             // The server has already rolled back a deadlock victim; anything else dooms the unit, which disposal rolls back.
+            if (IsDeadlock(sql) && !unit.CommitStarted)
+            {
+                unit.MarkDeadlockVictim();
+                throw new PlacementDeadlockVictimException();
+            }
+
             unit.Doom();
-            throw IsDeadlock(sql) && !unit.CommitStarted ? new PlacementDeadlockVictimException() : new PlacementUnavailableException();
+            throw new PlacementUnavailableException();
         }
     }
 
