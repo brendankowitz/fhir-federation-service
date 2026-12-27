@@ -75,8 +75,8 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   `Federation:Writes:Enabled` or `Federation:Shards`. The catalog transport's `Timeouts:BackendCall` and
   `Limits:MaxResponseBytes` and the stock Redis `Tokens:MaxInlineTokenBytes` fail the same way
   (`Federation:Timeouts:BackendCall`, `Federation:Limits:MaxResponseBytes`, `Federation:Tokens:MaxInlineTokenBytes`),
-  but they are compared only when the settings copy is created, which can be before startup validation (the request
-  pipeline resolves it): a change to them in between is not yet detected (#95). Stop the reload churn and restart.
+  and since #95 they are compared again during startup validation, however early the settings copy was resolved (the
+  request pipeline resolves it), so a change to them in between also fails startup. Stop the reload churn and restart.
 - **Startup validation is the freeze point.** The settings captured and checked when startup validation succeeds are
   what the host serves. Any later change, even one made before the first request, changes nothing for `Federation:Host`
   (including `Roles` and `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row, or for any other

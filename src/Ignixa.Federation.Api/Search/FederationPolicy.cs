@@ -204,8 +204,8 @@ internal sealed partial class FederationPolicy
     /// <summary>
     /// Registers the one copy and the check to run when the host starts. The copy may be resolved before the host starts
     /// (the request pipeline resolves it), so the check does not rely on the comparison the copy made when it was taken:
-    /// when the host starts, before any hosted service (the server included) starts, it reads the covered settings again
-    /// and compares them with the capture.
+    /// when the host starts, before any hosted service (the server included) starts, it takes a fresh copy, which compares the
+    /// covered settings with the capture and the transport and Redis limits with what the builder read.
     /// </summary>
     /// <param name="services">The host's services.</param>
     /// <param name="host">The read host settings read admission uses, built from <paramref name="security"/>.</param>
@@ -214,16 +214,15 @@ internal sealed partial class FederationPolicy
     {
         // Each capture is an instance registered while the host was built, except the read transport's registry, which is
         // resolved only once the write settings hold, with writes on or off.
-        services.AddSingleton(services => Capture(
-            services.GetRequiredService<IConfiguration>(),
-            new BuilderCaptures(
-                host,
-                services.GetService<ShardRegistry>,
-                services.GetService<ShardTransportCapture>(),
-                services.GetService<StockRedisContinuations.InlineLimitCapture>(),
-                security)));
+        services.AddSingleton(services => new BuilderCaptures(
+            host,
+            services.GetService<ShardRegistry>,
+            services.GetService<ShardTransportCapture>(),
+            services.GetService<StockRedisContinuations.InlineLimitCapture>(),
+            security));
+        services.AddSingleton(services => Capture(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
         services.AddSingleton<IValidateOptions<StartupCheck>>(services => new Validator(
-            services.GetRequiredService<FederationPolicy>(), services.GetRequiredService<IConfiguration>(), security));
+            services.GetRequiredService<FederationPolicy>(), services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
         services.AddOptions<StartupCheck>().ValidateOnStart();
     }
 
@@ -299,26 +298,75 @@ internal sealed partial class FederationPolicy
         }
 
         // The transport and the stock Redis continuations consume what the builder read; the copy must hold the same values.
-        string timeouts = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Timeouts)}";
-        string limits = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Limits)}";
-        if (built.Transport is { } transport && transport.BackendCall != options.Timeouts.BackendCall)
-        {
-            changed.Add(ChangedDuringStartup($"{timeouts}:{nameof(TimeoutOptions.BackendCall)}"));
-        }
-
-        if (built.Transport is { } capture && capture.MaxResponseBytes != options.Limits.MaxResponseBytes)
-        {
-            changed.Add(ChangedDuringStartup($"{limits}:{nameof(LimitOptions.MaxResponseBytes)}"));
-        }
-
-        if (built.InlineLimit is { } inline && inline.Bytes != options.Tokens.MaxInlineTokenBytes)
-        {
-            changed.Add(ChangedDuringStartup($"{FederationOptions.SectionName}:{nameof(FederationOptions.Tokens)}:{nameof(TokenOptions.MaxInlineTokenBytes)}"));
-        }
+        changed.AddRange(ChangedLimits(options, built).Select(ChangedDuringStartup));
 
         string[] failures = [.. writeFailures, .. ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings), .. changed];
         return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
     }
+
+    private const string BackendCallPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Timeouts)}:{nameof(TimeoutOptions.BackendCall)}";
+    private const string MaxResponseBytesPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Limits)}:{nameof(LimitOptions.MaxResponseBytes)}";
+    private const string InlineLimitPath = $"{FederationOptions.SectionName}:{nameof(FederationOptions.Tokens)}:{nameof(TokenOptions.MaxInlineTokenBytes)}";
+
+    /// <summary>The paths of the limits the builder captured whose value in <paramref name="options"/> differs.</summary>
+    private static IEnumerable<string> ChangedLimits(FederationOptions options, BuilderCaptures built)
+    {
+        if (built.Transport is { } transport && transport.BackendCall != options.Timeouts.BackendCall)
+        {
+            yield return BackendCallPath;
+        }
+
+        if (built.Transport is { } capture && capture.MaxResponseBytes != options.Limits.MaxResponseBytes)
+        {
+            yield return MaxResponseBytesPath;
+        }
+
+        if (built.InlineLimit is { } inline && inline.Bytes != options.Tokens.MaxInlineTokenBytes)
+        {
+            yield return InlineLimitPath;
+        }
+    }
+
+    /// <summary>
+    /// The check at start of the limits the builder captured (the transport's call deadline and response limit, and the
+    /// stock Redis inline limit): those three settings alone are read again, settled, and compared, so a reload after the
+    /// copy was resolved fails startup. A value that no longer binds counts as changed. Nothing else is compared here:
+    /// the host serves the copy it validated.
+    /// </summary>
+    private static string[] CheckLimits(IConfiguration configuration, BuilderCaptures built)
+    {
+        if (built.Transport is null && built.InlineLimit is null)
+        {
+            return [];
+        }
+
+        if (ReadSettled(configuration, read => PrimarySearchState.Snapshot(read, IsLimit, withSectionValue: false)) is not var (_, settings))
+        {
+            return [Unsettled];
+        }
+
+        try
+        {
+            // Only the three leaves are bound: a parent's own value (a provider can report "" for one) belongs to the copy's checks.
+            KeyValuePair<string, string?>[] leaves = [.. settings.Where(setting => LimitKeys.Contains(setting.Key, StringComparer.OrdinalIgnoreCase))];
+            return [.. ChangedLimits(PrimarySearchState.Bind(leaves), built).Select(ChangedDuringStartup)];
+        }
+        catch (InvalidOperationException)
+        {
+            // Bind names only paths. A captured limit that no longer binds has changed.
+            return [.. CapturedLimitPaths(built).Select(ChangedDuringStartup)];
+        }
+
+        // The three limits and their parents, relative to the section; nothing else is read.
+        static bool IsLimit(string key) =>
+            LimitKeys.Any(limit => limit.Equals(key, StringComparison.OrdinalIgnoreCase)
+                || limit.StartsWith(key + ConfigurationPath.KeyDelimiter, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static readonly string[] LimitKeys = ["Timeouts:BackendCall", "Limits:MaxResponseBytes", "Tokens:MaxInlineTokenBytes"];
+
+    private static IEnumerable<string> CapturedLimitPaths(BuilderCaptures built) =>
+        [.. built.Transport is null ? [] : new[] { BackendCallPath, MaxResponseBytesPath }, .. built.InlineLimit is null ? [] : new[] { InlineLimitPath }];
 
     // Host and Shards entirely; of Writes, only the switch (and Writes itself, when it is a value), not other settings under it.
     private static bool IsCovered(string key)
@@ -552,11 +600,26 @@ internal sealed partial class FederationPolicy
         public ValidateOptionsResult Validate(string? name, CaptureCheck options) => CheckCapture(configuration, security, Used);
     }
 
-    // The copy's own failures, then the covered settings read again now, at start, whenever the copy was taken.
-    private sealed class Validator(FederationPolicy policy, IConfiguration configuration, ConfigurationCapture security) : IValidateOptions<StartupCheck>
+    // The copy's own failures, then, read again now at start however early the copy was resolved, the security settings
+    // against the capture and the transport and Redis limits against what the builder read.
+    private sealed class Validator(FederationPolicy policy, IConfiguration configuration, BuilderCaptures built) : IValidateOptions<StartupCheck>
     {
-        public ValidateOptionsResult Validate(string? name, StartupCheck options) =>
-            policy.Failures.Count > 0 ? ValidateOptionsResult.Fail(policy.Failures) : CheckCapture(configuration, security, CoveredSubtrees);
+        public ValidateOptionsResult Validate(string? name, StartupCheck options)
+        {
+            if (policy.Failures.Count > 0)
+            {
+                return ValidateOptionsResult.Fail(policy.Failures);
+            }
+
+            var changed = new List<string>();
+            if (built.Security is { } security && CheckCapture(configuration, security, CoveredSubtrees) is { Failed: true } covered)
+            {
+                changed.AddRange(covered.Failures!);
+            }
+
+            changed.AddRange(CheckLimits(configuration, built));
+            return changed.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(changed);
+        }
     }
 
     /// <summary>Compares settings by key and value, ordinally: a copy is the same generation only if every byte agrees.</summary>

@@ -86,6 +86,41 @@ public sealed class StartupCaptureAgreementTests : IDisposable
         rig.Credentials.Calls.ShouldBe(0);
     }
 
+    /// <summary>
+    /// The limits are compared again when the host starts, not only when the policy copy is first resolved: a reload after
+    /// the copy was resolved (the request pipeline resolves it) and before the host starts fails startup, before any owner
+    /// call or credential use (#95).
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Timeouts:BackendCall", "00:00:05")]
+    [InlineData("Federation:Limits:MaxResponseBytes", "1048576")]
+    public async Task AReloadOfTheTransportSettings_AfterThePolicyIsResolved_FailsStartup(string key, string value)
+    {
+        await using var rig = new CatalogBackendRig();
+        var overlay = new ReloadableSettings([]);
+
+        Exception? failure = await rig.TryStartAsync(overlay: overlay, beforeStart: services =>
+        {
+            services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty("the copy was resolved, and valid, before the reload");
+            overlay.Replace([KeyValuePair.Create(key, (string?)value)]);
+        });
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe($"{key} {Restart}");
+        rig.Owners.East.Requests.ShouldBeEmpty();
+        rig.Owners.West.Requests.ShouldBeEmpty();
+        rig.Credentials.Calls.ShouldBe(0);
+    }
+
+    // The pipeline resolved the continuation store before the reload, with the valid limit, so only startup is asserted.
+    [Fact]
+    public async Task AReloadOfTheInlineTokenLimit_AfterThePolicyIsResolved_FailsStartup()
+    {
+        OptionsValidationException failure = await Should.ThrowAsync<OptionsValidationException>(
+            () => StartSeededAsync([KeyValuePair.Create("Federation:Tokens:MaxInlineTokenBytes", (string?)"1024")], redis: true, afterPolicy: true));
+
+        failure.Message.ShouldBe($"Federation:Tokens:MaxInlineTokenBytes {Restart}");
+    }
+
     [Fact]
     public async Task AnUnrelatedReload_StartsACatalogHost()
     {
@@ -97,7 +132,7 @@ public sealed class StartupCaptureAgreementTests : IDisposable
     }
 
     // A seeded host built from the scripted settings, reloaded to add or change `reload` after the builder has read them.
-    private async Task StartSeededAsync(IEnumerable<KeyValuePair<string, string?>> reload, bool redis)
+    private async Task StartSeededAsync(IEnumerable<KeyValuePair<string, string?>> reload, bool redis, bool afterPolicy = false)
     {
         var setup = new SearchHostSetup();
         if (redis)
@@ -116,10 +151,21 @@ public sealed class StartupCaptureAgreementTests : IDisposable
         builder.Services.AddSingleton(setup.Capabilities!);
         builder.AddPrimarySearch();
         builder.AddStockRedisContinuations();
-        settings.Replace(setup.Settings.Where(s => !reload.Any(r => string.Equals(r.Key, s.Key, StringComparison.OrdinalIgnoreCase))).Concat(reload));
+        void Reload() => settings.Replace(setup.Settings.Where(s => !reload.Any(r => string.Equals(r.Key, s.Key, StringComparison.OrdinalIgnoreCase))).Concat(reload));
+        if (!afterPolicy)
+        {
+            Reload();
+        }
+
         await using WebApplication host = builder.Build();
         host.UseRouting();
         host.UsePrimarySearchBudget();
+        if (afterPolicy)
+        {
+            host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty("the copy was resolved, and valid, before the reload");
+            Reload();
+        }
+
         await host.StartAsync(TestContext.Current.CancellationToken);
         host.Services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
         await host.StopAsync(TestContext.Current.CancellationToken);
