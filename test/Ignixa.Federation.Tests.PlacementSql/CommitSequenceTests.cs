@@ -220,7 +220,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await RowsAsync(db)).ShouldBe(UnsealedClaim, "the server committed; only its reply was lost");
 
         ClaimRun next = await ClaimAsync(Units(db, store), Ledger(db), IntentFor(fixture, fixture.Identities));
-        next.Bodies.ShouldBe(2, "the first body asked for settlement, then the restart ran");
+        next.Bodies.ShouldBe(1, "settlement ran before any body, then only the restart's body ran");
         next.Won.ShouldBe(false);
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         (await RowsAsync(db)).ShouldBe(SealedClaim);
@@ -268,7 +268,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Seal).ShouldBe(0);
 
         ClaimRun next = await ClaimAsync(units, Ledger(db), IntentFor(fixture, fixture.Identities));
-        next.Bodies.ShouldBe(2);
+        next.Bodies.ShouldBe(1, "settlement ran before any body");
         next.Won.ShouldBe(false);
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         (await RowsAsync(db)).ShouldBe(SealedClaim);
@@ -336,7 +336,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         await db.ExecuteAsync($"GRANT INSERT ON OBJECT::[unit].[Seal] TO [{Runtime}];");
         ClaimRun next = await ClaimAsync(units, Ledger(db, runtime), IntentFor(fixture, fixture.Identities));
 
-        next.Bodies.ShouldBe(2);
+        next.Bodies.ShouldBe(1, "settlement ran before any body");
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         store.Count(Boundary.Seal).ShouldBe(1);
         (await RowsAsync(db)).ShouldBe(SealedClaim);
@@ -543,7 +543,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             return 0;
         }, Ct);
 
-        bodies.ShouldBe(2, "the identity key alone asked for settlement, which took the manifest's whole set");
+        bodies.ShouldBe(1, "the identity key alone asked for settlement before the body, and settlement took the manifest's whole set");
         (await RowsAsync(db)).ShouldBe(SealedClaim);
 
         int ledgerOnly = 0;
@@ -619,7 +619,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
         ClaimRun blocked = await ClaimAsync(units, Ledger(db), IntentFor(fixture, fixture.Identities));
         blocked.Failure.ShouldBeOfType<PlacementUnavailableException>();
-        blocked.Bodies.ShouldBe(1, "settlement was Uncertain, so the runner answered 503 without a restart");
+        blocked.Bodies.ShouldBe(0, "settlement ran before the body, was Uncertain, and the runner answered 503 without a restart");
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
     }
 
