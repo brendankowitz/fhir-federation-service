@@ -1,6 +1,6 @@
 # Placement SQL schema
 
-**Status:** P1a. The migration runner and its checks are implemented; the `unit`, `ledger` and `placement` sets are empty, and no host calls the runner yet.
+**Status:** P1a, plus A3.1. The migration runner and its checks are implemented. The `unit` set holds the activation row and the `ledger` set the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` is empty. No host calls the runner or the ledger yet, and the ledger must not be used before the table-structure verification of #97 lands, because `VerifyAsync` does not yet compare table structure.
 
 The placement store keeps its state in one Azure SQL database. Its schema is forward-only: scripts embedded in the binary are applied in a fixed order, each exactly once, and every mismatch the checks can see between the database and the binary is refused rather than repaired. There are no down scripts, no repair command and no automatic fix. The checks cover the applied history, the exact-comparison rule and READ_COMMITTED_SNAPSHOT, not the structure of the tables; see [What verification proves](#what-verification-proves).
 
@@ -19,8 +19,8 @@ A script lives at `src/Ignixa.Federation.Placement.Sql/Migrations/{set}/{NNNN}_{
 | Set | Owner | Contents |
 |---|---|---|
 | `control` | Linden | `0001_control_schema` creates the schema `control`; `0002_schema_migration` creates the history table `[control].[SchemaMigration]`. |
-| `unit` | Rowan | Empty. |
-| `ledger` | Rowan | Empty. |
+| `unit` | Rowan | `0001_unit_schema` creates the schema `unit`; `0002_activation` creates `[unit].[Activation]`, the single activation row (activation ID, database name, gate state, published watermark, identity-key lineage ID). |
+| `ledger` | Rowan | `0001_ledger_schema` creates the schema `ledger`; `0002_intent` creates `[ledger].[Intent]` (one row per ledger key L: state, admission ID, pinned target, sealed replay facts and their key version, row version) and `[ledger].[OperationIdentity]` (the frozen operation identity keys, indexed by identity). |
 | `placement` | Linden | Empty. |
 
 No foreign key crosses sets: a set's objects reference only its own schema, so each owner numbers and evolves their set independently.
@@ -100,11 +100,31 @@ The **runtime** identity runs `VerifyAsync` and nothing else here. It needs `SEL
 ```sql
 GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [runtime];
 GRANT VIEW DEFINITION ON SCHEMA::[control] TO [runtime];
--- When the unit, ledger and placement sets gain scripts, also:
--- GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [runtime];
--- GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [runtime];
+GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [runtime];
+GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [runtime];
+-- When the placement set gains scripts, also:
 -- GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [runtime];
 ```
+
+### Permission sets
+
+The runtime identity's data grants are exactly what its code uses; each slice that adds a statement adds its grant here. A test (`LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml`) holds the runtime to this list: it can verify, claim and read, and every other DML or DDL on these schemas is refused with permission denied.
+
+| Object | Runtime grant | Used by |
+|---|---|---|
+| `[control].[SchemaMigration]` | `SELECT` | `VerifyAsync` |
+| `[unit].[Activation]` | None | No A3.1 runtime code reads it. A3.2's activation fence F, its first runtime reader, adds `SELECT`; `UPDATE` for the gate and the published watermark comes later. |
+| `[ledger].[Intent]` | `SELECT`, `INSERT` | The ledger's claim (insert `Claimed` if L has no row) and read by L. A3.2 onward adds `UPDATE` for transitions; nothing ever deletes. |
+| `[ledger].[OperationIdentity]` | `SELECT`, `INSERT` | The frozen barrier, written with the claim and read with the record. Never updated or deleted. |
+
+```sql
+GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [runtime];
+GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [runtime];
+```
+
+The ledger never stores replay facts unencrypted: `[ledger].[Intent].[Facts]` holds them sealed by an `IReplayFactProtector` (authenticated encryption bound to L, the pinned target in `[TargetShardAlias]`, `[TargetGeneration]` and `[TargetEpoch]`, and the key version, which `[FactsKeyVersion]` records). There is no production protector yet, so the ledger store refuses to start; replay key custody awaits a ruling.
+
+The ledger trusts outcomes, not session settings. A claim is decided by the row its `INSERT … OUTPUT` returns, never by a row count, so `NOCOUNT` cannot mislead it. After writing the identities it confirms, with one aggregate row in the same transaction, that exactly the expected identity keys exist under L; otherwise it fails and nothing commits, so a nonzero `SET ROWCOUNT` cannot leave a truncated barrier. A read is refused unless its stored identities are exactly those the sealed facts recompute, so a truncated read is unavailable, never a smaller set.
 
 A runtime identity without `SELECT` on the history fails either way:
 
@@ -180,4 +200,5 @@ The container tests use SQL authentication against SQL Server on Linux. These ne
 - Microsoft Entra and managed identities for the migrator and the runtime, and that the grants above are sufficient for them. Entra authentication, such as a managed identity, needs SqlClient's separate Azure authentication package, `Microsoft.Data.SqlClient.Extensions.Azure` (the 8.0.x line matches SqlClient 8.0.0), which P1b adds and pins;
 - failover: a session applock is lost when the session is, so a migrator that loses its connection mid-migration must be rerun, and the history must show only fully committed scripts;
 - point-in-time and geo restore, after which the restored database's history is verified like any other;
-- Blob immutability for the placement evidence, which this project does not touch.
+- Blob immutability for the placement evidence, which this project does not touch;
+- for the ledger (A3.1): that `[ledger].[Intent]`'s claim stays unique across a failover (a claim whose commit outcome is unknown is re-read, never retried as new), that a restored database's ledger rows still open with the replay keys of their key versions, and the runtime grants above under an Entra identity. These are Hazel's HA drills; the container tests prove SQL Server behaviour only.

@@ -1,0 +1,68 @@
+using System.Text;
+using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Ledger;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
+
+namespace Ignixa.Federation.Core.UnitTests.Ledger;
+
+/// <summary>
+/// One admission's raw inputs and the ledger values derived from them, for the ledger tests. The raw values (the
+/// Idempotency-Key header, the caller, the resource id and the body) are distinctive so a scan can prove none of them
+/// is persisted.
+/// </summary>
+internal sealed class LedgerFixture
+{
+    public const string Federation = "federation-test";
+    public const string KeyId = "federation-identity.1";
+    public const string InteractionKind = "create";
+    public const string Alias = "k7q2";
+
+    public LedgerFixture(string suffix = "1")
+    {
+        RawIdempotencyKey = $"raw-idempotency-key-5d0c-{suffix}";
+        StableCaller = $"caller-oid-8b14-{suffix}";
+        ResourceIdText = $"resource-id-3e71-{suffix}";
+        Body = $$"""{"resourceType":"Patient","id":"{{ResourceIdText}}","name":[{"family":"Body-Marker-{{suffix}}"}]}""";
+        Identities = [new QualifiedIdentity(ShardAlias.Parse(Alias), ResourceType.Parse("Patient"), ResourceId.Parse(ResourceIdText))];
+        Token = Keys.ProtectIdempotencyKey(Encoding.UTF8.GetBytes(RawIdempotencyKey));
+        LedgerKey = Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, InteractionKind, Token));
+        Fingerprint = Keys.ProtectFingerprint(Encoding.UTF8.GetBytes(Body));
+        AdmissionId = Guid.NewGuid();
+        Target = new Target(ShardAlias.Parse(Alias), 3, 7);
+    }
+
+    public static HmacPlacementKeyProtector Keys { get; } = new(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray(), KeyId);
+
+    public static string CallerScopeHash { get; } = new('c', 64);
+
+    public static string GrantDigest { get; } = new('d', 64);
+
+    public string RawIdempotencyKey { get; }
+
+    public string StableCaller { get; }
+
+    public string ResourceIdText { get; }
+
+    public string Body { get; }
+
+    public QualifiedIdentity[] Identities { get; }
+
+    public string Token { get; }
+
+    public string LedgerKey { get; }
+
+    public string Fingerprint { get; }
+
+    public Guid AdmissionId { get; }
+
+    public Target Target { get; }
+
+    public AdmissionBinding Binding() => new(LedgerKey, AdmissionId, Fingerprint, Target, Identities);
+
+    public LedgerReplayFacts Facts(
+        Guid? admissionId = null, string? fingerprint = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, string? stableCaller = null) =>
+        new(stableCaller ?? StableCaller, InteractionKind, Token, fingerprint ?? Fingerprint, CallerScopeHash, GrantDigest, admissionId ?? AdmissionId, identities ?? Identities);
+
+    public LedgerIntent Intent() => LedgerIntent.Create(Federation, Binding(), Facts(), Keys);
+}

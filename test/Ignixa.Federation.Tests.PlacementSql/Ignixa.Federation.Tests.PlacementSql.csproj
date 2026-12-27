@@ -23,6 +23,12 @@
     <ProjectReference Include="..\..\src\Ignixa.Federation.Placement.Sql\Ignixa.Federation.Placement.Sql.csproj" />
   </ItemGroup>
 
+  <!-- The ledger fixture and the test-only AES-GCM replay fact protector, shared with the Core unit tests. -->
+  <ItemGroup>
+    <Compile Include="..\Ignixa.Federation.Core.UnitTests\Ledger\LedgerFixture.cs" Link="Ledger\LedgerFixture.cs" />
+    <Compile Include="..\Ignixa.Federation.Core.UnitTests\Ledger\TestReplayFactProtector.cs" Link="Ledger\TestReplayFactProtector.cs" />
+  </ItemGroup>
+
   <!-- Test-only migration sets: Cases/{case}/{set}/{NNNN}_{name}.sql, embedded under that path like the production Migrations. -->
   <ItemGroup>
     <EmbeddedResource Include="Cases\**\*" WithCulture="false" LogicalName="Cases/%(RecursiveDir)%(Filename)%(Extension)" />
