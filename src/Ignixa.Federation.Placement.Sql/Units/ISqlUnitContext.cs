@@ -16,6 +16,14 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// have ended it.
 /// </para>
 /// <para>
+/// A provider that inserts or changes a catalog or ledger row through the unit must record the effective change on
+/// the unit (<c>SqlPlacementUnitOfWork.RecordEffectiveChange</c>) <em>before</em> its first write, and doom the unit if
+/// the write fails. Otherwise the unit would commit the row as a unit with no effective change, without evidence or a
+/// seal. The unit cannot detect a forgotten record: the runtime identity has no grant to read the transaction's log
+/// usage (<c>sys.dm_tran_database_transactions</c>), so this, like never ending the transaction, is a provider
+/// obligation.
+/// </para>
+/// <para>
 /// Reads after the unit's locks are taken must be latest-committed: the database runs READ_COMMITTED_SNAPSHOT, so a
 /// provider reads with <c>WITH (READCOMMITTEDLOCK)</c> rather than from the row-version store. Both properties throw
 /// <see cref="InvalidOperationException"/> once the unit is committing, committed, doomed or disposed.

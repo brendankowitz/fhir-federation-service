@@ -61,6 +61,10 @@ internal sealed class SqlPlacementUnits
     private readonly Guid _expectedActivation;
     private readonly string _keyId;
     private readonly int _lockTimeoutMilliseconds;
+
+    // Above the server-side wait (LOCK_TIMEOUT for F, @LockTimeout for K), so the server's own timeout always decides
+    // and the client never abandons a lock request that was still allowed to wait.
+    private readonly int _commandTimeoutSeconds;
     private readonly string _sessionSettings;
 
     /// <param name="connectionString">The runtime identity's connection string.</param>
@@ -89,6 +93,7 @@ internal sealed class SqlPlacementUnits
         _expectedActivation = expectedActivation;
         _keyId = keyId;
         _lockTimeoutMilliseconds = (int)lockTimeout.TotalMilliseconds;
+        _commandTimeoutSeconds = (_lockTimeoutMilliseconds / 1000) + 30;
         _sessionSettings = string.Create(CultureInfo.InvariantCulture, $"SET XACT_ABORT ON; SET LOCK_TIMEOUT {_lockTimeoutMilliseconds};");
     }
 
@@ -137,10 +142,13 @@ internal sealed class SqlPlacementUnits
         catch (Exception failure)
         {
             await AbandonAsync(connection, transaction).ConfigureAwait(false);
-            if (failure is SqlException sql)
+
+            // SqlClient's own failures (a SqlException can quote key values; an InvalidOperationException reports, say, an
+            // exhausted pool) never leave here as they are: cancellation first, then the payload-free signals.
+            if (failure is SqlException or InvalidOperationException)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                throw IsDeadlock(sql) ? new PlacementDeadlockVictimException() : new PlacementUnavailableException();
+                throw failure is SqlException sql && IsDeadlock(sql) ? new PlacementDeadlockVictimException() : new PlacementUnavailableException();
             }
 
             throw;
@@ -176,16 +184,18 @@ internal sealed class SqlPlacementUnits
         {
             return await body(unit, cancellationToken).ConfigureAwait(false);
         }
-        catch (SqlException sql) when (!cancellationToken.IsCancellationRequested)
+        catch (SqlException sql)
         {
-            // The server has already rolled back a deadlock victim; anything else dooms the unit, which disposal rolls back.
-            if (IsDeadlock(sql) && !unit.CommitStarted)
+            // Never rethrown: its message can quote key values. The server has already rolled back a deadlock victim;
+            // anything else dooms the unit, which disposal rolls back. Cancellation wins over both.
+            if (IsDeadlock(sql) && !unit.CommitStarted && !cancellationToken.IsCancellationRequested)
             {
                 unit.MarkDeadlockVictim();
                 throw new PlacementDeadlockVictimException();
             }
 
             unit.Doom();
+            cancellationToken.ThrowIfCancellationRequested();
             throw new PlacementUnavailableException();
         }
     }
@@ -218,7 +228,7 @@ internal sealed class SqlPlacementUnits
 
     private async Task TakeFenceAsync(SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
-        await using var read = new SqlCommand(Fence, connection, transaction);
+        await using var read = new SqlCommand(Fence, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
         await using SqlDataReader row = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         // A missing row or any null (DBNull) value fails the type patterns, so it fails closed like a mismatch.
         if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false)
@@ -234,7 +244,7 @@ internal sealed class SqlPlacementUnits
 
     private async Task TakeAsync(SqlConnection connection, SqlTransaction transaction, PlacementLockKey key, CancellationToken cancellationToken)
     {
-        await using var take = new SqlCommand(GetAppLock, connection, transaction);
+        await using var take = new SqlCommand(GetAppLock, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
         take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = key.LockName });
         take.Parameters.Add(new SqlParameter("@timeout", SqlDbType.Int) { Value = _lockTimeoutMilliseconds });
 

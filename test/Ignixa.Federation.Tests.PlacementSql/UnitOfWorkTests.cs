@@ -202,8 +202,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     }
 
     /// <summary>
-    /// Canonical order leaves no lock cycle: many concurrent units over overlapping random key sets never deadlock, so
-    /// no body ever runs twice.
+    /// Canonical order leaves no lock cycle: many concurrent units over overlapping random key sets never deadlock. Units
+    /// are opened with BeginAsync directly, not through the runner, so a deadlock while taking K (which the runner would
+    /// quietly retry) fails the test.
     /// </summary>
     [Fact]
     public async Task OverlappingRandomUnits_NeverDeadlock()
@@ -215,31 +216,28 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Ledger, '2'), Key(PlacementLockClass.Placement, '1'),
             Key(PlacementLockClass.Identity, '1'), Key(PlacementLockClass.Identity, '2'), Key(PlacementLockClass.EvidenceHead, '1'),
         ];
+
         // A fixed seed, so a failure reproduces; this shuffles test inputs and protects nothing.
 #pragma warning disable CA5394
         var random = new Random(20261227);
-        int opened = 0;
-        int bodies = 0;
-
-        for (int round = 0; round < 20; round++)
-        {
-            Task[] concurrent = [.. Enumerable.Range(0, 6).Select(_ =>
-            {
-                PlacementLockSet locks = PlacementLockSet.Create(pool.OrderBy(_ => random.Next()).Take(random.Next(1, 5)));
+        PlacementLockSet[][] rounds = [.. Enumerable.Range(0, 20).Select(_ => Enumerable.Range(0, 6)
+            .Select(_ => PlacementLockSet.Create(pool.OrderBy(_ => random.Next()).Take(random.Next(1, 5)))).ToArray())];
 #pragma warning restore CA5394
-                Interlocked.Increment(ref opened);
-                return units.RunAsync(locks, async (unit, token) =>
-                {
-                    Interlocked.Increment(ref bodies);
-                    await Task.Yield();
-                    await unit.CommitAsync([], token);
-                    return 0;
-                }, Ct);
-            })];
-            await Task.WhenAll(concurrent);
+        int committed = 0;
+
+        foreach (PlacementLockSet[] round in rounds)
+        {
+            await Task.WhenAll(round.Select(async locks =>
+            {
+                // A PlacementDeadlockVictimException here fails the test.
+                await using SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct);
+                await Task.Yield();
+                await unit.CommitAsync([], Ct);
+                Interlocked.Increment(ref committed);
+            }));
         }
 
-        bodies.ShouldBe(opened, "no unit was restarted as a deadlock victim");
+        committed.ShouldBe(rounds.Sum(round => round.Length));
     }
 
     [Fact]
@@ -506,8 +504,8 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
 
     /// <summary>
     /// Closing the gate takes exclusive F (an exclusive, held lock on the same row) and waits for every open unit holding
-    /// shared F to end; a unit that opens while the close is pending waits behind it, and then, like any unit opened after
-    /// the close, gets 503.
+    /// shared F to end. A unit that opens while the close is still open is seen waiting behind it; once the close
+    /// commits, that unit gets 503, as does any unit opened afterwards.
     /// </summary>
     [Fact]
     public async Task ClosingTheGate_WaitsForOpenUnits_AndUnitsAfterItGet503()
@@ -515,19 +513,20 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         await using TestDatabase db = await ActivatedAsync();
         SqlPlacementUnits units = Units(db);
         SqlPlacementUnitOfWork open = await units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        await using var closer = new SqlConnection(db.ConnectionString);
+        await closer.OpenAsync(Ct);
+        await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
+        await using var command = new SqlCommand(
+            """
+            SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;
+            UPDATE [unit].[Activation] SET [GateState] = 'Closed' WHERE [Singleton] = 1;
+            """,
+            closer,
+            closing);
         Task close;
-        Task<SqlPlacementUnitOfWork> waiting;
         try
         {
-            close = db.ExecuteAsync(
-                """
-                SET XACT_ABORT ON;
-                BEGIN TRANSACTION;
-                SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;
-                UPDATE [unit].[Activation] SET [GateState] = 'Closed' WHERE [Singleton] = 1;
-                WAITFOR DELAY '00:00:01';
-                COMMIT;
-                """);
+            close = command.ExecuteNonQueryAsync(Ct);
             await WaitForRowLockWaitAsync(db);
             close.IsCompleted.ShouldBeFalse("the close waits for the open unit's shared F");
 
@@ -538,11 +537,80 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             await open.DisposeAsync();
         }
 
-        // The close now holds exclusive F for its last second: a unit opening now waits behind it, then reads it closed.
-        waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
-        await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
+        // The close now holds exclusive F, uncommitted. A unit opening now must be seen waiting behind it.
         await close.WaitAsync(Long, Ct);
+        Task<SqlPlacementUnitOfWork> waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
+        await WaitForRowLockWaitAsync(db);
+        waiting.IsCompleted.ShouldBeFalse("the opening unit waits behind exclusive F");
+
+        await closing.CommitAsync(Ct);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
         await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '3')), Ct));
+    }
+
+    /// <summary>
+    /// A SQL failure in a body never leaves as itself: a duplicate key's message quotes the key, so the run fails with the
+    /// payload-free 503, and when the caller's token was cancelled, with OperationCanceledException; neither carries the
+    /// key or the SQL error.
+    /// </summary>
+    [Fact]
+    public async Task ASqlFailureInABody_IsSanitized_AndCancellationWins()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+
+        PlacementUnavailableException unavailable = await Should.ThrowAsync<PlacementUnavailableException>(() =>
+            Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
+            {
+                await ProbeAsync(unit, 4242, token);
+                await ProbeAsync(unit, 4242, token);
+                return 0;
+            }, Ct));
+
+        unavailable.InnerException.ShouldBeNull();
+        unavailable.ToString().ShouldNotContain("4242");
+        unavailable.ToString().ShouldNotContain("UnitProbe");
+
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        OperationCanceledException cancelled = await Should.ThrowAsync<OperationCanceledException>(() =>
+            Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '2')), async (unit, _) =>
+            {
+                await ProbeAsync(unit, 4343, CancellationToken.None);
+                await cancel.CancelAsync();
+                await ProbeAsync(unit, 4343, CancellationToken.None);
+                return 0;
+            }, cancel.Token));
+
+        cancelled.InnerException.ShouldBeNull();
+        cancelled.ToString().ShouldNotContain("4343");
+        cancelled.ToString().ShouldNotContain("UnitProbe");
+    }
+
+    /// <summary>
+    /// The client never gives up on a lock request the server may still grant: with a 45-second lock timeout, a K lock
+    /// released after 32 seconds (past SqlClient's default 30-second command timeout) is acquired.
+    /// </summary>
+    [Fact]
+    public async Task AKLockReleasedAfterTheDefaultCommandTimeout_IsStillAcquired()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementLockKey key = Key(PlacementLockClass.Identity, '5');
+        AppLockSession holder = await AppLockSession.OpenAsync(db);
+        Task<SqlPlacementUnitOfWork> opening;
+        try
+        {
+            (await holder.TakeAsync(key.LockName, TimeSpan.Zero)).ShouldBeGreaterThanOrEqualTo(0);
+            opening = Units(db, TimeSpan.FromSeconds(45)).BeginAsync(Set(key), Ct);
+            await WaitForAppLockWaitAsync(db);
+            await Task.Delay(TimeSpan.FromSeconds(32), Ct);
+            opening.IsFaulted.ShouldBeFalse("the request is still within its 45-second lock timeout");
+        }
+        finally
+        {
+            await holder.DisposeAsync();
+        }
+
+        await using SqlPlacementUnitOfWork unit = await opening.WaitAsync(Long, Ct);
+        (await IsHeldAsync(db, key.LockName)).ShouldBeTrue();
     }
 
     [Fact]

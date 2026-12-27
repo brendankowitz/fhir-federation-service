@@ -186,6 +186,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
+        // The probe ran without the caller's token; a cancellation that arrived meanwhile still rolls back, because
+        // COMMIT has not been sent.
+        if (cancellationToken.IsCancellationRequested)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
         Commit = SqlUnitCommit.Unknown;
         try
         {

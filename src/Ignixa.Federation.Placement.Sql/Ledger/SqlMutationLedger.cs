@@ -6,6 +6,7 @@ using System.Text;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
 
 namespace Ignixa.Federation.Placement.Sql.Ledger;
@@ -97,7 +98,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var transaction = (SqlTransaction)await connection
                 .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
-            if (!await TryClaimAsync(intent, connection, transaction, cancellationToken).ConfigureAwait(false))
+            if (!await ClaimAsync(intent, connection, transaction, cancellationToken).ConfigureAwait(false))
             {
                 // L already has a record: nothing was written.
                 await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
@@ -115,16 +116,50 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     /// <summary>
-    /// Claims <paramref name="intent"/> on a caller's connection and transaction, which it never commits or rolls back:
-    /// the claim the unit of work will run inside its own transaction. Whatever the session's settings, it inserts the
-    /// identities only when it inserted the intent.
+    /// Claims <paramref name="intent"/> inside <paramref name="unit"/>, enlisted in its transaction: the ledger's only
+    /// enlisted claim. It records the effective change on the unit before its first write, so a unit holding a claim can
+    /// never commit as one with no effective change (A3.2 refuses every effective change; A3.3 seals it), and any
+    /// failure dooms the unit.
     /// </summary>
-    /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record and nothing was written.</returns>
-    /// <exception cref="ArgumentException">
-    /// The intent was built for another federation or identity key: its facts do not rebuild its L or its operation
-    /// identity keys with this store's. Nothing is written.
-    /// </exception>
-    internal async Task<bool> TryClaimAsync(LedgerIntent intent, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record.</returns>
+    /// <exception cref="ArgumentException">The intent was built for another federation or identity key; nothing is written.</exception>
+    /// <exception cref="PlacementUnavailableException">The claim failed or did not write what it should; the unit is doomed.</exception>
+    /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
+    internal async Task<bool> TryClaimAsync(LedgerIntent intent, SqlPlacementUnitOfWork unit, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(intent);
+        ArgumentNullException.ThrowIfNull(unit);
+
+        // Before any write: whatever happens next, this unit now has an effective change.
+        unit.RecordEffectiveChange();
+        ISqlUnitContext context = unit;
+        try
+        {
+            return await ClaimAsync(intent, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException sql)
+        {
+            if (sql.Errors.Cast<SqlError>().Any(error => error.Number == SqlPlacementUnits.DeadlockVictimError) && !cancellationToken.IsCancellationRequested)
+            {
+                unit.MarkDeadlockVictim();
+                throw new PlacementDeadlockVictimException();
+            }
+
+            unit.Doom();
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new PlacementUnavailableException();
+        }
+        catch
+        {
+            unit.Doom();
+            throw;
+        }
+    }
+
+    // The claim's statements on a connection and transaction it never commits or rolls back: the standalone claim's own,
+    // or a unit's through TryClaimAsync(intent, unit). Never exposed, so no caller can write a claim into a unit's
+    // transaction without the unit knowing.
+    private async Task<bool> ClaimAsync(LedgerIntent intent, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(intent);
         AdmissionBinding binding = intent.Binding;

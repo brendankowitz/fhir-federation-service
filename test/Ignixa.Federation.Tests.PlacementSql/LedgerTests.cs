@@ -7,6 +7,7 @@ using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Ledger;
 using Ignixa.Federation.Placement.Sql;
 using Ignixa.Federation.Placement.Sql.Ledger;
+using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
 using Shouldly;
 
@@ -166,38 +167,61 @@ public sealed class LedgerTests(SqlServerContainer sql)
     }
 
     /// <summary>
-    /// A session with NOCOUNT ON reports no row counts, so a skipped insert cannot be told apart by its count. The claim
-    /// decides by the row it actually inserted: a second claim for the same L writes nothing, not even identities.
+    /// A claim enlisted in a unit records an effective change before it writes. A3.2 cannot seal one, so the unit's commit
+    /// is refused and nothing commits: the claim can never ride a unit's transaction as a unit with no effective change.
     /// </summary>
     [Fact]
-    public async Task ASecondClaim_OnASessionWithNocountOn_WritesNothing()
+    public async Task AClaimThroughAUnit_Is503_AndNothingCommits()
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        await using var connection = new SqlConnection(db.ConnectionString);
-        await connection.OpenAsync(Ct);
-        await TestDatabase.ExecuteAsync(connection, "SET NOCOUNT ON;");
+        bool claimed = false;
 
-        await using (var first = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        SqlPlacementUnits units = await UnitsAsync(db);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(UnitLocks, async (unit, token) =>
         {
-            (await ledger.TryClaimAsync(fixture.Intent(), connection, first, Ct)).ShouldBeTrue();
-            await first.CommitAsync(Ct);
-        }
+            claimed = await ledger.TryClaimAsync(fixture.Intent(), unit, token);
+            await unit.CommitAsync([], token);
+            return 0;
+        }, Ct));
 
+        claimed.ShouldBeTrue("the claim was written in the unit's transaction");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+    }
+
+    /// <summary>
+    /// A session with NOCOUNT ON reports no row counts, so a skipped insert cannot be told apart by its count. The claim
+    /// decides by the row it actually inserted: a second claim for the same L, in a unit whose session has NOCOUNT ON,
+    /// reports that L already has a record.
+    /// </summary>
+    [Fact]
+    public async Task ASecondClaim_OnASessionWithNocountOn_ReportsTheExistingRecord()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        (await ledger.TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
         string before = await RowsAsync(db);
-        await using (var second = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
-        {
-            (await ledger.TryClaimAsync(IntentWithNewAdmission(fixture, [AnotherIdentity]), connection, second, Ct)).ShouldBeFalse();
-            await second.CommitAsync(Ct);
-        }
+        bool? second = null;
 
+        SqlPlacementUnits units = await UnitsAsync(db);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(UnitLocks, async (unit, token) =>
+        {
+            await SetOnUnitSessionAsync(unit, "SET NOCOUNT ON;", token);
+            second = await ledger.TryClaimAsync(IntentWithNewAdmission(fixture, [AnotherIdentity]), unit, token);
+            await unit.CommitAsync([], token);
+            return 0;
+        }, Ct));
+
+        second.ShouldBe(false);
         (await RowsAsync(db)).ShouldBe(before);
     }
 
     /// <summary>
     /// SET ROWCOUNT 1 on the claim's session silently truncates the two-row identity insert. The claim checks what it
-    /// actually wrote, fails, and nothing commits: a fresh connection finds neither the intent nor any identity.
+    /// actually wrote and fails, dooming its unit; a fresh connection finds neither the intent nor any identity.
     /// </summary>
     [Fact]
     public async Task ARowcountOnTheClaimSession_FailsTheClaim_AndNothingCommits()
@@ -206,15 +230,17 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
         LedgerIntent twoIdentities = IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]);
-        await using (var connection = new SqlConnection(db.ConnectionString))
+        Exception? claimFailure = null;
+
+        SqlPlacementUnits units = await UnitsAsync(db);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(UnitLocks, async (unit, token) =>
         {
-            await connection.OpenAsync(Ct);
-            await TestDatabase.ExecuteAsync(connection, "SET ROWCOUNT 1;");
-            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct);
+            await SetOnUnitSessionAsync(unit, "SET ROWCOUNT 1;", token);
+            claimFailure = await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(twoIdentities, unit, token));
+            throw claimFailure;
+        }, Ct));
 
-            await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(twoIdentities, connection, transaction, Ct));
-        }
-
+        claimFailure.ShouldNotBeNull();
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
@@ -347,6 +373,37 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await db.ExecuteAsync("DELETE FROM [unit].[Activation];");
         await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(Insert, new SqlParameter("@keyId", "not a key id")));
         await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(Insert.Replace("'Closed'", "'Ajar'", StringComparison.Ordinal), new SqlParameter("@keyId", LedgerFixture.KeyId)));
+    }
+
+    private const string UnitKeyId = "federation-key-1";
+
+    private static readonly Guid UnitActivation = Guid.Parse("7c1d9e2a-4b3f-4e8a-9c6d-1f2e3a4b5c6d");
+
+    private static PlacementLockSet UnitLocks { get; } =
+        PlacementLockSet.Create([PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('1', 64), UnitKeyId)]);
+
+    // Opens units on this database: the activation row the unit of work's fence F requires, then the unit opener.
+    private static async Task<SqlPlacementUnits> UnitsAsync(TestDatabase db)
+    {
+        await db.ExecuteAsync(
+            "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
+            new SqlParameter("@activation", UnitActivation),
+            new SqlParameter("@keyId", UnitKeyId));
+        return new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, UnitKeyId, TimeSpan.FromSeconds(60));
+    }
+
+    private static async Task SetOnUnitSessionAsync(ISqlUnitContext unit, string setting, CancellationToken token)
+    {
+        SqlCommand command = setting switch
+        {
+            "SET NOCOUNT ON;" => new SqlCommand("SET NOCOUNT ON;", unit.Connection, unit.Transaction),
+            "SET ROWCOUNT 1;" => new SqlCommand("SET ROWCOUNT 1;", unit.Connection, unit.Transaction),
+            _ => throw new ArgumentOutOfRangeException(nameof(setting)),
+        };
+        await using (command)
+        {
+            await command.ExecuteNonQueryAsync(token);
+        }
     }
 
     private async Task<TestDatabase> MigratedAsync()
