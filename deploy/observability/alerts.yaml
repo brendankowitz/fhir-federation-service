@@ -2,8 +2,15 @@
 #
 # Metric names are the OpenTelemetry instruments as Prometheus receives them over OTLP: dots become underscores,
 # counters gain _total, and a histogram in seconds gains _seconds (federation.request.duration ->
-# federation_request_duration_seconds_bucket). Each replica is one `instance`. Thresholds marked STARTING are not
-# measured on native backends: tune them on your own traffic.
+# federation_request_duration_seconds_bucket). Each replica is one `instance`, and each deployment one `job`: the receiver
+# builds job from service.namespace and service.name, so give each deployment that shares a Prometheus its own
+# service.namespace (OTEL_RESOURCE_ATTRIBUTES=service.namespace=<deployment>) and every rule below is evaluated per job.
+# Thresholds marked STARTING are not measured on native backends: tune them on your own traffic.
+# Load a new version of these rules only after every replica runs the release that exports what they read, and a full
+# 10-minute window of its data has been collected (docs/site/observability.md, "Rolling out new rules").
+#
+# The counters behind increase() and the ratio alerts are exported at zero from start (failure outcomes included), so a
+# first burst is counted rather than lost as a series' first sample.
 groups:
   - name: ignixa-federation
     rules:
@@ -16,10 +23,10 @@ groups:
       # blip trips every replica once.
       - alert: FederationShardBreakerOpen
         expr: |
-          max by (shard) (
+          max by (job, shard) (
             (federation_shard_breaker_state > 0)
-            and on (shard, instance)
-            (sum by (shard, instance) (increase(federation_shard_breaker_transitions_total{to="open"}[10m])) >= 3)
+            and on (job, shard, instance)
+            (sum by (job, shard, instance) (increase(federation_shard_breaker_transitions_total{to="open"}[10m])) >= 3)
           )
         for: 2m
         labels:
@@ -36,12 +43,12 @@ groups:
       - alert: FederationShardErrorRatio
         expr: |
           (
-            sum by (shard) (rate(federation_shard_calls_total{outcome=~"timeout|throttled|server_error|transport|malformed"}[10m]))
+            sum by (job, shard) (rate(federation_shard_calls_total{outcome=~"timeout|throttled|server_error|transport|malformed"}[10m]))
             /
-            sum by (shard) (rate(federation_shard_calls_total{outcome!="cancelled"}[10m]))
+            sum by (job, shard) (rate(federation_shard_calls_total{outcome!="cancelled"}[10m]))
           ) > 0.05
-          and on (shard)
-          sum by (shard) (increase(federation_shard_calls_total{outcome!="cancelled"}[10m])) >= 100
+          and on (job, shard)
+          sum by (job, shard) (increase(federation_shard_calls_total{outcome!="cancelled"}[10m])) >= 100
         for: 5m
         labels:
           severity: ticket
@@ -52,7 +59,7 @@ groups:
       # (credential_unavailable, before any send). Credentials do not heal themselves.
       - alert: FederationShardAuthFailing
         expr: |
-          sum by (shard) (
+          sum by (job, shard) (
             increase(federation_shard_calls_total{outcome="auth_failure"}[15m])
             or increase(federation_shard_calls_unsent_total{reason="credential_unavailable"}[15m])
           ) >= 3
@@ -62,22 +69,38 @@ groups:
         annotations:
           summary: "The federation credential for shard {{ $labels.shard }} is refused or unavailable."
 
-      # No replica is ready, by the overall readiness each replica publishes (healthy or degraded is ready; a replica with
-      # no readiness checks reports healthy). With no series at all, `or vector(0)` counts zero ready. Pushed series get
-      # no staleness markers: a replica that dies keeps its last value until Prometheus's lookback window (5m by default)
-      # passes its last export, so a dead fleet pages at most lookback + one export interval + `for` after the last push.
+      # No replica of a deployment is ready, by the overall readiness each replica publishes (healthy or degraded is ready;
+      # a replica with no readiness checks reports healthy). Every deployment (job) that exported readiness, or its startup
+      # request-result zero for route="search", result="ok" (one series every host baselines), in the last day is expected, so one that dies before its first readiness publication counts; one with no ready replica now fires, including when none of its series remain, so one healthy
+      # deployment never hides another. With no readiness series at all, absent() fires. Pushed series get no staleness
+      # markers: a replica that dies keeps its last value until Prometheus's lookback window (5m by default) passes its
+      # last export, so a dead deployment pages at most lookback + one export interval + `for` after its last push. A
+      # deployment silent for over a day drops out of the expected set: add an absent() rule per job to page for ever.
+      # The rule can't tell a retired deployment from a dead one: retiring a deployment, or changing its job (first setting
+      # service.namespace, or renaming one), pages for the old job until it leaves the 1-day window, so silence
+      # alertname="FederationNoReadyReplicas", job="<old job>" for 25 hours when you do (docs/site/observability.md).
       - alert: FederationNoReadyReplicas
         expr: |
-          (count(federation_health_status >= 1) or vector(0)) == 0
+          (
+            (
+              group by (job) (max_over_time(federation_health_status[1d]))
+              or
+              group by (job) (max_over_time(federation_requests_results_total{route="search",result="ok"}[1d]))
+            )
+            unless on (job)
+            (count by (job) (federation_health_status >= 1) > 0)
+          )
+          or on ()
+          absent(federation_health_status)
         for: 1m
         labels:
           severity: page
         annotations:
-          summary: "No federation replica is ready."
+          summary: "No federation replica{{ if $labels.job }} of {{ $labels.job }}{{ end }} is ready."
 
       - alert: FederationReplicaNotReady
         expr: |
-          min by (instance, check) (federation_health_check_status) == 0
+          min by (job, instance, check) (federation_health_check_status) == 0
         for: 5m
         labels:
           severity: ticket
@@ -87,7 +110,7 @@ groups:
       # Degraded keeps a replica ready (for example, the write path is unavailable while reads still work).
       - alert: FederationReplicaDegraded
         expr: |
-          min by (instance, check) (federation_health_check_status) == 1
+          min by (job, instance, check) (federation_health_check_status) == 1
         for: 15m
         labels:
           severity: ticket
@@ -98,7 +121,7 @@ groups:
       # never reaches; a sustained second of refusals each second deserves a look.
       - alert: FederationCallersThrottled
         expr: |
-          sum(rate(federation_caller_rejections_total{reason=~"principal_rate|principal_concurrency"}[10m])) > 1
+          sum by (job) (rate(federation_caller_rejections_total{reason=~"principal_rate|principal_concurrency"}[10m])) > 1
         for: 10m
         labels:
           severity: ticket
@@ -108,7 +131,7 @@ groups:
       # STARTING: a replica sheds load (16 in flight) or cannot track another principal (10,000).
       - alert: FederationReplicaSaturated
         expr: |
-          sum by (instance) (rate(federation_caller_rejections_total{reason=~"process_concurrency|principal_capacity"}[5m])) > 0.1
+          sum by (job, instance) (rate(federation_caller_rejections_total{reason=~"process_concurrency|principal_capacity"}[5m])) > 0.1
         for: 5m
         labels:
           severity: ticket
@@ -117,7 +140,7 @@ groups:
 
       - alert: FederationContinuationStoreDown
         expr: |
-          min by (instance) (federation_health_check_status{check="continuation-redis"}) == 0
+          min by (job, instance) (federation_health_check_status{check="continuation-redis"}) == 0
         for: 5m
         labels:
           severity: page
@@ -129,12 +152,12 @@ groups:
       - alert: FederationPagingFailures
         expr: |
           (
-            sum(rate(federation_continuations_total{outcome=~"gone|unavailable|failed|timeout"}[15m]))
+            sum by (job) (rate(federation_continuations_total{outcome=~"gone|unavailable|failed|timeout"}[15m]))
             /
-            sum(rate(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m]))
+            sum by (job) (rate(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m]))
           ) > 0.02
-          and
-          sum(increase(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m])) >= 50
+          and on (job)
+          sum by (job) (increase(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m])) >= 50
         for: 5m
         labels:
           severity: ticket
@@ -142,18 +165,19 @@ groups:
           summary: "More than 2% of continuation pages are failing."
 
       # The measured 502 rate was 2.6% at 16 owners and 3.1% at 50 under an injected 0.1% per-owner failure rate;
-      # 5% clears that noise floor. STARTING until measured on native backends. The guard needs 100 requests. Requests the
-      # client ended (client_closed) or was too slow to take (transmission_deadline) are the caller's doing and are left
-      # out of both sides; a request deadline (504) counts.
+      # 5% clears that noise floor. STARTING until measured on native backends. The guard needs 100 requests. It counts
+      # federation_requests_results_total, whose result is ok, server_error (any 5xx the server caused, a request deadline's
+      # 504 included) or client_caused (the client ended the request, or was too slow to take it): the last is left out of
+      # both sides. Unlike federation_requests_total, every route and result exists at zero from start.
       - alert: FederationErrorRatio
         expr: |
           (
-            sum(rate(federation_requests_total{route=~"search|read",status=~"5..",cause!~"client_closed|transmission_deadline"}[10m]))
+            sum by (job) (rate(federation_requests_results_total{route=~"search|read",result="server_error"}[10m]))
             /
-            sum(rate(federation_requests_total{route=~"search|read",cause!~"client_closed|transmission_deadline"}[10m]))
+            sum by (job) (rate(federation_requests_results_total{route=~"search|read",result=~"ok|server_error"}[10m]))
           ) > 0.05
-          and
-          sum(increase(federation_requests_total{route=~"search|read",cause!~"client_closed|transmission_deadline"}[10m])) >= 100
+          and on (job)
+          sum by (job) (increase(federation_requests_results_total{route=~"search|read",result=~"ok|server_error"}[10m])) >= 100
         for: 5m
         labels:
           severity: page
@@ -164,9 +188,9 @@ groups:
       # times the 50-owner figure. STARTING until native latency is measured.
       - alert: FederationSearchLatencyP95
         expr: |
-          histogram_quantile(0.95, sum by (le) (rate(federation_request_duration_seconds_bucket{route="search",status="200",cause="completed"}[15m]))) > 0.3
-          and
-          sum(increase(federation_request_duration_seconds_count{route="search",status="200",cause="completed"}[15m])) >= 100
+          histogram_quantile(0.95, sum by (job, le) (rate(federation_request_duration_seconds_bucket{route="search",status="200",cause="completed"}[15m]))) > 0.3
+          and on (job)
+          sum by (job) (increase(federation_request_duration_seconds_count{route="search",status="200",cause="completed"}[15m])) >= 100
         for: 15m
         labels:
           severity: ticket
@@ -194,7 +218,7 @@ groups:
         labels:
           severity: ticket
         annotations:
-          summary: "Replay key version {{ $labels.key_version }} of {{ $labels.job }} has reserved at least 2^27 encryptions; make a new key version current."
+          summary: "Replay key version {{ $labels.key_version }}{{ if $labels.job }} of {{ $labels.job }}{{ end }} has reserved at least 2^27 encryptions; make a new key version current."
 
       # A refill refused because the key version reached 2^28 (limit) or has no provisioned counter row (missing): every
       # ledger write sealed under that version fails with 503 until a new, provisioned version is current. Each series is
@@ -216,4 +240,4 @@ groups:
         labels:
           severity: page
         annotations:
-          summary: "Replay key version {{ $labels.key_version }} of {{ $labels.job }} refuses encryptions ({{ $labels.reason }}); ledger writes under it fail."
+          summary: "Replay key version {{ $labels.key_version }}{{ if $labels.job }} of {{ $labels.job }}{{ end }} refuses encryptions ({{ $labels.reason }}); ledger writes under it fail."

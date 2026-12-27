@@ -1,7 +1,9 @@
 # promtool unit tests for alerts.yaml: `promtool test rules deploy/observability/alerts.test.yaml`.
 #
-# Every series carries the labels Prometheus's OTLP receiver gives the exported metrics: job (service.name), instance
-# (service.instance.id) and otel_scope_name, plus the instrument's own attributes.
+# Every series carries the labels Prometheus's OTLP receiver gives the exported metrics: job (service.name, or
+# service.namespace/service.name when a namespace is set), instance (service.instance.id) and otel_scope_name, plus the
+# instrument's own attributes. Every rule is evaluated per job, so deployments sharing one Prometheus never mask or dilute
+# each other.
 rule_files:
   - alerts.yaml
 
@@ -25,6 +27,7 @@ tests:
         alertname: FederationShardBreakerOpen
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
               shard: east
             exp_annotations:
@@ -66,6 +69,7 @@ tests:
         alertname: FederationShardBreakerOpen
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
               shard: west
             exp_annotations:
@@ -101,6 +105,7 @@ tests:
         alertname: FederationShardErrorRatio
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: ticket
               shard: east
             exp_annotations:
@@ -121,11 +126,13 @@ tests:
         alertname: FederationShardAuthFailing
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
               shard: north
             exp_annotations:
               summary: "The federation credential for shard north is refused or unavailable."
           - exp_labels:
+              job: ignixa-federation
               severity: page
               shard: west
             exp_annotations:
@@ -156,6 +163,7 @@ tests:
         alertname: FederationPagingFailures
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: ticket
             exp_annotations:
               summary: "More than 2% of continuation pages are failing."
@@ -180,9 +188,10 @@ tests:
         alertname: FederationNoReadyReplicas
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
             exp_annotations:
-              summary: "No federation replica is ready."
+              summary: "No federation replica of ignixa-federation is ready."
   - interval: 1m
     input_series:
       - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
@@ -204,9 +213,10 @@ tests:
         alertname: FederationNoReadyReplicas
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
             exp_annotations:
-              summary: "No federation replica is ready."
+              summary: "No federation replica of ignixa-federation is ready."
 
   # 6. Per check: an unhealthy check pages nothing on its own but tickets after 5m; a degraded one after 15m; the stock
   # Redis check down pages as the continuation store.
@@ -221,6 +231,7 @@ tests:
         alertname: FederationReplicaNotReady
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: ticket
               instance: r1
               check: search-capabilities
@@ -237,6 +248,7 @@ tests:
         alertname: FederationReplicaDegraded
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: ticket
               instance: r1
               check: write-ledger
@@ -253,6 +265,7 @@ tests:
         alertname: FederationContinuationStoreDown
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
               instance: r1
             exp_annotations:
@@ -271,6 +284,7 @@ tests:
         alertname: FederationCallersThrottled
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: ticket
             exp_annotations:
               summary: "Callers are being throttled by their per-principal limits."
@@ -300,20 +314,22 @@ tests:
         alertname: FederationReplicaSaturated
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: ticket
               instance: a
             exp_annotations:
               summary: "Replica a is refusing requests at capacity."
 
   # 9. Request 5xx: request deadlines (504) and shard failures (502) above 5% fire; requests the client ended or was too
-  # slow to take count on neither side; a quiet service below the 100-request guard does not fire.
+  # slow to take (client_caused) count on neither side; other routes don't count; a quiet service below the 100-request
+  # guard does not fire.
   - interval: 1m
     input_series:
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="completed"}'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="ok"}'
         values: '0+100x20'
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="504",issue="timeout",cause="request_deadline"}'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="server_error"}'
         values: '0+6x20'
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="read",status="502",issue="exception",cause="completed"}'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="read",result="server_error"}'
         values: '0+4x20'
     alert_rule_test:
       - eval_time: 15m
@@ -321,27 +337,28 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: page
+              job: ignixa-federation
             exp_annotations:
               summary: "More than 5% of searches and reads are failing with 5xx."
   - interval: 1m
     input_series:
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="completed"}'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="ok"}'
         values: '0+100x20'
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="499",issue="none",cause="client_closed"}'
-        values: '0+80x20'
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="transmission_deadline"}'
-        values: '0+80x20'
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="502",issue="exception",cause="completed"}'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="client_caused"}'
+        values: '0+160x20'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="server_error"}'
         values: '0+2x20'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="metadata",result="server_error"}'
+        values: '0+50x20'
     alert_rule_test:
       - eval_time: 15m
         alertname: FederationErrorRatio
         exp_alerts: []
   - interval: 1m
     input_series:
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="200",issue="none",cause="completed"}'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="ok"}'
         values: '0+3x20'
-      - series: 'federation_requests_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",status="502",issue="exception",cause="completed"}'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="server_error"}'
         values: '0+3x20'
     alert_rule_test:
       - eval_time: 15m
@@ -369,6 +386,7 @@ tests:
         alertname: FederationSearchLatencyP95
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: ticket
             exp_annotations:
               summary: "Search p95 latency is above 300 ms."
@@ -441,6 +459,7 @@ tests:
         alertname: FederationShardBreakerOpen
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
               shard: east
             exp_annotations:
@@ -456,6 +475,7 @@ tests:
         alertname: FederationShardAuthFailing
         exp_alerts:
           - exp_labels:
+              job: ignixa-federation
               severity: page
               shard: west
             exp_annotations:
@@ -480,18 +500,229 @@ tests:
         alertname: FederationShardBreakerOpen
         exp_alerts: []
 
+  # 14. Deployments sharing one Prometheus (one job each, from service.namespace): a deployment with no ready replica
+  # pages even while another is healthy, including one whose replicas all stopped pushing; a ratio alert fires for the
+  # failing deployment, not diluted by a busy healthy one.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1"}'
+        values: '2+0x15'
+      - series: 'federation_health_status{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1"}'
+        values: '0+0x15'
+      - series: 'federation_health_status{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b2"}'
+        values: '0+0x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-b/ignixa-federation
+            exp_annotations:
+              summary: "No federation replica of team-b/ignixa-federation is ready."
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1"}'
+        values: '2+0x15'
+      - series: 'federation_health_status{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1"}'
+        values: '2 2'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-b/ignixa-federation
+            exp_annotations:
+              summary: "No federation replica of team-b/ignixa-federation is ready."
+  - interval: 1m
+    input_series:
+      - series: 'federation_requests_results_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1",route="search",result="ok"}'
+        values: '0+100x20'
+      - series: 'federation_requests_results_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1",route="search",result="server_error"}'
+        values: '0+10x20'
+      - series: 'federation_requests_results_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1",route="search",result="ok"}'
+        values: '0+5000x20'
+      - series: 'federation_requests_results_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1",route="search",result="server_error"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-a/ignixa-federation
+            exp_annotations:
+              summary: "More than 5% of searches and reads are failing with 5xx."
+
+  # 14b. A deployment that dies before its first readiness publication (only its startup request-result zeros were
+  # exported) is still expected, and pages even while another deployment is healthy.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1"}'
+        values: '2+0x15'
+      - series: 'federation_requests_results_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1",route="search",result="ok"}'
+        values: '0 0'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-b/ignixa-federation
+            exp_annotations:
+              summary: "No federation replica of team-b/ignixa-federation is ready."
+
+  # 14c. A healthy new deployment: its startup zeros arrive first, and its readiness follows within the publisher's delay
+  # (exported at once after the first report). It must not page, while another deployment is healthy.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1"}'
+        values: '2+0x15'
+      - series: 'federation_requests_results_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1",route="search",result="ok"}'
+        values: '0+0x15'
+      - series: 'federation_health_status{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1"}'
+        values: '_ 2+0x14'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+
+  # 14d. A healthy new deployment whose first report is unhealthy (capabilities still loading): zeros at the start,
+  # unhealthy, then healthy within the minute, each exported as it changes. It must not page.
+  - interval: 30s
+    input_series:
+      - series: 'federation_health_status{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1"}'
+        values: '2+0x30'
+      - series: 'federation_requests_results_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1",route="search",result="ok"}'
+        values: '0+0x30'
+      - series: 'federation_health_status{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1"}'
+        values: '_ 0 2+0x28'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+
+  # 15. First bursts in the ratio alerts: the request, shard-call and continuation series start at zero, so a burst of
+  # failures in the first export after startup, and no more traffic, is counted by rate() and increase().
+  - interval: 1m
+    input_series:
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="ok"}'
+        values: '0 200 200 200 200 200 200 200 200 200'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="server_error"}'
+        values: '0 50 50 50 50 50 50 50 50 50'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: ignixa-federation
+            exp_annotations:
+              summary: "More than 5% of searches and reads are failing with 5xx."
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",stage="search",outcome="ok"}'
+        values: '0 150 150 150 150 150 150 150 150 150'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="east",stage="search",outcome="transport"}'
+        values: '0 20 20 20 20 20 20 20 20 20'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationShardErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: ignixa-federation
+              shard: east
+            exp_annotations:
+              summary: "More than 5% of calls to shard east are failing."
+  - interval: 1m
+    input_series:
+      - series: 'federation_continuations_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",store="inline",outcome="redeemed"}'
+        values: '0 80 80 80 80 80 80 80 80 80'
+      - series: 'federation_continuations_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",store="inline",outcome="gone"}'
+        values: '0 10 10 10 10 10 10 10 10 10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationPagingFailures
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: ignixa-federation
+            exp_annotations:
+              summary: "More than 2% of continuation pages are failing."
+
+  # 15b. A mixed first burst: attempts rejected while reading the answer count as traffic, so with their zero baseline
+  # the burst passes the 100-call guard and its server errors fire; had rejected first appeared at 40, the guard would see
+  # only 70 calls and stay quiet.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="ok"}'
+        values: '0 60 60 60 60 60 60 60 60 60'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="rejected"}'
+        values: '0 40 40 40 40 40 40 40 40 40'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="server_error"}'
+        values: '0 10 10 10 10 10 10 10 10 10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationShardErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: ignixa-federation
+              shard: west
+            exp_annotations:
+              summary: "More than 5% of calls to shard west are failing."
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="ok"}'
+        values: '0 60 60 60 60 60 60 60 60 60'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="rejected"}'
+        values: '40 40 40 40 40 40 40 40 40 40'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="server_error"}'
+        values: '0 10 10 10 10 10 10 10 10 10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationShardErrorRatio
+        exp_alerts: []
+
+  # 16. The documented limit for the ratio alerts: series Prometheus first observes after the burst (exported before the
+  # zeros reached it, or after a collection gap), with no more traffic, are not counted.
+  - interval: 1m
+    input_series:
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="ok"}'
+        values: '200 200 200 200 200 200 200 200 200 200'
+      - series: 'federation_requests_results_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",route="search",result="server_error"}'
+        values: '50 50 50 50 50 50 50 50 50 50'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationErrorRatio
+        exp_alerts: []
+
   # Ledger encryption counter: a key version whose reserved count reached 2^27 (134217728) on any replica tickets for
   # rotation; one just below does not. Deployments (job) are never merged: two deployments can number their key versions
   # alike, and only the one at the threshold alerts.
   - interval: 1m
     input_series:
-      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
         values: '134217728+0x20'
-      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",key_version="3"}'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",key_version="3"}'
         values: '134216704+0x20'
-      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="2"}'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="2"}'
         values: '134217727+0x20'
-      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation-eu",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+      - series: 'federation_ledger_encryption_reserved{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
         values: '1024+0x20'
     alert_rule_test:
       - eval_time: 10m
@@ -499,18 +730,18 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: ticket
-              job: ignixa-federation
+              job: team-a/ignixa-federation
               key_version: "3"
             exp_annotations:
-              summary: "Replay key version 3 of ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
+              summary: "Replay key version 3 of team-a/ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
 
   # A refill refused at the 2^28 limit or for a missing counter row pages; an unavailable counter (a failed or uncertain
   # reservation) is not this alert. A refusal counted from 0 pages through its increase.
   - interval: 1m
     input_series:
-      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="4",reason="missing"}'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="4",reason="missing"}'
         values: '0 0 1 1 1 1 1'
-      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="1",reason="unavailable"}'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="1",reason="unavailable"}'
         values: '0 1 2 3 4 5 6'
     alert_rule_test:
       - eval_time: 5m
@@ -518,20 +749,20 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: page
-              job: ignixa-federation
+              job: team-a/ignixa-federation
               key_version: "4"
               reason: missing
             exp_annotations:
-              summary: "Replay key version 4 of ignixa-federation refuses encryptions (missing); ledger writes under it fail."
+              summary: "Replay key version 4 of team-a/ignixa-federation refuses encryptions (missing); ledger writes under it fail."
 
   # The counter is created by its first refusal, so its first exported sample is already 1 and increase() sees no change:
   # a series above 0 that did not exist 10 minutes earlier still pages, and clears once it has existed for 10 minutes
   # without growing. Another deployment numbering its key versions alike, with no refusal, does not alert.
   - interval: 1m
     input_series:
-      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5",reason="limit"}'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5",reason="limit"}'
         values: '1+0x20'
-      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation-eu",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5"}'
+      - series: 'federation_ledger_encryption_reserved{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5"}'
         values: '2048+0x20'
     alert_rule_test:
       - eval_time: 5m
@@ -539,11 +770,11 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: page
-              job: ignixa-federation
+              job: team-a/ignixa-federation
               key_version: "5"
               reason: limit
             exp_annotations:
-              summary: "Replay key version 5 of ignixa-federation refuses encryptions (limit); ledger writes under it fail."
+              summary: "Replay key version 5 of team-a/ignixa-federation refuses encryptions (limit); ledger writes under it fail."
       - eval_time: 15m
         alertname: FederationLedgerEncryptionRefused
         exp_alerts: []
@@ -551,9 +782,9 @@ tests:
   # Two deployments share key version 6; only the one whose refill was refused pages.
   - interval: 1m
     input_series:
-      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
         values: '0 0 0 1 1 1 1'
-      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation-eu",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
         values: '0 0 0 0 0 0 0'
     alert_rule_test:
       - eval_time: 5m
@@ -561,18 +792,18 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: page
-              job: ignixa-federation
+              job: team-a/ignixa-federation
               key_version: "6"
               reason: missing
             exp_annotations:
-              summary: "Replay key version 6 of ignixa-federation refuses encryptions (missing); ledger writes under it fail."
+              summary: "Replay key version 6 of team-a/ignixa-federation refuses encryptions (missing); ledger writes under it fail."
 
   # A collection gap longer than about 10 minutes: the counter, already 1 from an older refusal, is scraped again after
   # 20 minutes without samples. It looks new, so the refusal pages again for the older refusal; it clears within 10
   # minutes once the series has existed that long without growing.
   - interval: 1m
     input_series:
-      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="7",reason="missing"}'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="7",reason="missing"}'
         values: '1 1 1 _x20 1+0x15'
     alert_rule_test:
       - eval_time: 25m
@@ -580,11 +811,11 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: page
-              job: ignixa-federation
+              job: team-a/ignixa-federation
               key_version: "7"
               reason: missing
             exp_annotations:
-              summary: "Replay key version 7 of ignixa-federation refuses encryptions (missing); ledger writes under it fail."
+              summary: "Replay key version 7 of team-a/ignixa-federation refuses encryptions (missing); ledger writes under it fail."
       - eval_time: 34m
         alertname: FederationLedgerEncryptionRefused
         exp_alerts: []
@@ -593,9 +824,9 @@ tests:
   # the old version 3 is no longer exported. Its series goes stale and the ticket clears; the new version starts low.
   - interval: 1m
     input_series:
-      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
         values: '134217728+0x10'
-      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="8"}'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="8"}'
         values: '_x10 1024+0x20'
     alert_rule_test:
       - eval_time: 8m
@@ -603,10 +834,10 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: ticket
-              job: ignixa-federation
+              job: team-a/ignixa-federation
               key_version: "3"
             exp_annotations:
-              summary: "Replay key version 3 of ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
+              summary: "Replay key version 3 of team-a/ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
       - eval_time: 20m
         alertname: FederationLedgerEncryptionRotationDue
         exp_alerts: []

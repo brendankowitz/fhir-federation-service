@@ -17,6 +17,13 @@ internal static class FederationMetrics
     /// <summary>The request counter, tagged <c>route</c>, <c>status</c>, <c>issue</c> and <c>cause</c>.</summary>
     public const string RequestsName = "federation.requests";
 
+    /// <summary>
+    /// The bounded request-result counter the error-ratio alert reads, tagged <c>route</c> and <c>result</c>: <c>ok</c>,
+    /// <c>server_error</c> (any 5xx the server caused, a request deadline's 504 included) or <c>client_caused</c> (the client
+    /// ended the request, or was too slow to take it). Every route and result exists at zero from the first export.
+    /// </summary>
+    public const string RequestResultsName = "federation.requests.results";
+
     /// <summary>The request duration histogram in seconds, tagged <c>route</c>, <c>status</c> and <c>cause</c>.</summary>
     public const string RequestDurationName = "federation.request.duration";
 
@@ -53,6 +60,16 @@ internal static class FederationMetrics
     private static readonly Counter<long> Requests = FederationTelemetry.Meter.CreateCounter<long>(
         RequestsName, "{request}", "Requests by route, HTTP status, OperationOutcome issue code and how the request ended.");
 
+    private static readonly Counter<long> RequestResults = FederationTelemetry.Meter.CreateCounter<long>(
+        RequestResultsName, "{request}", "Requests by route and result: ok, server_error or client_caused.");
+
+    // Every value the request and continuation counters behind the shipped ratio alerts can take, so each exists at zero
+    // before traffic: a series first exported at 3 has no earlier sample for increase() to count from.
+    private static readonly string[] Routes = ["search", "read", "unqualified_read", "metadata", "write", "health", "other"];
+    private static readonly string[] Results = ["ok", "server_error", "client_caused"];
+    private static readonly string[] Stores = ["inline", "cache"];
+    private static readonly string[] AlertedContinuationOutcomes = ["redeemed", "gone", "unavailable", "failed", "timeout"];
+
     private static readonly Histogram<double> RequestDuration = FederationTelemetry.Meter.CreateHistogram(
         RequestDurationName,
         "s",
@@ -87,6 +104,29 @@ internal static class FederationMetrics
             HealthCheckStatusName, ObserveHealth, "{status}", "Latest published readiness by check: 2 healthy, 1 degraded, 0 unhealthy.");
         FederationTelemetry.Meter.CreateObservableGauge(
             HealthStatusName, ObserveOverall, "{status}", "Latest published overall readiness: 2 healthy, 1 degraded, 0 unhealthy.");
+    }
+
+    /// <summary>
+    /// Creates, at zero, every request-result and alerted continuation series, so a first burst after start is counted by
+    /// <c>increase()</c> once the zero has been exported. Adding zero changes no count, so it is safe to repeat.
+    /// </summary>
+    public static void RecordBaselines()
+    {
+        foreach (string route in Routes)
+        {
+            foreach (string result in Results)
+            {
+                RequestResults.Add(0, new("route", route), new("result", result));
+            }
+        }
+
+        foreach (string store in Stores)
+        {
+            foreach (string outcome in AlertedContinuationOutcomes)
+            {
+                Continuations.Add(0, new KeyValuePair<string, object?>("store", store), new KeyValuePair<string, object?>("outcome", outcome));
+            }
+        }
     }
 
     /// <summary>Records the issue code of the OperationOutcome a request answers with.</summary>
@@ -239,6 +279,8 @@ internal static class FederationMetrics
         };
         string route = RouteOf(http);
         Requests.Add(1, new("route", route), new("status", status), new("issue", end.Issue ?? "none"), new("cause", cause));
+        string result = cause is "client_closed" or "transmission_deadline" ? "client_caused" : status >= 500 ? "server_error" : "ok";
+        RequestResults.Add(1, new("route", route), new("result", result));
         RequestDuration.Record(
             Stopwatch.GetElapsedTime(end.Started).TotalSeconds, new("route", route), new("status", status), new("cause", cause));
 
