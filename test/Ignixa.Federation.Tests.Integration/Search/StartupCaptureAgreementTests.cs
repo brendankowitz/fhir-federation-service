@@ -133,6 +133,65 @@ public sealed class StartupCaptureAgreementTests : IDisposable
         failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe($"{key} {Restart}");
     }
 
+    /// <summary>
+    /// The security settings and the limits are read again at start inside one reload-token window and retried together:
+    /// a reload of a grant or credential signalled while the limits are read is seen, so startup fails naming the changed
+    /// subtree rather than accepting the grants or credentials the copy took before it.
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Host:Roles:Federation.Reader:0", "Observation", "Federation:Host")]
+    [InlineData("Federation:Shards:0:Auth:ClientId", "11111111-2222-3333-4444-555555555555", "Federation:Shards")]
+    public async Task AReloadOfAGrantOrCredential_SignalledWhileTheLimitsAreRead_FailsStartup(string key, string value, string path)
+    {
+        await using var rig = new CatalogBackendRig();
+        // The overlay holds the call deadline at its default, so the limit read reaches it (and its hook) without changing it.
+        var overlay = new ScriptedSettings([KeyValuePair.Create("Federation:Timeouts:BackendCall", (string?)"00:00:10")]);
+
+        Exception? failure = await rig.TryStartAsync(overlay: overlay, beforeStart: services =>
+        {
+            services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty("the copy was resolved, and valid, before the reload");
+            overlay.OnRead = read =>
+            {
+                if (string.Equals(read, "Federation:Timeouts:BackendCall", StringComparison.OrdinalIgnoreCase))
+                {
+                    overlay.OnRead = null;
+                    overlay.Set(key, value, signal: true);
+                }
+            };
+        });
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe($"{path} {Restart}");
+        failure.Message.ShouldNotContain(value);
+        rig.Credentials.Calls.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Only the limits the builder captured are read again at start: a catalog host without the stock Redis continuations
+    /// never captured the inline token limit, so that setting churning cannot fail startup. (A provider that throws for it
+    /// is not exercised here: the rig's own loopback router binds the whole section while the host starts.)
+    /// </summary>
+    [Fact]
+    public async Task AnUncapturedLimitThatChurns_AfterThePolicyIsResolved_DoesNotFailStartup()
+    {
+        await using var rig = new CatalogBackendRig();
+        var overlay = new ScriptedSettings([KeyValuePair.Create("Federation:Tokens:MaxInlineTokenBytes", (string?)"4096")]);
+        int reads = 0;
+
+        Exception? failure = await rig.TryStartAsync(overlay: overlay, beforeStart: services =>
+        {
+            services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty();
+            overlay.OnRead = read =>
+            {
+                if (string.Equals(read, "Federation:Tokens:MaxInlineTokenBytes", StringComparison.OrdinalIgnoreCase))
+                {
+                    overlay.Set(read, (4096 + Interlocked.Increment(ref reads)).ToString(System.Globalization.CultureInfo.InvariantCulture), signal: false);
+                }
+            };
+        });
+
+        failure.ShouldBeNull();
+    }
+
     // The pipeline resolved the continuation store before the reload, with the valid limit, so only startup is asserted.
     [Fact]
     public async Task AReloadOfTheInlineTokenLimit_AfterThePolicyIsResolved_FailsStartup()

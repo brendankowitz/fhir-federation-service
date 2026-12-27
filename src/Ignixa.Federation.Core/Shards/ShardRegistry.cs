@@ -110,7 +110,7 @@ public sealed class ShardRegistry
         IEnumerable<ShardOptions> shards,
         Dictionary<string, BackendProfile>? profilesByName,
         bool writesEnabled,
-        out ShardRegistry? registry,
+        [NotNullWhen(true)] out ShardRegistry? registry,
         out IReadOnlyList<string> errors)
     {
         ShardOptions?[] input = [.. shards];

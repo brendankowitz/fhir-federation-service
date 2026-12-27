@@ -131,6 +131,53 @@ public sealed class HostSuppliedRegistryTests
         resolved.ShouldBe(1, "the provider is asked, and has none");
     }
 
+    // A numerically repeated shard key (0 and 00) is refused from the raw keys, in both write modes, before anything binds
+    // the list or resolves the registry: the binder would keep both rows.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARepeatedShardIndex_IsRefusedBeforeBindingOrResolvingTheRegistry(bool writes)
+    {
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, enabled: writes);
+        foreach (KeyValuePair<string, string?> setting in setup.Settings.Where(s => s.Key.StartsWith("Federation:Shards:1:", StringComparison.Ordinal)).ToArray())
+        {
+            setup.Settings["Federation:Shards:00:" + setting.Key["Federation:Shards:1:".Length..]] = setting.Value;
+        }
+
+        // The repeated row is otherwise valid: another id, alias and base URL.
+        setup.Settings["Federation:Shards:00:Id"] = "south";
+        setup.Settings["Federation:Shards:00:Alias"] = "s3ut";
+        setup.Settings["Federation:Shards:00:BaseUrl"] = "https://fhir-south.example.org/";
+
+        FederationPolicy.Capture(Configuration(setup), ThrowingFactory(setup)).Failures.ShouldBe(["Federation:Shards: must not repeat an index."]);
+    }
+
+    // The policy's own checks come before the registry is resolved, so a factory cannot mask them or do work first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnInvalidPolicy_IsReportedWithoutResolvingTheRegistry(bool writes)
+    {
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, enabled: writes);
+        setup.Settings["Federation:Limits:MaxPageSize"] = "101";
+
+        IReadOnlyList<string> failures = FederationPolicy.Capture(Configuration(setup), ThrowingFactory(setup)).Failures;
+
+        failures.ShouldHaveSingleItem().ShouldStartWith("Federation:Limits:MaxPageSize: ");
+    }
+
+    private static IConfigurationRoot Configuration(SearchHostSetup setup) => new ConfigurationBuilder().AddInMemoryCollection(setup.Settings).Build();
+
+    // A registered registry whose factory must not run.
+    private static BuilderCaptures ThrowingFactory(SearchHostSetup setup) => BuilderCaptures.None with
+    {
+        Host = SearchHostSettings.Read(Configuration(setup)),
+        ReadTransport = () => throw new InvalidOperationException("the factory must not run"),
+        ReadTransportRegistered = true,
+    };
+
     // A cold host configures no shards. Not knowing whether a registry is registered must not make the empty list an error:
     // the provider is asked, and only a registry it returns is compared.
     [Fact]

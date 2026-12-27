@@ -78,7 +78,19 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   and since #95 they are compared again during startup validation, however early the settings copy was resolved (the
   request pipeline resolves it), so a change to them in between also fails startup, including a defaulted limit reloaded
   into an object (a child such as `Federation:Limits:MaxResponseBytes:Nested` appearing), which now fails with the
-  limit's own path instead of being bound as the default. Stop the reload churn and restart.
+  limit's own path instead of being bound as the default. The security settings and those limits are read again in one
+  reload-token window and retried together, so a reload of a grant or credential signalled while the limits are read
+  fails startup instead of leaving the earlier grants or credentials in force. Only the limits the host captured are read
+  again: a host without the stock Redis continuations no longer rereads `Tokens:MaxInlineTokenBytes`, and a host without
+  the catalog transport no longer rereads the other two, so a change to one of them no longer fails startup. Stop the
+  reload churn and restart.
+- **Repeated shard indexes** (#95). Two `Federation:Shards` keys naming one index (`0` and `00`) used to be refused only
+  with writes enabled or by the catalog transport; with writes off on another host, both rows were bound as two shards.
+  They now fail startup with `Federation:Shards: must not repeat an index.` in both write modes, before the list is bound
+  or a host-supplied registry is resolved. Fix: give each row its own index.
+- **Policy failures before a host-supplied registry** (#95). An invalid policy setting (such as
+  `Federation:Limits:MaxPageSize` above its maximum) is now reported before a registered `ShardRegistry` is resolved,
+  and the registry is not resolved at all, so its factory can neither mask the policy's path-only message nor run first.
 - **Startup validation is the freeze point.** The settings captured and checked when startup validation succeeds are
   what the host serves. Any later change, even one made before the first request, changes nothing for `Federation:Host`
   (including `Roles` and `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row, or for any other
