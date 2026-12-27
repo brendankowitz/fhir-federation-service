@@ -459,26 +459,53 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
         try
         {
-            await using var connection = new SqlConnection(_connectionString);
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            return await ReadAsync(ledgerKey, connection, cancellationToken).ConfigureAwait(false);
+            // Every SQL read first, on a connection that is closed before either evidence read (#151): an evidence store that
+            // stalls holds no pooled connection and no SQL lock, so stalled replays cannot exhaust the pool or block writers.
+            ClaimRow? row = await ReadRowAsync(ledgerKey, cancellationToken).ConfigureAwait(false);
+            if (row is null)
+            {
+                return null;
+            }
+
+            ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, row, cancellationToken).ConfigureAwait(false);
+            return Verify(_federation, _keys, ledgerKey, row.Stored, row.Facts, row.Target, claimFacts, row.Identities);
         }
         catch (SqlException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new PlacementUnavailableException();
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Only the caller's own cancellation is cancellation (#151): anything else, a protector cancelling itself while
+            // opening the replay facts or the claim facts included, is the payload-free 503.
+            throw new PlacementUnavailableException();
+        }
     }
 
-    // Reads L on the read's own connection, outside any transaction, so its locking reads hold nothing across the evidence
-    // reads after them. A short read is never trusted: the stored identities must be exactly the ones the sealed facts
-    // recompute, so a result truncated by the session's settings is refused as unavailable, never a smaller set.
-    private async Task<LedgerRecord?> ReadAsync(string ledgerKey, SqlConnection connection, CancellationToken cancellationToken)
+    // What the SQL half of a read found: the row and its identity rows, the replay facts opened from it, and the receipts of
+    // the claim's two evidence records.
+    private sealed record ClaimRow(
+        StoredIntent Stored,
+        IReadOnlyList<(string Key, Guid AdmissionId)> Identities,
+        LedgerReplayFacts Facts,
+        Target Target,
+        EvidenceReceipt Claimed,
+        EvidenceReceipt ClaimFacts);
+
+    // The SQL half of a read, on its own connection, which is disposed (closed, and returned to the pool) when this method
+    // returns, before any evidence read. Never enlisted (see the constructor), so it runs outside any transaction and its
+    // locking reads hold nothing past their statements. A short read is never trusted: the stored identities must be
+    // exactly the ones the sealed facts recompute, so a result truncated by the session's settings is refused as
+    // unavailable, never a smaller set.
+    private async Task<ClaimRow?> ReadRowAsync(string ledgerKey, CancellationToken cancellationToken)
     {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
         StoredIntent? stored;
         var identities = new List<(string Key, Guid AdmissionId)>();
-        try
+        await using (var read = new SqlCommand(ReadIntent, connection))
         {
-            await using var read = new SqlCommand(ReadIntent, connection);
             read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
             await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             stored = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
@@ -498,10 +525,6 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 identities.Add((Convert.ToHexStringLower((byte[])reader.GetValue(0)), reader.GetGuid(1)));
             }
         }
-        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PlacementUnavailableException();
-        }
 
         if (stored is null)
         {
@@ -512,9 +535,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
         // A record is returned only once its attempt is settled: while the latest attempt on the ledger key has no seal
         // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
-        try
+        await using (var latest = new SqlCommand(LatestLedgerAttempt, connection))
         {
-            await using var latest = new SqlCommand(LatestLedgerAttempt, connection);
             latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
             {
                 Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
@@ -524,28 +546,13 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 throw new PlacementUnavailableException();
             }
         }
-        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PlacementUnavailableException();
-        }
 
-        ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, stored, facts, target, connection, cancellationToken).ConfigureAwait(false);
-        return Verify(_federation, _keys, ledgerKey, stored, facts, target, claimFacts, identities);
-    }
-
-    // Replay's two agreements, each failing closed with 503 (#118): the SHA-256 of the ClaimFacts record's stored
-    // ciphertext is the Claimed record's claimFactsHash, and that is the hash the sealed replay facts name. Only then are
-    // the claim facts opened, under associated data rebuilt from the record's path (its record key), L and the stored
-    // admission: never from its time or fact strings, so a record adopted on 412 opens too.
-    private async Task<ClaimFacts> ReadClaimFactsAsync(
-        string ledgerKey, StoredIntent stored, LedgerReplayFacts facts, Target target, SqlConnection connection, CancellationToken cancellationToken)
-    {
+        // The receipts of both records, from one attempt: the claim's.
         string claimedKey = LedgerRecordKey(facts);
         string claimFactsKey = ClaimFactsRecordKey(facts);
         var receipts = new Dictionary<string, EvidenceReceipt>(StringComparer.Ordinal);
-        try
+        await using (var read = new SqlCommand(ReadClaimReceipts, connection))
         {
-            await using var read = new SqlCommand(ReadClaimReceipts, connection);
             read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)EvidenceStream.Ledger });
             read.Parameters.Add(new SqlParameter("@claimed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimedKey) });
             read.Parameters.Add(new SqlParameter("@claimFacts", SqlDbType.Binary, 32) { Value = Convert.FromHexString(claimFactsKey) });
@@ -561,24 +568,25 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 }
             }
         }
-        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PlacementUnavailableException();
-        }
 
-        // Both records, from one attempt: the claim's.
-        if (!receipts.TryGetValue(claimedKey, out EvidenceReceipt? claimedReceipt) || !receipts.TryGetValue(claimFactsKey, out EvidenceReceipt? claimFactsReceipt)
-            || claimedReceipt.AttemptId != claimFactsReceipt.AttemptId)
-        {
-            throw new PlacementUnavailableException();
-        }
+        return receipts.TryGetValue(claimedKey, out EvidenceReceipt? claimedReceipt)
+            && receipts.TryGetValue(claimFactsKey, out EvidenceReceipt? claimFactsReceipt)
+            && claimedReceipt.AttemptId == claimFactsReceipt.AttemptId
+            ? new ClaimRow(stored, identities, facts, target, claimedReceipt, claimFactsReceipt)
+            : throw new PlacementUnavailableException();
+    }
 
-        EvidenceRecord claimed = await ReadRecordAsync(claimedReceipt, EvidenceTransitions.Claimed, cancellationToken).ConfigureAwait(false);
-        EvidenceRecord envelope = await ReadRecordAsync(claimFactsReceipt, EvidenceTransitions.ClaimFacts, cancellationToken).ConfigureAwait(false);
-        ProtectedPayload payload = Agree(claimed, envelope, stored, facts, target);
+    // The evidence half of a read, with no SQL connection open: the claim's two records, the agreements (Agree), then the
+    // claim facts opened under associated data rebuilt from the record's path (its record key), L and the stored
+    // admission: never from its time or fact strings, so a record adopted on 412 opens too.
+    private async Task<ClaimFacts> ReadClaimFactsAsync(string ledgerKey, ClaimRow row, CancellationToken cancellationToken)
+    {
+        EvidenceRecord claimed = await ReadRecordAsync(row.Claimed, EvidenceTransitions.Claimed, cancellationToken).ConfigureAwait(false);
+        EvidenceRecord envelope = await ReadRecordAsync(row.ClaimFacts, EvidenceTransitions.ClaimFacts, cancellationToken).ConfigureAwait(false);
+        ProtectedPayload payload = Agree(claimed, envelope, row.Stored, row.Facts, row.Target);
         try
         {
-            return ClaimFacts.Open(_opener, payload, envelope.RecordKey, ledgerKey, stored.AdmissionId);
+            return ClaimFacts.Open(_opener, payload, envelope.RecordKey, ledgerKey, row.Stored.AdmissionId);
         }
         catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
         {
