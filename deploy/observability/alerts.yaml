@@ -231,7 +231,11 @@ groups:
       # survived, and provision a missing row at 0 only for a version that has demonstrably never sealed anything. Each
       # series is tested before aggregating: one that grew in 10 minutes, or one above 0 that did not exist 10 minutes ago.
       # A process reports every reason at 0 when it first uses a key version (#131), so a refusal is normally an increase;
-      # a refusal before the series' first export appears already at 1, which increase() alone would never see. The same test makes a collection gap longer than about 10 minutes look new: the alert can
+      # a refusal before the series' first export appears already at 1, which increase() alone would never see. Two cases
+      # can still go unpaged (#131): a replica that restarts with the same instance id and refuses before its next export
+      # (its series continues at a count the 10-minute window already holds), and a FORCED database found only by the
+      # unit's fence check while the pool still has counts: units fail with 503, but nothing pages until a refill reaches
+      # the counter. A reservation whose closing read finds FORCED after its grant is refused as durability and pages. The same test makes a collection gap longer than about 10 minutes look new: the alert can
       # fire again for an older refusal, and clears within 10 minutes. Before rotating, check collection continuity and
       # the counter row.
       - alert: FederationLedgerEncryptionRefused
