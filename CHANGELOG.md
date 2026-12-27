@@ -118,8 +118,10 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   placement epoch with the sentinel beside the target. `IdentityRecord` lets a sentinel row, and only a sentinel row,
   carry its target's resource key (its own type and the target's id, never a reserved-root id); a read of a sentinel
   resolves its target through that key, and a missing or mismatched target is unavailable (`503`). A reserved-root
-  target is refused, a held sentinel row is unavailable (`503`) ahead of every conflict, and a same-owner re-reserve
-  stays `Occupied`. Contract only: no provider implements it yet.
+  target is refused. An existing pair is `Occupied`, or `Retired` for a retired target, only when it is complete: the
+  target and its sentinel, `Reserved` with the target row's key, owner and epoch. A half pair, such as a sentinel
+  without its target or a same-owner target without its sentinel, is unavailable (`503`) ahead of every conflict and is
+  never repaired; so is an unregistered shard. Contract only: no provider implements it yet.
 - **Control stages M and E, dispatch epochs and process incarnations (vNext, dispatch still disabled).** Core
   contracts for the membership stage M and per-shard dispatch-epoch stages E, taken in the order F → M → E → K → C
   and never held while awaiting egress acknowledgement, drain, shard I/O or any other process; the only I/O under

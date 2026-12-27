@@ -345,26 +345,40 @@ public interface IPlacementCatalog
     /// committed: <see cref="TransitionAsync"/> refuses any transition of a sentinel, whatever proof is offered. It
     /// carries <paramref name="placementKey"/>, so a later read resolves its target through that key; a missing or
     /// mismatched target is a payload-free <see cref="PlacementUnavailableException"/> (see
-    /// <see cref="FindIdentityAsync"/>). A row already held at <c>sentinel.For(target)</c> is inconsistent data (see the
-    /// <see cref="PlacementUnavailableException"/> entry), never a publishable conflict, except in the same-owner case
-    /// below.
+    /// <see cref="FindIdentityAsync"/>). A row already held at <c>sentinel.For(target)</c> is never a conflict of its
+    /// own: it is half of a complete pair or inconsistent data (below).
     /// </para>
     /// <para>
-    /// <b>Same owner, already reserved.</b> A second reserve of the target alone is refused as
-    /// <see cref="PlacementRejectReason.Occupied"/>, even for the same owner, and the pair keeps that rule. When both rows
-    /// are already held and are exactly the pair this call would insert (both <see cref="IdentityState.Reserved"/> and
-    /// owned by <paramref name="reservationOwner"/>, at <paramref name="target"/> and <c>sentinel.For(target)</c>, with
-    /// the key and placement epoch this call would write), the call inserts nothing and throws
-    /// <see cref="PlacementConflictException"/> with <see cref="PlacementRejectReason.Occupied"/>; it never returns the
-    /// held pair as a success. Any other partial or mismatched pair is inconsistent data (see the
-    /// <see cref="PlacementUnavailableException"/> entry) and is never repaired: no missing row is inserted.
+    /// <b>An existing pair.</b> A reserve of an identity already held is refused, even for the same owner: the call
+    /// inserts nothing and never returns a held row as a success. A complete pair is a row held at
+    /// <paramref name="target"/>, in any state, and a row held at <c>sentinel.For(target)</c> that is
+    /// <see cref="IdentityState.Reserved"/> and carries the target row's key, owner and placement epoch. Every create
+    /// leaves one behind, so it is not inconsistent data: once its target row is trusted (below), it takes the target's
+    /// ordinary outcome, <see cref="PlacementRejectReason.Occupied"/> when the target is
+    /// <see cref="IdentityState.Reserved"/> or <see cref="IdentityState.Committed"/>,
+    /// <see cref="PlacementRejectReason.Retired"/> when it is <see cref="IdentityState.Retired"/>, or
+    /// <see cref="PlacementRejectReason.ShardMismatch"/> as for any reservation. A half pair is inconsistent data: a row
+    /// at <c>sentinel.For(target)</c> with no row at <paramref name="target"/>, or one that does not carry the target
+    /// row's key, owner and placement epoch; or a target held by <paramref name="reservationOwner"/>, in any state, with
+    /// no row at <c>sentinel.For(target)</c>. The owner belongs to one admission, whose binding freezes this sentinel, so
+    /// that target can only be the same admission's half pair. A half pair is a payload-free
+    /// <see cref="PlacementUnavailableException"/> ahead of every conflict and is never repaired: no missing row is
+    /// inserted.
     /// </para>
     /// <para>
-    /// <b>Unchanged refusals.</b> The sentinel is on the target's shard by construction, so the pair adds no shard case:
-    /// an unregistered shard is refused exactly as a reservation of the target alone is. A lock set K that does not cover
-    /// the sentinel's identity as well as everything the target's reservation needs is a mutation outside K: the unit
-    /// is doomed before any write and the call throws <see cref="PlacementLockWideningRequiredException"/>, as the Units
-    /// remarks require.
+    /// The provider finds a pair only through <c>sentinel.For(target)</c>: a target row does not name its sentinel, and
+    /// another admission's sentinel is not this call's. So a target held by another owner, with no row at
+    /// <c>sentinel.For(target)</c>, takes its ordinary outcome; its own pair is checked when its sentinel is read (see
+    /// <see cref="FindIdentityAsync"/>).
+    /// </para>
+    /// <para>
+    /// <b>Unchanged refusals.</b> The sentinel is on the target's shard by construction, so the pair adds no shard case.
+    /// A shard that is not registered, the target's or the one <paramref name="placementKey"/>'s assignment names, is
+    /// inconsistent data, a payload-free <see cref="PlacementUnavailableException"/>, as for
+    /// <see cref="TransitionAsync"/> and the router's <see cref="PlacementRejectReason.UnknownShard"/>. A lock set K that
+    /// does not cover the sentinel's identity as well as everything the target's reservation needs is a mutation outside
+    /// K: the unit is doomed before any write and the call throws <see cref="PlacementLockWideningRequiredException"/>,
+    /// as the Units remarks require.
     /// </para>
     /// <para>
     /// <b>Bulk.</b> One call reserves one create. A batch method may be added later for units that reserve many creates
@@ -401,16 +415,16 @@ public interface IPlacementCatalog
     /// (see the <see cref="PlacementUnavailableException"/> entry). The check sees the unit's own provisional rows, so the
     /// conflict is publishable only under the rule in the Units remarks.
     /// <para>
-    /// For the pair, these conflicts apply only while no row is held at <c>sentinel.For(target)</c> and the target is not
-    /// held <see cref="IdentityState.Reserved"/> by <paramref name="reservationOwner"/>, or when both rows are already
-    /// the same owner's pair (see the remarks), which is <see cref="PlacementRejectReason.Occupied"/>. Every other held
-    /// sentinel row or half pair is the <see cref="PlacementUnavailableException"/> entry's.
+    /// For the pair, these conflicts apply only to a complete pair (see the remarks), or while no row is held at
+    /// <c>sentinel.For(target)</c> and no row at <paramref name="target"/> is held by
+    /// <paramref name="reservationOwner"/>. A half pair is the <see cref="PlacementUnavailableException"/> entry's.
     /// </para>
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// The key has no assignment. Admission reserves only after resolving a <see cref="Target"/> from that assignment,
     /// so its absence here means the directory is inconsistent with the caller's read, not an expected conflict. The
-    /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned. Likewise, a row already
+    /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned. So is a shard that is not
+    /// registered, the target's or the one <paramref name="placementKey"/>'s assignment names. Likewise, a row already
     /// held at <paramref name="target"/> that disagrees with its own stored key's assignment is inconsistent data,
     /// never an <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.ShardMismatch"/> conflict, whatever <paramref name="placementKey"/>'s assignment
@@ -421,10 +435,11 @@ public interface IPlacementCatalog
     /// <see cref="PlacementRejectReason.Occupied"/> or <see cref="PlacementRejectReason.Retired"/>, matching the router's
     /// <see cref="PlacementRejectReason.Quarantined"/>.
     /// <para>
-    /// For the pair, these are inconsistent data too, payload-free and ahead of every conflict, and none is repaired: a
-    /// row held at <c>sentinel.For(target)</c>, in any state, unless both rows are the same owner's pair described in
-    /// the remarks; and a target held <see cref="IdentityState.Reserved"/> by <paramref name="reservationOwner"/> that is
-    /// not part of that pair because no row is held at <c>sentinel.For(target)</c>.
+    /// For the pair, a half pair (see the remarks) is inconsistent data too, payload-free, ahead of every conflict and
+    /// never repaired: a row held at <c>sentinel.For(target)</c> with no row at <paramref name="target"/>, or not
+    /// carrying the target row's key, owner and placement epoch; or a target held by
+    /// <paramref name="reservationOwner"/>, in any state, with no row at <c>sentinel.For(target)</c>. A complete pair is
+    /// not.
     /// </para>
     /// </exception>
     Task<ReservedCreate> ReserveCreateAsync(
