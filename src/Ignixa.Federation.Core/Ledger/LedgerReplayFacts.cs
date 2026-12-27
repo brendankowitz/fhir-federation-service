@@ -168,7 +168,15 @@ public sealed class LedgerReplayFacts
             throw new CryptographicException(ProtectorFailed);
         }
 
-        return Decode(plaintext);
+        try
+        {
+            return Decode(plaintext);
+        }
+        finally
+        {
+            // The decoded facts are their own copies; the plaintext is never left in memory.
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
     }
 
     /// <summary>Seals these facts for the ledger key L under the protector's current key version.</summary>
@@ -188,18 +196,26 @@ public sealed class LedgerReplayFacts
         int version = protector.CurrentKeyVersion;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(version, nameof(protector));
         byte[] encoded = Encode();
-        byte[] associatedData = AssociatedData(ledgerKey, target, version);
-        byte[] sealedFacts;
         try
         {
-            sealedFacts = protector.Seal(version, encoded, associatedData);
-        }
-        catch (Exception failure) when (failure is not OperationCanceledException)
-        {
-            throw new CryptographicException(ProtectorFailed);
-        }
+            byte[] associatedData = AssociatedData(ledgerKey, target, version);
+            byte[] sealedFacts;
+            try
+            {
+                sealedFacts = protector.Seal(version, encoded, associatedData);
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException)
+            {
+                throw new CryptographicException(ProtectorFailed);
+            }
 
-        return new ReplayFactsEnvelope(version, sealedFacts);
+            return new ReplayFactsEnvelope(version, sealedFacts);
+        }
+        finally
+        {
+            // The encoding is the plaintext: never left in memory once sealed.
+            CryptographicOperations.ZeroMemory(encoded);
+        }
     }
 
     /// <summary>Returns a redacted description that reveals no fact.</summary>
