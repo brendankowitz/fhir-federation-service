@@ -302,6 +302,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
+        // Each Claimed must name the ciphertext of the ClaimFacts record before it. Both come from the provider, so a
+        // disagreement is the unit's fault: 503, nothing appended.
+        if (!UnitChanges.ClaimFactsAgree(bound))
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
         Guid attemptId = Guid.NewGuid();
         try
         {
