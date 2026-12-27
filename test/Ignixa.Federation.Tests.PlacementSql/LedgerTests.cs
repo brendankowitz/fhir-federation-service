@@ -729,6 +729,104 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
+    // #151 (Copilot JaJMc): only the caller's own cancellation is cancellation. A protector that cancels itself while opening
+    // the replay facts or the claim facts, with the caller's token still live, is the payload-free 503.
+    [Theory]
+    [InlineData("the replay facts")]
+    [InlineData("the claim facts")]
+    public async Task AnOpenThatCancelsItself_Is503(string envelope)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString, new SelfCancellingOpener(Facts, claimFacts: envelope == "the claim facts"));
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+    }
+
+    // #151 (Copilot JaJMm): a read closes its SQL connection before either evidence read, so an evidence store that stalls
+    // holds no connection and no lock. The ledger's connections here are unpooled under their own application name, so a
+    // closed connection leaves no session; at each evidence read the server shows neither a session nor a lock of it.
+    [Fact]
+    public async Task AReadHoldsNoConnectionOrLock_DuringItsEvidenceReads()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        string application = "ledger-read-" + Guid.NewGuid().ToString("N");
+        string unpooled = new SqlConnectionStringBuilder(db.ConnectionString) { Pooling = false, ApplicationName = application }.ConnectionString;
+        var evidence = new SessionProbingEvidence(StoreFor(db.ConnectionString), db.ConnectionString, application);
+        var ledger = new SqlMutationLedger(unpooled, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+
+        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+
+        evidence.Observed.ShouldBe([(0, 0), (0, 0)], "both evidence reads ran with the ledger's connection closed and no lock of it held");
+    }
+
+    // A protector that cancels itself (its own token, never the caller's) when it opens one kind of envelope: the claim
+    // facts, whose associated data frames the claimFacts label, or the replay facts.
+    private sealed class SelfCancellingOpener(IReplayFactProtector inner, bool claimFacts) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => inner.Seal(keyVersion, plaintext, associatedData);
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) =>
+            associatedData.IndexOf("Ignixa.Federation/claimFacts/v1"u8) >= 0 == claimFacts
+                ? throw new OperationCanceledException(new CancellationToken(canceled: true))
+                : inner.Open(keyVersion, sealedFacts, associatedData);
+    }
+
+    // An evidence store that, at each record read, asks the server how many sessions and locks the ledger's application
+    // name holds, polling briefly so a close in flight can finish, and records the answer.
+    private sealed class SessionProbingEvidence(DurableEvidenceStore inner, string probeConnectionString, string application) : IEvidenceWriter
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(int Sessions, int Locks)> _observed = new();
+
+        public (int Sessions, int Locks)[] Observed => [.. _observed];
+
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) => inner.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) => inner.AppendManifestAsync(manifest, cancellationToken);
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.GetManifestAsync(attemptId, cancellationToken);
+
+        public async Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default)
+        {
+            (int Sessions, int Locks) seen = await HeldAsync(cancellationToken);
+            for (int poll = 0; seen != (0, 0) && poll < 50; poll++)
+            {
+                await Task.Delay(100, cancellationToken);
+                seen = await HeldAsync(cancellationToken);
+            }
+
+            _observed.Enqueue(seen);
+            return await inner.ReadRecordAsync(receipt, cancellationToken);
+        }
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) => inner.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) => inner.VerifySealAsync(attemptId, cancellationToken);
+
+        private async Task<(int Sessions, int Locks)> HeldAsync(CancellationToken cancellationToken)
+        {
+            await using var connection = new SqlConnection(probeConnectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var held = new SqlCommand(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE [program_name] = @application),
+                    (SELECT COUNT(*) FROM sys.dm_tran_locks l JOIN sys.dm_exec_sessions s ON s.[session_id] = l.[request_session_id]
+                     WHERE s.[program_name] = @application AND l.[resource_type] <> 'DATABASE');
+                """,
+                connection);
+            held.Parameters.Add(new SqlParameter("@application", System.Data.SqlDbType.NVarChar, 128) { Value = application });
+            await using SqlDataReader row = await held.ExecuteReaderAsync(cancellationToken);
+            await row.ReadAsync(cancellationToken);
+            return (row.GetInt32(0), row.GetInt32(1));
+        }
+    }
+
     // An evidence store whose record reads never answer (ignoring cancellation) or cancel themselves.
     private sealed class StallingEvidence(DurableEvidenceStore inner, bool neverAnswers) : IEvidenceWriter
     {
