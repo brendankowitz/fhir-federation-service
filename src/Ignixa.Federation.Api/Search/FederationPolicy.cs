@@ -221,7 +221,8 @@ internal sealed partial class FederationPolicy
             services.GetService<ShardTransportCapture>(),
             services.GetService<StockRedisContinuations.InlineLimitCapture>(),
             security,
-            services.GetService<IServiceProviderIsService>()?.IsService(typeof(ShardRegistry))));
+            // A container may implement the registration report itself without resolving it as a service.
+            (services as IServiceProviderIsService ?? services.GetService<IServiceProviderIsService>())?.IsService(typeof(ShardRegistry))));
         services.AddSingleton(services => Capture(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
         services.AddSingleton<IValidateOptions<StartupCheck>>(services => new Validator(
             services.GetRequiredService<FederationPolicy>(), services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
@@ -299,8 +300,11 @@ internal sealed partial class FederationPolicy
             return new FederationPolicy(settings, [.. writeFailures, .. malformed.Message.Split(Environment.NewLine)], WriteSettings.Disabled);
         }
 
-        // The policy's own checks come before the registry is resolved, so a factory can neither mask them nor do work first.
+        // The policy's own checks and the captured limits come before the registry is resolved, so a factory can neither mask
+        // them nor do work first. The transport and the stock Redis continuations consume what the builder read; the copy
+        // must hold the same values.
         string[] policyFailures = ConfiguredPaths(FederationOptionsValidator.ValidatePolicy(options), settings);
+        string[] limitChanges = [.. ChangedLimits(options, built).Select(ChangedDuringStartup)];
 
         // A registered read transport, with writes on or off, must read the copy's shards as the copy's principals: code that
         // registers its own transport controls its own credentials, but the gateway refuses one that differs. It is resolved
@@ -320,6 +324,7 @@ internal sealed partial class FederationPolicy
                 changed.AddRange(built.ReadTransportRegistered is null ? rowFailures.Select(CheckedWithoutRegistrations) : rowFailures);
             }
             else if (policyFailures.Length == 0
+                && limitChanges.Length == 0
                 && built.ReadTransport() is { } readTransport
                 && !WriteSettings.DescribesReadTransport(options.Shards, readTransport))
             {
@@ -327,10 +332,7 @@ internal sealed partial class FederationPolicy
             }
         }
 
-        // The transport and the stock Redis continuations consume what the builder read; the copy must hold the same values.
-        changed.AddRange(ChangedLimits(options, built).Select(ChangedDuringStartup));
-
-        string[] failures = [.. writeFailures, .. policyFailures, .. changed];
+        string[] failures = [.. writeFailures, .. policyFailures, .. changed, .. limitChanges];
         return new FederationPolicy(settings, failures, failures.Length == 0 ? writes : WriteSettings.Disabled);
     }
 

@@ -91,6 +91,8 @@ startup with the path-only message shown, which never echoes a value. Fix the co
 - **Policy failures before a host-supplied registry** (#95). An invalid policy setting (such as
   `Federation:Limits:MaxPageSize` above its maximum) is now reported before a registered `ShardRegistry` is resolved,
   and the registry is not resolved at all, so its factory can neither mask the policy's path-only message nor run first.
+  The same holds for a captured limit that changed before the settings copy was taken: its `… changed during startup`
+  message is reported and the registry is not resolved.
 - **Startup validation is the freeze point.** The settings captured and checked when startup validation succeeds are
   what the host serves. Any later change, even one made before the first request, changes nothing for `Federation:Host`
   (including `Roles` and `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row, or for any other
@@ -123,7 +125,8 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   container cannot say so without running a factory. The message names the row and setting and says why, for example
   `Federation:Shards:0:Profile: must name a supplied backend profile (checked at startup because the service container
   cannot report whether a read transport is registered).` This applies only to a container without
-  `IServiceProviderIsService`; every v1 shape still starts on the stock host and any container that implements it. Fix:
+  `IServiceProviderIsService`; every v1 shape still starts on the stock host and any container that implements it, either
+  as a service or on the provider itself. Fix:
   correct the named setting, or use such a container.
 - **A custom read transport with an invalid shard** (#95). With a host-supplied `ShardRegistry` registered, a shard that
   fails a check needing no backend profile (an over-long id, a malformed base URL or alias, an unsupported credential

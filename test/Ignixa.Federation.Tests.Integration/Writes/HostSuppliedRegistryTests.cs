@@ -1,3 +1,4 @@
+using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
@@ -129,6 +130,53 @@ public sealed class HostSuppliedRegistryTests
 
         FederationPolicy.Capture(configuration, captures).Failures.ShouldBeEmpty();
         resolved.ShouldBe(1, "the provider is asked, and has none");
+    }
+
+    // A captured limit the copy no longer agrees with is reported before a registered registry is resolved: its factory can
+    // neither mask the path-only diagnostic nor run first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AChangedCapturedLimit_IsReportedWithoutResolvingTheRegistry(bool writes)
+    {
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, enabled: writes);
+        setup.Settings["Federation:Tokens:MaxInlineTokenBytes"] = "4096";
+
+        BuilderCaptures captures = ThrowingFactory(setup) with { InlineLimit = new StockRedisContinuations.InlineLimitCapture(2048) };
+
+        FederationPolicy.Capture(Configuration(setup), captures).Failures
+            .ShouldBe(["Federation:Tokens:MaxInlineTokenBytes changed during startup; restart the host once its configuration is stable."]);
+    }
+
+    /// <summary>
+    /// A container that implements <see cref="IServiceProviderIsService"/> itself, without returning it from
+    /// <see cref="IServiceProvider.GetService"/>, still reports what is registered: a cold host with an invalid shard row and
+    /// no registry is treated as the stock host treats it, with no profile-free refusal.
+    /// </summary>
+    [Fact]
+    public void AContainerThatIsItsOwnRegistrationReport_IsAskedDirectly()
+    {
+        var setup = new SearchHostSetup();
+        setup.Settings["Federation:Shards:0:Profile"] = " ";
+        IConfigurationRoot configuration = Configuration(setup);
+        var services = new ServiceCollection();
+        // The security capture is not what this test is about (its type is not visible here); none leaves it uncompared.
+        FederationPolicy.AddStartupCheck(services, SearchHostSettings.Read(configuration)!, security: null!);
+        Func<IServiceProvider, object> factory = services.Single(d => d.ServiceType == typeof(BuilderCaptures)).ImplementationFactory!;
+
+        var captures = (BuilderCaptures)factory(new SelfReportingContainer());
+
+        captures.ReadTransportRegistered.ShouldBe(false);
+        FederationPolicy.Capture(configuration, captures).Failures.ShouldBeEmpty();
+    }
+
+    // Implements the registration report but, like some third-party containers, does not resolve it as a service.
+    private sealed class SelfReportingContainer : IServiceProvider, IServiceProviderIsService
+    {
+        public object? GetService(Type serviceType) => null;
+
+        public bool IsService(Type serviceType) => false;
     }
 
     // A numerically repeated shard key (0 and 00) is refused from the raw keys, in both write modes, before anything binds
