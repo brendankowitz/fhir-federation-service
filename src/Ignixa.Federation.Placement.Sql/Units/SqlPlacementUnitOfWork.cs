@@ -1,5 +1,6 @@
 using System.Data;
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Microsoft.Data.SqlClient;
 
@@ -95,6 +96,10 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private readonly SqlTransaction _transaction;
     private readonly Guid? _unsettled;
     private readonly List<UnitChange> _changes = [];
+
+    // A3.3c-1 (Addendum 9 R3): the bindings of the claims this unit won, and the create pairs it reserved, matched at freeze.
+    private readonly List<AdmissionBinding> _winningClaims = [];
+    private readonly List<ReservedCreate> _reservedCreates = [];
     private State _state = State.Open;
     private bool _hasEffectiveChange;
     private bool _deadlockVictim;
@@ -182,6 +187,22 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
     /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
     internal IReadOnlyList<UnitChange> Changes => _changes;
+
+    /// <summary>Registers the binding of a claim the unit won, for the freeze-time create pair match.</summary>
+    /// <param name="binding">The winning claim's admission binding.</param>
+    internal void RecordWinningClaim(AdmissionBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        _winningClaims.Add(binding);
+    }
+
+    /// <summary>Registers a create pair the unit reserved, for the freeze-time match against its winning claims.</summary>
+    /// <param name="pair">The reserved pair, as the catalog returned it.</param>
+    internal void RecordReservedCreate(ReservedCreate pair)
+    {
+        ArgumentNullException.ThrowIfNull(pair);
+        _reservedCreates.Add(pair);
+    }
 
     /// <summary>
     /// Registers a sealable effective change a provider makes through the unit. <see cref="CommitAsync"/> matches the
@@ -290,6 +311,15 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _state = State.Committing;
         _commitStarted = true;
         EvidenceDraft[] frozen = [.. evidence];
+
+        // At freeze, before any evidence append (Addendum 9 R3): every newly reserved create pair matches exactly one create
+        // entry of the claims this unit won, with the owner derived from that claim's ledger key. Anything missing,
+        // ambiguous or differing aborts the unit.
+        if (!CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates))
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
 
         if (_hasEffectiveChange)
         {
@@ -504,6 +534,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         (EvidenceManifest Manifest, ManifestReceipt Receipt)? stored =
             await _units.BoundedAsync(token => writer.GetManifestAsync(attemptId, token), cancellationToken).ConfigureAwait(false);
         if (manifestReceipt.AttemptId != attemptId || stored is not { } read || read.Receipt != manifestReceipt || !SameManifest(read.Manifest, manifest))
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        // n, derived from the frozen manifest (its Placement-stream members), is what the attempt row's committed range must
+        // cover exactly, or settlement can never seal it. No catalog range is allocated yet (A3.3c-1 keeps the refusal), so
+        // a unit with catalog members cannot commit, and the ledger-only 0/NULL range persisted below must give the seal.
+        if (manifest.CatalogMutations.Count != 0 || CommitSeal.FromCommitted(manifest, manifestReceipt, 0, null) is null)
         {
             throw new PlacementUnavailableException();
         }

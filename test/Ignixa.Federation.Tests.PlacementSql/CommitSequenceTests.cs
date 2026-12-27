@@ -955,6 +955,187 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             return unit.Outcome;
         }, Ct);
 
+    // A3.3c-1: settlement takes the attempt row's catalog range and seals it only when it covers exactly the verified
+    // manifest's n Placement members (n derived from the manifest): CatalogCount = n with CatalogFirst >= 1, or 0 and NULL
+    // for a ledger-only unit. Any other range writes no seal and leaves the attempt pending (Uncertain). The attempts here
+    // are synthetic (records, manifest and rows written directly): no unit can commit a catalog member yet.
+    public static TheoryData<int, int, long?, bool> CommittedRanges => new()
+    {
+        { 1, 1, 7, true },
+        { 2, 2, 9, true },
+        { 0, 0, null, true },
+        { 1, 0, null, false },
+        { 1, 2, 7, false },
+        { 2, 1, 9, false },
+        { 0, 1, 5, false },
+    };
+
+    [Theory]
+    [MemberData(nameof(CommittedRanges))]
+    public async Task Settlement_SealsTheCommittedRange_OnlyWhenItCoversExactlyTheManifestsCatalogMembers(int n, int catalogCount, long? catalogFirst, bool seals)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n, catalogCount, catalogFirst);
+
+        AttemptOutcome outcome = await units.Settler.SettleAsync(attempt, Ct);
+
+        if (seals)
+        {
+            outcome.ShouldBe(AttemptOutcome.CommittedSealed);
+            SealReceipt seal = (await store.VerifySealAsync(attempt, Ct)).ShouldNotBeNull();
+            seal.Seal.Range.ShouldBe(n == 0 ? VersionRange.Empty(Activation) : new VersionRange(Activation, catalogFirst!.Value, n));
+            seal.Seal.Mutations.Count.ShouldBe(n);
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
+        }
+        else
+        {
+            outcome.ShouldBe(AttemptOutcome.Uncertain);
+            store.Count(Boundary.Seal).ShouldBe(0, "no seal for a range that does not cover the catalog members");
+            (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(0);
+        }
+    }
+
+    // A3.3c-1: the unit derives n from its frozen manifest; with no catalog range to allocate yet (the refusal stays), a unit
+    // with a Placement member is refused before COMMIT, so no attempt row can claim a range it does not have.
+    [Fact]
+    public async Task AUnitWithACatalogMember_IsRefusedBeforeCommit()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        Target target = new LedgerFixture().Target;
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db, store).RunAsync(locks, async (unit, token) =>
+        {
+            unit.RecordChange(new UnitChange(EvidenceStream.Placement, recordKey, 1, EvidenceTransitions.Reserved, target, NoFacts, headLock));
+            await unit.CommitAsync(
+                [new EvidenceDraft(EvidenceStream.Placement, recordKey, EvidenceTransitions.Reserved, target, unit.ActivationId, 1, DateTimeOffset.UtcNow, NoFacts)],
+                token);
+            return 0;
+        }, Ct));
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+    }
+
+    // A3.3c-1 (Addendum 9 R3): at freeze, before any evidence append, a reserved create pair that no create entry of the
+    // unit's winning claims accounts for aborts the unit: rolled back, 503. Without the pair the same unit commits.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReservedPairNoWinningClaimAccountsFor_AbortsTheUnitAtFreeze(bool withPair)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var fixture = new LedgerFixture();
+        var targetIdentity = new QualifiedIdentity(fixture.Target.ShardAlias, ResourceType.Parse("Patient"), ResourceId.Parse("unclaimed-create"));
+        PlacementKey key = PlacementKey.CreateResource(PlacementScope.Parse("east"), targetIdentity.Type, targetIdentity.Id);
+        ReservationOwner owner = ReservationOwners.OfLedgerEntry(fixture.LedgerKey);
+        var pair = new ReservedCreate(
+            new IdentityRecord(targetIdentity, key, 1, IdentityState.Reserved, owner),
+            new IdentityRecord(SentinelId.New().For(targetIdentity), key, 1, IdentityState.Reserved, owner));
+        SqlUnitCommit commit = SqlUnitCommit.NotSent;
+
+        Task<int> run = Units(db, store).RunAsync(SyntheticChain().Locks, async (unit, token) =>
+        {
+            if (withPair)
+            {
+                unit.RecordReservedCreate(pair);
+            }
+
+            try
+            {
+                await unit.CommitAsync([], token);
+            }
+            finally
+            {
+                commit = unit.Commit;
+            }
+
+            return 0;
+        }, Ct);
+
+        if (withPair)
+        {
+            await Should.ThrowAsync<PlacementUnavailableException>(() => run);
+            commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+        else
+        {
+            await run;
+            commit.ShouldBe(SqlUnitCommit.Committed);
+        }
+
+        store.Count(Boundary.Record).ShouldBe(0);
+    }
+
+    // Writes one committed attempt directly: a ledger member, then n Placement members on one chain, appended to the store
+    // with the unit binding, its manifest, and its SQL rows (attempt with the given catalog range, pending membership and
+    // receipts), as a committed unit would have left them.
+    private static async Task<Guid> CommitSyntheticAttemptAsync(TestDatabase db, DurableEvidenceStore store, int n, int catalogCount, long? catalogFirst)
+    {
+        (PlacementLockSet locks, string recordKey, _) = SyntheticChain();
+        Target target = new LedgerFixture().Target;
+        Guid attempt = Guid.NewGuid();
+        DateTimeOffset utc = DateTimeOffset.UtcNow;
+        EvidenceDraft[] drafts =
+        [
+            new(EvidenceStream.Ledger, recordKey, EvidenceTransitions.Dispatched, target, Activation, 1, utc, NoFacts),
+            .. Enumerable.Range(1, n).Select(i => new EvidenceDraft(EvidenceStream.Placement, recordKey, EvidenceTransitions.Reserved, target, Activation, i, utc, NoFacts)),
+        ];
+        string binding = EvidenceManifest.ComputeUnitBinding(drafts);
+        var members = new List<ManifestMember>();
+        var heads = new Dictionary<EvidenceStream, EvidenceReceipt>();
+        foreach (EvidenceDraft draft in drafts)
+        {
+            var facts = new Dictionary<string, string>(StringComparer.Ordinal) { ["unitBinding"] = binding };
+            EvidenceReceipt? predecessor = heads.GetValueOrDefault(draft.Stream);
+            var record = new EvidenceRecord(
+                new EvidenceDraft(draft.Stream, draft.RecordKey, draft.Transition, draft.Target, draft.ActivationId, draft.Sequence, draft.Utc, facts),
+                attempt,
+                predecessor?.ContentHash ?? new string('0', 64));
+            EvidenceReceipt receipt = await store.AppendAsync(record, Ct);
+            members.Add(new ManifestMember(receipt, predecessor));
+            heads[draft.Stream] = receipt;
+        }
+
+        var manifest = new EvidenceManifest(attempt, Activation, binding, members, locks.Keys, []);
+        ManifestReceipt manifestReceipt = await store.AppendManifestAsync(manifest, Ct);
+
+        long sequence = await db.ScalarAsync<long>(
+            "INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]) OUTPUT INSERTED.[AttemptSeq] VALUES (@a, @activation, @binding, @manifest, @count, @first);",
+            new SqlParameter("@a", attempt),
+            new SqlParameter("@activation", Activation),
+            new SqlParameter("@binding", SqlDbType.Binary, 32) { Value = Convert.FromHexString(binding) },
+            new SqlParameter("@manifest", SqlDbType.Binary, 32) { Value = Convert.FromHexString(manifestReceipt.ContentHash) },
+            new SqlParameter("@count", SqlDbType.Int) { Value = catalogCount },
+            new SqlParameter("@first", SqlDbType.BigInt) { Value = catalogFirst is long first ? first : DBNull.Value });
+        foreach (PlacementLockKey key in locks.Keys)
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[PendingMembership] ([KeyClass], [Keyed], [AttemptSeq], [AttemptId]) VALUES (@class, @keyed, @seq, @a);",
+                new SqlParameter("@class", SqlDbType.TinyInt) { Value = (byte)key.Class },
+                new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(key.Keyed) },
+                new SqlParameter("@seq", SqlDbType.BigInt) { Value = sequence },
+                new SqlParameter("@a", attempt));
+        }
+
+        for (int i = 0; i < drafts.Length; i++)
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[Receipt] ([AttemptId], [Ordinal], [Stream], [RecordKey], [Sequence], [ContentHash]) VALUES (@a, @ordinal, @stream, @key, @sequence, @hash);",
+                new SqlParameter("@a", attempt),
+                new SqlParameter("@ordinal", SqlDbType.Int) { Value = i },
+                new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)drafts[i].Stream },
+                new SqlParameter("@key", SqlDbType.Binary, 32) { Value = Convert.FromHexString(recordKey) },
+                new SqlParameter("@sequence", SqlDbType.BigInt) { Value = drafts[i].Sequence },
+                new SqlParameter("@hash", SqlDbType.Binary, 32) { Value = Convert.FromHexString(members[i].Receipt.ContentHash) });
+        }
+
+        return attempt;
+    }
+
     // A ledger chain no provider writes: its ledger lock and evidence head lock (two keys), its record key and head lock.
     private static (PlacementLockSet Locks, string RecordKey, PlacementLockKey HeadLock) SyntheticChain()
     {

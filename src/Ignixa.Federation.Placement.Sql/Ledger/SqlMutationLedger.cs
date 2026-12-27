@@ -250,6 +250,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             {
                 unit.RecordChange(ClaimFactsChange(intent, sealedClaimFacts));
                 unit.RecordChange(ClaimChange(intent, sealedClaimFacts.ComputeCiphertextHash()));
+                unit.RecordWinningClaim(intent.Binding);
             }
         }
         catch (SqlException sql) when (!cancellationToken.IsCancellationRequested
