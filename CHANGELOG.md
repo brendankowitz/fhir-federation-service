@@ -253,6 +253,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   cancellation propagates, any other cancellation and SqlClient's failures are 503 (SqlClient's at
   `PlacementSqlBoundary`), anything else passes through. A decoded claim-facts list count above 1,000 is refused before
   its items are parsed.
+- **Core: the catalog range and create pairs (vNext A3.3c-1; public; catalog commits still refused).**
+  `EvidenceManifest.CatalogMutations` is the manifest's Placement-stream members, n, derived from the manifest;
+  `CommitSeal.FromCommitted` builds the seal only when a committed range covers exactly them, and the SQL settler uses it,
+  so any other range leaves the attempt pending. `ReservationOwners.OfLedgerEntry` derives a ledger entry's reservation
+  owner, and `CreatePairs.MatchAtFreeze` matches a unit's reserved create pairs to its winning claims at freeze (Addendum 9
+  R3); a SQL unit aborts with 503 on a mismatch.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
