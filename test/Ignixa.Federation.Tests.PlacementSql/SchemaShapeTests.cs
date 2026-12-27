@@ -100,7 +100,12 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         "CREATE TABLE [placement].[Extra] ([Id] int NOT NULL);",
         "[placement].[Extra] (USER_TABLE): found, not in the manifest")]
     [InlineData(
-        "ALTER INDEX [UQ_Intent_AdmissionId] ON [ledger].[Intent] REBUILD WITH (IGNORE_DUP_KEY = ON);",
+        // ALTER INDEX cannot set IGNORE_DUP_KEY on a constraint's index, so the constraint is re-created with it.
+        """
+        ALTER TABLE [ledger].[Intent] DROP CONSTRAINT [UQ_Intent_AdmissionId];
+        ALTER TABLE [ledger].[Intent] ADD CONSTRAINT [UQ_Intent_AdmissionId] UNIQUE ([AdmissionId])
+            WITH (IGNORE_DUP_KEY = ON);
+        """,
         "[ledger].[Intent] (USER_TABLE) index [UQ_Intent_AdmissionId]: " +
         "expected 'UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC)', " +
         "found 'UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC) IGNORE_DUP_KEY'")]
