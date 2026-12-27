@@ -578,25 +578,31 @@ internal sealed class SqlMutationLedger : IMutationLedger
         }
     }
 
-    // One record read back for its receipt: it must be the receipt's attempt, position and transition, or the read is 503.
-    private async Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, string transition, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs one evidence read bounded by <paramref name="bound"/>. A read still running then is abandoned, even if the
+    /// store ignores cancellation. Only the caller's own cancellation is cancellation; anything else, the store's own
+    /// timeout or cancellation included, is the payload-free <see cref="PlacementUnavailableException"/>.
+    /// </summary>
+    internal static async Task<T> ReadEvidenceBoundedAsync<T>(Func<CancellationToken, Task<T>> read, TimeSpan bound, CancellationToken cancellationToken)
     {
-        // Bounded whatever the store does: a read still running at the bound is abandoned, even if the store ignores
-        // cancellation. Only the caller's own cancellation is cancellation; anything else, the store's own timeout or
-        // cancellation included, is the payload-free 503.
-        EvidenceRecord record;
-        using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        bound.CancelAfter(_evidenceTimeout);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(bound);
         try
         {
-            record = await _evidence.ReadRecordAsync(receipt, bound.Token).WaitAsync(bound.Token).ConfigureAwait(false);
+            return await read(deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
         {
             cancellationToken.ThrowIfCancellationRequested();
             throw new PlacementUnavailableException();
         }
+    }
 
+    // One record read back for its receipt: it must be the receipt's attempt, position and transition, or the read is 503.
+    private async Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, string transition, CancellationToken cancellationToken)
+    {
+        EvidenceRecord record = await ReadEvidenceBoundedAsync(
+            bounded => _evidence.ReadRecordAsync(receipt, bounded), _evidenceTimeout, cancellationToken).ConfigureAwait(false);
         return record.AttemptId == receipt.AttemptId && record.Stream == EvidenceStream.Ledger && record.Sequence == 1
             && string.Equals(record.Transition, transition, StringComparison.Ordinal)
             && EvidenceReceipt.ForRecord(record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, receipt.ContentHash) == receipt
