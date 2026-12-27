@@ -22,7 +22,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <c>Retired</c>, sanitized outcome and attributed ledger receipt for
 /// <c>Completed</c>, and sanitized outcome and attributable proof reference for <c>Resolved</c>. The record carries
 /// the current writing activation. Each proof reference and attributed ledger receipt must carry its origin
-/// activation, either the current activation or a predecessor in its verified activation lineage.
+/// activation, either the current activation or a predecessor in its verified activation lineage. The unit also
+/// checks that the frozen <see cref="EvidenceTransitions.Claimed"/> draft's <c>claimFactsHash</c> equals the frozen
+/// <see cref="EvidenceTransitions.ClaimFacts"/> draft's <see cref="ProtectedPayload.ComputeCiphertextHash"/>.
 /// Missing or mismatched required caller evidence or conflicting derived values doom the unit with
 /// <see cref="ArgumentException"/>. All such errors are rejected before this writer is called except a conflict
 /// with the audit receipt bound into an attestation-backed <c>Resolved</c>. The unit checks the proof reference
@@ -55,14 +57,18 @@ namespace Ignixa.Federation.Core.Evidence;
 /// every retry within the attempt writes those frozen bytes, and resealing requires a new attempt. In addition to every
 /// condition of the general adoption rule above, the payload adopts only when
 /// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored ciphertext's SHA-256 (lowercase hex) must
-/// equal the <c>claimFactsHash</c> of the same attempt's frozen <see cref="EvidenceTransitions.Claimed"/> draft, which is
-/// computed from the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft's ciphertext and never recomputed from
-/// the stored blob, and the stored and candidate payloads must open to identical plaintext. Otherwise the conflict is
-/// refused. The hash check refuses a stored blob that is not the frozen payload. A resealed candidate that meets the
-/// frozen blob adopts it, keeping the frozen bytes; that is what the plaintext comparison is for. A resealed candidate
-/// that is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which is why resealing within
-/// an attempt is forbidden; replay refuses that mismatch. The writer keeps the stored bytes and receipt and never re-encrypts; a payload that does not open is unavailable, never
-/// adoptable.
+/// equal the expected hash, and the stored and candidate payloads must open, each under its own key version and
+/// associated data, to identical plaintext. Otherwise the conflict is refused. The writer receives only the record, so
+/// it takes the expected hash from the candidate it is appending, <c>record.Payload.ComputeCiphertextHash()</c>. The
+/// candidate is the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft, so that hash equals the frozen
+/// <see cref="EvidenceTransitions.Claimed"/> draft's <c>claimFactsHash</c>, which the unit checked before the first
+/// append. It is never computed from the stored blob and never read from a stored <c>Claimed</c> record, which a crash
+/// between the two appends may leave unwritten. A stored blob therefore adopts only if its ciphertext is
+/// byte-identical to the frozen payload's: a resealed candidate never adopts a frozen blob, and a stored blob from a
+/// resealed draft never adopts. A resealed candidate that is created would break the binding to
+/// <c>Claimed</c>, which is why resealing within an attempt is forbidden; replay refuses that mismatch. The plaintext
+/// comparison is defence in depth. The writer keeps the stored bytes and receipt and never re-encrypts; a payload that
+/// does not open is unavailable, never adoptable.
 /// </para>
 /// </remarks>
 public interface IEvidenceWriter

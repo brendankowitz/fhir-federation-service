@@ -130,18 +130,19 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// to identical plaintext.
     /// </para>
     /// <para>
-    /// <paramref name="claimFactsHash"/> is the one the same attempt's frozen <see cref="EvidenceTransitions.Claimed"/>
-    /// draft carries, never a hash recomputed from the stored blob, which would make the check vacuous. It is computed
-    /// from the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft's ciphertext. The payload is sealed once,
-    /// before the freeze, and every retry within the attempt writes those frozen bytes; resealing requires a new
-    /// attempt. A stored blob adopts only if its ciphertext hashes to that value. With the write rule, the durable
-    /// ciphertext, created or adopted, always matches it.
+    /// <paramref name="claimFactsHash"/> is the expected hash. The writer passes the candidate's frozen payload's
+    /// <see cref="ComputeCiphertextHash"/>: the payload is sealed once, before the freeze, and every retry within the
+    /// attempt writes those frozen bytes, so that hash equals the frozen <see cref="EvidenceTransitions.Claimed"/>
+    /// draft's <c>claimFactsHash</c>, which the placement unit checks before the first append. It is never recomputed
+    /// from the stored blob, which would make the check vacuous, and never read from a stored <c>Claimed</c> record.
+    /// With the write rule, the durable ciphertext, created or adopted, always matches it.
     /// </para>
     /// <para>
-    /// The hash check refuses a stored blob that is not the frozen payload. A resealed candidate that meets the frozen
-    /// blob adopts it, keeping the frozen bytes; that is what the plaintext comparison is for. A resealed candidate that
-    /// is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which is why resealing within an
-    /// attempt is forbidden; replay refuses that mismatch.
+    /// A stored blob therefore adopts only if its ciphertext is byte-identical to the frozen payload's: a resealed
+    /// candidate never adopts a frozen blob, and a stored blob from a resealed draft never adopts. A resealed candidate
+    /// that is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which is why resealing
+    /// within an attempt is forbidden; replay refuses that mismatch. The plaintext comparison is defence in depth: a
+    /// payload that does not open is unavailable, never adoptable.
     /// </para>
     /// <para>
     /// On adoption the caller keeps the stored blob's bytes and its receipt; it never re-encrypts or rewrites them, and
@@ -150,10 +151,14 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// </remarks>
     /// <param name="stored">The payload read back from the existing blob.</param>
     /// <param name="storedAssociatedData">The associated data <paramref name="stored"/> was sealed with.</param>
-    /// <param name="candidate">The frozen payload this attempt sealed once and failed to create.</param>
+    /// <param name="candidate">
+    /// The payload of the record this attempt failed to create: normally the frozen payload, sealed once before the
+    /// freeze.
+    /// </param>
     /// <param name="candidateAssociatedData">The associated data <paramref name="candidate"/> was sealed with.</param>
     /// <param name="claimFactsHash">
-    /// The <c>claimFactsHash</c> from the same attempt's frozen <c>Claimed</c> draft.
+    /// The expected hash: the writer passes the candidate's frozen payload's <see cref="ComputeCiphertextHash"/>, which
+    /// equals the frozen <c>Claimed</c> draft's <c>claimFactsHash</c>.
     /// </param>
     /// <param name="protector">The replay fact protector that can open both key versions.</param>
     /// <returns>
