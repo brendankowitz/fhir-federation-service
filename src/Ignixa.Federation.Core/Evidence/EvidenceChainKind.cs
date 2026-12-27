@@ -1,8 +1,17 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Ignixa.Federation.Core.Evidence;
 
 /// <summary>The subject an evidence chain records, which also fixes its <see cref="EvidenceStream"/>.</summary>
-/// <remarks>The text form in the chain frame is <c>assignment</c>, <c>identity</c> or <c>ledger</c>.</remarks>
-internal enum EvidenceChainKind
+/// <remarks>
+/// The text form in the chain frame is <c>assignment</c>, <c>identity</c> or <c>ledger</c>. It is public because
+/// <see cref="Placement.PlacementFrame.Chain"/> takes it, so a provider can build the chain frames of its own evidence.
+/// </remarks>
+[SuppressMessage(
+    "Design",
+    "CA1008:Enums should have zero value",
+    Justification = "Zero is deliberately undefined so a default value is never a valid chain kind.")]
+public enum EvidenceChainKind
 {
     /// <summary>One placement key's assignment, in the placement stream.</summary>
     Assignment = 1,

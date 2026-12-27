@@ -1,0 +1,1 @@
+CREATE TABLE [demo].[T] ([Id] bigint NOT NULL CONSTRAINT [PK_T] PRIMARY KEY);

@@ -15,6 +15,51 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `POST /shards/{alias}/[type]` and `PUT`/`DELETE /shards/{alias}/[type]/[id]` are authenticated, authorized and
   validated (including a required `Idempotency-Key`), then refused with 503 `transient`: no write is dispatched and no
   write credential is acquired until the mutation ledger exists. Disabled, every write keeps the v1 405.
+- **`Ignixa.Federation.Placement.Sql` (vNext; not wired into the host).** Forward-only migration and verify runner for
+  the placement store: embedded per-set scripts, a `MigrateAsync` serialized by an applock, and a read-only
+  `VerifyAsync`. Both refuse drift, an ahead or broken history, READ_COMMITTED_SNAPSHOT off and character columns that do
+  not compare exactly. See [placement-sql](docs/vnext/placement-sql.md).
+- **Placement.Sql: refuses a script that ends the runner's transaction and begins another.** After each script the
+  runner also compares `CURRENT_TRANSACTION_ID()` with the id it read when it began the transaction, and refuses a
+  change with `ScriptChangedSession`. Before, `COMMIT; BEGIN TRAN;` passed the count check and failed only at commit,
+  with an `InvalidOperationException`. A script whose `EXEC` or called procedure changes the transaction count (SQL
+  Server error 266) is refused with `ScriptChangedSession` too, rather than a raw `SqlException`, and either refusal
+  says the work may be committed whenever the runner's transaction ended. A ScriptDom unit-test gate keeps shipped
+  scripts from controlling their transaction, session or applock at all.
+- **Placement.Sql gate: refuses every session SET statement, `SETUSER`, `EXECUTE AS` and `REVERT`, at top level and
+  inside `EXEC` literals, outside procedure bodies.** A session setting outlives the script: `SET ROWCOUNT 1` would
+  truncate the runner's non-`BIN2` column check, so a column it should refuse commits with its history row, and
+  `EXECUTE AS` would run the check as another principal. The whole class is refused, including `SET XACT_ABORT` and
+  `SET LOCK_TIMEOUT`, each statement labelled by its keyword, with an empty allow-list; `SET @variable` and any of the
+  class inside a procedure body stay allowed. A unit test enumerates ScriptDom's statement types named `Set…`, every
+  `SetOnOffStatement` subtype, and `EXECUTE AS` and `REVERT`, and fails if a parser upgrade adds one there that the
+  gate neither refuses nor allows.
+- **Placement.Sql: `MigrateAsync` and `VerifyAsync` require the connection string to name an application database.**
+  They throw `ArgumentException` before opening any connection when `Initial Catalog`/`Database` is missing, empty or
+  blank, which would run against the login's default database, possibly another application's, or names `master`,
+  `model`, `msdb` or `tempdb` (in any case, with brackets or surrounding whitespace). Both also force `Enlist=false`, so
+  the runner never joins a caller's ambient `TransactionScope` and its rollback cannot undo applied scripts.
+- **Placement.Sql: refuses a system database by the server's answer, not only the caller's spelling.** The
+  connection-string check compares `Initial Catalog` ordinally, but SQL Server resolves names by the instance
+  collation, so an accent- or width-equivalent spelling of `master` passed it. Straight after the connection opens, and
+  before the applock, any check or any DDL, `MigrateAsync` and `VerifyAsync` now run `SELECT DB_NAME()` and refuse
+  `master`, `model`, `msdb` and `tempdb` with the new `PlacementSchemaFailure.SystemDatabase`.
+- **Placement.Sql: rechecks the applock and the session after the history inserts (closes #103).** A trigger on the
+  history table runs inside the runner's `INSERT`, outside the build gate, and could release the applock before the
+  runner committed. The runner now repeats the transaction, database and transaction-id check and the `APPLOCK_MODE`
+  check after the inserts and immediately before the commit; a lost lock rolls the script and its history rows back and
+  fails with `LockLost`, and a disturbed session fails with `ScriptChangedSession`. The checks before the inserts stay.
+- **Placement.Sql gate: refuses every procedure call and trigger in a migration script.** A call runs a body the gate
+  never checks inside the runner's transaction, including a procedure an earlier migration created, so `EXEC` of a
+  named or variable procedure, a bare procedure name and `INSERT … EXEC` are refused outside a procedure body, except
+  `sp_executesql` with a literal statement (checked recursively) and an allow-list of system procedures, empty today.
+  `CREATE`, `ALTER` and `ENABLE TRIGGER`, at table, database and server scope, are refused outside a procedure body; a
+  procedure body is not analysed, so one that would create a trigger passes (a follow-up). The runtime check stays the
+  second line for procedures and triggers that exist outside the migrations.
+- **`PlacementFrame` and `EvidenceChainKind` (Core; vNext placement).** `PlacementFrame` is a public sealed, opaque
+  type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
+  and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
+  [write-placement](docs/vnext/write-placement.md).
 
 ### Upgrade notes
 

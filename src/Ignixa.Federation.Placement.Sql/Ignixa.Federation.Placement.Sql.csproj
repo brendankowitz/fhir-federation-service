@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <Description>The SQL Server schema and forward-only migrations for the Ignixa Federation vNext placement store.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The pure catalog and history rules, and the container tests' test-only catalogs, reach the internal runner. -->
+    <InternalsVisibleTo Include="Ignixa.Federation.Placement.Sql.UnitTests" />
+    <InternalsVisibleTo Include="Ignixa.Federation.Tests.PlacementSql" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Ignixa.Federation.Core\Ignixa.Federation.Core.csproj" />
+  </ItemGroup>
+
+  <!-- Migration scripts: Migrations/{set}/{NNNN}_{name}.sql, embedded under that path. Every file under Migrations is
+       embedded, not just *.sql: the loader refuses any embedded resource whose name does not conform, so a misnamed
+       file (0003_table.sql.bak, 0003_Table.SQL) fails the load instead of being skipped while verification passes.
+       WithCulture="false" keeps a culture-looking name (0003_x.fr.sql) in this assembly: otherwise MSBuild would divert
+       it to a satellite assembly the loader never sees.
+       RecursiveDir uses the host's separator, so the loader normalizes it to '/'. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Migrations\**\*" WithCulture="false" LogicalName="Migrations/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

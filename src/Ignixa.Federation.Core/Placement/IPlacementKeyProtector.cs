@@ -16,6 +16,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// migration protocol exists (closure, fence, drain, verified index migration, reactivation); there are never two
 /// active lock namespaces. Wrapping keys and replay encryption keys may rotate independently.
 /// </para>
+/// <para>
+/// <see cref="HmacPlacementKeyProtector"/> is the only supported implementer. Key custody supplies the identity-key
+/// bytes to it; custody does not implement this interface. Implementations outside Core are not supported, because
+/// frames are intentionally opaque (their bytes and kind are not public), which keeps the domain tags and the frame
+/// encoding in one place.
+/// </para>
 /// <para>Implementations are thread-safe.</para>
 /// </remarks>
 public interface IPlacementKeyProtector
@@ -25,23 +31,29 @@ public interface IPlacementKeyProtector
 
     /// <summary>Computes the lock identifier for a canonical framed identity.</summary>
     /// <param name="lockClass">The lock class, which is also bound into the digest.</param>
-    /// <param name="framedIdentity">The nonempty canonical framed identity.</param>
+    /// <param name="frame">
+    /// The frame the class locks: <c>PlacementFrame.Ledger</c> for <see cref="PlacementLockClass.Ledger"/>,
+    /// <c>PlacementFrame.Placement</c> for <see cref="PlacementLockClass.Placement"/>,
+    /// <c>PlacementFrame.Exact</c> for <see cref="PlacementLockClass.Identity"/>, and
+    /// <c>PlacementFrame.Chain</c> for <see cref="PlacementLockClass.EvidenceHead"/>.
+    /// </param>
     /// <returns>The keyed lock identifier.</returns>
-    /// <exception cref="ArgumentException"><paramref name="framedIdentity"/> is empty.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="frame"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="frame"/> is not the kind <paramref name="lockClass"/> locks.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="lockClass"/> is not a defined class.</exception>
-    PlacementLockKey ProtectLock(PlacementLockClass lockClass, ReadOnlySpan<byte> framedIdentity);
+    PlacementLockKey ProtectLock(PlacementLockClass lockClass, PlacementFrame frame);
 
     /// <summary>Computes the evidence record key that names one chain.</summary>
-    /// <param name="framedChainIdentity">
-    /// The nonempty canonical chain frame, built by <c>PlacementIdentityFrames.Chain</c>: the stream, the chain kind
-    /// (assignment, identity or ledger) and the chain subject's canonical framed identity, in that order. The
-    /// <see cref="PlacementLockClass.EvidenceHead"/> lock is <see cref="ProtectLock"/> over the same frame. It identifies
-    /// the chain only, so it excludes activation, attempt, sequence and transition; every record in the chain shares
-    /// the key across attempts and activations.
+    /// <param name="chainFrame">
+    /// The chain frame, built by <c>PlacementFrame.Chain</c>: the stream, the chain kind (assignment, identity
+    /// or ledger) and the chain subject's frame, in that order. The <see cref="PlacementLockClass.EvidenceHead"/> lock is
+    /// <see cref="ProtectLock"/> over the same frame. It identifies the chain only, so it excludes activation, attempt,
+    /// sequence and transition; every record in the chain shares the key across attempts and activations.
     /// </param>
     /// <returns>64 lowercase hex characters.</returns>
-    /// <exception cref="ArgumentException"><paramref name="framedChainIdentity"/> is empty.</exception>
-    string ProtectRecordKey(ReadOnlySpan<byte> framedChainIdentity);
+    /// <exception cref="ArgumentNullException"><paramref name="chainFrame"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="chainFrame"/> is not a chain frame.</exception>
+    string ProtectRecordKey(PlacementFrame chainFrame);
 
     /// <summary>Computes the admission fingerprint for a canonical request encoding.</summary>
     /// <param name="canonicalRequest">The nonempty canonical request bytes before substitutions.</param>
@@ -50,17 +62,18 @@ public interface IPlacementKeyProtector
     string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest);
 
     /// <summary>Computes the persisted ledger lookup L for a canonical framed ledger identity.</summary>
-    /// <param name="framedLedgerIdentity">
-    /// The nonempty canonical ledger frame, built by <c>PlacementIdentityFrames.Ledger</c>: federation, stable caller,
-    /// interaction kind and the idempotency token from <see cref="ProtectIdempotencyKey"/>, never the raw header.
+    /// <param name="ledgerFrame">
+    /// The ledger frame, built by <c>PlacementFrame.Ledger</c>: federation, stable caller, interaction kind
+    /// and the idempotency token from <see cref="ProtectIdempotencyKey"/>, never the raw header.
     /// </param>
     /// <returns>64 lowercase hex characters, stored as <see cref="AdmissionBinding.LedgerKey"/>.</returns>
     /// <remarks>
     /// The <see cref="PlacementLockClass.Ledger"/> applock is <see cref="ProtectLock"/> over the same frame, a
     /// separate derivation under another domain, so the persisted index and the lock name never coincide.
     /// </remarks>
-    /// <exception cref="ArgumentException"><paramref name="framedLedgerIdentity"/> is empty.</exception>
-    string ProtectLedgerLookup(ReadOnlySpan<byte> framedLedgerIdentity);
+    /// <exception cref="ArgumentNullException"><paramref name="ledgerFrame"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="ledgerFrame"/> is not a ledger frame.</exception>
+    string ProtectLedgerLookup(PlacementFrame ledgerFrame);
 
     /// <summary>Computes the idempotency token that stands in for a raw <c>Idempotency-Key</c> header.</summary>
     /// <param name="idempotencyKey">The nonempty raw header value as UTF-8, or a V6 import's deterministic chunk ID.</param>
