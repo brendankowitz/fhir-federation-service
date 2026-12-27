@@ -294,10 +294,14 @@ internal sealed partial class FederationPolicy
         // registers its own transport controls its own credentials, but the gateway refuses one that differs. It is resolved
         // only once the write settings and every shard check that needs no profile hold, so nothing it does can mask their
         // path-only failures.
-        // A container that cannot say whether one is registered is not taken to have none.
+        // A container that cannot say whether one is registered is not taken to have none, nor to have one: only the shard
+        // rows that are configured are checked first (an empty list is wrong only beside a transport), then the provider is
+        // asked, and only a registry it returns is compared. A known registry also needs configured shards.
         if (writeFailures.Count == 0 && built.ReadTransportRegistered is not false)
         {
-            IReadOnlyList<string> shardFailures = ShardRegistry.CheckWithoutProfiles(options.Shards, writes.Enabled);
+            IReadOnlyList<string> shardFailures = built.ReadTransportRegistered is null && options.Shards.Count == 0
+                ? []
+                : ShardRegistry.CheckWithoutProfiles(options.Shards, writes.Enabled);
             if (shardFailures.Count > 0)
             {
                 changed.AddRange(ConfiguredPaths(shardFailures, settings));

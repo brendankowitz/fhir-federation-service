@@ -23,7 +23,8 @@ namespace Ignixa.Federation.Api.Search;
 /// <param name="ReadTransportRegistered">
 /// Whether a read transport registry is registered, known without resolving it, so the shard checks that need no profile
 /// can run (and fail) before <paramref name="ReadTransport"/> is called: <see langword="false"/> when it is known not to
-/// be, so nothing is resolved; <see langword="null"/> when the container cannot say, which is treated as registered.
+/// be, so nothing is resolved; <see langword="null"/> when the container cannot say, so the configured shard rows are checked
+/// and then <paramref name="ReadTransport"/> is asked, comparing only a registry it returns.
 /// </param>
 internal sealed record BuilderCaptures(
     SearchHostSettings? Host,

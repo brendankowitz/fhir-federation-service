@@ -92,6 +92,32 @@ public sealed class HostSuppliedRegistryTests
         resolved.ShouldBe(2, "a registry known not to be registered is never resolved");
     }
 
+    // A cold host configures no shards. Not knowing whether a registry is registered must not make the empty list an error:
+    // the provider is asked, and only a registry it returns is compared.
+    [Fact]
+    public void WhenTheContainerCannotSayWhatIsRegistered_AColdHostWithoutShardsOrARegistry_IsAccepted()
+    {
+        var setup = new SearchHostSetup();
+        foreach (string key in setup.Settings.Keys.Where(key => key.StartsWith("Federation:Shards:", StringComparison.Ordinal)).ToArray())
+        {
+            setup.Settings.Remove(key);
+        }
+
+        IConfigurationRoot configuration = new ConfigurationBuilder().AddInMemoryCollection(setup.Settings).Build();
+        BuilderCaptures captures = BuilderCaptures.None with { Host = SearchHostSettings.Read(configuration) };
+        int resolved = 0;
+
+        FederationPolicy Capture(bool? registered, ShardRegistry? registry) => FederationPolicy.Capture(
+            configuration, captures with { ReadTransport = () => { resolved++; return registry; }, ReadTransportRegistered = registered });
+
+        Capture(registered: null, registry: null).Failures.ShouldBeEmpty();
+        resolved.ShouldBe(1, "the provider is asked, and has none");
+        Capture(registered: null, Registry(shard0ClientId: null)).Failures.ShouldBe([WriteSettings.TransportMismatch]);
+        resolved.ShouldBe(2);
+        Capture(registered: true, Registry(shard0ClientId: null)).Failures.ShouldNotBeEmpty("a known registry needs configured shards");
+        resolved.ShouldBe(2, "the shard-list failure is reported before a known registry is resolved");
+    }
+
     // The fixture's two shards (SearchWorld), with shard 0 read as a user-assigned identity when a client id is given.
     private static ShardRegistry Registry(string? shard0ClientId)
     {
