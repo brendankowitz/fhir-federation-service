@@ -17,8 +17,19 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// The provider-derived <see cref="PlacementLockClass.EvidenceHead"/> lock over the change's chain frame. The unit must hold
 /// it before the change is registered, so every manifest's affected keys include the head of every chain it writes.
 /// </param>
+/// <param name="Payload">
+/// The sealed claim facts the provider registered for a ledger <see cref="EvidenceTransitions.ClaimFacts"/> change, null
+/// for every other change. The draft's payload must equal it byte for byte: key version and ciphertext, never decrypted.
+/// </param>
 internal sealed record UnitChange(
-    EvidenceStream Stream, string RecordKey, long Sequence, string Transition, Target Target, IReadOnlyDictionary<string, string> Facts, PlacementLockKey HeadLock);
+    EvidenceStream Stream,
+    string RecordKey,
+    long Sequence,
+    string Transition,
+    Target Target,
+    IReadOnlyDictionary<string, string> Facts,
+    PlacementLockKey HeadLock,
+    ProtectedPayload? Payload = null);
 
 /// <summary>How one record moves its chain head: from <see cref="PreviousSequence"/>, or from nothing at genesis (0).</summary>
 /// <param name="PreviousSequence">The head's sequence the compare-and-set expects; 0 means insert the genesis head.</param>
@@ -43,11 +54,12 @@ internal static class UnitChanges
     /// <summary>
     /// Matches <paramref name="drafts"/> one to one, in order, to <paramref name="changes"/> and returns them with their
     /// derived facts: the provider's facts and the unit binding. A supplied fact must be one of those and equal to it;
-    /// an omitted one is filled. The unit binding is computed from the drafts' logical positions.
+    /// an omitted one is filled. The unit binding is computed from the drafts' logical positions. A draft's payload must
+    /// equal its change's byte for byte, and the bound draft carries it.
     /// </summary>
     /// <exception cref="ArgumentException">
-    /// The lists differ in length, a draft's stream, key, sequence, transition, target or activation differs from its
-    /// change, or a supplied fact is unknown or conflicts.
+    /// The lists differ in length, a draft's stream, key, sequence, transition, target, activation or payload differs
+    /// from its change, or a supplied fact is unknown or conflicts.
     /// </exception>
     public static EvidenceDraft[] Bind(IReadOnlyList<UnitChange> changes, IReadOnlyList<EvidenceDraft> drafts, Guid activationId)
     {
@@ -65,7 +77,8 @@ internal static class UnitChanges
             UnitChange change = changes[i];
             EvidenceDraft draft = drafts[i] ?? throw new ArgumentException("A draft must not be null.", nameof(drafts));
             if (draft.Stream != change.Stream || draft.RecordKey != change.RecordKey || draft.Sequence != change.Sequence
-                || draft.Transition != change.Transition || draft.Target != change.Target || draft.ActivationId != activationId)
+                || draft.Transition != change.Transition || draft.Target != change.Target || draft.ActivationId != activationId
+                || !Equals(draft.Payload, change.Payload))
             {
                 throw new ArgumentException("A draft does not match its effective change.", nameof(drafts));
             }
@@ -79,7 +92,9 @@ internal static class UnitChanges
                 }
             }
 
-            bound[i] = new EvidenceDraft(draft.Stream, draft.RecordKey, draft.Transition, draft.Target, draft.ActivationId, draft.Sequence, draft.Utc, facts);
+            // The payload is the change's, equal byte for byte to the draft's; GatePayload refuses one on any other record.
+            bound[i] = new EvidenceDraft(
+                draft.Stream, draft.RecordKey, draft.Transition, draft.Target, draft.ActivationId, draft.Sequence, draft.Utc, facts, change.Payload);
         }
 
         return bound;

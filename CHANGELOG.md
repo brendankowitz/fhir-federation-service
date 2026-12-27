@@ -185,7 +185,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unchanged. The record's content hash covers the
   ciphertext and key version. The payload is sealed once, before the freeze, and every retry within the attempt
   writes those frozen bytes; resealing requires a new attempt. The `Claimed` record's `claimFactsHash` is the SHA-256
-  of the frozen `ClaimFacts` draft's ciphertext, and the unit checks that equality before the first append. In
+  of the frozen `ClaimFacts` draft's ciphertext, and the unit checks that equality before the first append. The SQL unit carries the payload the
+  provider registered on its `UnitChange` through `Bind` to the appended record, refusing a draft whose payload differs
+  byte for byte, and its read-back of each durable record compares the payload bytes too, never decrypting. In
   addition to every condition of the general adoption rule, `ProtectedPayload.CanAdoptClaimFacts` lets the payload of
   an existing blob adopt after a create-only conflict only when its ciphertext's SHA-256 matches the expected hash and
   both payloads open to the same plaintext; the stored bytes and receipt are kept. The writer takes the expected hash
