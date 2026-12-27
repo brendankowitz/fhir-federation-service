@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
@@ -405,6 +406,86 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         (await Should.ThrowAsync<PlacementSettlementRequiredException>(act)).PredecessorAttemptId.ShouldBe(attempt);
     }
 
+    // A miss is a decision too: an input key with no row is checked like a row the read consumed. In a unit, K holds an
+    // unrelated key (or, for a reservation, the target and sentinel), so the barrier, not the unit's own settle-before-
+    // any-write check on K, is what asks for the settlement.
+    [Theory]
+    [InlineData("find", "identity", false)]
+    [InlineData("find", "identity", true)]
+    [InlineData("replace", "identity", false)]
+    [InlineData("replace", "identity", true)]
+    [InlineData("replace", "input key", false)]
+    [InlineData("replace", "input key", true)]
+    [InlineData("create", "destination", false)]
+    [InlineData("create", "destination", true)]
+    [InlineData("reserve", "input key", true)]
+    public async Task ARead_RequiresSettlementOfEveryInputKey_WhenItFindsNoRowThere(string operation, string pendingOn, bool inUnit)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        if (operation == "create")
+        {
+            // The key is assigned to East, so the destination is Target, which has no row.
+            await SeedAssignmentAsync(db, KeyA, East);
+        }
+
+        Guid attempt = await SeedAttemptAsync(db, @sealed: false);
+        await SeedMembershipAsync(db, attempt, pendingOn == "input key" ? PlacementLock(KeyA) : IdentityLock(Target));
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        SqlPlacementUnitOfWork? unit = inUnit ? await units.BeginAsync(operation == "reserve" ? ReserveLocks(Target, Sentinel) : ClaimLocks(KeyB), Ct) : null;
+        await using (unit)
+        {
+            Func<Task> act = operation switch
+            {
+                "find" => () => catalog.FindIdentityAsync(Target, unit, Ct),
+                "replace" => () => catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct),
+                "create" => () => catalog.ReadAsync(new CreatePlacement(Patient, Target.Id, KeyA, null), unit, Ct),
+                _ => () => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit!, Ct),
+            };
+            (await Should.ThrowAsync<PlacementSettlementRequiredException>(act)).PredecessorAttemptId.ShouldBe(attempt);
+            if (unit is not null)
+            {
+                await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+            }
+        }
+
+        (await CountAsync(db, "Identity")).ShouldBe(0);
+    }
+
+    // The fence check is shared with the unit: every F fault refuses a standalone read too. A lock set from another
+    // lineage does not apply, as a standalone read takes no K.
+    public static TheoryData<string, string> StandaloneReadFenceFaults
+    {
+        get
+        {
+            TheoryData<string, string> data = [];
+            foreach (string fault in UnitOfWorkTests.FenceFaultNames.Where(fault => fault != UnitOfWorkTests.LockSetFromAnotherLineage))
+            {
+                data.Add(fault, "find");
+                data.Add(fault, "read");
+            }
+
+            return data;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(StandaloneReadFenceFaults))]
+    public async Task AStandaloneRead_UnderAFenceFault_IsAPayloadFree503(string fault, string read)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner);
+        string expectedDatabase = await UnitOfWorkTests.BreakFenceAsync(db, fault);
+        SqlPlacementCatalog catalog = Catalog(new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, Long, new DurableEvidenceStore()));
+
+        Func<Task> act = read == "find"
+            ? () => catalog.FindIdentityAsync(Target, cancellationToken: Ct)
+            : () => catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct);
+        (await Should.ThrowAsync<PlacementUnavailableException>(act)).InnerException.ShouldBeNull();
+    }
+
     [Fact]
     public async Task AReservation_RequiresSettlementOfItsKeysAssignment_ReadOutsideItsLocks()
     {
@@ -502,7 +583,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
         // A missing row is a valid answer, so a truncated read would decide from a smaller catalog without noticing.
         await using SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(KeyA), Ct);
-        await SetRowcountToOneAsync(unit);
+        await SetSessionAsync(unit, "SET ROWCOUNT 1;");
         RoutingSnapshot snapshot = await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), unit, Ct);
 
         snapshot.CatalogVersion.ShouldBe(new ActivationVersion(Activation, 0));
@@ -512,24 +593,78 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         unit.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
     }
 
-    [Fact]
-    public async Task AReservationTheSessionsRowcountTruncates_IsADoomAndA503()
+    // Each write's success is the keys its OUTPUT returns. ROWCOUNT 1 lets only one of the two identity rows in, so the
+    // pair row cannot follow; ROWCOUNT 2 writes all three rows but returns two keys. Either way it fails closed.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task AReservationTheSessionsRowcountTruncates_IsADoomAndA503(int rowcount)
     {
         await using TestDatabase db = await ActivatedAsync();
         await SeedAssignmentAsync(db, KeyA, East);
         SqlPlacementUnits units = Units(db);
         SqlPlacementCatalog catalog = Catalog(units);
 
-        // ROWCOUNT 1 lets only one of the two identity rows in, so the pair row cannot follow: the reservation fails closed.
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ReserveLocks(Target, Sentinel), Ct))
         {
-            await SetRowcountToOneAsync(unit);
+            await SetSessionAsync(unit, "SET ROWCOUNT " + rowcount.ToString(CultureInfo.InvariantCulture) + ";");
             await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct));
             await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
         }
 
         (await CountAsync(db, "Identity")).ShouldBe(0);
         (await CountAsync(db, "CreatePair")).ShouldBe(0);
+    }
+
+    // OUTPUT without INTO fails on a table with an enabled trigger, and NOCOUNT hides every row count: neither changes
+    // what a write decides, because it reads its own keys back from a table variable.
+    [Theory]
+    [InlineData("claim")]
+    [InlineData("reserve")]
+    [InlineData("transition")]
+    public async Task AWrite_UnderEnabledTriggersAndNocount_IsDecidedByTheKeysItsOutputReturns(string write)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, East);
+        QualifiedIdentity transitioned = new(East, Patient, ResourceId.Parse("p2"));
+        await SeedIdentityAsync(db, transitioned, KeyA, IdentityState.Committed, Owner);
+        await SeedHeadAsync(db, transitioned, 1);
+        foreach (string table in new[] { "Assignment", "Identity", "CreatePair" })
+        {
+            await db.ExecuteAsync($"CREATE TRIGGER [placement].[Audit{table}] ON [placement].[{table}] AFTER INSERT, UPDATE AS SET NOCOUNT ON;");
+        }
+
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+        PlacementLockSet locks = write switch
+        {
+            "claim" => ClaimLocks(KeyB),
+            "reserve" => ReserveLocks(Target, Sentinel),
+            _ => TransitionLocks(transitioned),
+        };
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
+        {
+            await SetSessionAsync(unit, "SET NOCOUNT ON;");
+            switch (write)
+            {
+                case "claim":
+                    (await catalog.ClaimAsync(KeyB, East, 0, unit, Ct)).ShouldBe(new Assignment(KeyB, East, 1, 1));
+                    (await InUnitCountAsync(unit, "Assignment")).ShouldBe(2);
+                    break;
+                case "reserve":
+                    await catalog.ReserveCreateAsync(Target, Sid, KeyA, Owner, unit, Ct);
+                    (await InUnitCountAsync(unit, "CreatePair")).ShouldBe(1);
+                    break;
+                default:
+                    var committed = new IdentityRecord(transitioned, KeyA, 1, IdentityState.Committed, Owner);
+                    (await catalog.TransitionAsync(committed, IdentityState.Retired, unit, Ct)).State.ShouldBe(IdentityState.Retired);
+                    break;
+            }
+
+            // The write succeeded and left the unit usable; C1 refuses its commit.
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+        }
     }
 
     [Fact]
@@ -663,7 +798,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
     [InlineData("root-committed", ConstraintViolation)]
     [InlineData("self-pair", ConstraintViolation)]
     [InlineData("no-assignment", ConstraintViolation)]
-    [InlineData("duplicate-name", UniqueViolation)]
+    [InlineData("duplicate-key-id", UniqueViolation)]
     [InlineData("second-counter", ConstraintViolation)]
     public async Task TheSchema_RefusesARowTheCatalogNeverWrites(string row, int number)
     {
@@ -679,7 +814,7 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
             "root-committed" => () => InsertIdentityAsync(db, new string('1', 64), East.Value, "Patient", sentinelId, PlacementLock(KeyA).Keyed, 1, 1, Owner.Value),
             "self-pair" => () => SeedPairAsync(db, Target, Target, Owner),
             "no-assignment" => () => InsertIdentityAsync(db, new string('1', 64), East.Value, "Patient", "p2", unassigned, 1, 1, Owner.Value),
-            "duplicate-name" => () => InsertIdentityAsync(db, new string('1', 64), East.Value, "Patient", "p1", PlacementLock(KeyA).Keyed, 1, 1, Owner.Value),
+            "duplicate-key-id" => () => InsertIdentityAsync(db, IdentityLock(Target).Keyed, East.Value, "Patient", "p2", PlacementLock(KeyA).Keyed, 1, 1, Owner.Value),
             _ => () => db.ExecuteAsync("INSERT INTO [placement].[CatalogCounter] ([Singleton], [Value]) VALUES (2, 0);"),
         };
 
@@ -849,14 +984,16 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
     private static Task<int> CountAsync(TestDatabase db, string table) => db.ScalarAsync<int>($"SELECT COUNT(*) FROM [placement].[{table}];");
 
-    // Counts through the unit's own transaction, so a row it wrote and has not committed is visible.
     // A session option, outside any parameterized batch, so it holds for every later statement on the unit's connection.
-    private static async Task SetRowcountToOneAsync(ISqlUnitContext unit)
+    private static async Task SetSessionAsync(ISqlUnitContext unit, string option)
     {
-        await using var set = new SqlCommand("SET ROWCOUNT 1;", unit.Connection, unit.Transaction);
+#pragma warning disable CA2100 // The option is one of this class's literals.
+        await using var set = new SqlCommand(option, unit.Connection, unit.Transaction);
+#pragma warning restore CA2100
         await set.ExecuteNonQueryAsync(Ct);
     }
 
+    // Counts through the unit's own transaction, so a row it wrote and has not committed is visible.
     private static async Task<int> InUnitCountAsync(ISqlUnitContext unit, string table)
     {
 #pragma warning disable CA2100 // The table name is one of this class's literals, quoted.
