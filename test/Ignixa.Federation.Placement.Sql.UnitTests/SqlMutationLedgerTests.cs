@@ -47,6 +47,20 @@ public sealed class SqlMutationLedgerTests
         Should.Throw<ArgumentNullException>(() => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, evidence: null!));
     }
 
+    // #151 (Copilot JaJMV): Command Timeout=0 is an infinite wait, so a locking replay read could hang for good behind a claim
+    // in flight; the store refuses it at construction. A positive timeout, or none (the default), is accepted.
+    [Fact]
+    public void WithAnInfiniteCommandTimeout_TheStoreRefusesToStart()
+    {
+        var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
+
+        ArgumentException error = Should.Throw<ArgumentException>(
+            () => new SqlMutationLedger("Server=unused;Database=unused;Command Timeout=0", "federation", Keys, sealing, Evidence));
+        error.ParamName.ShouldBe("connectionString");
+        _ = new SqlMutationLedger("Server=unused;Database=unused;Command Timeout=5", "federation", Keys, sealing, Evidence);
+        _ = new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, Evidence);
+    }
+
     private static readonly IEvidenceWriter Evidence = new NoEvidence();
 
     // Construction never touches these.
