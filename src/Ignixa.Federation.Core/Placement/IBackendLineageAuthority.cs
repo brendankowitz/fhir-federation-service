@@ -38,10 +38,32 @@ public interface IBackendLineageAuthority
     /// </summary>
     /// <param name="recovery">The recovery at its next step.</param>
     /// <param name="cancellationToken">Cancels the write; the outcome may then be unknown.</param>
-    /// <returns>The recovery as recorded.</returns>
+    /// <returns>
+    /// The recovery as recorded, which for a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step is the advance's
+    /// receipt.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The register verifies each step's sealed evidence before recording it, never only the step order and the hash
+    /// shape. It accepts witness evidence only from the authenticated observer.
+    /// </para>
+    /// <para>
+    /// A recovery rebuilt with <see cref="LineageRecovery.Restore"/> carries no trust: the register accepts a step only
+    /// as the successor of the recovery it has persisted itself, and never reaches
+    /// <see cref="LineageRecoveryStep.WitnessVerified"/> from a caller's restored recovery.
+    /// </para>
+    /// <para>
+    /// Recording the <see cref="LineageRecoveryStep.GenerationAdvanced"/> step <em>is</em> the generation advance, and
+    /// its result is the receipt. The register records it as a compare-and-set on the previous generation
+    /// (<c>recovery.From.Generation</c>), so two concurrent recoveries can never both advance from the same generation:
+    /// the loser gets <see cref="InvalidOperationException"/>, or <see cref="PlacementUnavailableException"/> when its
+    /// outcome is unknown.
+    /// </para>
+    /// </remarks>
     /// <exception cref="InvalidOperationException">
-    /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery, or is a new recovery while
-    /// one is open or from a lineage other than the current one.
+    /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery, is a new recovery while
+    /// one is open or from a lineage other than the current one, its step's sealed evidence does not verify, or it
+    /// advances from a generation that is no longer current.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<LineageRecovery> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);

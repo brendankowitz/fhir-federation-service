@@ -21,7 +21,10 @@ public enum LineageRecoveryStep
     /// </summary>
     Excluded = 2,
 
-    /// <summary>The register advanced the generation by one; its evidence is the register's receipt.</summary>
+    /// <summary>
+    /// The register advanced the generation by one; its evidence is the advance request's sealed evidence. The
+    /// register's durable record of this step is the advance itself, a compare-and-set on the previous generation.
+    /// </summary>
     GenerationAdvanced = 3,
 
     /// <summary>

@@ -9,9 +9,17 @@ namespace Ignixa.Federation.Core.Placement;
 /// clinical resource.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Canonical form only: the control-marker prefix of <see cref="ReservedIdNamespace"/> and 32 lowercase hex digits,
 /// disjoint from every <see cref="SentinelId"/>. A sealed record with a private constructor, so every instance is
 /// canonical.
+/// </para>
+/// <para>
+/// Obligation, enforced later: provisioning records the marker in the lineage register before writing it to the
+/// backend, so a crash in between cannot leave an unregistered marker on the backend. The reserved-id activation
+/// check, when built, exempts only a marker the register holds for the shard, current or retired, with the same type
+/// and canonical id by ordinal comparison; any other reserved id on the shard refuses activation.
+/// </para>
 /// </remarks>
 public sealed record ControlMarkerId
 {

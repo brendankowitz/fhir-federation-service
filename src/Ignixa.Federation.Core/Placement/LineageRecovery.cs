@@ -10,7 +10,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// Immutable: each step returns the next recovery and leaves this one unchanged. The value only orders steps and
-/// checks their shape; trust comes from <see cref="IBackendLineageAuthority"/>, which records each step durably.
+/// checks their shape; trust comes from <see cref="IBackendLineageAuthority"/>, which verifies each step's sealed
+/// evidence and records it durably.
 /// </remarks>
 public sealed class LineageRecovery
 {
@@ -71,12 +72,19 @@ public sealed class LineageRecovery
         Advance(LineageRecoveryStep.Excluded, exclusionEvidenceHash, nameof(exclusionEvidenceHash));
 
     /// <summary>Advances to <c>From.Generation + 1</c>; the caller cannot choose the generation.</summary>
-    /// <param name="registerReceiptHash">The SHA-256 hex of the register's receipt.</param>
+    /// <param name="advanceEvidenceHash">The SHA-256 hex of the advance request's sealed evidence.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.GenerationAdvanced"/>, with <see cref="To"/> set.</returns>
+    /// <remarks>
+    /// This only builds the request. The register's durable <see cref="IBackendLineageAuthority.RecordAsync"/> of the
+    /// returned step <em>is</em> the advance, and its result is the receipt. The register records it as a
+    /// compare-and-set on <c>From.Generation</c>, so two concurrent recoveries never both advance from the same
+    /// generation: the loser gets <see cref="InvalidOperationException"/>, or <see cref="PlacementUnavailableException"/>
+    /// when the outcome is unknown.
+    /// </remarks>
     /// <exception cref="InvalidOperationException">The recovery is not at <see cref="LineageRecoveryStep.Excluded"/>.</exception>
     /// <exception cref="ArgumentException">The hash is not 64 lowercase hex characters.</exception>
-    public LineageRecovery AdvanceGeneration(string registerReceiptHash) =>
-        Advance(LineageRecoveryStep.GenerationAdvanced, registerReceiptHash, nameof(registerReceiptHash));
+    public LineageRecovery AdvanceGeneration(string advanceEvidenceHash) =>
+        Advance(LineageRecoveryStep.GenerationAdvanced, advanceEvidenceHash, nameof(advanceEvidenceHash));
 
     /// <summary>Records the witness's confirmation of the advanced lineage.</summary>
     /// <param name="witness">The observation of the shard's lineage marker.</param>
@@ -119,6 +127,11 @@ public sealed class LineageRecovery
     /// <param name="step">The last step reached.</param>
     /// <param name="stepEvidence">One evidence hash per step reached, in step order.</param>
     /// <returns>The recovery at <paramref name="step"/>.</returns>
+    /// <remarks>
+    /// A restored recovery carries no trust. The register accepts a step only as the successor of the recovery it has
+    /// persisted itself, and never reaches <see cref="LineageRecoveryStep.WitnessVerified"/> from a recovery a caller
+    /// rebuilt with <see cref="Restore"/>.
+    /// </remarks>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="step"/> is not a defined step.</exception>
     /// <exception cref="ArgumentException">

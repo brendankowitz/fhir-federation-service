@@ -8,10 +8,16 @@ namespace Ignixa.Federation.Core.Placement;
 /// rewriting the marker.
 /// </summary>
 /// <remarks>
+/// <para>
+/// Constructing a witness proves nothing: the register accepts witness evidence only from the authenticated observer
+/// and verifies it before recording <see cref="LineageRecoveryStep.WitnessVerified"/>.
+/// </para>
+/// <para>
 /// Obligation, enforced later: the marker shares the backend's recovery boundary but is excluded at the source from
 /// clinical reads, searches, totals, <c>_include</c>/<c>_revinclude</c> results, paging, history, exports,
 /// subscriptions and feeds; filtering returned pages is not enough. A backend that cannot exclude it keeps the marker
 /// in a separate control store co-restored with the shard, or fails certification.
+/// </para>
 /// </remarks>
 public sealed record LineageWitness
 {
