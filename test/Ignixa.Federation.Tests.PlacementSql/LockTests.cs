@@ -81,20 +81,13 @@ public sealed class LockTests(SqlServerContainer sql)
                 EXEC [sys].[sp_releaseapplock] @Resource = N'{PlacementSchema.LockResource}', @LockOwner = N'Session', @DbPrincipal = N'db_owner';
             END;
             """);
-        try
-        {
-            PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
-                () => PlacementSchema.MigrateAsync(Catalogs.For("grown"), db.ConnectionString, new PlacementMigrationOptions(), Ct));
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For("grown"), db.ConnectionString, new PlacementMigrationOptions(), Ct));
 
-            error.Kind.ShouldBe(PlacementSchemaFailure.LockLost);
-            error.Message.ShouldContain("demo/0003_second_table");
-            (await db.ExistsAsync("[demo].[U]")).ShouldBeFalse();
-            (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1", "demo/2"]);
-        }
-        finally
-        {
-            await db.ExecuteAsync("DROP TRIGGER [control].[ReleaseApplockOnRecord];");
-        }
+        error.Kind.ShouldBe(PlacementSchemaFailure.LockLost);
+        error.Message.ShouldContain("demo/0003_second_table");
+        (await db.ExistsAsync("[demo].[U]")).ShouldBeFalse();
+        (await db.AppliedAsync()).ShouldBe(["control/1", "control/2", "demo/1", "demo/2"]);
     }
 
     [Fact]
@@ -112,18 +105,14 @@ public sealed class LockTests(SqlServerContainer sql)
                 BEGIN TRANSACTION;
             END;
             """);
-        try
-        {
-            PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
-                () => PlacementSchema.MigrateAsync(Catalogs.For("grown"), db.ConnectionString, new PlacementMigrationOptions(), Ct));
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.MigrateAsync(Catalogs.For("grown"), db.ConnectionString, new PlacementMigrationOptions(), Ct));
 
-            error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
-            error.Message.ShouldContain("A trigger on the history table ended the runner's transaction");
-        }
-        finally
-        {
-            await db.ExecuteAsync("DROP TRIGGER [control].[ReplaceTransactionOnRecord];");
-        }
+        error.Kind.ShouldBe(PlacementSchemaFailure.ScriptChangedSession);
+        error.Message.ShouldContain("A trigger on the history table ended the runner's transaction");
+        // The trigger's COMMIT made the script and its history row durable: the documented "may be committed" outcome.
+        (await db.ExistsAsync("[demo].[U]")).ShouldBeTrue();
+        (await db.AppliedAsync()).ShouldContain("demo/3");
     }
 
     [Fact]

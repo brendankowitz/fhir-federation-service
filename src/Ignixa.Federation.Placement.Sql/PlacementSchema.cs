@@ -443,7 +443,7 @@ public static class PlacementSchema
             PlacementSchemaFailure.ScriptChangedSession,
             string.Create(
                 CultureInfo.InvariantCulture,
-                $"{(afterRecording ? "Recording" : "Script")} '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', CURRENT_TRANSACTION_ID() {currentId}, where the runner expects 1, 1, '{database}' and {transactionId}. A script never controls its transaction or changes database. {outcome}"));
+                $"{(afterRecording ? "Recording" : "Script")} '{script.Id}' left the session changed: @@TRANCOUNT {count}, XACT_STATE() {state}, database '{current}', CURRENT_TRANSACTION_ID() {currentId}, where the runner expects 1, 1, '{database}' and {transactionId}. {(afterRecording ? "Nothing on the history table may control the runner's transaction or change database." : "A script never controls its transaction or changes database.")} {outcome}"));
     }
 
     private static async Task RequireReadCommittedSnapshotAsync(SqlConnection connection, CancellationToken cancellationToken)
