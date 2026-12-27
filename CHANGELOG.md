@@ -75,6 +75,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   reserved id is never a catalog identity. The catalog contract refuses every transition of a sentinel and reads a
   stored row that breaks the rule as unavailable (`503`), never as occupied or retired.
 
+- **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
+  when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.
+  `PlacementUnitRunner` restarts on it from `BeginAsync` (nothing held) or from the live body (after disposal), under
+  the same lock set, within the budget of three restarts it shares with widening and settlement, and never once
+  `CommitStarted` is set.
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
