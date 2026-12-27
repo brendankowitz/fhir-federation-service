@@ -38,7 +38,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   out of date, regenerates it on request, and in CI publishes the regenerated one as an artifact. A new
   `placement/0001_placement_schema` script creates the `placement` schema, so the runtime identity now also needs
   `GRANT VIEW DEFINITION ON SCHEMA::[placement]`, and a table added to it is refused like any other. A rule or a
-  standalone default (`sp_bindrule`, `sp_bindefault`) bound to a registered column is refused wherever it lives. Reading
+  standalone default (`sp_bindrule`, `sp_bindefault`) bound to a registered column is refused wherever it lives and
+  whether or not the identity can resolve its name. Reading
   fails closed: a value the identity cannot resolve (such as an alias type, rule or default it cannot see) reads as an
   `(unresolved ...)` marker and is refused, schemas are matched by id and their spelling compared, so a re-created
   `[Placement]` is refused on a case-insensitive catalog, objects flagged as shipped are verified like any other, and a

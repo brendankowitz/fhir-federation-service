@@ -27,6 +27,13 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    /// <summary>
+    /// Writes a refusal's kind and full message to the test output, because an assertion failure on the message may
+    /// truncate it, and the CI log is the only place container failures are read.
+    /// </summary>
+    private static void WriteToTestOutput(PlacementSchemaException error) =>
+        TestContext.Current.TestOutputHelper?.WriteLine($"{error.Kind}: {error.Message}");
+
     [Fact]
     public async Task ACleanInstall_Verifies()
     {
@@ -156,9 +163,10 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
 
         PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
             () => PlacementSchema.VerifyAsync(db.ConnectionString, Ct));
+        WriteToTestOutput(error);
 
         error.Kind.ShouldBe(PlacementSchemaFailure.SchemaShapeMismatch);
-        error.Message.ShouldContain(difference);
+        error.Message.ShouldContain(difference, customMessage: error.Message);
         error.Message.ShouldNotContain(db.Name);
         (await db.HistoryAsync()).ShouldBe(history);
     }
@@ -292,20 +300,21 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         """,
         "[ledger].[Intent] (USER_TABLE) column [Extra]: expected none, found '(unresolved type: user_type_id ")]
     [InlineData(
-        // The runtime identity cannot see [dbo].[Positive], so the binding reads as a marker, never as no binding.
+        // The binding is refused whether or not the runtime identity can see [dbo].[Positive]: it reads as the rule's
+        // name or as an unresolved marker, never as no binding, so only the prefix both share is asserted.
         """
         EXEC (N'CREATE RULE [dbo].[Positive] AS @value > 0;');
         EXEC sys.sp_bindrule N'dbo.Positive', N'ledger.Intent.FactsKeyVersion';
         """,
         "[ledger].[Intent] (USER_TABLE) column [FactsKeyVersion]: " +
-        "expected 'int NOT NULL', found 'int NOT NULL BOUND RULE (unresolved rule: object_id ")]
+        "expected 'int NOT NULL', found 'int NOT NULL BOUND RULE ")]
     [InlineData(
         """
         EXEC (N'CREATE DEFAULT [dbo].[One] AS 1;');
         EXEC sys.sp_bindefault N'dbo.One', N'ledger.Intent.TargetEpoch';
         """,
         "[ledger].[Intent] (USER_TABLE) column [TargetEpoch]: " +
-        "expected 'bigint NOT NULL', found 'bigint NOT NULL BOUND DEFAULT (unresolved default: object_id ")]
+        "expected 'bigint NOT NULL', found 'bigint NOT NULL BOUND DEFAULT ")]
     public async Task TheRuntimeIdentity_WithOnlyItsDocumentedGrants_SeesAndRefusesAChange(
         string change,
         string difference)
@@ -331,8 +340,9 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
 
         PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
             () => PlacementSchema.VerifyAsync(runtime, Ct));
+        WriteToTestOutput(error);
         error.Kind.ShouldBe(PlacementSchemaFailure.SchemaShapeMismatch);
-        error.Message.ShouldContain(difference);
+        error.Message.ShouldContain(difference, customMessage: error.Message);
     }
 
     [Fact]
@@ -357,9 +367,10 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
 
         await db.ExecuteAsync($"DENY VIEW DEFINITION ON OBJECT::[ledger].[Intent] TO [{Runtime}];");
 
-        await Should.ThrowAsync<PlacementSchemaException>(
+        PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
             () => PlacementSchema.VerifyAsync(runtime, Ct),
             "Verification passed although [ledger].[Intent] is hidden from the verifying identity by a DENY.");
+        WriteToTestOutput(error);
     }
 
     [Fact]
@@ -371,12 +382,16 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
 
         PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
             () => PlacementSchema.VerifyAsync(db.ConnectionString, Ct));
+        WriteToTestOutput(error);
 
         error.Kind.ShouldBe(PlacementSchemaFailure.SchemaShapeMismatch);
-        error.Message.ShouldContain("The history table [control].[SchemaMigration], whose rows verification reads");
+        error.Message.ShouldContain(
+            "The history table [control].[SchemaMigration], whose rows verification reads",
+            customMessage: error.Message);
         error.Message.ShouldContain(
             "[control].[SchemaMigration] (USER_TABLE) column [Name]: " +
-            "expected 'varchar(128) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL', found none");
+            "expected 'varchar(128) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL', found none",
+            customMessage: error.Message);
     }
 
     [Fact]
@@ -390,9 +405,10 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
 
         PlacementSchemaException error = await Should.ThrowAsync<PlacementSchemaException>(
             () => PlacementSchema.VerifyAsync(db.ConnectionStringFor(Runtime, Password), Ct));
+        WriteToTestOutput(error);
 
         error.Kind.ShouldBe(PlacementSchemaFailure.Pending);
-        error.Message.ShouldContain("SELECT");
+        error.Message.ShouldContain("SELECT", customMessage: error.Message);
     }
 
     [Fact]
