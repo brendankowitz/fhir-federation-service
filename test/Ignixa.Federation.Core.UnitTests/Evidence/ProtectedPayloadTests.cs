@@ -504,6 +504,7 @@ public sealed class ProtectedPayloadTests
         Should.Throw<ArgumentNullException>(() => ProtectedPayload.CanAdoptClaimFacts(null!, payload, hash));
         Should.Throw<ArgumentNullException>(() => ProtectedPayload.CanAdoptClaimFacts(payload, null!, hash));
     }
+
     [Fact]
     public void ProtectorFailures_SurfaceWithAFixedMessageAndNoInnerException()
     {

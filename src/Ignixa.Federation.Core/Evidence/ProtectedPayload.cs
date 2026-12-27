@@ -175,7 +175,10 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// </para>
     /// <para>
     /// Adoption opens neither payload. Once the two are byte-identical under one key version, opening them would only
-    /// show whether that key version still opens, and the candidate was sealed under it in this attempt. Whether a
+    /// show whether that key version still opens, and the candidate was sealed under it in this attempt. This relies on
+    /// the claim-facts associated data binding only fields the general adoption rule requires to be identical, never
+    /// <see cref="EvidenceRecord.Utc"/> or raw fact strings, so the stored payload opens under the adopted record's
+    /// associated data exactly as the candidate would under its own; #118 must keep it so. Whether a
     /// durable payload opens is decided at replay, where a payload that does not open is unavailable, never absent. On
     /// adoption the caller keeps the stored blob's bytes and its receipt; it never re-encrypts or rewrites them, and the
     /// candidate is discarded.
