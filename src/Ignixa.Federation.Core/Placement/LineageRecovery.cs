@@ -151,9 +151,10 @@ public sealed class LineageRecovery
     /// <param name="stepEvidence">One evidence hash per step reached, in step order.</param>
     /// <returns>The recovery at <paramref name="step"/>.</returns>
     /// <remarks>
-    /// A restored recovery carries no trust. The register accepts a step only as the successor of the recovery it has
-    /// persisted itself, and never reaches <see cref="LineageRecoveryStep.WitnessVerified"/> from a recovery a caller
-    /// rebuilt with <see cref="Restore"/>.
+    /// A restored recovery carries no trust, like any recovery value, whatever built it; all trust comes from the
+    /// register's own check. The register checks every step against the recovery it has persisted itself, the step's
+    /// sealed evidence and the authenticated witness, the same way however the value was built, so a recovery resumed
+    /// with <see cref="Restore"/> after a restart gets the same check and can proceed.
     /// </remarks>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="step"/> is not a defined step.</exception>
