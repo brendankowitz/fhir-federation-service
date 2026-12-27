@@ -1,0 +1,570 @@
+using System.Diagnostics;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Placement.Sql;
+using Ignixa.Federation.Placement.Sql.Units;
+using Microsoft.Data.SqlClient;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.PlacementSql;
+
+/// <summary>
+/// The A3.2 placement unit of work against a real SQL Server: shared fence F verified before anything else, K
+/// application locks in canonical order with every <c>sp_getapplock</c> result read, same-key units serialized and
+/// disjoint ones parallel, widening, deadlock-victim and settlement restarts within one budget, the uncertain COMMIT,
+/// and the refusal of every effective change until A3.3 can seal.
+/// </summary>
+/// <remarks>
+/// This proves SQL Server locking on one container (SQL Server 2025, READ_COMMITTED_SNAPSHOT ON, a CI_AS database), not
+/// Azure SQL failover, geo-failover or restore; see docs/vnext/placement-sql.md, "What only Azure can prove". Blocking is
+/// observed through <c>sys.dm_tran_locks</c> and <c>APPLOCK_TEST</c>, never inferred from elapsed time.
+/// </remarks>
+public sealed class UnitOfWorkTests(SqlServerContainer sql)
+{
+    private const string KeyId = "federation-key-1";
+    private const string Runtime = "unit_runtime";
+    private const string Password = "Runtime-Pa55word-For-Tests";
+
+    private static readonly Guid Activation = Guid.Parse("4f0c7f43-3a51-4bd4-8d0c-2a8e3c9b1d71");
+    private static readonly TimeSpan Long = TimeSpan.FromSeconds(60);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task AUnitWithNoEffectiveChange_Commits_AndATestOwnedWriteThroughItsContextPersists()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlUnitCommit commit = SqlUnitCommit.NotSent;
+
+        int result = await Units(db).RunAsync(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
+        {
+            await ProbeAsync(unit, 1, token);
+            await unit.CommitAsync([], token);
+            unit.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
+            commit = unit.Commit;
+            return 42;
+        }, Ct);
+
+        result.ShouldBe(42);
+        commit.ShouldBe(SqlUnitCommit.Committed);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1);
+    }
+
+    // No switch or seam lets A3.2 commit an effective change: it cannot append evidence or seal.
+    [Fact]
+    public async Task AUnitWithAnEffectiveChange_IsRefused_RolledBack_AndNeverRestarted()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        int attempts = 0;
+        bool commitStarted = false;
+        SqlUnitCommit commit = SqlUnitCommit.NotSent;
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
+        {
+            attempts++;
+            await ProbeAsync(unit, 1, token);
+            unit.RecordEffectiveChange();
+            try
+            {
+                await unit.CommitAsync([], token);
+            }
+            finally
+            {
+                commitStarted = unit.CommitStarted;
+                commit = unit.Commit;
+            }
+
+            return 1;
+        }, Ct));
+
+        attempts.ShouldBe(1);
+        commitStarted.ShouldBeTrue();
+        commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
+    }
+
+    public static TheoryData<string> FenceFaults => ["another expected database", "stored name in another case", "stored name with a trailing space", "another activation", "a closed gate", "no activation row", "another stored key lineage", "a lock set from another lineage"];
+
+    /// <summary>
+    /// F is verified before any K lock and before the body: with a K key held elsewhere and a five-minute lock timeout, a
+    /// fence fault still fails within seconds instead of waiting on K, and the body (which stands for every catalog and
+    /// ledger read) never runs.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(FenceFaults))]
+    public async Task AFenceFault_Is503_BeforeAnyKLockOrTheBody(string fault)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementLockKey key = Key(PlacementLockClass.Ledger, '1');
+        string expectedDatabase = db.Name;
+        PlacementLockSet locks = Set(key);
+        switch (fault)
+        {
+            case "another expected database": expectedDatabase = db.Name + "x"; break;
+            case "stored name in another case": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = UPPER([DatabaseName]);"); break;
+            case "stored name with a trailing space": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = [DatabaseName] + N' ';"); break;
+            case "another activation": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [ActivationId] = NEWID();"); break;
+            case "a closed gate": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [GateState] = 'Closed';"); break;
+            case "no activation row": await db.ExecuteAsync("DELETE FROM [unit].[Activation];"); break;
+            case "another stored key lineage": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [KeyId] = 'federation-key-2';"); break;
+            case "a lock set from another lineage": locks = PlacementLockSet.Create([PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('1', 64), "federation-key-2")]); break;
+        }
+
+        await using AppLockSession holder = await AppLockSession.OpenAsync(db);
+        (await holder.TakeAsync(key.LockName, TimeSpan.Zero)).ShouldBeGreaterThanOrEqualTo(0);
+        int bodies = 0;
+
+        // K would wait five minutes for the held key; a fence fault must fail long before, without ever asking for it.
+        Task<int> run = new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, TimeSpan.FromMinutes(5))
+            .RunAsync(locks, (_, _) => Task.FromResult(++bodies), Ct);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => run.WaitAsync(TimeSpan.FromSeconds(30), Ct));
+
+        bodies.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// K is taken one lock at a time in canonical order: with the lock at each position held elsewhere, the unit holds
+    /// exactly the locks before it and none after, then completes once it is released.
+    /// </summary>
+    [Fact]
+    public async Task KLocks_AreTakenInCanonicalOrder()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementLockKey[] canonical =
+        [
+            Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Ledger, '2'), Key(PlacementLockClass.Placement, '0'),
+            Key(PlacementLockClass.Identity, '0'), Key(PlacementLockClass.EvidenceHead, '0'),
+        ];
+        PlacementLockSet locks = PlacementLockSet.Create([canonical[4], canonical[2], canonical[0], canonical[3], canonical[1]]);
+        locks.Keys.ShouldBe(canonical);
+
+        for (int blocked = 0; blocked < canonical.Length; blocked++)
+        {
+            Task<SqlPlacementUnitOfWork> opening;
+            AppLockSession holder = await AppLockSession.OpenAsync(db);
+            try
+            {
+                (await holder.TakeAsync(canonical[blocked].LockName, TimeSpan.Zero)).ShouldBeGreaterThanOrEqualTo(0);
+
+                opening = Units(db).BeginAsync(locks, Ct);
+                await WaitForAppLockWaitAsync(db);
+
+                for (int i = 0; i < canonical.Length; i++)
+                {
+                    (await IsHeldAsync(db, canonical[i].LockName)).ShouldBe(i <= blocked, $"position {i} while position {blocked} is held elsewhere");
+                }
+
+                opening.IsCompleted.ShouldBeFalse();
+            }
+            finally
+            {
+                await holder.DisposeAsync();
+            }
+
+            await using SqlPlacementUnitOfWork unit = await opening;
+            foreach (PlacementLockKey key in canonical)
+            {
+                (await IsHeldAsync(db, key.LockName)).ShouldBeTrue();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task UnitsOnTheSameKey_Serialize()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementLockSet locks = Set(Key(PlacementLockClass.Identity, '7'));
+        SqlPlacementUnits units = Units(db);
+
+        SqlPlacementUnitOfWork first = await units.BeginAsync(locks, Ct);
+        Task<SqlPlacementUnitOfWork> second = units.BeginAsync(locks, Ct);
+        await WaitForAppLockWaitAsync(db);
+        second.IsCompleted.ShouldBeFalse("the second unit waits while the first holds the key");
+
+        await first.CommitAsync([], Ct);
+        await first.DisposeAsync();
+        await using SqlPlacementUnitOfWork next = await second;
+        next.Locks.ShouldBe(locks);
+    }
+
+    [Fact]
+    public async Task UnitsOnDisjointKeys_RunInParallel()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        PlacementLockKey one = Key(PlacementLockClass.Identity, '1');
+        PlacementLockKey two = Key(PlacementLockClass.Identity, '2');
+
+        await using SqlPlacementUnitOfWork first = await units.BeginAsync(Set(one), Ct);
+        await using SqlPlacementUnitOfWork second = await units.BeginAsync(Set(two), Ct).WaitAsync(Long, Ct);
+
+        (await IsHeldAsync(db, one.LockName)).ShouldBeTrue();
+        (await IsHeldAsync(db, two.LockName)).ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Canonical order leaves no lock cycle: many concurrent units over overlapping random key sets never deadlock, so
+    /// no body ever runs twice.
+    /// </summary>
+    [Fact]
+    public async Task OverlappingRandomUnits_NeverDeadlock()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        SqlPlacementUnits units = Units(db);
+        PlacementLockKey[] pool =
+        [
+            Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Ledger, '2'), Key(PlacementLockClass.Placement, '1'),
+            Key(PlacementLockClass.Identity, '1'), Key(PlacementLockClass.Identity, '2'), Key(PlacementLockClass.EvidenceHead, '1'),
+        ];
+        // A fixed seed, so a failure reproduces; this shuffles test inputs and protects nothing.
+#pragma warning disable CA5394
+        var random = new Random(20261227);
+        int opened = 0;
+        int bodies = 0;
+
+        for (int round = 0; round < 20; round++)
+        {
+            Task[] concurrent = [.. Enumerable.Range(0, 6).Select(_ =>
+            {
+                PlacementLockSet locks = PlacementLockSet.Create(pool.OrderBy(_ => random.Next()).Take(random.Next(1, 5)));
+#pragma warning restore CA5394
+                Interlocked.Increment(ref opened);
+                return units.RunAsync(locks, async (unit, token) =>
+                {
+                    Interlocked.Increment(ref bodies);
+                    await Task.Yield();
+                    await unit.CommitAsync([], token);
+                    return 0;
+                }, Ct);
+            })];
+            await Task.WhenAll(concurrent);
+        }
+
+        bodies.ShouldBe(opened, "no unit was restarted as a deadlock victim");
+    }
+
+    [Fact]
+    public async Task Widening_RerunsTheWholeBodyUnderTheUnion_CarryingNoState()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementLockKey declared = Key(PlacementLockClass.Ledger, '1');
+        PlacementLockKey discovered = Key(PlacementLockClass.Identity, '1');
+        var seen = new List<(IReadOnlyList<PlacementLockKey> Locks, int ProbeRows)>();
+
+        await Units(db).RunAsync(Set(declared), async (unit, token) =>
+        {
+            seen.Add((unit.Locks.Keys, await CountProbesAsync(unit, token)));
+            await ProbeAsync(unit, seen.Count, token);
+            unit.RequireLocks([discovered]);
+            await unit.CommitAsync([], token);
+            return 0;
+        }, Ct);
+
+        seen.Count.ShouldBe(2);
+        seen[0].Locks.ShouldBe([declared]);
+        seen[1].Locks.ShouldBe(Set(declared, discovered).Keys);
+        seen[1].ProbeRows.ShouldBe(0, "the first attempt's write rolled back with its unit");
+        (await db.ColumnAsync("SELECT CONVERT(varchar(10), [Id]) FROM [dbo].[UnitProbe];")).ShouldBe(["2"]);
+    }
+
+    [Fact]
+    public async Task ARestartBudgetOfThree_IsShared_Then503()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        int attempts = 0;
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), (unit, _) =>
+        {
+            attempts++;
+            unit.RequireLocks([Key(PlacementLockClass.Identity, (char)('a' + attempts))]);
+            return Task.FromResult(0);
+        }, Ct));
+
+        attempts.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
+    }
+
+    /// <summary>
+    /// Error 1205 in a body before commit restarts it: two units on disjoint keys update the same two rows in opposite
+    /// orders, SQL Server picks one as the victim, and that one's whole body runs again after the other commits.
+    /// </summary>
+    [Fact]
+    public async Task ADeadlockVictimInTheBody_RestartsWithinTheBudget()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await db.ExecuteAsync("INSERT INTO [dbo].[UnitProbe] ([Id], [Attempt]) VALUES (1, 0), (2, 0);");
+        SqlPlacementUnits units = Units(db);
+        var firstHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int bodies = 0;
+
+        Task<int> Run(PlacementLockKey key, int mine, int theirs, TaskCompletionSource held, TaskCompletionSource other)
+        {
+            int attempt = 0;
+            return units.RunAsync(Set(key), async (unit, token) =>
+            {
+                Interlocked.Increment(ref bodies);
+                attempt++;
+                await UpdateProbeAsync(unit, mine, attempt, token);
+                if (attempt == 1)
+                {
+                    held.TrySetResult();
+                    await other.Task.WaitAsync(Long, token);
+                }
+
+                await UpdateProbeAsync(unit, theirs, attempt, token);
+                await unit.CommitAsync([], token);
+                return attempt;
+            }, Ct);
+        }
+
+        int[] attempts = await Task.WhenAll(
+            Run(Key(PlacementLockClass.Identity, '1'), 1, 2, firstHolds, secondHolds),
+            Run(Key(PlacementLockClass.Identity, '2'), 2, 1, secondHolds, firstHolds)).WaitAsync(TimeSpan.FromMinutes(2), Ct);
+
+        attempts.Order().ToArray().ShouldBe([1, 2], "exactly one unit was the victim and restarted once");
+        bodies.ShouldBe(3);
+    }
+
+    /// <summary>
+    /// <c>sp_getapplock</c> returning <c>-3</c> restarts the unit: a session with higher deadlock priority holds the
+    /// unit's second key, then asks for its first, so SQL Server makes the unit the victim. The unit releases everything,
+    /// the other session gets the key, and the unit's next attempt completes once that session ends.
+    /// </summary>
+    [Fact]
+    public async Task ADeadlockVictimWhileTakingK_RestartsWithinTheBudget()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementLockKey first = Key(PlacementLockClass.Ledger, '1');
+        PlacementLockKey second = Key(PlacementLockClass.Ledger, '2');
+        await using AppLockSession rival = await AppLockSession.OpenAsync(db, highDeadlockPriority: true);
+        (await rival.TakeAsync(second.LockName, TimeSpan.Zero)).ShouldBeGreaterThanOrEqualTo(0);
+        int bodies = 0;
+
+        Task<int> run = Units(db).RunAsync(Set(first, second), async (unit, token) =>
+        {
+            bodies++;
+            await unit.CommitAsync([], token);
+            return 7;
+        }, Ct);
+        await WaitForAppLockWaitAsync(db);
+
+        // The cycle: the unit holds the first key and waits for the second; the rival holds the second and asks for the first.
+        (await rival.TakeAsync(first.LockName, Long)).ShouldBeGreaterThanOrEqualTo(0, "the victim released the first key");
+        await rival.DisposeAsync();
+
+        (await run.WaitAsync(Long, Ct)).ShouldBe(7);
+        bodies.ShouldBe(1, "the victim never reached its body; its restart did");
+    }
+
+    [Fact]
+    public async Task ALockTimeout_Is503_WithoutRestartOrBody()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        PlacementLockKey key = Key(PlacementLockClass.Identity, '3');
+        await using AppLockSession holder = await AppLockSession.OpenAsync(db);
+        (await holder.TakeAsync(key.LockName, TimeSpan.Zero)).ShouldBeGreaterThanOrEqualTo(0);
+        int bodies = 0;
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() =>
+            Units(db, TimeSpan.FromMilliseconds(300)).RunAsync(Set(key), (_, _) => Task.FromResult(++bodies), Ct));
+
+        bodies.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// The session is killed before COMMIT's reply arrives: the outcome is unknown, never reported as rolled back, never
+    /// restarted, and with settlement stubbed the caller gets 503.
+    /// </summary>
+    [Fact]
+    public async Task AnUncertainCommit_IsUnknown_And503_WithoutRestart()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        int bodies = 0;
+        SqlUnitCommit commit = SqlUnitCommit.NotSent;
+        PlacementUnitOutcome outcome = PlacementUnitOutcome.CommittedAndSealed;
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
+        {
+            bodies++;
+            await ProbeAsync(unit, 1, token);
+            ISqlUnitContext context = unit;
+            await using (var spid = new SqlCommand("SELECT @@SPID;", context.Connection, context.Transaction))
+            {
+                short session = (short)(await spid.ExecuteScalarAsync(token))!;
+                await db.ExecuteAsync($"KILL {session};");
+            }
+
+            try
+            {
+                await unit.CommitAsync([], token);
+            }
+            finally
+            {
+                commit = unit.Commit;
+                outcome = unit.Outcome;
+            }
+
+            return 0;
+        }, Ct));
+
+        bodies.ShouldBe(1);
+        commit.ShouldBe(SqlUnitCommit.Unknown);
+        outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+    }
+
+    // A3.2 writes no seals, so a pending predecessor is never one it can settle: the stub never sends and the request is 503.
+    [Fact]
+    public async Task APendingPredecessor_Is503_FromTheSettlementStub()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        int bodies = 0;
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), (_, _) =>
+        {
+            bodies++;
+            throw new PlacementSettlementRequiredException(Guid.NewGuid());
+        }, Ct));
+
+        bodies.ShouldBe(1);
+    }
+
+    // The runtime identity needs nothing beyond A3.1's documented grants: SELECT on the activation row for F, and
+    // sp_getapplock, which every database user may run.
+    [Fact]
+    public async Task TheRuntimeIdentity_OpensAndCommitsUnits_WithTheExistingGrants()
+    {
+        await using TestDatabase db = await ActivatedAsync(contained: true);
+        await db.ExecuteAsync(
+            $"""
+            CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
+            GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
+            """);
+        var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, KeyId, Long);
+
+        int result = await units.RunAsync(Set(Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Identity, '1')), async (unit, token) =>
+        {
+            await unit.CommitAsync([], token);
+            return 5;
+        }, Ct);
+
+        result.ShouldBe(5);
+    }
+
+    private static PlacementLockKey Key(PlacementLockClass lockClass, char digit) =>
+        PlacementLockKey.Parse(PlacementLockKey.FormatVersion, lockClass, new string(digit, 64), KeyId);
+
+    private static PlacementLockSet Set(params PlacementLockKey[] keys) => PlacementLockSet.Create(keys);
+
+    private static SqlPlacementUnits Units(TestDatabase db, TimeSpan? lockTimeout = null) =>
+        new(db.ConnectionString, db.Name, Activation, KeyId, lockTimeout ?? Long);
+
+    private static async Task ProbeAsync(ISqlUnitContext unit, int id, CancellationToken token)
+    {
+        await using var insert = new SqlCommand("INSERT INTO [dbo].[UnitProbe] ([Id], [Attempt]) VALUES (@id, 1);", unit.Connection, unit.Transaction);
+        insert.Parameters.AddWithValue("@id", id);
+        await insert.ExecuteNonQueryAsync(token);
+    }
+
+    private static async Task UpdateProbeAsync(ISqlUnitContext unit, int id, int attempt, CancellationToken token)
+    {
+        await using var update = new SqlCommand("UPDATE [dbo].[UnitProbe] SET [Attempt] = @attempt WHERE [Id] = @id;", unit.Connection, unit.Transaction);
+        update.Parameters.AddWithValue("@id", id);
+        update.Parameters.AddWithValue("@attempt", attempt);
+        await update.ExecuteNonQueryAsync(token);
+    }
+
+    private static async Task<int> CountProbesAsync(ISqlUnitContext unit, CancellationToken token)
+    {
+        await using var count = new SqlCommand("SELECT COUNT(*) FROM [dbo].[UnitProbe] WITH (READCOMMITTEDLOCK);", unit.Connection, unit.Transaction);
+        return (int)(await count.ExecuteScalarAsync(token))!;
+    }
+
+    // Whether another session holds the application lock: APPLOCK_TEST from a fresh session reports it not grantable.
+    private static async Task<bool> IsHeldAsync(TestDatabase db, string name) =>
+        await db.ScalarAsync<int>("SELECT APPLOCK_TEST('public', @name, 'Exclusive', 'Session');", new SqlParameter("@name", name)) == 0;
+
+    // Waits until some session is blocked on an application lock: the observed state, not elapsed time.
+    private static async Task WaitForAppLockWaitAsync(TestDatabase db)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE [resource_type] = 'APPLICATION' AND [request_status] = 'WAIT' AND [resource_database_id] = DB_ID();") == 0)
+        {
+            deadline.Elapsed.ShouldBeLessThan(Long, "a unit should be waiting on an application lock");
+            await Task.Delay(50, Ct);
+        }
+    }
+
+    private async Task<TestDatabase> ActivatedAsync(bool contained = false)
+    {
+        TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        await db.ExecuteAsync(
+            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
+            new SqlParameter("@activation", Activation),
+            new SqlParameter("@keyId", KeyId));
+        await db.ExecuteAsync("CREATE TABLE [dbo].[UnitProbe] ([Id] int NOT NULL PRIMARY KEY, [Attempt] int NOT NULL);");
+        return db;
+    }
+
+    /// <summary>A raw session that takes transaction-owned application locks outside any unit, to block or deadlock one.</summary>
+    private sealed class AppLockSession : IAsyncDisposable
+    {
+        private readonly SqlConnection _connection;
+        private readonly SqlTransaction _transaction;
+        private bool _disposed;
+
+        private AppLockSession(SqlConnection connection, SqlTransaction transaction)
+        {
+            _connection = connection;
+            _transaction = transaction;
+        }
+
+        public static async Task<AppLockSession> OpenAsync(TestDatabase db, bool highDeadlockPriority = false)
+        {
+            var connection = new SqlConnection(db.ConnectionString);
+            await connection.OpenAsync(Ct);
+            if (highDeadlockPriority)
+            {
+                await using var priority = new SqlCommand("SET DEADLOCK_PRIORITY HIGH;", connection);
+                await priority.ExecuteNonQueryAsync(Ct);
+            }
+
+            return new AppLockSession(connection, (SqlTransaction)await connection.BeginTransactionAsync(Ct));
+        }
+
+        public async Task<int> TakeAsync(string name, TimeSpan timeout)
+        {
+            await using var take = new SqlCommand(
+                """
+                DECLARE @result int;
+                EXEC @result = sys.sp_getapplock @Resource = @name, @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = @timeout;
+                SELECT @result;
+                """,
+                _connection,
+                _transaction);
+            take.Parameters.AddWithValue("@name", name);
+            take.Parameters.AddWithValue("@timeout", (int)timeout.TotalMilliseconds);
+            take.CommandTimeout = 120;
+            return (int)(await take.ExecuteScalarAsync(Ct))!;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            await _transaction.RollbackAsync(CancellationToken.None);
+            await _transaction.DisposeAsync();
+            await _connection.DisposeAsync();
+        }
+    }
+}

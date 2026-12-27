@@ -1,0 +1,219 @@
+using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Placement;
+using Microsoft.Data.SqlClient;
+
+namespace Ignixa.Federation.Placement.Sql.Units;
+
+/// <summary>
+/// The one SQL Server unit of work the catalog and the ledger share (A3.2): a connection and transaction that hold
+/// shared activation fence F and every lock in K from <see cref="SqlPlacementUnits.BeginAsync"/> until the transaction
+/// ends. Opened only by <see cref="SqlPlacementUnits"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>A3.2 commits only units with no effective change.</b> This slice cannot append evidence, write a manifest or
+/// seal, so <see cref="CommitAsync"/> refuses every unit that recorded an effective catalog or ledger change
+/// (<see cref="RecordEffectiveChange"/>) and every non-empty evidence list, rolling back without sending COMMIT. There
+/// is no switch around it; A3.3 replaces the refusal with the sealed commit.
+/// </para>
+/// <para>
+/// <b>Commit phases.</b> <see cref="CommitStarted"/> is set on entry, before any statement that could commit. Every
+/// failure before COMMIT is sent rolls back and surfaces as <see cref="PlacementUnavailableException"/>. A failure while
+/// COMMIT is in flight is an unknown outcome (<see cref="SqlUnitCommit.Unknown"/>): it is never reported as rolled back,
+/// never restarted, and with settlement stubbed in A3.2 nothing decides it, so the caller gets the payload-free 503.
+/// </para>
+/// <para>
+/// Single sequential caller; not thread-safe. A failed lock check (<see cref="RequireLocks"/>) dooms the unit.
+/// </para>
+/// </remarks>
+internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitContext
+{
+    private readonly SqlConnection _connection;
+    private readonly SqlTransaction _transaction;
+    private State _state = State.Open;
+    private int _effectiveChanges;
+    private bool _commitStarted;
+    private PlacementUnitOutcome _outcome;
+
+    internal SqlPlacementUnitOfWork(SqlConnection connection, SqlTransaction transaction, Guid activationId, PlacementLockSet locks)
+    {
+        _connection = connection;
+        _transaction = transaction;
+        ActivationId = activationId;
+        Locks = locks;
+    }
+
+    private enum State
+    {
+        Open,
+        Doomed,
+        Committing,
+        Finished,
+        Disposed,
+    }
+
+    /// <inheritdoc/>
+    public Guid ActivationId { get; }
+
+    /// <inheritdoc/>
+    public PlacementLockSet Locks { get; }
+
+    /// <inheritdoc/>
+    public bool CommitStarted
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_state == State.Disposed, this);
+            return _commitStarted;
+        }
+    }
+
+    /// <inheritdoc/>
+    public PlacementUnitOutcome Outcome
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_state == State.Disposed, this);
+            return _outcome;
+        }
+    }
+
+    /// <summary>Gets what happened to COMMIT; <see cref="SqlUnitCommit.NotSent"/> until <see cref="CommitAsync"/> decides.</summary>
+    internal SqlUnitCommit Commit { get; private set; }
+
+    /// <inheritdoc/>
+    SqlConnection ISqlUnitContext.Connection => Usable()._connection;
+
+    /// <inheritdoc/>
+    SqlTransaction ISqlUnitContext.Transaction => Usable()._transaction;
+
+    /// <summary>
+    /// Records that a provider sharing this unit inserted or changed a catalog or ledger row through it: an effective
+    /// change, which needs evidence and a seal. A3.2 cannot seal, so <see cref="CommitAsync"/> then refuses the unit.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
+    internal void RecordEffectiveChange()
+    {
+        _ = Usable();
+        _effectiveChanges++;
+    }
+
+    /// <summary>
+    /// Checks, before any write under them, that <see cref="Locks"/> covers <paramref name="keys"/>. An undeclared key
+    /// dooms the unit and asks <see cref="PlacementUnitRunner"/> to restart the whole body under the wider set.
+    /// </summary>
+    /// <param name="keys">The keys the next operation needs.</param>
+    /// <exception cref="PlacementLockWideningRequiredException">A key is outside <see cref="Locks"/>.</exception>
+    /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
+    internal void RequireLocks(IReadOnlyCollection<PlacementLockKey> keys)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        _ = Usable();
+        if (!keys.All(Locks.Covers))
+        {
+            _state = State.Doomed;
+            throw new PlacementLockWideningRequiredException(Locks, keys);
+        }
+    }
+
+    /// <summary>Marks the unit doomed after a statement on it failed; it can then only be disposed.</summary>
+    internal void Doom()
+    {
+        if (_state == State.Open)
+        {
+            _state = State.Doomed;
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task CommitAsync(IReadOnlyList<EvidenceDraft> evidence, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(evidence);
+        if (_state != State.Open)
+        {
+            throw new InvalidOperationException("The placement unit is no longer usable.");
+        }
+
+        // Freeze: from here nothing else runs on the unit, and the phase is set before any statement that could commit.
+        _state = State.Committing;
+        _commitStarted = true;
+        EvidenceDraft[] frozen = [.. evidence];
+
+        if (_effectiveChanges > 0)
+        {
+            // An effective change needs its evidence appended and its seal verified, which A3.2 cannot do.
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        if (frozen.Length > 0)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new ArgumentException("A unit with no effective change takes an empty evidence list.", nameof(evidence));
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        Commit = SqlUnitCommit.Unknown;
+        try
+        {
+            // Once sent, COMMIT's outcome is known only from a confirmed reply; its cancellation proves nothing.
+            await _transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is SqlException or InvalidOperationException)
+        {
+            // Unknown, not rolled back: settlement decides it, and in A3.2 nothing can, so the caller gets 503.
+            _state = State.Finished;
+            throw new PlacementUnavailableException();
+        }
+
+        Commit = SqlUnitCommit.Committed;
+        _state = State.Finished;
+        _outcome = PlacementUnitOutcome.NoEffectiveChange;
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask DisposeAsync()
+    {
+        if (_state == State.Disposed)
+        {
+            return;
+        }
+
+        if (_state is State.Open or State.Doomed)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+        }
+
+        _state = State.Disposed;
+        await _transaction.DisposeAsync().ConfigureAwait(false);
+        await _connection.DisposeAsync().ConfigureAwait(false);
+    }
+
+    // Rolls back a transaction known not to have committed, ignoring the caller's token. If the session is already gone,
+    // the server has rolled it back; closing the connection ends it either way.
+    private async Task RollBackAsync()
+    {
+        Commit = SqlUnitCommit.RolledBack;
+        try
+        {
+            await _transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is SqlException or InvalidOperationException)
+        {
+            // Nothing to report: the transaction never committed, and the connection is closed on disposal.
+        }
+
+        if (_state is State.Open or State.Doomed or State.Committing)
+        {
+            _state = State.Finished;
+        }
+    }
+
+    private SqlPlacementUnitOfWork Usable() =>
+        _state == State.Open ? this : throw new InvalidOperationException("The placement unit is no longer usable.");
+}
