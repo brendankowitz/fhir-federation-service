@@ -290,26 +290,44 @@ public sealed class ProtectedPayloadTests
     }
 
     [Fact]
-    public void Adoption_AcceptsTheSamePlaintextUnderDifferentCiphertextAndKeepsTheStoredPayload()
+    public void Adoption_AdoptsAByteIdenticalStoredBlobUnderTheCandidateHashAndKeepsTheStoredPayload()
     {
-        var aes = new TestReplayFactProtector(2, 1);
-        ProtectedPayload stored = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        string claimFactsHash = stored.ComputeCiphertextHash();
-        byte[] storedBytes = stored.Ciphertext.ToArray();
+        // The writer's call: the expected hash is the candidate's, the frozen ClaimFacts draft's.
+        var aes = new TestReplayFactProtector();
         ProtectedPayload candidate = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        ProtectedPayload rotated = ProtectedPayload.Seal(aes, 2, Facts, "aad-v2"u8);
-        candidate.ShouldNotBe(stored);
+        string claimFactsHash = candidate.ComputeCiphertextHash();
+        byte[] storedBytes = candidate.Ciphertext.ToArray();
+        ProtectedPayload stored = Read(Document(1, Convert.ToBase64String(storedBytes)));
 
         ProtectedPayload.CanAdoptClaimFacts(stored, Aad, candidate, Aad, claimFactsHash, aes).ShouldBeTrue();
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, rotated, "aad-v2"u8, claimFactsHash, aes).ShouldBeTrue();
 
         stored.Ciphertext.ToArray().ShouldBe(storedBytes);
         stored.ComputeCiphertextHash().ShouldBe(claimFactsHash);
     }
 
     [Fact]
-    public void Adoption_RefusesDifferentPlaintext()
+    public void Adoption_RefusesAResealedCandidateUnderTheCandidateHashWithoutOpening()
     {
+        // The writer's call: a candidate resealed over the same plaintext, or under a rotated key version, never
+        // adopts the frozen blob, because its own hash cannot match the stored ciphertext.
+        var aes = new TestReplayFactProtector(2, 1);
+        var counting = new StubProtector(inner: aes);
+        ProtectedPayload stored = ProtectedPayload.Seal(aes, 1, Facts, Aad);
+        ProtectedPayload resealed = ProtectedPayload.Seal(aes, 1, Facts, Aad);
+        ProtectedPayload rotated = ProtectedPayload.Seal(aes, 2, Facts, "aad-v2"u8);
+        resealed.ShouldNotBe(stored);
+
+        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, resealed, Aad, resealed.ComputeCiphertextHash(), counting)
+            .ShouldBeFalse();
+        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, rotated, "aad-v2"u8, rotated.ComputeCiphertextHash(), counting)
+            .ShouldBeFalse();
+        counting.Opens.ShouldBe(0);
+    }
+
+    [Fact]
+    public void Adoption_PlaintextComparisonIsDefenceInDepthWhenTheHashMatchesTheStoredBlob()
+    {
+        // Not a writer call: the stored blob's own hash is passed directly, so only the plaintext comparison decides.
         var aes = new TestReplayFactProtector();
         ProtectedPayload stored = ProtectedPayload.Seal(aes, 1, Facts, Aad);
         ProtectedPayload candidate = ProtectedPayload.Seal(aes, 1, [.. Facts, 0], Aad);
