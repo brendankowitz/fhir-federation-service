@@ -85,7 +85,7 @@ internal sealed class SqlPlacementUnits
     /// <param name="expectedDatabase">The configured database name; never read from the store.</param>
     /// <param name="expectedActivation">The configured activation; never read from the store.</param>
     /// <param name="keyId">The configured identity-key lineage.</param>
-    /// <param name="lockTimeout">How long one lock request (F or a K lock) may wait.</param>
+    /// <param name="lockTimeout">How long one lock request (F or a K lock) may wait; sub-millisecond parts round up.</param>
     /// <param name="writer">The evidence writer; required.</param>
     /// <exception cref="ArgumentException">An argument is empty, or the activation is <see cref="Guid.Empty"/>.</exception>
     /// <exception cref="InvalidOperationException">No evidence writer is configured (<see cref="NoEvidenceWriter"/>).</exception>
@@ -109,7 +109,8 @@ internal sealed class SqlPlacementUnits
         _expectedDatabase = expectedDatabase;
         _expectedActivation = expectedActivation;
         _keyId = keyId;
-        _lockTimeoutMilliseconds = (int)lockTimeout.TotalMilliseconds;
+        // Whole milliseconds, rounded up: a sub-millisecond budget must never become 0, which fails every lock at once.
+        _lockTimeoutMilliseconds = PlacementMigrationOptions.Milliseconds(lockTimeout);
         _commandTimeoutSeconds = (_lockTimeoutMilliseconds / 1000) + 30;
         _sessionSettings = string.Create(CultureInfo.InvariantCulture, $"SET XACT_ABORT ON; SET LOCK_TIMEOUT {_lockTimeoutMilliseconds};");
         Settler = new SqlAttemptSettler(this, Writer);
@@ -117,6 +118,9 @@ internal sealed class SqlPlacementUnits
 
     /// <summary>Gets the configured activation every unit is fenced to.</summary>
     internal Guid ExpectedActivation => _expectedActivation;
+
+    /// <summary>Gets the server-side wait for one lock request (F or a K lock), in the whole milliseconds SQL Server takes.</summary>
+    internal int LockTimeoutMilliseconds => _lockTimeoutMilliseconds;
 
     /// <summary>Gets the client command timeout for statements on a unit: above the server-side lock wait.</summary>
     internal int CommandTimeoutSeconds => _commandTimeoutSeconds;

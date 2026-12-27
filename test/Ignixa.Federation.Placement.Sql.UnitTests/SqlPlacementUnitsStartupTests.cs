@@ -28,6 +28,19 @@ public sealed class SqlPlacementUnitsStartupTests
             new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter()));
     }
 
+    [Theory]
+    [InlineData(1L, 1)] // one tick: below a millisecond, never zero (zero means "fail at once")
+    [InlineData(5_000L, 1)] // half a millisecond
+    [InlineData(10_000L, 1)] // exactly one millisecond
+    [InlineData(15_000L, 2)] // a millisecond and a half rounds up
+    [InlineData(600_000_000L, 60_000)] // a minute
+    [InlineData(6_000_000_000L, 600_000)] // the ten-minute ceiling
+    public void TheLockTimeout_IsWholeMilliseconds_RoundedUp(long ticks, int milliseconds)
+    {
+        new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromTicks(ticks), new NoWriter())
+            .LockTimeoutMilliseconds.ShouldBe(milliseconds);
+    }
+
     // Only construction is under test; nothing is ever appended.
     private sealed class NoWriter : IEvidenceWriter
     {
