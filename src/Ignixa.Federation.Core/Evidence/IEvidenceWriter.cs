@@ -57,9 +57,11 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored ciphertext's SHA-256 (lowercase hex) must
 /// equal the <c>claimFactsHash</c> of the same attempt's frozen <see cref="EvidenceTransitions.Claimed"/> draft, which is
 /// computed from the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft's ciphertext and never recomputed from
-/// the stored blob, and the stored and candidate payloads must open to identical plaintext. A reseal within the attempt
-/// is refused by the hash check; the plaintext comparison is defence in depth. Otherwise the conflict is refused. The
-/// writer keeps the stored bytes and receipt and never re-encrypts; a payload that does not open is unavailable, never
+/// the stored blob, and the stored and candidate payloads must open to identical plaintext. Otherwise the conflict is
+/// refused. The hash check refuses a stored blob that is not the frozen payload. A resealed candidate that meets the
+/// frozen blob adopts it, keeping the frozen bytes; that is what the plaintext comparison is for. A resealed candidate
+/// that is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which is why resealing within
+/// an attempt is forbidden; replay refuses that mismatch. The writer keeps the stored bytes and receipt and never re-encrypts; a payload that does not open is unavailable, never
 /// adoptable.
 /// </para>
 /// </remarks>

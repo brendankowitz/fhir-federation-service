@@ -139,15 +139,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   fixed `InvalidDataException`. Plaintext is at most 1,048,576 bytes, checked before sealing; the protector may add at
   most 256 bytes of seal overhead, checked on write, and ciphertext is at most their sum, checked on read before
   decoding. `Ciphertext` is a read-only span, never a memory over the payload's own array; it is a view, not
-  isolation (`MemoryMarshal.GetReference` still reaches the bytes), so a caller that needs isolation copies with
+  isolation (`MemoryMarshal.GetReference`, unsafe by convention but callable without an `unsafe` context, can still
+  reach and mutate the bytes), so a caller that needs isolation copies with
   `ToArray()`. `ToString`, the debugger display and exceptions are redacted. The record's content hash covers the
   ciphertext and key version. The payload is sealed once, before the freeze, and every retry within the attempt
   writes those frozen bytes; resealing requires a new attempt. The `Claimed` record's `claimFactsHash` is the SHA-256
   of the frozen `ClaimFacts` draft's ciphertext. In addition to every condition of the general adoption rule,
   `ProtectedPayload.CanAdoptClaimFacts` lets the payload of an existing blob adopt after a create-only conflict only
   when its ciphertext's SHA-256 matches the `claimFactsHash` of the same attempt's frozen `Claimed` draft and both
-  payloads open to the same plaintext; the stored bytes and receipt are kept, so the durable ciphertext always matches
-  that hash. Evidence format v1 is now marked NOT FROZEN pending the owner's erasure decision; no production evidence
+  payloads open to the same plaintext; the stored bytes and receipt are kept. With the write rule, the durable
+  ciphertext, created or adopted, always matches that hash. The hash check refuses a stored blob that is not the frozen
+  payload. A resealed candidate that meets the frozen blob adopts it, keeping the frozen bytes; that is what the
+  plaintext comparison is for. A resealed candidate that is created would break the binding to `Claimed`, which is why
+  resealing within an attempt is forbidden; replay refuses that mismatch. Evidence format v1 is now marked NOT FROZEN pending the owner's erasure decision; no production evidence
   is written until then, freezing v1 before any shard is write-activated or any `IEvidenceWriter` ships is listed as a
   provider obligation, and after the freeze a shape change ships as v2. See
   [Protected claim-facts payload](docs/vnext/write-placement.md#protected-claim-facts-payload).

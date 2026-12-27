@@ -67,9 +67,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <summary>Gets a read-only view of the stored ciphertext.</summary>
     /// <remarks>
     /// A span, not a <see cref="ReadOnlyMemory{T}"/>: a memory over the private array would hand that array back
-    /// through <c>MemoryMarshal.TryGetArray</c>. The span is a read-only view, not isolation: unsafe code such as
-    /// <c>MemoryMarshal.GetReference</c> can still reach and mutate the bytes, which would change the payload's hash and
-    /// equality. A caller that needs an isolated copy takes one with <c>ToArray()</c>.
+    /// through <c>MemoryMarshal.TryGetArray</c>.     The span is a read-only view, not isolation: an unsafe-by-convention API
+        /// such as <c>MemoryMarshal.GetReference</c>, callable without an <c>unsafe</c> context, can still reach and mutate
+        /// the bytes, which would change the payload's hash and equality. A caller that needs an isolated copy takes one with <c>ToArray()</c>.
     /// </remarks>
     [DebuggerBrowsable(DebuggerBrowsableState.Never)]
     public ReadOnlySpan<byte> Ciphertext => ciphertext;
@@ -134,13 +134,14 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// draft carries, never a hash recomputed from the stored blob, which would make the check vacuous. It is computed
     /// from the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft's ciphertext. The payload is sealed once,
     /// before the freeze, and every retry within the attempt writes those frozen bytes; resealing requires a new
-    /// attempt. A stored blob adopts only if its ciphertext hashes to that value, so the durable ciphertext, created or
-    /// adopted, always matches it.
+    /// attempt. A stored blob adopts only if its ciphertext hashes to that value. With the write rule, the durable
+    /// ciphertext, created or adopted, always matches it.
     /// </para>
     /// <para>
-    /// Within an attempt a correct writer therefore writes the same frozen bytes, and a reseal within the attempt is
-    /// refused by the hash check. The plaintext comparison is defence in depth for a stored blob whose ciphertext
-    /// hashes to the frozen value.
+    /// The hash check refuses a stored blob that is not the frozen payload. A resealed candidate that meets the frozen
+    /// blob adopts it, keeping the frozen bytes; that is what the plaintext comparison is for. A resealed candidate that
+    /// is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which is why resealing within an
+    /// attempt is forbidden; replay refuses that mismatch.
     /// </para>
     /// <para>
     /// On adoption the caller keeps the stored blob's bytes and its receipt; it never re-encrypts or rewrites them, and
