@@ -246,10 +246,10 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// outcome must also have been observed under a <see cref="BackendLineage"/> equal to both the dispatch's frozen
     /// lineage and the register's current lineage (<see cref="IBackendLineageAuthority.CurrentAsync"/>), compared
     /// by equality and rechecked before sealing. F+K alone does not exclude a lineage advance between that read and
-    /// COMMIT, and the exclusion for holder completion and resolution is not yet specified (issue #139). Neither
-    /// proofs nor dispatch records carry a lineage yet,
-    /// so this is an obligation, not enforced; until it is, backend-dependent completion and resolution stay
-    /// unavailable.
+    /// COMMIT, and the exclusion for holder completion and resolution is not yet specified (issue #139). Dispatch
+    /// records carry the frozen lineage in <see cref="PermitBinding"/>, and the monotonic proof carries its lineage;
+    /// other proofs carry none yet, so for them this is an obligation, not enforced. Until it is, backend-dependent
+    /// completion and resolution stay unavailable.
     /// </para>
     /// <para>
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt
