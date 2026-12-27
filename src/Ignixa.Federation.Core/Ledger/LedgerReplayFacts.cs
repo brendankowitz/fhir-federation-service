@@ -304,10 +304,18 @@ public sealed class LedgerReplayFacts
                 stableCaller, interactionKind, token, fingerprint, callerScopeHash, grantDigest, new Guid(admission, bigEndian: true), identities, claimFactsHash);
 
             // The canonical form is unique: anything that decodes but is not re-encoded byte for byte (identities out of
-            // order, say) is not this format.
-            return facts.Encode().AsSpan().SequenceEqual(bytes)
-                ? facts
-                : throw new InvalidDataException("Malformed ledger replay facts.");
+            // order, say) is not this format. The re-encoding is a second full plaintext: cleared whether or not it matches.
+            byte[] canonical = facts.Encode();
+            try
+            {
+                return canonical.AsSpan().SequenceEqual(bytes)
+                    ? facts
+                    : throw new InvalidDataException("Malformed ledger replay facts.");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(canonical);
+            }
         }
         catch (Exception e) when (e is ArgumentException or DecoderFallbackException)
         {

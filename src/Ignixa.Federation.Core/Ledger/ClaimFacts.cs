@@ -383,7 +383,16 @@ public sealed class ClaimFacts
             var facts = new ClaimFacts(admissionId, kind, map, targets, expectations);
 
             // The canonical form is unique: anything that decodes but is not re-encoded byte for byte is not this format.
-            return facts.Encode().AsSpan().SequenceEqual(bytes) ? facts : throw new InvalidDataException(Malformed);
+            // The re-encoding is a second full plaintext: cleared whether or not it matches.
+            byte[] canonical = facts.Encode();
+            try
+            {
+                return canonical.AsSpan().SequenceEqual(bytes) ? facts : throw new InvalidDataException(Malformed);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(canonical);
+            }
         }
         catch (Exception e) when (e is ArgumentException or DecoderFallbackException)
         {
