@@ -30,8 +30,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   never checks inside the runner's transaction, including a procedure an earlier migration created, so `EXEC` of a
   named or variable procedure, a bare procedure name and `INSERT … EXEC` are refused outside a procedure body, except
   `sp_executesql` with a literal statement (checked recursively) and an allow-list of system procedures, empty today.
-  `CREATE`, `ALTER` and `ENABLE TRIGGER` are refused at every scope. The runtime check stays the second line for
-  procedures and triggers that exist outside the migrations.
+  `CREATE`, `ALTER` and `ENABLE TRIGGER`, at table, database and server scope, are refused outside a procedure body; a
+  procedure body is not analysed, so one that would create a trigger passes (a follow-up). The runtime check stays the
+  second line for procedures and triggers that exist outside the migrations.
 - **`PlacementFrame` and `EvidenceChainKind` (Core; vNext placement).** `PlacementFrame` is a public sealed, opaque
   type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
   and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See

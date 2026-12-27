@@ -25,8 +25,9 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// quoting or case, a bare procedure name as a batch's first statement, <c>EXEC @variable</c>, <c>EXEC @r = …</c> and
 /// <c>INSERT … EXEC</c>. The only exceptions are <c>sp_executesql</c> (below) and the system procedures on
 /// <see cref="Visitor.AllowedSystemProcedures"/>, each listed with why it cannot touch the transaction; both match
-/// only an unqualified or <c>sys</c>-qualified name, so a user procedure of the same name in another schema is still a
-/// call. Triggers are refused the same way: <c>CREATE</c>, <c>ALTER</c> and <c>CREATE OR ALTER TRIGGER</c> at any
+/// only an unqualified or <c>sys</c>-qualified name with no database or server part, so a user procedure of the same
+/// name in another schema, or a database- or server-qualified name, is still a call. Any executable form the parser
+/// adds later is refused until the gate is taught it. Triggers are refused the same way: <c>CREATE</c>, <c>ALTER</c> and <c>CREATE OR ALTER TRIGGER</c> at any
 /// scope (a table, <c>ON DATABASE</c>, <c>ON ALL SERVER</c>), <c>ENABLE TRIGGER</c> and
 /// <c>ALTER TABLE … ENABLE TRIGGER</c>, because a trigger runs its body inside the transaction of whatever statement
 /// fires it, including a later migration's. A trigger that exists outside the migrations is out of the gate's reach;
@@ -216,6 +217,13 @@ internal static class TransactionControlGate
                 case ExecutableProcedureReference procedure:
                     CheckProcedure(node, procedure);
                     break;
+                default:
+                    // An executable form a newer parser adds is refused until the gate learns what it runs.
+                    Refuse(
+                        node,
+                        "EXEC of " + node.ExecutableEntity?.GetType().Name,
+                        "the gate does not recognise this form, so it cannot check what it runs");
+                    break;
             }
         }
 
@@ -242,10 +250,12 @@ internal static class TransactionControlGate
             }
         }
 
-        // An unqualified sp_ name resolves to the system procedure first; a sys-qualified one is the system procedure
-        // in any database. Another schema, or a linked server, names a different procedure.
+        // An unqualified sp_ name resolves to the system procedure first, and a sys-qualified one is the system
+        // procedure. Another schema names a different procedure; a database part (master..sp_executesql resolves through
+        // that database's schemas) or a linked server is refused as a call too, since no script needs one.
         private static bool IsSystemProcedure(SchemaObjectName name) =>
             name.ServerIdentifier is null
+            && name.DatabaseIdentifier is null
             && (name.SchemaIdentifier is null
                 || string.Equals(name.SchemaIdentifier.Value, "sys", StringComparison.OrdinalIgnoreCase));
 

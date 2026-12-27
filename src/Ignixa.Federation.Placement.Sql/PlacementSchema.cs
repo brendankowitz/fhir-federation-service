@@ -53,11 +53,12 @@ public static class PlacementSchema
     /// <exception cref="SqlException">
     /// A script or the connection failed, including a statement that waited longer than
     /// <see cref="PlacementMigrationOptions.StatementLockTimeout"/> for a lock (error 1222); that script's transaction rolled
-    /// back. Two exceptions: a connection loss while a script commits, where the commit may have succeeded, so read the
+    /// back. Three exceptions: a connection loss while a script commits, where the commit may have succeeded, so read the
     /// history again, with <see cref="VerifyAsync(string, CancellationToken)"/> or by rerunning this method, rather than
-    /// assume the script failed; and a script that ended the runner's transaction and then failed in the same batch (a
-    /// <c>COMMIT</c> followed by a failing statement), whose work before the failure may be committed. The build gate
-    /// refuses such scripts.
+    /// assume the script failed; a script that ended the runner's transaction and then failed in the same batch (a
+    /// <c>COMMIT</c> followed by a failing statement); and a trigger that ended the runner's transaction (SQL Server error
+    /// 3609, which aborts the batch). In the last two, the script's work before the failure may be committed. The build
+    /// gate refuses scripts that do either; it cannot see a trigger created outside the migrations.
     /// </exception>
     public static Task<IReadOnlyList<string>> MigrateAsync(
         string connectionString,
