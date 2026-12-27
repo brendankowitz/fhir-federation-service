@@ -154,8 +154,10 @@ internal sealed partial class SigningConfiguration(
 
             long completed = time.GetTimestamp();
             CheckFetchDeadline(started, completed, cancel);
+            // The wall clock is read before the snapshot is published, so a published snapshot means the read is done.
+            long wallClock = time.GetUtcNow().ToUnixTimeMilliseconds();
             Volatile.Write(ref _snapshot, new Snapshot(completed, keys));
-            Volatile.Write(ref _lastSuccessMilliseconds, time.GetUtcNow().ToUnixTimeMilliseconds());
+            Volatile.Write(ref _lastSuccessMilliseconds, wallClock);
             return true;
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException
