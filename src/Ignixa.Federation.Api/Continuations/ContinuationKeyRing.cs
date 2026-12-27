@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography.X509Certificates;
 using System.Xml;
 using System.Xml.Linq;
@@ -51,6 +52,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     // Owned by the cycle, which runs one pass at a time.
     private string? _seenKeys;
     private int _successorLockMisses;
+    private bool _lagging;
 
     private ContinuationKeyRing(
         ContinuationKeyRingSettings settings, IServiceProvider services, ContinuationKeyRingTiming timing, ILogger<ContinuationKeyRing> logger)
@@ -233,7 +235,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             }
 
             Publish(result);
-            await Task.Delay(result.Status == HealthStatus.Unhealthy ? _timing.Retry : _timing.Check, stoppingToken).ConfigureAwait(false);
+            // Retry quickly while there's no usable key, or while the provider hasn't loaded the current one yet.
+            bool soon = result.Status == HealthStatus.Unhealthy || Volatile.Read(ref _lagging);
+            await Task.Delay(soon ? _timing.Retry : _timing.Check, stoppingToken).ConfigureAwait(false);
         }
     }
 
@@ -258,6 +262,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <summary>One pass: create a needed key under the lock, load the ring, and report.</summary>
     private HealthCheckResult Cycle()
     {
+        _lagging = false;
         ContinuationKeyRingRepository repository = _services.GetRequiredService<SharedRing>().Repository;
         if (!repository.IsProvisioned)
         {
@@ -313,9 +318,31 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 ?? (writable ? "The continuation key ring has no usable key." : "The continuation key ring has no usable key and can't be written."));
         }
 
+        // The deadline comes only from a key the serving provider shows it holds: the key id its own probe payload carries.
+        // A ring cached before the current default existed (a refresh stalled, failed or not yet run) still answers with
+        // its old key, so expire it and look again; the resolver already prefers a successor within 5 minutes of its
+        // activation, so a 60-second cycle meets it there before the old key ends.
         IDataProtector probe = _services.GetRequiredService<ContinuationKeyGate>().Inner.CreateProtector(ProbePurpose);
-        _ = probe.Unprotect(probe.Protect([1]));
-        KeyLoaded(LoadedUntil(current!, all, resolver));
+        Guid loaded = ProbeKeyId(probe);
+        if (loaded != current!.KeyId)
+        {
+            _services.GetRequiredService<RefreshableKeyManager>().ExpireCachedRing();
+            loaded = ProbeKeyId(probe);
+        }
+
+        _lagging = loaded != current.KeyId;
+        if (all.FirstOrDefault(k => k.KeyId == loaded) is { IsRevoked: false } held && held.ExpirationDate > DateTimeOffset.UtcNow)
+        {
+            KeyLoaded(held.ExpirationDate);
+        }
+
+        if (_lagging)
+        {
+            // Not extended: the gate keeps the deadline of the key this provider last showed, and closes when it passes.
+            return UsableUntil() > DateTimeOffset.UtcNow
+                ? HealthCheckResult.Degraded($"Data Protection still protects with key {loaded}; it hasn't loaded the current key {current.KeyId} yet.")
+                : HealthCheckResult.Unhealthy($"Data Protection hasn't loaded the current continuation key {current.KeyId}.");
+        }
 
         if (!writable)
         {
@@ -351,11 +378,19 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
     }
 
-    /// <summary>When the loaded keys stop covering protection: the default key's expiry, or its loaded successor's.</summary>
-    private static DateTimeOffset LoadedUntil(IKey current, IReadOnlyCollection<IKey> all, IDefaultKeyResolver resolver) =>
-        resolver.ResolveDefaultKeyPolicy(current.ExpirationDate, all).DefaultKey is { } next && next.ExpirationDate > current.ExpirationDate
-            ? next.ExpirationDate
-            : current.ExpirationDate;
+    /// <summary>
+    /// Protects and unprotects a probe through the serving provider, and returns the key id its payload carries: Data
+    /// Protection writes a 4-byte magic header, big-endian <c>0x09F0C9F0</c>, then the key id, ahead of the ciphertext.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The payload doesn't start with that header.</exception>
+    private static Guid ProbeKeyId(IDataProtector probe)
+    {
+        byte[] protectedProbe = probe.Protect([1]);
+        _ = probe.Unprotect(protectedProbe);
+        return protectedProbe.Length >= 20 && BinaryPrimitives.ReadUInt32BigEndian(protectedProbe) == 0x09F0C9F0
+            ? new Guid(protectedProbe.AsSpan(4, 16))
+            : throw new InvalidOperationException("The Data Protection payload has no key id header.");
+    }
 
     /// <summary>Decides whether the ring needs its first usable key or a successor, as Data Protection would.</summary>
     private Need Assess(IKeyManager keys, IDefaultKeyResolver resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all)

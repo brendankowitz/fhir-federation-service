@@ -129,16 +129,26 @@ internal static class KeyRingRig
     /// <param name="failWrites">Makes key writes throw while it returns true.</param>
     /// <param name="writesOpen">Holds every key write while reset.</param>
     /// <param name="onRead">Runs before each read.</param>
+    /// <param name="frameworkRefreshesOpen">Holds only Data Protection's own ring refreshes while reset, not the cycle's reads.</param>
     public static Action<IServiceCollection> GateKeyReads(
-        ManualResetEventSlim open, Func<bool>? failWrites = null, ManualResetEventSlim? writesOpen = null, Action? onRead = null) => services =>
+        ManualResetEventSlim open,
+        Func<bool>? failWrites = null,
+        ManualResetEventSlim? writesOpen = null,
+        Action? onRead = null,
+        ManualResetEventSlim? frameworkRefreshesOpen = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
         services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
-            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead));
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen));
     };
 
     private sealed class GatedKeyManager(
-        IKeyManager inner, ManualResetEventSlim open, Func<bool> failWrites, ManualResetEventSlim? writesOpen, Action? onRead) : IKeyManager
+        IKeyManager inner,
+        ManualResetEventSlim open,
+        Func<bool> failWrites,
+        ManualResetEventSlim? writesOpen,
+        Action? onRead,
+        ManualResetEventSlim? frameworkRefreshesOpen) : IKeyManager
     {
         public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
         {
@@ -150,6 +160,12 @@ internal static class KeyRingRig
         {
             open.Wait();
             onRead?.Invoke();
+
+            // Data Protection's own ring provider reads keys when it refreshes its cache; the cycle reads them directly.
+            if (frameworkRefreshesOpen is not null && Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                frameworkRefreshesOpen.Wait();
+            }
 
             return inner.GetAllKeys();
         }

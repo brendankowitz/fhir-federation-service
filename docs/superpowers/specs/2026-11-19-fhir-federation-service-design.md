@@ -244,10 +244,12 @@ Shared directory:
   - A background cycle runs at once, then every 60 seconds while the ring has a usable default key, and every 2 seconds while it doesn't.
   - Data Protection loads and caches its ring at startup, possibly before the first key exists, and keeps a cached ring for up to a day. So whenever the cycle sees a key appear or a revocation change, it expires that cache, through the key manager's cache-expiration token, on every path through the cycle. A key revoked on the share therefore stops working on every replica within one cycle.
   - Once the ring has a usable default key, the cycle loads the ring with one protect-and-unprotect round trip. Until then the check is Unhealthy, so the replica isn't ready.
-  - **Usable until:** with each result the cycle publishes the time the loaded keys stop covering protection: the default key's expiry, or its loaded successor's.
+  - **Usable until:** the cycle's probe protects through the serving Data Protection provider and reads the key id from the payload header: a 4-byte magic value, then the key id. Only that key, looked up in the ring and not revoked, sets the deadline, to its expiry. The cycle publishes that time with each result.
+    - When the probe's key isn't the assessed default, the cycle expires the provider's cache and probes again. If the provider still holds an older key (its refresh stalled, failed or hasn't run yet), the deadline isn't extended: the replica reports Degraded while that key lasts, retries every 2 seconds, and becomes Unhealthy when it ends.
+    - At rotation, Data Protection's resolver already prefers the successor from 5 minutes before it activates. The 60-second cycle therefore always confirms the successor before the old key ends, and readiness doesn't drop across the handover.
     - Readiness probes read only that published state and the clock, never the share. A cycle stuck on the share therefore leaves the replica ready while its loaded key is valid, and Unhealthy from the moment it expires.
   - A replica that can't create a key never falls back to an unlocked one: protecting a link fails instead (500), and the check stays Unhealthy while the cycle retries.
-  - While the latest assessment finds no usable key, or a key positively exposed, or the loaded key's usable-until time has passed, the gateway refuses to protect or redeem a link itself, without consulting Data Protection. The gate holds the same usable-until time that readiness publishes, so the two can't disagree. During a share outage with a loaded, unexposed key, both stay open (Degraded). A failed framework refresh can put back a ring cached before a revocation for about two minutes, and the gateway mustn't rely on that ring. The gate opens again only after the cycle loads a usable key.
+  - While the latest assessment finds no usable key, or a key positively exposed, or the loaded key's usable-until time has passed, the gateway refuses to protect or redeem a link itself, without consulting Data Protection. The gate holds the same usable-until time that readiness publishes, so the two can't disagree. During a share outage with a loaded, unexposed key, both stay open (Degraded). A failed framework refresh can put back a ring cached before a revocation for about two minutes; its probe then shows the revoked key, so the gate stays closed until the provider has loaded the replacement.
 - **Read-only ring:** a ring that can be read but not written (a probe file can't be created, or the lock file can't be opened for writing) is Degraded while it still has a usable default key, because the next successor can't be written. Without one it's Unhealthy.
 - **Storage outage:**
   - When a cycle fails, the host keeps running and retries. Failures include an unreachable share, a missing marker and a malformed element in the ring.
@@ -259,10 +261,8 @@ Shared directory:
   - On compromise, replace the directory (with a new marker) and the certificate, then restart every replica. Every outstanding link then fails with 400 and clients restart their searches.
   - After a live key is revoked, or the ring is replaced without a restart, a replica that hasn't run its next cycle yet (up to 60 seconds) can refuse links protected with the replacement key.
 - **Known limits:**
-  - Expiring the cache and a local round trip don't prove which key Data Protection actually loaded.
   - SMB and NFS locking haven't been tested on live shares; only local disks have been.
-  - Once a replacement key can be written after the only key was revoked, the ring the framework put back after its failed refreshes can stay in use for up to about two minutes. During that time it still accepts links protected with the revoked key.
-  - A follow-up issue tracks both.
+  - A follow-up issue tracks it.
 - **Blob or Key Vault storage** is out of scope for v1; a follow-up issue tracks it.
 
 ### 7.5 Chains and `_has` (depth 1)

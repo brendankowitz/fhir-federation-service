@@ -99,7 +99,7 @@ If the marker disappears later, for example because the share was unmounted, rep
   - A ring left with only expired, revoked or undecryptable keys, for example after restoring an old backup, gets one new key the same way.
   - A ring whose only candidate key was created more than 5 minutes after a replica's clock makes that replica Unhealthy, with the clock named. Fix time synchronisation; the replica won't create a competing key. A pending successor doesn't count, so revoking the current key gets a new one at once.
 - **Outages and readiness:**
-  - Each check reads the directory every 60 seconds, or every 2 while not ready. Readiness reports the cached result plus the time the loaded key stays usable, and probes never touch the share.
+  - Each check reads the directory every 60 seconds, or every 2 while not ready. It also confirms which key Data Protection actually serves with, from the key id in a probe's payload. Only that key's expiry keeps the replica ready, so a replica whose provider hasn't loaded the current key turns not ready when its loaded key ends, rather than serving on stale keys. At rotation the successor is preferred from 5 minutes before it activates, so readiness doesn't drop across the handover. Readiness reports the cached result plus the time the loaded key stays usable, and probes never touch the share.
   - If the share becomes unreadable, holds a malformed file, or a call to it hangs, replicas keep running and retrying. They stay ready (Degraded) while the key they already loaded is valid, and become not ready the moment it expires.
   - Neither startup nor shutdown waits for a hung share call: Data Protection's own startup loader is replaced by the background check.
 - **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds. While a replica has no usable key at all, for example because its only key was revoked and no replacement can be written, it refuses every link itself and is not ready.
@@ -112,10 +112,8 @@ If the marker disappears later, for example because the share was unmounted, rep
   3. Expect every outstanding next link to get 400, and clients to restart their searches.
   - Without the restart, a replica that hasn't run its next check yet (up to 60 seconds) can refuse links protected with the replacement key.
 - **Known limits:**
-  - Expiring Data Protection's cache and a local protect-and-unprotect round trip don't prove which key the framework actually loaded.
   - Locking on live SMB and NFS shares hasn't been tested.
-  - Once a replacement key can be written after the only key was revoked, the framework may keep using its pre-revocation ring for up to about two minutes, still accepting links protected with the revoked key.
-  - A follow-up issue tracks both.
+  - A follow-up issue tracks it.
 
 ## Size and expiration
 

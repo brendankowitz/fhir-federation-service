@@ -569,9 +569,81 @@ public sealed class ContinuationKeyRingRecoveryTests
         refreshFailed.ShouldBeTrue();
 
         Volatile.Write(ref shareFull, false);
-        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
-        ring.KeyFiles.Length.ShouldBe(2);
+
+        // The provider may still hold the ring it put back after its failed refreshes, with the revoked key; its probe
+        // shows that, so the gate stays closed until the framework has loaded the replacement.
+        using (var written = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+        {
+            written.CancelAfter(TimeSpan.FromSeconds(30));
+            while (ring.KeyFiles.Length < 2)
+            {
+                await Task.Delay(50, written.Token);
+            }
+        }
+
+        (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy, seconds: 180);
+        (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
         (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task ReplicaWhoseFrameworkRefreshStalls_IsNotReadyAfterItsLoadedKeyEnds_AndRedeemsPeersLinksOnceItLoadsTheSuccessor()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(45);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var refreshes = new ManualResetEventSlim(initialState: true);
+        try
+        {
+            // No replica writes the successor itself: the test does, as a peer would.
+            using FileStream peer = ring.HoldLock();
+            using SearchHost warm = Replica(ring, timing: Fast);
+            using SearchHost stalled = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, frameworkRefreshesOpen: refreshes));
+            (await WaitForCheckedHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await WaitForCheckedHealthAsync(stalled)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+
+            refreshes.Reset();
+            ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+            await WaitForHealthAsync(warm, h => h.Status != HealthStatus.Unhealthy && h.Description?.Contains("hasn't loaded", StringComparison.Ordinal) != true);
+            string issued = await FirstNextAsync(warm);
+
+            await Task.Delay(handover - DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            (await KeyRingHealthAsync(stalled)).Status.ShouldBe(HealthStatus.Unhealthy);
+            (await KeyRingHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+
+            refreshes.Set();
+            await WaitForHealthAsync(stalled, h => h.Status != HealthStatus.Unhealthy);
+            CloseRefreshWindow(stalled);
+            (await stalled.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            refreshes.Set();
+        }
+    }
+
+    [Fact]
+    public async Task NormalRotation_KeepsEveryReplicaReadyAcrossTheOldKeysExpiry_AndLinksRedeemAcrossThem()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(40);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using SearchHost first = Replica(ring, timing: Fast);
+        using SearchHost second = Replica(ring, timing: Fast);
+        string before = await FirstNextAsync(first);
+
+        while (DateTimeOffset.UtcNow < handover + TimeSpan.FromSeconds(5))
+        {
+            (await KeyRingHealthAsync(first)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await KeyRingHealthAsync(second)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        ring.KeyFiles.Length.ShouldBe(2);
+        (await second.FollowAsync(before)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await ShouldRedeemEachOthersLinksAsync([first, second]);
     }
 
     [Fact]
