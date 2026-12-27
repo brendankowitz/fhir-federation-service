@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Shards;
 
 namespace Ignixa.Federation.Core.Placement;
 
@@ -18,31 +19,99 @@ public sealed record DispatchScope(Guid ActivationId, Guid AdmissionId, Guid Per
     public Guid DispatchId { get; } = EvidenceGuard.Nonempty(DispatchId, nameof(DispatchId));
 }
 
-/// <summary>Verified evidence references, not raw credentials. Only the fence can establish their truth.</summary>
+/// <summary>
+/// A completed dispatch fence: its procedure, every snapshot member's acknowledgement or termination, and the backend
+/// drain. Evidence references, not raw credentials; only <see cref="IDispatchFence.VerifyAsync"/> establishes their truth.
+/// </summary>
+/// <remarks>
+/// Construction checks only that the references are complete for the procedure: every snapshot member is either
+/// terminated, or acknowledged the fence once on each fenced shard by installing the epoch one above that shard's prior
+/// epoch, and never both. Each acknowledgement and termination is otherwise as unproven as when it was built;
+/// <see cref="IDispatchFence.VerifyAsync"/> reverifies every reference before the proof may resolve anything.
+/// </remarks>
 public sealed class DispatchFenceProof
 {
-    internal DispatchFenceProof(DispatchScope scope, IReadOnlyList<string> localAcknowledgements, string backendDrainEvidence)
+    internal DispatchFenceProof(
+        FenceProcedure procedure,
+        IReadOnlyList<EgressAcknowledgement> acknowledgements,
+        IReadOnlyList<TerminationEvidence> terminations,
+        string backendDrainHash)
     {
-        ArgumentNullException.ThrowIfNull(scope);
-        Scope = scope;
-        LocalAcknowledgements = Array.AsReadOnly(localAcknowledgements
-            .Select(hash => EvidenceGuard.Sha256Hex(hash, nameof(localAcknowledgements))).ToArray());
-        if (LocalAcknowledgements.Count == 0)
+        ArgumentNullException.ThrowIfNull(procedure);
+        ArgumentNullException.ThrowIfNull(acknowledgements);
+        ArgumentNullException.ThrowIfNull(terminations);
+        EgressAcknowledgement[] acks = [.. acknowledgements];
+        TerminationEvidence[] ends = [.. terminations];
+        var terminated = new HashSet<ProcessIncarnation>();
+        foreach (TerminationEvidence end in ends)
         {
-            throw new ArgumentException("Local egress drain must be evidenced.", nameof(localAcknowledgements));
+            if (end is null || !procedure.MembershipSnapshot.Contains(end.Incarnation) || !terminated.Add(end.Incarnation))
+            {
+                throw new ArgumentException("Expected each termination for a distinct snapshot member.", nameof(terminations));
+            }
         }
 
-        BackendDrainEvidence = EvidenceGuard.Sha256Hex(backendDrainEvidence, nameof(backendDrainEvidence));
+        var acknowledged = new HashSet<(ProcessIncarnation Member, ShardAlias Shard)>();
+        foreach (EgressAcknowledgement ack in acks)
+        {
+            if (ack is null || ack.FenceId != procedure.FenceId)
+            {
+                throw new ArgumentException("Expected every acknowledgement for this fence.", nameof(acknowledgements));
+            }
+
+            if (!procedure.Prior.Any(prior => prior.Shard == ack.Installed.Shard && prior.Value == ack.Installed.Value - 1))
+            {
+                throw new ArgumentException(
+                    "Expected every acknowledgement to install the epoch above a fenced shard's prior.", nameof(acknowledgements));
+            }
+
+            if (!procedure.MembershipSnapshot.Contains(ack.Incarnation) || terminated.Contains(ack.Incarnation)
+                || !acknowledged.Add((ack.Incarnation, ack.Installed.Shard)))
+            {
+                throw new ArgumentException(
+                    "Expected each acknowledgement from an unterminated snapshot member, once per fenced shard.",
+                    nameof(acknowledgements));
+            }
+        }
+
+        if (procedure.MembershipSnapshot.Any(member => !terminated.Contains(member)
+            && procedure.Prior.Any(prior => !acknowledged.Contains((member, prior.Shard)))))
+        {
+            throw new ArgumentException(
+                "Expected every snapshot member terminated or acknowledged on every fenced shard.", nameof(acknowledgements));
+        }
+
+        Procedure = procedure;
+        Acknowledgements = Array.AsReadOnly(acks);
+        Terminations = Array.AsReadOnly(ends);
+        BackendDrainHash = EvidenceGuard.Sha256Hex(backendDrainHash, nameof(backendDrainHash));
     }
 
-    /// <summary>Gets the activation-qualified operation covered by both proofs.</summary>
-    public DispatchScope Scope { get; }
+    /// <summary>Gets the fence procedure the proof completes.</summary>
+    public FenceProcedure Procedure { get; }
 
-    /// <summary>Gets content hashes of all durable installed-and-zero acknowledgements or termination proofs.</summary>
-    public IReadOnlyList<string> LocalAcknowledgements { get; }
+    /// <summary>Gets the acknowledgements, one per unterminated snapshot member and fenced shard.</summary>
+    public IReadOnlyList<EgressAcknowledgement> Acknowledgements { get; }
+
+    /// <summary>Gets the termination evidence, one per snapshot member that did not acknowledge.</summary>
+    public IReadOnlyList<TerminationEvidence> Terminations { get; }
 
     /// <summary>Gets the durable backend revocation and drain record's content hash, including queued execution.</summary>
-    public string BackendDrainEvidence { get; }
+    public string BackendDrainHash { get; }
+
+    /// <summary>
+    /// Whether the fence closes <paramref name="state"/>'s dispatch: the state has a sealed authority under the
+    /// procedure's activation whose epoch is on a fenced shard at or below that shard's prior epoch.
+    /// </summary>
+    /// <param name="state">The locked dispatch row.</param>
+    /// <returns><see langword="true"/> when the fence covers the dispatch; otherwise <see langword="false"/>.</returns>
+    internal bool Covers(DispatchState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        return state.Authority is { } authority
+            && authority.Scope.ActivationId == Procedure.ActivationId
+            && Procedure.Prior.Any(prior => prior.Shard == authority.Shard && authority.Epoch <= prior);
+    }
 }
 
 /// <summary>
@@ -85,7 +154,7 @@ public sealed class ActivationFenceProof
 /// </summary>
 /// <remarks>
 /// Only egress holds the mutation client and write credential. Register inflight[key, permit] BEFORE checking
-/// the installed revocations, then write once. Deregister only after writing and receiving a response or after
+/// the installed fence state (a closed shard, or a permit epoch that is not the installed one), then write once. Deregister only after writing and receiving a response or after
 /// connection teardown. Mid-write teardown is possibly sent: retain the barrier and record Unknown when due.
 /// Installation prevents new sends, not execution of accepted work.
 /// <para>
@@ -99,29 +168,45 @@ public sealed class ActivationFenceProof
 /// </remarks>
 public interface IDispatchFence
 {
-    /// <summary>Installs revocation everywhere and waits for both local and backend drain.</summary>
+    /// <summary>
+    /// Completes a persisted fence procedure: waits for every snapshot member's acknowledgement on each fenced shard or
+    /// its termination evidence, then for backend drain.
+    /// </summary>
     /// <remarks>
-    /// Every live instance must acknowledge installation and zero inflight for the key under the activation GUID.
-    /// Suspended, partitioned or unreachable instances do not count until acknowledged or platform-confirmed
-    /// terminated. Lease expiry proves nothing. Cover new joiners with activation-bound admission preventing
-    /// stale re-entry. Zero local requests after teardown or termination does not prove backend drain.
+    /// The procedure was persisted when its shards were closed and their epochs advanced, so this may resume after a
+    /// coordinator crash; no SQL lock is held while it waits. An Unknown dispatch does not start a fence on its own:
+    /// unresolved dispatches on a shard are batched into a scheduled fence, and every dispatch the fence covers is still
+    /// classified individually. Suspended, partitioned or unreachable members do not count until they acknowledge or
+    /// their termination is verified on the platform. Lease or heartbeat expiry is never termination. Joiners install
+    /// the current epochs before their egress opens and cannot hold an older permit. Zero local requests after teardown
+    /// or termination does not prove backend drain.
     /// Require authoritative backend quiescence or equivalent proof. Elapsed time is sufficient only with
     /// certified enforceable upper bounds on credential acceptance and all accepted execution including queues:
     /// old credentials cannot renew or be accepted and prior mutations cannot commit later. Identity rotation
     /// plus an unbounded timer, a deadline or an immediate pre-send check is insufficient.
     /// </remarks>
-    /// <returns>Verified proof for this scope only. Without proof remain blocked (409/503), including on cancellation.</returns>
-    /// <exception cref="PlacementUnavailableException">Revocation or either drain cannot be proved.</exception>
-    Task<DispatchFenceProof> FenceAndDrainAsync(DispatchScope scope, CancellationToken cancellationToken = default);
+    /// <param name="procedure">The persisted fence procedure to complete.</param>
+    /// <param name="cancellationToken">Cancels the wait; the shards stay closed.</param>
+    /// <returns>
+    /// Verified proof for this procedure only. Without proof the shards stay closed and writes remain blocked
+    /// (409/503), including on cancellation.
+    /// </returns>
+    /// <exception cref="PlacementUnavailableException">
+    /// Any member's acknowledgement or termination, or the backend drain, cannot be proved. No implementation may
+    /// return a proof it has not established.
+    /// </exception>
+    Task<DispatchFenceProof> FenceAndDrainAsync(FenceProcedure procedure, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Revalidate the durable records by digest, original scope, complete egress membership and backend
-    /// quiescence against the fence authority. A well-formed reference is not evidence of drain.
+    /// Revalidate the proof against the fence authority: the persisted procedure, its membership snapshot, each durable
+    /// acknowledgement and termination record by content hash, and backend quiescence. A well-formed reference is not
+    /// evidence of drain.
     /// </summary>
     /// <remarks>
-    /// A fence is irreversible for the whole operation, so its proof is not bound to one locked read and may outlive a
-    /// reread or come from an earlier unit. Before <see cref="DispatchState.Resolve"/>, the resolving unit freshly locks
-    /// and reads the <c>Unknown</c> row and calls this in that same unit; the proof's scope must match that row.
+    /// A fence is irreversible for every dispatch it covers, so its proof is not bound to one locked read and may outlive
+    /// a reread or come from an earlier unit. Before <see cref="DispatchState.Resolve"/>, the resolving unit freshly locks
+    /// and reads the <c>Unknown</c> row and calls this in that same unit; <see cref="DispatchState.Resolve"/> then
+    /// refuses a proof that does not cover that row.
     /// </remarks>
     /// <exception cref="PlacementUnavailableException">Any required evidence cannot be authenticated.</exception>
     Task VerifyAsync(DispatchFenceProof proof, CancellationToken cancellationToken = default);

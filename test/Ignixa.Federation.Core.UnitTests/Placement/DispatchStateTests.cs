@@ -102,7 +102,7 @@ public sealed class DispatchStateTests
     {
         (DispatchState unknown, ConsumedCapability consumed) = LateDispatch();
         DispatchScope other = OtherScope(3);
-        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Scope), Applied(other)));
+        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(), Applied(other)));
         Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
             new LateAppliedProof(unknown, consumed, Finished(other), Applied(Scope))));
         Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
@@ -155,12 +155,11 @@ public sealed class DispatchStateTests
         DispatchState unknown = Dispatch(X).RecordUnknown(After, Skew);
         Should.Throw<InvalidOperationException>(() => unknown.Resolve(null, Applied(Scope)));
         unknown.Transition.ShouldBe(EvidenceTransitions.Unknown);
-        Should.Throw<ArgumentException>(() => new DispatchFenceProof(Scope, [LedgerKey], ""));
-        Should.Throw<ArgumentException>(() => new DispatchFenceProof(Scope, [], Fingerprint));
-        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(OtherScope(2)), Applied(Scope)));
-        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Scope), Finished(Scope)));
-        unknown.Resolve(Fence(Scope), Applied(Scope)).Transition.ShouldBe(EvidenceTransitions.Resolved);
-        unknown.Resolve(Fence(Scope), NotApplied(Scope)).Transition.ShouldBe(EvidenceTransitions.Resolved);
+        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Guid.NewGuid(), Epoch.Value), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Scope.ActivationId, Epoch.Value - 1), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(), Finished(Scope)));
+        unknown.Resolve(Fence(), Applied(Scope)).Transition.ShouldBe(EvidenceTransitions.Resolved);
+        unknown.Resolve(Fence(), NotApplied(Scope)).Transition.ShouldBe(EvidenceTransitions.Resolved);
     }
 
     [Fact]
@@ -248,8 +247,8 @@ public sealed class DispatchStateTests
         DispatchState resolved = unknown.ResolveLateApplied(proof);
         resolved.Transition.ShouldBe(EvidenceTransitions.Resolved);
         resolved.Blocks([X]).ShouldBeFalse();
-        Should.Throw<InvalidOperationException>(() => resolved.Resolve(Fence(Scope), Applied(Scope)));
-        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(Scope), Applied(Scope)).ResolveLateApplied(proof));
+        Should.Throw<InvalidOperationException>(() => resolved.Resolve(Fence(), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Fence(), Applied(Scope)).ResolveLateApplied(proof));
     }
 
     [Theory]
@@ -487,7 +486,7 @@ public sealed class DispatchStateTests
         else
         {
             Should.Throw<InvalidOperationException>(() => restored.Resolve(null, Applied(Scope)));
-            restored.Resolve(Fence(Scope), Applied(Scope)).Blocks([X]).ShouldBeFalse();
+            restored.Resolve(Fence(), Applied(Scope)).Blocks([X]).ShouldBeFalse();
         }
     }
 
@@ -555,7 +554,7 @@ public sealed class DispatchStateTests
             dispatched.Binding, transition, dispatched.SendDeadline, dispatched.PermitCommitment, dispatched.Authority);
         restored.Blocks([X]).ShouldBeFalse();
         Should.Throw<InvalidOperationException>(() => restored.RecordUnknown(After, Skew));
-        Should.Throw<InvalidOperationException>(() => restored.Resolve(Fence(Scope), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() => restored.Resolve(Fence(), Applied(Scope)));
         Should.Throw<InvalidOperationException>(() =>
             restored.Complete(new CompletionProof(dispatched, holder, Finished(Scope), Applied(Scope))));
     }
@@ -605,7 +604,17 @@ public sealed class DispatchStateTests
         _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
     };
 
-    private static DispatchFenceProof Fence(DispatchScope scope) => new(scope, [LedgerKey], Fingerprint);
+    private static DispatchFenceProof Fence() => Fence(Scope.ActivationId, Epoch.Value);
+
+    // One fence on East whose only member acknowledged it, listing this dispatch as possibly sent.
+    private static DispatchFenceProof Fence(Guid activationId, long prior)
+    {
+        var fenceId = Guid.NewGuid();
+        var procedure = new FenceProcedure(fenceId, activationId, [new DispatchEpoch(East, prior)], [Incarnation]);
+        var acknowledgement = new EgressAcknowledgement(
+            fenceId, Incarnation, new DispatchEpoch(East, prior + 1), [], [Scope.DispatchId], ConsumptionHash);
+        return new(procedure, [acknowledgement], [], LedgerKey);
+    }
 
     private static DispatchState Restore(DispatchState persisted) => DispatchState.Restore(
         persisted.Binding, persisted.Transition, persisted.SendDeadline, persisted.PermitCommitment, persisted.Authority);

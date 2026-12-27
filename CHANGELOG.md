@@ -93,6 +93,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `DispatchState.Restore` takes the commitment and authority instead of a scope and refuses one without the other,
   and both `Restore` and `Authorize` refuse an authority for another admission or shard. See
   [write-placement](docs/vnext/write-placement.md#permit-commitment).
+- **Dispatch fences by procedure, egress membership and termination evidence (vNext, dispatch still disabled).**
+  Core adds `ShardDispatchFence` (a shard's current epoch and the fence closing it), `EgressMember` (a process
+  incarnation's join or removal, with the termination evidence hash it was removed on), `FenceProcedure` (the fence
+  ID, the activation, each fenced shard's prior epoch and the membership snapshot), `EgressAcknowledgement` (a
+  member's installed epoch on one shard and its dispatch IDs as not sent or possibly sent) and `TerminationEvidence`
+  (an AKS container or a VMSS instance, the VMSS one with an operator approval). `DispatchFenceProof` now holds a
+  procedure, acknowledgements, terminations and the backend drain hash, and refuses a snapshot member that is
+  missing, accounted for twice or outside the snapshot. `IDispatchFence.FenceAndDrainAsync` takes a `FenceProcedure`
+  and still throws, and `DispatchState.Resolve` accepts any proof that covers the row: its activation, on a fenced
+  shard, at or below that shard's prior epoch. Lease expiry is never termination. See
+  [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 ### Upgrade notes
 

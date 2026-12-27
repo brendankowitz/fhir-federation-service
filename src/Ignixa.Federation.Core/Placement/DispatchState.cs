@@ -509,14 +509,16 @@ public sealed class DispatchState
     /// <remarks>
     /// Call this on a freshly locked read of the <c>Unknown</c> row, in the unit that commits the transition. Unlike a
     /// claim authorization or holder proof, <paramref name="proof"/> is not bound to a read instance: a fence is
-    /// irreversible for the whole operation, so it may come from an earlier unit and outlive a reread. The comparison
-    /// is of scopes only, so before calling this the same unit must reverify the proof through
-    /// <see cref="IDispatchFence.VerifyAsync"/>; a well-formed proof is not evidence of drain.
+    /// irreversible for every dispatch it covers, so it may come from an earlier unit and outlive a reread. One fence
+    /// covers every dispatch of its activation authorized on a fenced shard at or below that shard's prior epoch, so
+    /// only the outcome is checked against this exact scope. This checks coverage only, so before calling it the same
+    /// unit must reverify the proof through <see cref="IDispatchFence.VerifyAsync"/>; a well-formed proof is not
+    /// evidence of drain.
     /// </remarks>
     public DispatchState Resolve(DispatchFenceProof? proof, DispatchEvidence outcome)
     {
         ArgumentNullException.ThrowIfNull(outcome);
-        if (Transition != EvidenceTransitions.Unknown || proof is null || proof.Scope != Scope
+        if (Transition != EvidenceTransitions.Unknown || proof is null || !proof.Covers(this)
             || outcome.Scope != Scope || !outcome.IsDefinite)
         {
             throw new InvalidOperationException("Resolution requires matching drain and outcome evidence.");

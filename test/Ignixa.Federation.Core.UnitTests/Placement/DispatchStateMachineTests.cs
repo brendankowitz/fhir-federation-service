@@ -136,7 +136,14 @@ public sealed class DispatchStateMachineTests
     public void Barrier_IsActiveExactlyInDispatchedAndUnknown(string state, bool active) =>
         new Run().At(state).Blocks([X]).ShouldBe(active);
 
-    private static DispatchFenceProof Fence() => new(Scope, [LedgerKey], Fingerprint);
+    private static DispatchFenceProof Fence()
+    {
+        var fenceId = Guid.NewGuid();
+        var procedure = new FenceProcedure(fenceId, Scope.ActivationId, [Authority.Epoch], [Authority.Incarnation]);
+        var acknowledgement = new EgressAcknowledgement(
+            fenceId, Authority.Incarnation, Authority.Epoch.Next(), [], [Scope.DispatchId], LedgerKey);
+        return new(procedure, [acknowledgement], [], Fingerprint);
+    }
 
     private static DispatchEvidence Evidence(DispatchFact fact) => fact == DispatchFact.DefinitelyNotApplied
         ? new(Scope, fact, Fingerprint, new WholeDispatchCertification(Scope, WholeDispatchBasis.IndependentNoEffect, Fingerprint))
