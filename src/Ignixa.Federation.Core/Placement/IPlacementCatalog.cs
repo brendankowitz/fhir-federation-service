@@ -374,10 +374,10 @@ public interface IPlacementCatalog
     /// ahead of every conflict and is never repaired: no missing row is inserted.
     /// </para>
     /// <para>
-    /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one admission, and
-    /// that admission's binding froze <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation the
-    /// admission makes for that target is this pair, so a target the same owner holds without that sentinel can only be
-    /// a broken half of it.
+    /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one create (a batch
+    /// child has its own owner; see <see cref="ReservationOwner"/>), and that create's admission binding froze
+    /// <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation that create makes for that target is
+    /// this pair, so a target the same owner holds without that sentinel can only be a broken half of it.
     /// </para>
     /// <para>
     /// <b>Limit: another owner's half pair is not detected here.</b> The provider identifies a pair only through
