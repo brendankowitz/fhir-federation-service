@@ -116,6 +116,9 @@ public sealed class RequestBudget : IDisposable
     /// </summary>
     public CancellationToken Token => _linked.Token;
 
+    /// <summary>Gets a value indicating whether the request deadline has passed, measured on the monotonic clock.</summary>
+    public bool DeadlineReached => _time.GetElapsedTime(_startTimestamp) >= _deadline;
+
     /// <summary>Gets the backend call attempts granted so far. Refused attempts are not counted.</summary>
     public long BackendCalls
     {

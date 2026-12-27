@@ -70,6 +70,7 @@ internal sealed class TransmissionDeadline : IDisposable
                 return;
             }
 
+            Diagnostics.FederationMetrics.SetTransmissionDeadline(_context);
             _context.Abort();
         }
     }
