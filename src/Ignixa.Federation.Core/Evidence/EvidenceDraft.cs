@@ -9,7 +9,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </summary>
 /// <remarks>
 /// The record is an immutable, validated value. It carries no bodies, raw caller or ledger keys, credentials, signed
-/// URLs or free-form errors, and <see cref="ToString"/> reveals neither the key nor the facts.
+/// URLs or free-form errors, with one exception: a ledger <see cref="EvidenceTransitions.ClaimFacts"/> record carries
+/// its sealed claim facts as <see cref="Payload"/>, ciphertext only. <see cref="ToString"/> reveals neither the key,
+/// the facts nor the payload.
 /// </remarks>
 /// <param name="Stream">The chain the record belongs to.</param>
 /// <param name="RecordKey">
@@ -30,6 +32,10 @@ namespace Ignixa.Federation.Core.Evidence;
 /// entries; each key is 1 to 64 characters and unique under ordinal comparison; each value is at most 2048
 /// characters and never null. A violation, including two keys with the same text, is rejected rather than merged.
 /// </param>
+/// <param name="Payload">
+/// The sealed claim facts. Required on, and allowed only on, the <see cref="EvidenceStream.Ledger"/> stream's
+/// <see cref="EvidenceTransitions.ClaimFacts"/> record; null for every other record.
+/// </param>
 public sealed record EvidenceDraft(
     EvidenceStream Stream,
     string RecordKey,
@@ -38,7 +44,8 @@ public sealed record EvidenceDraft(
     Guid ActivationId,
     long Sequence,
     DateTimeOffset Utc,
-    IReadOnlyDictionary<string, string> Facts)
+    IReadOnlyDictionary<string, string> Facts,
+    ProtectedPayload? Payload = null)
 {
     internal const int MaxFactCount = 64;
 
@@ -82,6 +89,13 @@ public sealed record EvidenceDraft(
     /// <summary>Gets the immutable replay facts.</summary>
     public IReadOnlyDictionary<string, string> Facts { get; } = FreezeFacts(Facts);
 
+    /// <summary>Gets the sealed claim facts of a ledger <see cref="EvidenceTransitions.ClaimFacts"/> record, otherwise null.</summary>
+    /// <remarks>
+    /// The record's sequence is not checked here, as for every transition: the claim-facts envelope is sequence 1 on
+    /// its own chain, and providers write it only there.
+    /// </remarks>
+    public ProtectedPayload? Payload { get; } = GatePayload(Stream, Transition, Payload);
+
     /// <summary>
     /// Binds the validated draft to the locked head or actual earlier in-unit receipt, absent only at genesis.
     /// The unit establishes canonical membership; the logical chain crosses physical attempts.
@@ -106,8 +120,8 @@ public sealed record EvidenceDraft(
     }
 
     /// <summary>
-    /// Determines whether another record is equal in every field. Facts compare by exact content, and so does
-    /// <see cref="Utc"/>.
+    /// Determines whether another record is equal in every field. Facts compare by exact content, and so do
+    /// <see cref="Utc"/> and the payload's key version and ciphertext bytes.
     /// </summary>
     /// <remarks>
     /// This is value equality for the record, not the test for adopting an existing blob after a create-only conflict;
@@ -124,6 +138,7 @@ public sealed record EvidenceDraft(
         && ActivationId == other.ActivationId
         && Sequence == other.Sequence
         && Utc == other.Utc
+        && Equals(Payload, other.Payload)
         && Facts.Count == other.Facts.Count
         && Facts.All(f => other.Facts.TryGetValue(f.Key, out string? v) && string.Equals(f.Value, v, StringComparison.Ordinal));
 
@@ -138,10 +153,12 @@ public sealed record EvidenceDraft(
             facts ^= HashCode.Combine(fact.Key, fact.Value);
         }
 
-        return HashCode.Combine(Stream, RecordKey, Transition, Target, ActivationId, Sequence, Utc, facts);
+        return HashCode.Combine(
+            HashCode.Combine(Stream, RecordKey, Transition, Target, ActivationId, Sequence, Utc, facts),
+            Payload);
     }
 
-    /// <summary>Returns a redacted description without the key or the facts.</summary>
+    /// <summary>Returns a redacted description without the key, the facts or the payload.</summary>
     /// <returns>A redacted description.</returns>
     public override string ToString() => $"EvidenceDraft {{ Stream = {Stream}, Transition = {Transition}, Sequence = {Sequence} }}";
 
@@ -151,6 +168,16 @@ public sealed record EvidenceDraft(
         return EvidenceTransitions.IsKnown(stream, transition)
             ? transition
             : throw new ArgumentException("Unknown transition for the stream.", nameof(transition));
+    }
+
+    private static ProtectedPayload? GatePayload(EvidenceStream stream, string transition, ProtectedPayload? payload)
+    {
+        bool claimFacts = stream == EvidenceStream.Ledger && transition == EvidenceTransitions.ClaimFacts;
+        return (payload is not null) == claimFacts
+            ? payload
+            : throw new ArgumentException(
+                "A payload is required on, and allowed only on, the ledger ClaimFacts record.",
+                nameof(payload));
     }
 
     private static FrozenDictionary<string, string> FreezeFacts(IReadOnlyDictionary<string, string> facts)

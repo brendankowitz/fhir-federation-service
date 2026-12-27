@@ -131,6 +131,18 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the same lock set and control stages (the widened ones after a widening), within the budget of three restarts it
   shares with widening and settlement, and never once `CommitStarted` is set.
 
+- **Core evidence: `ProtectedPayload` and the ledger `ClaimFacts` transition (vNext #118 codec; no write path).** The
+  claim-facts envelope record, sequence 1 on its own ledger chain, is the one evidence record with a body:
+  `EvidenceDraft.Payload`, ciphertext and key version, required on and allowed only on that record. The only public
+  construction is `ProtectedPayload.Seal`, through `IReplayFactProtector`; reading a stored record goes through an
+  internal decoder of the canonical `protectedPayload` member. Plaintext is at most 1,048,576 bytes, checked before
+  sealing; ciphertext at most that plus a 256-byte seal overhead, checked on write and on read before decoding.
+  `ToString`, the debugger display and exceptions are redacted. The record's content hash covers the ciphertext and key
+  version. `ProtectedPayload.CanAdoptClaimFacts` adopts an existing blob after a create-only conflict only when its
+  ciphertext's SHA-256 matches the `Claimed` record's `claimFactsHash` and both payloads open to the same plaintext;
+  the stored bytes and receipt are kept. Evidence format v1 is now marked NOT FROZEN pending the owner's erasure
+  decision. See [Protected claim-facts payload](docs/vnext/write-placement.md#protected-claim-facts-payload).
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
