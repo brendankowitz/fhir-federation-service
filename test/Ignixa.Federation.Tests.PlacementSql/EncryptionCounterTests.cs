@@ -62,33 +62,85 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[EncryptionCounter];")).ShouldBe(1, "the runtime never inserts a row");
     }
 
+    // Repeated in the test body so one CI run exercises the cut several times; each round uses its own relay.
+    private const int Rounds = 5;
+
     /// <summary>
-    /// The reservation's reply is lost after the server counted it (the relay drops the reply of the UPDATE batch). The
-    /// taker gets 503 and nothing enters memory; the block stays counted, and the next taker reserves a fresh one.
+    /// The reservation's whole reply is withheld and the connection cut after its last packet: the batch ran to its end, so
+    /// the server counted the block, but the taker never saw it. The taker gets 503 and nothing enters memory: the same
+    /// sealing's next take reserves a fresh block, and the lost one is never handed out.
     /// </summary>
     [Fact]
-    public async Task AReservationWhoseReplyIsLost_CountsAsUsed_AndTheNextTakerReservesAgain()
+    public async Task AReservationWhoseWholeReplyIsLost_CountsAsUsed_AndTheNextTakerReservesAgain()
     {
         await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
-        await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, TdsCommitCutter.CutMode.AfterNextRequestReachesTheServer);
-        var relayed = new SqlEncryptionCounter(cutter.Through(db.ConnectionString, pooled: true));
+        for (int round = 0; round < Rounds; round++)
+        {
+            long before = await ReservedAsync(db, 1);
+            (CountingCounter counter, long lost) = await TakeThroughACutAsync(db, TdsCommitCutter.CutMode.AfterNextReplyCompletes);
 
-        // The first reservation opens the relayed connection and returns it to the pool, idle; the relay is armed then.
-        (await relayed.ReserveAsync(1, 8, Ct)).ShouldBe(EncryptionReservation.Granted(8));
+            lost.ShouldBe(before + 16, $"round {round}: the warm-up block and the block whose complete reply was lost are both counted");
+            counter.Calls.ShouldBe(2, $"round {round}: the next take reserved again, so nothing entered memory");
+            (await ReservedAsync(db, 1)).ShouldBe(before + 24, $"round {round}: the lost block was never handed out; a fresh one was reserved");
+        }
+    }
+
+    /// <summary>
+    /// The connection is cut on the first bytes of the reservation's reply, before the reply is complete: the server may
+    /// or may not have committed the block (an OUTPUT row can be sent before its statement commits). The taker gets 503,
+    /// nothing enters memory, and the block, counted or not, is never handed out.
+    /// </summary>
+    [Fact]
+    public async Task AReservationCutBeforeItsReplyIsComplete_Is503_AndIsNeverHandedOut()
+    {
+        await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
+        for (int round = 0; round < Rounds; round++)
+        {
+            long before = await ReservedAsync(db, 1);
+            (CountingCounter counter, long afterCut) = await TakeThroughACutAsync(db, TdsCommitCutter.CutMode.AfterNextReplyStarts);
+
+            afterCut.ShouldBeOneOf([before + 8, before + 16], $"round {round}: the warm-up block, and the cut block only if it committed");
+            counter.Calls.ShouldBe(2, $"round {round}: the next take reserved again, so nothing entered memory");
+            (await ReservedAsync(db, 1)).ShouldBe(afterCut + 8, $"round {round}: whatever was counted, a fresh block was reserved and handed out");
+        }
+    }
+
+    // One round: a relayed counter reserves a warm-up block (opening the pooled relayed connection), the relay is armed
+    // while that connection is idle, and a sealing's take is cut in the given mode (503). Returns the counter after the cut,
+    // read from a fresh connection once the cut is complete, and then takes again through the same sealing, whose counter
+    // now reaches the database directly: its call count shows whether the first take left anything in memory.
+    private static async Task<(CountingCounter Counter, long AfterCut)> TakeThroughACutAsync(TestDatabase db, TdsCommitCutter.CutMode mode)
+    {
+        await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, mode);
+        var relayed = new SqlEncryptionCounter(cutter.Through(db.ConnectionString, pooled: true));
+        (await relayed.ReserveAsync(1, 8, Ct)).Status.ShouldBe(EncryptionReservationStatus.Granted);
         cutter.Arm();
-        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), relayed, blockSize: 8);
+        var counter = new CountingCounter(relayed, new SqlEncryptionCounter(db.ConnectionString));
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 8);
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
         await cutter.Cut.WaitAsync(Long, Ct);
-        (await ReservedAsync(db, 1)).ShouldBe(16, "the server counted the block whose reply was lost");
+        long afterCut = await ReservedAsync(db, 1);
 
-        var direct = new ReplayFactSealing(new TestReplayFactProtector(), new SqlEncryptionCounter(db.ConnectionString), blockSize: 8);
-        using (EncryptionAllotment allotment = await direct.TakeAsync(1, Ct))
+        using (EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct))
         {
             allotment.Remaining.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
         }
 
-        (await ReservedAsync(db, 1)).ShouldBe(24, "the lost block was never handed out; a fresh one was reserved");
+        return (counter, afterCut);
+    }
+
+    /// <summary>Sends the first reservation through <paramref name="first"/> and every later one through <paramref name="rest"/>, counting calls.</summary>
+    private sealed class CountingCounter(IEncryptionCounter first, IEncryptionCounter rest) : IEncryptionCounter
+    {
+        private int _calls;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken) =>
+            Interlocked.Increment(ref _calls) == 1
+                ? first.ReserveAsync(keyVersion, count, cancellationToken)
+                : rest.ReserveAsync(keyVersion, count, cancellationToken);
     }
 
     [Fact]

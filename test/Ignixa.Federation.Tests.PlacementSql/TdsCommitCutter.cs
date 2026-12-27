@@ -55,11 +55,20 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
         BeforeCommitReachesTheServer,
 
         /// <summary>
-        /// Forward the next whole request after arming, whatever it is, wait for the server's reply, then drop both sides
-        /// without forwarding it: for an autocommitted statement, which sends no COMMIT. Arm only while the relayed
-        /// connection is idle, so the next request is the one under test.
+        /// Forward the next whole request after arming, whatever it is, then withhold the server's reply until its last
+        /// TDS packet (the end-of-message status bit) and drop both sides without forwarding any of it: for an
+        /// autocommitted batch, which sends no COMMIT. A complete reply means every statement of the batch ran to its
+        /// end, so an autocommitted statement in it committed. Arm only while the relayed connection is idle, so the next
+        /// request is the one under test.
         /// </summary>
-        AfterNextRequestReachesTheServer,
+        AfterNextReplyCompletes,
+
+        /// <summary>
+        /// Forward the next whole request after arming, then drop both sides on the first bytes of the server's reply,
+        /// forwarding none: the reply may be incomplete, so whether an autocommitted statement in the batch committed is
+        /// unknown (a statement can send its OUTPUT rows before it commits). Arm only while the connection is idle.
+        /// </summary>
+        AfterNextReplyStarts,
     }
 
     /// <summary>Completes once the connection has been cut at a COMMIT.</summary>
@@ -165,7 +174,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
 
                     byte[] packet = [.. pending.GetRange(0, length)];
                     pending.RemoveRange(0, length);
-                    if (_mode == CutMode.AfterNextRequestReachesTheServer)
+                    if (_mode is CutMode.AfterNextReplyCompletes or CutMode.AfterNextReplyStarts)
                     {
                         // The last packet of the next request (end-of-message status bit): its reply is what is dropped.
                         if ((packet[1] & EndOfMessage) != 0)
@@ -198,6 +207,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
     private async Task ServerToClientAsync(Socket server, Socket client, Task commitForwarded)
     {
         byte[] buffer = new byte[64 * 1024];
+        var withheld = new List<byte>();
         try
         {
             while (true)
@@ -208,21 +218,52 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                     return;
                 }
 
-                // Bytes after COMMIT was forwarded are its reply: the server has committed. The client never sees them.
-                if (_mode is CutMode.AfterCommitReachesTheServer or CutMode.AfterNextRequestReachesTheServer && commitForwarded.IsCompleted)
+                if (!commitForwarded.IsCompleted)
+                {
+                    await SendAllAsync(client, buffer.AsMemory(0, read));
+                    continue;
+                }
+
+                // Bytes after COMMIT was forwarded are its reply: the server has committed. After any other request, the
+                // first bytes prove nothing; only the reply's last packet does. The client never sees any of them.
+                if (_mode is CutMode.AfterCommitReachesTheServer or CutMode.AfterNextReplyStarts
+                    || (_mode == CutMode.AfterNextReplyCompletes && EndsAReply(withheld, buffer.AsSpan(0, read))))
                 {
                     CloseAll();
                     _cut.TrySetResult();
                     return;
                 }
-
-                await SendAllAsync(client, buffer.AsMemory(0, read));
             }
         }
         catch (Exception failure) when (failure is SocketException or OperationCanceledException or ObjectDisposedException)
         {
             // The cut, or the end of the test.
         }
+    }
+
+    // Appends reply bytes to the withheld ones and reports whether a whole packet with the end-of-message status bit has
+    // arrived. The relay framed from an idle connection, so the withheld bytes start at a packet header.
+    private static bool EndsAReply(List<byte> withheld, ReadOnlySpan<byte> received)
+    {
+        withheld.AddRange(received);
+        int offset = 0;
+        while (withheld.Count - offset >= HeaderLength)
+        {
+            int length = BinaryPrimitives.ReadUInt16BigEndian([withheld[offset + 2], withheld[offset + 3]]);
+            if (length < HeaderLength || withheld.Count - offset < length)
+            {
+                return false;
+            }
+
+            if ((withheld[offset + 1] & EndOfMessage) != 0)
+            {
+                return true;
+            }
+
+            offset += length;
+        }
+
+        return false;
     }
 
     // A transaction manager request whose request type, after its ALL_HEADERS block, is TM_COMMIT_XACT.

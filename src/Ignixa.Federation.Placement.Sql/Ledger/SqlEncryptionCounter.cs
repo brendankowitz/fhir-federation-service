@@ -12,10 +12,13 @@ namespace Ignixa.Federation.Placement.Sql.Ledger;
 /// <remarks>
 /// <para>
 /// A reservation is granted only by the row its <c>OUTPUT</c> returns, never by a row count, so <c>NOCOUNT</c> and
-/// <c>ROWCOUNT</c> cannot mislead it, and the whole batch is read to its end before the grant is reported, so an error
-/// raised as the statement commits is never mistaken for one. The <c>WHERE</c> clause never lets the count pass
-/// <see cref="ReplayFactSealing.Limit"/>. Without a grant, the same batch reads the row to tell the limit from a missing
-/// (unprovisioned) row.
+/// <c>ROWCOUNT</c> cannot mislead it. The <c>OUTPUT</c> row alone does not prove the reservation committed: the server can
+/// send it before the autocommitted <c>UPDATE</c> commits, and an error or a lost connection after it can leave the
+/// statement rolled back. What proves the commit is draining the whole batch: the following <c>SELECT</c> runs only after
+/// the <c>UPDATE</c> statement has completed, and the reader is read to its last result before a grant is reported. Any
+/// failure before that, the connection lost mid-reply included, reports no grant. The <c>WHERE</c> clause never lets the
+/// count pass <see cref="ReplayFactSealing.Limit"/>. Without a grant, the same batch reads the row to tell the limit from
+/// a missing (unprovisioned) row.
 /// </para>
 /// <para>
 /// Every failure, including a timeout or a lost reply after the server counted, is the payload-free
@@ -72,7 +75,8 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
                 current = rows[0] is long value ? value : throw new PlacementUnavailableException();
             }
 
-            // Read to the end, so an error raised after the OUTPUT row is never mistaken for a grant.
+            // Read to the end: the OUTPUT row may precede the commit, so only a fully drained batch reports a grant, and an
+            // error raised after the OUTPUT row is never mistaken for one.
             while (await rows.NextResultAsync(cancellationToken).ConfigureAwait(false))
             {
             }
