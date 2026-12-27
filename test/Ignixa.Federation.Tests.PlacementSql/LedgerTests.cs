@@ -1,7 +1,9 @@
 using System.Text;
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Core.UnitTests.Ledger;
 using Ignixa.Federation.Placement.Sql;
 using Ignixa.Federation.Placement.Sql.Ledger;
@@ -150,6 +152,86 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await ledger.ReadAsync(second.LedgerKey, Ct)).ShouldNotBeNull();
     }
 
+    // The barrier stores each exact identity as its identity lock's Keyed value, the one persisted index key.
+    [Fact]
+    public async Task AClaim_StoresEachIdentityAsItsIdentityLockKeyed()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+
+        (await Ledger(db.ConnectionString).TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+
+        (await db.ColumnAsync("SELECT LOWER(CONVERT(varchar(64), [IdentityKey], 2)) FROM [ledger].[OperationIdentity];"))
+            .ShouldBe([LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(fixture.Identities[0])).Keyed]);
+    }
+
+    /// <summary>
+    /// A session with NOCOUNT ON reports no row counts, so a skipped insert cannot be told apart by its count. The claim
+    /// decides by the row it actually inserted: a second claim for the same L writes nothing, not even identities.
+    /// </summary>
+    [Fact]
+    public async Task ASecondClaim_OnASessionWithNocountOn_WritesNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await TestDatabase.ExecuteAsync(connection, "SET NOCOUNT ON;");
+
+        await using (var first = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            (await ledger.TryClaimAsync(fixture.Intent(), connection, first, Ct)).ShouldBeTrue();
+            await first.CommitAsync(Ct);
+        }
+
+        string before = await RowsAsync(db);
+        QualifiedIdentity another = new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Patient"), ResourceId.Parse("another-identity"));
+        await using (var second = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            (await ledger.TryClaimAsync(IntentWithNewAdmission(fixture, [another]), connection, second, Ct)).ShouldBeFalse();
+            await second.CommitAsync(Ct);
+        }
+
+        (await RowsAsync(db)).ShouldBe(before);
+    }
+
+    // The store rebuilds L and the identity keys with its own federation and key protector before writing anything.
+    [Theory]
+    [InlineData("federation")]
+    [InlineData("identity key")]
+    public async Task AnIntentBuiltForAnotherFederationOrIdentityKey_IsRefused_WithNothingWritten(string mismatch)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        string federation = mismatch == "federation" ? "another-federation" : LedgerFixture.Federation;
+        IPlacementKeyProtector keys = mismatch == "federation"
+            ? LedgerFixture.Keys
+            : new HmacPlacementKeyProtector([.. Enumerable.Range(101, 32).Select(i => (byte)i)], LedgerFixture.KeyId);
+        LedgerIntent foreign = ForeignIntent(federation, keys);
+
+        await Should.ThrowAsync<ArgumentException>(() => Ledger(db.ConnectionString).TryClaimAsync(foreign, Ct));
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+    }
+
+    // The pinned target sits in plain columns; it is authenticated with the sealed facts, so changing it is refused.
+    [Theory]
+    [InlineData("UPDATE [ledger].[Intent] SET [TargetGeneration] = [TargetGeneration] + 1;")]
+    [InlineData("UPDATE [ledger].[Intent] SET [TargetEpoch] = [TargetEpoch] + 1;")]
+    [InlineData("UPDATE [ledger].[Intent] SET [TargetShardAlias] = 'p9xm';")]
+    public async Task ATamperedTarget_IsRefused_AsUnavailable(string tamper)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        (await ledger.TryClaimAsync(fixture.Intent(), Ct)).ShouldBeTrue();
+
+        await db.ExecuteAsync(tamper);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
+    }
+
     [Fact]
     public async Task NoRawIdempotencyKeyCallerResourceIdOrBody_LandsInAnyColumn()
     {
@@ -239,14 +321,27 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static SqlMutationLedger Ledger(string connectionString, IReplayFactProtector? protector = null) =>
         new SqlMutationLedger(connectionString, LedgerFixture.Federation, LedgerFixture.Keys, protector ?? Facts);
 
-    private static LedgerIntent IntentWithNewAdmission(LedgerFixture fixture)
+    private static LedgerIntent IntentWithNewAdmission(LedgerFixture fixture, QualifiedIdentity[]? identities = null)
     {
         Guid admission = Guid.NewGuid();
+        QualifiedIdentity[] frozen = identities ?? fixture.Identities;
         return LedgerIntent.Create(
             LedgerFixture.Federation,
-            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, fixture.Identities),
-            fixture.Facts(admissionId: admission),
+            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, frozen),
+            fixture.Facts(admissionId: admission, identities: frozen),
             LedgerFixture.Keys);
+    }
+
+    // A valid intent, but built under another federation or identity key than the store's.
+    private static LedgerIntent ForeignIntent(string federation, IPlacementKeyProtector keys)
+    {
+        var fixture = new LedgerFixture();
+        string token = keys.ProtectIdempotencyKey(Encoding.UTF8.GetBytes(fixture.RawIdempotencyKey));
+        string ledgerKey = keys.ProtectLedgerLookup(PlacementFrame.Ledger(federation, fixture.StableCaller, LedgerFixture.InteractionKind, token));
+        string fingerprint = keys.ProtectFingerprint(Encoding.UTF8.GetBytes(fixture.Body));
+        var facts = new LedgerReplayFacts(
+            fixture.StableCaller, LedgerFixture.InteractionKind, token, fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, fixture.AdmissionId, fixture.Identities);
+        return LedgerIntent.Create(federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, fixture.Identities), facts, keys);
     }
 
     private static Task<string> RowsAsync(TestDatabase db) =>

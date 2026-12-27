@@ -123,7 +123,7 @@ GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [runtime];
 ```
 
-The ledger never stores replay facts unencrypted: `[ledger].[Intent].[Facts]` holds them sealed by an `IReplayFactProtector` (authenticated encryption bound to L and the key version, which `[FactsKeyVersion]` records). There is no production protector yet, so the ledger store refuses to start; replay key custody awaits a ruling.
+The ledger never stores replay facts unencrypted: `[ledger].[Intent].[Facts]` holds them sealed by an `IReplayFactProtector` (authenticated encryption bound to L, the pinned target in `[TargetShardAlias]`, `[TargetGeneration]` and `[TargetEpoch]`, and the key version, which `[FactsKeyVersion]` records). There is no production protector yet, so the ledger store refuses to start; replay key custody awaits a ruling.
 
 A runtime identity without `SELECT` on the history fails either way:
 

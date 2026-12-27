@@ -22,8 +22,8 @@ public sealed class LedgerReplayFactsTests
         var fixture = new LedgerFixture();
         LedgerReplayFacts facts = fixture.Facts();
 
-        ReplayFactsEnvelope envelope = facts.Seal(Protector, fixture.LedgerKey);
-        LedgerReplayFacts opened = LedgerReplayFacts.Open(Protector, fixture.LedgerKey, envelope);
+        ReplayFactsEnvelope envelope = facts.Seal(Protector, fixture.LedgerKey, fixture.Target);
+        LedgerReplayFacts opened = LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, envelope);
 
         envelope.KeyVersion.ShouldBe(2);
         opened.StableCaller.ShouldBe(fixture.StableCaller);
@@ -41,7 +41,7 @@ public sealed class LedgerReplayFactsTests
     {
         var fixture = new LedgerFixture();
 
-        byte[] ciphertext = fixture.Facts().Seal(Protector, fixture.LedgerKey).Ciphertext.ToArray();
+        byte[] ciphertext = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target).Ciphertext.ToArray();
 
         foreach (string plain in new[] { fixture.StableCaller, fixture.ResourceIdText, fixture.Token })
         {
@@ -53,11 +53,11 @@ public sealed class LedgerReplayFactsTests
     public void ATamperedCiphertext_IsRefused()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey);
+        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
         byte[] tampered = envelope.Ciphertext.ToArray();
         tampered[tampered.Length / 2] ^= 0x01;
 
-        Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(Protector, fixture.LedgerKey, new ReplayFactsEnvelope(envelope.KeyVersion, tampered)));
+        Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, new ReplayFactsEnvelope(envelope.KeyVersion, tampered)));
     }
 
     [Fact]
@@ -65,37 +65,58 @@ public sealed class LedgerReplayFactsTests
     {
         var first = new LedgerFixture("1");
         var second = new LedgerFixture("2");
-        ReplayFactsEnvelope envelope = first.Facts().Seal(Protector, first.LedgerKey);
+        ReplayFactsEnvelope envelope = first.Facts().Seal(Protector, first.LedgerKey, first.Target);
 
-        Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(Protector, second.LedgerKey, envelope));
+        Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(Protector, second.LedgerKey, second.Target, envelope));
     }
 
     [Fact]
     public void FactsRelabelledWithAnotherKeyVersion_AreRefused()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey);
+        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
 
         Should.Throw<CryptographicException>(
-            () => LedgerReplayFacts.Open(Protector, fixture.LedgerKey, new ReplayFactsEnvelope(1, envelope.Ciphertext.ToArray())));
+            () => LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, new ReplayFactsEnvelope(1, envelope.Ciphertext.ToArray())));
     }
 
     [Fact]
     public void FactsUnderAnUnknownKeyVersion_AreRefused()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey);
+        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
 
-        Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(new TestReplayFactProtector(currentKeyVersion: 9), fixture.LedgerKey, envelope));
+        Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(new TestReplayFactProtector(currentKeyVersion: 9), fixture.LedgerKey, fixture.Target, envelope));
+    }
+
+    // The pinned target is stored in plain columns, so it is bound into the associated data: changing any part of it
+    // makes the sealed facts fail to authenticate.
+    [Theory]
+    [InlineData("alias")]
+    [InlineData("generation")]
+    [InlineData("epoch")]
+    public void FactsSealedForOneTarget_DoNotOpenForAnother(string part)
+    {
+        var fixture = new LedgerFixture();
+        ReplayFactsEnvelope envelope = fixture.Facts().Seal(Protector, fixture.LedgerKey, fixture.Target);
+        Target other = part switch
+        {
+            "alias" => new Target(ShardAlias.Parse("p9xm"), fixture.Target.Generation, fixture.Target.PlacementEpoch),
+            "generation" => new Target(fixture.Target.ShardAlias, fixture.Target.Generation + 1, fixture.Target.PlacementEpoch),
+            _ => new Target(fixture.Target.ShardAlias, fixture.Target.Generation, fixture.Target.PlacementEpoch + 1),
+        };
+
+        Should.Throw<CryptographicException>(() => LedgerReplayFacts.Open(Protector, fixture.LedgerKey, other, envelope));
+        LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, envelope).AdmissionId.ShouldBe(fixture.AdmissionId);
     }
 
     [Fact]
     public void FactsSealedUnderAnOlderKeyVersion_StillOpen()
     {
         var fixture = new LedgerFixture();
-        ReplayFactsEnvelope old = fixture.Facts().Seal(new TestReplayFactProtector(currentKeyVersion: 1), fixture.LedgerKey);
+        ReplayFactsEnvelope old = fixture.Facts().Seal(new TestReplayFactProtector(currentKeyVersion: 1), fixture.LedgerKey, fixture.Target);
 
-        LedgerReplayFacts.Open(Protector, fixture.LedgerKey, old).AdmissionId.ShouldBe(fixture.AdmissionId);
+        LedgerReplayFacts.Open(Protector, fixture.LedgerKey, fixture.Target, old).AdmissionId.ShouldBe(fixture.AdmissionId);
     }
 
     [Fact]

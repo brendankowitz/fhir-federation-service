@@ -11,11 +11,13 @@ namespace Ignixa.Federation.Core.Ledger;
 /// <remarks>Immutable and thread-safe. It holds the replay facts in plaintext; a store seals them before writing.</remarks>
 public sealed class LedgerIntent
 {
-    private LedgerIntent(AdmissionBinding binding, LedgerReplayFacts facts, IReadOnlyList<string> identityKeys)
+    private LedgerIntent(AdmissionBinding binding, LedgerReplayFacts facts, string[] identityKeys)
     {
         Binding = binding;
         Facts = facts;
-        IdentityKeys = identityKeys;
+
+        // A read-only view over a private copy: no cast or write through the exposed list can change a validated key.
+        IdentityKeys = Array.AsReadOnly<string>([.. identityKeys]);
     }
 
     /// <summary>Gets the sealed admission binding: L, admission ID, fingerprint, target and exact identities.</summary>
@@ -55,9 +57,30 @@ public sealed class LedgerIntent
     }
 
     /// <summary>
-    /// Computes the operation identity key of one exact identity: the record key of its identity evidence chain,
-    /// <see cref="IPlacementKeyProtector.ProtectRecordKey"/> over <see cref="PlacementFrame.Chain"/> of
-    /// <see cref="PlacementFrame.Exact"/>. It names the identity across attempts, activations and ledger keys.
+    /// Requires this intent to have been built with <paramref name="federation"/> and <paramref name="keys"/>: its facts
+    /// must rebuild its ledger key L and name its admission, and its operation identity keys must be exactly the ones
+    /// <paramref name="keys"/> derives. A store calls it with its own configuration before writing anything, so it never
+    /// persists a record it could not verify on read.
+    /// </summary>
+    /// <param name="federation">The store's configured federation identity.</param>
+    /// <param name="keys">The store's federation identity key protector.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="keys"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">The intent was built with another federation or identity key.</exception>
+    public void RequireBuiltWith(string federation, IPlacementKeyProtector keys)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        RequireAgreement(federation, Binding.LedgerKey, Binding.AdmissionId, Facts, keys);
+        if (!IdentityKeysOf(Facts, keys).AsSpan().SequenceEqual([.. IdentityKeys]))
+        {
+            throw new ArgumentException("The operation identity keys were built with another identity key.", nameof(keys));
+        }
+    }
+
+    /// <summary>
+    /// Computes the operation identity key of one exact identity: the <see cref="PlacementLockKey.Keyed"/> value of its
+    /// identity lock, <see cref="IPlacementKeyProtector.ProtectLock"/> with <see cref="PlacementLockClass.Identity"/> over
+    /// <see cref="PlacementFrame.Exact"/>, the one persisted index key for an exact identity. It names the identity across
+    /// attempts, activations and ledger keys, and is the same value the identity's K lock and identity record use.
     /// </summary>
     /// <param name="identity">The exact identity.</param>
     /// <param name="keys">The federation identity key protector.</param>
@@ -67,7 +90,7 @@ public sealed class LedgerIntent
     {
         ArgumentNullException.ThrowIfNull(identity);
         ArgumentNullException.ThrowIfNull(keys);
-        return keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(identity)));
+        return keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity)).Keyed;
     }
 
     /// <summary>Requires the facts to name this admission and to rebuild this ledger key from the configured federation.</summary>

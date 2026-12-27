@@ -112,33 +112,37 @@ public sealed class LedgerReplayFacts
     /// <summary>Opens sealed facts for the ledger key L.</summary>
     /// <param name="protector">The replay fact protector.</param>
     /// <param name="ledgerKey">The ledger key L the facts were sealed for.</param>
+    /// <param name="target">The stored pinned target the facts were sealed with.</param>
     /// <param name="envelope">The stored envelope.</param>
     /// <returns>The facts.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="ledgerKey"/> is not 64 lowercase hex characters.</exception>
     /// <exception cref="System.Security.Cryptography.CryptographicException">The facts do not authenticate for this L and key version.</exception>
     /// <exception cref="InvalidDataException">The facts authenticate but are not a valid encoding.</exception>
-    public static LedgerReplayFacts Open(IReplayFactProtector protector, string ledgerKey, ReplayFactsEnvelope envelope)
+    public static LedgerReplayFacts Open(IReplayFactProtector protector, string ledgerKey, Target target, ReplayFactsEnvelope envelope)
     {
         ArgumentNullException.ThrowIfNull(protector);
+        ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(envelope);
-        byte[] plaintext = protector.Open(envelope.KeyVersion, envelope.Ciphertext.Span, AssociatedData(ledgerKey, envelope.KeyVersion));
+        byte[] plaintext = protector.Open(envelope.KeyVersion, envelope.Ciphertext.Span, AssociatedData(ledgerKey, target, envelope.KeyVersion));
         return Decode(plaintext);
     }
 
     /// <summary>Seals these facts for the ledger key L under the protector's current key version.</summary>
     /// <param name="protector">The replay fact protector.</param>
     /// <param name="ledgerKey">The ledger key L the facts belong to; bound as associated data.</param>
+    /// <param name="target">The admission's pinned target, stored in plain columns; bound as associated data.</param>
     /// <returns>The envelope to store.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="protector"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="ledgerKey"/> is not 64 lowercase hex characters.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The protector's current key version is not positive.</exception>
-    public ReplayFactsEnvelope Seal(IReplayFactProtector protector, string ledgerKey)
+    public ReplayFactsEnvelope Seal(IReplayFactProtector protector, string ledgerKey, Target target)
     {
         ArgumentNullException.ThrowIfNull(protector);
+        ArgumentNullException.ThrowIfNull(target);
         int version = protector.CurrentKeyVersion;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(version, nameof(protector));
-        return new ReplayFactsEnvelope(version, protector.Seal(version, Encode(), AssociatedData(ledgerKey, version)));
+        return new ReplayFactsEnvelope(version, protector.Seal(version, Encode(), AssociatedData(ledgerKey, target, version)));
     }
 
     /// <summary>Returns a redacted description that reveals no fact.</summary>
@@ -231,12 +235,25 @@ public sealed class LedgerReplayFacts
         }
     }
 
-    /// <summary>The associated data sealed facts are bound to: the versioned domain, the ledger key L and the key version.</summary>
-    private static byte[] AssociatedData(string ledgerKey, int keyVersion) =>
+    /// <summary>
+    /// The associated data sealed facts are bound to: the versioned domain, the ledger key L, the pinned target (shard
+    /// alias, routing generation and placement epoch, which the store keeps in plain columns) and the key version.
+    /// </summary>
+    private static byte[] AssociatedData(string ledgerKey, Target target, int keyVersion) =>
         PlacementFraming.Frame(
             AssociatedDomain,
             Encoding.ASCII.GetBytes(EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey))),
+            Encoding.UTF8.GetBytes(target.ShardAlias.Value),
+            BigEndian((ulong)target.Generation),
+            BigEndian((ulong)target.PlacementEpoch),
             BigEndian((uint)keyVersion));
+
+    private static byte[] BigEndian(ulong value)
+    {
+        byte[] bytes = new byte[sizeof(ulong)];
+        BinaryPrimitives.WriteUInt64BigEndian(bytes, value);
+        return bytes;
+    }
 
     private static byte[] BigEndian(uint value)
     {

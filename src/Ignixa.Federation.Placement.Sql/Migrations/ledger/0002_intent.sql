@@ -6,7 +6,7 @@
 --   AdmissionId      the fresh admission ID; unique across the ledger.
 --   Target*          the pinned target shard alias, routing generation and placement epoch.
 --   FactsKeyVersion  the replay key version the facts were sealed under.
---   Facts            the replay facts, sealed (authenticated encryption bound to L and the key version).
+--   Facts            the replay facts, sealed (authenticated encryption bound to L, the target and the key version).
 --   RowVersion       changes with every update, for compare-and-set transitions.
 CREATE TABLE [ledger].[Intent]
 (
@@ -28,7 +28,7 @@ CREATE TABLE [ledger].[Intent]
 );
 
 -- The cross-key barrier: the operation identity set frozen at admission, one row per exact identity, as its keyed
--- operation identity key (the identity chain's record key), never the identity's text. Indexed by identity for a single
+-- operation identity key (the identity lock's Keyed value), never the identity's text. Indexed by identity for a single
 -- seek for any owner of an identity.
 CREATE TABLE [ledger].[OperationIdentity]
 (

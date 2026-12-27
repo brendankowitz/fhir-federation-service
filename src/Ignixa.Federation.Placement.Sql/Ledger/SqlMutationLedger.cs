@@ -42,6 +42,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         """
         SET XACT_ABORT ON;
         INSERT INTO [ledger].[Intent] ([LedgerKey], [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts])
+        OUTPUT INSERTED.[AdmissionId]
         SELECT @ledgerKey, 'Claimed', @admissionId, @alias, @generation, @epoch, @keyVersion, @facts
         WHERE NOT EXISTS (SELECT 1 FROM [ledger].[Intent] WITH (UPDLOCK, HOLDLOCK) WHERE [LedgerKey] = @ledgerKey);
         """;
@@ -80,46 +81,17 @@ internal sealed class SqlMutationLedger : IMutationLedger
     public async Task<bool> TryClaimAsync(LedgerIntent intent, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(intent);
-        AdmissionBinding binding = intent.Binding;
-        ReplayFactsEnvelope envelope;
-        try
-        {
-            envelope = intent.Facts.Seal(_replayFacts, binding.LedgerKey);
-        }
-        catch (CryptographicException)
-        {
-            throw new PlacementUnavailableException();
-        }
-
-        byte[] ledgerKey = Convert.FromHexString(binding.LedgerKey);
         try
         {
             await using var connection = new SqlConnection(_connectionString);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var transaction = (SqlTransaction)await connection
                 .BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
-
-            await using (var insert = new SqlCommand(InsertIntent, connection, transaction))
+            if (!await TryClaimAsync(intent, connection, transaction, cancellationToken).ConfigureAwait(false))
             {
-                insert.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
-                insert.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = binding.AdmissionId });
-                insert.Parameters.Add(new SqlParameter("@alias", SqlDbType.VarChar, 32) { Value = binding.Target.ShardAlias.Value });
-                insert.Parameters.Add(new SqlParameter("@generation", SqlDbType.BigInt) { Value = binding.Target.Generation });
-                insert.Parameters.Add(new SqlParameter("@epoch", SqlDbType.BigInt) { Value = binding.Target.PlacementEpoch });
-                insert.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = envelope.KeyVersion });
-                insert.Parameters.Add(new SqlParameter("@facts", SqlDbType.VarBinary, -1) { Value = envelope.Ciphertext.ToArray() });
-                if (await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
-                {
-                    // L already has a record: nothing was written.
-                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-                    return false;
-                }
-            }
-
-            foreach (string[] batch in intent.IdentityKeys.Chunk(IdentitiesPerBatch))
-            {
-                await using SqlCommand identities = InsertIdentities(connection, transaction, ledgerKey, binding.AdmissionId, batch);
-                await identities.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                // L already has a record: nothing was written.
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                return false;
             }
 
             // Past this point the claim may be committed; a failure leaves its outcome unknown, reported as unavailable.
@@ -130,6 +102,60 @@ internal sealed class SqlMutationLedger : IMutationLedger
         {
             throw new PlacementUnavailableException();
         }
+    }
+
+    /// <summary>
+    /// Claims <paramref name="intent"/> on a caller's connection and transaction, which it never commits or rolls back:
+    /// the claim the unit of work will run inside its own transaction. Whatever the session's settings, it inserts the
+    /// identities only when it inserted the intent.
+    /// </summary>
+    /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record and nothing was written.</returns>
+    /// <exception cref="ArgumentException">
+    /// The intent was built for another federation or identity key: its facts do not rebuild its L or its operation
+    /// identity keys with this store's. Nothing is written.
+    /// </exception>
+    internal async Task<bool> TryClaimAsync(LedgerIntent intent, SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(intent);
+        AdmissionBinding binding = intent.Binding;
+
+        // Before anything is written: the intent must be this store's, or ReadAsync could never verify what it wrote.
+        intent.RequireBuiltWith(_federation, _keys);
+
+        ReplayFactsEnvelope envelope;
+        try
+        {
+            envelope = intent.Facts.Seal(_replayFacts, binding.LedgerKey, binding.Target);
+        }
+        catch (CryptographicException)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        byte[] ledgerKey = Convert.FromHexString(binding.LedgerKey);
+        await using (var insert = new SqlCommand(InsertIntent, connection, transaction))
+        {
+            insert.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
+            insert.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = binding.AdmissionId });
+            insert.Parameters.Add(new SqlParameter("@alias", SqlDbType.VarChar, 32) { Value = binding.Target.ShardAlias.Value });
+            insert.Parameters.Add(new SqlParameter("@generation", SqlDbType.BigInt) { Value = binding.Target.Generation });
+            insert.Parameters.Add(new SqlParameter("@epoch", SqlDbType.BigInt) { Value = binding.Target.PlacementEpoch });
+            insert.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = envelope.KeyVersion });
+            insert.Parameters.Add(new SqlParameter("@facts", SqlDbType.VarBinary, -1) { Value = envelope.Ciphertext.ToArray() });
+            // The inserted row decides, never a row count: a session with NOCOUNT ON reports none.
+            if (await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not Guid inserted || inserted != binding.AdmissionId)
+            {
+                return false;
+            }
+        }
+
+        foreach (string[] batch in intent.IdentityKeys.Chunk(IdentitiesPerBatch))
+        {
+            await using SqlCommand identities = InsertIdentities(connection, transaction, ledgerKey, binding.AdmissionId, batch);
+            await identities.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
     }
 
     /// <inheritdoc/>
@@ -183,8 +209,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 throw new PlacementUnavailableException();
             }
 
-            LedgerReplayFacts facts = LedgerReplayFacts.Open(_replayFacts, ledgerKey, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
             var target = new Target(ShardAlias.Parse(stored.Alias), stored.Generation, stored.Epoch);
+            LedgerReplayFacts facts = LedgerReplayFacts.Open(_replayFacts, ledgerKey, target, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
             return LedgerRecord.Restore(
                 _federation, ledgerKey, stored.State, target, stored.AdmissionId, facts, [.. identities.Select(identity => identity.Key)], stored.Version, _keys);
         }

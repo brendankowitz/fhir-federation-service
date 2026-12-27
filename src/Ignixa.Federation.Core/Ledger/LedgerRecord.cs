@@ -11,11 +11,13 @@ namespace Ignixa.Federation.Core.Ledger;
 /// <remarks>Immutable and thread-safe. A restored state grants nothing (see <see cref="DispatchState.Restore"/>).</remarks>
 public sealed class LedgerRecord
 {
-    private LedgerRecord(DispatchState state, LedgerReplayFacts facts, IReadOnlyList<string> identityKeys, ulong version)
+    private LedgerRecord(DispatchState state, LedgerReplayFacts facts, string[] identityKeys, ulong version)
     {
         State = state;
         Facts = facts;
-        IdentityKeys = identityKeys;
+
+        // A read-only view over a private copy, as for LedgerIntent.
+        IdentityKeys = Array.AsReadOnly<string>([.. identityKeys]);
         Version = version;
     }
 

@@ -21,8 +21,53 @@ public sealed class LedgerIntentTests
         LedgerIntent intent = fixture.Intent();
 
         intent.Binding.LedgerKey.ShouldBe(fixture.LedgerKey);
-        intent.IdentityKeys.ShouldBe([LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(fixture.Identities[0])))]);
+        intent.IdentityKeys.ShouldBe([LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(fixture.Identities[0])).Keyed]);
         intent.IdentityKeys[0].ShouldNotContain(fixture.ResourceIdText);
+    }
+
+    // The barrier is indexed by the identity lock's Keyed value: the one persisted index key for an exact identity.
+    [Fact]
+    public void TheOperationIdentityKey_IsTheIdentityLocksKeyed_NotTheChainRecordKey()
+    {
+        var fixture = new LedgerFixture();
+        QualifiedIdentity identity = fixture.Identities[0];
+
+        string key = LedgerIntent.OperationIdentityKey(identity, LedgerFixture.Keys);
+
+        key.ShouldBe(LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity)).Keyed);
+        key.ShouldNotBe(LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(identity))));
+    }
+
+    // A store checks the intent against its own federation and identity key before writing anything.
+    [Fact]
+    public void RequireBuiltWith_RefusesAnotherFederationOrIdentityKey()
+    {
+        LedgerIntent intent = new LedgerFixture().Intent();
+        var otherKey = new HmacPlacementKeyProtector([.. Enumerable.Range(101, 32).Select(i => (byte)i)], LedgerFixture.KeyId);
+
+        intent.RequireBuiltWith(LedgerFixture.Federation, LedgerFixture.Keys);
+        Should.Throw<ArgumentException>(() => intent.RequireBuiltWith("another-federation", LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => intent.RequireBuiltWith(LedgerFixture.Federation, otherKey));
+    }
+
+    // A caller cannot reach the validated keys through the exposed list: it is not the array, and it refuses writes.
+    [Fact]
+    public void TheExposedIdentityKeys_CannotBeReplaced()
+    {
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = fixture.Intent();
+        LedgerRecord record = LedgerRecord.Restore(
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), intent.IdentityKeys, 1, LedgerFixture.Keys);
+        string original = intent.IdentityKeys[0];
+
+        foreach (IReadOnlyList<string> exposed in new[] { intent.IdentityKeys, record.IdentityKeys })
+        {
+            (exposed as string[]).ShouldBeNull();
+            Should.Throw<NotSupportedException>(() => ((IList<string>)exposed)[0] = new string('f', 64));
+        }
+
+        intent.IdentityKeys[0].ShouldBe(original);
+        record.IdentityKeys[0].ShouldBe(original);
     }
 
     [Fact]
