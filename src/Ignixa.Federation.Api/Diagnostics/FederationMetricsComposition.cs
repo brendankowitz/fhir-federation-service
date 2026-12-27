@@ -18,8 +18,10 @@ namespace Ignixa.Federation.Api.Diagnostics;
 /// The exporter sends metrics only, from exactly <see cref="ExportedMeters"/>: the federation meter, ASP.NET Core hosting
 /// and Kestrel, and the .NET runtime. Traces are not exported: ASP.NET Core and HttpClient spans carry URL attributes that
 /// can hold search values and resource ids. Exemplars are off whatever <c>OTEL_METRICS_EXEMPLAR_FILTER</c> says, and the
-/// resource carries exactly <c>service.name</c>, <c>service.version</c> and <c>service.instance.id</c>; of
-/// <c>OTEL_RESOURCE_ATTRIBUTES</c>, only a valid <c>service.instance.id</c> is used. Export runs on the reader's own
+/// resource carries exactly <c>service.name</c>, <c>service.version</c>, <c>service.instance.id</c> and, when set, a
+/// <c>service.namespace</c>; of <c>OTEL_RESOURCE_ATTRIBUTES</c>, only a valid <c>service.instance.id</c> and
+/// <c>service.namespace</c> are used. A Prometheus OTLP receiver makes the namespace part of <c>job</c>, which is how the
+/// shipped alerts tell deployments that share one Prometheus apart. Export runs on the reader's own
 /// background schedule, so an unreachable or slow collector delays neither startup, readiness nor a request.
 /// </para>
 /// <para>
@@ -34,13 +36,13 @@ internal static class FederationMetricsComposition
     /// <summary>The configuration key that enables the exporter, as the OpenTelemetry SDK reads it.</summary>
     public const string EndpointKey = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
-    /// <summary>The configuration key whose <c>service.instance.id</c>, alone, may name this replica.</summary>
+    /// <summary>The configuration key whose <c>service.instance.id</c> may name this replica and <c>service.namespace</c> its deployment.</summary>
     public const string ResourceAttributesKey = "OTEL_RESOURCE_ATTRIBUTES";
 
     /// <summary>The <c>service.name</c> the exporter reports.</summary>
     public const string ServiceName = "ignixa-federation";
 
-    /// <summary>The longest operator-set <c>service.instance.id</c>.</summary>
+    /// <summary>The longest operator-set <c>service.instance.id</c> or <c>service.namespace</c>.</summary>
     public const int MaxInstanceIdLength = 64;
 
     /// <summary>The delay before the first readiness publication.</summary>
@@ -66,7 +68,9 @@ internal static class FederationMetricsComposition
             return;
         }
 
-        string instanceId = InstanceId(builder.Configuration[ResourceAttributesKey]) ?? GeneratedInstanceId;
+        string? attributes = builder.Configuration[ResourceAttributesKey];
+        string instanceId = InstanceId(attributes) ?? GeneratedInstanceId;
+        string? deployment = ResourceAttribute(attributes, "service.namespace");
         builder.Services.AddSingleton<IHealthCheckPublisher, ReadinessPublisher>();
         builder.Services.AddHostedService<ReadinessWithoutChecks>();
         builder.Services.Configure<HealthCheckPublisherOptions>(options =>
@@ -81,7 +85,12 @@ internal static class FederationMetricsComposition
         builder.Services.AddOpenTelemetry()
             .ConfigureResource(resource => resource
                 .Clear()
-                .AddService(ServiceName, serviceVersion: MetadataEndpoints.SoftwareVersion, autoGenerateServiceInstanceId: false, serviceInstanceId: instanceId))
+                .AddService(
+                    ServiceName,
+                    serviceNamespace: deployment,
+                    serviceVersion: MetadataEndpoints.SoftwareVersion,
+                    autoGenerateServiceInstanceId: false,
+                    serviceInstanceId: instanceId))
             .WithMetrics(metrics => metrics
                 .AddMeter(ExportedMeters)
                 .SetExemplarFilter(ExemplarFilterType.AlwaysOff)
@@ -97,7 +106,14 @@ internal static class FederationMetricsComposition
     /// </summary>
     /// <exception cref="InvalidOperationException">The value is empty, longer than <see cref="MaxInstanceIdLength"/>, or not
     /// ASCII letters, digits, <c>.</c>, <c>_</c> and <c>-</c>. The value is not echoed.</exception>
-    internal static string? InstanceId(string? attributes)
+    internal static string? InstanceId(string? attributes) => ResourceAttribute(attributes, "service.instance.id");
+
+    /// <summary>
+    /// One attribute an operator set in <c>OTEL_RESOURCE_ATTRIBUTES</c>, or <see langword="null"/> when it isn't set.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The value is empty, longer than <see cref="MaxInstanceIdLength"/>, or not
+    /// ASCII letters, digits, <c>.</c>, <c>_</c> and <c>-</c>. The value is not echoed.</exception>
+    internal static string? ResourceAttribute(string? attributes, string name)
     {
         if (string.IsNullOrWhiteSpace(attributes))
         {
@@ -108,7 +124,7 @@ internal static class FederationMetricsComposition
         foreach (string pair in attributes.Split(','))
         {
             int equals = pair.IndexOf('=', StringComparison.Ordinal);
-            if (equals > 0 && pair[..equals].Trim() == "service.instance.id")
+            if (equals > 0 && pair[..equals].Trim() == name)
             {
                 found = pair[(equals + 1)..].Trim();
             }
@@ -122,7 +138,7 @@ internal static class FederationMetricsComposition
         if (found.Length is 0 or > MaxInstanceIdLength || !found.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
         {
             throw new InvalidOperationException(
-                $"{ResourceAttributesKey}: service.instance.id must be 1 to {MaxInstanceIdLength} ASCII letters, digits, '.', '_' or '-'.");
+                $"{ResourceAttributesKey}: {name} must be 1 to {MaxInstanceIdLength} ASCII letters, digits, '.', '_' or '-'.");
         }
 
         return found;
@@ -160,8 +176,10 @@ internal static class FederationMetricsComposition
         {
             ShardMetrics.BaselinesAdded += Request;
 
-            // Shards baselined before the provider listened are recorded again now that it does.
+            // Shards baselined before the provider listened are recorded again now that it does, with the request and
+            // continuation series the ratio alerts read.
             ShardMetrics.RepeatBaselines();
+            FederationMetrics.RecordBaselines();
             Request(null, EventArgs.Empty);
             return Task.CompletedTask;
         }

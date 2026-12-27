@@ -30,7 +30,7 @@ public sealed class FederationMetricsExportTests
             setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "200";
             setup.Settings["OTEL_METRICS_EXEMPLAR_FILTER"] = "always_on";
             setup.Settings["OTEL_SERVICE_NAME"] = $"leak-service-{Marker}";
-            setup.Settings[FederationMetricsComposition.ResourceAttributesKey] = $"host.name=leak-host-{Marker},service.instance.id=pod-7";
+            setup.Settings[FederationMetricsComposition.ResourceAttributesKey] = $"host.name=leak-host-{Marker},service.instance.id=pod-7,service.namespace=team-a";
         });
         string caller = host.Token(new Authentication.SyntheticTokenRequest
         {
@@ -43,9 +43,10 @@ public sealed class FederationMetricsExportTests
 
         Export export = await collector.WaitForAsync(e => e.Metrics.ContainsKey(FederationMetrics.RequestsName) && e.Metrics.ContainsKey(FederationMetrics.RequestDurationName));
 
-        export.Resource.Keys.Order(StringComparer.Ordinal).ShouldBe(["service.instance.id", "service.name", "service.version"]);
+        export.Resource.Keys.Order(StringComparer.Ordinal).ShouldBe(["service.instance.id", "service.name", "service.namespace", "service.version"]);
         export.Resource["service.name"].ShouldBe(FederationMetricsComposition.ServiceName);
         export.Resource["service.instance.id"].ShouldBe("pod-7");
+        export.Resource["service.namespace"].ShouldBe("team-a");
         export.Exemplars.ShouldBe(0, "exemplars are off whatever OTEL_METRICS_EXEMPLAR_FILTER says");
         foreach ((string metric, IReadOnlyList<string> keys) in export.Metrics)
         {
@@ -63,9 +64,10 @@ public sealed class FederationMetricsExportTests
         }
     }
 
-    // Every shard's zero baselines reach the collector in an export at startup, before any traffic and long before the
-    // periodic reader's first export, so a burst of credential failures or breaker opens right after start is counted by
-    // increase() rather than becoming the series' first sample.
+    // Every zero baseline reaches the collector in an export at startup, before any traffic and long before the periodic
+    // reader's first export, so a burst right after start is counted by increase() rather than becoming the series' first
+    // sample: each shard's credential failures, breaker opens and every call outcome the error-ratio alert counts, and every
+    // request result and continuation outcome the other ratio alerts count.
     [Fact]
     public async Task TheStartupExport_CarriesEveryShardsZeroBaselines_BeforeAnyTraffic()
     {
@@ -86,12 +88,38 @@ public sealed class FederationMetricsExportTests
         foreach (string alias in aliases)
         {
             Zero(export, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.BreakerTransitionsName, alias, ("to", "open")).ShouldBeTrue(alias);
-            Zero(export, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.CallsName, alias, ("outcome", "auth_failure")).ShouldBeTrue(alias);
+            foreach (string stage in new[] { "metadata", "search", "read" })
+            {
+                foreach (string outcome in new[] { "ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure" })
+                {
+                    Zero(export, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.CallsName, ("shard", alias), ("stage", stage), ("outcome", outcome))
+                        .ShouldBeTrue($"{alias}/{stage}/{outcome}");
+                }
+            }
+        }
+
+        foreach (string route in new[] { "search", "read", "unqualified_read", "metadata", "write", "health", "other" })
+        {
+            foreach (string result in new[] { "ok", "server_error", "client_caused" })
+            {
+                Zero(export, FederationMetrics.RequestResultsName, ("route", route), ("result", result)).ShouldBeTrue($"{route}/{result}");
+            }
+        }
+
+        foreach (string store in new[] { "inline", "cache" })
+        {
+            foreach (string outcome in new[] { "redeemed", "gone", "unavailable", "failed", "timeout" })
+            {
+                Zero(export, FederationMetrics.ContinuationsName, ("store", store), ("outcome", outcome)).ShouldBeTrue($"{store}/{outcome}");
+            }
         }
     }
 
     private static bool Zero(Export export, string metric, string shard, (string Key, string Value) tag) =>
-        export.Points.Any(p => p.Metric == metric && p.Tags.GetValueOrDefault("shard") == shard && p.Tags.GetValueOrDefault(tag.Key) == tag.Value && p.Value == 0);
+        Zero(export, metric, ("shard", shard), tag);
+
+    private static bool Zero(Export export, string metric, params (string Key, string Value)[] tags) =>
+        export.Points.Any(p => p.Metric == metric && tags.All(t => p.Tags.GetValueOrDefault(t.Key) == t.Value) && p.Value == 0);
 
     // The decoder finds an exemplar wherever OTLP puts one, so a zero count is a real absence: one exemplar in a histogram
     // data point and one in a sum's data point, each built by hand from the protobuf field numbers.

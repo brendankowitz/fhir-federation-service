@@ -35,6 +35,7 @@ public sealed class FederationMetricsTests
     private static readonly Dictionary<string, string[]> OurTags = new(StringComparer.Ordinal)
     {
         [FederationMetrics.RequestsName] = ["route", "status", "issue", "cause"],
+        [FederationMetrics.RequestResultsName] = ["route", "result"],
         [FederationMetrics.RequestDurationName] = ["route", "status", "cause"],
         [FederationMetrics.RequestShardCallsName] = ["route"],
         [FederationMetrics.BudgetExhaustedName] = ["kind"],
@@ -175,9 +176,10 @@ public sealed class FederationMetricsTests
         recorder.Count(FederationMetrics.RequestsName, ("route", "search"), ("status", 500)).ShouldBe(0);
     }
 
-    // The resource is exactly service.name, service.version and service.instance.id. Each replica process generates its
-    // own instance id (the label a Prometheus OTLP receiver makes `instance`); of OTEL_RESOURCE_ATTRIBUTES, only a valid
-    // service.instance.id is used, and an invalid one stops startup without echoing it.
+    // The resource is exactly service.name, service.version, service.instance.id and, when set, service.namespace. Each
+    // replica process generates its own instance id (the label a Prometheus OTLP receiver makes `instance`); of
+    // OTEL_RESOURCE_ATTRIBUTES, only a valid service.instance.id and service.namespace are used, and an invalid one stops
+    // startup without echoing it.
     [Fact]
     public void AnExportingReplica_ReportsOnlyItsServiceIdentity_AndOnlyTheInstanceIdCanBeSet()
     {
@@ -190,7 +192,7 @@ public sealed class FederationMetricsTests
         {
             setup.Settings[FederationMetricsComposition.EndpointKey] = endpoint;
             setup.Settings["OTEL_SERVICE_NAME"] = "leak-service-7731";
-            setup.Settings[FederationMetricsComposition.ResourceAttributesKey] = "host.name=leak-host-7731,service.instance.id=pod-7,service.name=leak-7731";
+            setup.Settings[FederationMetricsComposition.ResourceAttributesKey] = "host.name=leak-host-7731,service.instance.id=pod-7,service.name=leak-7731,service.namespace=team-a";
         });
 
         Dictionary<string, object> attributes = Attributes(generated);
@@ -198,8 +200,9 @@ public sealed class FederationMetricsTests
         attributes["service.name"].ShouldBe(FederationMetricsComposition.ServiceName);
         Guid.TryParse(attributes["service.instance.id"].ShouldBeOfType<string>(), out _).ShouldBeTrue();
         Dictionary<string, object> set = Attributes(named);
-        set.Keys.Order(StringComparer.Ordinal).ShouldBe(["service.instance.id", "service.name", "service.version"]);
+        set.Keys.Order(StringComparer.Ordinal).ShouldBe(["service.instance.id", "service.name", "service.namespace", "service.version"]);
         set["service.instance.id"].ShouldBe("pod-7");
+        set["service.namespace"].ShouldBe("team-a");
         set["service.name"].ShouldBe(FederationMetricsComposition.ServiceName);
     }
 
@@ -220,6 +223,21 @@ public sealed class FederationMetricsTests
     [InlineData(" service.instance.id = pod-7 ,host.name=x", "pod-7")]
     public void TheInstanceId_IsTheOnlyAttributeRead(string? attributes, string? expected) =>
         FederationMetricsComposition.InstanceId(attributes).ShouldBe(expected);
+
+    // service.namespace names the deployment; a Prometheus OTLP receiver puts it in `job`, which is how the shipped alerts
+    // keep deployments sharing one Prometheus apart. It is validated like the instance id, and never echoed.
+    [Theory]
+    [InlineData("service.namespace=")]
+    [InlineData("service.namespace=team a")]
+    [InlineData("service.namespace=team/a")]
+    [InlineData("service.namespace=team-a-0123456789-0123456789-0123456789-0123456789-0123456789-01234")]
+    public void AnInvalidServiceNamespace_IsRefused_WithoutEchoingIt(string attributes)
+    {
+        InvalidOperationException refused = Should.Throw<InvalidOperationException>(
+            () => FederationMetricsComposition.ResourceAttribute(attributes, "service.namespace"));
+        refused.Message.ShouldContain("service.namespace");
+        refused.Message.ShouldNotContain("team");
+    }
 
     // Without export the readiness publisher does not exist, so a default host runs no extra readiness cycle (the stock
     // Redis check writes the store on each run).
@@ -300,15 +318,15 @@ public sealed class FederationMetricsTests
     // Each request is recorded once, when its response has been written or aborted, by the final cause; the response is
     // never changed. A handler that returns normally after its client left is still client_closed.
     [Theory]
-    [InlineData("ok", 200, "completed", "redeemed")]
-    [InlineData("left", 499, "client_closed", "cancelled")]
-    [InlineData("left-after-start", 200, "client_closed", "cancelled")]
-    [InlineData("threw", 500, "failed", "failed")]
-    [InlineData("left-then-threw", 499, "client_closed", "cancelled")]
-    [InlineData("request-deadline", 504, "request_deadline", "timeout")]
-    [InlineData("request-deadline-and-left", 504, "request_deadline", "timeout")]
-    [InlineData("transmission-deadline", 200, "transmission_deadline", "redeemed")]
-    public async Task EachRequestIsRecordedOnce_AtTheEnd_ByItsFinalCause(string scenario, int status, string cause, string redemption)
+    [InlineData("ok", 200, "completed", "redeemed", "ok")]
+    [InlineData("left", 499, "client_closed", "cancelled", "client_caused")]
+    [InlineData("left-after-start", 200, "client_closed", "cancelled", "client_caused")]
+    [InlineData("threw", 500, "failed", "failed", "server_error")]
+    [InlineData("left-then-threw", 499, "client_closed", "cancelled", "client_caused")]
+    [InlineData("request-deadline", 504, "request_deadline", "timeout", "server_error")]
+    [InlineData("request-deadline-and-left", 504, "request_deadline", "timeout", "server_error")]
+    [InlineData("transmission-deadline", 200, "transmission_deadline", "redeemed", "client_caused")]
+    public async Task EachRequestIsRecordedOnce_AtTheEnd_ByItsFinalCause(string scenario, int status, string cause, string redemption, string result)
     {
         using var recorder = new Recorder([FederationMetricsComposition.ExportedMeters[0]]);
         var response = new CapturedResponse();
@@ -361,6 +379,8 @@ public sealed class FederationMetricsTests
 
         recorder.Count(FederationMetrics.RequestsName).ShouldBe(1);
         recorder.Count(FederationMetrics.RequestsName, ("route", "search"), ("status", status), ("cause", cause)).ShouldBe(1);
+        recorder.Count(FederationMetrics.RequestResultsName).ShouldBe(1);
+        recorder.Count(FederationMetrics.RequestResultsName, ("route", "search"), ("result", result)).ShouldBe(1);
         recorder.Count(FederationMetrics.RequestDurationName, ("status", status), ("cause", cause)).ShouldBe(1);
         recorder.Count(FederationMetrics.ContinuationsName, ("store", "inline"), ("outcome", redemption)).ShouldBe(1);
         context.Response.StatusCode.ShouldBe(200, "the response itself is never changed");

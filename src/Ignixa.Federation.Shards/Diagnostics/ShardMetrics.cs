@@ -56,6 +56,10 @@ public static class ShardMetrics
 
     private static readonly string[] Stages = ["metadata", "search", "read"];
 
+    // Every outcome the shipped error-ratio and auth alerts count, failures and their denominator alike.
+    private static readonly string[] AlertedOutcomes =
+        ["ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure"];
+
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Baselined = new(StringComparer.Ordinal);
 
     static ShardMetrics() => FederationTelemetry.Meter.CreateObservableGauge(
@@ -120,7 +124,11 @@ public static class ShardMetrics
         BreakerTransitions.Add(0, new("shard", shard), new("to", "open"));
         foreach (string stage in Stages)
         {
-            Calls.Add(0, new("shard", shard), new("stage", stage), new("outcome", "auth_failure"));
+            foreach (string outcome in AlertedOutcomes)
+            {
+                Calls.Add(0, new("shard", shard), new("stage", stage), new("outcome", outcome));
+            }
+
             UnsentCalls.Add(0, new("shard", shard), new("stage", stage), new("reason", "credential_unavailable"));
         }
     }

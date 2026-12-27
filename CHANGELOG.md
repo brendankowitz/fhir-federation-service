@@ -9,6 +9,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Alerts per deployment, and first bursts in the ratio alerts (#98).** `OTEL_RESOURCE_ATTRIBUTES` may set a validated
+  `service.namespace`, which Prometheus's OTLP receiver puts in `job`, and every shipped alert rule is evaluated per
+  `job`: deployments sharing one Prometheus no longer hide or dilute each other. A new bounded counter,
+  `federation.requests.results` {`route`, `result`: `ok`, `server_error`, `client_caused`}, drives `FederationErrorRatio`.
+  It starts at zero, as do every shard call outcome and continuation outcome the ratio alerts count, so a first burst
+  after startup is counted.
 - **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
   independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must name a different principal from
   `Auth`; while writes are disabled both are ignored, so stale write settings cannot affect a read-only host. Enabled,
