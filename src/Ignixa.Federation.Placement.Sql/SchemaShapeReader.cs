@@ -35,10 +35,12 @@ namespace Ignixa.Federation.Placement.Sql;
 /// Fail closed: a value the reader cannot resolve (a column whose type, a constraint whose column, a foreign key whose
 /// referenced table, or a trigger whose state the identity cannot see) is read as an <c>(unresolved ...)</c> marker in
 /// place of the value, never dropped, so it differs from the manifest. Each schema is matched by id and its name is
-/// compared ordinally, so a case-insensitive catalog cannot pass <c>[Placement]</c> for <c>placement</c>. A backstop
-/// then counts the objects the catalog lists in the schema, and the columns on every one of them, against what the
-/// read produced; a gap is reported as a discrepancy of the schema. The column count covers objects whose columns are
-/// not read, such as CLR table-valued functions, so any such object is refused rather than compared.
+/// compared ordinally, so a case-insensitive catalog cannot pass <c>[Placement]</c> for <c>placement</c>. Objects
+/// flagged <c>is_ms_shipped</c> are read like any other. A backstop then compares two counts per schema with what the
+/// read produced, and reports a gap as a discrepancy of the schema. The object count uses the read's own predicates,
+/// so it catches a row the read lost, not an object the read does not select. The column count covers every column
+/// on every object in the schema, so it also catches objects whose columns the read does not read, such as CLR
+/// table-valued functions.
 /// </para>
 /// </remarks>
 internal static class SchemaShapeReader
@@ -48,8 +50,9 @@ internal static class SchemaShapeReader
     // in SchemaDatabase.FindNonBinaryColumnsAsync, because SCHEMA_ID resolves under the catalog collation; the spelled
     // name is compared in C#. The joins that resolve a value (types, columns, referenced objects, trigger state) are
     // outer joins whose miss yields a marker; the joins that select an arm's rows stay inner, because a part they drop
-    // reads as "expected ..., found none". A table type's
-    // columns hang off its type_table_object_id, whose sys.objects row has a generated name, so table types come from
+    // reads as "expected ..., found none". Nothing filters on is_ms_shipped: a clean install ships no such object in
+    // these schemas, and sp_MS_marksystemobject must not hide one from verification. A table type's columns hang off
+    // its type_table_object_id, whose sys.objects row has a generated name, so table types come from
     // sys.table_types and their 'TT' rows are skipped. A table type's constraints hang off that same row and are named
     // by the server too, so they are skipped as well: any name of theirs would differ in every install. The catalog
     // views mix collations (the *_desc columns are Latin1_General_CI_AS_KS_WS, names follow the catalog collation), so
@@ -65,7 +68,7 @@ internal static class SchemaShapeReader
         (
             SELECT [o].[object_id], [o].[schema_id], [o].[name], [o].[type], [o].[type_desc], [o].[parent_object_id]
             FROM [sys].[objects] AS [o]
-            WHERE [o].[is_ms_shipped] = 0 AND [o].[type] <> 'TT'
+            WHERE [o].[type] <> 'TT'
               AND [o].[schema_id] IN (SELECT [schema_id] FROM [schemas])
               AND NOT EXISTS
               (
@@ -284,7 +287,7 @@ internal static class SchemaShapeReader
             (
                 SELECT COUNT(*)
                 FROM [sys].[objects] AS [o]
-                WHERE [o].[schema_id] = [i].[schema_id] AND ([o].[is_ms_shipped] = 0 OR [o].[type] = 'TT')
+                WHERE [o].[schema_id] = [i].[schema_id]
                   AND NOT EXISTS
                   (
                       SELECT 1 FROM [sys].[objects] AS [p]
@@ -296,9 +299,7 @@ internal static class SchemaShapeReader
                 FROM [sys].[columns] AS [c]
                 WHERE [c].[object_id] IN
                 (
-                    SELECT [o].[object_id]
-                    FROM [sys].[objects] AS [o]
-                    WHERE [o].[schema_id] = [i].[schema_id] AND ([o].[is_ms_shipped] = 0 OR [o].[type] = 'TT')
+                    SELECT [o].[object_id] FROM [sys].[objects] AS [o] WHERE [o].[schema_id] = [i].[schema_id]
                 )
             )
         FROM STRING_SPLIT(@schemas, N',') AS [s]

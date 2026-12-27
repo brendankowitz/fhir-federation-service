@@ -109,9 +109,9 @@ public static class PlacementSchema
     /// the columns verification decodes, so drift there is a <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>
     /// rather than a failed query; a history table that is missing or hidden from the identity still reads as
     /// <see cref="PlacementSchemaFailure.Pending"/>. A value the identity cannot resolve, such as a column of a type it
-    /// cannot see, a schema spelled in another case on a case-insensitive catalog, or an object or column the catalog
-    /// lists but the read could not place, is a <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/> too, never a
-    /// silent omission.
+    /// cannot see, a schema spelled in another case on a case-insensitive catalog, or a gap between the catalog's
+    /// object or column counts and what the read placed, is a <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>
+    /// too, never a silent omission.
     /// </para>
     /// </remarks>
     /// <param name="connectionString">
