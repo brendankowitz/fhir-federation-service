@@ -42,7 +42,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         applied.ShouldBe(
         [
             "control/0001_control_schema", "control/0002_schema_migration",
-            "unit/0001_unit_schema", "unit/0002_activation",
+            "unit/0001_unit_schema", "unit/0002_activation", "unit/0003_attempt_tables",
             "ledger/0001_ledger_schema", "ledger/0002_intent",
         ]);
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
