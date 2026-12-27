@@ -117,25 +117,36 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
     /// <summary>
     /// Claims <paramref name="intent"/> inside <paramref name="unit"/>, enlisted in its transaction: the ledger's only
-    /// enlisted claim. It records the effective change on the unit before its first write, so a unit holding a claim can
-    /// never commit as one with no effective change (A3.2 refuses every effective change; A3.3 seals it), and any
-    /// failure dooms the unit.
+    /// enlisted claim. Before any SQL it requires the unit to be in this store's key lineage and to hold the claim's
+    /// locks: the ledger-frame lock and every exact identity's lock, derived with this store's protector. It records the
+    /// effective change only when its insert won (a losing claim is not a change), and any failure, or an outcome it
+    /// cannot read, dooms the unit, so nothing it wrote can commit unrecorded.
     /// </summary>
-    /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record.</returns>
+    /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record and nothing was written.</returns>
+    /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold one of the claim's locks; nothing is written and the unit is doomed.</exception>
     /// <exception cref="ArgumentException">The intent was built for another federation or identity key; nothing is written.</exception>
-    /// <exception cref="PlacementUnavailableException">The claim failed or did not write what it should; the unit is doomed.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// The unit is in another key lineage, or the claim failed or did not write what it should; the unit is doomed.
+    /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
     internal async Task<bool> TryClaimAsync(LedgerIntent intent, SqlPlacementUnitOfWork unit, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(unit);
 
-        // Before any write: whatever happens next, this unit now has an effective change.
-        unit.RecordEffectiveChange();
+        // Before any SQL: the unit's locks must come from this store's key, and cover this claim.
+        if (!string.Equals(unit.Locks.KeyId, _keys.KeyId, StringComparison.Ordinal))
+        {
+            unit.Doom();
+            throw new PlacementUnavailableException();
+        }
+
+        unit.RequireLocks(ClaimLocks(intent.Facts));
         ISqlUnitContext context = unit;
+        bool won;
         try
         {
-            return await ClaimAsync(intent, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
+            won = await ClaimAsync(intent, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
         }
         catch (SqlException sql)
         {
@@ -154,7 +165,23 @@ internal sealed class SqlMutationLedger : IMutationLedger
             unit.Doom();
             throw;
         }
+
+        // Only a winning insert is a change; a losing claim wrote nothing.
+        if (won)
+        {
+            unit.RecordEffectiveChange();
+        }
+
+        return won;
     }
+
+    // The locks a claim writes under: the ledger-frame lock for L and the identity lock of every exact identity, from
+    // this store's federation and protector, never from the intent's own lists.
+    private PlacementLockKey[] ClaimLocks(LedgerReplayFacts facts) =>
+    [
+        _keys.ProtectLock(PlacementLockClass.Ledger, PlacementFrame.Ledger(_federation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken)),
+        .. facts.Identities.Select(identity => _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
+    ];
 
     // The claim's statements on a connection and transaction it never commits or rolls back: the standalone claim's own,
     // or a unit's through TryClaimAsync(intent, unit). Never exposed, so no caller can write a claim into a unit's
@@ -187,10 +214,17 @@ internal sealed class SqlMutationLedger : IMutationLedger
             insert.Parameters.Add(new SqlParameter("@epoch", SqlDbType.BigInt) { Value = binding.Target.PlacementEpoch });
             insert.Parameters.Add(new SqlParameter("@keyVersion", SqlDbType.Int) { Value = envelope.KeyVersion });
             insert.Parameters.Add(new SqlParameter("@facts", SqlDbType.VarBinary, -1) { Value = envelope.Ciphertext.ToArray() });
-            // The inserted row decides, never a row count: a session with NOCOUNT ON reports none.
-            if (await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not Guid inserted || inserted != binding.AdmissionId)
+            // The inserted row decides, never a row count: a session with NOCOUNT ON reports none. No row means L already
+            // had a record and nothing was written; a row that is not this admission is an outcome that cannot be read.
+            object? inserted = await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            if (inserted is null)
             {
                 return false;
+            }
+
+            if (inserted is not Guid admission || admission != binding.AdmissionId)
+            {
+                throw new PlacementUnavailableException();
             }
         }
 
