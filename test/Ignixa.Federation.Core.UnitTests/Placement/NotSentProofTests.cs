@@ -46,7 +46,7 @@ public sealed class NotSentProofTests
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
         NotSentProof notSent = NotSent(dispatched, holder);
 
-        DispatchState completed = dispatched.Complete(new CompletionProof(dispatched, holder, Finished(Scope), notSent.Outcome));
+        DispatchState completed = dispatched.Complete(new CompletionProof(dispatched, holder, notSent.Finished, notSent.Outcome));
 
         completed.Transition.ShouldBe(EvidenceTransitions.Completed);
         completed.Blocks([X]).ShouldBeFalse();
@@ -104,10 +104,55 @@ public sealed class NotSentProofTests
         NotSentProof notSent = NotSent(restored, holder);
 
         Should.Throw<InvalidOperationException>(() =>
-            dispatched.Complete(new CompletionProof(restored, holder, Finished(Scope), notSent.Outcome)));
+            dispatched.Complete(new CompletionProof(restored, holder, notSent.Finished, notSent.Outcome)));
 
-        restored.Complete(new CompletionProof(restored, holder, Finished(Scope), notSent.Outcome))
+        restored.Complete(new CompletionProof(restored, holder, notSent.Finished, notSent.Outcome))
             .Transition.ShouldBe(EvidenceTransitions.Completed);
+    }
+
+    [Fact]
+    public void Complete_RefusesTheHoldersNotSentBuiltOnARestoredCopyOfTheRead()
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        NotSentProof onCopy = NotSent(Restore(dispatched), holder);
+
+        Should.Throw<InvalidOperationException>(() =>
+            dispatched.Complete(new CompletionProof(dispatched, holder, onCopy.Finished, onCopy.Outcome)));
+        dispatched.Blocks([X]).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Complete_RefusesTheHoldersNotSentBuiltOnTheUnknownSuccessor()
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        NotSentProof onUnknown = NotSent(dispatched.RecordUnknown(After, Skew), holder);
+
+        Should.Throw<InvalidOperationException>(() =>
+            dispatched.Complete(new CompletionProof(dispatched, holder, onUnknown.Finished, onUnknown.Outcome)));
+        dispatched.Blocks([X]).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Complete_RefusesTheHoldersNotSentBesideAnotherFinishedRecord()
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        NotSentProof notSent = NotSent(dispatched, holder);
+
+        Should.Throw<InvalidOperationException>(() =>
+            dispatched.Complete(new CompletionProof(dispatched, holder, Finished(Scope), notSent.Outcome)));
+        dispatched.Blocks([X]).ShouldBeTrue();
+    }
+
+    [Fact]
+    public void Complete_AcceptsTheHoldersNotSentOnTheSameReadWithItsOwnFinishedRecord()
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        NotSentProof notSent = NotSent(dispatched, holder);
+
+        DispatchState completed = dispatched.Complete(new CompletionProof(dispatched, holder, notSent.Finished, notSent.Outcome));
+
+        completed.Transition.ShouldBe(EvidenceTransitions.Completed);
+        completed.Blocks([X]).ShouldBeFalse();
     }
 
     [Fact]

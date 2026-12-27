@@ -215,12 +215,14 @@ internal enum WholeDispatchBasis
 /// </summary>
 public sealed class WholeDispatchCertification
 {
-    private WholeDispatchCertification(DispatchScope scope, WholeDispatchBasis basis, string contentHash, DispatchFenceProof? fence)
+    private WholeDispatchCertification(
+        DispatchScope scope, WholeDispatchBasis basis, string contentHash, DispatchFenceProof? fence, NotSentProof? notSent)
     {
         Scope = scope;
         Basis = basis;
         ContentHash = EvidenceGuard.Sha256Hex(contentHash, nameof(contentHash));
         Fence = fence;
+        NotSent = notSent;
     }
 
     internal DispatchScope Scope { get; }
@@ -230,8 +232,14 @@ public sealed class WholeDispatchCertification
     /// <summary>Gets the fence a drained-history certification was built on; <c>Resolve</c> accepts it only with that same fence.</summary>
     internal DispatchFenceProof? Fence { get; }
 
+    /// <summary>
+    /// Gets the holder proof a NotSent certification was built from; <c>Complete</c> accepts it only on that proof's
+    /// locked read, with its consumed capability and Finished record.
+    /// </summary>
+    internal NotSentProof? NotSent { get; }
+
     internal static WholeDispatchCertification ForHolderNotSent(NotSentProof proof) =>
-        new(proof.Locked.Scope!, WholeDispatchBasis.HolderNotSent, proof.NotSentRecordHash, fence: null);
+        new(proof.Locked.Scope!, WholeDispatchBasis.HolderNotSent, proof.NotSentRecordHash, fence: null, notSent: proof);
 
     /// <exception cref="ArgumentException"><paramref name="fence"/> does not cover <paramref name="locked"/>.</exception>
     internal static WholeDispatchCertification FromDrainedHistory(DispatchFenceProof fence, DispatchState locked, string historyHash)
@@ -243,7 +251,7 @@ public sealed class WholeDispatchCertification
             throw new ArgumentException("Drained history needs a fence that covers the dispatch.", nameof(fence));
         }
 
-        return new(locked.Scope!, WholeDispatchBasis.DrainedHistory, historyHash, fence);
+        return new(locked.Scope!, WholeDispatchBasis.DrainedHistory, historyHash, fence, notSent: null);
     }
 }
 
@@ -525,7 +533,8 @@ public sealed class DispatchState
     /// <summary>
     /// Proposes the only Dispatched → Completed transition, for the original live holder's conclusively finished send
     /// with a definite outcome: certified Applied, SucceededNoChange with a backend-reported attribution, or
-    /// DefinitelyNotApplied from the holder's own <see cref="NotSentProof"/>. A rejection status is indeterminate on
+    /// DefinitelyNotApplied from the holder's own <see cref="NotSentProof"/> built on this exact locked read, with the
+    /// same consumed capability and Finished record as the completion proof. A rejection status is indeterminate on
     /// every profile, and drained-history DefinitelyNotApplied belongs to a fenced <see cref="Resolve"/>. The unit
     /// verifies the holder nonce against the sealed commitment on this exact locked read before constructing the proof.
     /// Indeterminate results have no outcome evidence; the operation stays Dispatched until Unknown is due. Recovery
@@ -535,11 +544,18 @@ public sealed class DispatchState
     public DispatchState Complete(CompletionProof proof)
     {
         ArgumentNullException.ThrowIfNull(proof);
-        if (Transition != EvidenceTransitions.Dispatched || proof.Locked != this
+        bool definite = proof.Outcome switch
+        {
+            { Fact: DispatchFact.Applied or DispatchFact.SucceededNoChange } => true,
+            { Fact: DispatchFact.DefinitelyNotApplied, Certification.NotSent: { } notSent } =>
+                ReferenceEquals(notSent.Locked, this)
+                && ReferenceEquals(notSent.Consumed, proof.Consumed)
+                && ReferenceEquals(notSent.Finished, proof.Finished),
+            _ => false,
+        };
+        if (!definite || Transition != EvidenceTransitions.Dispatched || proof.Locked != this
             || proof.Finished.Scope != Scope || proof.Finished.Fact != DispatchFact.Finished
-            || proof.Outcome.Scope != Scope
-            || proof.Outcome is not ({ Fact: DispatchFact.Applied or DispatchFact.SucceededNoChange }
-                or { Fact: DispatchFact.DefinitelyNotApplied, Certification.Basis: WholeDispatchBasis.HolderNotSent }))
+            || proof.Outcome.Scope != Scope)
         {
             throw new InvalidOperationException("Completion requires the live holder's finished definite outcome.");
         }

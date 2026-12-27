@@ -344,6 +344,19 @@ public sealed class DispatchOutcomeClassifierTests
         DispatchOutcomeClassifier.Classify(Scope, DispatchInteraction.Transaction, 200, null, forOther).ShouldBeNull();
     }
 
+    [Theory]
+    [InlineData(nameof(DispatchInteraction.Update))]
+    [InlineData(nameof(DispatchInteraction.Transaction))]
+    public void Success_BesideASameScopeCertification_IsIndeterminate(string interaction)
+    {
+        DispatchInteraction parsed = Parse(interaction);
+        WholeDispatchCertification certification = SameScopeNotSent();
+
+        DispatchOutcomeClassifier.Classify(Scope, parsed, 200, certification: null, Corroborating(parsed))
+            .ShouldBe(DispatchFact.Applied);
+        DispatchOutcomeClassifier.Classify(Scope, parsed, 200, certification, Corroborating(parsed)).ShouldBeNull();
+    }
+
     [Fact]
     public void Classify_RefusesUndefinedInputs()
     {
@@ -387,6 +400,21 @@ public sealed class DispatchOutcomeClassifierTests
         DispatchInteraction.Transaction => DispatchCorroboration.Entries(Scope, Binding, Registry, Frozen, [OkCreate, OkUpdate, OkDelete]),
         _ => null,
     };
+
+    // The holder's NotSent certification for Scope, from a live dispatch of this exact scope.
+    private static WholeDispatchCertification SameScopeNotSent()
+    {
+        ShardAlias east = Reserved.ShardAlias;
+        string digest = new('c', 64);
+        var authority = new PermitBinding(
+            Scope, new DispatchEpoch(east, 4), ProcessIncarnation.New(), new BackendLineage(east, Guid.NewGuid(), 2), digest);
+        var claimed = new DispatchState(Binding);
+        var authorization = new ClaimAuthorization(claimed, authority, Binding.Fingerprint);
+        DispatchState dispatched = claimed.Authorize(authorization, DateTimeOffset.UnixEpoch.AddHours(1));
+        ConsumedCapability holder = authorization.Permit.Consume(digest);
+        var finished = new DispatchEvidence(Scope, DispatchFact.Finished, digest);
+        return new NotSentProof(dispatched, holder, finished, digest, NotSentReason.FenceClosed).Certification;
+    }
 
     private static DispatchCorroboration Created(string? location, ShardRegistry? registry = null) =>
         DispatchCorroboration.Created(Scope, Binding, Reserved, registry ?? Registry, location);

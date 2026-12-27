@@ -26,22 +26,21 @@ internal enum DispatchInteraction
 /// dispatch scope through <see cref="DispatchEvidence"/> and authenticates the durable records before any transition.
 /// </para>
 /// <para>
-/// The create rules below, an Applied <c>201</c> and a certified create rejection alike, hold only under a backend
-/// profile that provides a sound create-only write. The pinned Ignixa backend does not, so no create is certified at
-/// most once on it, and live create and V6 import dispatch stay unavailable there.
+/// The create rules below hold only under a backend profile that provides a sound create-only write. The pinned
+/// Ignixa backend does not, so no create is certified at most once on it, and live create and V6 import dispatch stay
+/// unavailable there.
 /// </para>
 /// <para>
-/// Without a certification only these are Applied: create <c>201</c> whose <c>Location</c> is exactly the reserved
-/// resource's full URL on its shard, <c>{fullUrl}</c> or <c>{fullUrl}/_history/{vid}</c>
-/// (<see cref="DispatchCorroboration.Created"/>); update or delete <c>200</c> or <c>204</c>; transaction <c>200</c>
-/// whose response entries match the frozen entries one to one, in order, each with its own success: create
-/// <c>201</c> at its reserved full URL, update <c>200</c>, delete <c>200</c> or <c>204</c>
-/// (<see cref="DispatchCorroboration.Entries"/>). Both corroborations are bound to the dispatch's
-/// <see cref="AdmissionBinding"/> identities and to the exact <see cref="DispatchScope"/> they were built for; a
-/// corroboration or certification for any other scope makes the response indeterminate, even beside valid same-scope
-/// evidence and before any status rule applies. Every other status, interaction or missing corroboration is
-/// indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>, transaction <c>206</c>/<c>207</c>,
-/// <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>.
+/// Only these are Applied: create <c>201</c> whose <c>Location</c> is exactly the reserved resource's full URL on its
+/// shard, <c>{fullUrl}</c> or <c>{fullUrl}/_history/{vid}</c> (<see cref="DispatchCorroboration.Created"/>); update or
+/// delete <c>200</c> or <c>204</c>; transaction <c>200</c> whose response entries match the frozen entries one to one,
+/// in order, each with its own success: create <c>201</c> at its reserved full URL, update <c>200</c>, delete
+/// <c>200</c> or <c>204</c> (<see cref="DispatchCorroboration.Entries"/>). Both corroborations are bound to the
+/// dispatch's <see cref="AdmissionBinding"/> identities and to the exact <see cref="DispatchScope"/> they were built
+/// for; a corroboration for any other scope, or any certification at all, makes the response indeterminate, even beside
+/// valid same-scope evidence and before any status rule applies. Every other status, interaction or missing
+/// corroboration is indeterminate, including create <c>200</c>/<c>204</c>, update <c>201</c>, transaction
+/// <c>206</c>/<c>207</c>, <c>202</c> anywhere, and every <c>1xx</c> and <c>3xx</c>.
 /// </para>
 /// <para>
 /// The <c>Location</c> check compares scheme and authority (including any port the canonical full URL carries)
@@ -63,8 +62,8 @@ internal static class DispatchOutcomeClassifier
 {
     /// <summary>Classifies one response; <paramref name="status"/> is null when no response arrived.</summary>
     /// <param name="scope">
-    /// The exact dispatch being classified. If a supplied certification or corroboration was built for any other scope,
-    /// the response is indeterminate, whatever the status and any other evidence supplied.
+    /// The exact dispatch being classified. If a supplied corroboration was built for any other scope, or any
+    /// certification is supplied, the response is indeterminate, whatever the status and any other evidence supplied.
     /// </param>
     /// <param name="interaction">The interaction that was dispatched.</param>
     /// <param name="status">The HTTP status, or null when no response arrived.</param>

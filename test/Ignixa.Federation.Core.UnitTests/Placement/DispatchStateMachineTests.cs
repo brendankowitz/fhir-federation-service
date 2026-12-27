@@ -118,11 +118,12 @@ public sealed class DispatchStateMachineTests
         var run = new Run();
         DispatchFact fact = Enum.Parse<DispatchFact>(outcome);
         DispatchFenceProof fence = Fence();
+        DispatchEvidence finished = Evidence(DispatchFact.Finished);
         DispatchEvidence OutcomeFor(DispatchState locked) => fact switch
         {
             DispatchFact.DefinitelyNotApplied when method == nameof(DispatchState.Resolve) =>
                 new(Scope, fact, Fingerprint, WholeDispatchCertification.FromDrainedHistory(fence, locked, Fingerprint)),
-            DispatchFact.DefinitelyNotApplied => NotSent(locked, run.Holder).Outcome,
+            DispatchFact.DefinitelyNotApplied => NotSent(locked, run.Holder, finished).Outcome,
             DispatchFact.SucceededNoChange => new(Scope, fact, Fingerprint, null, NoOpAttribution.BackendReported, Fingerprint),
             _ => Evidence(fact),
         };
@@ -130,10 +131,10 @@ public sealed class DispatchStateMachineTests
         Func<DispatchState> attempt = method switch
         {
             nameof(DispatchState.Complete) => () => run.Dispatched.Complete(
-                new CompletionProof(run.Dispatched, run.Holder, Evidence(DispatchFact.Finished), OutcomeFor(run.Dispatched))),
+                new CompletionProof(run.Dispatched, run.Holder, finished, OutcomeFor(run.Dispatched))),
             nameof(DispatchState.Resolve) => () => run.Unknown.Resolve(fence, OutcomeFor(run.Unknown)),
             nameof(DispatchState.ResolveLateApplied) => () => run.Unknown.ResolveLateApplied(
-                new LateAppliedProof(run.Unknown, run.Holder, Evidence(DispatchFact.Finished), OutcomeFor(run.Unknown))),
+                new LateAppliedProof(run.Unknown, run.Holder, finished, OutcomeFor(run.Unknown))),
             _ => throw new ArgumentOutOfRangeException(nameof(method)),
         };
 
@@ -169,7 +170,11 @@ public sealed class DispatchStateMachineTests
 
     // The live holder's NotSent on this locked read; its constructor refuses a read that is not Dispatched or Unknown.
     private static NotSentProof NotSent(DispatchState locked, ConsumedCapability holder) =>
-        new(locked, holder, Evidence(DispatchFact.Finished), Fingerprint, NotSentReason.FenceClosed);
+        NotSent(locked, holder, Evidence(DispatchFact.Finished));
+
+    // Complete accepts the NotSent only beside the same Finished record the proof was built with.
+    private static NotSentProof NotSent(DispatchState locked, ConsumedCapability holder, DispatchEvidence finished) =>
+        new(locked, holder, finished, Fingerprint, NotSentReason.FenceClosed);
 
     /// <summary>One operation driven through every state by its live holder, with each step's valid proof.</summary>
     private sealed class Run

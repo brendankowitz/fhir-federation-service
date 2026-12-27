@@ -153,6 +153,44 @@ public sealed class DispatchStateTests
     }
 
     [Fact]
+    public void WholeDispatchBasis_IsExactlyHolderNotSentAndDrainedHistory()
+    {
+        Enum.GetValues<WholeDispatchBasis>().ShouldBe([WholeDispatchBasis.HolderNotSent, WholeDispatchBasis.DrainedHistory]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void DefinitelyNotApplied_RefusesAnotherScopesCertification(int changed)
+    {
+        WholeDispatchCertification foreign = NotSent(OtherScope(changed)).Certification!;
+
+        Should.Throw<ArgumentException>(() =>
+            new DispatchEvidence(Scope, DispatchFact.DefinitelyNotApplied, Fingerprint, foreign));
+    }
+
+    [Theory]
+    [InlineData((int)DispatchFact.Applied)]
+    [InlineData((int)DispatchFact.Finished)]
+    [InlineData((int)DispatchFact.SucceededNoChange)]
+    public void OnlyDefinitelyNotApplied_CarriesACertification(int value)
+    {
+        var fact = (DispatchFact)value;
+        (DispatchState unknown, ConsumedCapability holder) = LateDispatch();
+        WholeDispatchCertification notSent = NotSent(unknown, holder).Certification;
+        WholeDispatchCertification drained = Drained(Fence(), unknown).Certification!;
+        bool noChange = fact == DispatchFact.SucceededNoChange;
+        NoOpAttribution? attribution = noChange ? NoOpAttribution.BackendReported : null;
+        string? noOpHash = noChange ? NoOpHash : null;
+
+        Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, fact, Fingerprint, notSent, attribution, noOpHash));
+        Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, fact, Fingerprint, drained, attribution, noOpHash));
+        Should.NotThrow(() => new DispatchEvidence(Scope, fact, Fingerprint, null, attribution, noOpHash));
+    }
+
+    [Fact]
     public void SucceededNoChange_NeedsABackendReportedAttributionWithItsHash_AndNoOtherFactCarriesOne()
     {
         Should.Throw<ArgumentException>(() => new DispatchEvidence(Scope, DispatchFact.SucceededNoChange, Fingerprint));
@@ -375,8 +413,9 @@ public sealed class DispatchStateTests
     public void Complete_LiveHoldersFinishedDefiniteOutcomeEndsTheOperationAndLiftsTheBarrier(bool applied)
     {
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
-        DispatchEvidence outcome = applied ? Applied(Scope) : NotSent(dispatched, holder).Outcome;
-        DispatchState completed = dispatched.Complete(new CompletionProof(dispatched, holder, Finished(Scope), outcome));
+        NotSentProof notSent = NotSent(dispatched, holder);
+        DispatchEvidence outcome = applied ? Applied(Scope) : notSent.Outcome;
+        DispatchState completed = dispatched.Complete(new CompletionProof(dispatched, holder, notSent.Finished, outcome));
         completed.Transition.ShouldBe(EvidenceTransitions.Completed);
         completed.Blocks([X]).ShouldBeFalse();
         completed.Binding.ShouldBeSameAs(dispatched.Binding);
@@ -414,7 +453,7 @@ public sealed class DispatchStateTests
         dispatched.Blocks([X]).ShouldBeTrue();
         dispatched.RecordUnknown(After, Skew).Blocks([X]).ShouldBeTrue();
 
-        dispatched.Complete(new CompletionProof(dispatched, holder, Finished(Scope), notSent.Outcome))
+        dispatched.Complete(new CompletionProof(dispatched, holder, notSent.Finished, notSent.Outcome))
             .Blocks([X]).ShouldBeFalse();
     }
 
@@ -456,14 +495,15 @@ public sealed class DispatchStateTests
     public void Complete_LosesToARecordedUnknown_AfterWhichOnlyLateAppliedSettles()
     {
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
-        DispatchEvidence notSent = NotSent(dispatched, holder).Outcome;
-        var proof = new CompletionProof(dispatched, holder, Finished(Scope), notSent);
+        NotSentProof notSentProof = NotSent(dispatched, holder);
+        DispatchEvidence notSent = notSentProof.Outcome;
+        var proof = new CompletionProof(dispatched, holder, notSentProof.Finished, notSent);
         DispatchState unknown = dispatched.RecordUnknown(After, Skew);
         Should.Throw<InvalidOperationException>(() => unknown.Complete(proof));
         Should.Throw<InvalidOperationException>(() =>
-            new CompletionProof(unknown, holder, Finished(Scope), notSent));
+            new CompletionProof(unknown, holder, notSentProof.Finished, notSent));
         Should.Throw<InvalidOperationException>(() => unknown.ResolveLateApplied(
-            new LateAppliedProof(unknown, holder, Finished(Scope), notSent)));
+            new LateAppliedProof(unknown, holder, notSentProof.Finished, notSent)));
         unknown.Blocks([X]).ShouldBeTrue();
         unknown.ResolveLateApplied(new LateAppliedProof(unknown, holder, Finished(Scope), Applied(Scope)))
             .Transition.ShouldBe(EvidenceTransitions.Resolved);
@@ -600,7 +640,8 @@ public sealed class DispatchStateTests
     {
         (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
         DispatchState restored = Restore(dispatched);
-        restored.Complete(new CompletionProof(restored, holder, Finished(Scope), NotSent(restored, holder).Outcome))
+        NotSentProof notSent = NotSent(restored, holder);
+        restored.Complete(new CompletionProof(restored, holder, notSent.Finished, notSent.Outcome))
             .Transition.ShouldBe(EvidenceTransitions.Completed);
         DispatchState unknown = Restore(dispatched.RecordUnknown(After, Skew));
         unknown.ResolveLateApplied(new LateAppliedProof(unknown, holder, Finished(Scope), Applied(Scope)))
