@@ -144,7 +144,7 @@ Illustration, in seconds: a chain first issued at +2 under a 120 s lifetime ends
 
 ## Configure stock Redis paging
 
-Omit `Federation:Continuations:Redis` for inline-only paging: no store or Redis readiness check is registered. To opt in on a configured search host, merge the following settings into its configuration and have your secret manager inject `FEDERATION_PAGING_REDIS_PASSWORD` into the gateway process environment:
+Omit `Federation:Continuations:Redis` for inline-only paging: no store or Redis readiness check is registered. With it, a Redis outage makes `continuation-redis` Degraded: the replica stays ready, reads and inline links keep working, creating or following a cached link answers 503 `transient`, and `FederationContinuationStoreDown` pages. There is no setting to make the outage take the replica out of rotation. To opt in on a configured search host, merge the following settings into its configuration and have your secret manager inject `FEDERATION_PAGING_REDIS_PASSWORD` into the gateway process environment:
 
 ```json
 {
@@ -160,7 +160,7 @@ Omit `Federation:Continuations:Redis` for inline-only paging: no store or Redis 
 }
 ```
 
-These are the only accepted keys in the section. Set `Host` to one DNS name or IP address, not a connection string. `Port` is optional (default **6380**). `PasswordEnvironmentVariable` names a variable containing the nonblank password for Redis's `default` user; there is no username setting. The gateway reads the password at startup. To rotate it, have Redis accept both passwords if supported, update the injected secret, then restart replicas one at a time. Verify each replica is ready before admitting traffic to it; retire the old password on Redis only after all replicas are ready with the new one. If the passwords cannot overlap, schedule maintenance to change both sides together. Do not print the environment to verify rotation. [Startup binding][stock-redis].
+These are the only accepted keys in the section. Set `Host` to one DNS name or IP address, not a connection string. `Port` is optional (default **6380**). `PasswordEnvironmentVariable` names a variable containing the nonblank password for Redis's `default` user; there is no username setting. The gateway reads the password at startup. To rotate it, have Redis accept both passwords if supported, update the injected secret, then restart replicas one at a time. Verify that each replica's `continuation-redis` check is Healthy before admitting traffic to it; readiness alone isn't enough, because a store the replica can't authenticate to only makes it Degraded, which is still ready. Retire the old password on Redis only after every replica's check is Healthy with the new one. If the passwords cannot overlap, schedule maintenance to change both sides together. Do not print the environment to verify rotation. [Startup binding][stock-redis].
 
 With stock Redis enabled, set `Federation:Tokens:MaxInlineTokenBytes` no higher than the cached plaintext ceiling of **262,144 bytes (256 KiB)**. The gateway rejects a larger inline budget at startup, before connecting to Redis. This ceiling does not apply to inline-only paging.
 
@@ -180,9 +180,9 @@ The `default` user must be allowed to run the adapter's scripts, including their
 2. Pin a first-page GET to A. Use an admitted multi-shard search with more matches than fit on one page and enough replay streams to exceed the inline budget. In the client, parse the Bundle's `next` URL **in memory** and assert that its `ct` value starts with `r1.`. Record only pass/fail. A successful page with an inline link does not exercise Redis: increase the synthetic fan-out and repeat. Obtain a second confirmed reference from a form `POST …/_search` on A.
 3. Stop A. Route each unchanged next URL to B through the test ingress, using an authenticated **GET** with the same caller in both cases. Assert a 200 Bundle with the expected next synthetic matches, not a repeat of page one. Record replica labels, status and assertion results only; never record a link, token, payload or secret.
 
-A coordinator ran this demonstration outside the repository with two gateways and 50 synthetic owners. Both GET and form POST references replayed after the issuing gateway exited. A separate outage/recovery observation saw readiness change with Redis availability. These observations do not establish deployability, high availability, durability or failover support.
+A coordinator ran this demonstration outside the repository with two gateways and 50 synthetic owners. Both GET and form POST references replayed after the issuing gateway exited. A separate outage/recovery observation saw readiness change with Redis availability; since [#132](https://github.com/brendankowitz/fhir-federation-service/issues/132) an outage makes the check Degraded and the replica stays ready. These observations do not establish deployability, high availability, durability or failover support.
 
-The [committed interoperability fixture][redis-interop] is a separate, opt-in single-gateway test. It uses a loopback Redis process and trusts its self-signed server certificate directly. It exercises authentication failures and readiness loss and recovery, not cross-gateway replay or issuer-specific revocation behavior.
+The [committed interoperability fixture][redis-interop] is a separate, opt-in single-gateway test. It uses a loopback Redis process and trusts its self-signed server certificate directly. It exercises authentication failures and the check's degradation and recovery, not cross-gateway replay or issuer-specific revocation behavior.
 
 ## Triage a failed next GET
 

@@ -91,7 +91,9 @@ public sealed class RedisLossDrill
 
             rig.Faults.Restore();
             long restored = Stopwatch.GetTimestamp();
-            await UntilAsync(async () => await ReadyAsync(first) == HttpStatusCode.OK && await ReadyAsync(second) == HttpStatusCode.OK, "both replicas are ready");
+            await UntilAsync(
+                async () => await CheckAsync(first, StoreCheck) == HealthStatus.Healthy && await CheckAsync(second, StoreCheck) == HealthStatus.Healthy,
+                "both replicas' store checks are healthy");
             SearchResult restarted = await first.GetAsync("/Patient?" + CachedQuery, rig.Caller);
             rto = Stopwatch.GetElapsedTime(restored);
             restarted.StatusCode.ShouldBe(HttpStatusCode.OK, restarted.Body);
@@ -106,7 +108,7 @@ public sealed class RedisLossDrill
             }
 
             (await Rig.DrainAsync([second, first], CachedQuery, rig.Caller)).ShouldBe(expected);
-            await PublishedAsync(recorder, healthy: true);
+            await PublishedAsync(recorder, HealthStatus.Healthy);
         }
 
         log.Note("RPO: the store is a cache. Outstanding cached links are lost (410 Gone); the caller restarts the search.");
@@ -171,28 +173,28 @@ public sealed class RedisLossDrill
         log.Note($"{failures} injected store failures across 6 fault shapes; each was one 503 transient, then a retry of the same link served the page.");
     }
 
-    // The store refuses every operation: both replicas go not ready, the alert's series reads 0, cached links are 503
-    // transient, and inline links never notice.
+    // The store refuses every operation: the store's check is Degraded and both replicas stay ready (#132), the alert's
+    // series reads 1, cached links are 503 transient, and inline searches and their links keep working.
     private static async Task StoreDownAsync(
         DrillLog log, Rig rig, FederationMetricsTests.Recorder recorder, SearchHost[] replicas, string outstanding)
     {
-        using (log.Phase(DrillPhase.Detect, "every store operation fails; readiness and the continuation-redis series report it"))
+        using (log.Phase(DrillPhase.Detect, "every store operation fails; the continuation-redis check and series report Degraded, and readiness stays 200"))
         {
-            await PublishedAsync(recorder, healthy: true);
+            await PublishedAsync(recorder, HealthStatus.Healthy);
             rig.Faults.Down();
             long down = Stopwatch.GetTimestamp();
             foreach (SearchHost replica in replicas)
             {
-                (await CheckAsync(replica, StoreCheck)).ShouldBe(HealthStatus.Unhealthy);
-                (await ReadyAsync(replica)).ShouldBe(HttpStatusCode.ServiceUnavailable);
+                (await CheckAsync(replica, StoreCheck)).ShouldBe(HealthStatus.Degraded);
+                (await ReadyAsync(replica)).ShouldBe(HttpStatusCode.OK);
             }
 
-            log.Measure("detect_readiness_503_on_both_replicas", Stopwatch.GetElapsedTime(down));
-            await PublishedAsync(recorder, healthy: false);
-            log.Measure("detect_series_continuation_redis_0", Stopwatch.GetElapsedTime(down));
+            log.Measure("detect_check_degraded_on_both_replicas", Stopwatch.GetElapsedTime(down));
+            await PublishedAsync(recorder, HealthStatus.Degraded);
+            log.Measure("detect_series_continuation_redis_1", Stopwatch.GetElapsedTime(down));
         }
 
-        using (log.Phase(DrillPhase.Impact, "cached links and searches that need the store are 503 transient; inline searches are unaffected"))
+        using (log.Phase(DrillPhase.Impact, "cached links and searches that need the store are 503 transient; the replicas stay in rotation and inline searches are unaffected"))
         {
             foreach (SearchHost replica in replicas)
             {
@@ -216,11 +218,12 @@ public sealed class RedisLossDrill
     private static async Task VerifyRecoveredAsync(
         DrillLog log, Rig rig, FederationMetricsTests.Recorder recorder, SearchHost[] replicas, IReadOnlyList<string> expected, string outstanding)
     {
-        using (log.Phase(DrillPhase.Verify, "both replicas ready, the series reads healthy, the outstanding chain drains completely"))
+        using (log.Phase(DrillPhase.Verify, "the check is healthy again without a restart, the series reads healthy, the outstanding chain drains completely"))
         {
             foreach (SearchHost replica in replicas)
             {
-                await UntilAsync(async () => await ReadyAsync(replica) == HttpStatusCode.OK, "the replica is ready");
+                await UntilAsync(async () => await CheckAsync(replica, StoreCheck) == HealthStatus.Healthy, "the store check is healthy");
+                (await ReadyAsync(replica)).ShouldBe(HttpStatusCode.OK);
             }
 
             var drained = new List<string>();
@@ -236,22 +239,26 @@ public sealed class RedisLossDrill
             // The outstanding link was the first page's next, so the drain is exactly the fault-free drain after its first
             // page, in order: nothing lost, repeated or reordered by the outage.
             drained.ShouldBe(expected.Skip(3));
-            await PublishedAsync(recorder, healthy: true);
+            await PublishedAsync(recorder, HealthStatus.Healthy);
         }
 
         log.Note("RPO: none lost while the store kept its entries; outstanding links redeemed after the restore.");
     }
 
-    // The readiness publisher's continuation-redis series, which FederationContinuationStoreDown reads: 2 healthy, 0 unhealthy.
-    private static Task<TimeSpan> PublishedAsync(FederationMetricsTests.Recorder recorder, bool healthy) =>
-        UntilAsync(
+    // The readiness publisher's continuation-redis series, which FederationContinuationStoreDown reads (anything below 2):
+    // 2 healthy, 1 degraded.
+    private static Task<TimeSpan> PublishedAsync(FederationMetricsTests.Recorder recorder, HealthStatus status)
+    {
+        int expected = status == HealthStatus.Healthy ? 2 : status == HealthStatus.Degraded ? 1 : 0;
+        return UntilAsync(
             () =>
             {
                 recorder.Observe();
                 return Task.FromResult(recorder.Count(FederationMetrics.HealthCheckStatusName, ("check", StoreCheck)) > 0
-                    && recorder.Last(FederationMetrics.HealthCheckStatusName, ("check", StoreCheck)) == (healthy ? 2 : 0));
+                    && recorder.Last(FederationMetrics.HealthCheckStatusName, ("check", StoreCheck)) == expected);
             },
-            $"the published {StoreCheck} series reads {(healthy ? "healthy (2)" : "unhealthy (0)")}");
+            $"the published {StoreCheck} series reads {status} ({expected})");
+    }
 
     // Drains the first caller's chain from a fresh search, failing the named step of every redemption once; each 503 is
     // retried with the same link on the other replica. The second caller's chain advances between the first caller's
@@ -369,7 +376,7 @@ public sealed class RedisLossDrill
                 {
                     services.AddSingleton<IShardClientFactory>(_shards);
                     services.AddSingleton<IContinuationCache>(Store);
-                    services.AddHealthChecks().AddCheck<StockRedisReadiness>(StoreCheck, tags: ["ready"]);
+                    services.AddHealthChecks().AddCheck<StockRedisReadiness>(StoreCheck, failureStatus: HealthStatus.Degraded, tags: ["ready"]);
                     services.Configure<HealthCheckPublisherOptions>(options =>
                     {
                         options.Delay = TimeSpan.Zero;

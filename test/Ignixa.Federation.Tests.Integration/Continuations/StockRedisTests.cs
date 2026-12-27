@@ -5,6 +5,7 @@ using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Tests.Integration.Search;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 using StackExchange.Redis;
@@ -70,7 +71,7 @@ public sealed class StockRedisTests
     }
 
     [Fact]
-    public async Task ConfiguredUnresponsiveEndpoint_IsUnavailableNotMissing_AndOnlyFailsReady()
+    public async Task ConfiguredUnresponsiveEndpoint_IsUnavailableNotMissing_AndOnlyDegradesReadiness()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -87,7 +88,13 @@ public sealed class StockRedisTests
                 s.Settings[Section + "PasswordEnvironmentVariable"] = variable;
             });
             CancellationToken token = TestContext.Current.CancellationToken;
-            await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, credential);
+            await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, credential);
+
+            // The replica stays in service: a search whose link fits inline needs no store, and pages.
+            SearchResult first = await host.GetAsync("/Patient?name=Orchid&_count=1");
+            first.StatusCode.ShouldBe(HttpStatusCode.OK, first.Body);
+            (await host.FollowAsync(first.Link("next").ShouldNotBeNull())).StatusCode.ShouldBe(HttpStatusCode.OK);
+
             IContinuationCache cache = host.Services.GetRequiredService<IContinuationCache>();
             cache.ShouldBeOfType<RedisContinuationCache>();
             await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("private-key", token), credential);
@@ -106,6 +113,32 @@ public sealed class StockRedisTests
         }
     }
 
+    // #132 through the production registration, not a test copy: a probe that throws something the check doesn't map
+    // itself (as a timeout's cancellation does) is Degraded by the registration's failureStatus, and the replica stays
+    // ready. The store itself is built at startup, so a store that can't be built fails startup, not this check.
+    [Fact]
+    public async Task AProbeThatThrows_OnlyDegradesReadiness()
+    {
+        string variable = "CYPRESS_" + Guid.NewGuid().ToString("N");
+        string credential = Guid.NewGuid().ToString("N");
+        Environment.SetEnvironmentVariable(variable, credential);
+        try
+        {
+            using SearchHost host = SearchHost.Start(s =>
+            {
+                s.WaitForReadiness = false;
+                s.Settings[Section + "Host"] = "127.0.0.1";
+                s.Settings[Section + "PasswordEnvironmentVariable"] = variable;
+                s.ConfigureServices = services => services.AddSingleton<IContinuationCache>(new ThrowingCache());
+            });
+            await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, credential);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+        }
+    }
+
     [Fact]
     public async Task Tunnel_OnlyDialsTheConfiguredEndpoint()
     {
@@ -115,5 +148,31 @@ public sealed class StockRedisTests
         (await tunnel.GetSocketConnectEndpointAsync(allowed, token)).ShouldBe(allowed);
         (await tunnel.GetSocketConnectEndpointAsync(new IPEndPoint(IPAddress.Loopback, 6381), token)).ShouldBeNull();
         (await tunnel.GetSocketConnectEndpointAsync(new DnsEndPoint("localhost", allowed.Port), token)).ShouldBeNull();
+    }
+
+    // Every operation fails with an exception the readiness check does not catch itself.
+    private sealed class ThrowingCache : IContinuationCache
+    {
+        public int MaxValueBytes => 1 << 20;
+
+        public byte[]? Get(string key) => throw new InvalidOperationException();
+
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) => throw new InvalidOperationException();
+
+        public void Refresh(string key) => throw new InvalidOperationException();
+
+        public Task RefreshAsync(string key, CancellationToken token = default) => throw new InvalidOperationException();
+
+        public void Remove(string key) => throw new InvalidOperationException();
+
+        public Task RemoveAsync(string key, CancellationToken token = default) => throw new InvalidOperationException();
+
+        public void Set(string key, byte[] value, DistributedCacheEntryOptions options) => throw new InvalidOperationException();
+
+        public Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, CancellationToken token = default) =>
+            throw new InvalidOperationException();
+
+        public Task<bool> TryShortenExpiryAsync(string key, TimeSpan maximumRemainingLifetime, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException();
     }
 }

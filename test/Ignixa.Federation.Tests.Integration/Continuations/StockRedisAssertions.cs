@@ -23,7 +23,23 @@ internal static class StockRedisAssertions
         (error is ContinuationCacheUnavailableException).ShouldBeTrue();
     }
 
-    internal static async Task OnlyRedisFailsReadyAsync(SearchHost host, string credential)
+    // Aggregate readiness no longer proves the store is usable (a store outage is only Degraded, #132), so a test that
+    // needs the store waits, within a bound, for the store's own check to be Healthy, and for the replica to be ready.
+    internal static async Task StoreHealthyAsync(SearchHost host)
+    {
+        await host.WaitForReadinessAsync();
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        var health = host.Services.GetRequiredService<HealthCheckService>();
+        while ((await health.CheckHealthAsync(r => r.Name == "continuation-redis", guard.Token)).Status != HealthStatus.Healthy)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(50), guard.Token);
+        }
+    }
+
+    // A store outage leaves the replica ready (#132): continuation-redis is Degraded, everything else Healthy, and
+    // /health/ready answers 200, so reads and inline paging keep being served while cached links get 503.
+    internal static async Task OnlyRedisIsDegradedAsync(SearchHost host, string credential)
     {
         using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         guard.CancelAfter(TimeSpan.FromSeconds(15));
@@ -42,7 +58,7 @@ internal static class StockRedisAssertions
         }
 
         HealthReport report = await health.CheckHealthAsync(r => r.Tags.Contains("ready"), guard.Token);
-        report.Entries["continuation-redis"].Status.ShouldBe(HealthStatus.Unhealthy);
+        report.Entries["continuation-redis"].Status.ShouldBe(HealthStatus.Degraded);
         foreach (var (name, entry) in report.Entries)
         {
             Redacted(entry.Exception?.ToString() ?? string.Empty, credential);
@@ -56,6 +72,6 @@ internal static class StockRedisAssertions
         live.StatusCode.ShouldBe(HttpStatusCode.OK);
         using HttpResponseMessage ready = await host.Client.GetAsync(new Uri("/health/ready", UriKind.Relative), guard.Token);
         Redacted(await ready.Content.ReadAsStringAsync(guard.Token), credential);
-        ready.StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
+        ready.StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 }

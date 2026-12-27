@@ -107,10 +107,11 @@ groups:
         annotations:
           summary: "Replica {{ $labels.instance }} is not ready: check {{ $labels.check }} is unhealthy."
 
-      # Degraded keeps a replica ready (for example, the write path is unavailable while reads still work).
+      # Degraded keeps a replica ready (for example, the write path is unavailable while reads still work). The store's own
+      # check pages as FederationContinuationStoreDown instead, so it raises no duplicate ticket here.
       - alert: FederationReplicaDegraded
         expr: |
-          min by (job, instance, check) (federation_health_check_status) == 1
+          min by (job, instance, check) (federation_health_check_status{check!="continuation-redis"}) == 1
         for: 15m
         labels:
           severity: ticket
@@ -138,9 +139,11 @@ groups:
         annotations:
           summary: "Replica {{ $labels.instance }} is refusing requests at capacity."
 
+      # A store outage is Degraded (the replica stays in service for reads and inline links; cached links are 503), and
+      # still pages: anything short of healthy counts.
       - alert: FederationContinuationStoreDown
         expr: |
-          min by (job, instance) (federation_health_check_status{check="continuation-redis"}) == 0
+          min by (job, instance) (federation_health_check_status{check="continuation-redis"}) < 2
         for: 5m
         labels:
           severity: page

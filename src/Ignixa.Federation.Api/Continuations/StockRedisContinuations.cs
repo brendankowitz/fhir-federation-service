@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Core.Configuration;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using StackExchange.Redis;
 
 namespace Ignixa.Federation.Api.Continuations;
@@ -62,7 +63,8 @@ internal static class StockRedisContinuations
         builder.Services.AddSingleton<IContinuationCache>(services => new RedisContinuationCache(
             StockRedisDatabase.Guard(services.GetRequiredKeyedService<ConnectionMultiplexer>(Section).GetDatabase(0)),
             ContinuationTokenService.DefaultMaxCachedPlaintextBytes + ContinuationProtector.ProtectionOverheadAllowance));
-        builder.Services.AddHealthChecks().AddCheck<StockRedisReadiness>("continuation-redis", tags: ["ready"],
+        // A probe that throws or times out is Degraded too: a store outage never takes the replica out of service.
+        builder.Services.AddHealthChecks().AddCheck<StockRedisReadiness>("continuation-redis", failureStatus: HealthStatus.Degraded, tags: ["ready"],
             timeout: TimeSpan.FromSeconds(5));
     }
 
