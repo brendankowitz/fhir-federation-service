@@ -21,7 +21,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// reject old generations before use. Assignment.Version remains a per-key expectation inside that activation.
 /// </para>
 /// <para>
-/// <b>Units.</b> Every mutation (<see cref="ClaimAsync"/>, <see cref="ReserveIdentityAsync"/> and
+/// <b>Units.</b> Every mutation (<see cref="ClaimAsync"/>, <see cref="ReserveCreateAsync"/> and
 /// <see cref="TransitionAsync"/>) requires a live <see cref="IPlacementUnitOfWork"/> and never runs in a transaction of
 /// its own: a <see langword="null"/> unit throws <see cref="ArgumentNullException"/> before any work. A mutation's
 /// result is provisional and private to its unit until <see cref="IPlacementUnitOfWork.CommitAsync"/> succeeds, and
@@ -34,7 +34,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// published before it. A conflict, whether a <see cref="PlacementConflictException"/> or a <c>409</c> or <c>410</c>
 /// reject reason resolved from an in-unit snapshot, was decided from committed rows only if the unit had made no
 /// earlier mutation call when it arose; otherwise it can come from the unit's own provisional state (a second reserve
-/// of an identity the unit already reserved reports <see cref="PlacementRejectReason.Occupied"/>). Once a unit rolls
+/// of a create pair the unit already reserved reports <see cref="PlacementRejectReason.Occupied"/>). Once a unit rolls
 /// back or fails, the caller publishes a <c>409</c> or <c>410</c> from it only if that conflict was decided from
 /// sealed committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
 /// <c>503</c>. A standalone read sees committed rows only but must still apply the pending-seal barrier; it never
@@ -298,15 +298,32 @@ public interface IPlacementCatalog
         IPlacementUnitOfWork unit,
         CancellationToken cancellationToken = default);
 
-    /// <summary>Inserts a <see cref="IdentityState.Reserved"/> row for an exact identity.</summary>
-    /// <param name="identity">The exact identity to reserve; its shard must own <paramref name="placementKey"/>.</param>
-    /// <param name="placementKey">The key the identity is placed by.</param>
-    /// <param name="reservationOwner">The ledger-derived owner; never a raw caller key.</param>
-    /// <param name="unit">The live unit the reservation joins; it is provisional until that unit commits.</param>
+    /// <summary>
+    /// Reserves a create's target and its sentinel as one pair: inserts a <see cref="IdentityState.Reserved"/> row for
+    /// each, or for neither.
+    /// </summary>
+    /// <param name="target">
+    /// The exact identity the create writes; its shard must own <paramref name="placementKey"/>, and it is never in the
+    /// <see cref="Identity.ReservedIdNamespace"/> root.
+    /// </param>
+    /// <param name="sentinel">
+    /// The create's sentinel, as frozen in its admission binding (<see cref="AdmissionBinding.Sentinels"/>). The
+    /// provider derives the sentinel's identity only as <see cref="SentinelId.For"/> of <paramref name="target"/>, so it
+    /// is always a canonical sentinel on the target's shard and type.
+    /// </param>
+    /// <param name="placementKey">The key the target is placed by.</param>
+    /// <param name="reservationOwner">The ledger-derived owner of both rows; never a raw caller key.</param>
+    /// <param name="unit">The live unit the pair joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the reservation.</param>
     /// <returns>
-    /// The reserved row, with the <see cref="Assignment.PlacementEpoch"/> of the key's assignment. It is provisional and
-    /// private to <paramref name="unit"/> until it commits.
+    /// The reserved pair, built with the <see cref="ReservedCreate"/> constructor, which refuses a pair that breaks the
+    /// pairing rule. <see cref="ReservedCreate.Target"/> is the row at <paramref name="target"/> with
+    /// <paramref name="placementKey"/>; <see cref="ReservedCreate.Sentinel"/> is the row at
+    /// <c>sentinel.For(target)</c>. Both are owned by <paramref name="reservationOwner"/> and carry the
+    /// <see cref="Assignment.PlacementEpoch"/> of the key's assignment. The sentinel row carries
+    /// <paramref name="placementKey"/> when it is a partition key; the key a sentinel row carries beside a
+    /// resource-keyed target is settled with the first provider (issue #113). The pair is provisional and private to
+    /// <paramref name="unit"/> until it commits.
     /// </returns>
     /// <remarks>
     /// <para>
@@ -315,7 +332,42 @@ public interface IPlacementCatalog
     /// reconciliation.
     /// </para>
     /// <para>
-    /// Before reporting any conflict, the provider validates a row already held at <paramref name="identity"/> against
+    /// <b>Both or neither.</b> The provider makes every check, for both identities, before its first insert, so a
+    /// refusal writes nothing. A failure after the first insert dooms <paramref name="unit"/>, which can then only roll
+    /// back, taking both rows with it. So a committed unit holds both rows or neither, whatever the caller does after
+    /// the call fails.
+    /// </para>
+    /// <para>
+    /// <b>The sentinel.</b> The sentinel row stays <see cref="IdentityState.Reserved"/> permanently and is never
+    /// committed: <see cref="TransitionAsync"/> refuses any transition of a sentinel, whatever proof is offered. A row
+    /// already held at <c>sentinel.For(target)</c> is inconsistent data (see the
+    /// <see cref="PlacementUnavailableException"/> entry), never a publishable conflict, except in the same-owner case
+    /// below.
+    /// </para>
+    /// <para>
+    /// <b>Same owner, already reserved.</b> A second reserve of the target alone is refused as
+    /// <see cref="PlacementRejectReason.Occupied"/>, even for the same owner, and the pair keeps that rule. When both rows
+    /// are already held and are exactly the pair this call would insert (both <see cref="IdentityState.Reserved"/> and
+    /// owned by <paramref name="reservationOwner"/>, at <paramref name="target"/> and <c>sentinel.For(target)</c>, with
+    /// the keys and placement epoch this call would write), the call inserts nothing and throws
+    /// <see cref="PlacementConflictException"/> with <see cref="PlacementRejectReason.Occupied"/>; it never returns the
+    /// held pair as a success. Any other partial or mismatched pair is inconsistent data (see the
+    /// <see cref="PlacementUnavailableException"/> entry) and is never repaired: no missing row is inserted.
+    /// </para>
+    /// <para>
+    /// <b>Unchanged refusals.</b> The sentinel is on the target's shard by construction, so the pair adds no shard case:
+    /// an unregistered shard is refused exactly as a reservation of the target alone is. A lock set K that does not cover
+    /// the sentinel's identity as well as everything the target's reservation needs is a mutation outside K: the unit
+    /// is doomed before any write and the call throws <see cref="PlacementLockWideningRequiredException"/>, as the Units
+    /// remarks require.
+    /// </para>
+    /// <para>
+    /// <b>Bulk.</b> One call reserves one create. A batch method may be added later for units that reserve many creates
+    /// (for example V6 import), applying this pairing rule to each create. A provider must not assume one call, or one
+    /// round trip, per create.
+    /// </para>
+    /// <para>
+    /// Before reporting any conflict, the provider validates a row already held at <paramref name="target"/> against
     /// its own stored key's assignment, under the same lock. An inconsistent existing row takes precedence over every
     /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
     /// <see cref="PlacementUnavailableException"/>. So, once trusted, is an existing row in
@@ -326,41 +378,53 @@ public interface IPlacementCatalog
     /// catalog nor the router answers 409 or 410 for a quarantined row.
     /// </para>
     /// <para>
-    /// Provider obligation: accept an <paramref name="identity"/> in the <see cref="Identity.ReservedIdNamespace"/> root only as
-    /// the canonical sentinel of a bound create target (<see cref="AdmissionBinding.Sentinels"/>), never a control marker,
-    /// an id in the root's unassigned part or a case variant. This call has no input to verify the pairing yet
-    /// (issue #113), so until it does a conforming provider refuses every reserved id.
+    /// Provider obligation: the only identity in the <see cref="Identity.ReservedIdNamespace"/> root this call inserts
+    /// is <c>sentinel.For(target)</c>, the canonical sentinel of the create target it reserves in the same call. A
+    /// control marker, an id in the root's unassigned part, a case variant or a sentinel on another shard or type
+    /// cannot be expressed as an input, and a <paramref name="target"/> in the root is refused.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="identity"/> is in the reserved root; until issue #113 supplies the pairing, a conforming provider
-    /// refuses it before any read or insert.
+    /// <paramref name="target"/> is in the reserved root; the provider refuses it before any read or insert.
     /// </exception>
     /// <exception cref="PlacementConflictException">
-    /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
+    /// Only once any row already held at <paramref name="target"/> agrees with its own stored key's assignment: the
     /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired,
     /// <see cref="PlacementRejectReason.Occupied"/> when it is reserved or committed), or <paramref name="placementKey"/>'s
     /// assignment names another shard (<see cref="PlacementRejectReason.ShardMismatch"/>). Never for a quarantined row
     /// (see the <see cref="PlacementUnavailableException"/> entry). The check sees the unit's own provisional rows, so the
     /// conflict is publishable only under the rule in the Units remarks.
+    /// <para>
+    /// For the pair, these conflicts apply only while no row is held at <c>sentinel.For(target)</c> and the target is not
+    /// held <see cref="IdentityState.Reserved"/> by <paramref name="reservationOwner"/>, or when both rows are already
+    /// the same owner's pair (see the remarks), which is <see cref="PlacementRejectReason.Occupied"/>. Every other held
+    /// sentinel row or half pair is the <see cref="PlacementUnavailableException"/> entry's.
+    /// </para>
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// The key has no assignment. Admission reserves only after resolving a <see cref="Target"/> from that assignment,
     /// so its absence here means the directory is inconsistent with the caller's read, not an expected conflict. The
     /// caller must abort the unit; it must not retry the reserve or treat the key as unassigned. Likewise, a row already
-    /// held at <paramref name="identity"/> that disagrees with its own stored key's assignment is inconsistent data,
+    /// held at <paramref name="target"/> that disagrees with its own stored key's assignment is inconsistent data,
     /// never an <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.ShardMismatch"/> conflict, whatever <paramref name="placementKey"/>'s assignment
     /// says. So is a row already held in the reserved root that is not a canonical sentinel in
-    /// <see cref="IdentityState.Reserved"/>. A trusted row already held at <paramref name="identity"/> in
+    /// <see cref="IdentityState.Reserved"/>. A trusted row already held at <paramref name="target"/> in
     /// <see cref="IdentityState.Quarantined"/> is reported here too, ahead of every reservation conflict including
     /// <see cref="PlacementRejectReason.ShardMismatch"/>: a payload-free 503, never
     /// <see cref="PlacementRejectReason.Occupied"/> or <see cref="PlacementRejectReason.Retired"/>, matching the router's
     /// <see cref="PlacementRejectReason.Quarantined"/>.
+    /// <para>
+    /// For the pair, these are inconsistent data too, payload-free and ahead of every conflict, and none is repaired: a
+    /// row held at <c>sentinel.For(target)</c>, in any state, unless both rows are the same owner's pair described in
+    /// the remarks; and a target held <see cref="IdentityState.Reserved"/> by <paramref name="reservationOwner"/> that is
+    /// not part of that pair because no row is held at <c>sentinel.For(target)</c>.
+    /// </para>
     /// </exception>
-    Task<IdentityRecord> ReserveIdentityAsync(
-        QualifiedIdentity identity,
+    Task<ReservedCreate> ReserveCreateAsync(
+        QualifiedIdentity target,
+        SentinelId sentinel,
         PlacementKey placementKey,
         ReservationOwner reservationOwner,
         IPlacementUnitOfWork unit,

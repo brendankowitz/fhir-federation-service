@@ -4,9 +4,9 @@ using Ignixa.Federation.Core.Identity;
 namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
-/// The gateway-generated sentinel paired with one create entry. The catalog reserves it with its target in one unit
-/// under identity-class K on the same shard, keeps it <see cref="IdentityState.Reserved"/> permanently, and never
-/// commits it.
+/// The gateway-generated sentinel paired with one create entry. The catalog reserves it with its target as one pair,
+/// through <see cref="IPlacementCatalog.ReserveCreateAsync"/>, in one unit under identity-class K on the same shard,
+/// keeps it <see cref="IdentityState.Reserved"/> permanently, and never commits it.
 /// </summary>
 /// <remarks>
 /// The catalog's reservation, not the value or its randomness, proves it was never allocated. A catalog-only

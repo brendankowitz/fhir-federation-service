@@ -111,6 +111,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   sentinel in the `Reserved` state, so a sentinel can never be committed or retired, and a lineage marker or any other
   reserved id is never a catalog identity. The catalog contract refuses every transition of a sentinel and reads a
   stored row that breaks the rule as unavailable (`503`), never as occupied or retired.
+- **A create reserves its target and its sentinel as one pair (vNext, dispatch still disabled;
+  [#113](https://github.com/brendankowitz/fhir-federation-service/issues/113)).** `IPlacementCatalog.ReserveCreateAsync`
+  replaces `ReserveIdentityAsync`: it takes the create target and a `SentinelId`, reserves both or neither, and returns
+  a `ReservedCreate` whose constructor refuses any pair that is not both `Reserved` under one owner and placement epoch
+  with the sentinel beside the target. A reserved-root target is refused, a held sentinel row is unavailable (`503`)
+  ahead of every conflict, and a same-owner re-reserve stays `Occupied`. Contract only: no provider implements it yet.
 - **Control stages M and E, dispatch epochs and process incarnations (vNext, dispatch still disabled).** Core
   contracts for the membership stage M and per-shard dispatch-epoch stages E, taken in the order F → M → E → K → C
   and never held while awaiting egress acknowledgement, drain, shard I/O or any other process; the only I/O under
