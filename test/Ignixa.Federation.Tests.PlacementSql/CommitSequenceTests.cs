@@ -137,9 +137,11 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         store.AfterAppend = boundary => boundary == Boundary.Manifest ? caller.CancelAsync() : Task.CompletedTask;
 
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
         {
-            (await ledger.TryClaimAsync(intent, unit, Ct)).ShouldBeTrue();
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
             await Should.ThrowAsync<PlacementUnavailableException>(
                 () => unit.CommitAsync([ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)], caller.Token));
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
@@ -321,6 +323,8 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [{Runtime}];
             GRANT SELECT ON OBJECT::[unit].[Seal] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[ledger].[EncryptionCounter] TO [{Runtime}];
+            GRANT UPDATE ([Reserved]) ON OBJECT::[ledger].[EncryptionCounter] TO [{Runtime}];
             """);
         string runtime = db.ConnectionStringFor(Runtime, Password);
         var store = new DurableEvidenceStore();
@@ -397,10 +401,12 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         Guid attempt = await CommitUnsealedAsync(db, units, store, fixture);
         LedgerIntent retry = IntentFor(fixture, fixture.Identities);
+        SqlMutationLedger ledger = Ledger(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(retry), Ct))
         {
-            (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => Ledger(db).TryClaimAsync(retry, unit, Ct)))
+            (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => ledger.TryClaimAsync(retry, unit, allotment, Ct)))
                 .PredecessorAttemptId.ShouldBe(attempt);
             Should.Throw<PlacementSettlementRequiredException>(() => ((ISqlUnitContext)unit).Connection);
             await Should.ThrowAsync<PlacementSettlementRequiredException>(() => unit.CommitAsync([], Ct));
@@ -862,10 +868,12 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var run = new ClaimRun();
         try
         {
+            // The request's encryptions are taken before its unit runs, with nothing held.
+            using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
             await units.RunAsync(ClaimLocks(intent), async (unit, token) =>
             {
                 run.Bodies++;
-                run.Won = await ledger.TryClaimAsync(intent, unit, token);
+                run.Won = await ledger.TryClaimAsync(intent, unit, allotment, token);
                 beforeCommit?.Invoke();
                 try
                 {
@@ -946,7 +954,8 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         new(connectionString ?? db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, store, evidenceTimeout);
 
     private static SqlMutationLedger Ledger(TestDatabase db, string? connectionString = null) =>
-        new(connectionString ?? db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Facts);
+        new(connectionString ?? db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys,
+            new ReplayFactSealing(Facts, new SqlEncryptionCounter(connectionString ?? db.ConnectionString)));
 
     private static SqlParameter Binary(string name, byte fill) => new(name, SqlDbType.Binary, 32) { Value = Enumerable.Repeat(fill, 32).ToArray() };
 
@@ -998,6 +1007,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
             new SqlParameter("@activation", Activation),
             new SqlParameter("@keyId", LedgerFixture.KeyId));
+        await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0);");
         return db;
     }
 

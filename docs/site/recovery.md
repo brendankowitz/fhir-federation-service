@@ -1,0 +1,199 @@
+---
+title: Recover from an outage
+description: Detect, ride out and recover from a lost continuation store, a caller signing-key rotation or discovery outage, a lost or restored continuation key ring, and a failing shard, with the times measured in the drills.
+sidebar_position: 16
+---
+
+# Recover from an outage
+
+Each scenario below has been drilled against the real host: the drills in [`test/Ignixa.Federation.Tests.Integration/Drills`][drills] run in the ordinary test suite. Each gives its detection signal, what callers see, the operator's steps, how to verify, and the times the drill measured.
+
+**About the times.** Every measured time comes from **in-process replicas, one machine, not a production RTO**. Replicas are in-process hosts, and the store, shards and identity provider are test fixtures. Where the gateway's own schedule dominates (refresh intervals, the breaker's break, the key-ring check), the drill ran that schedule on a simulated or shortened clock, and the table says so. Azure timings (a Redis restart, Azure Files restore, Entra key rollover, pod restarts) are **not measured**.
+
+For the alert rules themselves, see [observability](observability.md#alerts-and-runbook) and [`alerts.yaml`][alerts]. Prometheus does not run in the drills. Each drill asserts the metric or readiness series an alert reads, and the promtool fixtures in [`alerts.test.yaml`][alerts-tests] prove the rules fire on such series.
+
+## What to back up
+
+| Item | Back up? | Why |
+| --- | --- | --- |
+| The continuation key ring directory (`Federation:KeyRing:Path`), **with its marker** `ignixa-keyring.id` | **Yes** | The only gateway state. A link is redeemable only while a replica holds the key that protected it. Without the marker, a restored directory is never written to. |
+| The private keys of `Federation:KeyRing:Certificate` and every `PreviousCertificates` entry | **Yes** | The key files are encrypted to them. A ring restored without its certificate is a lost ring (drilled). |
+| Gateway configuration (`Federation` settings, shard rows, role grants, and the names of the secrets and environment variables they reference) | **Yes** | Needed to rebuild a replica. The secrets themselves belong to their own store (Key Vault, mounted secrets). |
+| The continuation store (Redis) | **No** | A cache. Losing it costs outstanding cached links only. |
+
+> **Whoever can read the backup (the key files and the certificate's private key) can forge continuation links for any caller, and read their contents.** Restrict the backup to backup operators, as you restrict the live ring. Where you can, store the certificate's private key apart from the key files. See [security](security.md).
+
+## A2 Continuation store (Redis) lost
+
+**Detection.**
+- `FederationContinuationStoreDown` pages: `federation_health_check_status{check="continuation-redis"} == 0` on a replica for 5 minutes.
+- `/health/ready` is 503 on every replica that uses the store, and the `continuation-redis` check is Unhealthy. The probe runs on demand, so `/health/ready` reports the outage at once. The published gauge lags it by up to one publication period (30 s).
+- Because every replica goes not ready at once, `FederationNoReadyReplicas` can page too. This is today's behaviour, not the intended one: [#132](https://github.com/brendankowitz/fhir-federation-service/issues/132) changes a store outage to Degraded, with the store alert still paging.
+
+**Impact.**
+- Following a cached link (`ct=r1.…`) is **503 `transient`**. It is never a 400 or a 500, and never another caller's page.
+- A new search whose `next` link must be cached is 503 `transient`.
+- Another caller presenting someone else's link is still **403 `forbidden`**: the binding is checked from the reference, before the store is asked.
+- Searches whose link fits inline, and their `next` links, keep working **when a replica is called directly**. A load balancer that honours `/health/ready` takes every replica out of rotation, though, so behind it those searches fail too.
+- If the store fails part-way through a redemption (its read, the successor's write, or the predecessor's shortening), that attempt is 503 `transient`. This holds whether the store operation never happened or its response was lost. Retry the same link promptly while it is still valid: in the drill, a retry served the page, with no entry duplicated or skipped across the whole chain, for every step in both forms, with a second caller's chain interleaved. A retry is not guaranteed to work later: if the shortening happened but its reply was lost, the link's entry has at most 60 s left, and no entry ever outlives its original deadline.
+- An **unreachable** store answers 503 `transient`: retry later. A **reachable** store without the entry (expired, shortened and lapsed, or lost with the store's data) answers **410 Gone** (`not-found`): retrying won't help, so restart the search.
+
+**Operator's steps.**
+1. Restore the store as a standalone, unreplicated Redis server: restart it, restore it from its own persistence, or fix the network path. Do not fail over to a replica: the stock adapter refuses a replicated server, including a promoted replica that keeps its replication history, so readiness and cached paging would stay failed ([Server paging](server-paging.md#configure-stock-redis-paging) excludes failover). Do not restart gateway replicas; they need nothing. Do not flush keys by hand.
+2. If the store came back **with its data** (from its persistence), outstanding links whose entries are still within their lifetimes redeem as before. An entry past its own deadline (15 minutes sliding, 1 hour absolute), or one shortened to 60 s by a redemption whose reply was lost, has lapsed: its link answers **410 Gone** (`not-found`), and the caller restarts the search.
+3. If it came back **empty**, outstanding cached links answer **410 Gone** (`not-found`). Callers restart their searches. Nothing else is needed.
+
+**Verification.**
+- `/health/ready` is 200 on every replica, and `continuation-redis` publishes 2.
+- `federation_continuations_total{store="cache",outcome="unavailable"}` stops increasing.
+- A synthetic search with a long query (so its link is cached) drains to its last page across replicas.
+
+**Measured** (in-process replicas, one machine, not a production RTO; every run):
+
+| Step | Time |
+| --- | --- |
+| Store down to `/health/ready` 503 on both replicas | 2–26 ms |
+| Store down to the published `continuation-redis` series reading 0 | 188–781 ms, with the publication period shortened to 1 s. Shipped: up to 5 s at start, then 30 s; the alert then waits `for: 5m`. |
+| Store restored with its data to the first successful page of an outstanding link | 3–9 ms |
+| Store restored empty to the first successful page of a restarted search | 6–15 ms |
+| Mid-redemption failure: a retry of the same link to its page | 9–25 ms |
+
+**RPO.** None for gateway state: the store is a cache. If the store loses its data, outstanding cached links are lost, and the caller restarts the search.
+
+## A3a Caller signing keys: rotation, retirement, discovery outage
+
+The gateway attempts to fetch the authority's discovery document and JWKS at start and every 5 minutes, and a token signed by a key it hasn't fetched triggers an attempt, at most once every 30 seconds. That schedule governs **attempts** only. The key set it holds is trusted for 1 hour from its **last successful** fetch, however discovery fares after that. See [authentication](authentication.md).
+
+**Detection.**
+- Rotation and retirement raise no alert and need none.
+- If discovery stays down past the hour, the `caller-signing` check becomes Unhealthy and `/health/ready` is 503. `FederationReplicaNotReady` fires (`check="caller-signing"`) after its 5 minutes. Replicas that fetched together expire together, so `FederationNoReadyReplicas` may follow.
+- Before that hour, the only signal is the warning log `Caller signing configuration refresh failed.`, once per attempt. No metric counts failed refreshes yet, so alert on the log if you want earlier warning; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a refresh-failure counter, the last success time and an alert.
+
+**Impact.**
+- **New key, published ahead.** The issuer publishes a second key in its JWKS, and the gateway picks it up at its next scheduled fetch. Tokens signed with the new key are then accepted at once, without a restart, and the old key's tokens keep working.
+- **New key, signed with before the gateway fetched it.** Its tokens are 401 until the triggered refetch, at most 30 s later. [SigningReadinessTests][signing] covers this.
+- **Old key retired.** While fetches succeed, its tokens are **still accepted until the gateway's next scheduled fetch** (up to 5 minutes), then refused with 401 and a `Bearer` challenge. The 5-minute window is kept by design; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a maximum key age. A key the gateway already knows never triggers a refetch.
+- **Discovery unavailable for less than the hour.** Tokens under keys the gateway already holds keep working, but no key change reaches it: a newly published key's tokens stay **401**, and a retired key that is already loaded stays **accepted until the hour from the last successful fetch ends**. The "up to 5 minutes" above holds only while fetches succeed.
+- **Discovery unavailable past the hour.** Every authenticated request is **503 `transient`**, before any shard call. No token is verified on stale keys, including tokens that would have been valid.
+
+**Operator's steps.**
+1. **Planned rotation.** Publish the new key at least 5 minutes before signing with it; Entra ID does this itself. Nothing to do on the gateway.
+2. **Retiring a key urgently** (for example, the issuer's key is compromised). Retire it at the issuer, then restart the replicas so they fetch at once instead of within 5 minutes. A restart fetches at start, but the drill did not measure that path.
+3. **Discovery unavailable.** Restore the replicas' egress, DNS or TLS path to the authority (`Federation:Host:Authority`). The gateway retries every 30 s; no restart is needed. Do not disable token validation.
+
+**Verification.**
+- `caller-signing` is Healthy and `/health/ready` is 200.
+- A synthetic search with a token from the current key is 200, and one with a retired key's token is 401.
+
+**Measured** (in-process replicas, one machine, not a production RTO). These times are the gateway's schedule, run on a simulated clock; the real time of each step was under 1 s:
+
+| Step | Time |
+| --- | --- |
+| New key published to the gateway holding it | 300 s simulated (the 5-minute scheduled fetch) |
+| Old key retired to its tokens refused | 300 s simulated (the next scheduled fetch) |
+| Discovery down to not ready | 55–61 min simulated: 1 hour from the last successful fetch, which preceded the outage by up to 5 minutes; the drill steps 1 minute at a time. The exact boundary (ready at 59:59; at 60:00 not ready, and a search authenticated a second earlier is 503 before any shard call) is [SigningReadinessTests][signing]' `SnapshotThatExpiresDuringAuthentication_FailsClosedBeforeShardWork`. |
+| Discovery restored to ready | 30 s simulated (the retry cadence) |
+
+**RPO.** No gateway state; the keys come from the issuer.
+
+## A3b Continuation key ring: rotation, revocation, backup and restore
+
+See [configure the key ring](server-paging.md#configure-the-key-ring) for the settings, the marker and the lock.
+
+**Detection.**
+- Rotation raises no alert. A replica creates the successor 3 days before the current key expires, and every replica issues under it once it becomes current.
+- A lost, unreadable or unprovisioned ring makes the `continuation-keys` check Unhealthy (or Degraded while a loaded key is still valid). `FederationReplicaNotReady` fires with `check="continuation-keys"`.
+- Clients start getting 400 `invalid` on `next` links that worked before.
+
+**Impact.**
+- **Rotation.** Links protected under the old key keep redeeming on every replica while that key is retained and not revoked.
+- **Revocation.** A revoked key's links are **400 `invalid`** on every replica, within one check of the ring (60 s shipped).
+- **Lost ring (no backup).** A replica on a new, provisioned, empty ring creates a key and is ready. **Every outstanding link is 400**; new searches work.
+- **Restored ring missing a key.** Links under the missing key are 400. Links under keys it holds still redeem, and new searches work. If the restored keys are still valid, the replica uses them and creates none.
+- **Restored ring holding only an expired key.** The replica creates a new usable key under the ring's lock and is ready, and new searches work. Links under the expired key **still redeem** while their own continuation deadline holds: Data Protection decrypts with expired keys, and only revocation or removal stops them.
+- **Restored ring without its certificate.** Every key is undecryptable, so this is a lost ring: all outstanding links are 400 and a new key is created. That replica took 5–6 s to become ready, against under 0.5 s for the others.
+- **Restored from a backup taken before a revocation.** The backup **reinstates the revoked key**, and its links redeem again on the restored replica. This is today's behaviour, not the intended one: [#134](https://github.com/brendankowitz/fhir-federation-service/issues/134) adds a revocation record kept outside the backups, reconciled before a replica is ready.
+
+**Operator's steps.**
+1. **Compromise.** Follow the [compromise procedure](server-paging.md#configure-the-key-ring): a new directory and a new certificate, then restart every replica.
+2. **Revoking one key.** Revoke it on the share (Data Protection's `IKeyManager.RevokeKey`, as a peer would). Every replica refuses its links within one check. Keys are never deleted.
+3. **Restoring from backup.**
+   1. Restore the directory **with its marker**.
+   2. Supply the certificate, and any `PreviousCertificates`, the keys were encrypted to.
+   3. **Repeat every revocation made since the backup was taken.**
+   4. Start replicas. If the restored keys are all expired, revoked or undecryptable, one replica creates a new key under the lock and the others take it.
+4. **No backup.** Provision a new directory and its marker, and start the replicas. Tell clients to restart their searches.
+
+**Verification.**
+- `continuation-keys` is Healthy on every replica, and `/health/ready` is 200.
+- A link issued by one replica redeems on another.
+- A link under a revoked key is 400.
+
+**Measured** (in-process replicas, one machine, not a production RTO; every run):
+
+| Step | Time |
+| --- | --- |
+| Successor written to both replicas issuing under it | 182–242 ms (whole phase) |
+| Revocation written to refused on both replicas | 111–200 ms, with the ring check shortened to 100 ms. Shipped: within one 60 s check. |
+| Fresh replica on a ring restored from backup, start to ready | 198–409 ms |
+| Replica on a new empty ring (ring lost), start to ready | 256–280 ms |
+| Replica on a restore missing a key, start to ready | 225–335 ms |
+| Replica on a restore holding only an expired key, start to ready (creates a key) | 240–377 ms |
+
+**RPO.**
+- **With a backup:** links protected under keys created after the backup are lost. A link lives at most `Federation:Tokens:AbsoluteLifetime` (1 hour by default).
+- **Without a backup:** every outstanding link is lost.
+
+Either way the caller restarts the search; no data is lost.
+
+## A4 Shard slow, flaky, down, or refusing the gateway's credential
+
+**Detection.**
+- `FederationShardBreakerOpen` fires on 3 or more opens of one replica's breaker in 10 minutes, with the state above zero, for 2 minutes.
+- `FederationShardErrorRatio` fires on shard-caused failures (`timeout|throttled|server_error|transport|malformed`) above 5% of sent calls, with at least 100 calls in 10 minutes.
+- `FederationShardAuthFailing` fires on 3 or more `auth_failure` calls, or `credential_unavailable` unsent calls, in 15 minutes.
+- `federation_search_shard_failures_total{shard}` names the failing alias.
+
+**Impact.**
+- A search that needs the shard is a whole-request failure that names only the shard's alias. It is **never a partial bundle presented as complete**:
+
+  | Shard state | Answer |
+  | --- | --- |
+  | Slow, past `Federation:Timeouts:BackendCall` | 504 `timeout`, "did not respond in time" |
+  | Down | 502 `exception`, "failed" |
+  | Circuit open | 503 `transient`, "temporarily unavailable", and nothing is sent to the shard |
+  | Credential unavailable or refused | 502 `exception` |
+
+  Drilled with `_total=accurate` and with `_include` over a failing owner: both are 502, with no total and no partial entries.
+- **Flaky.** A failed GET is retried once. In the drill, east failed the first attempt of each of two searches with a 503 and answered the retry. Both searches returned complete bundles, with the breaker still closed. Each such search is still a failed attempt in the breaker's window (and the error ratio), so a shard failing every other call is absorbed only while the breaker's window holds enough successes. Once at least half of 5 or more attempts in 30 s have failed, the breaker opens, and searches get 503 until a probe succeeds.
+- A first page that needs only healthy owners is served with its `next` link. That link is a whole-request failure once it needs the failing shard.
+- Requests that don't need the shard still succeed, for example a qualified read of another owner.
+- **Readiness stays 200.** A replica is not taken out of rotation for one shard.
+- The breaker is per replica: 5 or more attempts in 30 s with half failing open it for 15 s. The first attempt after the break is the probe, and its success closes the breaker.
+
+**Operator's steps.**
+1. Map the alias to the shard (`Federation:Shards:{n}:Alias`) and check the shard itself: its health, the network path, and throttling.
+2. For `FederationShardAuthFailing`, check the gateway's identity for that shard: the managed identity's role assignment, or the client secret's expiry and mount (`Auth`).
+3. Do not restart gateway replicas for a shard outage. Restarting only resets each replica's breaker and sends traffic to a shard that is still down. Once the shard answers, each replica's next attempt after its 15 s break closes its breaker.
+
+**Verification.**
+- On each replica whose breaker opened (`federation_shard_breaker_state` above zero during the outage), `federation_shard_breaker_transitions_total{to="closed"}` increases and the state returns to 0. A replica whose breaker never opened records no transition: a short outage, a replica that didn't call the shard, or credential failures, which leave the breaker closed.
+- `federation_shard_calls_total{outcome="ok"}` resumes on every replica that calls the shard. For a credential outage, `auth_failure` calls and `credential_unavailable` unsent calls also stop increasing.
+- A synthetic search that spans the shard returns every owner's matches.
+
+**Measured** (in-process replicas, one machine, not a production RTO; every run):
+
+| Step | Time |
+| --- | --- |
+| Shard fully down (every call dropped) to its breaker open | 1.3–4.5 s. With six of the shard's failures already in the 30 s window (from the flaky, down and slow steps, each run with the breaker closed), the first search refused unsent was the 5th search of the outage, in all three runs. Each outage search costs an attempt and a retry, about 0.2 s apart. |
+| Shard recovered to the first complete search (callers searching every 250 ms) | 15.1–15.5 s (the 15 s break, then one probe) |
+| Credential fixed to the first complete search | 134–589 ms |
+
+The drill sets the shard call deadline to 2 s; the shipped default is 10 s. Credential token caching in the managed-identity and client-secret providers was not drilled: a fixed role assignment may take effect only when a cached token expires.
+
+**RPO.** No gateway state; the shard holds the data.
+
+[drills]: ../../test/Ignixa.Federation.Tests.Integration/Drills
+[alerts]: ../../deploy/observability/alerts.yaml
+[alerts-tests]: ../../deploy/observability/alerts.test.yaml
+[signing]: ../../test/Ignixa.Federation.Tests.Integration/Search/SigningReadinessTests.cs

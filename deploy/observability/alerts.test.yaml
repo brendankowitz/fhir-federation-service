@@ -711,3 +711,161 @@ tests:
         alertname: FederationErrorRatio
         exp_alerts: []
 
+  # Ledger encryption counter: a key version whose reserved count reached 2^27 (134217728) on any replica tickets for
+  # rotation; one just below does not. Deployments (job) are never merged: two deployments can number their key versions
+  # alike, and only the one at the threshold alerts.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+        values: '134217728+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",key_version="3"}'
+        values: '134216704+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="2"}'
+        values: '134217727+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+        values: '1024+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationLedgerEncryptionRotationDue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: team-a/ignixa-federation
+              key_version: "3"
+            exp_annotations:
+              summary: "Replay key version 3 of team-a/ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
+
+  # A refill refused at the 2^28 limit or for a missing counter row pages; an unavailable counter (a failed or uncertain
+  # reservation) is not this alert. A refusal counted from 0 pages through its increase.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="4",reason="missing"}'
+        values: '0 0 1 1 1 1 1'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="1",reason="unavailable"}'
+        values: '0 1 2 3 4 5 6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-a/ignixa-federation
+              key_version: "4"
+              reason: missing
+            exp_annotations:
+              summary: "Replay key version 4 of team-a/ignixa-federation refuses encryptions (missing); ledger writes under it fail."
+
+  # The counter is created by its first refusal, so its first exported sample is already 1 and increase() sees no change:
+  # a series above 0 that did not exist 10 minutes earlier still pages, and clears once it has existed for 10 minutes
+  # without growing. Another deployment numbering its key versions alike, with no refusal, does not alert.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5",reason="limit"}'
+        values: '1+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="5"}'
+        values: '2048+0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-a/ignixa-federation
+              key_version: "5"
+              reason: limit
+            exp_annotations:
+              summary: "Replay key version 5 of team-a/ignixa-federation refuses encryptions (limit); ledger writes under it fail."
+      - eval_time: 15m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts: []
+
+  # Two deployments share key version 6; only the one whose refill was refused pages.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
+        values: '0 0 0 1 1 1 1'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="missing"}'
+        values: '0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-a/ignixa-federation
+              key_version: "6"
+              reason: missing
+            exp_annotations:
+              summary: "Replay key version 6 of team-a/ignixa-federation refuses encryptions (missing); ledger writes under it fail."
+
+  # A collection gap longer than about 10 minutes: the counter, already 1 from an older refusal, is scraped again after
+  # 20 minutes without samples. It looks new, so the refusal pages again for the older refusal; it clears within 10
+  # minutes once the series has existed that long without growing.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="7",reason="missing"}'
+        values: '1 1 1 _x20 1+0x15'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-a/ignixa-federation
+              key_version: "7"
+              reason: missing
+            exp_annotations:
+              summary: "Replay key version 7 of team-a/ignixa-federation refuses encryptions (missing); ledger writes under it fail."
+      - eval_time: 34m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts: []
+
+  # Rotation clears the alert: a replica reports only the version it currently seals under, so once version 8 is current
+  # the old version 3 is no longer exported. Its series goes stale and the ticket clears; the new version starts low.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+        values: '134217728+0x10'
+      - series: 'federation_ledger_encryption_reserved{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="8"}'
+        values: '_x10 1024+0x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FederationLedgerEncryptionRotationDue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: team-a/ignixa-federation
+              key_version: "3"
+            exp_annotations:
+              summary: "Replay key version 3 of team-a/ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
+      - eval_time: 20m
+        alertname: FederationLedgerEncryptionRotationDue
+        exp_alerts: []
+
+  # 17. The export interval must stay below Prometheus's lookback (5m by default). A healthy deployment exporting every
+  # 7 minutes has no readiness sample in the lookback for part of each interval and pages; one exporting every 2 minutes
+  # (the margin the runbook asks for) never does.
+  - interval: 7m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '2 2 2 2'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FederationNoReadyReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: ignixa-federation
+            exp_annotations:
+              summary: "No federation replica of ignixa-federation is ready."
+  - interval: 2m
+    input_series:
+      - series: 'federation_health_status{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '2+0x15'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []

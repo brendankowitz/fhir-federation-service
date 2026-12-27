@@ -55,7 +55,8 @@ Record the accepted defaults and where each is implemented. PR names describe sl
   - A3.1 (merged, #107) adds the ledger contract, the sealed replay facts seam and the `unit` and `ledger` schemas with a claim-and-read SQL store. Production replay key custody awaits a ruling; until then no ledger store starts.
   - A3.2 (merged, #114) adds the shared SQL unit of work: F on the activation row, K application locks in canonical order, and deadlock, widening and settlement restarts within one budget. It commits only units with no effective change.
   - A3.3a (in review) commits and seals ledger-only units: evidence and manifest through `IEvidenceWriter` before COMMIT, attempt bookkeeping in the same transaction, then single-attempt settlement; units settle a key's unsettled attempt before any write. The standalone claim is retired. The `Claimed` evidence is not complete (#118), no create, or interaction that may create, can be claimed until #118, and the store refuses to start without a real evidence writer.
-  - Catalog changes, the counter C and complete `Claimed` evidence (#118) follow from A3.3b, then recovery and dispatch in A3.4 to A3.7.
+  - A3.3b (in progress) counts every replay-fact encryption before it happens: blocks reserved from `[ledger].[EncryptionCounter]` (2^28 hard limit, rotation alert at 2^27), per-request allotments taken before the unit runs, and no uncounted sealing path.
+  - Catalog changes, the counter C and complete `Claimed` evidence (#118) follow, then recovery and dispatch in A3.4 to A3.7.
 
 ## V5
 
