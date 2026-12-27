@@ -16,7 +16,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// Fence initiation refuses a shard that is already closed, so a second fence never moves the epoch past the one the
 /// open fence awaits.</item>
 /// <item>While <see cref="IsClosed"/>, dispatch authorization on the shard refuses.</item>
-/// <item>The shard reopens only after the fence's <see cref="DispatchFenceProof"/> is verified and sealed.</item>
+/// <item>The shard reopens only in its own unit under exclusive membership and exclusive epoch stages on it, which
+/// reads this record latest committed and reopens only when <see cref="ClosedByFence"/> is the reopening fence's
+/// procedure ID, <see cref="Current"/> is the epoch that fence advanced the shard to, and the fence's
+/// <see cref="DispatchFenceProof"/> is verified and sealed. Any other state refuses with no change. A retry of a reopen
+/// already durably recorded and sealed returns that recorded result and changes nothing, even if a later fence has
+/// closed the shard since: it means the reopen happened, not that the shard is open now.</item>
 /// </list>
 /// </remarks>
 public sealed record ShardDispatchFence
@@ -38,12 +43,18 @@ public sealed record ShardDispatchFence
     /// <summary>Gets the shard's current dispatch epoch.</summary>
     public DispatchEpoch Current { get; }
 
-    /// <summary>Gets the ID of the fence procedure that closed the shard; <see langword="null"/> when open.</summary>
+    /// <summary>
+    /// Gets the ID of the fence procedure that closed the shard; <see langword="null"/> when open. Only that
+    /// procedure's reopen clears it.
+    /// </summary>
     public Guid? ClosedByFence { get; }
 
     /// <summary>Gets the shard the record belongs to.</summary>
     public ShardAlias Shard => Current.Shard;
 
-    /// <summary>Gets whether a fence procedure has closed the shard, so dispatch authorization on it refuses.</summary>
+    /// <summary>
+    /// Gets whether a fence procedure has closed the shard, so dispatch authorization on it refuses. It stays closed
+    /// until that procedure's own reopen, not merely until some proof is sealed.
+    /// </summary>
     public bool IsClosed => ClosedByFence is not null;
 }

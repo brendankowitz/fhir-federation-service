@@ -150,8 +150,16 @@ public interface IPlacementCatalog
 
     /// <summary>
     /// Opens a unit of work that also holds control stages M and E, for example to authorize a dispatch, change egress
-    /// membership or initiate a dispatch fence.
+    /// membership, or initiate or reopen a dispatch fence.
     /// </summary>
+    /// <remarks>
+    /// A unit that changes control state persists its pending-seal membership under control keys (membership control
+    /// and dispatch-epoch control, key classes 5 and 6) in its own transaction, because the change is sealed later in a
+    /// fresh unit. Control keys are never mutation locks, never in <paramref name="locks"/> and never in the K set of
+    /// the manifest's affected keys. A unit that relies on control state, such as dispatch authorization, reads that
+    /// membership latest committed only after this method has acquired the stages, and settles an unsealed control
+    /// attempt it finds by raising <see cref="PlacementSettlementRequiredException"/>.
+    /// </remarks>
     /// <param name="stages">
     /// The control stages to hold for the whole transaction, in the modes they declare. Run units through
     /// <see cref="PlacementUnitRunner"/>, which carries them into every restart, united with any stages a widening

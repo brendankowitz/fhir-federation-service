@@ -12,7 +12,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="Prior"/> epoch, under exclusive membership and exclusive epoch stages
 /// (<see cref="PlacementControlStages.ForFenceInitiation"/>). If any of its shards is already closed, the provider
 /// refuses the whole initiation atomically: no shard is closed or advanced and nothing is persisted. The procedure is
-/// immutable and survives a coordinator crash, so the fence resumes rather than reopening. Constructing one proves
+/// immutable and survives a coordinator crash, so the fence resumes rather than reopening. Each shard later reopens in
+/// its own unit, only while its <see cref="ShardDispatchFence.ClosedByFence"/> is this procedure's
+/// <see cref="FenceId"/> and its epoch is still the one this procedure advanced it to. Constructing one proves
 /// nothing: it is the plan the <see cref="DispatchFenceProof"/> must complete, and only
 /// <see cref="IDispatchFence.VerifyAsync"/> establishes that a persisted procedure matches it.
 /// </remarks>

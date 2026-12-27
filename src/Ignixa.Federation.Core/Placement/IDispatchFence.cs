@@ -195,7 +195,8 @@ public interface IDispatchFence
     /// <param name="cancellationToken">Cancels the wait; the shards stay closed.</param>
     /// <returns>
     /// Verified proof for this procedure only. Without proof the shards stay closed and writes remain blocked
-    /// (409/503), including on cancellation.
+    /// (409/503), including on cancellation. Returning the proof reopens nothing: each shard reopens only in its own
+    /// unit once the proof is verified and sealed, and only while it is still closed by this procedure.
     /// </returns>
     /// <exception cref="PlacementUnavailableException">
     /// Any member's acknowledgement or termination, or the backend drain, cannot be proved. No implementation may

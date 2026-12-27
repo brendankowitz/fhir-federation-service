@@ -106,6 +106,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   and still throws, and `DispatchState.Resolve` accepts any proof that covers the row: its activation, on a fenced
   shard, at or below that shard's prior epoch, once `IDispatchFence.VerifyAsync` has reverified it in the same unit.
   Lease expiry is never termination. See [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
+- **Seal-gated control changes and atomic fence reopen (vNext, docs and XML only, dispatch still disabled).** A
+  membership change, fence initiation or fence reopen persists pending-seal membership under reserved control keys
+  (key classes 5 and 6, never mutation locks or `PlacementLockClass` values) in its own transaction, and dispatch
+  authorization reads them only after taking its stages, settling an unsealed control attempt rather than refusing.
+  A shard reopens only in its own unit under `ForFenceInitiation` stages, and only while `ClosedByFence` and
+  `Current` still name the reopening fence; a retry of a sealed reopen returns its recorded result. See
+  [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 - **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
   when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.

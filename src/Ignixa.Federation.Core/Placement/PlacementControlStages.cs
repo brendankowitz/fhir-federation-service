@@ -17,9 +17,15 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// The factories fix the modes. Dispatch authorization takes shared M and shared E on the target shard. A membership
-/// join or removal takes exclusive M and shared E on each shard the member uses. Fence initiation takes exclusive M
-/// and exclusive E on each affected shard. A shard set given to a factory must be nonempty; duplicate shards are
-/// collapsed into one stage. <see cref="Union"/> keeps the stronger mode of each stage.
+/// join or removal takes exclusive M and shared E on each shard the member uses. Fence initiation, and the reopen of
+/// one fenced shard, take exclusive M and exclusive E on each affected shard. A shard set given to a factory must be
+/// nonempty; duplicate shards are collapsed into one stage. <see cref="Union"/> keeps the stronger mode of each stage.
+/// </para>
+/// <para>
+/// A unit holds its stages only for its own transaction, but a control change is sealed later in a fresh unit. So a
+/// unit that changes control state persists its pending-seal membership under control keys (classes 5 and 6, never
+/// mutation locks) in the same transaction, and a unit that relies on control state reads that membership latest
+/// committed only after its stages are held, settling any unsealed control attempt instead of refusing.
 /// </para>
 /// <para>Instances are immutable and safe to share across threads. Shard aliases are log labels, not secrets.</para>
 /// </remarks>
@@ -41,6 +47,11 @@ public sealed class PlacementControlStages : IEquatable<PlacementControlStages>
     public IReadOnlyList<PlacementEpochStage> Epochs { get; }
 
     /// <summary>The stages that authorize a dispatch to <paramref name="shard"/>: shared M and shared E on it.</summary>
+    /// <remarks>
+    /// Under these stages, authorization reads pending-seal membership latest committed under the issuer's membership
+    /// control key and the shard's dispatch-epoch control key, settles an unsealed control attempt there through
+    /// <see cref="PlacementSettlementRequiredException"/>, and records the sealed control attempts it relied on.
+    /// </remarks>
     /// <param name="shard">The dispatch's target shard.</param>
     /// <returns>The stages.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="shard"/> is <see langword="null"/>.</exception>
@@ -53,6 +64,10 @@ public sealed class PlacementControlStages : IEquatable<PlacementControlStages>
     /// <summary>
     /// The stages that join or remove an egress member: exclusive M and shared E on each shard the member uses.
     /// </summary>
+    /// <remarks>
+    /// The unit persists its pending-seal membership under the member's membership control key in the same transaction
+    /// as the join or removal.
+    /// </remarks>
     /// <param name="memberShards">The shards the member uses; duplicates are collapsed.</param>
     /// <returns>The stages.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="memberShards"/> is <see langword="null"/>.</exception>
@@ -60,8 +75,17 @@ public sealed class PlacementControlStages : IEquatable<PlacementControlStages>
     public static PlacementControlStages ForMembershipChange(IEnumerable<ShardAlias> memberShards) =>
         Over(PlacementStageMode.Exclusive, memberShards, PlacementStageMode.Shared, nameof(memberShards));
 
-    /// <summary>The stages that initiate a dispatch fence: exclusive M and exclusive E on each affected shard.</summary>
-    /// <param name="affectedShards">The shards the fence closes; duplicates are collapsed.</param>
+    /// <summary>
+    /// The stages that initiate a dispatch fence, or reopen a fenced shard: exclusive M and exclusive E on each
+    /// affected shard.
+    /// </summary>
+    /// <remarks>
+    /// The unit persists its pending-seal membership under each affected shard's dispatch-epoch control key in the same
+    /// transaction as the closure or reopen. A reopen runs in its own unit over the one shard it reopens.
+    /// </remarks>
+    /// <param name="affectedShards">
+    /// The shards the fence closes, or the shard it reopens; duplicates are collapsed.
+    /// </param>
     /// <returns>The stages.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="affectedShards"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="affectedShards"/> is empty or holds a <see langword="null"/> shard.</exception>
