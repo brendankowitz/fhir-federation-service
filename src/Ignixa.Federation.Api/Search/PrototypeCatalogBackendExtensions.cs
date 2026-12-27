@@ -1,6 +1,7 @@
 using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Shards.Capabilities.Refresh;
+using Ignixa.Federation.Shards.Configuration;
 using Ignixa.Federation.Shards.Http;
 
 namespace Ignixa.Federation.Api.Search;
@@ -32,7 +33,13 @@ internal static class PrototypeCatalogBackendExtensions
             return builder;
         }
 
-        builder.Services.AddPrototypeShardBackend(builder.Configuration.GetSection(FederationOptions.SectionName));
+        // The shard rows come from the security capture AddPrimarySearch took, never from the live section, so the transport
+        // reads each shard as the policy copy and the grants see it. Without one (search not composed), they are captured
+        // here, once, as merged.
+        ConfigurationCapture? security = ((IHostApplicationBuilder)builder).Properties.TryGetValue(typeof(ConfigurationCapture), out object? captured)
+            ? (ConfigurationCapture)captured
+            : null;
+        builder.Services.AddPrototypeShardBackend(builder.Configuration.GetSection(FederationOptions.SectionName), security);
         builder.Services.AddSingleton<ICapabilityAdmissionSource>(services => new PrototypeCapabilityAdmissionSource(
             services.GetRequiredService<MultiShardHttpClient>(),
             services.GetRequiredService<ShardCapabilityRefresher>()));

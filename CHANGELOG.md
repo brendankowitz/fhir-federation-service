@@ -22,6 +22,104 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   validated (including a required `Idempotency-Key`), then refused with 503 `transient`: no write is dispatched and no
   write credential is acquired until the mutation ledger exists. Disabled, every write keeps the v1 405.
 
+### Upgrade notes
+
+Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
+startup with the path-only message shown, which never echoes a value. Fix the configuration as described.
+
+- **Unknown `Auth` field.** Used to start, ignoring the field (for example a `Comment`). Now fails:
+  `Federation:Shards:{n}:Auth: must hold only Type, Resource, ClientId, TenantId and SecretName.` Remove the field. With
+  writes enabled the same applies to `WriteAuth`; with writes disabled `WriteAuth` is still not read.
+- **`Auth` field written as `null`, `""`, whitespace, `{}` or `[]`.** Used to start, reading the field as unset; a
+  `null` or blank `ClientId` silently selected the host's system-assigned managed identity. Now fails:
+  `Federation:Shards:{n}:Auth:{Field}: must be a single non-blank value; omit it to leave it unset.` Omit the field to
+  leave it unset, or give it a value. This is checked by the catalog backend's reader and by the settings copy a
+  seeded host binds.
+- **`Auth` written as `null` or `{}` on a host that starts cold without the catalog backend.** Used to start, failing
+  only when a view was prepared. Now fails at startup: `Federation:Shards:{n}:Auth: must be an object holding the
+  credential's settings.` Write `Auth` as an object with its settings. (Every other non-object `Auth` already failed
+  startup and now reports this message.)
+- **`Federation:Host:Roles` of another shape.** Used to start in these cases, either granting nothing or granting from a
+  misread shape: `Roles` written as a single value, `""`, `[]`, `null` or `{}`; an array of type arrays (`[["Patient"]]`,
+  which granted a role named `0`) or any role name of digits only; a role written as an object with named keys
+  instead of an array; and, from providers with flat keys, a value alongside nested settings at `Roles`, a role or a
+  type entry, or a type index that is not ASCII digits. Now fails: `Federation:Host:Roles is missing or invalid.` Write
+  `Roles` as an object of role names, each an array of resource types. An absent `Roles` still starts and grants
+  nothing.
+- **A layered override that clears a grant or credential section.** With several configuration sources (for example
+  `appsettings.json` plus `appsettings.Production.json`, or a file plus App Configuration), a higher-priority source that
+  sets `Federation:Host:Roles`, `Federation:Host:WriteRoles`, `Federation:Shards:{n}:Auth` or
+  `Federation:Shards:{n}:WriteAuth` itself to `null`, `""` or `[]` used to start with the lower source's grants or
+  credential still in force. The override now wins and fails startup with the section's message:
+  `Federation:Host:Roles is missing or invalid.`, `Federation:Host:WriteRoles is missing or invalid.` (writes enabled),
+  or `Federation:Shards:{n}:Auth: must be an object holding the credential's settings.` (`WriteAuth`: "write
+  credential's", writes enabled). To replace a section, give the override its own settings; to remove grants, remove
+  `Roles` from every source. An override with settings of its own still merges as before, but never revives settings
+  from below a clear: a clear in a middle source fails the same way even when a source above it supplies settings. The
+  rule applies at every node under these sections, not only the section: a higher-priority `null`, `""` or `[]` at a role
+  (for example `Federation__Host__Roles__Reader` over an inherited `Reader__0=Patient`), a type entry or a credential
+  field fails startup the same way instead of keeping the inherited grant or setting. A source that supplies children
+  at such a node above a source that sets it to a value, above a source with children there, fails startup with the
+  node's message whatever that value is (a valid-looking client id included), instead of starting with it.
+  The stock host applies this rule to the catalog backend's `Auth` too. A host that registers the catalog backend itself
+  through `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` gets merged values: a section does not
+  expose its sources, so that overload cannot see a higher-priority clear, and such a host must handle provider-aware
+  clearing itself (for example by not clearing credentials in an override).
+- **Repeated type index in a role.** `Roles` or `WriteRoles` entries whose indexes are the same number, such as
+  `Federation__Host__Roles__Reader__1=Patient` and `Federation__Host__Roles__Reader__01=Observation`, used to start, with
+  the two in an unstable order. Now fails: `Federation:Host:Roles is missing or invalid.` (or `WriteRoles`). Give each
+  type a distinct index.
+- **A configuration reload while the host starts.** Used to start with the read host, the shard rows and credentials, the
+  catalog transport's `Timeouts:BackendCall` and `Limits:MaxResponseBytes`, or the stock Redis
+  `Tokens:MaxInlineTokenBytes` taken from one configuration and the rest of the settings from a later one; with writes
+  disabled, a catalog transport could even read a shard as a different identity from the one the settings named. The
+  security settings (`Federation:Host`, `Federation:Writes:Enabled` and every `Federation:Shards` row) are now captured
+  once, when search is composed, and everything is built from that capture. They are read again during startup
+  validation, before the server accepts any request, and a change to any of them since the capture (a reload, or a
+  configuration source added after composition) now fails:
+  `<path> changed during startup; restart the host once its configuration is stable.` for `Federation:Host`,
+  `Federation:Writes:Enabled` or `Federation:Shards`. The catalog transport's `Timeouts:BackendCall` and
+  `Limits:MaxResponseBytes` and the stock Redis `Tokens:MaxInlineTokenBytes` fail the same way
+  (`Federation:Timeouts:BackendCall`, `Federation:Limits:MaxResponseBytes`, `Federation:Tokens:MaxInlineTokenBytes`),
+  but they are compared only when the settings copy is created, which can be before startup validation (the request
+  pipeline resolves it): a change to them in between is not yet detected (#95). Stop the reload churn and restart.
+- **Startup validation is the freeze point.** The settings captured and checked when startup validation succeeds are
+  what the host serves. Any later change, even one made before the first request, changes nothing for `Federation:Host`
+  (including `Roles` and `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row, or for any other
+  setting the copy holds: restart the host to apply it.
+- **Trust boundary.** These checks cover the settings the stock host reads. Code that registers its own read transport
+  (its own `ShardRegistry` or `IShardClientFactory`) or publishes its own capability views is trusted: it controls the
+  credentials it reads with. With writes enabled, the host still requires a registered registry to describe exactly the
+  configured shards, read as the same principals, and checks each view's read credentials against `WriteAuth` before
+  installing it, but it cannot see how such code acquires or uses credentials.
+- **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
+  so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
+  root is now expanded into its own sources, in their own order and recursively, and the clear wins as for any other
+  source; an explicit `null` at a leaf in it (such as `Auth:ClientId: null`) wins over a lower value instead of reading
+  as absent.
+- **Grants or credentials from a section overlay.** Shape: `AddConfiguration(otherConfiguration.GetSection(...))`, a
+  configuration source over a section rather than a root, supplying anything at or below `Federation:Host:Roles`,
+  `Federation:Host:WriteRoles`, `Federation:Shards:{n}:Auth` or `Federation:Shards:{n}:WriteAuth` (a value, `null`, an
+  empty value or an empty parent marker). Who: custom hosts that compose configuration with `AddConfiguration` over a
+  section; the stock host, image and compose file do not. Used to start, with any clear inside the overlay ignored. Now
+  fails: `<path>: grants and credentials must come from a root or directly added configuration source, not a section
+  overlay (AddConfiguration over a section); add them directly or chain the root instead.` Fix: add those settings
+  directly, or `AddConfiguration` the root instead of a section. Overlays elsewhere in configuration still work, and with
+  writes disabled `WriteRoles` and `WriteAuth` are not read, so an overlay supplying only them still starts.
+- **Public API.** The `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload added earlier in this
+  release is removed; the stock host registers the catalog backend from its security capture. The
+  `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` overload reads merged values once.
+- **Unread shard fields in the catalog backend's section reader.** `AddPrototypeShardBackend(IServiceCollection,
+  IConfigurationSection)` records a shard row field it does not use (anything other than `Id`, `Alias`, `BaseUrl`,
+  `Profile`, `Auth`, `LinkBaseAliases` and `WireLimits`, including `WriteAuth`) by presence alone and never reads it, so
+  a source that fails on such a field no longer stops registration. Every `Auth` field is still read and checked.
+- **Write-only settings with writes disabled.** With `Federation:Writes:Enabled` off, `Federation:Host:WriteRoles` and
+  each shard's `WriteAuth` are now recorded only as present and never read. No shape error fired for them with writes
+  off before either, so none is lost; but a configuration source that failed, or kept signalling reloads, when they were
+  read used to fail startup, and now does not. With writes enabled they are read and checked as before.
+- **`POST [type]/_search` with a quoted charset.** `Content-Type: application/x-www-form-urlencoded; charset="utf-8"`
+  used to be refused with 415 and is now accepted like `charset=utf-8`. Any other charset is still 415.
+
 ## [1.0.0] - Unreleased
 
 The first release: one read-only FHIR R4 search endpoint in front of several FHIR servers (shards). It keeps each
