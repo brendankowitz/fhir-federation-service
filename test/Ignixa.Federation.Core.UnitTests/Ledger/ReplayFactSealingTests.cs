@@ -1,0 +1,346 @@
+using System.Diagnostics.Metrics;
+using System.Security.Cryptography;
+using Ignixa.Federation.Core.Diagnostics;
+using Ignixa.Federation.Core.Ledger;
+using Ignixa.Federation.Core.Placement;
+using Shouldly;
+
+namespace Ignixa.Federation.Core.UnitTests.Ledger;
+
+/// <summary>
+/// Replay-fact sealing is counted before it happens (key custody §2): blocks are reserved from the store's counter,
+/// single-flight per key version, and a request takes its whole budget from memory before its unit runs. A counted
+/// protector seals only within that allotment, and unused counts return only when no encryption started.
+/// </summary>
+public sealed class ReplayFactSealingTests
+{
+    // One request's budget for one encryption per body run: the first run and every restart the runner allows.
+    private const int PerRequest = 1 + PlacementUnitRunner.MaxRestarts;
+
+    private static readonly byte[] Plaintext = [1, 2, 3];
+    private static readonly byte[] AssociatedData = [9];
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task ARequest_TakesOnePlusMaxRestartsTimesItsEncryptions_FromOneReservedBlock()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 1024);
+
+        using EncryptionAllotment first = await sealing.TakeAsync(encryptionsPerRun: 2, Ct);
+        using EncryptionAllotment second = await sealing.TakeAsync(encryptionsPerRun: 1, Ct);
+
+        first.Remaining.ShouldBe(2 * PerRequest);
+        second.Remaining.ShouldBe(PerRequest);
+        first.KeyVersion.ShouldBe(1);
+        counter.Calls.ShouldBe(1, "both came from one block in memory");
+        counter.Reserved(1).ShouldBe(1024);
+    }
+
+    [Fact]
+    public async Task ConcurrentTakers_ShareOneRefill()
+    {
+        var counter = new FakeEncryptionCounter { Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 1024);
+
+        Task<EncryptionAllotment>[] takers = [.. Enumerable.Range(0, 32).Select(_ => sealing.TakeAsync(1, Ct))];
+        await Task.Delay(50, Ct);
+        counter.Hold.SetResult();
+        EncryptionAllotment[] allotments = await Task.WhenAll(takers);
+
+        counter.Calls.ShouldBe(1, "one refill served every concurrent taker");
+        allotments.Sum(allotment => allotment.Remaining).ShouldBe(32 * PerRequest);
+        foreach (EncryptionAllotment allotment in allotments)
+        {
+            allotment.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task ARefillWhoseReplyIsLost_CountsAsUsed_AndTheNextTakerRefillsAgain()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 8);
+        counter.LoseNextReply();
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
+        using EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct);
+
+        counter.Calls.ShouldBe(2);
+        counter.Reserved(1).ShouldBe(16, "the lost block stays counted; it is never handed out");
+        allotment.Remaining.ShouldBe(PerRequest);
+    }
+
+    [Theory]
+    [InlineData("limit")]
+    [InlineData("missing")]
+    public async Task ARefusedRefill_Is503_AndCountsARefusal(string refusal)
+    {
+        const int Version = 7101;
+        var counter = new FakeEncryptionCounter();
+        if (refusal == "limit")
+        {
+            counter.Provision(Version, ReplayFactSealing.Limit - 4);
+        }
+
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: 8);
+        using var refusals = new RefusalListener();
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
+
+        refusals.Of(Version, refusal).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task ABlockMayBeReservedUpToTheLimitExactly()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1, ReplayFactSealing.Limit - 8);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 8);
+
+        using EncryptionAllotment allotment = await sealing.TakeAsync(2, Ct);
+
+        counter.Reserved(1).ShouldBe(ReplayFactSealing.Limit);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
+    }
+
+    [Fact]
+    public async Task ABudgetLargerThanABlock_RefillsUntilItFits()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 1);
+
+        using EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct);
+
+        allotment.Remaining.ShouldBe(PerRequest);
+        counter.Calls.ShouldBe(PerRequest);
+    }
+
+    [Fact]
+    public async Task TheCountedProtector_SealsOnlyWithinItsAllotment_AndUnderItsKeyVersion()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(1, 2), counter, blockSize: 1024);
+        using EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct);
+        IReplayFactProtector counted = allotment.Protector;
+
+        counted.CurrentKeyVersion.ShouldBe(1);
+        Should.Throw<CryptographicException>(() => counted.Seal(2, Plaintext, AssociatedData));
+        for (int i = 0; i < PerRequest; i++)
+        {
+            byte[] sealedFacts = counted.Seal(1, Plaintext, AssociatedData);
+            counted.Open(1, sealedFacts, AssociatedData).ShouldBe(Plaintext);
+        }
+
+        allotment.Remaining.ShouldBe(0);
+        Should.Throw<CryptographicException>(() => counted.Seal(1, Plaintext, AssociatedData));
+    }
+
+    [Fact]
+    public async Task ADisposedAllotment_SealsNothing()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 1024);
+        EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct);
+
+        allotment.Dispose();
+
+        Should.Throw<CryptographicException>(() => allotment.Protector.Seal(1, Plaintext, AssociatedData));
+    }
+
+    [Fact]
+    public async Task AnUnusedAllotment_ReturnsToMemory_OnlyWhenNoEncryptionStarted()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+
+        // A block of exactly two requests' budgets.
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 2 * PerRequest);
+
+        // Never started: the whole allotment returns, so the block still serves two more requests.
+        (await sealing.TakeAsync(1, Ct)).Dispose();
+        using (await sealing.TakeAsync(1, Ct))
+        using (await sealing.TakeAsync(1, Ct))
+        {
+            counter.Calls.ShouldBe(1);
+        }
+
+        // Neither allotment above started either, so the block is whole again. Started: even one encryption keeps the
+        // rest of its allotment counted as used, so the block serves only one more request before the next refill.
+        using (EncryptionAllotment started = await sealing.TakeAsync(1, Ct))
+        {
+            started.Protector.Seal(1, Plaintext, AssociatedData);
+        }
+
+        using (await sealing.TakeAsync(1, Ct))
+        {
+            counter.Calls.ShouldBe(1);
+        }
+
+        using (await sealing.TakeAsync(1, Ct))
+        using (await sealing.TakeAsync(1, Ct))
+        {
+            counter.Calls.ShouldBe(2, "the started allotment's remainder was not returned");
+        }
+    }
+
+    [Fact]
+    public async Task ASealThatFails_StillCountsAsStarted()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new FailingProtector(), counter, blockSize: PerRequest);
+
+        using (EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct))
+        {
+            Should.Throw<CryptographicException>(() => allotment.Protector.Seal(1, Plaintext, AssociatedData));
+        }
+
+        using (await sealing.TakeAsync(1, Ct))
+        {
+            counter.Calls.ShouldBe(2, "a nonce may have been drawn, so the allotment was not returned");
+        }
+    }
+
+    [Fact]
+    public void TheOpener_OpensButNeverSeals()
+    {
+        var protector = new TestReplayFactProtector();
+        var sealing = new ReplayFactSealing(protector, new FakeEncryptionCounter(), blockSize: 1024);
+        byte[] sealedFacts = protector.Seal(1, Plaintext, AssociatedData);
+
+        sealing.Opener.Open(1, sealedFacts, AssociatedData).ShouldBe(Plaintext);
+        Should.Throw<InvalidOperationException>(() => sealing.Opener.Seal(1, Plaintext, AssociatedData));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(ReplayFactSealing.MaxBlockSize + 1)]
+    public void ABlockSizeOutsideItsBound_IsRefused(int blockSize)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(
+            () => new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), blockSize));
+    }
+
+    [Theory]
+    [InlineData(ReplayFactSealing.MinBlockSize)]
+    [InlineData(ReplayFactSealing.DefaultBlockSize)]
+    [InlineData(ReplayFactSealing.MaxBlockSize)]
+    public void ABlockSizeWithinItsBound_IsAccepted(int blockSize)
+    {
+        Should.NotThrow(() => new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), blockSize));
+    }
+
+    [Fact]
+    public async Task ARequestWithNoEncryption_IsRefused()
+    {
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), new FakeEncryptionCounter(), blockSize: 1024);
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(() => sealing.TakeAsync(0, Ct));
+    }
+
+    [Fact]
+    public async Task TheReservedGauge_ReportsEachKeyVersionsCount_ForTheAlertAtTwoToThe27()
+    {
+        const int Version = 7102;
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(Version, ReplayFactSealing.AlertThreshold - 8);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: 8);
+
+        using (await sealing.TakeAsync(1, Ct))
+        {
+            ObserveReserved(Version).ShouldBe(ReplayFactSealing.AlertThreshold);
+        }
+    }
+
+    private static long? ObserveReserved(int keyVersion)
+    {
+        long? observed = null;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, l) =>
+        {
+            if (instrument.Meter.Name == FederationTelemetry.Name && instrument.Name == ReplayFactSealing.ReservedMetricName)
+            {
+                l.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            foreach (KeyValuePair<string, object?> tag in tags)
+            {
+                if (tag.Key == "key_version" && tag.Value is int version && version == keyVersion)
+                {
+                    observed = value;
+                }
+            }
+        });
+        listener.Start();
+        listener.RecordObservableInstruments();
+        return observed;
+    }
+
+    /// <summary>Counts refusals by key version and reason while it lives.</summary>
+    private sealed class RefusalListener : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private readonly Dictionary<(int, string), long> _counts = [];
+
+        public RefusalListener()
+        {
+            _listener.InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Name == FederationTelemetry.Name && instrument.Name == ReplayFactSealing.RefusalsMetricName)
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            };
+            _listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+            {
+                int? version = null;
+                string? reason = null;
+                foreach (KeyValuePair<string, object?> tag in tags)
+                {
+                    version = tag.Key == "key_version" && tag.Value is int v ? v : version;
+                    reason = tag.Key == "reason" && tag.Value is string r ? r : reason;
+                }
+
+                if (version is int keyVersion && reason is not null)
+                {
+                    lock (_counts)
+                    {
+                        _counts[(keyVersion, reason)] = _counts.GetValueOrDefault((keyVersion, reason)) + value;
+                    }
+                }
+            });
+            _listener.Start();
+        }
+
+        public long Of(int keyVersion, string reason)
+        {
+            lock (_counts)
+            {
+                return _counts.GetValueOrDefault((keyVersion, reason));
+            }
+        }
+
+        public void Dispose() => _listener.Dispose();
+    }
+
+    /// <summary>A protector whose sealing always fails.</summary>
+    private sealed class FailingProtector : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => throw new CryptographicException();
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw new CryptographicException();
+    }
+}
