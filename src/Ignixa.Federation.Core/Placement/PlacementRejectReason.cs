@@ -81,7 +81,9 @@ public enum PlacementRejectReason
     /// <see cref="IdentityState.Quarantined"/>: the census found it deleted outside the federation, and only the
     /// operator procedure clears it. The host maps it to 503 with a payload-free OperationOutcome (no shard alias,
     /// identity, sentinel or quarantine reason in the body or headers) and sends no Retry-After, because no retry clears
-    /// it. A router reason only, never a catalog conflict: <see cref="PlacementConflictException"/> refuses it.
+    /// it. A router reason only, never a catalog conflict: <see cref="PlacementConflictException"/> refuses it, and the
+    /// catalog reports a quarantined row as the payload-free <see cref="PlacementUnavailableException"/> (503), never as
+    /// <see cref="Occupied"/> or <see cref="Retired"/>.
     /// </summary>
     Quarantined = 16,
 }

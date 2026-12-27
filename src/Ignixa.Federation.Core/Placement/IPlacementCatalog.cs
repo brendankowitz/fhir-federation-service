@@ -302,7 +302,9 @@ public interface IPlacementCatalog
     /// Before reporting any conflict, the provider validates a row already held at <paramref name="identity"/> against
     /// its own stored key's assignment, under the same lock. An inconsistent existing row takes precedence over every
     /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
-    /// <see cref="PlacementUnavailableException"/>.
+    /// <see cref="PlacementUnavailableException"/>. So, once trusted, is an existing row in
+    /// <see cref="IdentityState.Quarantined"/>: a quarantined identity never yields a conflict, so no 409 or 410 can be
+    /// published for it.
     /// </para>
     /// <para>
     /// Provider obligation: accept an <paramref name="identity"/> in the <see cref="Identity.ReservedIdNamespace"/> root only as
@@ -318,9 +320,10 @@ public interface IPlacementCatalog
     /// </exception>
     /// <exception cref="PlacementConflictException">
     /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
-    /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise
-    /// <see cref="PlacementRejectReason.Occupied"/>), or <paramref name="placementKey"/>'s assignment names another shard
-    /// (<see cref="PlacementRejectReason.ShardMismatch"/>). The check sees the unit's own provisional rows, so the
+    /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired,
+    /// <see cref="PlacementRejectReason.Occupied"/> when it is reserved or committed), or <paramref name="placementKey"/>'s
+    /// assignment names another shard (<see cref="PlacementRejectReason.ShardMismatch"/>). Never for a quarantined row
+    /// (see the <see cref="PlacementUnavailableException"/> entry). The check sees the unit's own provisional rows, so the
     /// conflict is publishable only under the rule in the Units remarks.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
@@ -331,7 +334,11 @@ public interface IPlacementCatalog
     /// never an <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.ShardMismatch"/> conflict, whatever <paramref name="placementKey"/>'s assignment
     /// says. So is a row already held in the reserved root that is not a canonical sentinel in
-    /// <see cref="IdentityState.Reserved"/>.
+    /// <see cref="IdentityState.Reserved"/>. A trusted row already held at <paramref name="identity"/> in
+    /// <see cref="IdentityState.Quarantined"/> is reported here too, ahead of every reservation conflict including
+    /// <see cref="PlacementRejectReason.ShardMismatch"/>: a payload-free 503, never
+    /// <see cref="PlacementRejectReason.Occupied"/> or <see cref="PlacementRejectReason.Retired"/>, matching the router's
+    /// <see cref="PlacementRejectReason.Quarantined"/>.
     /// </exception>
     Task<IdentityRecord> ReserveIdentityAsync(
         QualifiedIdentity identity,
@@ -384,12 +391,11 @@ public interface IPlacementCatalog
     /// sentinel, which has none. Thrown before the provider reads anything.
     /// </exception>
     /// <exception cref="PlacementConflictException">
-    /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry) and differs from
-    /// <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
-    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>, including a quarantined row. The catalog's conflict
-    /// set is unchanged: only the router reports <see cref="PlacementRejectReason.Quarantined"/>, which
-    /// <see cref="PlacementConflictException"/> refuses. The comparison sees the unit's own provisional
-    /// rows, so the conflict is publishable only under the rule in the Units remarks.
+    /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry), differs from
+    /// <paramref name="expected"/> and is not quarantined: <see cref="PlacementRejectReason.Retired"/> when it is
+    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>. The catalog's conflict set is unchanged:
+    /// <see cref="PlacementConflictException"/> refuses <see cref="PlacementRejectReason.Quarantined"/>. The comparison
+    /// sees the unit's own provisional rows, so the conflict is publishable only under the rule in the Units remarks.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// Raised before the row is compared with <paramref name="expected"/>, whether or not they match. Under the mutation
@@ -402,6 +408,14 @@ public interface IPlacementCatalog
     /// epoch mismatch is inconsistent data. It is never a <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.Occupied"/> conflict, and no comparison with <paramref name="expected"/>
     /// happens first.
+    /// <para>
+    /// Also raised, after that validation, when the trusted current row is <see cref="IdentityState.Quarantined"/> and
+    /// differs from <paramref name="expected"/>: a payload-free 503, never <see cref="PlacementRejectReason.Occupied"/>
+    /// or <see cref="PlacementRejectReason.Retired"/>, matching the router's
+    /// <see cref="PlacementRejectReason.Quarantined"/>. So a duplicated census event (expected
+    /// <see cref="IdentityState.Committed"/> against the already quarantined row) appends nothing. A quarantined row
+    /// that equals <paramref name="expected"/>, the operator procedure's own transition, is not refused here.
+    /// </para>
     /// </exception>
     Task<IdentityRecord> TransitionAsync(
         IdentityRecord expected,
