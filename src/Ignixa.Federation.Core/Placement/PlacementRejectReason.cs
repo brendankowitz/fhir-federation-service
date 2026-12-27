@@ -77,8 +77,8 @@ public enum PlacementRejectReason
     UnknownRequestedShard = 15,
 
     /// <summary>
-    /// The identity a replace or delete names, or the one already held at a create's destination, is
-    /// <see cref="IdentityState.Quarantined"/>: the census found it deleted outside the federation, and only the
+    /// The identity a replace or delete names, or one held at a create's requested or owner destination (decided ahead
+    /// of <see cref="ShardMismatch"/>), is <see cref="IdentityState.Quarantined"/>: the census found it deleted outside the federation, and only the
     /// operator procedure clears it. The host maps it to 503 with a payload-free OperationOutcome (no shard alias,
     /// identity, sentinel or quarantine reason in the body or headers) and sends no Retry-After, because no retry clears
     /// it. A router reason only, never a catalog conflict: <see cref="PlacementConflictException"/> refuses it, and the

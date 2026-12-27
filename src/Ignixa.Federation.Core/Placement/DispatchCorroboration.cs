@@ -85,6 +85,10 @@ internal sealed class DispatchCorroboration
     /// <param name="expectedVersion">The version the update's <c>If-Match</c> named: a FHIR id, not an ETag.</param>
     /// <param name="etag">The response <c>ETag</c>, or null when the response had none.</param>
     /// <returns>The corroboration.</returns>
+    /// <remarks>
+    /// The opaque tag is compared as the version id, weak (<c>W/"2"</c>) or strong (<c>"2"</c>) alike: FHIR defines version
+    /// ETags as weak, so a weak tag is the expected form, not a downgraded one.
+    /// </remarks>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="scope"/>, <paramref name="binding"/>, <paramref name="target"/> or
     /// <paramref name="expectedVersion"/> is null.

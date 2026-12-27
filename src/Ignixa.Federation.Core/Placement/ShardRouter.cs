@@ -21,6 +21,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// otherwise have decided. Rows at other identities are not part of the decision and are ignored.
 /// </para>
 /// <para>
+/// Quarantine is decided next, ahead of every other request comparison: once trusted, a create whose requested or owner
+/// destination holds a quarantined row is <see cref="PlacementRejectReason.Quarantined"/> (503), never
+/// <see cref="PlacementRejectReason.ShardMismatch"/>, <see cref="PlacementRejectReason.Occupied"/> or
+/// <see cref="PlacementRejectReason.Retired"/>; a replace or delete of a quarantined identity is the same. So the router
+/// never answers 409 or 410 for a quarantined inspected row, the same rule the catalog follows.
+/// </para>
+/// <para>
 /// Thread-safe: the router holds only the immutable registry and policy.
 /// </para>
 /// </remarks>
@@ -108,6 +115,18 @@ public sealed class ShardRouter : IShardRouter
 
         return null;
     }
+
+    /// <summary>
+    /// Refuses a create when any exact destination it reads holds a quarantined row (503, ahead of a wrong shard or an
+    /// occupied destination). Called only after <see cref="FirstUntrusted"/> has cleared every destination.
+    /// </summary>
+    /// <param name="destinations">Every exact identity the create reads; <see langword="null"/> entries are skipped.</param>
+    /// <param name="snapshot">The snapshot holding those identities' rows.</param>
+    private static Reject? FirstQuarantined(IEnumerable<QualifiedIdentity?> destinations, RoutingSnapshot snapshot) =>
+        destinations.OfType<QualifiedIdentity>()
+            .Any(destination => RowsFor(destination, snapshot).Any(row => row.State == IdentityState.Quarantined))
+            ? Rejected(PlacementRejectReason.Quarantined)
+            : null;
 
     /// <summary>
     /// Refuses a create whose exact destination identity is already held, live, retired or quarantined. Called only after
@@ -230,6 +249,13 @@ public sealed class ShardRouter : IShardRouter
         if (FirstUntrusted([requested, owner], snapshot) is { } untrusted)
         {
             return untrusted;
+        }
+
+        // A quarantined destination, requested or owner, is unavailable (503) ahead of the wrong-shard and occupancy
+        // conflicts, so no 409 or 410 is ever answered for a quarantined row.
+        if (FirstQuarantined([requested, owner], snapshot) is { } quarantined)
+        {
+            return quarantined;
         }
 
         if (assignment is null || owner is null)
