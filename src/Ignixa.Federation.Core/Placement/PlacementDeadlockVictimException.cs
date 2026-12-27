@@ -3,15 +3,15 @@ using System.Diagnostics.CodeAnalysis;
 namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
-/// The store chose a unit's transaction as a deadlock victim before COMMIT was sent, while it was opening (taking F or
-/// K) or while its body ran. The transaction was rolled back and every lock it held released;
-/// <see cref="PlacementUnitRunner"/> reruns the whole body in a fresh unit under the same lock set, within the one
-/// restart budget it shares with widening and settlement.
+/// The store chose a unit's transaction as a deadlock victim before COMMIT was sent, while it was opening (taking F, a
+/// control stage or K) or while its body ran. The transaction was rolled back and every lock and stage it held
+/// released; <see cref="PlacementUnitRunner"/> reruns the whole body in a fresh unit under the same lock set and
+/// control stages, within the one restart budget it shares with widening and settlement.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Only <see cref="IPlacementCatalog.BeginAsync"/> and operations on an open unit raise it; every other catalog, recovery
-/// or settlement entry point reports a deadlock as <see cref="PlacementUnavailableException"/>.
+/// Only the <c>IPlacementCatalog.BeginAsync</c> overloads and operations on an open unit raise it; every other catalog,
+/// recovery or settlement entry point reports a deadlock as <see cref="PlacementUnavailableException"/>.
 /// A provider raises it only for a deadlock it observed before COMMIT was sent, translated from its own error (on SQL
 /// Server, <c>sp_getapplock</c> returning <c>-3</c> or error <c>1205</c>). Once <see cref="IPlacementUnitOfWork.CommitStarted"/>
 /// is set the runner never restarts on it: the outcome goes to settlement as a payload-free <c>503</c>, like widening

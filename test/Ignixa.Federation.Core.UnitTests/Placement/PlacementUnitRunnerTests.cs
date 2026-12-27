@@ -181,6 +181,150 @@ public sealed class PlacementUnitRunnerTests
     }
 
     [Fact]
+    public async Task Run_OpensEveryKOnlyAttemptWithoutStages()
+    {
+        var catalog = new FakeCatalog();
+        int calls = 0;
+
+        await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
+        {
+            calls++;
+            unit.Stages.ShouldBeNull();
+            return calls == 1 ? throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger]) : FinishAsync(unit, 0, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        catalog.BegunStages.ShouldBe([null, null]);
+    }
+
+    [Fact]
+    public async Task Run_CarriesTheUnionOfStagesIntoAWidenedRestartThroughTheStagesOverload()
+    {
+        var catalog = new FakeCatalog();
+        ShardAlias east = ShardAlias.Parse("east"), north = ShardAlias.Parse("north"), west = ShardAlias.Parse("west");
+        PlacementControlStages held = PlacementControlStages.ForAuthorization(east).Union(PlacementControlStages.ForAuthorization(north));
+        PlacementControlStages required = PlacementControlStages.ForFenceInitiation([east, west]);
+        var seen = new List<PlacementControlStages?>();
+
+        string result = await PlacementUnitRunner.RunAsync(catalog, held, Initial, (unit, token) =>
+        {
+            seen.Add(unit.Stages);
+            return seen.Count == 1
+                ? throw new PlacementLockWideningRequiredException(unit.Locks, unit.Stages, [Ledger], required)
+                : FinishAsync(unit, "done", token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        result.ShouldBe("done");
+        catalog.Begun.ShouldBe([Initial, PlacementLockSet.Create([Ledger, Placement])]);
+        catalog.BegunStages.Count.ShouldBe(2);
+        catalog.BegunStages[0].ShouldBe(held);
+
+        // M and E on east are strengthened, E on west is added, and E on north, which the widening did not name, is kept.
+        PlacementControlStages restart = catalog.BegunStages[1].ShouldNotBeNull();
+        restart.Membership.ShouldBe(PlacementStageMode.Exclusive);
+        restart.Epochs.Select(e => (e.Shard, e.Mode)).ShouldBe(
+            [(east, PlacementStageMode.Exclusive), (north, PlacementStageMode.Shared), (west, PlacementStageMode.Exclusive)]);
+        ShouldHoldEveryStageOf(restart, held);
+        ShouldHoldEveryStageOf(restart, required);
+        seen.ShouldBe([held, restart]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+        catalog.BegunWhileAnotherUnitWasOpen.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Run_KeepsTheHeldStagesWhenTheWideningReportsNone()
+    {
+        var catalog = new FakeCatalog();
+        ShardAlias east = ShardAlias.Parse("east"), west = ShardAlias.Parse("west");
+        PlacementControlStages held = PlacementControlStages.ForMembershipChange([east]);
+        PlacementControlStages required = PlacementControlStages.ForAuthorization(west);
+        int calls = 0;
+
+        // The body builds the request without its own stages; the runner still unites with what it held.
+        await PlacementUnitRunner.RunAsync(catalog, held, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1
+                ? throw new PlacementLockWideningRequiredException(unit.Locks, null, [], required)
+                : FinishAsync(unit, 0, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        PlacementControlStages restart = catalog.BegunStages[1].ShouldNotBeNull();
+        restart.ShouldBe(held.Union(required));
+        ShouldHoldEveryStageOf(restart, held);
+        catalog.Begun.ShouldBe([Initial, Initial]);
+    }
+
+    [Fact]
+    public async Task Run_KeepsTheHeldStagesThroughALockOnlyWidening()
+    {
+        var catalog = new FakeCatalog();
+        PlacementControlStages held = PlacementControlStages.ForAuthorization(ShardAlias.Parse("east"));
+        int calls = 0;
+
+        await PlacementUnitRunner.RunAsync(catalog, held, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1 ? throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger]) : FinishAsync(unit, 0, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        catalog.BegunStages.ShouldBe([held, held]);
+        catalog.Begun.ShouldBe([Initial, PlacementLockSet.Create([Ledger, Placement])]);
+    }
+
+    [Fact]
+    public async Task Run_PromotesAKOnlyRunToTheStagesOverloadWhenAWideningRequiresStages()
+    {
+        var catalog = new FakeCatalog();
+        PlacementControlStages required = PlacementControlStages.ForAuthorization(ShardAlias.Parse("east"));
+        var seen = new List<PlacementControlStages?>();
+
+        await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
+        {
+            seen.Add(unit.Stages);
+            return seen.Count switch
+            {
+                1 => throw new PlacementLockWideningRequiredException(unit.Locks, unit.Stages, [], required),
+                2 => throw new PlacementLockWideningRequiredException(unit.Locks, unit.Stages, [Ledger], null),
+                _ => FinishAsync(unit, 0, token),
+            };
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        // Once promoted, a run keeps its stages through later restarts.
+        catalog.BegunStages.ShouldBe([null, required, required]);
+        catalog.Begun.ShouldBe([Initial, Initial, PlacementLockSet.Create([Ledger, Placement])]);
+        seen.ShouldBe([null, required, required]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+        catalog.BegunWhileAnotherUnitWasOpen.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Run_CarriesTheStagesIntoARestartAfterSettlement()
+    {
+        var catalog = new FakeCatalog();
+        PlacementControlStages stages = PlacementControlStages.ForAuthorization(ShardAlias.Parse("east"));
+        int calls = 0;
+
+        await PlacementUnitRunner.RunAsync(catalog, stages, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1 ? throw new PlacementSettlementRequiredException(Predecessor) : FinishAsync(unit, 0, token);
+        }, (_, _) => Task.FromResult(AttemptOutcome.ProvenRolledBack), TestContext.Current.CancellationToken);
+
+        catalog.BegunStages.ShouldBe([stages, stages]);
+        catalog.Begun.ShouldBe([Initial, Initial]);
+    }
+
+    [Fact]
+    public async Task Run_RefusesNullStagesBeforeBeginning()
+    {
+        var catalog = new FakeCatalog();
+
+        await Should.ThrowAsync<ArgumentNullException>(() =>
+            PlacementUnitRunner.RunAsync(catalog, null!, Initial, (_, _) => Task.FromResult(0), NoSettle, TestContext.Current.CancellationToken));
+        catalog.Begun.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task Run_ReleasesTheUnitBeforeSettlingThePredecessorThenRestartsUnderItsOwnLocks()
     {
         var catalog = new FakeCatalog();
@@ -553,6 +697,50 @@ public sealed class PlacementUnitRunnerTests
         catalog.Units.ShouldAllBe(u => u.Disposed);
     }
 
+    // A deadlock while reopening after a widening that promoted a K-only run to stages reopens through the stages
+    // overload with the widened set and stages, never the initial set or no stages.
+    [Fact]
+    public async Task Run_ADeadlockOnTheRestartAfterAStagesWidening_ReopensWithTheWidenedSetAndStages()
+    {
+        var catalog = new FakeCatalog { DeadlockOnBegin = attempt => attempt == 2 };
+        PlacementControlStages required = PlacementControlStages.ForAuthorization(ShardAlias.Parse("east"));
+        PlacementLockSet widened = PlacementLockSet.Create([Ledger, Placement]);
+        var seen = new List<PlacementControlStages?>();
+
+        await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
+        {
+            seen.Add(unit.Stages);
+            return seen.Count == 1
+                ? throw new PlacementLockWideningRequiredException(unit.Locks, unit.Stages, [Ledger], required)
+                : FinishAsync(unit, 0, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        catalog.Begun.ShouldBe([Initial, widened, widened]);
+        catalog.BegunStages.ShouldBe([null, required, required]);
+        seen.ShouldBe([null, required]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    // A deadlock victim in the body of a staged run restarts holding the same stages: a restart never drops one.
+    [Fact]
+    public async Task Run_RestartsADeadlockVictimFromAStagedBodyWithTheHeldStages()
+    {
+        var catalog = new FakeCatalog();
+        PlacementControlStages stages = PlacementControlStages.ForAuthorization(ShardAlias.Parse("east"));
+        int calls = 0;
+
+        await PlacementUnitRunner.RunAsync(catalog, stages, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1 ? throw new PlacementDeadlockVictimException() : FinishAsync(unit, 0, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        catalog.BegunStages.ShouldBe([stages, stages]);
+        catalog.Begun.ShouldBe([Initial, Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+        catalog.BegunWhileAnotherUnitWasOpen.ShouldBeFalse();
+    }
+
     [Fact]
     public async Task Run_GivesUpWhenOpeningKeepsDeadlocking()
     {
@@ -585,6 +773,16 @@ public sealed class PlacementUnitRunnerTests
         return result;
     }
 
+    // Asserts that restart holds M and every E of held in at least the held mode: nothing dropped or weakened.
+    private static void ShouldHoldEveryStageOf(PlacementControlStages restart, PlacementControlStages held)
+    {
+        (restart.Membership >= held.Membership).ShouldBeTrue();
+        foreach (PlacementEpochStage stage in held.Epochs)
+        {
+            restart.Epochs.ShouldContain(e => e.Shard == stage.Shard && e.Mode >= stage.Mode);
+        }
+    }
+
     // Counts settlement attempts so a test can assert zero after the run, outside the runner's catch block: a
     // failure thrown from inside settlement would be turned into the PlacementUnavailableException some tests expect.
     private sealed class SettleProbe(AttemptOutcome outcome = AttemptOutcome.Uncertain)
@@ -601,6 +799,9 @@ public sealed class PlacementUnitRunnerTests
     private sealed class FakeCatalog : IPlacementCatalog
     {
         public List<PlacementLockSet> Begun { get; } = [];
+
+        /// <summary>The stages each unit was begun with, in order; <see langword="null"/> for the K-only overload.</summary>
+        public List<PlacementControlStages?> BegunStages { get; } = [];
 
         public List<FakeUnit> Units { get; } = [];
 
@@ -624,17 +825,24 @@ public sealed class PlacementUnitRunnerTests
         /// <summary>When set, each unit's <c>CommitAsync</c> marks commit started and then reports a deadlock victim.</summary>
         public bool DeadlockOnCommit { get; init; }
 
-        public Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default)
+        public Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default) =>
+            Open(null, locks, cancellationToken);
+
+        public Task<IPlacementUnitOfWork> BeginAsync(PlacementControlStages stages, PlacementLockSet locks, CancellationToken cancellationToken = default) =>
+            Open(stages, locks, cancellationToken);
+
+        private Task<IPlacementUnitOfWork> Open(PlacementControlStages? stages, PlacementLockSet locks, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             BegunWhileAnotherUnitWasOpen |= Units.Any(u => !u.Disposed);
             Begun.Add(locks);
+            BegunStages.Add(stages);
             if (DeadlockOnBegin?.Invoke(Begun.Count) == true)
             {
                 throw new PlacementDeadlockVictimException();
             }
 
-            var unit = new FakeUnit(locks, WidenOnCommit, WidenOnDispose, SettleOnDispose, FailOnCommit, DeadlockOnCommit);
+            var unit = new FakeUnit(stages, locks, WidenOnCommit, WidenOnDispose, SettleOnDispose, FailOnCommit, DeadlockOnCommit);
             Units.Add(unit);
             return Task.FromResult<IPlacementUnitOfWork>(unit);
         }
@@ -655,7 +863,7 @@ public sealed class PlacementUnitRunnerTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeUnit(PlacementLockSet locks, PlacementLockKey[]? widenOnCommit, PlacementLockKey[]? widenOnDispose, Guid? settleOnDispose, bool failOnCommit, bool deadlockOnCommit = false) : IPlacementUnitOfWork
+    private sealed class FakeUnit(PlacementControlStages? stages, PlacementLockSet locks, PlacementLockKey[]? widenOnCommit, PlacementLockKey[]? widenOnDispose, Guid? settleOnDispose, bool failOnCommit, bool deadlockOnCommit = false) : IPlacementUnitOfWork
     {
         private bool _commitStarted;
         private bool _staged;
@@ -666,6 +874,8 @@ public sealed class PlacementUnitRunnerTests
         public Guid ActivationId { get; } = Guid.NewGuid();
 
         public PlacementLockSet Locks { get; } = locks;
+
+        public PlacementControlStages? Stages { get; } = stages;
 
         // Like a provider that releases its state on disposal, the phase is unreadable once disposed.
         public bool CommitStarted

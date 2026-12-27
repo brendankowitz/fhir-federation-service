@@ -6,7 +6,14 @@ namespace Ignixa.Federation.Core.Placement;
 /// The lock class of a <see cref="PlacementLockKey"/>. The numeric order is the canonical acquisition order:
 /// ledger, then placement, then exact identity, then evidence head. The catalog lock C is always taken last.
 /// </summary>
-/// <remarks>The value is bound into every lock digest as one byte, so the values are part of the persisted format.</remarks>
+/// <remarks>
+/// <para>The value is bound into every lock digest as one byte, so the values are part of the persisted format.</para>
+/// <para>
+/// Key classes 5 and 6 are reserved for control pending-seal keys (5 membership control, 6 dispatch-epoch control).
+/// They index the pending-seal membership of control changes only and are never mutation locks, so no value of this
+/// enum may ever be 5 or 6.
+/// </para>
+/// </remarks>
 [SuppressMessage(
     "Design",
     "CA1008:Enums should have zero value",

@@ -83,12 +83,62 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   sentinel in the `Reserved` state, so a sentinel can never be committed or retired, and a lineage marker or any other
   reserved id is never a catalog identity. The catalog contract refuses every transition of a sentinel and reads a
   stored row that breaks the rule as unavailable (`503`), never as occupied or retired.
+- **Control stages M and E, dispatch epochs and process incarnations (vNext, dispatch still disabled).** Core
+  contracts for the membership stage M and per-shard dispatch-epoch stages E, taken in the order F → M → E → K → C
+  and never held while awaiting egress acknowledgement, drain, shard I/O or any other process; the only I/O under
+  them is the unit's own bounded SQL and Blob evidence work
+  ([freeze, append, commit and seal steps 1–4](docs/vnext/write-placement.md#freeze-append-commit-seal)), which aborts
+  the transaction on timeout, as under K. `PlacementControlStages` fixes their modes for
+  dispatch authorization, membership change and fence initiation; `IPlacementCatalog.BeginAsync` gains an overload
+  that takes them. A body that discovers it needs an extra or stronger stage raises
+  `PlacementLockWideningRequiredException` with the stages it needs, and `PlacementUnitRunner` restarts with the
+  union of the held and required stages, never dropping or weakening one. `DispatchEpoch` and
+  `ProcessIncarnation` are added as values. Contracts only: no provider takes M or E yet. See
+  [write-placement](docs/vnext/write-placement.md).
+- **Single-version (V2) permit commitment bound to the whole dispatch authority (vNext, dispatch still disabled).**
+  `DispatchState.PermitCommitment` is now a `PermitCommitment` carrying an explicit `permitCommitmentVersion` beside
+  its digest. The only valid version is `2`: `PermitCommitment.Parse` refuses every other value, including `0` and
+  `1`, and the v1 frame is removed. The digest binds a new `PermitBinding` (the `DispatchScope` with its permit ID,
+  the dispatch epoch, the process incarnation, the backend lineage and the frozen dispatch digest) to the holder
+  nonce, so a change to any of them fails verification. `DispatchState.Authority` holds the binding;
+  `DispatchState.Restore` takes the commitment and authority instead of a scope and refuses one without the other,
+  and both `Restore` and `Authorize` refuse an authority for another admission or shard. See
+  [write-placement](docs/vnext/write-placement.md#permit-commitment).
+- **Dispatch fences by procedure, egress membership and termination evidence (vNext, dispatch still disabled).**
+  Core adds `ShardDispatchFence` (a shard's current epoch and the fence closing it), `EgressMember` (a process
+  incarnation's join or removal, with the termination evidence hash it was removed on), `FenceProcedure` (the fence
+  ID, the activation, each fenced shard's prior epoch and the membership snapshot), `EgressAcknowledgement` (a
+  member's installed epoch on one shard and its dispatch IDs as not sent or possibly sent) and `TerminationEvidence`
+  (an AKS container or a VMSS instance, the VMSS one with an operator approval). `DispatchFenceProof` now holds a
+  procedure, acknowledgements, terminations and the backend drain hash, and refuses a snapshot member that is
+  missing, accounted for twice or outside the snapshot. `IDispatchFence.FenceAndDrainAsync` takes a `FenceProcedure`
+  and still throws, and `DispatchState.Resolve` accepts any proof that covers the row: its activation, on a fenced
+  shard, at or below that shard's prior epoch, once `IDispatchFence.VerifyAsync` has reverified it in the same unit.
+  Lease expiry is never termination. See [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
+- **Seal-gated control changes and atomic fence reopen (vNext, docs and XML only, dispatch still disabled).** A
+  membership change, fence initiation or fence reopen persists pending-seal membership under reserved control keys
+  (key classes 5 and 6, never mutation locks or `PlacementLockClass` values) in its own transaction, and dispatch
+  authorization reads them only after taking its stages, settling an unsealed control attempt rather than refusing.
+  A shard reopens only in its own unit under `ForFenceInitiation` stages, and only while `ClosedByFence` and
+  `Current` still name the reopening fence; a retry of a sealed reopen returns its recorded result, meaning the reopen
+  happened, not that the shard is open. A control change's manifest records its control keys beside
+  `AffectedKeys`, and settlement requires pending membership to be exactly both. See
+  [write-placement](docs/vnext/write-placement.md#commit), [Dispatch](docs/vnext/write-placement.md#dispatch) and
+  [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
+
+- **Monotonic installed egress epoch (vNext, docs and XML only, dispatch still disabled).** Each egress process's
+  in-memory installed epoch per shard never decreases: it changes only under the send-registry lock, a fence message
+  installs its epoch only when higher, a reopen or fence-record read opens a shard only at the installed epoch, and
+  stale or repeated fence, reopen and join-initialization messages are ignored. A starting, joining or restarted
+  process stays closed until it reads each shard's fence record after its join. An `EgressAcknowledgement` reports
+  the epoch actually installed, so a stale fence message never counts as acknowledged. See
+  [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 - **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
   when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.
   `PlacementUnitRunner` restarts on it from `BeginAsync` (nothing held) or from the live body (after disposal), under
-  the same lock set, within the budget of three restarts it shares with widening and settlement, and never once
-  `CommitStarted` is set.
+  the same lock set and control stages (the widened ones after a widening), within the budget of three restarts it
+  shares with widening and settlement, and never once `CommitStarted` is set.
 
 ### Upgrade notes
 

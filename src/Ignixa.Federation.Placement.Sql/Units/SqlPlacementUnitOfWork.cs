@@ -59,6 +59,11 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// <inheritdoc/>
     public PlacementLockSet Locks { get; }
 
+    /// <summary>
+    /// Always <see langword="null"/>: this provider opens K-only units and takes no control stage M or E yet.
+    /// </summary>
+    public PlacementControlStages? Stages => null;
+
     /// <inheritdoc/>
     public bool CommitStarted
     {

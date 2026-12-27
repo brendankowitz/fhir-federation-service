@@ -170,6 +170,10 @@ internal sealed class SqlPlacementUnits
     /// <param name="body">The unit body; it completes its unit with <see cref="IPlacementUnitOfWork.CommitAsync"/>.</param>
     /// <param name="cancellationToken">Cancels the run.</param>
     /// <returns>The result of the attempt that completed.</returns>
+    /// <exception cref="NotSupportedException">
+    /// The body raised a widening that requires control stages: this provider takes no M or E yet, so it refuses to
+    /// open a staged unit rather than open one without the stages it declares.
+    /// </exception>
     public Task<T> RunAsync<T>(
         PlacementLockSet initial, Func<SqlPlacementUnitOfWork, CancellationToken, Task<T>> body, CancellationToken cancellationToken)
     {
@@ -266,6 +270,10 @@ internal sealed class SqlPlacementUnits
     {
         public async Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default) =>
             await units.BeginAsync(locks, cancellationToken).ConfigureAwait(false);
+
+        // M and E take nothing yet, so a staged unit is refused rather than opened without the stages it declares.
+        public Task<IPlacementUnitOfWork> BeginAsync(PlacementControlStages stages, PlacementLockSet locks, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
 
         public Task<IdentityRecord?> FindIdentityAsync(QualifiedIdentity identity, IPlacementUnitOfWork? unit = null, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
