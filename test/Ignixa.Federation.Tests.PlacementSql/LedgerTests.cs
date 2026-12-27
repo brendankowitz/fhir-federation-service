@@ -271,20 +271,21 @@ public sealed class LedgerTests(SqlServerContainer sql)
     /// <summary>
     /// A claim whose identity insert silently writes other than it asked, here forced by a test-owned trigger on
     /// <c>[ledger].[OperationIdentity]</c>, checks what it actually wrote and fails, dooming its unit: the inserted row
-    /// swallowed (too few) or written with a second row under another identity key (too many). The unit's own session
-    /// sees the wrong count, which is what the check reads; a fresh connection finds neither the intent nor any identity.
+    /// swallowed (too few), written with a second row under another identity key (too many), or written once under the
+    /// right identity key but another admission ID, which only the check's admission count catches. The unit's own session
+    /// sees the wrong rows, which is what the check reads; a fresh connection finds neither the intent nor any identity.
     /// </summary>
     /// <remarks>
-    /// Every claimable intent binds exactly one identity until the catalog slice makes creates claimable, so SET ROWCOUNT
-    /// cannot truncate a claim's identity insert yet; the multi-identity SET ROWCOUNT versions of this test and of the read
-    /// below return in the catalog slice.
+    /// Every claimable intent binds exactly one identity until the catalog slice admits a multi-identity claim, so SET
+    /// ROWCOUNT cannot truncate a claim's identity insert yet; the multi-identity SET ROWCOUNT versions of this test and of
+    /// the read below return in the catalog slice.
     /// </remarks>
     [Theory]
     [InlineData(
         """
         CREATE TRIGGER [ledger].[SwallowIdentityInsert] ON [ledger].[OperationIdentity] INSTEAD OF INSERT AS SET NOCOUNT ON;
         """,
-        0)]
+        0, 0, 0)]
     [InlineData(
         """
         CREATE TRIGGER [ledger].[DuplicateIdentityInsert] ON [ledger].[OperationIdentity] INSTEAD OF INSERT AS
@@ -296,15 +297,26 @@ public sealed class LedgerTests(SqlServerContainer sql)
             SELECT [LedgerKey], [AdmissionId], CONVERT(binary(32), HASHBYTES('SHA2_256', [IdentityKey])) FROM inserted;
         END;
         """,
-        2)]
-    public async Task AClaimWhoseIdentityInsertWritesOtherThanItAsked_FailsTheClaim_AndNothingCommits(string trigger, int written)
+        2, 2, 1)]
+    [InlineData(
+        """
+        CREATE TRIGGER [ledger].[ReadmitIdentityInsert] ON [ledger].[OperationIdentity] INSTEAD OF INSERT AS
+        BEGIN
+            SET NOCOUNT ON;
+            INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey])
+            SELECT [LedgerKey], NEWID(), [IdentityKey] FROM inserted;
+        END;
+        """,
+        1, 0, 1)]
+    public async Task AClaimWhoseIdentityInsertWritesOtherThanItAsked_FailsTheClaim_AndNothingCommits(
+        string trigger, int rows, int ofTheAdmission, int ofTheIdentity)
     {
         await using TestDatabase db = await MigratedAsync();
         LedgerIntent intent = new LedgerFixture().Intent();
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
         SqlPlacementUnits units = await UnitsAsync(db);
         Exception? claimFailure = null;
-        int? seenByTheClaim = null;
+        (int Rows, int OfTheAdmission, int OfTheIdentity) seenByTheClaim = (-1, -1, -1);
         using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
 
         // Created by the test's own setup, after the migration, as LockTests does: no migration script may create a
@@ -322,7 +334,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         claimFailure.ShouldNotBeNull();
         intent.IdentityKeys.Count.ShouldBe(1);
-        seenByTheClaim.ShouldBe(written);
+        seenByTheClaim.ShouldBe((rows, ofTheAdmission, ofTheIdentity));
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
@@ -480,13 +492,14 @@ public sealed class LedgerTests(SqlServerContainer sql)
     // a committed one-identity claim; the SET ROWCOUNT version of this test returns with multi-identity claims in the
     // catalog slice.
     [Theory]
-    [InlineData("DELETE FROM [ledger].[OperationIdentity];")]
+    [InlineData("DELETE FROM [ledger].[OperationIdentity];", 0)]
     [InlineData(
         """
         INSERT INTO [ledger].[OperationIdentity] ([LedgerKey], [AdmissionId], [IdentityKey])
         SELECT [LedgerKey], [AdmissionId], CONVERT(binary(32), HASHBYTES('SHA2_256', [IdentityKey])) FROM [ledger].[OperationIdentity];
-        """)]
-    public async Task AReadWhoseIdentityRowsDifferFromTheFacts_IsRefused_AsUnavailable(string change)
+        """,
+        2)]
+    public async Task AReadWhoseIdentityRowsDifferFromTheFacts_IsRefused_AsUnavailable(string change, int rows)
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
@@ -496,7 +509,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         await db.ExecuteAsync(change);
 
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldNotBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(rows);
         await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, Ct));
     }
 
@@ -715,12 +728,26 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
-    // The identity rows under the intent's L as the unit's own session and transaction see them, uncommitted writes included.
-    private static async Task<int> IdentityRowsOnUnitSessionAsync(ISqlUnitContext unit, LedgerIntent intent, CancellationToken token)
+    // The identity rows under the intent's L as the unit's own session and transaction see them, uncommitted writes
+    // included: all of them, those under the intent's admission ID, and those under its one identity key.
+    private static async Task<(int Rows, int OfTheAdmission, int OfTheIdentity)> IdentityRowsOnUnitSessionAsync(
+        ISqlUnitContext unit, LedgerIntent intent, CancellationToken token)
     {
-        await using var count = new SqlCommand("SELECT COUNT(*) FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;", unit.Connection, unit.Transaction);
+        await using var count = new SqlCommand(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM(CASE WHEN [AdmissionId] = @admissionId THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN [IdentityKey] = @identityKey THEN 1 ELSE 0 END), 0)
+            FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;
+            """,
+            unit.Connection,
+            unit.Transaction);
         count.Parameters.Add(new SqlParameter("@ledgerKey", System.Data.SqlDbType.Binary, 32) { Value = Convert.FromHexString(intent.Binding.LedgerKey) });
-        return (int)(await count.ExecuteScalarAsync(token))!;
+        count.Parameters.Add(new SqlParameter("@admissionId", System.Data.SqlDbType.UniqueIdentifier) { Value = intent.Binding.AdmissionId });
+        count.Parameters.Add(new SqlParameter("@identityKey", System.Data.SqlDbType.Binary, 32) { Value = Convert.FromHexString(intent.IdentityKeys.Single()) });
+        await using SqlDataReader row = await count.ExecuteReaderAsync(token);
+        (await row.ReadAsync(token)).ShouldBeTrue();
+        return (row.GetInt32(0), row.GetInt32(1), row.GetInt32(2));
     }
 
     private async Task<TestDatabase> MigratedAsync()
