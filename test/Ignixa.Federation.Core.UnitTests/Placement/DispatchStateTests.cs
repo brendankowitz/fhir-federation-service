@@ -524,6 +524,28 @@ public sealed class DispatchStateTests
     }
 
     [Theory]
+    [InlineData("epoch")]
+    [InlineData("incarnation")]
+    [InlineData("lineage-generation")]
+    [InlineData("frozen-digest")]
+    [InlineData("permit")]
+    public void Restore_GenuineCommitmentUnderAnAlteredAuthorityCannotBeSettledThroughTheHolderPath(string field)
+    {
+        (DispatchState dispatched, ConsumedCapability holder) = LiveDispatch();
+        PermitBinding altered = AlteredAuthority(field);
+        DispatchState restored = DispatchState.Restore(
+            dispatched.Binding, EvidenceTransitions.Dispatched, Deadline, dispatched.PermitCommitment, altered);
+        DispatchState unknown = DispatchState.Restore(
+            dispatched.Binding, EvidenceTransitions.Unknown, Deadline, dispatched.PermitCommitment, altered);
+        Should.Throw<InvalidOperationException>(() =>
+            new CompletionProof(restored, holder, Finished(Scope), Applied(Scope)));
+        Should.Throw<InvalidOperationException>(() =>
+            new LateAppliedProof(unknown, holder, Finished(Scope), Applied(Scope)));
+        restored.Blocks([X]).ShouldBeTrue();
+        unknown.Blocks([X]).ShouldBeTrue();
+    }
+
+    [Theory]
     [InlineData(EvidenceTransitions.Completed)]
     [InlineData(EvidenceTransitions.Resolved)]
     public void Restore_TerminalStatesStayTerminalAndUnblocked(string transition)
@@ -570,6 +592,18 @@ public sealed class DispatchStateTests
 
     private static PermitBinding AuthorityOn(ShardAlias shard) =>
         new(Scope, new DispatchEpoch(shard, 4), Incarnation, new BackendLineage(shard, Lineage.LineageToken, 2), FrozenDigest);
+
+    // Same admission, same shard, exactly one field different from Authority.
+    private static PermitBinding AlteredAuthority(string field) => field switch
+    {
+        "epoch" => new(Scope, new DispatchEpoch(East, Epoch.Value + 1), Incarnation, Lineage, FrozenDigest),
+        "incarnation" => new(Scope, Epoch, ProcessIncarnation.New(), Lineage, FrozenDigest),
+        "lineage-generation" => new(
+            Scope, Epoch, Incarnation, new BackendLineage(East, Lineage.LineageToken, Lineage.Generation + 1), FrozenDigest),
+        "frozen-digest" => new(Scope, Epoch, Incarnation, Lineage, new string('c', 64)),
+        "permit" => AuthorityFor(OtherScope(2)),
+        _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
+    };
 
     private static DispatchFenceProof Fence(DispatchScope scope) => new(scope, [LedgerKey], Fingerprint);
 

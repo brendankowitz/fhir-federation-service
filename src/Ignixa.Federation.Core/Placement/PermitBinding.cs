@@ -10,16 +10,17 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="FrozenDispatchDigest"/> is the lowercase hex SHA-256 over the framed
-/// <see cref="PlacementFrame.Exact"/> of each target the admission mutates, followed by
-/// <see cref="PlacementFrame.Exact"/> of the sentinel frozen for each create entry
-/// (<see cref="AdmissionBinding.Sentinels"/>), so a changed target or sentinel changes the commitment.
+/// <see cref="FrozenDispatchDigest"/> is meant to cover each target the admission mutates and the sentinel frozen for
+/// each create entry. <see cref="AdmissionBinding.Identities"/> is unordered, so a later commit defines the digest's
+/// canonical order, framing and computation. Until then this type checks only its shape (64 lowercase hex
+/// characters), and <see cref="DispatchState"/> does not check its value against the admission binding. Once the
+/// digest is computed from the binding, a changed target or sentinel changes the commitment.
 /// </para>
 /// <para>
 /// The epoch and the lineage name the same shard, <see cref="Shard"/>. The binding has no target, so
 /// <see cref="DispatchState"/> refuses an authority whose shard is not its admission's target shard. Constructing a
-/// binding proves nothing: the epoch, incarnation and lineage are authoritative only as the unit read them under its
-/// stages. Instances are immutable; record equality compares every field.
+/// binding proves nothing: the epoch, incarnation, lineage and frozen dispatch digest are authoritative only as the
+/// unit read or computed them under its stages. Instances are immutable; record equality compares every field.
 /// </para>
 /// </remarks>
 public sealed record PermitBinding
@@ -69,7 +70,7 @@ public sealed record PermitBinding
     /// <summary>Gets the target shard's backend lineage.</summary>
     public BackendLineage Lineage { get; }
 
-    /// <summary>Gets the lowercase hex SHA-256 of the frozen dispatch, including its sentinel frames.</summary>
+    /// <summary>Gets the 64-character lowercase hex digest of the frozen dispatch; only its shape is checked.</summary>
     public string FrozenDispatchDigest { get; }
 
     /// <summary>Gets the shard both <see cref="Epoch"/> and <see cref="Lineage"/> name.</summary>
