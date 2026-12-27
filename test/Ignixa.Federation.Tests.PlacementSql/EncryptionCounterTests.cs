@@ -63,7 +63,7 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
     // Repeated in the test body so one CI run exercises the cut several times; each attempt uses its own relay. An attempt
     // whose reservation went out on a connection opened after arming is not a cut: the relay lets it through and the attempt
     // is repeated, up to MaxAttempts. A test where no attempt cut the reservation fails; it never passes without a cut.
-    private const int Rounds = 5;
+    private const int Rounds = 150; // DO NOT MERGE: evidence run only (5 on #129)
     private const int MaxAttempts = 4 * Rounds;
     private const string Reservation = "UPDATE [ledger].[EncryptionCounter]";
 
@@ -119,6 +119,9 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         }
 
         TestContext.Current.TestOutputHelper?.WriteLine($"{mode}: {exercised} of {attempts} attempts cut the reservation");
+        await File.AppendAllTextAsync(
+            Environment.GetEnvironmentVariable("IGNIXA_DIAG_LOG") ?? Path.Combine(Path.GetTempPath(), "counter-diag.log"),
+            $"CUT TEST {mode}: {exercised} of {attempts} attempts cut the reservation{Environment.NewLine}", Ct);
         exercised.ShouldBeGreaterThan(0, $"none of {attempts} attempts cut the reservation: each went out on a connection opened after arming");
     }
 

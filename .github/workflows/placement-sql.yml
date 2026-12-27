@@ -60,7 +60,7 @@ jobs:
           dotnet build test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj -c Release -warnaserror
 
       # DO NOT MERGE: counter diagnostics only (throwaway branch personal/bkowitz/zz-counter-diag).
-      - name: Whole container suite, pass 1 (the diagnostics run inside it, under the same load as #129's failures)
+      - name: Whole container suite, pass 1 (evidence: the fixed cut tests at 150 cut rounds each, with the diagnostics inside)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -69,7 +69,7 @@ jobs:
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --progress off
 
-      - name: Whole container suite, pass 2 (the diagnostics run inside it, under the same load as #129's failures)
+      - name: Whole container suite, pass 2 (evidence: the fixed cut tests at 150 cut rounds each, with the diagnostics inside)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -77,25 +77,6 @@ jobs:
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --progress off
-
-      - name: Whole container suite, pass 3 (the diagnostics run inside it, under the same load as #129's failures)
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          IGNIXA_DIAG_LOG: ${{ runner.temp }}/counter-diag-suite-3.log
-        run: >-
-          dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
-          --configuration Release --no-build -- --progress off
-
-      - name: Counter diagnostics alone
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          IGNIXA_DIAG_LOG: ${{ runner.temp }}/counter-diag-alone.log
-        run: >-
-          dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
-          --configuration Release --no-build -- --progress off
-          --filter-class "*CounterDiagnosticsTests"
 
       - name: Upload the diagnostics log
         if: always()
