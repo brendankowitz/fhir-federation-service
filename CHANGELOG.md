@@ -185,6 +185,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   capped at 2^28 encryptions per key version. New metrics `federation.ledger.encryption.reserved` and
   `federation.ledger.encryption.refusals`, with the alert rules `FederationLedgerEncryptionRotationDue` and
   `FederationLedgerEncryptionRefused`.
+- **Placement SQL: a database that forces delayed durability is refused (#141).** With `DELAYED_DURABILITY = FORCED`
+  a crash could lose commits the gateway already acted on. `VerifyAsync` and the migrator refuse such a database
+  (`PlacementSchemaFailure.DelayedDurabilityForced`); a placement unit's fence check and an encryption-counter
+  reservation refuse it at run time (503), each in a statement it already sends. `DISABLED` and `ALLOWED` are accepted.
+  `EncryptionReservationStatus.DurabilityForced` (public) is refused with the new reason `durability`, which
+  `FederationLedgerEncryptionRefused` pages on; every refusal reason now starts at 0 per key version (#131).
+  `ReplayFactSealing` refuses a take its last-seen capacity cannot cover before any refill, and a taker whose refill
+  failed takes an allotment returned meanwhile.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 
