@@ -117,6 +117,86 @@ public sealed class SqlMutationLedgerTests
             () => Verify("update", stored, []));
     }
 
+    // #151: a replay's evidence read is bounded whatever the store's task does once it has returned it: one that never
+    // answers and one that cancels itself are both 503 at the bound, never a hang or a TaskCanceledException.
+    [Fact]
+    public async Task AnEvidenceReadThatNeverAnswers_Is503AtTheBound()
+    {
+        var never = new TaskCompletionSource<int>();
+
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => SqlMutationLedger.ReadEvidenceBoundedAsync(_ => never.Task, TimeSpan.FromMilliseconds(100), Ct).WaitAsync(Long, Ct));
+    }
+
+    [Fact]
+    public async Task AnEvidenceReadThatCancelsItself_Is503()
+    {
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => SqlMutationLedger.ReadEvidenceBoundedAsync(_ => Task.FromCanceled<int>(new CancellationToken(canceled: true)), Long, Ct));
+    }
+
+    // Only the caller's own cancellation is cancellation.
+    [Fact]
+    public async Task AnEvidenceReadTheCallerCancels_IsCancellation()
+    {
+        using var caller = new CancellationTokenSource();
+        var never = new TaskCompletionSource<int>();
+        Task<int> read = SqlMutationLedger.ReadEvidenceBoundedAsync(_ => never.Task, Long, caller.Token);
+        await caller.CancelAsync();
+
+        Exception error = await Should.ThrowAsync<Exception>(() => read.WaitAsync(Long, Ct));
+        error.ShouldBeAssignableTo<OperationCanceledException>();
+    }
+
+    // #151: a read abandoned at the bound that faults afterwards is still observed, so its fault never surfaces as an
+    // UnobservedTaskException once the task is collected.
+    [Fact]
+    public async Task AnEvidenceReadThatFaultsAfterTheBound_LeavesNoUnobservedException()
+    {
+        string marker = Guid.NewGuid().ToString("N");
+        int unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            if (e.Exception.InnerExceptions.Any(inner => inner.Message == marker))
+            {
+                Interlocked.Increment(ref unobserved);
+            }
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            await AbandonALateFaultingReadAsync(marker);
+
+            // The abandoned read's continuations can resume this method inline, under the helper's frame; yield first, so
+            // nothing on the stack keeps the faulted read alive for the collection.
+            await Task.Yield();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        unobserved.ShouldBe(0);
+    }
+
+    // In its own method, so nothing on the test's stack keeps the abandoned read alive for the collection above.
+    private static async Task AbandonALateFaultingReadAsync(string marker)
+    {
+        var late = new TaskCompletionSource<int>();
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => SqlMutationLedger.ReadEvidenceBoundedAsync(_ => late.Task, TimeSpan.FromMilliseconds(50), Ct));
+        late.SetException(new InvalidOperationException(marker));
+    }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static readonly TimeSpan Long = TimeSpan.FromSeconds(30);
+
     private static string LedgerKey(string kind) => Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, kind, Token));
 
     // The row a claim of this kind would have stored, sealed for its own L so only the kind can fail verification.
