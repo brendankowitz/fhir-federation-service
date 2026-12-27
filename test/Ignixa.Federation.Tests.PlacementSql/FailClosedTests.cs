@@ -92,6 +92,34 @@ public sealed class FailClosedTests(SqlServerContainer sql)
         (await db.ScalarAsync<bool>("SELECT [is_read_committed_snapshot_on] FROM [sys].[databases] WHERE [database_id] = DB_ID();")).ShouldBeFalse();
     }
 
+    // #141: a database that forces delayed durability could lose acknowledged commits; both refuse it and neither changes it.
+    [Fact]
+    public async Task DelayedDurabilityForced_IsRefused_AndTheMigratorDoesNotChangeIt()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;");
+
+        (await RefusedByBothAsync(db, MigrationCatalog.Default, PlacementSchemaFailure.DelayedDurabilityForced)).ShouldContain("DELAYED_DURABILITY is FORCED");
+
+        (await db.SchemaExistsAsync("control")).ShouldBeFalse();
+        (await db.ScalarAsync<int>("SELECT CAST([delayed_durability] AS int) FROM [sys].[databases] WHERE [database_id] = DB_ID();")).ShouldBe(2);
+    }
+
+    // #141: a fully migrated database refuses verification once the setting is FORCED, and passes again under ALLOWED.
+    [Fact]
+    public async Task Verify_RefusesForcedDelayedDurability_OnAMigratedDatabase_AndAcceptsAllowed()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;");
+        (await Should.ThrowAsync<PlacementSchemaException>(() => PlacementSchema.VerifyAsync(db.ConnectionString, Ct)))
+            .Kind.ShouldBe(PlacementSchemaFailure.DelayedDurabilityForced);
+
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = ALLOWED;");
+        await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
+    }
+
     [Fact]
     public async Task Verify_OnAFreshDatabase_IsPending_AndCreatesNothing()
     {

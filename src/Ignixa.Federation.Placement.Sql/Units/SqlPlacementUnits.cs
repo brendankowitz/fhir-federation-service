@@ -20,7 +20,8 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// (an update lock would not wait for the shared F of open units). Under F the unit requires the stored database
 /// name, <c>DB_NAME()</c> and the expected name to be equal, compared ordinally (so case, collation and trailing spaces
 /// never make two names equal), the stored activation to be the expected one, the gate to be open and the stored key
-/// lineage to be the configured one. Anything else, a missing row included, rolls back and throws
+/// lineage to be the configured one, and the database not to force delayed durability (<c>delayed_durability</c> read from
+/// <c>sys.databases</c> in the same statement, #141). Anything else, a missing row included, rolls back and throws
 /// <see cref="PlacementUnavailableException"/> before any catalog or ledger read and before any K lock. M (membership)
 /// and E (epoch) are reserved slots between F and K and take nothing yet; C (the counter) arrives with catalog changes.
 /// K is one transaction-owned exclusive application lock per key, named <see cref="PlacementLockKey.LockName"/>, taken
@@ -49,7 +50,8 @@ internal sealed class SqlPlacementUnits
 
     private const string Fence =
         """
-        SELECT [ActivationId], [DatabaseName], [GateState], [KeyId], DB_NAME()
+        SELECT [ActivationId], [DatabaseName], [GateState], [KeyId], DB_NAME(),
+               (SELECT CAST([delayed_durability] AS int) FROM [sys].[databases] WHERE [database_id] = DB_ID())
         FROM [unit].[Activation] WITH (HOLDLOCK, ROWLOCK)
         WHERE [Singleton] = 1;
         """;
@@ -336,7 +338,11 @@ internal sealed class SqlPlacementUnits
             || row[1] is not string stored || !string.Equals(stored, _expectedDatabase, StringComparison.Ordinal)
             || row[4] is not string actual || !string.Equals(actual, _expectedDatabase, StringComparison.Ordinal)
             || row[2] is not "Open"
-            || row[3] is not string keyId || !string.Equals(keyId, _keyId, StringComparison.Ordinal))
+            || row[3] is not string keyId || !string.Equals(keyId, _keyId, StringComparison.Ordinal)
+
+            // DISABLED (0) or ALLOWED (1): a unit's COMMIT never opts in to delayed durability. FORCED (2), or a setting
+            // that cannot be read, could acknowledge a commit a crash then loses.
+            || row[5] is not (0 or 1))
         {
             throw new PlacementUnavailableException();
         }

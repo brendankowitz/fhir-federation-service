@@ -238,6 +238,7 @@ public static class PlacementSchema
         try
         {
             await RequireReadCommittedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
+            await RequireDurableCommitsAsync(connection, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<AppliedMigration>? history =
                 await SchemaDatabase.ReadHistoryAsync(connection, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<MigrationScript> pending = catalog.Pending(history ?? []);
@@ -282,6 +283,7 @@ public static class PlacementSchema
         await RequireNotSystemDatabaseAsync(connection, cancellationToken).ConfigureAwait(false);
 
         await RequireReadCommittedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);
+        await RequireDurableCommitsAsync(connection, cancellationToken).ConfigureAwait(false);
         if (catalog.Manifest is { } historyManifest)
         {
             await RequireReadableHistoryAsync(connection, historyManifest, cancellationToken).ConfigureAwait(false);
@@ -570,6 +572,16 @@ public static class PlacementSchema
             throw new PlacementSchemaException(
                 PlacementSchemaFailure.ReadCommittedSnapshotOff,
                 "READ_COMMITTED_SNAPSHOT is OFF for this database (or not visible). The placement store requires it ON, the Azure SQL Database default; the migrator never changes it.");
+        }
+    }
+
+    private static async Task RequireDurableCommitsAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        if (await SchemaDatabase.ReadDelayedDurabilityAsync(connection, cancellationToken).ConfigureAwait(false) is not (0 or 1))
+        {
+            throw new PlacementSchemaException(
+                PlacementSchemaFailure.DelayedDurabilityForced,
+                "DELAYED_DURABILITY is FORCED for this database (or not visible). The placement store requires DISABLED or ALLOWED: forced delayed durability acknowledges commits before they are on disk, so a crash can lose ledger commits and encryption counts already acted on. The migrator never changes it.");
         }
     }
 
