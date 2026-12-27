@@ -761,6 +761,28 @@ tests:
             exp_annotations:
               summary: "Replay key version 4 of team-a/ignixa-federation refuses encryptions (missing); ledger writes under it fail."
 
+  # #141: a refill refused because the database forces delayed durability pages, from a baseline of 0 (#131).
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="durability"}'
+        values: '0 0 0 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2'
+      - series: 'federation_ledger_encryption_refusals_total{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="6",reason="limit"}'
+        values: '0+0x19'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: team-a/ignixa-federation
+              key_version: "6"
+              reason: durability
+            exp_annotations:
+              summary: "Replay key version 6 of team-a/ignixa-federation refuses encryptions (durability); ledger writes under it fail."
+      - eval_time: 15m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts: []
+
   # The counter is created by its first refusal, so its first exported sample is already 1 and increase() sees no change:
   # a series above 0 that did not exist 10 minutes earlier still pages, and clears once it has existed for 10 minutes
   # without growing. Another deployment numbering its key versions alike, with no refusal, does not alert.
