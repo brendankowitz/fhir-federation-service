@@ -18,15 +18,18 @@ namespace Ignixa.Federation.Placement.Sql.Catalog;
 /// <b>Reads.</b> Each read is one statement. Enlisted, it reads under <c>READCOMMITTEDLOCK</c>, so every row is
 /// latest-committed (plus the unit's own changes); the rows a mutation decides from are under the unit's K, so they
 /// cannot change under it. Standalone, it runs in a short read transaction holding shared F only, as one statement
-/// snapshot. Either way it then checks pending membership for every row it consumed, inside K or not (R6.1), and
-/// re-derives every keyed id from the row's own values before trusting it (<see cref="CatalogRules"/>).
+/// snapshot. Either way it then checks pending membership for every key it decided on (R6.1): each input key, whether or
+/// not a row is there, and every row it consumed, inside K or not. It re-derives every keyed id from the row's own values
+/// before trusting it (<see cref="CatalogRules"/>). A name is read by a <c>PK_Identity</c> seek on the keyed id derived
+/// from it; there is no name index.
 /// </para>
 /// <para>
 /// <b>Mutations.</b> Every outcome is decided from the locked read before anything is written. A decided loss (a claim
 /// whose key is already assigned) writes and records nothing. Only once the catalog has decided to write does it call
 /// <see cref="SqlPlacementUnitOfWork.RecordEffectiveChange"/> and register the write's chain records
-/// (<see cref="SqlPlacementUnitOfWork.RecordChange"/>), then write (R6.2). From then on any failure dooms the
-/// unit: an exception, cancellation, or a row count other than the one the write must produce. The failing operation is
+/// (<see cref="SqlPlacementUnitOfWork.RecordChange"/>), then write (R6.2). Each write is decided by the keys of the rows
+/// its <c>OUTPUT</c> returns, never by a row count. From then on any failure dooms the unit: an exception, cancellation,
+/// or an <c>OUTPUT</c> other than exactly the rows the write must produce. The failing operation is
 /// the 503 the caller sees; a doomed unit's commit is refused as <see cref="InvalidOperationException"/>. Any other
 /// failed operation dooms its unit too, conflicts included. A write that succeeds leaves the unit usable, but under C1
 /// its commit refuses with a payload-free 503: an effective catalog change needs a catalog version range in its seal,
@@ -82,20 +85,24 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         + " FROM [placement].[Assignment] k{hint} WHERE k.[PlacementKeyId] = @key";
 
     // A create's owner-resolved destination, joined to the key's assignment in the same access, so the owner and the row
-    // at (owner, type, id) come from one read of k.
+    // at (owner, type, id) come from one read of k. The owner is not known before the read, so {owners} is a VALUES list
+    // of (alias, keyed id) parameters, one per registered shard: k's alias picks its entry, and the destination is a
+    // PK_Identity seek on that keyed id. An alias the registry does not hold picks none; the caller refuses it.
     private const string OwnerProbeBranch =
         "SELECT CAST(1 AS tinyint), CAST(NULL AS bigint), k.[PlacementKeyId], k.[PlacementKey], k.[ShardAlias], k.[PlacementEpoch], k.[Version], "
         + IdentityColumns
         + " FROM [placement].[Assignment] k{hint}"
-        + " LEFT JOIN [placement].[Identity] i{hint} ON i.[ShardAlias] = k.[ShardAlias] AND i.[ResourceType] = @ot AND i.[ResourceId] = @oid "
+        + " LEFT JOIN (VALUES {owners}) o([a], [k]) ON o.[a] = k.[ShardAlias]"
+        + " LEFT JOIN [placement].[Identity] i{hint} ON i.[IdentityKeyId] = o.[k] "
         + IdentityJoins
         + " WHERE k.[PlacementKeyId] = @key";
 
-    // {names} is a VALUES list of (alias, type, id) parameters. The name columns are BIN2: exact, case-sensitive.
+    // {names} is a VALUES list of keyed-id parameters: each name is a PK_Identity seek on the keyed id derived from it.
+    // A row is trusted only if its stored name re-derives that id, so the row found is the exact name asked for.
     private const string IdentityBranch =
         "SELECT CAST(2 AS tinyint), CAST(NULL AS bigint), " + NoAssignment + ", " + IdentityColumns
-        + " FROM (VALUES {names}) n([a], [t], [id])"
-        + " JOIN [placement].[Identity] i{hint} ON i.[ShardAlias] = n.[a] AND i.[ResourceType] = n.[t] AND i.[ResourceId] = n.[id] "
+        + " FROM (VALUES {names}) n([k])"
+        + " JOIN [placement].[Identity] i{hint} ON i.[IdentityKeyId] = n.[k] "
         + IdentityJoins;
 
     private const string HeadBranch =
@@ -112,31 +119,41 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         WHERE NOT EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]);
         """;
 
-    // Each write selects its own @@ROWCOUNT: a session with NOCOUNT ON reports no count to ExecuteNonQuery, and a session
-    // SET ROWCOUNT that truncates a write shows as a count other than the one expected, which dooms the unit.
+    // Each write is decided by the key of every row its OUTPUT returns, never by a row count (#107): the caller requires
+    // exactly the keys it wrote. OUTPUT goes INTO a table variable, read back in the same batch, because OUTPUT without
+    // INTO fails on a table with an enabled trigger. A session SET ROWCOUNT that truncates a write, or its read-back,
+    // returns fewer keys than the write must produce, which dooms the unit.
     private const string InsertAssignment =
         """
+        DECLARE @written TABLE ([Key] binary(32) NOT NULL);
         INSERT INTO [placement].[Assignment] ([PlacementKeyId], [PlacementKey], [ShardAlias], [PlacementEpoch], [Version])
+        OUTPUT inserted.[PlacementKeyId] INTO @written ([Key])
         VALUES (@key, @bytes, @alias, 1, 1);
-        SELECT @@ROWCOUNT;
+        SELECT [Key] FROM @written;
         """;
 
+    // Two statements in one batch: both identity rows, then the pair row that references them.
     private const string InsertPair =
         """
+        DECLARE @written TABLE ([Key] binary(32) NOT NULL);
         INSERT INTO [placement].[Identity] ([IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner])
+        OUTPUT inserted.[IdentityKeyId] INTO @written ([Key])
         VALUES (@target, @alias, @type, @targetId, @key, @epoch, 0, @owner),
                (@sentinel, @alias, @type, @sentinelId, @key, @epoch, 0, @owner);
-        DECLARE @identities int = @@ROWCOUNT;
-        INSERT INTO [placement].[CreatePair] ([TargetKeyId], [SentinelKeyId], [ExpectedOwner]) VALUES (@target, @sentinel, @owner);
-        SELECT @identities + @@ROWCOUNT;
+        INSERT INTO [placement].[CreatePair] ([TargetKeyId], [SentinelKeyId], [ExpectedOwner])
+        OUTPUT inserted.[TargetKeyId] INTO @written ([Key])
+        VALUES (@target, @sentinel, @owner);
+        SELECT [Key] FROM @written;
         """;
 
     // The whole expected row, so the update can only change the row the decision was made from.
     private const string UpdateState =
         """
+        DECLARE @written TABLE ([Key] binary(32) NOT NULL);
         UPDATE [placement].[Identity] SET [State] = @next
+        OUTPUT inserted.[IdentityKeyId] INTO @written ([Key])
         WHERE [IdentityKeyId] = @id AND [State] = @from AND [ReservationOwner] = @owner AND [PlacementEpoch] = @epoch AND [PlacementKeyId] = @key;
-        SELECT @@ROWCOUNT;
+        SELECT [Key] FROM @written;
         """;
 
     private static readonly IReadOnlyDictionary<string, string> NoFacts = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -199,6 +216,10 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     }
 
     /// <inheritdoc/>
+    /// <exception cref="PlacementUnavailableException">
+    /// Also when a create's key is assigned to a shard the registry does not hold: the read probes the destination only
+    /// under a registered owner, so it cannot answer for that one.
+    /// </exception>
     public async Task<RoutingSnapshot> ReadAsync(PlacementInput input, IPlacementUnitOfWork? unit = null, CancellationToken cancellationToken = default)
     {
         SqlPlacementUnitOfWork? owned = unit is null ? null : Own(unit);
@@ -223,8 +244,8 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     /// sequence 1 of the key's assignment chain, then inserts the assignment at epoch 1, version 1.
     /// </remarks>
     /// <exception cref="PlacementUnavailableException">
-    /// Also when <paramref name="proposedShard"/> is not registered, or the insert did not write exactly one row; the unit
-    /// is doomed.
+    /// Also when <paramref name="proposedShard"/> is not registered, or the insert's OUTPUT did not return exactly its one
+    /// row; the unit is doomed.
     /// </exception>
     public async Task<Assignment> ClaimAsync(
         PlacementKey placementKey, ShardAlias proposedShard, long expectedVersion, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default)
@@ -285,7 +306,8 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     /// <inheritdoc/>
     /// <exception cref="PlacementUnavailableException">
-    /// Also when the identity's chain has no head, or the update did not change exactly one row; the unit is doomed.
+    /// Also when the identity's chain has no head, or the update's OUTPUT did not return exactly its one row; the unit is
+    /// doomed.
     /// </exception>
     public async Task<IdentityRecord> TransitionAsync(IdentityRecord expected, IdentityState nextState, IPlacementUnitOfWork unit, CancellationToken cancellationToken = default)
     {
@@ -311,8 +333,9 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     private async Task<IdentityRecord?> FindAsync(Session session, QualifiedIdentity identity, CancellationToken cancellationToken)
     {
-        CatalogRead read = await ReadRowsAsync(session, counter: false, key: null, ownerProbe: null, [identity], head: null, cancellationToken).ConfigureAwait(false);
-        await RequireSettledAsync(session, read, cancellationToken).ConfigureAwait(false);
+        string keyed = IdentityKeyed(identity);
+        CatalogRead read = await ReadRowsAsync(session, counter: false, key: null, ownerProbe: null, [keyed], head: null, cancellationToken).ConfigureAwait(false);
+        await RequireSettledAsync(session, read, [new BarrierKey(PlacementLockClass.Identity, keyed)], cancellationToken).ConfigureAwait(false);
         return Trust(read).SingleOrDefault(row => row.Record.Identity == identity)?.Record;
     }
 
@@ -337,15 +360,34 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
                 break;
         }
 
-        string? keyed = key is null ? null : _keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(key)).Keyed;
-        CatalogRead read = await ReadRowsAsync(session, counter: true, keyed, probe, names, head: null, cancellationToken).ConfigureAwait(false);
+        string? keyed = key is null ? null : PlacementKeyed(key);
+        string[] nameKeys = [.. names.Select(IdentityKeyed)];
+        CatalogRead read = await ReadRowsAsync(session, counter: true, keyed, probe, nameKeys, head: null, cancellationToken).ConfigureAwait(false);
         if (read.Counter is not long counter)
         {
             throw new PlacementUnavailableException();
         }
 
-        await RequireSettledAsync(session, read, cancellationToken).ConfigureAwait(false);
+        List<BarrierKey> inputs = [.. nameKeys.Select(name => new BarrierKey(PlacementLockClass.Identity, name))];
+        if (keyed is not null)
+        {
+            inputs.Add(new BarrierKey(PlacementLockClass.Placement, keyed));
+        }
+
         Assignment? assignment = read.KeyAssignment is null ? null : CatalogRules.TrustAssignment(_keys, read.KeyAssignment);
+        if (probe is { } destination && assignment is not null)
+        {
+            // The owner decides the destination, so the destination is an input even when no row is there. The probe
+            // read it only if the owner is registered; any other owner leaves it unread, so the read cannot answer.
+            if (!_registry.TryGetByAlias(assignment.ShardAlias, out _))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            inputs.Add(new BarrierKey(PlacementLockClass.Identity, IdentityKeyed(new QualifiedIdentity(assignment.ShardAlias, destination.Type, destination.Id))));
+        }
+
+        await RequireSettledAsync(session, read, inputs, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<CatalogIdentity> identities = Trust(read);
         Assignment[] assignments = [.. new[] { assignment }.OfType<Assignment>().Concat(identities.Select(row => row.KeyAssignment)).Distinct()];
         return new RoutingSnapshot(
@@ -362,7 +404,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         unit.RequireLocks([placementLock, headLock]);
 
         CatalogRead read = await ReadRowsAsync(session, counter: false, placementLock.Keyed, ownerProbe: null, [], head: null, cancellationToken).ConfigureAwait(false);
-        await RequireSettledAsync(session, read, cancellationToken).ConfigureAwait(false);
+        await RequireSettledAsync(session, read, [new BarrierKey(PlacementLockClass.Placement, placementLock.Keyed)], cancellationToken).ConfigureAwait(false);
         if (read.KeyAssignment is not null)
         {
             // A decided loss: a present row always wins. Nothing is written or recorded, and the unit stays usable.
@@ -378,13 +420,13 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         unit.RecordEffectiveChange();
         unit.RecordChange(new UnitChange(
             EvidenceStream.Placement, _keys.ProtectRecordKey(chain), 1, EvidenceTransitions.Assigned, new Target(proposedShard, 1, 1), NoFacts, headLock));
-        int rows = await ExecuteAsync(
+        await WriteAsync(
                 session,
                 InsertAssignment,
                 [Hash("@key", placementLock.Keyed), new SqlParameter("@bytes", SqlDbType.VarBinary, 256) { Value = Convert.FromHexString(key.Value) }, Text("@alias", proposedShard.Value, 32)],
+                [placementLock.Keyed],
                 cancellationToken)
             .ConfigureAwait(false);
-        RequireRows(rows, 1);
         return new Assignment(key, proposedShard, 1, 1);
     }
 
@@ -405,9 +447,19 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         PlacementLockKey sentinelHead = _keys.ProtectLock(PlacementLockClass.EvidenceHead, sentinelChain);
         unit.RequireLocks([targetLock, sentinelLock, targetHead, sentinelHead]);
 
-        string keyed = _keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(key)).Keyed;
-        CatalogRead read = await ReadRowsAsync(session, counter: false, keyed, ownerProbe: null, [target, sentinel], head: null, cancellationToken).ConfigureAwait(false);
-        await RequireSettledAsync(session, read, cancellationToken).ConfigureAwait(false);
+        string keyed = PlacementKeyed(key);
+        CatalogRead read = await ReadRowsAsync(session, counter: false, keyed, ownerProbe: null, [targetLock.Keyed, sentinelLock.Keyed], head: null, cancellationToken)
+            .ConfigureAwait(false);
+        await RequireSettledAsync(
+                session,
+                read,
+                [
+                    new BarrierKey(PlacementLockClass.Placement, keyed),
+                    new BarrierKey(PlacementLockClass.Identity, targetLock.Keyed),
+                    new BarrierKey(PlacementLockClass.Identity, sentinelLock.Keyed),
+                ],
+                cancellationToken)
+            .ConfigureAwait(false);
         Assignment? assignment = read.KeyAssignment is null ? null : CatalogRules.TrustAssignment(_keys, read.KeyAssignment);
         IReadOnlyList<CatalogIdentity> rows = Trust(read);
         long epoch = CatalogRules.DecideReserve(
@@ -429,7 +481,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         var reservedTarget = new Target(target.ShardAlias, 1, epoch);
         unit.RecordChange(new UnitChange(EvidenceStream.Placement, _keys.ProtectRecordKey(targetChain), 1, EvidenceTransitions.Reserved, reservedTarget, NoFacts, targetHead));
         unit.RecordChange(new UnitChange(EvidenceStream.Placement, _keys.ProtectRecordKey(sentinelChain), 1, EvidenceTransitions.Reserved, reservedTarget, NoFacts, sentinelHead));
-        int written = await ExecuteAsync(
+        await WriteAsync(
                 session,
                 InsertPair,
                 [
@@ -443,9 +495,9 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
                     new SqlParameter("@epoch", SqlDbType.BigInt) { Value = epoch },
                     Hash("@owner", owner.Value),
                 ],
+                [targetLock.Keyed, sentinelLock.Keyed, targetLock.Keyed],
                 cancellationToken)
             .ConfigureAwait(false);
-        RequireRows(written, 3);
         return reserved;
     }
 
@@ -459,17 +511,17 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         unit.RequireLocks([identityLock, headLock]);
 
         string recordKey = _keys.ProtectRecordKey(chain);
-        CatalogRead read = await ReadRowsAsync(session, counter: false, key: null, ownerProbe: null, [identity], recordKey, cancellationToken).ConfigureAwait(false);
-        await RequireSettledAsync(session, read, cancellationToken).ConfigureAwait(false);
+        CatalogRead read = await ReadRowsAsync(session, counter: false, key: null, ownerProbe: null, [identityLock.Keyed], recordKey, cancellationToken).ConfigureAwait(false);
+        await RequireSettledAsync(session, read, [new BarrierKey(PlacementLockClass.Identity, identityLock.Keyed)], cancellationToken).ConfigureAwait(false);
         long head = CatalogRules.DecideTransition(expected, Trust(read).SingleOrDefault(row => row.Record.Identity == identity), read.HeadSequence, _registry);
         string transition = CatalogRules.TransitionName(expected.State, next);
 
-        // Decided to write: record first. The update names the whole expected row, so any row count but 1 means the row
-        // changed under K, which is inconsistent: a doom and a 503, never a quiet loss.
+        // Decided to write: record first. The update names the whole expected row, so an OUTPUT of anything but this
+        // row means the row changed under K, which is inconsistent: a doom and a 503, never a quiet loss.
         unit.RecordEffectiveChange();
         unit.RecordChange(new UnitChange(
             EvidenceStream.Placement, recordKey, head + 1, transition, new Target(identity.ShardAlias, 1, expected.PlacementEpoch), NoFacts, headLock));
-        int rows = await ExecuteAsync(
+        await WriteAsync(
                 session,
                 UpdateState,
                 [
@@ -478,11 +530,11 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
                     new SqlParameter("@from", SqlDbType.TinyInt) { Value = (byte)expected.State },
                     Hash("@owner", expected.ReservationOwner.Value),
                     new SqlParameter("@epoch", SqlDbType.BigInt) { Value = expected.PlacementEpoch },
-                    Hash("@key", _keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(expected.PlacementKey)).Keyed),
+                    Hash("@key", PlacementKeyed(expected.PlacementKey)),
                 ],
+                [identityLock.Keyed],
                 cancellationToken)
             .ConfigureAwait(false);
-        RequireRows(rows, 1);
         return new IdentityRecord(identity, expected.PlacementKey, expected.PlacementEpoch, next, expected.ReservationOwner);
     }
 
@@ -492,7 +544,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         bool counter,
         string? key,
         (ResourceType Type, ResourceId Id)? ownerProbe,
-        QualifiedIdentity[] names,
+        string[] names,
         string? head,
         CancellationToken cancellationToken)
     {
@@ -506,11 +558,17 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         if (key is not null)
         {
             parameters.Add(Hash("@key", key));
-            if (ownerProbe is { } probe)
+            IReadOnlyList<ShardDescriptor> owners = _registry.Shards;
+            if (ownerProbe is { } probe && owners.Count > 0)
             {
-                branches.Add(OwnerProbeBranch);
-                parameters.Add(Text("@ot", probe.Type.Value, 64));
-                parameters.Add(Text("@oid", probe.Id.Value, 64));
+                branches.Add(OwnerProbeBranch.Replace(
+                    "{owners}", string.Join(", ", owners.Select((_, n) => string.Create(CultureInfo.InvariantCulture, $"(@o{n}a, @o{n}k)"))), StringComparison.Ordinal));
+                for (int n = 0; n < owners.Count; n++)
+                {
+                    ShardAlias owner = owners[n].Alias;
+                    parameters.Add(Text(string.Create(CultureInfo.InvariantCulture, $"@o{n}a"), owner.Value, 32));
+                    parameters.Add(Hash(string.Create(CultureInfo.InvariantCulture, $"@o{n}k"), IdentityKeyed(new QualifiedIdentity(owner, probe.Type, probe.Id))));
+                }
             }
             else
             {
@@ -521,12 +579,10 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         if (names.Length > 0)
         {
             branches.Add(IdentityBranch.Replace(
-                "{names}", string.Join(", ", names.Select((_, n) => string.Create(CultureInfo.InvariantCulture, $"(@n{n}a, @n{n}t, @n{n}i)"))), StringComparison.Ordinal));
+                "{names}", string.Join(", ", names.Select((_, n) => string.Create(CultureInfo.InvariantCulture, $"(@n{n})"))), StringComparison.Ordinal));
             for (int n = 0; n < names.Length; n++)
             {
-                parameters.Add(Text(string.Create(CultureInfo.InvariantCulture, $"@n{n}a"), names[n].ShardAlias.Value, 32));
-                parameters.Add(Text(string.Create(CultureInfo.InvariantCulture, $"@n{n}t"), names[n].Type.Value, 64));
-                parameters.Add(Text(string.Create(CultureInfo.InvariantCulture, $"@n{n}i"), names[n].Id.Value, 64));
+                parameters.Add(Hash(string.Create(CultureInfo.InvariantCulture, $"@n{n}"), names[n]));
             }
         }
 
@@ -536,7 +592,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
             parameters.Add(Hash("@head", head));
         }
 
-        // A missing row is a valid answer here, so the read cannot detect truncation the way the writes do by count:
+        // A missing row is a valid answer here, so the read cannot detect truncation the way a write does by its OUTPUT:
         // pin ROWCOUNT inside the batch, so a nonzero session SET ROWCOUNT cannot silently drop a row it decides from.
         string hint = session.Enlisted ? " WITH (READCOMMITTEDLOCK)" : string.Empty;
         string text = "SET ROWCOUNT 0; " + string.Join(" UNION ALL ", branches).Replace("{hint}", hint, StringComparison.Ordinal) + ";";
@@ -575,24 +631,21 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     }
 
     /// <summary>
-    /// The pending-membership barrier (R6.1): every row the read consumed, whether or not the unit's locks cover it, must
-    /// have a settled latest attempt.
+    /// The pending-membership barrier (R6.1): every key the read decided on must have a settled latest attempt. That is
+    /// each input key, whether or not the read found a row for it, and every row the read consumed, whether or not the
+    /// unit's locks cover it.
     /// </summary>
     /// <remarks>
     /// Sound as a second statement after the read: an attempt's membership rows commit atomically with its catalog rows,
-    /// so a row the read saw committed has its membership committed too; this statement runs later and reads membership
-    /// and seals latest-committed; membership is never deleted; a newer attempt on a key cannot write before the older one
-    /// is settled; and the unit's own membership is written only at its commit. A newer attempt committed between the
-    /// two statements can only make the barrier ask for a settlement the read did not need.
+    /// on every key it locked, so a key the read decided on, whether it found a row there or not, has the membership of
+    /// every attempt committed before the read; this statement runs later and reads membership and seals
+    /// latest-committed; membership is never deleted; a newer attempt on a key cannot write before the older one is
+    /// settled; and the unit's own membership is written only at its commit. An attempt committed between the two
+    /// statements can only make the barrier ask for a settlement the read did not need.
     /// </remarks>
-    private async Task RequireSettledAsync(Session session, CatalogRead read, CancellationToken cancellationToken)
+    private async Task RequireSettledAsync(Session session, CatalogRead read, IReadOnlyList<BarrierKey> inputs, CancellationToken cancellationToken)
     {
-        IReadOnlyList<BarrierKey> keys = CatalogRules.BarrierKeys(read.KeyAssignment is null ? [] : [read.KeyAssignment], read.Identities);
-        if (keys.Count == 0)
-        {
-            return;
-        }
-
+        IReadOnlyList<BarrierKey> keys = CatalogRules.BarrierKeys(inputs, read.KeyAssignment is null ? [] : [read.KeyAssignment], read.Identities);
         List<SqlParameter> parameters = [];
         for (int n = 0; n < keys.Count; n++)
         {
@@ -701,11 +754,25 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         }
     }
 
-    // Runs a write and returns the row count it selected.
-    private async Task<int> ExecuteAsync(Session session, string text, IReadOnlyList<SqlParameter> parameters, CancellationToken cancellationToken)
+    // Runs a write and requires its OUTPUT to name exactly the expected keys, in any order. A write that did not produce
+    // exactly its rows is inconsistent, never a loss: every loss was decided before it.
+    private async Task WriteAsync(
+        Session session, string text, IReadOnlyList<SqlParameter> parameters, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {
-        await using SqlCommand command = Command(session, text, parameters);
-        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int rows ? rows : throw new PlacementUnavailableException();
+        List<string> written = [];
+        await using (SqlCommand command = Command(session, text, parameters))
+        await using (SqlDataReader reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                written.Add(Convert.ToHexStringLower(await reader.GetFieldValueAsync<byte[]>(0, cancellationToken).ConfigureAwait(false)));
+            }
+        }
+
+        if (!written.Order(StringComparer.Ordinal).SequenceEqual(expected.Order(StringComparer.Ordinal), StringComparer.Ordinal))
+        {
+            throw new PlacementUnavailableException();
+        }
     }
 
     // The text is composed only from this class's constants and parameter indices; every value is a parameter.
@@ -718,14 +785,10 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         return command;
     }
 
-    // A write that did not produce exactly its rows is inconsistent, never a loss: every loss was decided before it.
-    private static void RequireRows(int actual, int expected)
-    {
-        if (actual != expected)
-        {
-            throw new PlacementUnavailableException();
-        }
-    }
+    private string PlacementKeyed(PlacementKey key) => _keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(key)).Keyed;
+
+    // An identity row's [IdentityKeyId] is its exact identity's lock keyed id, so a name is a PK_Identity seek.
+    private string IdentityKeyed(QualifiedIdentity identity) => _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity)).Keyed;
 
     private static StoredAssignment AssignmentAt(SqlDataReader reader, int at) => new(
         reader.GetFieldValue<byte[]>(at),

@@ -114,7 +114,7 @@ public sealed class CatalogRulesTests
         StoredAssignment stored = StoredAssignmentOf(OtherKey, East);
         StoredIdentity row = StoredIdentityOf(Record(Target, IdentityState.Committed, OtherKey), stored);
 
-        IReadOnlyList<BarrierKey> keys = CatalogRules.BarrierKeys([input], [row]);
+        IReadOnlyList<BarrierKey> keys = CatalogRules.BarrierKeys([], [input], [row]);
 
         keys.ShouldBe(
             [
@@ -126,13 +126,23 @@ public sealed class CatalogRulesTests
     }
 
     [Fact]
-    public void TheBarrierCountsEachKeyOnceAndAnEmptyReadChecksNothing()
+    public void TheBarrierChecksEveryInputKey_WhenTheReadFindsNoRowForIt()
+    {
+        BarrierKey key = new(PlacementLockClass.Placement, KeyId(Key));
+        BarrierKey identity = new(PlacementLockClass.Identity, IdentityKeyId(Target));
+
+        // A miss is a decision too: an unsealed attempt on the key may have written the row the read did not find.
+        CatalogRules.BarrierKeys([key, identity], [], []).ShouldBe([key, identity], ignoreOrder: true);
+    }
+
+    [Fact]
+    public void TheBarrierCountsEachKeyOnce_WhetherItIsAnInputOrARowRead()
     {
         StoredAssignment input = StoredAssignmentOf(Key, East);
         StoredIdentity row = StoredIdentityOf(Record(Target, IdentityState.Committed), input);
+        BarrierKey[] inputs = [new(PlacementLockClass.Placement, KeyId(Key)), new(PlacementLockClass.Identity, IdentityKeyId(Target))];
 
-        CatalogRules.BarrierKeys([input, input], [row, row]).Count.ShouldBe(2);
-        CatalogRules.BarrierKeys([], []).ShouldBeEmpty();
+        CatalogRules.BarrierKeys([.. inputs, .. inputs], [input, input], [row, row]).Count.ShouldBe(2);
     }
 
     [Theory]

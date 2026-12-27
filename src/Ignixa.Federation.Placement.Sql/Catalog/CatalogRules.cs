@@ -75,20 +75,23 @@ internal static class CatalogRules
     }
 
     /// <summary>
-    /// Names every stored row a read consumed for the pending-membership barrier: each assignment, each identity row,
-    /// and each identity row's own stored key, whether or not the unit's locks cover it.
+    /// Names every key a read decides on for the pending-membership barrier, whether or not the unit's locks cover it:
+    /// each input key, present or not (a miss is a decision too, and an unsealed attempt may have written the row the read
+    /// did not find), each assignment read, each identity row read, and each identity row's own stored key.
     /// </summary>
+    /// <param name="inputs">The keys the read was asked about: placement keys and exact identities, as lock Keyed values.</param>
     /// <param name="assignments">The assignment rows read.</param>
     /// <param name="identities">The identity rows read.</param>
     /// <returns>Each key once.</returns>
-    internal static IReadOnlyList<BarrierKey> BarrierKeys(IEnumerable<StoredAssignment> assignments, IEnumerable<StoredIdentity> identities)
+    internal static IReadOnlyList<BarrierKey> BarrierKeys(
+        IEnumerable<BarrierKey> inputs, IEnumerable<StoredAssignment> assignments, IEnumerable<StoredIdentity> identities)
     {
         IEnumerable<BarrierKey> placements = assignments.Select(a => a.PlacementKeyId)
             .Concat(identities.Select(i => i.PlacementKeyId))
             .Concat(identities.Where(i => i.KeyAssignment is not null).Select(i => i.KeyAssignment!.PlacementKeyId))
             .Select(id => new BarrierKey(PlacementLockClass.Placement, Convert.ToHexStringLower(id)));
         IEnumerable<BarrierKey> rows = identities.Select(i => new BarrierKey(PlacementLockClass.Identity, Convert.ToHexStringLower(i.IdentityKeyId)));
-        return [.. placements.Concat(rows).Distinct()];
+        return [.. inputs.Concat(placements).Concat(rows).Distinct()];
     }
 
     /// <summary>Whether <paramref name="to"/> may follow <paramref name="from"/>.</summary>

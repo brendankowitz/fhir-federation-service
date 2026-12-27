@@ -39,9 +39,6 @@ CREATE TABLE [placement].[Identity]
     [State] tinyint NOT NULL,
     [ReservationOwner] binary(32) NOT NULL,
     CONSTRAINT [PK_Identity] PRIMARY KEY CLUSTERED ([IdentityKeyId]),
-    -- One row per name, whatever key id it was stored under: a row stored under another protector key is refused,
-    -- never duplicated, and the owner-resolved lookup of a routed create is a single seek.
-    CONSTRAINT [UQ_Identity_Name] UNIQUE ([ShardAlias], [ResourceType], [ResourceId]),
     CONSTRAINT [FK_Identity_Assignment] FOREIGN KEY ([PlacementKeyId]) REFERENCES [placement].[Assignment] ([PlacementKeyId]),
     CONSTRAINT [CK_Identity_Name] CHECK (LEN([ShardAlias]) >= 1 AND LEN([ResourceType]) >= 1 AND LEN([ResourceId]) >= 1),
     CONSTRAINT [CK_Identity_PlacementEpoch] CHECK ([PlacementEpoch] >= 1),
