@@ -400,6 +400,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         private CancellationTokenSource _expire = new();
         private CancellationToken _followed;
         private CancellationTokenRegistration _following;
+        private bool _disposed;
 
         /// <summary>Makes Data Protection read the ring again on its next use.</summary>
         public void ExpireCachedRing()
@@ -407,6 +408,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             CancellationTokenSource expired;
             lock (_gate)
             {
+                // A callback that was already waiting when the host disposed this has nothing left to expire.
+                if (_disposed)
+                {
+                    return;
+                }
+
                 expired = _expire;
                 _expire = new CancellationTokenSource();
             }
@@ -445,6 +452,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         {
             lock (_gate)
             {
+                _disposed = true;
                 _following.Unregister();
                 _expire.Dispose();
             }
