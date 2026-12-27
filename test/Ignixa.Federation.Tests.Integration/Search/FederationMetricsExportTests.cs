@@ -13,6 +13,7 @@ using Ignixa.Federation.Api.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.Http;
 using Shouldly;
@@ -159,6 +160,40 @@ public sealed class FederationMetricsExportTests
 
         await collector.WaitForAsync(e => e.Metrics.ContainsKey(FederationMetrics.HealthStatusName));
     }
+
+    // Every change of readiness reaches the collector at once, not only the first report: a host whose first report is
+    // unhealthy (capabilities still loading) and second healthy delivers both, long before the next periodic export.
+    [Fact]
+    public async Task EachChangeOfReadiness_IsExportedAtOnce_TheFirstUnhealthyAndTheHealthyAfterIt()
+    {
+        await using Collector collector = await Collector.StartAsync();
+        int reports = 0;
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
+            setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+            setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+            setup.WaitForReadiness = false;
+            setup.ConfigureServices = services =>
+            {
+                services.AddHealthChecks().AddCheck(
+                    "first-report-unhealthy",
+                    () => Interlocked.Increment(ref reports) == 1 ? HealthCheckResult.Unhealthy() : HealthCheckResult.Healthy(),
+                    tags: ["ready"]);
+                services.Configure<HealthCheckPublisherOptions>(options =>
+                {
+                    options.Delay = TimeSpan.FromMilliseconds(200);
+                    options.Period = TimeSpan.FromSeconds(1);
+                });
+            };
+        });
+
+        await collector.WaitForAsync(e => Readiness(e) == 0);
+        await collector.WaitForAsync(e => Readiness(e) == 2);
+    }
+
+    private static long? Readiness(Export export) =>
+        export.Points.FirstOrDefault(p => p.Metric == FederationMetrics.HealthStatusName)?.Value;
 
     // The same for a host with no readiness checks, whose healthy readiness is published once at start.
     [Fact]

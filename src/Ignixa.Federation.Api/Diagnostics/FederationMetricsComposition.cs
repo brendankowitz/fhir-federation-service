@@ -203,7 +203,7 @@ internal static class FederationMetricsComposition
             if (!checks.Value.Registrations.Any(check => check.Tags.Contains("ready")))
             {
                 FederationMetrics.PublishHealth(new HealthReport(new Dictionary<string, HealthReportEntry>(), TimeSpan.Zero));
-                export.RequestAfterFirstReadiness();
+                export.ReadinessPublished(ready: true);
             }
 
             return Task.CompletedTask;
@@ -230,7 +230,11 @@ internal static class FederationMetricsComposition
         private bool _running;
         private bool _stopped;
         private int _pending;
-        private int _readinessExported;
+        private const int ReadyState = 1;
+        private const int NotReadyState = 2;
+
+        // The last readiness published: 0 before any report, then ReadyState or NotReadyState.
+        private int _readiness;
         private Task _export = Task.CompletedTask;
 
         public Task StartAsync(CancellationToken cancellationToken)
@@ -270,13 +274,16 @@ internal static class FederationMetricsComposition
         private void OnBaselinesAdded(object? sender, EventArgs e) => Request();
 
         /// <summary>
-        /// Asks, once per host, for an export after the first readiness report: the startup zeros make a deployment
-        /// expected by the no-ready-replicas alert, so its readiness must reach the collector without waiting for the
-        /// periodic export. Later reports wait for it.
+        /// Asks for an export whenever overall readiness changes between ready (healthy or degraded) and not ready, the
+        /// first report included: the startup zeros make a deployment expected by the no-ready-replicas alert, so a change
+        /// in its readiness must reach the collector without waiting for the periodic export. An unchanged report asks
+        /// for nothing; overlapping requests are coalesced.
         /// </summary>
-        internal void RequestAfterFirstReadiness()
+        /// <param name="ready">Whether the report is ready (healthy or degraded).</param>
+        internal void ReadinessPublished(bool ready)
         {
-            if (Interlocked.Exchange(ref _readinessExported, 1) == 0)
+            int state = ready ? ReadyState : NotReadyState;
+            if (Interlocked.Exchange(ref _readiness, state) != state)
             {
                 Request();
             }
@@ -336,7 +343,7 @@ internal static class FederationMetricsComposition
         public Task PublishAsync(HealthReport report, CancellationToken cancellationToken)
         {
             FederationMetrics.PublishHealth(report);
-            export.RequestAfterFirstReadiness();
+            export.ReadinessPublished(ready: report.Status != HealthStatus.Unhealthy);
             return Task.CompletedTask;
         }
     }

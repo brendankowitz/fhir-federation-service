@@ -482,6 +482,32 @@ public sealed class FederationMetricsTests
         }
     }
 
+    // Only a change of readiness asks for an export: the first report, then each move between ready and not ready, never
+    // a repeated report.
+    [Fact]
+    public void TheBaselineExport_IsRequestedOnlyWhenReadinessChanges()
+    {
+        int flushes = 0;
+        var export = new FederationMetricsComposition.BaselineExport(_ =>
+        {
+            Interlocked.Increment(ref flushes);
+            return true;
+        });
+        void Settle(int expected) =>
+            SpinWait.SpinUntil(() => Volatile.Read(ref flushes) >= expected, TimeSpan.FromSeconds(10)).ShouldBeTrue($"flush {expected}");
+
+        export.ReadinessPublished(ready: false);
+        Settle(1);
+        export.ReadinessPublished(ready: false);
+        export.ReadinessPublished(ready: true);
+        Settle(2);
+        export.ReadinessPublished(ready: true);
+        export.ReadinessPublished(ready: true);
+        Thread.Sleep(200);
+
+        Volatile.Read(ref flushes).ShouldBe(2, "a repeated report asks for nothing");
+    }
+
     // However requests and shutdown interleave, shutdown never returns while a flush runs, and nothing flushes after it:
     // the provider is disposed next.
     [Fact]
