@@ -159,7 +159,10 @@ internal sealed class QualifiedWrites
         }
 
         // "." and ".." are lexically valid ids but name no resource, and a transport may normalise them to another endpoint.
-        if (id is not null && (id is "." or ".." || !ResourceId.TryParse(id, out _)))
+        // A reserved id names a gateway control identity (a sentinel or lineage marker) and is never client-addressable;
+        // it gets the same answer, so the refusal reveals nothing about the namespace.
+        if (id is not null
+            && (id is "." or ".." || !ResourceId.TryParse(id, out ResourceId? parsed) || ReservedIdNamespace.IsReserved(parsed)))
         {
             return SearchOutcome.Invalid("The resource id is not valid.");
         }

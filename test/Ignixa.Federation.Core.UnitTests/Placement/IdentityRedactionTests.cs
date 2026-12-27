@@ -25,12 +25,16 @@ public sealed class IdentityRedactionTests
     private static readonly QualifiedIdentity Identity = new(ShardAlias.Parse("k7q2"), Patient, Id);
     private static readonly ReservationOwner Owner = ReservationOwner.Parse(RawOwner);
     private static readonly IdentityRecord Row = new(Identity, Key, 1, IdentityState.Reserved, Owner);
+    private static readonly SentinelId Sentinel = SentinelId.New();
+    private static readonly ControlMarkerId Marker = ControlMarkerId.New();
 
     private static readonly IReadOnlyDictionary<Type, object> Samples = new Dictionary<Type, object>
     {
         [typeof(QualifiedIdentity)] = Identity,
         [typeof(PlacementKey)] = Key,
         [typeof(ReservationOwner)] = Owner,
+        [typeof(SentinelId)] = Sentinel,
+        [typeof(ControlMarkerId)] = Marker,
         [typeof(CreatePlacement)] = new CreatePlacement(Patient, Id, Key, RequestedShard: null),
         [typeof(ReplacePlacement)] = new ReplacePlacement(Identity, Key),
         [typeof(DeletePlacement)] = new DeletePlacement(Identity),
@@ -40,7 +44,8 @@ public sealed class IdentityRedactionTests
             new string('0', 64), 1, 1, new ActivationVersion(Guid.NewGuid(), 0), new DeletePlacement(Identity),
             [new Assignment(Key, Identity.ShardAlias, 1, 1)], [Row]),
         [typeof(AdmissionBinding)] = new AdmissionBinding(
-            new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1), [Identity]),
+            new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1), [Identity],
+            new Dictionary<QualifiedIdentity, SentinelId> { [Identity] = Sentinel }),
     };
 
     public static TheoryData<string> SampleTypes() => [.. Samples.Keys.Select(type => type.FullName!)];
@@ -93,6 +98,9 @@ public sealed class IdentityRedactionTests
             Should.Throw<ArgumentException>(() => PlacementKey.Parse(Key.Value[8..])),
             Should.Throw<ArgumentOutOfRangeException>(() => new IdentityRecord(Identity, Key, 0, IdentityState.Reserved, Owner)),
             Should.Throw<ArgumentOutOfRangeException>(() => new IdentityRecord(Identity, Key, 1, (IdentityState)99, Owner)),
+            Should.Throw<ArgumentException>(() => new AdmissionBinding(
+                new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1),
+                [Identity, Sentinel.For(Identity)])),
         ];
 
         foreach (Exception failure in failures)
@@ -107,6 +115,8 @@ public sealed class IdentityRedactionTests
         text.ShouldNotContain(RawId);
         text.ShouldNotContain(RawOwner);
         text.ShouldNotContain(Key.Value);
+        text.ShouldNotContain(Sentinel.Value.Value, Case.Insensitive);
+        text.ShouldNotContain(Marker.Value.Value, Case.Insensitive);
     }
 
     // A value is identity-bearing if a field (including a backing field) holds a raw identity directly, inside a

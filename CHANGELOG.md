@@ -15,6 +15,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `POST /shards/{alias}/[type]` and `PUT`/`DELETE /shards/{alias}/[type]/[id]` are authenticated, authorized and
   validated (including a required `Idempotency-Key`), then refused with 503 `transient`: no write is dispatched and no
   write credential is acquired until the mutation ledger exists. Disabled, every write keeps the v1 405.
+- **Reserved control id namespace (vNext, dispatch still disabled).** Resource ids starting `ixfed-`, in any letter
+  case, are reserved for gateway control identities (create sentinels and shard lineage markers) and refused with
+  `400` `invalid` on qualified writes, the same answer as any other invalid id.
 
 ### Upgrade notes
 

@@ -89,7 +89,7 @@ The 2025 prototype (≈14.5K LOC) proved the execution patterns but was coupled 
 }
 ```
 
-- `BaseUrl` is client-visible (it forms `fullUrl`). `Alias` is a short, stable, URL-safe name used in the federation-proxied read route, the `source-shard` extension and logs.
+- `BaseUrl` is client-visible (it forms `fullUrl`). `Alias` is a short, stable, URL-safe name used in the federation-proxied read route, the `source-shard` extension and logs. Once writes have been activated on a shard, its alias is bound to its `Id` for good: the registry refuses renaming it, and an alias is never reused for another `Id`, even after the shard is removed. Renaming means registering a new shard, with a new lineage.
 - `LinkBaseAliases` lists other base forms the shard is known by (custom domain, private-link host); references and backend links in any listed form are normalised to `BaseUrl`.
 - Shard **ordinal** = registry position; it defines unsorted emission order and the sort tie-break.
 - Registry version = content hash of `(Id, Alias, BaseUrl, LinkBaseAliases, Profile, ordinal)` **[call]**. Static configuration in v1.
@@ -107,7 +107,7 @@ The 2025 prototype (≈14.5K LOC) proved the execution patterns but was coupled 
 | `GET [base]/[type]/[id]` | 400 — ambiguous without a shard; OperationOutcome points at `fullUrl` or the proxied route. |
 | `[base]?_type=…`, `[base]/shards/{alias}/[type]?…`, vread, `_history` | 501 with OperationOutcome (v2). |
 | PUT / PATCH / DELETE / `$op` | 405 / 501 with OperationOutcome. |
-| `POST [base]/shards/{alias}/[type]`, `PUT`/`DELETE [base]/shards/{alias}/[type]/[id]` | vNext [V1](../../vnext/decisions.md#v1), off by default: 405 as above. Enabled, admitted with a write role and the shard's write credential, then 503 `transient` until the mutation ledger exists ([A1](../../vnext/write-placement.md#a1-implementation)). |
+| `POST [base]/shards/{alias}/[type]`, `PUT`/`DELETE [base]/shards/{alias}/[type]/[id]` | vNext [V1](../../vnext/decisions.md#v1), off by default: 405 as above. Enabled, admitted with a write role and the shard's write credential, then 503 `transient` until the mutation ledger exists ([A1](../../vnext/write-placement.md#a1-implementation)). An `{id}` in the reserved control namespace (`ixfed-`, any case) is `400`, as `.` and `..` are, before any reservation ([reserved ids](../../vnext/write-placement.md#reserved-id-namespaces)). |
 
 JSON only in v1 (`application/fhir+json`); `_format=xml` → 415 **[call]**.
 
