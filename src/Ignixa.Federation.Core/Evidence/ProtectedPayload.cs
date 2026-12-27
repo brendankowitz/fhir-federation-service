@@ -314,8 +314,9 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
             ExpectProperty(ref reader, "keyVersion"u8, next);
             next += QuotedNameAndColon("keyVersion"u8);
 
-            // JSON's number grammar has no sign or leading zero, and TryGetInt32 refuses a fraction or exponent, so a
-            // positive key version read here has exactly one text: its digits.
+            // JSON's number grammar has no plus sign or leading zero, the > 0 check refuses a minus sign, and
+            // TryGetInt32 refuses a fraction or exponent, so a positive key version read here has exactly one text: its
+            // digits.
             Expect(reader.Read() && reader.TokenType == JsonTokenType.Number && reader.TokenStartIndex == next);
             Expect(reader.TryGetInt32(out int keyVersion) && keyVersion > 0);
             next += ValueLength(ref reader) + 1;
