@@ -15,10 +15,14 @@ namespace Ignixa.Federation.Core.Placement;
 /// canonical.
 /// </para>
 /// <para>
-/// Obligation, enforced later: provisioning records the marker in the lineage register before writing it to the
-/// backend, so a crash in between cannot leave an unregistered marker on the backend. The reserved-id activation
-/// check, when built, exempts only a marker the register holds for the shard, current or retired, with the same type
-/// and canonical id by ordinal comparison; any other reserved id on the shard refuses activation.
+/// Obligation, enforced later: provisioning runs under the closed, fenced shard, in this order. First a census finds
+/// no reserved id on the shard, current or in history, other than the shard's already registered markers. Then the
+/// lineage register records the marker (resource type, id and a digest of its exact content, which includes a fresh
+/// random nonce). Last, the marker is written create-only. Registering after the census means no resource already on
+/// the shard can pass as the marker; registering before the write means a crash in between cannot leave an
+/// unregistered marker on the backend, and provisioning resumes with the same registered marker. The reserved-id
+/// activation check, when built, exempts only a marker the register holds for the shard, current or retired, with the
+/// same type and canonical id by ordinal comparison; any other reserved id on the shard refuses activation.
 /// </para>
 /// </remarks>
 public sealed record ControlMarkerId

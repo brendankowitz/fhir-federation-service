@@ -69,9 +69,10 @@ public interface IBackendLineageAuthority
     /// lineage the generation advance produced.
     /// </para>
     /// <para>
-    /// A recovery rebuilt with <see cref="LineageRecovery.Restore"/> carries no trust: the register accepts a step only
-    /// as the successor of the recovery it has persisted itself, and never reaches
-    /// <see cref="LineageRecoveryStep.WitnessVerified"/> from a caller's restored recovery.
+    /// A <see cref="LineageRecovery"/> value carries no trust, whatever built it; all trust comes from this check. The
+    /// register checks every step against the recovery it has persisted itself, the step's sealed evidence and the
+    /// authenticated witness, the same way for a value from <see cref="LineageRecovery.Restore"/> as for any other, so
+    /// a recovery resumed after a restart gets the same check and can proceed.
     /// </para>
     /// <para>
     /// Recording the <see cref="LineageRecoveryStep.GenerationAdvanced"/> step <em>is</em> the generation advance, and
