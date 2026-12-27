@@ -2,7 +2,7 @@ namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
 /// Runs a placement unit body under a declared lock set and restarts it from scratch when the body discovers an
-/// undeclared dependency or an unsealed predecessor.
+/// undeclared dependency or an unsealed predecessor, or when the store chose the unit as a deadlock victim.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -30,13 +30,22 @@ namespace Ignixa.Federation.Core.Placement;
 /// send permit.
 /// </para>
 /// <para>
+/// <b>Deadlock victims.</b> When opening the unit or the live body throws <see cref="PlacementDeadlockVictimException"/>,
+/// the store has already rolled the transaction back, so the runner disposes the unit (when there is one) and opens a
+/// fresh unit under the same set and control stages (after a widening, the widened set and stages). Like widening,
+/// this happens only before <see cref="IPlacementUnitOfWork.CommitStarted"/>. Only <c>IPlacementCatalog.BeginAsync</c>
+/// and operations on an open unit raise it; every other catalog, recovery or settlement entry point reports a deadlock
+/// as the payload-free <see cref="PlacementUnavailableException"/>, so a settle delegate's deadlock is a 503, never a
+/// restart.
+/// </para>
+/// <para>
 /// <b>What survives a restart.</b> Only values the caller froze outside the body, such as the request fingerprint,
 /// allocated POST identifiers and frozen transaction mappings. Snapshots, provisional results, locked-read proofs
 /// and attempt GUIDs never survive; each unit assigns its own attempt GUID.
 /// </para>
 /// <para>
-/// <b>Bounds.</b> Widening and settlement share one budget: at most <see cref="MaxRestarts"/> restarts follow the
-/// first attempt, all under the caller's cancellation and deadline; one more request of either kind throws a
+/// <b>Bounds.</b> Widening, settlement and deadlock restarts share one budget: at most <see cref="MaxRestarts"/> restarts
+/// follow the first attempt, all under the caller's cancellation and deadline; one more request of any kind throws a
 /// payload-free <see cref="PlacementUnavailableException"/> (503). Only a request thrown by the live body restarts or
 /// settles, only before <see cref="IPlacementUnitOfWork.CommitStarted"/>, which the runner reads before disposing the
 /// unit, and only after the unit's disposal succeeds. Once commit has begun COMMIT may have been sent, so a request
@@ -59,12 +68,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// </remarks>
 public static class PlacementUnitRunner
 {
-    /// <summary>The number of restarts, for widening and settlement together, allowed after the first attempt.</summary>
+    /// <summary>The number of restarts, for widening, settlement and deadlock victims together, allowed after the first attempt.</summary>
     public const int MaxRestarts = 3;
 
     /// <summary>
-    /// Runs <paramref name="body"/> in a unit under <paramref name="initial"/>, restarting on widening or after
-    /// settling an unsealed predecessor.
+    /// Runs <paramref name="body"/> in a unit under <paramref name="initial"/>, restarting on widening, after settling an
+    /// unsealed predecessor, or when the unit was chosen as a deadlock victim.
     /// </summary>
     /// <remarks>
     /// Attempts open K-only units with <see cref="IPlacementCatalog.BeginAsync(PlacementLockSet, CancellationToken)"/>
@@ -87,7 +96,8 @@ public static class PlacementUnitRunner
     /// <returns>The result of the attempt that completed.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
-    /// The body still required widening or settlement after <see cref="MaxRestarts"/> restarts, required either after
+    /// Opening the unit or the body still required widening, settlement or a deadlock-victim restart after
+    /// <see cref="MaxRestarts"/> restarts, the body required any of the three after
     /// <see cref="IPlacementUnitOfWork.CommitStarted"/>, or settlement threw or reported any outcome other than
     /// <see cref="Evidence.AttemptOutcome.CommittedSealed"/> or <see cref="Evidence.AttemptOutcome.ProvenRolledBack"/>.
     /// </exception>
@@ -111,14 +121,16 @@ public static class PlacementUnitRunner
 
     /// <summary>
     /// Runs <paramref name="body"/> in a unit that holds <paramref name="stages"/> and <paramref name="initial"/>,
-    /// restarting on widening or after settling an unsealed predecessor.
+    /// restarting on widening, after settling an unsealed predecessor, or when the unit was chosen as a deadlock
+    /// victim.
     /// </summary>
     /// <remarks>
     /// Every attempt, each restart included, opens its unit with
     /// <see cref="IPlacementCatalog.BeginAsync(PlacementControlStages, PlacementLockSet, CancellationToken)"/>. A
     /// widened restart declares the union of the held stages and
     /// <see cref="PlacementLockWideningRequiredException.RequiredStages"/>, each stage in its stronger mode, so a restart
-    /// may add or strengthen a stage but never drops or weakens one. A restart after settlement keeps the held stages.
+    /// may add or strengthen a stage but never drops or weakens one. A restart after settlement or a deadlock victim
+    /// keeps the held stages.
     /// Restart, settlement, bounds and outcome rules are those of the K-only overload.
     /// </remarks>
     /// <typeparam name="T">The body's result.</typeparam>
@@ -154,7 +166,7 @@ public static class PlacementUnitRunner
     }
 
     // A run holds no stages until its declaration or a widening requires some; once held, a stage is carried into every
-    // later attempt, widened and post-settlement restarts alike, and only ever strengthened.
+    // later attempt, widened, post-settlement and deadlock-victim restarts alike, and only ever strengthened.
     private static async Task<T> RunCoreAsync<T>(
         IPlacementCatalog catalog,
         PlacementControlStages? stages,
@@ -170,9 +182,21 @@ public static class PlacementUnitRunner
             PlacementLockSet next = locks;
             PlacementControlStages? nextStages = stages;
             Guid? predecessor = null;
-            IPlacementUnitOfWork unit = await (stages is null
-                ? catalog.BeginAsync(locks, cancellationToken)
-                : catalog.BeginAsync(stages, locks, cancellationToken)).ConfigureAwait(false);
+            IPlacementUnitOfWork unit;
+            try
+            {
+                unit = await (stages is null
+                    ? catalog.BeginAsync(locks, cancellationToken)
+                    : catalog.BeginAsync(stages, locks, cancellationToken)).ConfigureAwait(false);
+            }
+            catch (PlacementDeadlockVictimException)
+            {
+                // The provider rolled the opening transaction back before throwing, so nothing is held: restart under
+                // the current set and stages, the widened ones after a widening.
+                ThrowIfRestartRefused(unit: null, restarts);
+                continue;
+            }
+
             await using (unit.ConfigureAwait(false))
             {
                 try
@@ -199,10 +223,15 @@ public static class PlacementUnitRunner
                     ThrowIfRestartRefused(unit, restarts);
                     predecessor = pending.PredecessorAttemptId;
                 }
+                catch (PlacementDeadlockVictimException)
+                {
+                    ThrowIfRestartRefused(unit, restarts);
+                }
             }
 
-            // Reached only when the live body asked to widen or settle and disposal then succeeded, so no lock is
-            // held here; a disposal failure, either request included, propagated above like any other failure.
+            // Reached only when the live body asked to widen, settle or restart as a deadlock victim and disposal then
+            // succeeded, so no lock is held here; a disposal failure, any such request included, propagated above like
+            // any other failure.
             if (predecessor is Guid attempt)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -216,9 +245,9 @@ public static class PlacementUnitRunner
 
     // Read the phase while the unit is live: once commit has begun COMMIT may have been sent, so the outcome goes to
     // settlement by the caller, never to a restart here.
-    private static void ThrowIfRestartRefused(IPlacementUnitOfWork unit, int restarts)
+    private static void ThrowIfRestartRefused(IPlacementUnitOfWork? unit, int restarts)
     {
-        if (unit.CommitStarted || restarts == MaxRestarts)
+        if (unit?.CommitStarted == true || restarts == MaxRestarts)
         {
             throw new PlacementUnavailableException();
         }

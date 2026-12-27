@@ -615,6 +615,157 @@ public sealed class PlacementUnitRunnerTests
         catalog.Units.ShouldAllBe(u => u.Disposed);
     }
 
+    // A deadlock victim found while the unit opens (taking F or K) holds nothing: the provider rolled back before returning,
+    // so the runner opens a fresh unit under the same set.
+    [Fact]
+    public async Task Run_RestartsADeadlockVictimWhileOpeningUnderTheSameLocks()
+    {
+        var catalog = new FakeCatalog { DeadlockOnBegin = attempt => attempt == 1 };
+
+        int result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) => FinishAsync(unit, 7, token), NoSettle, TestContext.Current.CancellationToken);
+
+        result.ShouldBe(7);
+        catalog.Begun.ShouldBe([Initial, Initial]);
+        catalog.Units.Count.ShouldBe(1);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    [Fact]
+    public async Task Run_RestartsADeadlockVictimFromTheBodyAndRerunsTheWholeBodyInAFreshUnit()
+    {
+        var catalog = new FakeCatalog();
+        var seen = new List<IPlacementUnitOfWork>();
+
+        string result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, _) =>
+        {
+            seen.Add(unit);
+            return seen.Count == 1 ? throw new PlacementDeadlockVictimException() : FinishAsync(unit, "done", CancellationToken.None);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        result.ShouldBe("done");
+        catalog.Begun.ShouldBe([Initial, Initial]);
+        seen[1].ShouldNotBeSameAs(seen[0]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+        catalog.BegunWhileAnotherUnitWasOpen.ShouldBeFalse();
+    }
+
+    // Deadlocks, widening and settlement draw on one budget of three restarts; the fifth attempt is never made.
+    [Fact]
+    public async Task Run_SharesOneRestartBudgetBetweenDeadlocksWideningAndSettlement()
+    {
+        var catalog = new FakeCatalog { DeadlockOnBegin = attempt => attempt == 1 };
+        var settle = new SettleProbe(AttemptOutcome.ProvenRolledBack);
+        int calls = 0;
+
+        PlacementUnavailableException error = await Should.ThrowAsync<PlacementUnavailableException>(() =>
+            PlacementUnitRunner.RunAsync<int>(catalog, Initial, (unit, _) =>
+            {
+                calls++;
+                throw calls switch
+                {
+                    1 => new PlacementLockWideningRequiredException(unit.Locks, [Ledger]),
+                    2 => new PlacementSettlementRequiredException(Predecessor),
+                    _ => new PlacementDeadlockVictimException(),
+                };
+            }, settle.SettleAsync, TestContext.Current.CancellationToken));
+
+        catalog.Begun.Count.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
+        calls.ShouldBe(PlacementUnitRunner.MaxRestarts);
+        settle.Count.ShouldBe(1);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+        error.InnerException.ShouldBeNull();
+    }
+
+    // A deadlock while reopening after a widening restarts under the widened set, never the initial one.
+    [Fact]
+    public async Task Run_ADeadlockOnTheRestartAfterAWidening_ReopensUnderTheWidenedSet()
+    {
+        var catalog = new FakeCatalog { DeadlockOnBegin = attempt => attempt == 2 };
+        PlacementLockSet widened = PlacementLockSet.Create([Ledger, Placement]);
+        int calls = 0;
+
+        int result = await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1
+                ? throw new PlacementLockWideningRequiredException(unit.Locks, [Ledger])
+                : FinishAsync(unit, unit.Locks.Keys.Count, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        result.ShouldBe(2);
+        catalog.Begun.ShouldBe([Initial, widened, widened]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    // A deadlock while reopening after a widening that promoted a K-only run to stages reopens through the stages
+    // overload with the widened set and stages, never the initial set or no stages.
+    [Fact]
+    public async Task Run_ADeadlockOnTheRestartAfterAStagesWidening_ReopensWithTheWidenedSetAndStages()
+    {
+        var catalog = new FakeCatalog { DeadlockOnBegin = attempt => attempt == 2 };
+        PlacementControlStages required = PlacementControlStages.ForAuthorization(ShardAlias.Parse("east"));
+        PlacementLockSet widened = PlacementLockSet.Create([Ledger, Placement]);
+        var seen = new List<PlacementControlStages?>();
+
+        await PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) =>
+        {
+            seen.Add(unit.Stages);
+            return seen.Count == 1
+                ? throw new PlacementLockWideningRequiredException(unit.Locks, unit.Stages, [Ledger], required)
+                : FinishAsync(unit, 0, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        catalog.Begun.ShouldBe([Initial, widened, widened]);
+        catalog.BegunStages.ShouldBe([null, required, required]);
+        seen.ShouldBe([null, required]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
+    // A deadlock victim in the body of a staged run restarts holding the same stages: a restart never drops one.
+    [Fact]
+    public async Task Run_RestartsADeadlockVictimFromAStagedBodyWithTheHeldStages()
+    {
+        var catalog = new FakeCatalog();
+        PlacementControlStages stages = PlacementControlStages.ForAuthorization(ShardAlias.Parse("east"));
+        int calls = 0;
+
+        await PlacementUnitRunner.RunAsync(catalog, stages, Initial, (unit, token) =>
+        {
+            calls++;
+            return calls == 1 ? throw new PlacementDeadlockVictimException() : FinishAsync(unit, 0, token);
+        }, NoSettle, TestContext.Current.CancellationToken);
+
+        catalog.BegunStages.ShouldBe([stages, stages]);
+        catalog.Begun.ShouldBe([Initial, Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+        catalog.BegunWhileAnotherUnitWasOpen.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Run_GivesUpWhenOpeningKeepsDeadlocking()
+    {
+        var catalog = new FakeCatalog { DeadlockOnBegin = _ => true };
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() =>
+            PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) => FinishAsync(unit, 1, token), NoSettle, TestContext.Current.CancellationToken));
+
+        catalog.Begun.Count.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
+        catalog.Units.ShouldBeEmpty();
+    }
+
+    // Once commit has begun COMMIT may have been sent, so a deadlock then is an uncertain outcome for settlement, never a restart.
+    [Fact]
+    public async Task Run_NeverRestartsADeadlockOnceCommitHasStarted()
+    {
+        var catalog = new FakeCatalog { DeadlockOnCommit = true };
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() =>
+            PlacementUnitRunner.RunAsync(catalog, Initial, (unit, token) => FinishAsync(unit, 1, token), NoSettle, TestContext.Current.CancellationToken));
+
+        catalog.Begun.ShouldBe([Initial]);
+        catalog.Units.ShouldAllBe(u => u.Disposed);
+    }
+
     // A body completes its unit through CommitAsync, here with no effective change, before returning its result.
     private static async Task<T> FinishAsync<T>(IPlacementUnitOfWork unit, T result, CancellationToken cancellationToken)
     {
@@ -634,14 +785,14 @@ public sealed class PlacementUnitRunnerTests
 
     // Counts settlement attempts so a test can assert zero after the run, outside the runner's catch block: a
     // failure thrown from inside settlement would be turned into the PlacementUnavailableException some tests expect.
-    private sealed class SettleProbe
+    private sealed class SettleProbe(AttemptOutcome outcome = AttemptOutcome.Uncertain)
     {
         public int Count { get; private set; }
 
         public Task<AttemptOutcome> SettleAsync(Guid predecessorAttemptId, CancellationToken cancellationToken)
         {
             Count++;
-            return Task.FromResult(AttemptOutcome.Uncertain);
+            return Task.FromResult(outcome);
         }
     }
 
@@ -668,6 +819,12 @@ public sealed class PlacementUnitRunnerTests
         /// <summary>When set, each unit's <c>CommitAsync</c> marks commit started and then fails with an uncertain outcome.</summary>
         public bool FailOnCommit { get; init; }
 
+        /// <summary>When it returns true for an attempt (1-based), opening that unit reports a deadlock victim and yields no unit.</summary>
+        public Func<int, bool>? DeadlockOnBegin { get; init; }
+
+        /// <summary>When set, each unit's <c>CommitAsync</c> marks commit started and then reports a deadlock victim.</summary>
+        public bool DeadlockOnCommit { get; init; }
+
         public Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default) =>
             Open(null, locks, cancellationToken);
 
@@ -680,7 +837,12 @@ public sealed class PlacementUnitRunnerTests
             BegunWhileAnotherUnitWasOpen |= Units.Any(u => !u.Disposed);
             Begun.Add(locks);
             BegunStages.Add(stages);
-            var unit = new FakeUnit(stages, locks, WidenOnCommit, WidenOnDispose, SettleOnDispose, FailOnCommit);
+            if (DeadlockOnBegin?.Invoke(Begun.Count) == true)
+            {
+                throw new PlacementDeadlockVictimException();
+            }
+
+            var unit = new FakeUnit(stages, locks, WidenOnCommit, WidenOnDispose, SettleOnDispose, FailOnCommit, DeadlockOnCommit);
             Units.Add(unit);
             return Task.FromResult<IPlacementUnitOfWork>(unit);
         }
@@ -701,7 +863,7 @@ public sealed class PlacementUnitRunnerTests
             throw new NotSupportedException();
     }
 
-    private sealed class FakeUnit(PlacementControlStages? stages, PlacementLockSet locks, PlacementLockKey[]? widenOnCommit, PlacementLockKey[]? widenOnDispose, Guid? settleOnDispose, bool failOnCommit) : IPlacementUnitOfWork
+    private sealed class FakeUnit(PlacementControlStages? stages, PlacementLockSet locks, PlacementLockKey[]? widenOnCommit, PlacementLockKey[]? widenOnDispose, Guid? settleOnDispose, bool failOnCommit, bool deadlockOnCommit = false) : IPlacementUnitOfWork
     {
         private bool _commitStarted;
         private bool _staged;
@@ -748,6 +910,11 @@ public sealed class PlacementUnitRunnerTests
             if (failOnCommit)
             {
                 throw new PlacementUnavailableException();
+            }
+
+            if (deadlockOnCommit)
+            {
+                throw new PlacementDeadlockVictimException();
             }
 
             _outcome = _staged ? PlacementUnitOutcome.CommittedAndSealed : PlacementUnitOutcome.NoEffectiveChange;

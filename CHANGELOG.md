@@ -107,6 +107,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   shard, at or below that shard's prior epoch, once `IDispatchFence.VerifyAsync` has reverified it in the same unit.
   Lease expiry is never termination. See [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
+- **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
+  when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.
+  `PlacementUnitRunner` restarts on it from `BeginAsync` (nothing held) or from the live body (after disposal), under
+  the same lock set and control stages (the widened ones after a widening), within the budget of three restarts it
+  shares with widening and settlement, and never once `CommitStarted` is set.
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
