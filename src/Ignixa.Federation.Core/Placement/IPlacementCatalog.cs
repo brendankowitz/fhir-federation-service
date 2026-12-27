@@ -142,7 +142,16 @@ public interface IPlacementCatalog
     /// <param name="identity">The exact identity.</param>
     /// <param name="unit">The unit to borrow, or <see langword="null"/> for a standalone short read transaction.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
-    /// <returns>The row, or <see langword="null"/> only when the identity is proven absent.</returns>
+    /// <returns>
+    /// The row, or <see langword="null"/> only when the identity is proven absent. A stored row in the reserved root is
+    /// returned only as a canonical sentinel in <see cref="IdentityState.Reserved"/>; any other is never returned and
+    /// never read as absent.
+    /// </returns>
+    /// <exception cref="PlacementUnavailableException">
+    /// Provider failure, an activation or database mismatch, or inconsistent persisted data (see the Failures remarks),
+    /// including a stored row in the reserved root that is not a canonical <see cref="SentinelId"/> in
+    /// <see cref="IdentityState.Reserved"/>.
+    /// </exception>
     Task<IdentityRecord?> FindIdentityAsync(
         QualifiedIdentity identity,
         IPlacementUnitOfWork? unit = null,
@@ -252,6 +261,10 @@ public interface IPlacementCatalog
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="identity"/> is in the reserved root; until issue #113 supplies the pairing, a conforming provider
+    /// refuses it before any read or insert.
+    /// </exception>
     /// <exception cref="PlacementConflictException">
     /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
     /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise

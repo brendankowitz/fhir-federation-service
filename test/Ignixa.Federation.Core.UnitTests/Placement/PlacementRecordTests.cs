@@ -82,8 +82,10 @@ public sealed class PlacementRecordTests
         QualifiedIdentity sentinel = SentinelId.New().For(Identity);
 
         new IdentityRecord(sentinel, Partition, 1, IdentityState.Reserved, Owner).Identity.ShouldBe(sentinel);
-        Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Committed, Owner));
-        Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Retired, Owner));
+        Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Committed, Owner))
+            .ParamName.ShouldBe("Identity");
+        Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Retired, Owner))
+            .ParamName.ShouldBe("Identity");
     }
 
     [Theory]
@@ -97,7 +99,8 @@ public sealed class PlacementRecordTests
     {
         var reserved = new QualifiedIdentity(East, Patient, ResourceId.Parse(id));
 
-        Should.Throw<ArgumentException>(() => new IdentityRecord(reserved, Partition, 1, IdentityState.Reserved, Owner));
+        Should.Throw<ArgumentException>(() => new IdentityRecord(reserved, Partition, 1, IdentityState.Reserved, Owner))
+            .ParamName.ShouldBe("Identity");
     }
 
     [Theory]
