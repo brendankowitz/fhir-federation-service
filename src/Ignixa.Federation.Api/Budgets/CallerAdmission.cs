@@ -295,16 +295,23 @@ internal sealed class CallerAdmission
     /// </summary>
     internal static long FullAt(long refilled, double missing, double tokensPerSecond, long frequency)
     {
-        double units = Math.Ceiling(missing / tokensPerSecond * frequency);
+        double seconds = missing / tokensPerSecond;
+        if (double.IsNaN(seconds) || seconds <= 0)
+        {
+            return double.IsNaN(seconds) ? long.MaxValue : refilled;
+        }
 
-        // From any refilled (at least -2^63), a wait of 2^64 or more ends past long.MaxValue. Below 2^64 every double
-        // converts to an Int128 exactly, and the sum is computed there and then clamped.
-        if (double.IsNaN(units) || units >= TwoToThe64)
+        // Whole seconds times the frequency are exact in Int128, so the frequency is never rounded to a double for them;
+        // only the sub-second part is, and it is rounded up. From any refilled (at least -2^63), 2^64 or more whole
+        // seconds end past long.MaxValue at any frequency of at least one.
+        double whole = Math.Floor(seconds);
+        if (whole >= TwoToThe64)
         {
             return long.MaxValue;
         }
 
-        Int128 fullAt = refilled + (Int128)Math.Max(0, units);
+        Int128 wait = (Int128)whole * frequency + (Int128)Math.Ceiling((seconds - whole) * frequency);
+        Int128 fullAt = refilled + wait;
         return fullAt > long.MaxValue ? long.MaxValue : (long)fullAt;
     }
 

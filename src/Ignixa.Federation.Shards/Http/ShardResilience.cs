@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Diagnostics;
 using Polly;
 using Polly.CircuitBreaker;
 using Polly.Retry;
@@ -83,6 +84,7 @@ public sealed class ShardResilience
                 ShouldHandle = args => ValueTask.FromResult(args.Outcome.Exception is ShardCallException { Fault: ShardFault.Transient }),
             })
             .Build();
+        ShardMetrics.Track(this);
     }
 
     private enum Phase
@@ -96,6 +98,25 @@ public sealed class ShardResilience
     public ShardId Shard => _shard.Id;
 
     internal bool IsFor(ShardDescriptor shard) => ReferenceEquals(_shard, shard);
+
+    /// <summary>
+    /// Reads the state for the breaker gauge: 0 closed, 1 open, 2 half-open. The circuit leaves open only when an attempt
+    /// arrives after the break, so an open circuit whose break has elapsed reports 2: its next attempt is the probe.
+    /// </summary>
+    internal (string Alias, int State) Observe()
+    {
+        DateTimeOffset now = _clock.GetUtcNow();
+        lock (_gate)
+        {
+            int state = _phase switch
+            {
+                Phase.Closed => 0,
+                Phase.Open when now < _openUntil => 1,
+                _ => 2,
+            };
+            return (_shard.Alias.Value, state);
+        }
+    }
 
     internal async Task<T> ExecuteAsync<T>(bool retry, Func<CancellationToken, ValueTask<T>> attempt, CancellationToken cancellationToken) =>
         retry
@@ -151,6 +172,7 @@ public sealed class ShardResilience
             if (_phase == Phase.Open && now >= _openUntil)
             {
                 _phase = Phase.HalfOpen;
+                ShardMetrics.RecordTransition(_shard.Alias.Value, "half_open");
                 return _generation;
             }
 
@@ -177,6 +199,7 @@ public sealed class ShardResilience
                     _phase = Phase.Closed;
                     _window = new ClosedWindow(_clock);
                     _generation++;
+                    ShardMetrics.RecordTransition(_shard.Alias.Value, "closed");
                 }
                 else if (CountsAgainstBackend(exception))
                 {
@@ -204,6 +227,7 @@ public sealed class ShardResilience
         _openUntil = _clock.GetUtcNow() + BreakDuration;
         _phase = Phase.Open;
         _generation++;
+        ShardMetrics.RecordTransition(_shard.Alias.Value, "open");
     }
 
     // One closed generation's sampling window: Polly's breaker, fed only outcomes that have already ended, so it decides

@@ -1,0 +1,182 @@
+# Prometheus alerting rules for Ignixa Federation (design spec §14; docs/site/observability.md has the runbook for each).
+#
+# Metric names are the OpenTelemetry instruments as Prometheus receives them over OTLP: dots become underscores,
+# counters gain _total, and a histogram in seconds gains _seconds (federation.request.duration ->
+# federation_request_duration_seconds_bucket). Each replica is one `instance`. Thresholds marked STARTING are not
+# measured on native backends: tune them on your own traffic.
+groups:
+  - name: ignixa-federation
+    rules:
+      # A shard keeps failing while calls keep arriving. The circuit leaves open only when an attempt arrives after its
+      # 15 s break, and that attempt is the probe; each failed probe re-opens it. Three opens in 10 minutes on one
+      # replica's breaker means the trip and at least two failed probes: the shard stayed down for at least two break
+      # periods while callers wanted it. The state alone is not enough: an idle shard stays open (or half-open)
+      # indefinitely after a single blip, and a scrape may land on half-open (2) during a real outage, so any non-zero
+      # state counts. Each replica has its own breaker, so opens are counted per replica, never summed across them: one
+      # blip trips every replica once.
+      - alert: FederationShardBreakerOpen
+        expr: |
+          max by (shard) (
+            (federation_shard_breaker_state > 0)
+            and on (shard, instance)
+            (sum by (shard, instance) (increase(federation_shard_breaker_transitions_total{to="open"}[10m])) >= 3)
+          )
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Shard {{ $labels.shard }} keeps failing; its circuit breaker keeps re-opening."
+
+      # Failures the shard or the wire caused, as a share of calls that reached it. federation_shard_calls_total counts only
+      # calls that reached the network; refusals before any send (open circuit, credential, oversized request) are in
+      # federation_shard_calls_unsent_total instead. client_error and not_found are answers a caller can provoke, so they
+      # count only in the denominator; cancelled (the caller gave up mid-call) is left out of both.
+      # STARTING: 5% is about 50 times the 0.1% injected per-owner failure rate in the measured load test, and well below
+      # the breaker's 50%. The guard needs 100 calls in 10 minutes.
+      - alert: FederationShardErrorRatio
+        expr: |
+          (
+            sum by (shard) (rate(federation_shard_calls_total{outcome=~"timeout|throttled|server_error|transport|malformed"}[10m]))
+            /
+            sum by (shard) (rate(federation_shard_calls_total{outcome!="cancelled"}[10m]))
+          ) > 0.05
+          and on (shard)
+          sum by (shard) (increase(federation_shard_calls_total{outcome!="cancelled"}[10m])) >= 100
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "More than 5% of calls to shard {{ $labels.shard }} are failing."
+
+      # The federation's own credential is refused by the shard (auth_failure, on the wire) or cannot be obtained at all
+      # (credential_unavailable, before any send). Credentials do not heal themselves.
+      - alert: FederationShardAuthFailing
+        expr: |
+          sum by (shard) (
+            increase(federation_shard_calls_total{outcome="auth_failure"}[15m])
+            or increase(federation_shard_calls_unsent_total{reason="credential_unavailable"}[15m])
+          ) >= 3
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "The federation credential for shard {{ $labels.shard }} is refused or unavailable."
+
+      # No replica is ready, by the overall readiness each replica publishes (healthy or degraded is ready; a replica with
+      # no readiness checks reports healthy). With no series at all, `or vector(0)` counts zero ready. Pushed series get
+      # no staleness markers: a replica that dies keeps its last value until Prometheus's lookback window (5m by default)
+      # passes its last export, so a dead fleet pages at most lookback + one export interval + `for` after the last push.
+      - alert: FederationNoReadyReplicas
+        expr: |
+          (count(federation_health_status >= 1) or vector(0)) == 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "No federation replica is ready."
+
+      - alert: FederationReplicaNotReady
+        expr: |
+          min by (instance, check) (federation_health_check_status) == 0
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replica {{ $labels.instance }} is not ready: check {{ $labels.check }} is unhealthy."
+
+      # Degraded keeps a replica ready (for example, the write path is unavailable while reads still work).
+      - alert: FederationReplicaDegraded
+        expr: |
+          min by (instance, check) (federation_health_check_status) == 1
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replica {{ $labels.instance }} is degraded: check {{ $labels.check }}."
+
+      # STARTING: a principal is throttled only past 1,200 a minute (burst 100) or 4 concurrent, which a normal pager
+      # never reaches; a sustained second of refusals each second deserves a look.
+      - alert: FederationCallersThrottled
+        expr: |
+          sum(rate(federation_caller_rejections_total{reason=~"principal_rate|principal_concurrency"}[10m])) > 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Callers are being throttled by their per-principal limits."
+
+      # STARTING: a replica sheds load (16 in flight) or cannot track another principal (10,000).
+      - alert: FederationReplicaSaturated
+        expr: |
+          sum by (instance) (rate(federation_caller_rejections_total{reason=~"process_concurrency|principal_capacity"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replica {{ $labels.instance }} is refusing requests at capacity."
+
+      - alert: FederationContinuationStoreDown
+        expr: |
+          min by (instance) (federation_health_check_status{check="continuation-redis"}) == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Replica {{ $labels.instance }} cannot reach the continuation store."
+
+      # Paging that fails for reasons the client did not cause. invalid, forbidden and cancelled are left out: one client
+      # sending junk or another caller's `ct`, or disconnecting mid-page, can drive them at will. STARTING: 2%, with a guard of 50 redemptions.
+      - alert: FederationPagingFailures
+        expr: |
+          (
+            sum(rate(federation_continuations_total{outcome=~"gone|unavailable|failed|timeout"}[15m]))
+            /
+            sum(rate(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m]))
+          ) > 0.02
+          and
+          sum(increase(federation_continuations_total{outcome!~"invalid|forbidden|cancelled"}[15m])) >= 50
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "More than 2% of continuation pages are failing."
+
+      # The measured 502 rate was 2.6% at 16 owners and 3.1% at 50 under an injected 0.1% per-owner failure rate;
+      # 5% clears that noise floor. STARTING until measured on native backends. The guard needs 100 requests. Requests the
+      # client ended (client_closed) or was too slow to take (transmission_deadline) are the caller's doing and are left
+      # out of both sides; a request deadline (504) counts.
+      - alert: FederationErrorRatio
+        expr: |
+          (
+            sum(rate(federation_requests_total{route=~"search|read",status=~"5..",cause!~"client_closed|transmission_deadline"}[10m]))
+            /
+            sum(rate(federation_requests_total{route=~"search|read",cause!~"client_closed|transmission_deadline"}[10m]))
+          ) > 0.05
+          and
+          sum(increase(federation_requests_total{route=~"search|read",cause!~"client_closed|transmission_deadline"}[10m])) >= 100
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "More than 5% of searches and reads are failing with 5xx."
+
+      # The measured p95 was 44.9 ms at 16 owners and 89.5 ms at 50 on synthetic loopback owners; 300 ms is about three
+      # times the 50-owner figure. STARTING until native latency is measured.
+      - alert: FederationSearchLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(federation_request_duration_seconds_bucket{route="search",status="200",cause="completed"}[15m]))) > 0.3
+          and
+          sum(increase(federation_request_duration_seconds_count{route="search",status="200",cause="completed"}[15m])) >= 100
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Search p95 latency is above 300 ms."
+
+      - alert: FederationDeadlineCallbackFaults
+        expr: |
+          increase(federation_request_deadline_callback_faults_total[1h]) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A request deadline callback threw; inspect cancellation handling."
