@@ -62,6 +62,8 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) VALUES (@attempt, @manifest, @hash);
         """;
 
+    private static readonly string Genesis = new('0', 64);
+
     private readonly SqlPlacementUnits _units;
     private readonly IEvidenceWriter _writer;
 
@@ -126,8 +128,19 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         // Committed SQL that matches the manifest: finish the original seal, adopting one already durable.
         var expected = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(manifest.ActivationId));
         // Blob I/O under F and K, bounded so a hung store never holds them (no C is taken here).
-        SealReceipt seal = await _units.BoundedAsync(token => _writer.VerifySealAsync(attemptId, token), cancellationToken).ConfigureAwait(false)
-            ?? await _units.BoundedAsync(token => _writer.AppendSealAsync(expected, token), cancellationToken).ConfigureAwait(false);
+        SealReceipt? seal = await _units.BoundedAsync(token => _writer.VerifySealAsync(attemptId, token), cancellationToken).ConfigureAwait(false);
+        if (seal is null)
+        {
+            // The original seal is absent: before writing it, the evidence it seals must read back and verify. Anything
+            // unreadable or inconsistent leaves the attempt pending.
+            if (!await MembersVerifyAsync(manifest, cancellationToken).ConfigureAwait(false))
+            {
+                return AttemptOutcome.Uncertain;
+            }
+
+            seal = await _units.BoundedAsync(token => _writer.AppendSealAsync(expected, token), cancellationToken).ConfigureAwait(false);
+        }
+
         if (!seal.Seal.Equals(expected) || (sealRow is not null && !string.Equals(sealRow, seal.ContentHash, StringComparison.Ordinal)))
         {
             return AttemptSettlement.Classify(attemptId, manifest, sql, SealStatus.Invalid);
@@ -144,6 +157,52 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         }
 
         return AttemptSettlement.Classify(attemptId, manifest, sql, SealStatus.Verified);
+    }
+
+    // Reads every member record, and every external predecessor record, through the evidence store (bounded): the bytes
+    // must verify against the receipt's hash, belong to this attempt and activation at the receipt's position, carry the
+    // manifest's unit binding, and link to the predecessor receipt's hash (64 zeroes only at genesis). An unavailable read
+    // is a failure like any other; only the caller's cancellation propagates.
+    private async Task<bool> MembersVerifyAsync(EvidenceManifest manifest, CancellationToken cancellationToken)
+    {
+        Guid attemptId = manifest.AttemptId;
+        foreach (ManifestMember member in manifest.Members)
+        {
+            if (await ReadAsync(member.Receipt, cancellationToken).ConfigureAwait(false) is not { } record
+                || record.ActivationId != manifest.ActivationId
+                || !record.Facts.TryGetValue(UnitChanges.UnitBindingFact, out string? binding) || binding != manifest.UnitBinding
+                || record.PrevHash != (member.Predecessor?.ContentHash ?? Genesis))
+            {
+                return false;
+            }
+
+            if (member.Predecessor is { } predecessor && predecessor.AttemptId != attemptId
+                && await ReadAsync(predecessor, cancellationToken).ConfigureAwait(false) is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // One record read back for its receipt: null unless it is readable and its attempt and position are the receipt's.
+    private async Task<EvidenceRecord?> ReadAsync(EvidenceReceipt receipt, CancellationToken cancellationToken)
+    {
+        EvidenceRecord record;
+        try
+        {
+            record = await _units.BoundedAsync(token => _writer.ReadRecordAsync(receipt, token), cancellationToken).ConfigureAwait(false);
+        }
+        catch (PlacementUnavailableException)
+        {
+            return null;
+        }
+
+        return record.AttemptId == receipt.AttemptId
+            && EvidenceReceipt.ForRecord(record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, receipt.ContentHash) == receipt
+            ? record
+            : null;
     }
 
     // The attempt's SQL as settlement sees it: Committed only when the attempt row, its pending membership, its receipts,

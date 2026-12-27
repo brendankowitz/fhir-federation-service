@@ -31,8 +31,9 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     private const string Runtime = "commit_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
     private const string NoRows = "intent=0 attempt=0 receipt=0 head=0 membership=0 seal=0";
-    private const string SealedClaim = "intent=1 attempt=1 receipt=1 head=1 membership=2 seal=1";
-    private const string UnsealedClaim = "intent=1 attempt=1 receipt=1 head=1 membership=2 seal=0";
+    // A claim locks three keys (ledger, identity, evidence head), so its attempt has three memberships.
+    private const string SealedClaim = "intent=1 attempt=1 receipt=1 head=1 membership=3 seal=1";
+    private const string UnsealedClaim = "intent=1 attempt=1 receipt=1 head=1 membership=3 seal=0";
 
     private static readonly Guid Activation = Guid.Parse("2b7e5c1a-9d4f-4a83-b6e2-0c5d8f1a3e97");
     private static readonly TimeSpan Long = TimeSpan.FromSeconds(60);
@@ -181,9 +182,9 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
         SqlPlacementUnits units = Units(db, store);
-        (PlacementLockSet locks, string recordKey) = SyntheticChain();
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
         Target target = new LedgerFixture().Target;
-        (await AppendSyntheticAsync(units, locks, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
         store.BeforeAppend = async boundary =>
         {
             if (boundary == Boundary.Manifest)
@@ -193,7 +194,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         };
 
         await Should.ThrowAsync<PlacementUnavailableException>(
-            () => AppendSyntheticAsync(units, locks, target, recordKey, (2, EvidenceTransitions.Dispatched)));
+            () => AppendSyntheticAsync(units, locks, headLock, target, recordKey, (2, EvidenceTransitions.Dispatched)));
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(1);
@@ -445,13 +446,13 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     public async Task TwoLockedKeysAndOneRecord_GiveTwoMemberships_OneReceipt_AndOneHead_CommittedAndSealed()
     {
         await using TestDatabase db = await ActivatedAsync();
-        LedgerIntent intent = new LedgerFixture().Intent();
-        ClaimLocks(intent).Keys.Count.ShouldBe(2);
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        locks.Keys.Count.ShouldBe(2);
 
-        ClaimRun run = await ClaimAsync(Units(db, new DurableEvidenceStore()), Ledger(db), intent);
+        (await AppendSyntheticAsync(Units(db, new DurableEvidenceStore()), locks, headLock, new LedgerFixture().Target, recordKey,
+            (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
 
-        run.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
-        (await RowsAsync(db)).ShouldBe(SealedClaim);
+        (await RowsAsync(db)).ShouldBe("intent=0 attempt=1 receipt=1 head=1 membership=2 seal=1");
         Guid attempt = (await AttemptsAsync(db)).Single();
         (await db.ScalarAsync<int>(
             "SELECT COUNT(*) FROM [unit].[ChainHead] h JOIN [unit].[Receipt] r ON r.[AttemptId] = h.[AttemptId] AND r.[RecordKey] = h.[RecordKey] AND r.[Sequence] = h.[Sequence] AND r.[ContentHash] = h.[ContentHash] WHERE h.[AttemptId] = @a AND h.[Sequence] = 1;",
@@ -463,9 +464,9 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     public async Task TwoRecordsOnOneChainInOneUnit_LeaveTheHeadOnTheLastReceipt()
     {
         await using TestDatabase db = await ActivatedAsync();
-        (PlacementLockSet locks, string recordKey) = SyntheticChain();
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
 
-        (await AppendSyntheticAsync(Units(db, new DurableEvidenceStore()), locks, new LedgerFixture().Target, recordKey,
+        (await AppendSyntheticAsync(Units(db, new DurableEvidenceStore()), locks, headLock, new LedgerFixture().Target, recordKey,
             (1, EvidenceTransitions.Claimed), (2, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(2);
@@ -481,11 +482,11 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
         SqlPlacementUnits units = Units(db, store);
-        (PlacementLockSet locks, string recordKey) = SyntheticChain();
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
         Target target = new LedgerFixture().Target;
 
-        (await AppendSyntheticAsync(units, locks, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
-        (await AppendSyntheticAsync(units, locks, target, recordKey, (2, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (2, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
 
         IReadOnlyList<Guid> attempts = await AttemptsAsync(db);
         attempts.Count.ShouldBe(2);
@@ -641,6 +642,153 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await RowsAsync(db)).ShouldBe(NoRows);
     }
 
+    // 27 (PR #121 _19)
+    [Fact]
+    public async Task AClaimsManifest_AndItsPendingMembership_IncludeItsEvidenceHeadLock()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        PlacementLockSet locks = ClaimLocks(intent);
+        PlacementLockKey head = locks.Keys.Single(key => key.Class == PlacementLockClass.EvidenceHead);
+
+        (await ClaimAsync(Units(db, store), Ledger(db), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+
+        EvidenceManifest manifest = (await store.GetManifestAsync((await AttemptsAsync(db)).Single(), Ct))!.Value.Manifest;
+        manifest.AffectedKeys.Keys.ShouldBe(locks.Keys);
+        manifest.AffectedKeys.Covers(head).ShouldBeTrue();
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[PendingMembership] WHERE [KeyClass] = 4 AND [Keyed] = @keyed;",
+            new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(head.Keyed) })).ShouldBe(1);
+    }
+
+    // 28 (PR #121 _19)
+    [Fact]
+    public async Task AChangeRegisteredWithoutItsHeadLock_AsksToWiden_AndWritesNothing()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        PlacementLockSet withoutHead = PlacementLockSet.Create(locks.Keys.Where(key => key != headLock));
+
+        await using (SqlPlacementUnitOfWork unit = await Units(db, new DurableEvidenceStore()).BeginAsync(withoutHead, Ct))
+        {
+            PlacementLockWideningRequiredException widen = Should.Throw<PlacementLockWideningRequiredException>(() => unit.RecordChange(
+                new UnitChange(EvidenceStream.Ledger, recordKey, 1, EvidenceTransitions.Claimed, new LedgerFixture().Target, NoFacts, headLock)));
+            widen.Required.Covers(headLock).ShouldBeTrue();
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+    }
+
+    // 29 (PR #121 _1d)
+    [Fact]
+    public async Task ALedgerRead_FailsClosedWhileItsAttemptIsUnsettled_AndReturnsTheRecordOnceSealed()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        var fixture = new LedgerFixture();
+        Guid attempt = await CommitUnsealedAsync(db, units, store, fixture);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Ledger(db).ReadAsync(fixture.LedgerKey, Ct));
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.CommittedSealed);
+        LedgerRecord? record = await Ledger(db).ReadAsync(fixture.LedgerKey, Ct);
+        record.ShouldNotBeNull();
+        record.Binding.AdmissionId.ShouldBe(fixture.AdmissionId);
+    }
+
+    public static TheoryData<string> ManifestAlterations => ["a member", "the affected keys"];
+
+    // 30 (PR #121 _2K)
+    [Theory]
+    [MemberData(nameof(ManifestAlterations))]
+    public async Task AStoredManifestThatDiffersFromTheBuiltOne_IsRefusedBeforeCommit_AndNothingIsInSql(string alteration)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new AlteringWriter(store, alteration));
+
+        ClaimRun refused = await ClaimAsync(units, Ledger(db), new LedgerFixture().Intent());
+
+        refused.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        refused.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Manifest).ShouldBe(1, "the altered manifest is durable, but nothing in SQL refers to it");
+    }
+
+    public static TheoryData<string> Corruptions =>
+    [
+        "a missing membership row",
+        "an extra membership row",
+        "a receipt row naming other bytes",
+        "an external predecessor's receipt row naming other bytes",
+        "a dependency whose manifest hash differs",
+        "a member record the store cannot read",
+        "a lost member record",
+        "a lost external predecessor record",
+    ];
+
+    // 31 (PR #121 _1K, _2c): the second of two attempts on one chain is committed but unsealed, then one piece of what
+    // settlement checks is corrupted. Settlement is Uncertain, writes no seal and no seal row, and the attempt stays pending.
+    [Theory]
+    [MemberData(nameof(Corruptions))]
+    public async Task SettlingAnAttemptWhoseEvidenceOrSqlIsCorrupt_IsUncertain_AndWritesNoSeal(string corruption)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        Target target = new LedgerFixture().Target;
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => AppendSyntheticAsync(units, locks, headLock, target, recordKey, (2, EvidenceTransitions.Dispatched)));
+        IReadOnlyList<Guid> attempts = await AttemptsAsync(db);
+        (Guid first, Guid second) = (attempts[0], attempts[1]);
+        ManifestMember member = (await store.GetManifestAsync(second, Ct))!.Value.Manifest.Members.Single();
+        var a = new SqlParameter("@a", first);
+        var b = new SqlParameter("@b", second);
+
+        switch (corruption)
+        {
+            case "a missing membership row":
+                await db.ExecuteAsync("DELETE TOP (1) FROM [unit].[PendingMembership] WHERE [AttemptId] = @b;", b);
+                break;
+            case "an extra membership row":
+                await db.ExecuteAsync(
+                    "INSERT INTO [unit].[PendingMembership] ([KeyClass], [Keyed], [AttemptSeq], [AttemptId]) SELECT 2, @keyed, [AttemptSeq], [AttemptId] FROM [unit].[Attempt] WHERE [AttemptId] = @b;",
+                    b, Binary("@keyed", 0x77));
+                break;
+            case "a receipt row naming other bytes":
+                await db.ExecuteAsync("UPDATE [unit].[Receipt] SET [ContentHash] = @hash WHERE [AttemptId] = @b;", b, Binary("@hash", 0x44));
+                break;
+            case "an external predecessor's receipt row naming other bytes":
+                await db.ExecuteAsync("UPDATE [unit].[Receipt] SET [ContentHash] = @hash WHERE [AttemptId] = @a;", a, Binary("@hash", 0x66));
+                break;
+            case "a dependency whose manifest hash differs":
+                await db.ExecuteAsync(
+                    "DELETE FROM [unit].[Seal] WHERE [AttemptId] = @a; UPDATE [unit].[Attempt] SET [ManifestContentHash] = @hash WHERE [AttemptId] = @a;",
+                    a, Binary("@hash", 0x55));
+                break;
+            case "a member record the store cannot read":
+                store.FailNext(Boundary.Record, Fault.Unavailable);
+                break;
+            case "a lost member record":
+                store.Lose(member.Receipt.BlobName);
+                break;
+            default:
+                store.Lose(member.Predecessor!.BlobName);
+                break;
+        }
+
+        int seals = store.Count(Boundary.Seal);
+
+        (await units.Settler.SettleAsync(second, Ct)).ShouldBe(AttemptOutcome.Uncertain);
+
+        store.Count(Boundary.Seal).ShouldBe(seals, "no seal is written for evidence that does not verify");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal] WHERE [AttemptId] = @b;", new SqlParameter("@b", second))).ShouldBe(0);
+    }
+
     // Commits a winning claim whose own seal write fails: the attempt is committed and pending, and returned.
     private static async Task<Guid> CommitUnsealedAsync(TestDatabase db, SqlPlacementUnits units, DurableEvidenceStore store, LedgerFixture fixture)
     {
@@ -687,13 +835,14 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     // Appends records on one synthetic ledger chain through a unit, registering each as the unit's change directly: no
     // provider makes two records on one chain yet.
     private static Task<PlacementUnitOutcome> AppendSyntheticAsync(
-        SqlPlacementUnits units, PlacementLockSet locks, Target target, string recordKey, params (long Sequence, string Transition)[] records) =>
+        SqlPlacementUnits units, PlacementLockSet locks, PlacementLockKey headLock, Target target, string recordKey,
+        params (long Sequence, string Transition)[] records) =>
         units.RunAsync(locks, async (unit, token) =>
         {
             var drafts = new List<EvidenceDraft>();
             foreach ((long sequence, string transition) in records)
             {
-                unit.RecordChange(new UnitChange(EvidenceStream.Ledger, recordKey, sequence, transition, target, NoFacts));
+                unit.RecordChange(new UnitChange(EvidenceStream.Ledger, recordKey, sequence, transition, target, NoFacts, headLock));
                 drafts.Add(new EvidenceDraft(EvidenceStream.Ledger, recordKey, transition, target, unit.ActivationId, sequence, DateTimeOffset.UtcNow, NoFacts));
             }
 
@@ -701,24 +850,30 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             return unit.Outcome;
         }, Ct);
 
-    private static (PlacementLockSet Locks, string RecordKey) SyntheticChain()
+    // A ledger chain no provider writes: its ledger lock and evidence head lock (two keys), its record key and head lock.
+    private static (PlacementLockSet Locks, string RecordKey, PlacementLockKey HeadLock) SyntheticChain()
     {
         var fixture = new LedgerFixture("synthetic");
         PlacementFrame frame = LedgerFrame(fixture);
-        return (PlacementLockSet.Create([LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame)]),
-            LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, frame)));
+        PlacementFrame chain = PlacementFrame.Chain(EvidenceChainKind.Ledger, frame);
+        PlacementLockKey head = LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, chain);
+        return (PlacementLockSet.Create([LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame), head]),
+            LedgerFixture.Keys.ProtectRecordKey(chain), head);
     }
 
     private static PlacementFrame LedgerFrame(LedgerFixture fixture) =>
         PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, LedgerFixture.InteractionKind, fixture.Token);
 
-    private static PlacementLockSet ClaimLocks(LedgerIntent intent) => PlacementLockSet.Create(
-    [
-        LedgerFixture.Keys.ProtectLock(
-            PlacementLockClass.Ledger,
-            PlacementFrame.Ledger(LedgerFixture.Federation, intent.Facts.StableCaller, intent.Facts.InteractionKind, intent.Facts.IdempotencyToken)),
-        .. intent.Facts.Identities.Select(identity => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
-    ]);
+    private static PlacementLockSet ClaimLocks(LedgerIntent intent)
+    {
+        PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, intent.Facts.StableCaller, intent.Facts.InteractionKind, intent.Facts.IdempotencyToken);
+        return PlacementLockSet.Create(
+        [
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame),
+            .. intent.Facts.Identities.Select(identity => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Ledger, frame)),
+        ]);
+    }
 
     // The fixture's L under a new admission and the given identities.
     private static LedgerIntent IntentFor(LedgerFixture fixture, QualifiedIdentity[] identities)
@@ -810,6 +965,44 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         public DateTimeOffset Now { get; set; } = start;
 
         public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    /// <summary>A writer that stores an altered manifest in place of the one it is given, and reports its true receipt.</summary>
+    private sealed class AlteringWriter(DurableEvidenceStore store, string alteration) : IEvidenceWriter
+    {
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) =>
+            store.AppendAsync(record, cancellationToken);
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
+        {
+            ManifestMember[] members = [.. manifest.Members];
+            IReadOnlyList<PlacementLockKey> keys = manifest.AffectedKeys.Keys;
+            if (alteration == "a member")
+            {
+                EvidenceReceipt receipt = members[0].Receipt;
+                members[0] = new ManifestMember(new EvidenceReceipt(receipt.BlobName, (receipt.ContentHash[0] == '0' ? "1" : "0") + receipt.ContentHash[1..]), members[0].Predecessor);
+            }
+            else
+            {
+                keys = PlacementLockSet.Create(
+                    [.. keys, PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Placement, new string('f', 64), LedgerFixture.KeyId)]).Keys;
+            }
+
+            return store.AppendManifestAsync(
+                new EvidenceManifest(manifest.AttemptId, manifest.ActivationId, manifest.UnitBinding, members, keys, manifest.Dependencies), cancellationToken);
+        }
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+            store.GetManifestAsync(attemptId, cancellationToken);
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
+            store.ReadRecordAsync(receipt, cancellationToken);
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) =>
+            store.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+            store.VerifySealAsync(attemptId, cancellationToken);
     }
 
     /// <summary>A writer that stores truthfully through the fake but reports a wrong receipt.</summary>

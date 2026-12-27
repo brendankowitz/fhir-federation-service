@@ -112,7 +112,11 @@ public sealed class UnitChangesTests
     }
 
     private static UnitChange Change(string key, long sequence, string transition) =>
-        new(EvidenceStream.Ledger, key, sequence, transition, Target, ClaimFacts);
+        new(EvidenceStream.Ledger, key, sequence, transition, Target, ClaimFacts, HeadLock(key));
+
+    // A well-formed evidence head lock; the pure rules never read it.
+    private static PlacementLockKey HeadLock(string key) =>
+        PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.EvidenceHead, key, "federation-key-1");
 
     private static EvidenceDraft Draft(
         string key, long sequence, string transition, IReadOnlyDictionary<string, string>? facts = null, EvidenceStream stream = EvidenceStream.Ledger, Target? target = null) =>

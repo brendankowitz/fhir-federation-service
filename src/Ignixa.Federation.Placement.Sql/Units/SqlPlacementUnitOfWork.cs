@@ -168,14 +168,23 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
     /// <summary>
     /// Registers a sealable effective change a provider made through the unit, once its write is known to have won.
-    /// <see cref="CommitAsync"/> matches the caller's drafts one to one, in order, against the registered changes.
+    /// <see cref="CommitAsync"/> matches the caller's drafts one to one, in order, against the registered changes. The
+    /// unit must hold the change's evidence head lock; a provider requires it with its other locks before writing.
     /// </summary>
-    /// <param name="change">The change, with the facts the provider derived.</param>
+    /// <param name="change">The change, with the facts and head lock the provider derived.</param>
+    /// <exception cref="ArgumentException">The change's head lock is not an evidence head lock.</exception>
+    /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold the head lock; the unit is doomed.</exception>
     /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
     internal void RecordChange(UnitChange change)
     {
         ArgumentNullException.ThrowIfNull(change);
-        _ = Usable();
+        if (change.HeadLock is null || change.HeadLock.Class != PlacementLockClass.EvidenceHead)
+        {
+            Doom();
+            throw new ArgumentException("A change needs its chain's evidence head lock.", nameof(change));
+        }
+
+        RequireLocks([change.HeadLock]);
         _changes.Add(change);
     }
 
@@ -441,15 +450,23 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         ManifestReceipt manifestReceipt = await _units.BoundedAsync(token => writer.AppendManifestAsync(manifest, token), cancellationToken).ConfigureAwait(false);
 
         // As for records: the receipt must be the one the store reads back for this attempt's durable manifest.
+        // Its contents must be the manifest built here, or SQL would commit against a manifest settlement cannot match.
         (EvidenceManifest Manifest, ManifestReceipt Receipt)? stored =
             await _units.BoundedAsync(token => writer.GetManifestAsync(attemptId, token), cancellationToken).ConfigureAwait(false);
-        if (manifestReceipt.AttemptId != attemptId || stored is not { } read || read.Receipt != manifestReceipt || read.Manifest.AttemptId != attemptId)
+        if (manifestReceipt.AttemptId != attemptId || stored is not { } read || read.Receipt != manifestReceipt || !SameManifest(read.Manifest, manifest))
         {
             throw new PlacementUnavailableException();
         }
 
         await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
     }
+
+    // The same manifest: attempt, activation, binding, ordered members with their predecessors, affected keys and dependencies.
+    internal static bool SameManifest(EvidenceManifest durable, EvidenceManifest built) =>
+        durable.AttemptId == built.AttemptId && durable.ActivationId == built.ActivationId && durable.UnitBinding == built.UnitBinding
+        && durable.Members.SequenceEqual(built.Members)
+        && durable.AffectedKeys.Keys.SequenceEqual(built.AffectedKeys.Keys)
+        && durable.Dependencies.SequenceEqual(built.Dependencies);
 
     // The same decision as the one appended: everything but the time, which adoption may keep from an earlier append.
     private static bool SameDecision(EvidenceRecord durable, EvidenceRecord appended) =>

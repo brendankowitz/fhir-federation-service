@@ -60,6 +60,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
         FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;
         """;
 
+    // The latest attempt on the ledger key's lock and whether it is settled (has a seal row).
+    private const string LatestLedgerAttempt =
+        """
+        SELECT TOP (1) CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
+        FROM [unit].[PendingMembership] p
+        WHERE p.[KeyClass] = 1 AND p.[Keyed] = @keyed
+        ORDER BY p.[AttemptSeq] DESC;
+        """;
+
     private const string ReadIntent =
         """
         SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]
@@ -185,12 +194,17 @@ internal sealed class SqlMutationLedger : IMutationLedger
                 [ClaimFacts.CallerScopeHash] = facts.CallerScopeHash,
                 [ClaimFacts.GrantDigest] = facts.GrantDigest,
                 [ClaimFacts.InteractionKind] = facts.InteractionKind,
-            });
+            },
+            _keys.ProtectLock(PlacementLockClass.EvidenceHead, LedgerChain(facts)));
     }
 
-    private string LedgerRecordKey(LedgerReplayFacts facts) =>
-        _keys.ProtectRecordKey(PlacementFrame.Chain(
-            EvidenceChainKind.Ledger, PlacementFrame.Ledger(_federation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken)));
+    private PlacementFrame LedgerFrame(LedgerReplayFacts facts) =>
+        PlacementFrame.Ledger(_federation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken);
+
+    // The claim's ledger chain: its record key names the chain, and its evidence head lock serializes the chain's head.
+    private PlacementFrame LedgerChain(LedgerReplayFacts facts) => PlacementFrame.Chain(EvidenceChainKind.Ledger, LedgerFrame(facts));
+
+    private string LedgerRecordKey(LedgerReplayFacts facts) => _keys.ProtectRecordKey(LedgerChain(facts));
 
     /// <summary>The fact names of a <c>Claimed</c> record.</summary>
     internal static class ClaimFacts
@@ -202,12 +216,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
         internal const string InteractionKind = "interactionKind";
     }
 
-    // The locks a claim writes under: the ledger-frame lock for L and the identity lock of every exact identity, from
-    // this store's federation and protector, never from the intent's own lists.
+    // The locks a claim writes under: the ledger-frame lock for L, the identity lock of every exact identity and the
+    // evidence head lock of its ledger chain, from this store's federation and protector, never from the intent's own
+    // lists. The head lock puts the chain's head in the manifest's affected keys and pending membership.
     private PlacementLockKey[] ClaimLocks(LedgerReplayFacts facts) =>
     [
-        _keys.ProtectLock(PlacementLockClass.Ledger, PlacementFrame.Ledger(_federation, facts.StableCaller, facts.InteractionKind, facts.IdempotencyToken)),
+        _keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)),
         .. facts.Identities.Select(identity => _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
+        _keys.ProtectLock(PlacementLockClass.EvidenceHead, LedgerChain(facts)),
     ];
 
     // The claim's statements on its unit's connection and transaction, which it never commits or rolls back. Never
@@ -362,6 +378,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
             return null;
         }
 
+        LedgerReplayFacts facts;
+        LedgerRecord record;
         try
         {
             if (identities.Any(identity => identity.AdmissionId != stored.AdmissionId))
@@ -370,8 +388,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
             }
 
             var target = new Target(ShardAlias.Parse(stored.Alias), stored.Generation, stored.Epoch);
-            LedgerReplayFacts facts = LedgerReplayFacts.Open(_replayFacts, ledgerKey, target, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
-            return LedgerRecord.Restore(
+            facts = LedgerReplayFacts.Open(_replayFacts, ledgerKey, target, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
+            record = LedgerRecord.Restore(
                 _federation, ledgerKey, stored.State, target, stored.AdmissionId, facts, [.. identities.Select(identity => identity.Key)], stored.Version, _keys);
         }
         catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
@@ -379,6 +397,27 @@ internal sealed class SqlMutationLedger : IMutationLedger
             // The stored row does not verify: tampered, sealed for another L, or inconsistent with its facts.
             throw new PlacementUnavailableException();
         }
+
+        // A record is returned only once its attempt is settled: while the latest attempt on the ledger key has no seal
+        // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
+        try
+        {
+            await using var latest = new SqlCommand(LatestLedgerAttempt, connection, transaction);
+            latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
+            {
+                Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
+            });
+            if (await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not 1)
+            {
+                throw new PlacementUnavailableException();
+            }
+        }
+        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        return record;
     }
 
     private static SqlCommand InsertIdentities(SqlConnection connection, SqlTransaction transaction, byte[] ledgerKey, Guid admissionId, string[] identityKeys)

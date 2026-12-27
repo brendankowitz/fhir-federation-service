@@ -102,6 +102,15 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
     /// <summary>Gets or sets a hook awaited after every append that returned its receipt: the document is durable.</summary>
     public Func<Boundary, Task>? AfterAppend { get; set; }
 
+    /// <summary>Loses one record's bytes, as storage corruption or deletion would: a later read of it is unavailable.</summary>
+    public void Lose(string blobName)
+    {
+        lock (_gate)
+        {
+            _records.Remove(blobName);
+        }
+    }
+
     /// <summary>The attempts that have a durable manifest, whatever happened to them in SQL.</summary>
     public IReadOnlyList<Guid> ManifestAttempts()
     {

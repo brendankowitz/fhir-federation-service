@@ -13,7 +13,12 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// <param name="Transition">The transition.</param>
 /// <param name="Target">The pinned target.</param>
 /// <param name="Facts">The facts the provider derived; copied by the record's owner, never changed.</param>
-internal sealed record UnitChange(EvidenceStream Stream, string RecordKey, long Sequence, string Transition, Target Target, IReadOnlyDictionary<string, string> Facts);
+/// <param name="HeadLock">
+/// The provider-derived <see cref="PlacementLockClass.EvidenceHead"/> lock over the change's chain frame. The unit must hold
+/// it before the change is registered, so every manifest's affected keys include the head of every chain it writes.
+/// </param>
+internal sealed record UnitChange(
+    EvidenceStream Stream, string RecordKey, long Sequence, string Transition, Target Target, IReadOnlyDictionary<string, string> Facts, PlacementLockKey HeadLock);
 
 /// <summary>How one record moves its chain head: from <see cref="PreviousSequence"/>, or from nothing at genesis (0).</summary>
 /// <param name="PreviousSequence">The head's sequence the compare-and-set expects; 0 means insert the genesis head.</param>
