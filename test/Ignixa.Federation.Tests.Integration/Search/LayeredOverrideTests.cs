@@ -361,6 +361,115 @@ public sealed class LayeredOverrideTests
     }
 
     /// <summary>
+    /// Three sources at one credential field: the highest supplies the field as a group (children of its own), the middle
+    /// sets a valid-looking scalar, and the lowest supplies children. The middle source is a cutoff over the lowest, but
+    /// a source above it has children at the field, so the shape is malformed whatever the middle value: the field is
+    /// refused with its path-only message, never read as the middle value. Through a flat root and a nested root.
+    /// </summary>
+    [Theory]
+    [InlineData("Auth", "Type", "ManagedIdentity", false)]
+    [InlineData("Auth", "Resource", "https://fhir.example", false)]
+    [InlineData("Auth", "ClientId", "middle-reader-1f3a", false)]
+    [InlineData("Auth", "TenantId", "middle-tenant-1f3a", false)]
+    [InlineData("Auth", "SecretName", "middle-secret-1f3a", false)]
+    [InlineData("WriteAuth", "Type", "ManagedIdentity", true)]
+    [InlineData("WriteAuth", "Resource", "https://fhir.example", true)]
+    [InlineData("WriteAuth", "ClientId", "middle-writer-1f3a", true)]
+    [InlineData("WriteAuth", "TenantId", "middle-tenant-1f3a", true)]
+    [InlineData("WriteAuth", "SecretName", "middle-secret-1f3a", true)]
+    public async Task AGroupAboveACutoffAtACredentialField_IsRefused_WhateverTheMiddleValue(string credential, string field, string middle, bool writes)
+    {
+        ArgumentNullException.ThrowIfNull(field);
+        string path = $"Federation:Shards:0:{credential}:{field}";
+        foreach (bool nested in new[] { false, true })
+        {
+            Exception? failure = await TryStartAsync(
+                (outer, settings) => AddThreeSources(outer, settings, path, middle, nested),
+                writes: writes);
+
+            failure.ShouldNotBeNull($"{path}, {(nested ? "nested" : "flat")}").Message
+                .ShouldContain($"{path}: must be a single non-blank value; omit it to leave it unset.");
+            failure.Message.ShouldNotContain(middle);
+        }
+    }
+
+    /// <summary>The same three-source arrangement at a role and at a role entry is refused with the section's message.</summary>
+    [Theory]
+    [InlineData("Federation:Host:Roles:Federation.Reader", "Patient")]
+    [InlineData("Federation:Host:Roles:Federation.Reader:0", "Patient")]
+    public async Task AGroupAboveACutoffAtARoleOrEntry_IsRefused(string path, string middle)
+    {
+        foreach (bool nested in new[] { false, true })
+        {
+            Exception? failure = await TryStartAsync((outer, settings) => AddThreeSources(outer, settings, path, middle, nested));
+
+            failure.ShouldNotBeNull($"{path}, {(nested ? "nested" : "flat")}").Message.ShouldBe(RolesInvalid);
+        }
+    }
+
+    /// <summary>
+    /// Two sources: a group above a scalar, at a credential field or a role entry, is malformed and refused, whatever the
+    /// scalar.
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Shards:0:Auth:ClientId", "lower-reader-2c9b", "Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.")]
+    [InlineData("Federation:Host:Roles:Federation.Reader:0", "Patient", RolesInvalid)]
+    public async Task AGroupAboveAScalar_IsRefused(string path, string lower, string expected)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            AddJson(outer, settings);
+            outer.AddInMemoryCollection([Pair(path, lower)]);
+            outer.AddInMemoryCollection([Pair($"{path}:0", "group-member")]);
+        });
+
+        failure.ShouldNotBeNull().Message.ShouldContain(expected);
+        failure.Message.ShouldNotContain(lower);
+    }
+
+    /// <summary>
+    /// The legitimate shape still starts: a higher source supplies children above a clear, with nothing below the clear,
+    /// so nothing is revived and the higher source's group is the section.
+    /// </summary>
+    [Theory]
+    [InlineData("Roles")]
+    [InlineData("Auth")]
+    public async Task ChildrenAboveAClearWithNothingBelowIt_Start(string section)
+    {
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            // The base holds no Roles (or no Auth for shard 0); the clear is the lowest source of the section.
+            JsonObject parent = section == "Roles" ? (JsonObject)settings["Federation"]!["Host"]! : (JsonObject)settings["Federation"]!["Shards"]!["0"]!;
+            parent.Remove(section);
+            AddJson(outer, settings);
+            AddJson(outer, section == "Roles"
+                ? Override("Host", new JsonObject { ["Roles"] = null })
+                : Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = null } }));
+            outer.AddInMemoryCollection(section == "Roles"
+                ? [Pair("Federation:Host:Roles:Other.Reader:0", "Patient")]
+                : [Pair("Federation:Shards:0:Auth:Type", "ManagedIdentity"), Pair("Federation:Shards:0:Auth:Resource", "https://fhir.example")]);
+        });
+
+        failure.ShouldBeNull();
+    }
+
+    // The lowest source (the scripted settings) gains children at the node, the middle sets a scalar, and the highest
+    // supplies the node as a group; the middle and highest are added directly, or inside a nested root.
+    private static void AddThreeSources(IConfigurationBuilder outer, JsonObject settings, string path, string middle, bool nested)
+    {
+        AddJson(outer, settings);
+        outer.AddInMemoryCollection([Pair($"{path}:lower", "lower-member")]);
+        IConfigurationBuilder upper = nested ? new ConfigurationBuilder() : outer;
+        upper.AddInMemoryCollection([Pair(path, middle)]);
+        upper.AddInMemoryCollection([Pair($"{path}:0", "upper-member")]);
+        if (nested)
+        {
+            outer.AddConfiguration(((ConfigurationBuilder)upper).Build());
+        }
+    }
+
+    /// <summary>
     /// A chained source that cannot be expanded (an overlay over a section of another configuration) cannot show its
     /// layers, so it is refused if it supplies anything at or below <c>Roles</c>, <c>WriteRoles</c>, <c>Auth</c> or
     /// <c>WriteAuth</c>: a value, an explicit <c>null</c>, an empty value or an empty parent marker. The message names the

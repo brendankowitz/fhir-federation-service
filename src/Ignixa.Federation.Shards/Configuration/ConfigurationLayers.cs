@@ -13,7 +13,9 @@ namespace Ignixa.Federation.Shards.Configuration;
 /// The highest clearing source is a cutoff. Sources above it may supply children (including one that reports the key with
 /// an empty value beside children of its own, as the command line does: that is its group, not a clear), and those merge.
 /// Children from a source below the cutoff must not be revived, so the section is overridden, read as the clearing value
-/// alone, and its shape check refuses it.
+/// alone, and its shape check refuses it. If a source above the cutoff has children at that node, the node reads as no
+/// value instead, whatever the clear's value, because a group over a value is malformed: a lower scalar that would
+/// parse, such as a client id, is never used.
 /// </para>
 /// <para>
 /// The rule applies at every node under such a section, not only the section itself: a role, a type entry or a credential
@@ -80,7 +82,16 @@ internal static class ConfigurationLayers
             {
                 if (HasChildren(providers[j], path))
                 {
-                    value = set;
+                    // A cutoff. A source above it with children at the node makes the shape malformed (a group over a
+                    // value), so the node reads as no value and its check refuses it, whatever the clear's value: a
+                    // middle scalar that would parse, such as a client id, is never used.
+                    bool childrenAbove = false;
+                    for (int k = i + 1; k < providers.Count; k++)
+                    {
+                        childrenAbove |= HasChildren(providers[k], path);
+                    }
+
+                    value = childrenAbove ? null : set;
                     return true;
                 }
             }

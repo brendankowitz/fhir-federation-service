@@ -52,7 +52,9 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   from below a clear: a clear in a middle source fails the same way even when a source above it supplies settings. The
   rule applies at every node under these sections, not only the section: a higher-priority `null`, `""` or `[]` at a role
   (for example `Federation__Host__Roles__Reader` over an inherited `Reader__0=Patient`), a type entry or a credential
-  field fails startup the same way instead of keeping the inherited grant or setting.
+  field fails startup the same way instead of keeping the inherited grant or setting. A source that supplies children
+  at such a node above a source that sets it to a value, above a source with children there, fails startup with the
+  node's message whatever that value is (a valid-looking client id included), instead of starting with it.
   The stock host applies this rule to the catalog backend's `Auth` too. A host that registers the catalog backend itself
   through `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` gets merged values: a section does not
   expose its sources, so that overload cannot see a higher-priority clear, and such a host must handle provider-aware
