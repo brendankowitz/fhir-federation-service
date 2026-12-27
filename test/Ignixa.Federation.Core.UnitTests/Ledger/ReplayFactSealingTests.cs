@@ -259,6 +259,62 @@ public sealed class ReplayFactSealingTests
         {
             ObserveReserved(Version).ShouldBe(ReplayFactSealing.AlertThreshold);
         }
+
+        GC.KeepAlive(sealing);
+    }
+
+    // The gauge reports only the version a sealer currently seals under: after a rotation the old version disappears from
+    // the observation, so its rotation alert clears, and the new one appears once it has been refilled.
+    [Fact]
+    public async Task TheReservedGauge_FollowsTheCurrentKeyVersion_AcrossARotation()
+    {
+        const int Old = 7103;
+        const int New = 7104;
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(Old, ReplayFactSealing.AlertThreshold - 8);
+        counter.Provision(New);
+        var protector = new RotatingProtector(Old, New);
+        var sealing = new ReplayFactSealing(protector, counter, blockSize: 8);
+        (await sealing.TakeAsync(1, Ct)).Dispose();
+        ObserveReserved(Old).ShouldBe(ReplayFactSealing.AlertThreshold);
+
+        protector.Current = New;
+
+        ObserveReserved(Old).ShouldBeNull("the old version is no longer current");
+        ObserveReserved(New).ShouldBeNull("the new version has not been refilled yet");
+        (await sealing.TakeAsync(1, Ct)).Dispose();
+        ObserveReserved(New).ShouldBe(8);
+        ObserveReserved(Old).ShouldBeNull();
+        GC.KeepAlive(sealing);
+    }
+
+    // A budget no key version can hold is refused before the pool or the counter is touched.
+    [Fact]
+    public async Task ABudgetAboveTheLimit_IsRefused_BeforeAnythingIsReserved()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: ReplayFactSealing.MaxBlockSize);
+        int overLimit = checked((int)(ReplayFactSealing.Limit / PerRequest) + 1);
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(() => sealing.TakeAsync(overLimit, Ct));
+
+        counter.Calls.ShouldBe(0);
+        counter.Reserved(1).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AnAllotment_KnowsWhichSealerIssuedIt()
+    {
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(1);
+        var issuer = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 1024);
+        var other = new ReplayFactSealing(new TestReplayFactProtector(), counter, blockSize: 1024);
+
+        using EncryptionAllotment allotment = await issuer.TakeAsync(1, Ct);
+
+        allotment.IsIssuedBy(issuer).ShouldBeTrue();
+        allotment.IsIssuedBy(other).ShouldBeFalse();
     }
 
     private static long? ObserveReserved(int keyVersion)
@@ -332,6 +388,20 @@ public sealed class ReplayFactSealingTests
         }
 
         public void Dispose() => _listener.Dispose();
+    }
+
+    /// <summary>A protector over two key versions whose current version the test moves.</summary>
+    private sealed class RotatingProtector(int current, int next) : IReplayFactProtector
+    {
+        private readonly TestReplayFactProtector _inner = new(current, current, next);
+
+        public int Current { get; set; } = current;
+
+        public int CurrentKeyVersion => Current;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => _inner.Seal(keyVersion, plaintext, associatedData);
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => _inner.Open(keyVersion, sealedFacts, associatedData);
     }
 
     /// <summary>A protector whose sealing always fails.</summary>

@@ -120,11 +120,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// </summary>
     /// <returns><see langword="true"/> when it inserted the claim; <see langword="false"/> when L already had a record and nothing was written.</returns>
     /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold one of the claim's locks; nothing is written and the unit is doomed.</exception>
-    /// <exception cref="ArgumentException">The intent was built for another federation or identity key; nothing is written.</exception>
     /// <exception cref="PlacementUnavailableException">
     /// The unit is in another key lineage, or the claim failed or did not write what it should; the unit is doomed.
     /// </exception>
     /// <exception cref="PlacementDeadlockVictimException">The claim was chosen as a deadlock victim; the unit is doomed.</exception>
+    /// <exception cref="ArgumentException">
+    /// The intent was built for another federation or identity key, or <paramref name="allotment"/> was not issued by
+    /// <see cref="Sealing"/>; nothing is written, and a foreign allotment dooms the unit.
+    /// </exception>
     /// <param name="intent">The admission to claim.</param>
     /// <param name="unit">The open unit the claim is enlisted in.</param>
     /// <param name="allotment">
@@ -137,6 +140,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(unit);
         ArgumentNullException.ThrowIfNull(allotment);
+
+        // Before any encryption or SQL: the allotment must be this ledger's, or it would charge another counter and seal
+        // facts this ledger's opener cannot read.
+        if (!allotment.IsIssuedBy(Sealing))
+        {
+            unit.Doom();
+            throw new ArgumentException("The encryption allotment was not issued by this ledger's replay fact sealing.", nameof(allotment));
+        }
 
         // Before any SQL: the unit's locks must come from this store's key, and cover this claim.
         if (!string.Equals(unit.Locks.KeyId, _keys.KeyId, StringComparison.Ordinal))

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using Ignixa.Federation.Core.Diagnostics;
 using Ignixa.Federation.Core.Placement;
 
@@ -24,9 +25,10 @@ namespace Ignixa.Federation.Core.Ledger;
 /// and is never handed out. A crash loses what is in memory. So the durable count only grows, and covers every nonce.
 /// </para>
 /// <para>
-/// <b>Alerting.</b> <see cref="ReservedMetricName"/> gauges each key version's reserved count as last seen by this process,
-/// for the rotation alert at <see cref="AlertThreshold"/>; <see cref="RefusalsMetricName"/> counts refused refills by
-/// <c>reason</c> (<c>limit</c>, <c>missing</c>, <c>unavailable</c>). The host may also log; Core does not.
+/// <b>Alerting.</b> <see cref="ReservedMetricName"/> gauges the reserved count of the key version this process currently
+/// seals under, as last seen by it, for the rotation alert at <see cref="AlertThreshold"/>; a version no longer current is
+/// not reported, so the alert clears once a new version is current. <see cref="RefusalsMetricName"/> counts refused refills
+/// by <c>reason</c> (<c>limit</c>, <c>missing</c>, <c>unavailable</c>). The host may also log; Core does not.
 /// </para>
 /// <para>
 /// <b>No uncounted path.</b> A store takes this type, never a raw <see cref="IReplayFactProtector"/>, and seals only through
@@ -56,7 +58,8 @@ public sealed class ReplayFactSealing
     /// <summary>The counter of refused refills, tagged <c>key_version</c> and <c>reason</c>.</summary>
     public const string RefusalsMetricName = "federation.ledger.encryption.refusals";
 
-    private static readonly ConcurrentDictionary<int, long> ReservedByKeyVersion = new();
+    // Every live sealer, for the reserved gauge; weak, so a sealer that is no longer used drops out of it.
+    private static readonly ConditionalWeakTable<ReplayFactSealing, object?> Live = new();
 
     private static readonly Counter<long> Refusals = FederationTelemetry.Meter.CreateCounter<long>(
         RefusalsMetricName, "{refill}", "Refused encryption-counter refills, by key version and reason (limit, missing, unavailable).");
@@ -66,11 +69,14 @@ public sealed class ReplayFactSealing
     private readonly int _blockSize;
     private readonly ConcurrentDictionary<int, Pool> _pools = new();
 
+    // The reserved count this sealer last saw for each key version it refilled.
+    private readonly ConcurrentDictionary<int, long> _reserved = new();
+
     static ReplayFactSealing() => FederationTelemetry.Meter.CreateObservableGauge(
         ReservedMetricName,
-        () => ReservedByKeyVersion.Select(pair => new Measurement<long>(pair.Value, new KeyValuePair<string, object?>("key_version", pair.Key))),
+        ObserveCurrentVersions,
         "{encryption}",
-        "Replay-fact encryptions reserved per key version, as last seen by this process; rotate the key version at 2^27.");
+        "Replay-fact encryptions reserved under the key version this process currently seals under, as last seen by it; rotate the key version at 2^27.");
 
     /// <param name="protector">The raw replay fact protector; it is reachable only through allotments and <see cref="Opener"/>.</param>
     /// <param name="counter">The durable encryption counter.</param>
@@ -87,6 +93,7 @@ public sealed class ReplayFactSealing
         _counter = counter;
         _blockSize = blockSize;
         Opener = new OpenOnlyProtector(protector);
+        Live.AddOrUpdate(this, null);
     }
 
     /// <summary>Gets a protector that opens sealed facts and refuses to seal: decrypting draws no nonce.</summary>
@@ -104,8 +111,16 @@ public sealed class ReplayFactSealing
     public async Task<EncryptionAllotment> TakeAsync(int encryptionsPerRun, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(encryptionsPerRun, 1);
-        int keyVersion = _protector.CurrentKeyVersion;
         long count = (long)encryptionsPerRun * (1 + PlacementUnitRunner.MaxRestarts);
+
+        // A budget no key version can hold is refused before the pool or the counter is touched: refilling toward it
+        // would reserve the whole version's budget and then fail anyway.
+        if (count > Limit)
+        {
+            throw new ArgumentOutOfRangeException(nameof(encryptionsPerRun), encryptionsPerRun, "The budget exceeds a key version's encryption limit.");
+        }
+
+        int keyVersion = _protector.CurrentKeyVersion;
         Pool pool = _pools.GetOrAdd(keyVersion, _ => new Pool());
         while (true)
         {
@@ -184,8 +199,27 @@ public sealed class ReplayFactSealing
         }
     }
 
-    private static void Observe(int keyVersion, long reserved) =>
-        ReservedByKeyVersion.AddOrUpdate(keyVersion, reserved, (_, seen) => Math.Max(seen, reserved));
+    // The gauge reports, per key version, the highest count any live sealer saw for the version it currently seals under,
+    // and nothing for versions no sealer seals under any more: once a new version is current, the old version's count
+    // stops being reported, so a rotation alert on it clears. A sealer that has not refilled its current version yet
+    // reports nothing for it.
+    private static IEnumerable<Measurement<long>> ObserveCurrentVersions()
+    {
+        var current = new Dictionary<int, long>();
+        foreach (KeyValuePair<ReplayFactSealing, object?> live in Live)
+        {
+            int keyVersion = live.Key._protector.CurrentKeyVersion;
+            if (live.Key._reserved.TryGetValue(keyVersion, out long reserved))
+            {
+                current[keyVersion] = Math.Max(current.GetValueOrDefault(keyVersion), reserved);
+            }
+        }
+
+        return current.Select(pair => new Measurement<long>(pair.Value, new KeyValuePair<string, object?>("key_version", pair.Key)));
+    }
+
+    private void Observe(int keyVersion, long reserved) =>
+        _reserved.AddOrUpdate(keyVersion, reserved, (_, seen) => Math.Max(seen, reserved));
 
     private static void Refuse(int keyVersion, string reason) =>
         Refusals.Add(1, new KeyValuePair<string, object?>("key_version", keyVersion), new KeyValuePair<string, object?>("reason", reason));

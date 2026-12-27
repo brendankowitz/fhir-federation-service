@@ -588,3 +588,25 @@ tests:
       - eval_time: 34m
         alertname: FederationLedgerEncryptionRefused
         exp_alerts: []
+
+  # Rotation clears the alert: a replica reports only the version it currently seals under, so once version 8 is current
+  # the old version 3 is no longer exported. Its series goes stale and the ticket clears; the new version starts low.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+        values: '134217728+0x10'
+      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="8"}'
+        values: '_x10 1024+0x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: FederationLedgerEncryptionRotationDue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: ignixa-federation
+              key_version: "3"
+            exp_annotations:
+              summary: "Replay key version 3 of ignixa-federation has reserved at least 2^27 encryptions; make a new key version current."
+      - eval_time: 20m
+        alertname: FederationLedgerEncryptionRotationDue
+        exp_alerts: []

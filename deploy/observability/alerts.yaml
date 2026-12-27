@@ -184,7 +184,9 @@ groups:
       # The replay-fact encryption counter (vNext A3.3b; docs/vnext/write-placement.md): every encryption is reserved
       # before it happens, and a key version refuses new encryptions at 2^28. At 2^27 (134217728) the version must be
       # rotated: provision a new version's counter row, then make that version current. The gauge is each replica's
-      # last-seen reserved count for a version, so the highest replica decides. Key versions are numbered per deployment,
+      # last-seen reserved count for the version it currently seals under, so the highest replica decides, and once every
+      # replica has rotated the old version is no longer exported and the alert clears. A replica that has not rotated
+      # keeps reporting the old version. Key versions are numbered per deployment,
       # so job is kept: two deployments' version 3 are different keys.
       - alert: FederationLedgerEncryptionRotationDue
         expr: |

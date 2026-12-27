@@ -122,7 +122,7 @@ The runtime identity's grants are exactly what its code uses; each slice that ad
 | `[unit].[Receipt]` | `SELECT`, `INSERT` | A3.3a: one row per evidence record of an attempt. |
 | `[unit].[ChainHead]` | `SELECT`, `INSERT`, `UPDATE ([Sequence], [ContentHash], [AttemptId])` | A3.3a: genesis is inserted; later records advance the head by compare-and-set on those three columns only. |
 | `[unit].[PendingMembership]` | `SELECT`, `INSERT` | A3.3a: one row per key of the attempt's frozen lock set; read to find a key's latest, possibly unsettled, attempt. |
-| `[ledger].[EncryptionCounter]` | `SELECT`, `UPDATE ([Reserved])` | A3.3b: the replay-fact encryption counter, one row per key version; a block is reserved by one `UPDATE … OUTPUT`. No `INSERT` or `DELETE`: the operator provisions each row. |
+| `[ledger].[EncryptionCounter]` | `SELECT`, `UPDATE ([Reserved])` | A3.3b: the replay-fact encryption counter, one row per key version; a block is reserved by one `UPDATE … OUTPUT`. No `INSERT` or `DELETE`: the operator provisions each row. The column grant could set any value; only the code's one statement uses it (see below). |
 | `[unit].[Seal]` | `SELECT`, `INSERT` | A3.3a: the settled marker, with the manifest hash it seals under a composite foreign key to `[unit].[Attempt]`; a missing row on a key's latest attempt means unsettled. Only settlement checks the seal hash. |
 
 ```sql
@@ -149,6 +149,8 @@ GRANT UPDATE ([Reserved]) ON OBJECT::[ledger].[EncryptionCounter] TO [runtime];
 ```sql
 INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (@keyVersion, 0);
 ```
+
+**What keeps the counter from decreasing.** The runtime's `UPDATE ([Reserved])` grant could set `Reserved` to any value in range, zero included; the database does not stop that. "Never decreases" is guaranteed by the code: `SqlEncryptionCounter` issues one fixed statement, `SET [Reserved] = [Reserved] + @count` with a positive `@count` and a `WHERE` clause that never passes 2^28, and nothing else in the runtime may use this grant. A stored procedure that only increments would not add protection here: the runtime identity also holds the replay keys, so a compromised runtime process is already outside what the counter can defend against.
 
 Without the row, sealing under that version is refused (503) and `FederationLedgerEncryptionRefused` pages with `reason="missing"`. Never lower `Reserved` or reuse a key version: after a database restore, retire every version in use and provision a new one (see [write placement](write-placement.md#watermarks-and-lossy-restore), #128). `EncryptionCounterTests.TheRuntimeIdentity_CanOnlyReadTheCounter_AndUpdateItsCount` holds the runtime to these two grants.
 

@@ -391,6 +391,32 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
 
+    // An allotment from another sealer (here over another key version, with its own counter) is refused before any
+    // encryption or SQL: the unit is doomed, nothing is written, and none of the foreign allotment's counts is used.
+    [Fact]
+    public async Task AClaimWithAnAllotmentFromAnotherSealer_IsRefused_WritesNothing_AndUsesNoCount()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        var foreign = new ReplayFactSealing(new TestReplayFactProtector(currentKeyVersion: 2, 1, 2), new SqlEncryptionCounter(db.ConnectionString));
+        using EncryptionAllotment allotment = await foreign.TakeAsync(1, Ct);
+        long remaining = allotment.Remaining;
+        long reserved = await db.ScalarAsync<long>("SELECT SUM([Reserved]) FROM [ledger].[EncryptionCounter];");
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            await Should.ThrowAsync<ArgumentException>(() => ledger.TryClaimAsync(intent, unit, allotment, Ct));
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        allotment.Remaining.ShouldBe(remaining, "no encryption started from the foreign allotment");
+        (await db.ScalarAsync<long>("SELECT SUM([Reserved]) FROM [ledger].[EncryptionCounter];")).ShouldBe(reserved);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+    }
+
     // A unit whose locks come from another key lineage than the store's is refused before any SQL; nothing is written.
     [Fact]
     public async Task AClaimInAUnitOfAnotherKeyLineage_IsRefused_AndWritesNothing()

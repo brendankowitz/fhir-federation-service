@@ -30,6 +30,11 @@ public sealed class EncryptionAllotment : IDisposable
         Protector = new CountedProtector(this, inner);
     }
 
+    /// <summary>Determines whether <paramref name="sealing"/> issued this allotment, so its counts are from that sealer's counter and its protector.</summary>
+    /// <param name="sealing">The sealer to compare.</param>
+    /// <returns><see langword="true"/> when <paramref name="sealing"/> issued it.</returns>
+    public bool IsIssuedBy(ReplayFactSealing sealing) => ReferenceEquals(_owner, sealing);
+
     /// <summary>Gets the key version every encryption from this allotment is under.</summary>
     public int KeyVersion { get; }
 
