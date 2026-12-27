@@ -109,7 +109,7 @@ curl http://localhost:5201/health/live
 curl http://localhost:5201/health/ready
 ```
 
-With no `Federation` settings, both health endpoints return 200. The host maps two health endpoints: `/health/live`, which runs no checks, and `/health/ready`, which runs checks tagged `ready`. Without `Federation:Host` no checks are registered. A configured host registers `ready` checks for caller signing keys and the capability view, and `Federation:Backend:Mode=PrototypeCatalog` adds one for shard capabilities. The host always reads `Federation:Version` and `Federation:Backend:Mode`; with `Federation:Host` it also reads the search options and, in catalog mode, the shard backend settings.
+With no `Federation` settings, both health endpoints return 200. The host maps two health endpoints: `/health/live`, which runs no checks, and `/health/ready`, which runs checks tagged `ready`. Without `Federation:Host` no checks are registered. A configured host registers `ready` checks for caller signing keys, the continuation key ring and the capability view, and `Federation:Backend:Mode=PrototypeCatalog` adds one for shard capabilities. The host always reads `Federation:Version` and `Federation:Backend:Mode`; with `Federation:Host` it also reads the search options and, in catalog mode, the shard backend settings.
 
 ## Telemetry
 

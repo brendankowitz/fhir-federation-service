@@ -1,0 +1,1045 @@
+using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+using Ignixa.Federation.Api.Continuations;
+using Ignixa.Federation.Tests.Integration.Search;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.KeyManagement.Internal;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Shouldly;
+using static Ignixa.Federation.Tests.Integration.Continuations.KeyRingRig;
+
+namespace Ignixa.Federation.Tests.Integration.Continuations;
+
+/// <summary>
+/// How the shared continuation key ring behaves when storage, keys, certificates or composition go wrong (design §7.4.1):
+/// an unmounted share, a revoked key, a certificate rollout, a hung share call, a lock that never frees, and a host whose
+/// own Data Protection setup conflicts with the ring.
+/// </summary>
+public sealed class ContinuationKeyRingRecoveryTests
+{
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+    [Fact]
+    public async Task EmptyWritableMountpointWithoutTheMarker_IsNotReady_AndNothingIsWrittenThere()
+    {
+        using var ring = new RingDirectory(provisioned: false);
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+
+        HealthCheckResult health = await KeyRingHealthAsync(replica);
+        health.Status.ShouldBe(HealthStatus.Unhealthy);
+        health.Description.ShouldNotBeNull().ShouldContain(ContinuationKeyRingRepository.MarkerFileName);
+        health.Description.ShouldContain($"{ContinuationKeyRingSettings.SectionName}:Path");
+        health.Description.ShouldNotContain(ring.Path);
+        Directory.GetFileSystemEntries(ring.Path).ShouldBeEmpty();
+
+        // Mounting the share (here, provisioning it) is all the replica needs.
+        await File.WriteAllTextAsync(ring.MarkerPath, "provisioned", TestContext.Current.CancellationToken);
+        await replica.WaitForReadinessAsync();
+        ring.KeyFiles.Length.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task MissingRingDirectory_IsNeverCreated()
+    {
+        using var ring = new RingDirectory(provisioned: false);
+        string absent = Path.Combine(ring.Path, "absent");
+        using SearchHost replica = SearchHost.Start(setup =>
+        {
+            setup.WaitForReadiness = false;
+            Shared(setup, ring);
+            setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:Path"] = absent;
+        });
+        await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+        Directory.Exists(absent).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task MarkerThatDisappearsLater_IsAnOutage_DegradedWhileTheLoadedKeyServes()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        File.Delete(ring.MarkerPath);
+
+        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status != HealthStatus.Healthy);
+        health.Status.ShouldBe(HealthStatus.Degraded);
+        health.Description.ShouldNotBeNull().ShouldContain(ContinuationKeyRingRepository.MarkerFileName);
+        (await replica.GetAsync(PagedQuery)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        ring.KeyFiles.Length.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task KeyRevokedOnTheShare_StopsWorkingOnEveryReplica_WithinACycle()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost first = Replica(ring, timing: Fast);
+        using SearchHost second = Replica(ring, timing: Fast);
+        string issued = await FirstNextAsync(first);
+        Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
+
+        // A replacement already on the share, so the revocation is the only change the replicas see afterwards.
+        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        (await first.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        await ShouldRedeemEachOthersLinksAsync([first, second]);
+        ring.KeyFiles.Length.ShouldBe(2);
+    }
+
+    [Theory]
+    [InlineData(true, HttpStatusCode.OK)]
+    [InlineData(false, HttpStatusCode.BadRequest)]
+    public async Task CertificateRollout_SuccessorWrittenWithTheNewCertificate_NeedsItOnEveryReplicaFirst(
+        bool everyReplicaCanDecryptFirst, HttpStatusCode expected)
+    {
+        using var ring = new RingDirectory();
+        using var old = new CertificateFile(TestCertificate.Create());
+        using var current = new CertificateFile(TestCertificate.Create());
+
+        // The successor an upgraded replica wrote, activating mid-rollout. Within Data Protection's 5-minute skew it is the
+        // default key at once, as it is for every replica once the activation time passes.
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(1);
+        using (X509Certificate2 oldKey = old.Load())
+        using (X509Certificate2 newKey = current.Load())
+        {
+            ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover, oldKey);
+            ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90), newKey);
+        }
+
+        // Peers are writing no other key meanwhile.
+        using FileStream peer = ring.HoldLock();
+        using SearchHost upgraded = Replica(ring, current, timing: Fast, previous: [old]);
+        using SearchHost notYet = Replica(
+            ring, old, waitForReadiness: everyReplicaCanDecryptFirst, timing: Fast, previous: everyReplicaCanDecryptFirst ? [current] : null);
+        CloseRefreshWindow(notYet);
+        string next = await FirstNextAsync(upgraded);
+
+        // Reloading a ring with a key it can't decrypt costs Data Protection's retry delays, which can outlast a request
+        // deadline; retry until the ring is loaded, so the link is judged on the ring rather than on the deadline.
+        SearchResult? redeemed = null;
+        for (int attempt = 0; redeemed is null && attempt < 5; attempt++)
+        {
+            try
+            {
+                redeemed = await notYet.FollowAsync(next);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !TestContext.Current.CancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+            }
+        }
+
+        redeemed.ShouldNotBeNull().StatusCode.ShouldBe(expected);
+        (await KeyRingHealthAsync(notYet)).Status.ShouldBe(everyReplicaCanDecryptFirst ? HealthStatus.Healthy : HealthStatus.Unhealthy);
+    }
+
+    [Fact]
+    public async Task HungShareCall_KeepsTheReplicaReady_OnlyUntilTheLoadedKeyExpires_AndShutdownDoesNotWaitForIt()
+    {
+        using var ring = new RingDirectory();
+        // Long enough for a cold host on a loaded machine to start and load the key before the share call hangs.
+        DateTimeOffset expires = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(40);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), expires);
+        using FileStream peer = ring.HoldLock();
+        using var open = new ManualResetEventSlim(initialState: true);
+        try
+        {
+            SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast, configureServices: GateKeyReads(open));
+            try
+            {
+                (await WaitForCheckedHealthAsync(replica)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+                (DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2)).ShouldBeLessThan(expires, "The host took too long to load the key for this test to mean anything.");
+
+                open.Reset();
+                await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+                (await KeyRingHealthAsync(replica)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+
+                await Task.Delay(expires - DateTimeOffset.UtcNow + TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+                HealthCheckResult stale = await KeyRingHealthAsync(replica);
+                stale.Status.ShouldBe(HealthStatus.Unhealthy);
+                stale.Description.ShouldNotBeNull().ShouldContain("expired");
+            }
+            finally
+            {
+                var stopping = Stopwatch.StartNew();
+                replica.Dispose();
+                stopping.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(10));
+            }
+        }
+        finally
+        {
+            open.Set();
+        }
+    }
+
+    [Fact]
+    public async Task SuccessorThatCantTakeTheLockForSeveralChecks_IsDegraded()
+    {
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
+        using FileStream peer = ring.HoldLock();
+        using SearchHost replica = Replica(ring, timing: Fast);
+
+        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
+        health.Description.ShouldNotBeNull().ShouldContain("ring lock");
+        ring.KeyFiles.Length.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task LockFileThatCantBeOpenedForWriting_IsDegraded()
+    {
+        using var ring = new RingDirectory();
+        using (SearchHost seed = Replica(ring))
+        {
+            File.Exists(ring.LockPath).ShouldBeTrue();
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            File.SetAttributes(ring.LockPath, FileAttributes.ReadOnly);
+        }
+        else
+        {
+            Assert.SkipWhen(Environment.UserName == "root", "Root ignores file permissions.");
+            File.SetUnixFileMode(ring.LockPath, UnixFileMode.UserRead);
+        }
+
+        using SearchHost replica = Replica(ring);
+        HealthCheckResult health = await WaitForCheckedHealthAsync(replica);
+        health.Status.ShouldBe(HealthStatus.Degraded);
+        health.Description.ShouldNotBeNull().ShouldContain("read-only");
+    }
+
+    [Fact]
+    public async Task ListingDeniedAtStartup_LeavesTheHostRunningAndNotReady_UntilAccessReturns()
+    {
+        using var ring = new RingDirectory();
+        using (SearchHost seed = Replica(ring))
+        {
+            ring.KeyFiles.Length.ShouldBe(1);
+        }
+
+        ring.DenyListing();
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+
+        ring.Restore();
+        await replica.WaitForReadinessAsync();
+    }
+
+    [Theory]
+    [InlineData("provider registered before")]
+    [InlineData("provider registered after")]
+    [InlineData("key generation re-enabled")]
+    [InlineData("encryptor replaced")]
+    [InlineData("repository replaced")]
+    public async Task SharedRingWithConflictingDataProtection_RefusesStartup(string conflict)
+    {
+        using var ring = new RingDirectory();
+        using ServiceProvider services = Compose(
+            new Dictionary<string, string?>
+            {
+                [$"{ContinuationKeyRingSettings.SectionName}:Path"] = ring.Path,
+                [$"{ContinuationKeyRingSettings.SectionName}:AllowUnencryptedKeys"] = "true",
+            },
+            before: conflict == "provider registered before" ? s => s.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider()) : null,
+            after: conflict switch
+            {
+                "provider registered after" => s => s.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider()),
+                "key generation re-enabled" => s => s.Configure<KeyManagementOptions>(o => o.AutoGenerateKeys = true),
+                "encryptor replaced" => s => s.Configure<KeyManagementOptions>(o => o.XmlEncryptor = new NullXmlEncryptor()),
+                "repository replaced" => s => s.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(ring.Path)),
+                _ => null,
+            });
+
+        (await Should.ThrowAsync<InvalidOperationException>(() =>
+            services.GetRequiredService<ContinuationKeyRing>().StartAsync(TestContext.Current.CancellationToken)))
+            .Message.ShouldContain("the host also configures Data Protection");
+    }
+
+    [Fact]
+    public async Task UnsetRingWithAProviderRegisteredBefore_IsTheHostsOwn()
+    {
+        await ShouldBeTheHostsOwnAsync(before: s => s.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider()), after: null);
+    }
+
+    [Fact]
+    public async Task UnsetRingWhoseHostOnlyEncryptsKeys_IsTheHostsOwn()
+    {
+        using X509Certificate2 certificate = TestCertificate.Create();
+        await ShouldBeTheHostsOwnAsync(before: null, after: s => s.AddDataProtection().ProtectKeysWithCertificate(certificate));
+    }
+
+    [Fact]
+    public async Task EphemeralRingWhoseHostEncryptsKeys_RefusesStartup()
+    {
+        using X509Certificate2 certificate = TestCertificate.Create();
+        using ServiceProvider services = Compose(
+            new Dictionary<string, string?> { [$"{ContinuationKeyRingSettings.SectionName}:Mode"] = "Ephemeral" },
+            before: null,
+            after: s => s.AddDataProtection().ProtectKeysWithCertificate(certificate));
+
+        (await Should.ThrowAsync<InvalidOperationException>(() =>
+            services.GetRequiredService<ContinuationKeyRing>().StartAsync(TestContext.Current.CancellationToken)))
+            .Message.ShouldContain("the host also configures Data Protection");
+    }
+
+    private static async Task ShouldBeTheHostsOwnAsync(Action<IServiceCollection>? before, Action<IServiceCollection>? after)
+    {
+        using ServiceProvider services = Compose(new Dictionary<string, string?>(), before, after);
+        ContinuationKeyRing ring = services.GetRequiredService<ContinuationKeyRing>();
+        await ring.StartAsync(TestContext.Current.CancellationToken);
+        try
+        {
+            (await ring.CheckHealthAsync(new HealthCheckContext(), TestContext.Current.CancellationToken)).Status.ShouldBe(HealthStatus.Healthy);
+        }
+        finally
+        {
+            await ring.StopAsync(TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task ExposureFoundLater_KeepsTheReplicaNotReady_UntilTheKeyIsTightened_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            string issued = await FirstNextAsync(replica);
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
+            (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Description.ShouldNotBeNull().ShouldContain("readable by other users");
+
+            // A key known to be exposed is not honoured: nothing is redeemed or issued with it.
+            CloseRefreshWindow(replica);
+            (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+            (await replica.GetAsync(PagedQuery)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly);
+            (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy)).Status.ShouldBe(HealthStatus.Healthy);
+            (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+            (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
+    public void PlaintextKeyReadableByOthers_IsRefused_EvenUnderAPrivateParent_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        }
+
+        Should.Throw<InvalidOperationException>(() => Replica(ring)).Message.ShouldContain("readable by other users");
+    }
+
+    [Fact]
+    public void OwnerOnlyKeyThroughALinkedRingDirectory_Starts_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Symbolic links need no privilege on Linux only.");
+        using var ring = new RingDirectory();
+        DirectoryInfo parent = Directory.CreateTempSubdirectory("ignixa-linked-ring-");
+        try
+        {
+            ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly);
+            }
+
+            string link = Path.Combine(parent.FullName, "ring");
+            Directory.CreateSymbolicLink(link, ring.Path);
+            using SearchHost replica = SearchHost.Start(setup =>
+            {
+                Shared(setup, ring);
+                setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:Path"] = link;
+            });
+
+            ring.KeyFiles.Length.ShouldBe(1);
+        }
+        finally
+        {
+            parent.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task PlaintextKeyReadableByTheGroupOnly_Starts_WithAWarning_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.GroupRead);
+        }
+
+        using var warnings = new LogCapture();
+        using SearchHost replica = Replica(ring, configureServices: services => services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(warnings));
+
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        warnings.Messages.ShouldContain(m => m.Contains("readable by the group", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RevocationSeenUnderTheLock_WhileTheReplacementWriteHangs_IsRefusedAndNotReady()
+    {
+        using var ring = new RingDirectory();
+
+        // Close to expiry, so every cycle goes on to the lock to write a successor.
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var writes = new ManualResetEventSlim(initialState: true);
+        int armed = 0;
+        Guid current = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
+        void RevokeBetweenAssessments()
+        {
+            // Only the read the cycle makes while it holds the ring lock: the one after its first assessment.
+            if (Volatile.Read(ref armed) == 1 && IsLockHeld(ring) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                using ServiceProvider writer = ring.Writer();
+                writer.GetRequiredService<IKeyManager>().RevokeKey(current, "test");
+            }
+        }
+
+        // The peer holds the lock until the replica has issued a link, so no successor exists yet.
+        FileStream peer = ring.HoldLock();
+        SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, writesOpen: writes, onRead: RevokeBetweenAssessments));
+        try
+        {
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            string issued = await FirstNextAsync(replica);
+            writes.Reset();
+            Volatile.Write(ref armed, 1);
+            await peer.DisposeAsync();
+
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+            Volatile.Read(ref armed).ShouldBe(0);
+            CloseRefreshWindow(replica);
+
+            // With its only key revoked and no replacement written, Data Protection can't load a ring at all, so the link
+            // fails as a server error rather than 400. What matters is that it's refused: a ring cached before the
+            // revocation would still redeem it. Readiness can flip a moment before the cache is expired, so poll briefly.
+            using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            guard.CancelAfter(TimeSpan.FromSeconds(10));
+            while ((await replica.FollowAsync(issued)).StatusCode == HttpStatusCode.OK)
+            {
+                await Task.Delay(100, guard.Token);
+            }
+        }
+        finally
+        {
+            await peer.DisposeAsync();
+            writes.Set();
+            replica.Dispose();
+        }
+    }
+
+    [Fact]
+    public void PlaintextKeyReadableAcrossMixedPermissionClasses_IsRefused_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        if (!OperatingSystem.IsWindows())
+        {
+            // The group may search the directory, and "other" may read the key: a member of the directory's group who is
+            // outside the key's group reads it.
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupExecute);
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
+        }
+
+        Should.Throw<InvalidOperationException>(() => Replica(ring)).Message.ShouldContain("readable by other users");
+    }
+
+    [Fact]
+    public void RingReachedThroughALinkWhoseTargetClimbsOutOfAnotherLink_IsJudgedWhereItReallyIs_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        DirectoryInfo root = Directory.CreateTempSubdirectory("ignixa-link-climb-");
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode Public = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+                const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                string publicRing = Directory.CreateDirectory(Path.Combine(root.FullName, "public", "ring"), Public).FullName;
+                Directory.CreateDirectory(Path.Combine(root.FullName, "public", "deep"), Public);
+                File.SetUnixFileMode(Path.Combine(root.FullName, "public"), Public);
+                string decoy = Directory.CreateDirectory(Path.Combine(root.FullName, "private", "ring"), Private).FullName;
+                File.SetUnixFileMode(Path.Combine(root.FullName, "private"), Private);
+                File.SetUnixFileMode(root.FullName, Public);
+                File.WriteAllText(Path.Combine(publicRing, ContinuationKeyRingRepository.MarkerFileName), "ring");
+                File.WriteAllText(Path.Combine(decoy, ContinuationKeyRingRepository.MarkerFileName), "decoy");
+
+                var services = new ServiceCollection();
+                services.AddLogging();
+                services.AddDataProtection().SetApplicationName(ContinuationKeyRing.ApplicationName)
+                    .PersistKeysToFileSystem(new DirectoryInfo(publicRing)).DisableAutomaticKeyGeneration();
+                using (ServiceProvider writer = services.BuildServiceProvider())
+                {
+                    writer.GetRequiredService<IKeyManager>().CreateNewKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+                }
+
+                File.SetUnixFileMode(Directory.GetFiles(publicRing, "key-*.xml").Single(), OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+
+                // configured -> private/bridge/../ring, with bridge -> public/deep: the kernel opens public/ring, while a
+                // lexical reading lands on the private decoy.
+                File.CreateSymbolicLink(Path.Combine(root.FullName, "private", "bridge"), Path.Combine(root.FullName, "public", "deep"));
+                string configured = Path.Combine(root.FullName, "configured");
+                File.CreateSymbolicLink(configured, "private/bridge/../ring");
+
+                Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
+                {
+                    setup.UseConfiguredKeyRing = true;
+                    setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:Path"] = configured;
+                    setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:AllowUnencryptedKeys"] = "true";
+                })).Message.ShouldContain("readable by other users");
+            }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task OnlyKeyRevokedWhileReplacementsKeepFailing_RefusesEveryRedemption_EvenAfterAFailedFrameworkRefresh()
+    {
+        using var ring = new RingDirectory();
+        bool shareFull = false;
+        using var open = new ManualResetEventSlim(initialState: true);
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, () => Volatile.Read(ref shareFull)));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        string issued = await FirstNextAsync(replica);
+        CloseRefreshWindow(replica);
+        Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
+
+        Volatile.Write(ref shareFull, true);
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
+        }
+
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        IKeyRingProvider framework = replica.Services.GetRequiredService<IKeyRingProvider>();
+        bool refreshFailed = false;
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            // With no usable key the framework's own refresh fails, and puts back the ring it had cached before the
+            // revocation for a while, after which it no longer throws; the link must stay refused all the same.
+            try
+            {
+                _ = framework.GetCurrentKeyRing();
+            }
+            catch (InvalidOperationException)
+            {
+                refreshFailed = true;
+            }
+
+            (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        refreshFailed.ShouldBeTrue();
+
+        Volatile.Write(ref shareFull, false);
+
+        // The provider may still hold the ring it put back after its failed refreshes, with the revoked key; its probe
+        // shows that, so the gate stays closed until the framework has loaded the replacement.
+        using (var written = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+        {
+            written.CancelAfter(TimeSpan.FromSeconds(30));
+            while (ring.KeyFiles.Length < 2)
+            {
+                await Task.Delay(50, written.Token);
+            }
+        }
+
+        (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy, seconds: 180);
+        (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
+    // A replica that has seen the successor in the ring, which peers already issue links under, but whose provider hasn't
+    // loaded it, can't redeem those links: before the old key ends it must either redeem them or be not ready.
+    [Fact]
+    public async Task ReplicaWhoseFrameworkRefreshStalls_NeverServesReadyWhileItCantRedeemPeersLinks_AndRedeemsThemOnceItLoadsTheSuccessor()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(45);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var refreshes = new ManualResetEventSlim(initialState: true);
+        try
+        {
+            // No replica writes the successor itself: the test does, as a peer would.
+            using FileStream peer = ring.HoldLock();
+            using SearchHost warm = Replica(ring, timing: Fast);
+            using SearchHost stalled = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, frameworkRefreshesOpen: refreshes));
+            (await WaitForCheckedHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await WaitForCheckedHealthAsync(stalled)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+
+            // Without the startup window, the receiver can't refresh on demand when it meets an unknown key.
+            CloseRefreshWindow(stalled);
+            refreshes.Reset();
+            Guid successor = ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+            string issued = await IssuedUnderAsync(warm, successor);
+
+            bool redeemedOrNotReady = false;
+            while (DateTimeOffset.UtcNow < handover - TimeSpan.FromSeconds(2))
+            {
+                if ((await KeyRingHealthAsync(stalled)).Status == HealthStatus.Unhealthy
+                    || (await stalled.FollowAsync(issued)).StatusCode == HttpStatusCode.OK)
+                {
+                    redeemedOrNotReady = true;
+                    break;
+                }
+
+                await Task.Delay(200, TestContext.Current.CancellationToken);
+            }
+
+            redeemedOrNotReady.ShouldBeTrue("a replica that can't redeem a peer's link under the current key isn't ready");
+            (await KeyRingHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+
+            await Task.Delay(handover - DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            (await KeyRingHealthAsync(stalled)).Status.ShouldBe(HealthStatus.Unhealthy);
+            (await KeyRingHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+
+            refreshes.Set();
+            await WaitForHealthAsync(stalled, h => h.Status != HealthStatus.Unhealthy);
+            (await stalled.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            refreshes.Set();
+        }
+    }
+
+    // A replica known to lag the current key stays not ready through an outage that follows: only a probe that shows it has
+    // caught up clears the lag, and a cycle that reads nothing (here, the marker hidden) can't.
+    [Fact]
+    public async Task ReplicaKnownToLag_StaysNotReadyThroughAMissingMarker_UntilItLoadsTheCurrentKey()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(60);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var refreshes = new ManualResetEventSlim(initialState: true);
+        string hidden = ring.MarkerPath + ".hidden";
+        try
+        {
+            using FileStream peer = ring.HoldLock();
+            using SearchHost warm = Replica(ring, timing: Fast);
+            using SearchHost stalled = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, frameworkRefreshesOpen: refreshes));
+            (await WaitForCheckedHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await WaitForCheckedHealthAsync(stalled)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            CloseRefreshWindow(stalled);
+            refreshes.Reset();
+            Guid successor = ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+            string issued = await IssuedUnderAsync(warm, successor);
+            await WaitForHealthAsync(stalled, h => h.Status == HealthStatus.Unhealthy);
+
+            File.Move(ring.MarkerPath, hidden);
+            using (var outage = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+            {
+                outage.CancelAfter(TimeSpan.FromSeconds(3));
+                while (!outage.IsCancellationRequested)
+                {
+                    (await KeyRingHealthAsync(stalled)).Status.ShouldBe(HealthStatus.Unhealthy, "a known lag survives an outage");
+                    await Task.Delay(100, TestContext.Current.CancellationToken);
+                }
+            }
+
+            DateTimeOffset.UtcNow.ShouldBeLessThan(handover, "the outage was observed before the old key expired");
+            File.Move(hidden, ring.MarkerPath);
+            refreshes.Set();
+            await WaitForHealthAsync(stalled, h => h.Status != HealthStatus.Unhealthy);
+            (await stalled.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            refreshes.Set();
+            if (File.Exists(hidden))
+            {
+                File.Move(hidden, ring.MarkerPath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task NonDefaultKeyRevokedWhileTheDefaultIsHeld_RefusesItsLinks_WhileFrameworkRefreshesFail()
+    {
+        using var ring = new RingDirectory();
+        Guid older = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(2), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        int failing = 0;
+        int failed = 0;
+        int reads = 0;
+        using var open = new ManualResetEventSlim(initialState: true);
+        using FileStream peer = ring.HoldLock();
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(
+            open,
+            onRead: () => Interlocked.Increment(ref reads),
+            failFrameworkRefreshes: () => Volatile.Read(ref failing) == 1 && Interlocked.Increment(ref failed) > 0));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        string underOlder = await FirstNextAsync(replica);
+        KeyIdOf(underOlder).ShouldBe(older);
+
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+        (await replica.FollowAsync(underOlder)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        Volatile.Write(ref failing, 1);
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(older, "test");
+        }
+
+        // Revocation takes effect within one check: let the cycle read the ring a few times first.
+        int revokedAt = Volatile.Read(ref reads);
+        using (var cycled = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+        {
+            cycled.CancelAfter(TimeSpan.FromSeconds(30));
+            while (Volatile.Read(ref reads) < revokedAt + 5)
+            {
+                await Task.Delay(50, cycled.Token);
+            }
+        }
+
+        for (int attempt = 0; attempt < 15; attempt++)
+        {
+            (await replica.FollowAsync(underOlder)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+            (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        Volatile.Read(ref failed).ShouldBeGreaterThan(0, "the framework's own refresh failed while the links were tried");
+    }
+
+    [Fact]
+    public async Task ReplicaStillServingARevokedKey_WhileAUsableOneExists_IsNotReady_AndRefusesItsLinks()
+    {
+        using var ring = new RingDirectory();
+        Guid revoked = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        int failing = 0;
+        int failed = 0;
+        using var open = new ManualResetEventSlim(initialState: true);
+        using FileStream peer = ring.HoldLock();
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, failFrameworkRefreshes: () =>
+            Volatile.Read(ref failing) == 1 && Interlocked.Increment(ref failed) > 0));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        string issued = await FirstNextAsync(replica);
+
+        // A peer writes a usable replacement and revokes the old key; this provider's own refreshes fail, so it keeps
+        // serving the ring it had, with only the old key.
+        Volatile.Write(ref failing, 1);
+        Guid replacement = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromHours(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
+        }
+
+        // Seeing the replacement alone already makes the replica lag (not ready, gate open); wait for the revocation.
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("no longer usable", StringComparison.Ordinal) == true);
+        (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+        Volatile.Read(ref failed).ShouldBeGreaterThan(0);
+
+        // The framework holds the ring it put back for about 2 minutes before it refreshes again.
+        Volatile.Write(ref failing, 0);
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy, seconds: 180);
+        (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        string fresh = await IssuedUnderAsync(replica, replacement);
+        (await replica.FollowAsync(fresh)).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task NormalRotation_KeepsEveryReplicaReadyAcrossTheOldKeysExpiry_AndLinksRedeemAcrossThem()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(40);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using SearchHost first = Replica(ring, timing: Fast);
+        using SearchHost second = Replica(ring, timing: Fast);
+        string before = await FirstNextAsync(first);
+
+        while (DateTimeOffset.UtcNow < handover + TimeSpan.FromSeconds(5))
+        {
+            (await KeyRingHealthAsync(first)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await KeyRingHealthAsync(second)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        ring.KeyFiles.Length.ShouldBe(2);
+        (await second.FollowAsync(before)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await ShouldRedeemEachOthersLinksAsync([first, second]);
+    }
+
+    // Data Protection refreshes in the background, so a slow but working share delays each replica's view of the successor
+    // by a moment. Readiness must not drop on every replica at once at each rotation because of it.
+    [Fact]
+    public async Task NormalRotation_WithASlowButWorkingRefresh_NeverDropsReadiness()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(40);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using var open = new ManualResetEventSlim(initialState: true);
+        Action<IServiceCollection> slow = GateKeyReads(open, frameworkRefreshDelay: TimeSpan.FromSeconds(1));
+
+        // The successor appears while both replicas are watched, written by a peer: each replica sees it in the ring before
+        // its provider's background refresh has loaded it.
+        using FileStream peer = ring.HoldLock();
+        using SearchHost first = Replica(ring, timing: Fast, configureServices: slow);
+        using SearchHost second = Replica(ring, timing: Fast, configureServices: slow);
+        (await WaitForCheckedHealthAsync(first)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+        (await WaitForCheckedHealthAsync(second)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+        string before = await FirstNextAsync(first);
+        DateTimeOffset successorAt = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3);
+        bool written = false;
+
+        while (DateTimeOffset.UtcNow < handover + TimeSpan.FromSeconds(5))
+        {
+            if (!written && DateTimeOffset.UtcNow >= successorAt)
+            {
+                ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+                written = true;
+            }
+
+            (await KeyRingHealthAsync(first)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await KeyRingHealthAsync(second)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        ring.KeyFiles.Length.ShouldBe(2);
+        (await second.FollowAsync(before)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await ShouldRedeemEachOthersLinksAsync([first, second]);
+    }
+
+    [Fact]
+    public async Task ShareThatHangsBeforeStartup_DoesNotBlockTheHostStarting()
+    {
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        using var open = new ManualResetEventSlim(initialState: false);
+        SearchHost? replica = null;
+        try
+        {
+            // Data Protection's own startup loader would read the ring here and hang the host with it.
+            replica = await Task.Run(() => Replica(ring, waitForReadiness: false, timing: Fast, configureServices: GateKeyReads(open)))
+                .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            using HttpResponseMessage live = await replica.Client.GetAsync(new Uri("/health/live", UriKind.Relative), TestContext.Current.CancellationToken);
+            live.StatusCode.ShouldBe(HttpStatusCode.OK);
+            (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+
+            open.Set();
+            await replica.WaitForReadinessAsync();
+        }
+        finally
+        {
+            open.Set();
+            replica?.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task RevokedKeyWhoseReplacementCantBeWritten_IsNotReady_NotServedFromMemory()
+    {
+        using var ring = new RingDirectory();
+        bool shareFull = false;
+        using var open = new ManualResetEventSlim(initialState: true);
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, () => Volatile.Read(ref shareFull)));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        Guid current = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
+
+        Volatile.Write(ref shareFull, true);
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(current, "test");
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+    }
+
+    [Fact]
+    public async Task ExposureThenAMissingMarker_StaysNotReady_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
+        }
+
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        File.Delete(ring.MarkerPath);
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+    }
+
+    [Fact]
+    public void RingReachedThroughALinkIntoAPublicDirectory_IsJudgedWhereItReallyIs_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        DirectoryInfo privateParent = Directory.CreateTempSubdirectory("ignixa-private-parent-");
+        try
+        {
+            ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+            string link = Path.Combine(privateParent.FullName, "ring");
+            Directory.CreateSymbolicLink(link, ring.Path);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(privateParent.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
+            {
+                Shared(setup, ring);
+                setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:Path"] = link;
+            })).Message.ShouldContain("readable by other users");
+        }
+        finally
+        {
+            privateParent.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void KeyFileThatIsASymbolicLink_IsRefused_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Symbolic links need no privilege on Linux only.");
+        using var ring = new RingDirectory();
+        using var elsewhere = new RingDirectory(provisioned: false);
+        IKey key = elsewhere.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        File.CreateSymbolicLink(Path.Combine(ring.Path, $"key-{key.KeyId:D}.xml"), elsewhere.KeyFiles.Single());
+
+        Should.Throw<InvalidOperationException>(() => Replica(ring)).Message.ShouldContain("symbolic link");
+    }
+
+    [Fact]
+    public void OwnKeyFiles_AreOwnerOnlyWhateverTheUmask_AndTheRingSurvivesARestart_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        if (!OperatingSystem.IsWindows())
+        {
+            // The ring directory is searchable by others, as a mounted share often is.
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
+            using (SearchHost first = Replica(ring))
+            {
+                File.GetUnixFileMode(ring.KeyFiles.Single()).ShouldBe(OwnerOnly);
+                File.GetUnixFileMode(ring.LockPath).ShouldBe(OwnerOnly);
+            }
+        }
+
+        using SearchHost restarted = Replica(ring);
+        ring.KeyFiles.Length.ShouldBe(1);
+    }
+
+    [Fact]
+    public void ExposedPlaintextKey_IsRefused_EvenWhenNewKeysAreEncrypted_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        using var certificate = new CertificateFile(TestCertificate.Create());
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly | UnixFileMode.OtherRead);
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
+        }
+
+        Should.Throw<InvalidOperationException>(() => Replica(ring, certificate)).Message.ShouldContain("readable by other users");
+    }
+
+    [Fact]
+    public void RevocationReadableByOthers_IsNotAKey_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        IKey key = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(80));
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(key.KeyId, "test");
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.KeyFiles.Single(), OwnerOnly);
+            foreach (string revocation in Directory.GetFiles(ring.Path, "revocation-*.xml"))
+            {
+                File.SetUnixFileMode(revocation, OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
+        }
+
+        using SearchHost replica = Replica(ring);
+        ring.KeyFiles.Length.ShouldBe(2);
+    }
+
+    private static bool IsLockHeld(RingDirectory ring)
+    {
+        try
+        {
+            using FileStream probe = ring.HoldLock();
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+    }
+
+    private static ServiceProvider Compose(
+        Dictionary<string, string?> settings, Action<IServiceCollection>? before, Action<IServiceCollection>? after)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        before?.Invoke(services);
+        ContinuationKeyRing.Add(services, new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
+        after?.Invoke(services);
+        return services.BuildServiceProvider();
+    }
+
+    private sealed class NullXmlEncryptor : Microsoft.AspNetCore.DataProtection.XmlEncryption.IXmlEncryptor
+    {
+        public Microsoft.AspNetCore.DataProtection.XmlEncryption.EncryptedXmlInfo Encrypt(System.Xml.Linq.XElement plaintextElement) =>
+            throw new NotSupportedException();
+    }
+}
