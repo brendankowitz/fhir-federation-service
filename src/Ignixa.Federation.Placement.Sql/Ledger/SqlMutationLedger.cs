@@ -529,7 +529,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new PlacementUnavailableException();
         }
 
-        ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, stored.AdmissionId, facts, connection, cancellationToken).ConfigureAwait(false);
+        ClaimFacts claimFacts = await ReadClaimFactsAsync(ledgerKey, stored, facts, target, connection, cancellationToken).ConfigureAwait(false);
         return Verify(_federation, _keys, ledgerKey, stored, facts, target, claimFacts, identities);
     }
 
@@ -538,7 +538,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
     // the claim facts opened, under associated data rebuilt from the record's path (its record key), L and the stored
     // admission: never from its time or fact strings, so a record adopted on 412 opens too.
     private async Task<ClaimFacts> ReadClaimFactsAsync(
-        string ledgerKey, Guid admissionId, LedgerReplayFacts facts, SqlConnection connection, CancellationToken cancellationToken)
+        string ledgerKey, StoredIntent stored, LedgerReplayFacts facts, Target target, SqlConnection connection, CancellationToken cancellationToken)
     {
         string claimedKey = LedgerRecordKey(facts);
         string claimFactsKey = ClaimFactsRecordKey(facts);
@@ -575,22 +575,34 @@ internal sealed class SqlMutationLedger : IMutationLedger
 
         EvidenceRecord claimed = await ReadRecordAsync(claimedReceipt, EvidenceTransitions.Claimed, cancellationToken).ConfigureAwait(false);
         EvidenceRecord envelope = await ReadRecordAsync(claimFactsReceipt, EvidenceTransitions.ClaimFacts, cancellationToken).ConfigureAwait(false);
-        if (envelope.Payload is not { } payload
-            || !claimed.Facts.TryGetValue(ClaimedFactNames.ClaimFactsHash, out string? named)
-            || !string.Equals(payload.ComputeCiphertextHash(), named, StringComparison.Ordinal)
-            || !string.Equals(named, facts.ClaimFactsHash, StringComparison.Ordinal))
-        {
-            throw new PlacementUnavailableException();
-        }
-
+        ProtectedPayload payload = Agree(claimed, envelope, stored, facts, target);
         try
         {
-            return ClaimFacts.Open(_opener, payload, envelope.RecordKey, ledgerKey, admissionId);
+            return ClaimFacts.Open(_opener, payload, envelope.RecordKey, ledgerKey, stored.AdmissionId);
         }
         catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
         {
             throw new PlacementUnavailableException();
         }
+    }
+
+    /// <summary>
+    /// The agreements a read requires of the claim's two evidence records before it opens the claim facts, each failing
+    /// closed with the payload-free <see cref="PlacementUnavailableException"/>: the SHA-256 of the ClaimFacts record's
+    /// ciphertext is the Claimed record's <c>claimFactsHash</c>, which is the hash the sealed replay facts name.
+    /// </summary>
+    /// <returns>The ClaimFacts record's payload.</returns>
+    /// <exception cref="PlacementUnavailableException">The records disagree.</exception>
+    internal static ProtectedPayload Agree(EvidenceRecord claimed, EvidenceRecord envelope, StoredIntent stored, LedgerReplayFacts facts, Target target)
+    {
+        _ = stored;
+        _ = target;
+        return envelope.Payload is { } payload
+            && claimed.Facts.TryGetValue(ClaimedFactNames.ClaimFactsHash, out string? named)
+            && string.Equals(payload.ComputeCiphertextHash(), named, StringComparison.Ordinal)
+            && string.Equals(named, facts.ClaimFactsHash, StringComparison.Ordinal)
+            ? payload
+            : throw new PlacementUnavailableException();
     }
 
     /// <summary>
