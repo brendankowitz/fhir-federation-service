@@ -30,20 +30,33 @@ public sealed class ReservedCreateTests
     }
 
     [Fact]
-    public void Constructor_AcceptsAResourceKeyedTargetWhoseSentinelCarriesItsOwnKey()
+    public void Constructor_AcceptsAResourceKeyedPairThatSharesTheTargetsKey()
     {
-        // A resource key names exactly its own resource, so the sentinel row cannot carry the target's key; the
-        // pairing of the two keys is not checked here (issue #113).
-        QualifiedIdentity sentinelIdentity = Sentinel.For(Target);
+        PlacementKey key = PlacementKeyTests.Resource("east", "Patient", "A1");
+        var target = new IdentityRecord(Target, key, 3, IdentityState.Reserved, Owner);
+        var sentinel = new IdentityRecord(Sentinel.For(Target), key, 3, IdentityState.Reserved, Owner);
+
+        var pair = new ReservedCreate(target, sentinel);
+
+        pair.Sentinel.PlacementKey.ShouldBe(pair.Target.PlacementKey);
+    }
+
+    [Fact]
+    public void Constructor_RefusesAResourceKeyedPairWhoseKeysDiffer()
+    {
         var target = new IdentityRecord(Target, PlacementKeyTests.Resource("east", "Patient", "A1"), 3, IdentityState.Reserved, Owner);
         var sentinel = new IdentityRecord(
-            sentinelIdentity,
-            PlacementKey.CreateResource(PlacementScope.Parse("east"), Patient, sentinelIdentity.Id),
-            3,
-            IdentityState.Reserved,
-            Owner);
+            Sentinel.For(Target), PlacementKeyTests.Resource("east", "Patient", "A2"), 3, IdentityState.Reserved, Owner);
 
-        new ReservedCreate(target, sentinel).Sentinel.ShouldBe(sentinel);
+        Should.Throw<ArgumentException>(() => new ReservedCreate(target, sentinel)).ParamName.ShouldBe("sentinel");
+    }
+
+    [Fact]
+    public void Constructor_RefusesAPartitionKeyedSentinelBesideAResourceKeyedTarget()
+    {
+        var target = new IdentityRecord(Target, PlacementKeyTests.Resource("east", "Patient", "A1"), 3, IdentityState.Reserved, Owner);
+
+        Should.Throw<ArgumentException>(() => new ReservedCreate(target, Reserved(Sentinel.For(Target)))).ParamName.ShouldBe("sentinel");
     }
 
     [Fact]

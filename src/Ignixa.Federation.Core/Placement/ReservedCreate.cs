@@ -4,13 +4,20 @@ namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
 /// The pair of rows one create reserves through <see cref="IPlacementCatalog.ReserveCreateAsync"/>: its target and its
-/// sentinel, both <see cref="IdentityState.Reserved"/> under one owner and one placement epoch.
+/// sentinel, both <see cref="IdentityState.Reserved"/> under one owner, one placement key and one placement epoch.
 /// </summary>
 /// <remarks>
+/// <para>
 /// The constructor refuses any pair that breaks the pairing rule, so a provider in another assembly can return only a
 /// well-formed pair. It checks the rows against each other, not against the call that reserved them: that the target
 /// is the requested identity, the sentinel is the requested <see cref="SentinelId"/> and the rows are the ones the
 /// unit inserted are the provider's obligations.
+/// </para>
+/// <para>
+/// The sentinel carries its target's key whatever its kind, so a resource-keyed sentinel row names its target's id
+/// (see <see cref="IdentityRecord"/>). A read of a sentinel row resolves its target through that key, and a missing or
+/// mismatched target is inconsistent data, a payload-free <see cref="PlacementUnavailableException"/>.
+/// </para>
 /// </remarks>
 public sealed record ReservedCreate
 {
@@ -21,9 +28,8 @@ public sealed record ReservedCreate
     /// <exception cref="ArgumentException">
     /// <paramref name="target"/> is in the <see cref="ReservedIdNamespace"/> root or is not
     /// <see cref="IdentityState.Reserved"/>; or <paramref name="sentinel"/>'s identity is not
-    /// <see cref="SentinelId.For"/> the target (another shard, type or id); or the rows' reservation owners or placement
-    /// epochs differ; or the target's key is a <see cref="PlacementKeyKind.Partition"/> key and the sentinel's key is
-    /// not the same key.
+    /// <see cref="SentinelId.For"/> the target (another shard, type or id); or the rows' reservation owners, placement
+    /// epochs or placement keys differ.
     /// </exception>
     public ReservedCreate(IdentityRecord target, IdentityRecord sentinel)
     {
@@ -56,11 +62,9 @@ public sealed record ReservedCreate
             throw new ArgumentException("Expected the sentinel and the target to have the same placement epoch.", nameof(sentinel));
         }
 
-        // A sentinel row can carry its target's key only when that key is a partition key: a resource key names
-        // exactly the resource it places, so it can never name the sentinel's id.
-        if (target.PlacementKey.Kind == PlacementKeyKind.Partition && sentinel.PlacementKey != target.PlacementKey)
+        if (sentinel.PlacementKey != target.PlacementKey)
         {
-            throw new ArgumentException("Expected the sentinel to carry the target's partition key.", nameof(sentinel));
+            throw new ArgumentException("Expected the sentinel to carry the target's placement key.", nameof(sentinel));
         }
 
         Target = target;
@@ -70,6 +74,6 @@ public sealed record ReservedCreate
     /// <summary>Gets the create target's row, <see cref="IdentityState.Reserved"/> and outside the reserved id root.</summary>
     public IdentityRecord Target { get; }
 
-    /// <summary>Gets the sentinel's row: the target's shard and type, a canonical sentinel id, and the target's owner and epoch.</summary>
+    /// <summary>Gets the sentinel's row: the target's shard and type, a canonical sentinel id, and the target's owner, key and epoch.</summary>
     public IdentityRecord Sentinel { get; }
 }

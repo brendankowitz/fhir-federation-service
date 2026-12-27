@@ -12,6 +12,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// The catalog's reservation, not the value or its randomness, proves it was never allocated. A catalog-only
 /// reservation: it is never the id of a resource written to any backend, though it does appear on the wire, in the
 /// create's <c>_id=</c> search criterion.
+/// The sentinel's row carries its target's placement key, so a resource-keyed sentinel row names its target's id (see
+/// <see cref="IdentityRecord"/>). A read of a sentinel row resolves its target through that key; a missing or
+/// mismatched target is a payload-free <see cref="PlacementUnavailableException"/>.
 /// Canonical form only: the sentinel prefix of <see cref="ReservedIdNamespace"/> and 32 lowercase hex digits, so
 /// ordinal equality is exact. A sealed record with a private constructor, so every instance is canonical.
 /// </remarks>

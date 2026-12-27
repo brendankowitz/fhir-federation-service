@@ -114,9 +114,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 - **A create reserves its target and its sentinel as one pair (vNext, dispatch still disabled;
   [#113](https://github.com/brendankowitz/fhir-federation-service/issues/113)).** `IPlacementCatalog.ReserveCreateAsync`
   replaces `ReserveIdentityAsync`: it takes the create target and a `SentinelId`, reserves both or neither, and returns
-  a `ReservedCreate` whose constructor refuses any pair that is not both `Reserved` under one owner and placement epoch
-  with the sentinel beside the target. A reserved-root target is refused, a held sentinel row is unavailable (`503`)
-  ahead of every conflict, and a same-owner re-reserve stays `Occupied`. Contract only: no provider implements it yet.
+  a `ReservedCreate` whose constructor refuses any pair that is not both `Reserved` under one owner, placement key and
+  placement epoch with the sentinel beside the target. `IdentityRecord` lets a sentinel row, and only a sentinel row,
+  carry its target's resource key (its own type and the target's id, never a reserved-root id); a read of a sentinel
+  resolves its target through that key, and a missing or mismatched target is unavailable (`503`). A reserved-root
+  target is refused, a held sentinel row is unavailable (`503`) ahead of every conflict, and a same-owner re-reserve
+  stays `Occupied`. Contract only: no provider implements it yet.
 - **Control stages M and E, dispatch epochs and process incarnations (vNext, dispatch still disabled).** Core
   contracts for the membership stage M and per-shard dispatch-epoch stages E, taken in the order F → M → E → K → C
   and never held while awaiting egress acknowledgement, drain, shard I/O or any other process; the only I/O under

@@ -114,6 +114,10 @@ public sealed class IdentityRedactionTests
                 Identity, new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
             Should.Throw<ArgumentException>(() => new ReservedCreate(Row, SentinelRow(ReservationOwner.Parse(new string('f', 64))))),
             Should.Throw<ArgumentException>(() => new ReservedCreate(Row, Row)),
+            Should.Throw<ArgumentException>(() => new IdentityRecord(
+                Sentinel.For(Identity), PlacementKey.CreateResource(Scope, Patient, Sentinel.Value), 1, IdentityState.Reserved, Owner)),
+            Should.Throw<ArgumentException>(() => new ReservedCreate(
+                Row, new IdentityRecord(Sentinel.For(Identity), PlacementKey.CreatePartition(Scope), 1, IdentityState.Reserved, Owner))),
         ];
 
         foreach (Exception failure in failures)
@@ -163,11 +167,8 @@ public sealed class IdentityRedactionTests
         }
     }
 
-    private static IdentityRecord SentinelRow(ReservationOwner owner)
-    {
-        QualifiedIdentity sentinel = Sentinel.For(Identity);
-        return new IdentityRecord(sentinel, PlacementKey.CreateResource(Scope, Patient, sentinel.Id), 1, IdentityState.Reserved, owner);
-    }
+    private static IdentityRecord SentinelRow(ReservationOwner owner) =>
+        new(Sentinel.For(Identity), Key, 1, IdentityState.Reserved, owner);
 
     private static bool IsCompilerGenerated(Type type) =>
         type.Name.Contains('<', StringComparison.Ordinal) || type.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute));
