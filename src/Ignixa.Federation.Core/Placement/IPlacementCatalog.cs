@@ -377,7 +377,10 @@ public interface IPlacementCatalog
     /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one create (a batch
     /// child has its own owner; see <see cref="ReservationOwner"/>), and that create's admission binding froze
     /// <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation that create makes for that target is
-    /// this pair, so a target the same owner holds without that sentinel can only be a broken half of it.
+    /// this pair, so a target the same owner holds without that sentinel can only be a broken half of it. The owner is
+    /// derived from the ledger kind and lookup, not from the admission, so this holds only because a lookup is never
+    /// admitted again while catalog rows it owns exist: pruning keeps a tombstone that refuses it (see the Ledger key
+    /// tombstones obligation in the write-placement design).
     /// </para>
     /// <para>
     /// <b>Limit: another owner's half pair is not detected here.</b> The provider identifies a pair only through
