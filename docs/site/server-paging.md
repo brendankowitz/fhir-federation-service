@@ -70,7 +70,8 @@ A shared directory, encrypted at rest with a certificate (PKCS #12, RSA, with it
 - **Starting together:**
   - Replicas can start in any order. A replica without a usable key stays not ready and retries every 2 seconds, and creates no key outside the lock.
   - A ring left with only expired, revoked or undecryptable keys, for example after restoring an old backup, gets one new key the same way.
-  - A ring whose only key activates more than 5 minutes after a replica's clock makes that replica Unhealthy, with the clock named: fix time synchronisation; the replica won't create a competing key.
+  - A ring whose only candidate key was created more than 5 minutes after a replica's clock makes that replica Unhealthy, with the clock named. Fix time synchronisation; the replica won't create a competing key. A pending successor doesn't count, so revoking the current key gets a new one at once.
+  - If the share becomes unreadable, or holds a malformed file, replicas keep running and retry. They stay ready (Degraded) while the key they already loaded is valid.
 - **Health cost:** a background cycle reads the directory every 60 seconds (every 2 while not ready) and readiness reports its cached result; probes never touch the share.
 - **Rotation and backup:**
   - Keys are never deleted.

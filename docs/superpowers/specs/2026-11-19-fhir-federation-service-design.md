@@ -212,7 +212,7 @@ Shared directory:
 - **When a key is needed:**
   - **First key:** needed when the ring has no usable default key, as Data Protection's resolver decides at the current time. That covers an empty ring and one holding only expired, revoked or undecryptable keys, for example after restoring an old backup.
   - **Successor:** a ring whose default key expires within 3 days (Data Protection's 24-hour refresh plus its 2-day propagation window) and has no later key also needs one. The successor activates when the current key expires.
-  - **Clock skew:** if the ring holds an unrevoked key that activates more than 5 minutes (Data Protection's allowed clock skew) after this replica's clock, the replica creates nothing, reports Unhealthy and names the clock. Data Protection itself accepts smaller skew.
+  - **Clock skew:** with no usable default key, a ring that holds an unrevoked key *created* more than 5 minutes (Data Protection's allowed clock skew) after this replica's clock came from a replica whose clock is ahead. This replica creates nothing, reports Unhealthy and names the clock. Data Protection itself accepts smaller skew. A pending successor activates in the future but was created in the past, so it doesn't count: a ring whose current key was revoked gets a new key at once.
 - **Start and readiness:**
   - Startup never waits for the ring.
   - A background cycle runs at once, then every 60 seconds while the ring has a usable default key, and every 2 seconds while it doesn't.
@@ -221,6 +221,10 @@ Shared directory:
   - Readiness probes read the cycle's cached result and never touch the share.
   - A replica that can't create a key never falls back to an unlocked one: protecting a link fails instead (500), and the check stays Unhealthy while the cycle retries.
 - **Read-only ring:** a ring that can be read but not written (a probe file can't be created) is Degraded while it still has a usable default key, because the next successor can't be written. Without one it's Unhealthy.
+- **Unreadable ring:**
+  - When a cycle fails, whether the share is unreachable or a malformed element is in the ring, the host keeps running and retries.
+  - It reports Degraded while the default key it last loaded hasn't expired, because Data Protection still serves from that ring. A share outage therefore doesn't take every replica out of readiness at once.
+  - Otherwise it reports Unhealthy.
 - **Rotation, backup and compromise:**
   - Keys are never deleted, so outstanding links stay redeemable until they expire.
   - Back up the directory and every certificate's private key together. Anyone who can read both can forge continuation links for this deployment.

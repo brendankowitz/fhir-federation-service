@@ -1,7 +1,5 @@
 using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using System.Xml;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.DataProtection.KeyManagement.Internal;
@@ -28,12 +26,6 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <summary>The application discriminator; instances that share a key ring and this name redeem each other's tokens.</summary>
     public const string ApplicationName = "Ignixa.Federation";
 
-    /// <summary>How often the cycle runs while the ring has a usable default key.</summary>
-    public static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(60);
-
-    /// <summary>How often the cycle retries while the ring has no usable default key.</summary>
-    public static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(2);
-
     // Data Protection's internal constants: a replica refreshes its cached ring at least daily, and a successor must reach
     // every replica 2 days before it activates. Its resolver accepts a key activating up to 5 minutes in the future.
     private static readonly TimeSpan SuccessorLead = TimeSpan.FromDays(1) + TimeSpan.FromDays(2);
@@ -43,13 +35,17 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private readonly ContinuationKeyRingSettings _settings;
     private readonly IServiceProvider _services;
     private readonly ILogger<ContinuationKeyRing> _logger;
+    private readonly ContinuationKeyRingTiming _timing;
     private StrongBox<HealthCheckResult> _result;
     private string? _seenKeys;
+    private DateTimeOffset? _knownDefaultExpires;
 
-    private ContinuationKeyRing(ContinuationKeyRingSettings settings, IServiceProvider services, ILogger<ContinuationKeyRing> logger)
+    private ContinuationKeyRing(
+        ContinuationKeyRingSettings settings, IServiceProvider services, ContinuationKeyRingTiming timing, ILogger<ContinuationKeyRing> logger)
     {
         _settings = settings;
         _services = services;
+        _timing = timing;
         _logger = logger;
         _result = new(HealthCheckResult.Unhealthy("The continuation key ring hasn't been checked yet."));
     }
@@ -91,7 +87,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         // The provider registration this host expects; a later one means the host supplied its own.
         ServiceDescriptor expected = services.Last(d => d.ServiceType == typeof(IDataProtectionProvider));
-        services.AddSingleton(sp => new ContinuationKeyRing(settings, sp, sp.GetRequiredService<ILogger<ContinuationKeyRing>>())
+        services.AddSingleton(ContinuationKeyRingTiming.Default);
+        services.AddSingleton(sp => new ContinuationKeyRing(
+            settings, sp, sp.GetRequiredService<ContinuationKeyRingTiming>(), sp.GetRequiredService<ILogger<ContinuationKeyRing>>())
         {
             Registration = new ProviderRegistration(services, expected),
         });
@@ -164,16 +162,20 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             {
                 result = Cycle();
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or XmlException or CryptographicException
-                or InvalidOperationException or NotSupportedException)
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                // The exception can name the share or describe key material; the reason is enough.
+                // Any failure, including a malformed element another writer left in the ring, must leave the host running
+                // and retrying. The exception can name the share or describe key material; its type is enough.
                 LogCycleFailed(_logger, ex.GetType().Name);
-                result = HealthCheckResult.Unhealthy("The continuation key ring can't be read or used.");
+                // Data Protection still holds the ring it last loaded; while that ring's default key is valid this replica
+                // keeps serving, so a share outage must not take every replica out of readiness at once.
+                result = _knownDefaultExpires > DateTimeOffset.UtcNow
+                    ? HealthCheckResult.Degraded("The continuation key ring can't be read; serving with the keys already loaded.")
+                    : HealthCheckResult.Unhealthy("The continuation key ring can't be read or used.");
             }
 
             Publish(result);
-            await Task.Delay(result.Status == HealthStatus.Unhealthy ? RetryInterval : CheckInterval, stoppingToken).ConfigureAwait(false);
+            await Task.Delay(result.Status == HealthStatus.Unhealthy ? _timing.Retry : _timing.Check, stoppingToken).ConfigureAwait(false);
         }
     }
 
@@ -188,7 +190,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         IDefaultKeyResolver resolver = _services.GetRequiredService<IDefaultKeyResolver>();
         bool writable = CanWrite();
 
-        Need need = Assess(keys, resolver, out _, out string? clock, out IReadOnlyCollection<IKey> all);
+        Need need = Assess(keys, resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all);
         if (need != Need.Nothing && clock is null && writable)
         {
             switch (TryCreateUnderLock(keys, resolver))
@@ -200,7 +202,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                     break;
             }
 
-            need = Assess(keys, resolver, out _, out clock, out all);
+            need = Assess(keys, resolver, out current, out clock, out all);
         }
 
         if (need == Need.First)
@@ -220,6 +222,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         IDataProtector probe = _services.GetRequiredService<IDataProtectionProvider>().CreateProtector(ProbePurpose);
         _ = probe.Unprotect(probe.Protect([1]));
+        _knownDefaultExpires = current!.ExpirationDate;
 
         if (!writable)
         {
@@ -243,9 +246,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         current = resolver.ResolveDefaultKeyPolicy(now, all).DefaultKey;
         if (current is null)
         {
-            // A key that activates beyond the allowed skew was made by a replica whose clock is ahead of this one; a key
-            // created here would split the ring again.
-            if (all.Where(k => !k.IsRevoked && k.ActivationDate > now + MaxClockSkew).Min(k => (DateTimeOffset?)k.ActivationDate) is { } activation)
+            // A key created beyond the allowed skew was made by a replica whose clock is ahead of this one; a key created
+            // here would split the ring again. A pending successor was created in the past and doesn't count.
+            if (all.Where(k => !k.IsRevoked && k.CreationDate > now + MaxClockSkew).Min(k => (DateTimeOffset?)k.ActivationDate) is { } activation)
             {
                 clock = $"The continuation key ring's next key activates at {activation:O}, beyond this replica's clock ({now:O}); check clock synchronisation.";
             }
@@ -424,7 +427,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             {
                 if (framework != _followed)
                 {
-                    _following.Dispose();
+                    // Unregister doesn't wait for a running callback, which takes this lock; Dispose would deadlock.
+                    _following.Unregister();
                     _followed = framework;
                     _following = framework.Register(static state => ((RefreshableKeyManager)state!).ExpireCachedRing(), this);
                 }
@@ -441,7 +445,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         {
             lock (_gate)
             {
-                _following.Dispose();
+                _following.Unregister();
                 _expire.Dispose();
             }
         }

@@ -105,11 +105,7 @@ public sealed class ContinuationKeyRingTests
     public async Task KeyFromAReplicaWhoseClockIsFarAhead_IsNeitherUsedNorReplaced()
     {
         using var ring = new RingDirectory();
-        using (ServiceProvider writer = ring.Writer())
-        {
-            DateTimeOffset ahead = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(10);
-            writer.GetRequiredService<IKeyManager>().CreateNewKey(ahead, ahead + TimeSpan.FromDays(90));
-        }
+        ring.CreateKeyFromAClockAhead(TimeSpan.FromMinutes(10));
 
         using SearchHost replica = Replica(ring, waitForReadiness: false);
         await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
@@ -124,17 +120,72 @@ public sealed class ContinuationKeyRingTests
     public async Task KeyFromAReplicaWhoseClockIsSlightlyAhead_IsUsedWithoutCreatingAnother()
     {
         using var ring = new RingDirectory();
-        using (ServiceProvider writer = ring.Writer())
-        {
-            DateTimeOffset ahead = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(3);
-            writer.GetRequiredService<IKeyManager>().CreateNewKey(ahead, ahead + TimeSpan.FromDays(90));
-        }
+        ring.CreateKeyFromAClockAhead(TimeSpan.FromMinutes(3));
 
         using SearchHost first = Replica(ring);
         using SearchHost second = Replica(ring);
 
         ring.KeyFiles.Length.ShouldBe(1);
         await ShouldRedeemEachOthersLinksAsync([first, second]);
+    }
+
+    [Fact]
+    public async Task RevokedCurrentKeyWithAPendingSuccessor_GetsANewKeyNow_NotAClockComplaint()
+    {
+        using var ring = new RingDirectory();
+        using (ServiceProvider writer = ring.Writer())
+        {
+            IKeyManager keys = writer.GetRequiredService<IKeyManager>();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            IKey current = keys.CreateNewKey(now - TimeSpan.FromDays(1), now + TimeSpan.FromDays(1));
+            keys.CreateNewKey(current.ExpirationDate, now + TimeSpan.FromDays(90));
+            keys.RevokeKey(current.KeyId, "test");
+        }
+
+        using SearchHost first = Replica(ring);
+        using SearchHost second = Replica(ring);
+
+        ring.KeyFiles.Length.ShouldBe(3);
+        await ShouldRedeemEachOthersLinksAsync([first, second]);
+    }
+
+    [Fact]
+    public async Task MalformedElementInTheRing_LeavesTheHostRunningAndNotReady_UntilItIsRemoved()
+    {
+        using var ring = new RingDirectory();
+        string malformed = Path.Combine(ring.Path, "revocation-malformed.xml");
+        await File.WriteAllTextAsync(
+            malformed, "<revocation version=\"1\"><revocationDate>not a date</revocationDate></revocation>", TestContext.Current.CancellationToken);
+
+        using SearchHost replica = Replica(ring, waitForReadiness: false);
+        await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+
+        File.Delete(malformed);
+        await replica.WaitForReadinessAsync();
+        (await replica.GetAsync(PagedQuery)).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task RingThatCanNoLongerBeRead_IsDegraded_WhileTheLoadedKeyStillServes()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: new ContinuationKeyRingTiming(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100)));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        ring.MakeUnreadable();
+
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        HealthCheckResult health;
+        while ((health = await KeyRingHealthAsync(replica)).Status == HealthStatus.Healthy)
+        {
+            await Task.Delay(50, guard.Token);
+        }
+
+        health.Status.ShouldBe(HealthStatus.Degraded);
+        health.Description.ShouldNotBeNull().ShouldContain("can't be read");
+        (await replica.GetAsync(PagedQuery)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     [Fact]
@@ -288,11 +339,16 @@ public sealed class ContinuationKeyRingTests
         Should.Throw<InvalidOperationException>(() => Replica(ring)).Message.ShouldContain("readable by other users");
     }
 
-    private static SearchHost Replica(RingDirectory ring, CertificateFile? certificate = null, bool waitForReadiness = true) =>
+    private static SearchHost Replica(
+        RingDirectory ring, CertificateFile? certificate = null, bool waitForReadiness = true, ContinuationKeyRingTiming? timing = null) =>
         SearchHost.Start(setup =>
         {
             setup.WaitForReadiness = waitForReadiness;
             Shared(setup, ring, certificate);
+            if (timing is not null)
+            {
+                setup.ConfigureServices = services => services.AddSingleton(timing);
+            }
         });
 
     private static void Shared(SearchHostSetup setup, RingDirectory ring, CertificateFile? certificate = null)
@@ -378,6 +434,46 @@ public sealed class ContinuationKeyRingTests
             }
 
             return services.BuildServiceProvider();
+        }
+
+        /// <summary>
+        /// Writes the key a replica whose clock runs <paramref name="ahead"/> would create on an empty ring: created and
+        /// activated at that replica's time.
+        /// </summary>
+        public void CreateKeyFromAClockAhead(TimeSpan ahead)
+        {
+            DateTimeOffset then = DateTimeOffset.UtcNow + ahead;
+            Guid id;
+            using (ServiceProvider writer = Writer())
+            {
+                id = writer.GetRequiredService<IKeyManager>().CreateNewKey(then, then + TimeSpan.FromDays(90)).KeyId;
+            }
+
+            string file = System.IO.Path.Combine(Path, $"key-{id:D}.xml");
+            var key = System.Xml.Linq.XDocument.Load(file);
+            key.Root!.Element("creationDate")!.Value = System.Xml.XmlConvert.ToString(then);
+            key.Save(file);
+        }
+
+        public void MakeUnreadable()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                _deny = new FileSystemAccessRule(
+                    WindowsIdentity.GetCurrent().User!,
+                    FileSystemRights.ListDirectory | FileSystemRights.CreateFiles,
+                    InheritanceFlags.None,
+                    PropagationFlags.None,
+                    AccessControlType.Deny);
+                DirectorySecurity security = _directory.GetAccessControl();
+                security.AddAccessRule(_deny);
+                _directory.SetAccessControl(security);
+            }
+            else
+            {
+                Assert.SkipWhen(Environment.UserName == "root", "Root ignores directory permissions.");
+                File.SetUnixFileMode(Path, UnixFileMode.None);
+            }
         }
 
         public void MakeReadOnly()
