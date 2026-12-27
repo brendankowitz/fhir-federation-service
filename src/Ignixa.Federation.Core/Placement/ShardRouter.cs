@@ -21,6 +21,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// otherwise have decided. Rows at other identities are not part of the decision and are ignored.
 /// </para>
 /// <para>
+/// Quarantine is decided next, ahead of every other request comparison: once trusted, a create whose requested or owner
+/// destination holds a quarantined row is <see cref="PlacementRejectReason.Quarantined"/> (503), never
+/// <see cref="PlacementRejectReason.ShardMismatch"/>, <see cref="PlacementRejectReason.Occupied"/> or
+/// <see cref="PlacementRejectReason.Retired"/>; a replace or delete of a quarantined identity is the same. So the router
+/// never answers 409 or 410 for a quarantined inspected row, the same rule the catalog follows.
+/// </para>
+/// <para>
 /// Thread-safe: the router holds only the immutable registry and policy.
 /// </para>
 /// </remarks>
@@ -110,7 +117,19 @@ public sealed class ShardRouter : IShardRouter
     }
 
     /// <summary>
-    /// Refuses a create whose exact destination identity is already held, live or retired. Called only after
+    /// Refuses a create when any exact destination it reads holds a quarantined row (503, ahead of a wrong shard or an
+    /// occupied destination). Called only after <see cref="FirstUntrusted"/> has cleared every destination.
+    /// </summary>
+    /// <param name="destinations">Every exact identity the create reads; <see langword="null"/> entries are skipped.</param>
+    /// <param name="snapshot">The snapshot holding those identities' rows.</param>
+    private static Reject? FirstQuarantined(IEnumerable<QualifiedIdentity?> destinations, RoutingSnapshot snapshot) =>
+        destinations.OfType<QualifiedIdentity>()
+            .Any(destination => RowsFor(destination, snapshot).Any(row => row.State == IdentityState.Quarantined))
+            ? Rejected(PlacementRejectReason.Quarantined)
+            : null;
+
+    /// <summary>
+    /// Refuses a create whose exact destination identity is already held, live, retired or quarantined. Called only after
     /// <see cref="FirstUntrusted"/> has cleared the destination, so the held row is its single, trusted row.
     /// </summary>
     private static Reject? DestinationConflict(QualifiedIdentity destination, RoutingSnapshot snapshot)
@@ -118,7 +137,12 @@ public sealed class ShardRouter : IShardRouter
         IdentityRecord? held = RowsFor(destination, snapshot).SingleOrDefault();
         return held is null
             ? null
-            : Rejected(held.State == IdentityState.Retired ? PlacementRejectReason.Retired : PlacementRejectReason.Occupied);
+            : Rejected(held.State switch
+            {
+                IdentityState.Retired => PlacementRejectReason.Retired,
+                IdentityState.Quarantined => PlacementRejectReason.Quarantined,
+                _ => PlacementRejectReason.Occupied,
+            });
     }
 
     /// <summary>
@@ -182,6 +206,9 @@ public sealed class ShardRouter : IShardRouter
                 return Rejected(PlacementRejectReason.Occupied);
             case IdentityState.Retired:
                 return Rejected(PlacementRejectReason.Retired);
+            case IdentityState.Quarantined:
+                // Only the operator procedure clears a quarantine: unavailable, never occupied, retired or missing.
+                return Rejected(PlacementRejectReason.Quarantined);
         }
 
         // Only the stored key's assignment is consulted; a changed key never reaches a new mapping.
@@ -222,6 +249,13 @@ public sealed class ShardRouter : IShardRouter
         if (FirstUntrusted([requested, owner], snapshot) is { } untrusted)
         {
             return untrusted;
+        }
+
+        // A quarantined destination, requested or owner, is unavailable (503) ahead of the wrong-shard and occupancy
+        // conflicts, so no 409 or 410 is ever answered for a quarantined row.
+        if (FirstQuarantined([requested, owner], snapshot) is { } quarantined)
+        {
+            return quarantined;
         }
 
         if (assignment is null || owner is null)

@@ -5,8 +5,9 @@ namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
 /// The response content that a success status needs before <see cref="DispatchOutcomeClassifier"/> calls it Applied:
-/// the <c>Location</c> of a create, or the per-entry outcomes of a whole transaction. A status alone does not show
-/// that the create landed at the reserved identity or that every frozen entry succeeded.
+/// the <c>Location</c> of a create, the <c>ETag</c> of an update, or the per-entry outcomes of a whole transaction. A
+/// status alone does not show that the create landed at the reserved identity, that the update wrote a new version, or
+/// that every frozen entry succeeded.
 /// </summary>
 /// <remarks>
 /// Each factory binds its input to the dispatch's sealed <see cref="AdmissionBinding"/>, checks the response content
@@ -21,11 +22,18 @@ internal sealed class DispatchCorroboration
 
     private readonly DispatchScope _scope;
 
-    private DispatchCorroboration(DispatchScope scope, bool namesReservedIdentity, bool everyFrozenEntryApplied)
+    private DispatchCorroboration(
+        DispatchScope scope,
+        bool namesReservedIdentity = false,
+        bool newVersionAttributed = false,
+        bool everyFrozenEntryApplied = false,
+        bool hasDeleteEntry = false)
     {
         _scope = scope;
         NamesReservedIdentity = namesReservedIdentity;
+        NewVersionAttributed = newVersionAttributed;
         EveryFrozenEntryApplied = everyFrozenEntryApplied;
+        HasDeleteEntry = hasDeleteEntry;
     }
 
     /// <summary>Corroborates a create response with the <c>Location</c> it returned.</summary>
@@ -67,7 +75,50 @@ internal sealed class DispatchCorroboration
             throw new ArgumentException("The create target has no sentinel in the dispatch's admission binding.", nameof(reserved));
         }
 
-        return new(scope, IsLocationOf(FullUrlOf(reserved, registry), location), everyFrozenEntryApplied: false);
+        return new(scope, namesReservedIdentity: IsLocationOf(FullUrlOf(reserved, registry), location));
+    }
+
+    /// <summary>Corroborates a conditional update response with the <c>ETag</c> it returned.</summary>
+    /// <param name="scope">The exact dispatch whose response this is; its admission is the binding's.</param>
+    /// <param name="binding">The sealed admission binding of the dispatch.</param>
+    /// <param name="target">The updated identity; one of the binding's identities, with no sentinel.</param>
+    /// <param name="expectedVersion">The version the update's <c>If-Match</c> named: a FHIR id, not an ETag.</param>
+    /// <param name="etag">The response <c>ETag</c>, or null when the response had none.</param>
+    /// <returns>The corroboration.</returns>
+    /// <remarks>
+    /// The opaque tag is compared as the version id, weak (<c>W/"2"</c>) or strong (<c>"2"</c>) alike: FHIR defines version
+    /// ETags as weak, so a weak tag is the expected form, not a downgraded one.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="scope"/>, <paramref name="binding"/>, <paramref name="target"/> or
+    /// <paramref name="expectedVersion"/> is null.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="scope"/> belongs to another admission; <paramref name="target"/> is not one of the binding's
+    /// identities or has a sentinel, which only a create target has; or <paramref name="expectedVersion"/> is not a FHIR
+    /// id other than <c>.</c> or <c>..</c>.
+    /// </exception>
+    internal static DispatchCorroboration Updated(
+        DispatchScope scope,
+        AdmissionBinding binding,
+        QualifiedIdentity target,
+        string expectedVersion,
+        string? etag)
+    {
+        EnsureSameAdmission(scope, binding);
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(expectedVersion);
+        if (!binding.Identities.Contains(target) || binding.Sentinels.ContainsKey(target))
+        {
+            throw new ArgumentException("The update target must be a bound identity without a sentinel.", nameof(target));
+        }
+
+        if (!ShardWriteLocation.IsId(expectedVersion))
+        {
+            throw new ArgumentException("The If-Match version must be a FHIR id.", nameof(expectedVersion));
+        }
+
+        return new(scope, newVersionAttributed: IsNewVersion(etag, expectedVersion));
     }
 
     /// <summary>Corroborates a transaction response with its raw per-entry outcomes.</summary>
@@ -75,32 +126,36 @@ internal sealed class DispatchCorroboration
     /// <param name="binding">The sealed admission binding of the dispatch.</param>
     /// <param name="registry">The registry that gives each create entry's expected full URL.</param>
     /// <param name="frozen">
-    /// The frozen transaction entries in request order, each with its interaction and reserved identity. Together they
-    /// name every identity of <paramref name="binding"/> exactly once.
+    /// The frozen transaction entries in request order, each with its interaction, reserved identity and, for an update
+    /// only, the version its <c>If-Match</c> named. Together they name every identity of <paramref name="binding"/>
+    /// exactly once.
     /// </param>
     /// <param name="responses">
     /// The response entries in response order, which FHIR makes one-to-one with the request entries: each entry's
-    /// parsed status, or null when it has none or it cannot be parsed, and its <c>location</c>.
+    /// parsed status, or null when it has none or it cannot be parsed, its <c>location</c> and its <c>etag</c>.
     /// </param>
     /// <returns>
     /// The corroboration. Every frozen entry is Applied only when the counts match and response <c>i</c> succeeds for
-    /// frozen entry <c>i</c>: a create <c>201</c> at its reserved full URL, an update <c>200</c>, or a delete
-    /// <c>200</c> or <c>204</c>. Any other entry status makes the whole transaction indeterminate.
+    /// frozen entry <c>i</c>: a create <c>201</c> at its reserved full URL, an update <c>200</c> whose <c>etag</c> names a
+    /// version other than its <c>If-Match</c>, or a delete <c>200</c> or <c>204</c>. Any other entry status makes the
+    /// whole transaction indeterminate. Whether a delete entry's success is attributable is the write profile's
+    /// question, which <see cref="DispatchOutcomeClassifier.Classify"/> answers through <see cref="HasDeleteEntry"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="scope"/> belongs to another admission; <paramref name="frozen"/> is empty, repeats an identity,
     /// names one outside the binding, or misses one of the binding's identities; a create entry has no sentinel in
     /// <see cref="AdmissionBinding.Sentinels"/>, or an update or delete entry has one, so the frozen entries and the
-    /// binding disagree; or a create entry's shard is not in <paramref name="registry"/>.
+    /// binding disagree; an update entry's expected version is not a FHIR id other than <c>.</c> or <c>..</c>, or another
+    /// entry has one; or a create entry's shard is not in <paramref name="registry"/>.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">A frozen entry's interaction is not create, update or delete.</exception>
     internal static DispatchCorroboration Entries(
         DispatchScope scope,
         AdmissionBinding binding,
         ShardRegistry registry,
-        IReadOnlyList<(DispatchInteraction Interaction, QualifiedIdentity Reserved)> frozen,
-        IReadOnlyList<(int? Status, string? Location)> responses)
+        IReadOnlyList<(DispatchInteraction Interaction, QualifiedIdentity Reserved, string? ExpectedVersion)> frozen,
+        IReadOnlyList<(int? Status, string? Location, string? ETag)> responses)
     {
         EnsureSameAdmission(scope, binding);
         ArgumentNullException.ThrowIfNull(registry);
@@ -111,7 +166,7 @@ internal sealed class DispatchCorroboration
         string?[] createUrls = new string?[frozen.Count];
         for (int i = 0; i < frozen.Count; i++)
         {
-            (DispatchInteraction interaction, QualifiedIdentity reserved) = frozen[i];
+            (DispatchInteraction interaction, QualifiedIdentity reserved, string? expectedVersion) = frozen[i];
             if (interaction is not (DispatchInteraction.Create or DispatchInteraction.Update or DispatchInteraction.Delete))
             {
                 throw new ArgumentOutOfRangeException(nameof(frozen), "A frozen entry must be a create, update or delete.");
@@ -129,6 +184,14 @@ internal sealed class DispatchCorroboration
                 throw new ArgumentException("Each create entry, and only a create entry, must have a sentinel in the admission binding.", nameof(frozen));
             }
 
+            // Only an update carries an If-Match version; it decides whether the entry's etag shows a new version.
+            if (interaction == DispatchInteraction.Update
+                ? expectedVersion is null || !ShardWriteLocation.IsId(expectedVersion)
+                : expectedVersion is not null)
+            {
+                throw new ArgumentException("Each update entry, and only an update entry, carries its If-Match version as a FHIR id.", nameof(frozen));
+            }
+
             createUrls[i] = interaction == DispatchInteraction.Create ? FullUrlOf(reserved, registry) : null;
         }
 
@@ -140,17 +203,18 @@ internal sealed class DispatchCorroboration
         bool applied = responses.Count == frozen.Count;
         for (int i = 0; applied && i < frozen.Count; i++)
         {
-            (int? status, string? location) = responses[i];
+            (int? status, string? location, string? etag) = responses[i];
             applied = (frozen[i].Interaction, status) switch
             {
                 (DispatchInteraction.Create, 201) => IsLocationOf(createUrls[i]!, location),
-                (DispatchInteraction.Update, 200) => true,
+                (DispatchInteraction.Update, 200) => IsNewVersion(etag, frozen[i].ExpectedVersion!),
                 (DispatchInteraction.Delete, 200 or 204) => true,
                 _ => false,
             };
         }
 
-        return new(scope, namesReservedIdentity: false, applied);
+        bool hasDeleteEntry = frozen.Any(entry => entry.Interaction == DispatchInteraction.Delete);
+        return new(scope, everyFrozenEntryApplied: applied, hasDeleteEntry: hasDeleteEntry);
     }
 
     /// <summary>Gets whether this corroboration was built for exactly <paramref name="scope"/>.</summary>
@@ -165,8 +229,18 @@ internal sealed class DispatchCorroboration
     /// </summary>
     internal bool NamesReservedIdentity { get; }
 
+    /// <summary>
+    /// Gets whether the update's <c>ETag</c> is <c>W/"{vid}"</c> or <c>"{vid}"</c>, where <c>vid</c> is a FHIR id other
+    /// than <c>.</c> or <c>..</c> and differs ordinally from the <c>If-Match</c> version: the backend reports writing a
+    /// new version. A missing or malformed <c>ETag</c>, or one naming the <c>If-Match</c> version, is never attributable.
+    /// </summary>
+    internal bool NewVersionAttributed { get; }
+
     /// <summary>Gets whether every frozen transaction entry has its own success, in order and with a matching count.</summary>
     internal bool EveryFrozenEntryApplied { get; }
+
+    /// <summary>Gets whether any frozen transaction entry is a delete, whose success only a certified profile attributes.</summary>
+    internal bool HasDeleteEntry { get; }
 
     private static void EnsureSameAdmission(DispatchScope scope, AdmissionBinding binding)
     {
@@ -176,6 +250,25 @@ internal sealed class DispatchCorroboration
         {
             throw new ArgumentException("The dispatch scope belongs to another admission.", nameof(scope));
         }
+    }
+
+    // An ETag is an entity tag, strong or weak: "{vid}" or W/"{vid}", with "W/" in exactly that case. The version is
+    // compared ordinally with the If-Match version; a version that is not a FHIR id, or "." or "..", fails closed.
+    private static bool IsNewVersion(string? etag, string expectedVersion)
+    {
+        if (etag is null)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> tag = etag.StartsWith("W/", StringComparison.Ordinal) ? etag.AsSpan(2) : etag.AsSpan();
+        if (tag.Length < 2 || tag[0] != '"' || tag[^1] != '"')
+        {
+            return false;
+        }
+
+        string version = tag[1..^1].ToString();
+        return ShardWriteLocation.IsId(version) && !string.Equals(version, expectedVersion, StringComparison.Ordinal);
     }
 
     private static string FullUrlOf(QualifiedIdentity reserved, ShardRegistry registry) =>

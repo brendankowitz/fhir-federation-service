@@ -18,8 +18,21 @@ public static class EvidenceTransitions
     /// <summary>Placement: a reserved identity was committed (sequence 2).</summary>
     public const string Committed = "Committed";
 
-    /// <summary>Placement: an identity was retired (sequence 3).</summary>
+    /// <summary>Placement: an identity was retired (next sequence).</summary>
     public const string Retired = "Retired";
+
+    /// <summary>
+    /// Placement: census evidence showed a committed identity deleted outside the federation (next sequence). The
+    /// identity keeps its original reservation owner; the caller supplies a reference to the census evidence.
+    /// </summary>
+    public const string Quarantined = "Quarantined";
+
+    /// <summary>
+    /// Placement: the fenced, audited operator procedure cleared a quarantine (next sequence). It requires operator
+    /// attribution, an audited attestation reference and facts naming the state the identity returns to, Committed or
+    /// Retired. It carries no create or delete proof.
+    /// </summary>
+    public const string QuarantineCleared = "QuarantineCleared";
 
     /// <summary>Ledger: the key was claimed (sequence 1).</summary>
     public const string Claimed = "Claimed";
@@ -53,7 +66,7 @@ public static class EvidenceTransitions
     /// <returns><see langword="true"/> when the transition belongs to the stream.</returns>
     public static bool IsKnown(EvidenceStream stream, string? transition) => stream switch
     {
-        EvidenceStream.Placement => transition is Assigned or Reserved or Committed or Retired,
+        EvidenceStream.Placement => transition is Assigned or Reserved or Committed or Retired or Quarantined or QuarantineCleared,
         EvidenceStream.Ledger => transition is ClaimFacts or Claimed or Dispatched or Completed or Unknown or Resolved,
         _ => false,
     };

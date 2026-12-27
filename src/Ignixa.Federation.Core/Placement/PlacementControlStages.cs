@@ -18,7 +18,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or <see cref="IBackendLineageAuthority.FindRecoveryAsync"/>
 /// while a recovery is open), taken inside the unit after its stages; if that read times out, the unit's transaction
 /// aborts and the unit rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable,
-/// because a recovery can advance between that read and the commit.
+/// because a recovery can advance between that read and the commit. Even under the stages the exclusion is unproven:
+/// nothing yet ties lineage recovery's closure to exclusive E or exclusive F, so authorization's exclusion of an
+/// advance is also open (issue #139). Holder completion and resolution do not share this exception; how their units
+/// read current lineage is part of issue #139.
 /// </para>
 /// <para>
 /// The factories fix the modes. Dispatch authorization takes shared M and shared E on the target shard. A membership

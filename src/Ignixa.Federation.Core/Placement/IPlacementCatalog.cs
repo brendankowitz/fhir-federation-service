@@ -70,6 +70,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after its
 /// stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken before
 /// the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and the commit.
+/// Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to exclusive E or
+/// exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder completion and resolution
+/// do not share this exception; how their units read current lineage is part of issue #139.
 /// Then take
 /// transaction-owned exclusive mutation locks K on the full declared <see cref="PlacementLockSet"/>, including absent
 /// keys: ledger, placement, exact identities, evidence heads, then ordinal <see cref="PlacementLockKey.Keyed"/> within
@@ -186,7 +189,10 @@ public interface IPlacementCatalog
     /// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after
     /// its stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken
     /// before the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and
-    /// the commit. A caller that must wait for anything else ends the unit first. C, when taken at commit, is still last.
+    /// the commit. Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to
+    /// exclusive E or exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder
+    /// completion and resolution do not share this exception; how their units read current lineage is part of issue
+    /// #139. A caller that must wait for anything else ends the unit first. C, when taken at commit, is still last.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="stages"/> or <paramref name="locks"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
@@ -312,7 +318,12 @@ public interface IPlacementCatalog
     /// Before reporting any conflict, the provider validates a row already held at <paramref name="identity"/> against
     /// its own stored key's assignment, under the same lock. An inconsistent existing row takes precedence over every
     /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
-    /// <see cref="PlacementUnavailableException"/>.
+    /// <see cref="PlacementUnavailableException"/>. So, once trusted, is an existing row in
+    /// <see cref="IdentityState.Quarantined"/>. The router follows the same rule: it reports any quarantined row it
+    /// inspects as <see cref="PlacementRejectReason.Quarantined"/> (503, payload-free, no Retry-After), ahead of
+    /// <see cref="PlacementRejectReason.ShardMismatch"/>, never as <see cref="PlacementRejectReason.Occupied"/>,
+    /// <see cref="PlacementRejectReason.Retired"/> or <see cref="PlacementRejectReason.MissingIdentity"/>. So neither the
+    /// catalog nor the router answers 409 or 410 for a quarantined row.
     /// </para>
     /// <para>
     /// Provider obligation: accept an <paramref name="identity"/> in the <see cref="Identity.ReservedIdNamespace"/> root only as
@@ -328,9 +339,10 @@ public interface IPlacementCatalog
     /// </exception>
     /// <exception cref="PlacementConflictException">
     /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
-    /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise
-    /// <see cref="PlacementRejectReason.Occupied"/>), or <paramref name="placementKey"/>'s assignment names another shard
-    /// (<see cref="PlacementRejectReason.ShardMismatch"/>). The check sees the unit's own provisional rows, so the
+    /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired,
+    /// <see cref="PlacementRejectReason.Occupied"/> when it is reserved or committed), or <paramref name="placementKey"/>'s
+    /// assignment names another shard (<see cref="PlacementRejectReason.ShardMismatch"/>). Never for a quarantined row
+    /// (see the <see cref="PlacementUnavailableException"/> entry). The check sees the unit's own provisional rows, so the
     /// conflict is publishable only under the rule in the Units remarks.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
@@ -341,7 +353,11 @@ public interface IPlacementCatalog
     /// never an <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.ShardMismatch"/> conflict, whatever <paramref name="placementKey"/>'s assignment
     /// says. So is a row already held in the reserved root that is not a canonical sentinel in
-    /// <see cref="IdentityState.Reserved"/>.
+    /// <see cref="IdentityState.Reserved"/>. A trusted row already held at <paramref name="identity"/> in
+    /// <see cref="IdentityState.Quarantined"/> is reported here too, ahead of every reservation conflict including
+    /// <see cref="PlacementRejectReason.ShardMismatch"/>: a payload-free 503, never
+    /// <see cref="PlacementRejectReason.Occupied"/> or <see cref="PlacementRejectReason.Retired"/>, matching the router's
+    /// <see cref="PlacementRejectReason.Quarantined"/>.
     /// </exception>
     Task<IdentityRecord> ReserveIdentityAsync(
         QualifiedIdentity identity,
@@ -353,9 +369,13 @@ public interface IPlacementCatalog
     /// <summary>Moves an identity row one step along its lifecycle.</summary>
     /// <param name="expected">The full row the caller read; compared field by field under lock.</param>
     /// <param name="nextState">
-    /// <see cref="IdentityState.Committed"/> from <see cref="IdentityState.Reserved"/> on create proof, or
-    /// <see cref="IdentityState.Retired"/> from <see cref="IdentityState.Committed"/> on delete proof. A sentinel has no
-    /// legal successor.
+    /// A legal successor of the expected state. The legal successors are exactly: <see cref="IdentityState.Committed"/>
+    /// from <see cref="IdentityState.Reserved"/> on create proof; <see cref="IdentityState.Retired"/> from
+    /// <see cref="IdentityState.Committed"/> on delete proof; <see cref="IdentityState.Quarantined"/> from
+    /// <see cref="IdentityState.Committed"/> on census evidence of an unexpected external delete; and
+    /// <see cref="IdentityState.Committed"/> or <see cref="IdentityState.Retired"/> from
+    /// <see cref="IdentityState.Quarantined"/>, only by the fenced, audited operator procedure. A sentinel has no legal
+    /// successor.
     /// </param>
     /// <param name="unit">The live unit the transition joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the transition.</param>
@@ -366,9 +386,14 @@ public interface IPlacementCatalog
     /// <remarks>
     /// The caller supplies the proof reference in the evidence passed to <see cref="IPlacementUnitOfWork.CommitAsync"/>,
     /// not to this call. The unit fills or validates the identity and original owner from the frozen row, but cannot
-    /// derive proof. It verifies that the reference identifies certified, attributable create proof for
-    /// <see cref="IdentityState.Committed"/> or delete proof for <see cref="IdentityState.Retired"/> for that exact
-    /// identity and target. The reference must carry the proof's origin activation: the current activation or a
+    /// derive proof. It verifies that the reference identifies what the transition requires for that exact identity and
+    /// target: certified, attributable create proof from <see cref="IdentityState.Reserved"/> to
+    /// <see cref="IdentityState.Committed"/>; delete proof from <see cref="IdentityState.Committed"/> to
+    /// <see cref="IdentityState.Retired"/>; census evidence from <see cref="IdentityState.Committed"/> to
+    /// <see cref="IdentityState.Quarantined"/>; and, out of <see cref="IdentityState.Quarantined"/>, the operator's
+    /// attribution and audited attestation naming the resulting state, never a create or delete proof. The requirement
+    /// follows the transition, not the next state alone. The reference must carry the proof's origin activation: the
+    /// current activation or a
     /// predecessor in its verified activation lineage. The record itself always carries the current activation.
     /// A missing or mismatched reference or invalid origin dooms the unit and makes commit throw
     /// <see cref="ArgumentException"/> before any append.
@@ -381,14 +406,15 @@ public interface IPlacementCatalog
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="nextState"/> is not the one legal successor of the expected state, or <paramref name="expected"/>
-    /// is a sentinel, which has none. Thrown before the provider reads anything.
+    /// <paramref name="nextState"/> is not a legal successor of the expected state, or <paramref name="expected"/> is a
+    /// sentinel, which has none. Thrown before the provider reads anything.
     /// </exception>
     /// <exception cref="PlacementConflictException">
-    /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry) and differs from
-    /// <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
-    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>. The comparison sees the unit's own provisional
-    /// rows, so the conflict is publishable only under the rule in the Units remarks.
+    /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry), differs from
+    /// <paramref name="expected"/> and is not quarantined: <see cref="PlacementRejectReason.Retired"/> when it is
+    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>. The catalog's conflict set is unchanged:
+    /// <see cref="PlacementConflictException"/> refuses <see cref="PlacementRejectReason.Quarantined"/>. The comparison
+    /// sees the unit's own provisional rows, so the conflict is publishable only under the rule in the Units remarks.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">
     /// Raised before the row is compared with <paramref name="expected"/>, whether or not they match. Under the mutation
@@ -401,6 +427,14 @@ public interface IPlacementCatalog
     /// epoch mismatch is inconsistent data. It is never a <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.Occupied"/> conflict, and no comparison with <paramref name="expected"/>
     /// happens first.
+    /// <para>
+    /// Also raised, after that validation, when the trusted current row is <see cref="IdentityState.Quarantined"/> and
+    /// differs from <paramref name="expected"/>: a payload-free 503, never <see cref="PlacementRejectReason.Occupied"/>
+    /// or <see cref="PlacementRejectReason.Retired"/>, matching the router's
+    /// <see cref="PlacementRejectReason.Quarantined"/>. So a duplicated census event (expected
+    /// <see cref="IdentityState.Committed"/> against the already quarantined row) appends nothing. A quarantined row
+    /// that equals <paramref name="expected"/>, the operator procedure's own transition, is not refused here.
+    /// </para>
     /// </exception>
     Task<IdentityRecord> TransitionAsync(
         IdentityRecord expected,

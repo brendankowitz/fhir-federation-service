@@ -61,7 +61,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// shard's current lineage from the external lineage register (<c>CurrentAsync</c>, or <c>FindRecoveryAsync</c> while
 /// a recovery is open), taken inside the unit after its stages; if that read times out, the unit's transaction aborts
 /// and the unit rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable, because a
-/// recovery can advance between that read and the commit. The body completes its unit through
+/// recovery can advance between that read and the commit. Even under the stages the exclusion is unproven: nothing
+/// yet ties lineage recovery's closure to exclusive E or exclusive F, so authorization's exclusion of an advance is
+/// also open (issue #139). Holder completion and resolution do not share this exception; how their units read
+/// current lineage is part of issue #139. The body completes its unit through
 /// <see cref="IPlacementUnitOfWork.CommitAsync"/>, with an empty
 /// evidence list when it made no effective change. The runner reads <see cref="IPlacementUnitOfWork.Outcome"/> before
 /// disposing the unit and returns the body's result only for

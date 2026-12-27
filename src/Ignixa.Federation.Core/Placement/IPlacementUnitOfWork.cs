@@ -181,10 +181,12 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// takes the <see cref="PlacementControlStages.ForAuthorization"/> stages (shared M plus shared E[shard]).
     /// Recording Unknown
     /// after deadline plus skew retains every binding, reservation, expectation and cross-key barrier without
-    /// fencing. In this contract version every resolution, even Applied or attested, requires matching
-    /// <see cref="IDispatchFence"/> proof plus drain or the original live holder's certified final Applied proof for this exact consumed and finished
-    /// dispatch. Never overwrite another resolution. Before any append the unit itself obtains and verifies the
-    /// completion, fence and late Applied proofs, never accepting them from the caller. Treat outcome references
+    /// fencing. Every resolution, even Applied or attested, requires one of four certified bases: matching
+    /// <see cref="IDispatchFence"/> proof plus drain (physical); a monotonic proof under a write capability the
+    /// backend's profile certifies, on the backend lineage the permit was authorized against; the original live holder's
+    /// NotSent proof; or its certified final Applied proof for this exact consumed and finished dispatch. Never
+    /// overwrite another resolution. Before any append the unit itself obtains and verifies the completion, fence,
+    /// monotonic, NotSent and late Applied proofs, never accepting them from the caller. Treat outcome references
     /// only as locators. Authenticate the records and match the locked original scope, binding and whole
     /// operation. For fence-backed Resolved call <see cref="IDispatchFence.VerifyAsync"/>; until a fence
     /// implementation exists this path fails closed, as does declaring holder loss. For <c>Completed</c> and for
@@ -194,9 +196,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// fixed time with the
     /// original sealed Dispatched value on the locked read. Missing or mismatched commitment or nonce refuses
     /// <c>Completed</c> and late Applied. Loss of the live holder permanently loses both paths: recovery has
-    /// only the commitment, records Unknown when due and, in this contract version, requires a fence verified via
-    /// <see cref="IDispatchFence"/>; a later contract version may add other certified resolution proofs. Until these
-    /// guarantees exist both paths fail closed.
+    /// only the commitment, records Unknown when due and then needs a non-holder basis: a fence verified via
+    /// <see cref="IDispatchFence"/>, or a monotonic proof under a certified write capability. Until these guarantees
+    /// exist both paths fail closed.
     /// </para>
     /// <para>
     /// An <c>operatorAttestation</c> is attributable proof for <c>Resolved</c> only once A3 defines the
@@ -243,9 +245,11 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// never admits a proof from an older <see cref="BackendLineage"/> generation. A backend-dependent proof or
     /// outcome must also have been observed under a <see cref="BackendLineage"/> equal to both the dispatch's frozen
     /// lineage and the register's current lineage (<see cref="IBackendLineageAuthority.CurrentAsync"/>), compared
-    /// by equality and rechecked under F+K before sealing. Neither proofs nor dispatch records carry a lineage yet,
-    /// so this is an obligation, not enforced; until it is, backend-dependent completion and resolution stay
-    /// unavailable.
+    /// by equality and rechecked before sealing. F+K alone does not exclude a lineage advance between that read and
+    /// COMMIT, and the exclusion for holder completion and resolution is not yet specified (issue #139). Dispatch
+    /// records carry the frozen lineage in <see cref="PermitBinding"/>, and the monotonic proof carries its lineage;
+    /// other proofs carry none yet, so for them this is an obligation, not enforced. Until it is, backend-dependent
+    /// completion and resolution stay unavailable.
     /// </para>
     /// <para>
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt

@@ -70,7 +70,7 @@ public sealed class PlacementRecordTests
     public void IdentityRecord_RejectsANonPositiveEpochAnUndefinedStateAndNulls()
     {
         Should.Throw<ArgumentOutOfRangeException>(() => new IdentityRecord(Identity, Key, 0, IdentityState.Committed, Owner));
-        Should.Throw<ArgumentOutOfRangeException>(() => new IdentityRecord(Identity, Key, 1, (IdentityState)3, Owner));
+        Should.Throw<ArgumentOutOfRangeException>(() => new IdentityRecord(Identity, Key, 1, (IdentityState)4, Owner));
         Should.Throw<ArgumentNullException>(() => new IdentityRecord(null!, Key, 1, IdentityState.Committed, Owner));
         Should.Throw<ArgumentNullException>(() => new IdentityRecord(Identity, null!, 1, IdentityState.Committed, Owner));
         Should.Throw<ArgumentNullException>(() => new IdentityRecord(Identity, Key, 1, IdentityState.Committed, null!));
@@ -85,6 +85,8 @@ public sealed class PlacementRecordTests
         Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Committed, Owner))
             .ParamName.ShouldBe("Identity");
         Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Retired, Owner))
+            .ParamName.ShouldBe("Identity");
+        Should.Throw<ArgumentException>(() => new IdentityRecord(sentinel, Partition, 1, IdentityState.Quarantined, Owner))
             .ParamName.ShouldBe("Identity");
     }
 

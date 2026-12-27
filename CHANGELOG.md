@@ -187,6 +187,23 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `FederationLedgerEncryptionRefused`.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
+- **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
+  DispatchState: DefinitelyNotApplied comes only from the holder's NotSent proof or a covering fence plus drained
+  history; SucceededNoChange reserved. `NotSentProof` (public, internal constructor) and `DispatchState.ResolveNotSent`
+  are new; a rejection status is never negative evidence on any profile.
+- **Core placement: monotonic resolution is gated on certified write capabilities (vNext; dispatch still disabled).**
+  Write profiles (`WriteProfileManifest`) declare capability status, and everything ships Candidate; update outcomes
+  need attributable new-version evidence; the classifier never returns DefinitelyNotApplied and attributes a delete
+  success only under a certified `Delete` capability; monotonic resolution (`DispatchState.Resolve` with a
+  `MonotonicDispatchProof`) needs a Certified capability on the authorized, current lineage.
+- **Core placement: externally deleted identities are quarantined and suspend shard mutation (vNext; contract only).**
+  `IdentityState.Quarantined` keeps a committed identity's barrier and owner after an unexpected external delete and
+  is left only by the audited operator procedure (`QuarantineCleared` evidence, to Committed or Retired).
+  `ShardRouter` refuses replace, delete and a create whose requested or owner destination is quarantined with
+  `PlacementRejectReason.Quarantined` (`503`, payload-free, no `Retry-After`), ahead of `ShardMismatch`; the catalog's
+  conflicts are unchanged. `MutationSuspension` names the shard-scoped
+  suspension (`ExternalDelete`, `LineageMismatch`, `LineageUnavailable`). Managed DELETE needs a certified `Delete`
+  capability, which neither declared profile has. No census, operator procedure or suspension store exists yet.
 
 - **Core evidence: `ProtectedPayload` and the ledger `ClaimFacts` transition (vNext #118 codec; no write path).** The
   claim-facts envelope record, sequence 1 on its own ledger chain, is the one evidence record with a body:
@@ -231,7 +248,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the unit is not acceptable, because a recovery can advance between that read and the commit. The unit-body contracts
   (spec "Lock sets and restart" item 10 and the `PlacementUnitRunner` remarks) and the stage-contract XML
   (`IPlacementCatalog`, `PlacementControlStages`) state the same exception in the same
-  words: the read is authorization-only, and if it times out the unit's transaction aborts and the unit rolls back. See
+  words: the read is authorization-only, and if it times out the unit's transaction aborts and the unit rolls back.
+  Whether the stages exclude an advance is still open: nothing yet ties lineage recovery's closure to exclusive E or
+  exclusive F. Holder completion and resolution hold only F+K, which alone does not exclude an advance between their
+  lineage read and COMMIT, so backend-dependent completion and resolution stay fail-closed until
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139) specifies the exclusion. See
   [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 ### Upgrade notes
