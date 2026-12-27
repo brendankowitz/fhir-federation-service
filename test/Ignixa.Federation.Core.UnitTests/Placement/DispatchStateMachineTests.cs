@@ -41,6 +41,8 @@ public sealed class DispatchStateMachineTests
     private static readonly string Fingerprint = new('a', 64);
     private static readonly string LedgerKey = new('b', 64);
     private static readonly DispatchScope Scope = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+    private static readonly PermitBinding Authority = new(
+        Scope, new DispatchEpoch(East, 1), ProcessIncarnation.New(), new BackendLineage(East, Guid.NewGuid(), 1), new string('f', 64));
     private static readonly DateTimeOffset Deadline = DateTimeOffset.UnixEpoch.AddHours(1);
     private static readonly TimeSpan Skew = TimeSpan.FromSeconds(10);
     private static readonly DateTimeOffset After = Deadline.Add(Skew).AddTicks(1);
@@ -67,7 +69,7 @@ public sealed class DispatchStateMachineTests
         DispatchState state = run.At(from);
         Func<DispatchState> attempt = method switch
         {
-            nameof(DispatchState.Authorize) => () => state.Authorize(new ClaimAuthorization(state, Scope, Fingerprint), Deadline),
+            nameof(DispatchState.Authorize) => () => state.Authorize(new ClaimAuthorization(state, Authority, Fingerprint), Deadline),
             nameof(DispatchState.Complete) => () => state.Complete(run.Completion),
             nameof(DispatchState.RecordUnknown) => () => state.RecordUnknown(After, Skew),
             nameof(DispatchState.Resolve) => () => state.Resolve(Fence(), Evidence(DispatchFact.Applied)),
@@ -134,7 +136,14 @@ public sealed class DispatchStateMachineTests
     public void Barrier_IsActiveExactlyInDispatchedAndUnknown(string state, bool active) =>
         new Run().At(state).Blocks([X]).ShouldBe(active);
 
-    private static DispatchFenceProof Fence() => new(Scope, [LedgerKey], Fingerprint);
+    private static DispatchFenceProof Fence()
+    {
+        var fenceId = Guid.NewGuid();
+        var procedure = new FenceProcedure(fenceId, Scope.ActivationId, [Authority.Epoch], [Authority.Incarnation]);
+        var acknowledgement = new EgressAcknowledgement(
+            fenceId, Authority.Incarnation, Authority.Epoch.Next(), [], [Scope.DispatchId], LedgerKey);
+        return new(procedure, [acknowledgement], [], Fingerprint);
+    }
 
     private static DispatchEvidence Evidence(DispatchFact fact) => fact == DispatchFact.DefinitelyNotApplied
         ? new(Scope, fact, Fingerprint, new WholeDispatchCertification(Scope, WholeDispatchBasis.IndependentNoEffect, Fingerprint))
@@ -146,7 +155,7 @@ public sealed class DispatchStateMachineTests
         public Run()
         {
             Claimed = new DispatchState(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, new(East, 1, 3), [X]));
-            var authorization = new ClaimAuthorization(Claimed, Scope, Fingerprint);
+            var authorization = new ClaimAuthorization(Claimed, Authority, Fingerprint);
             Dispatched = Claimed.Authorize(authorization, Deadline);
             Holder = authorization.Permit.Consume(new string('d', 64));
             Completion = new CompletionProof(Dispatched, Holder, Evidence(DispatchFact.Finished), Evidence(DispatchFact.Applied));

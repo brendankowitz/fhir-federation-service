@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
 using Shouldly;
 
 namespace Ignixa.Federation.Core.UnitTests.Placement;
@@ -11,6 +12,8 @@ public sealed class PlacementLockSetTests
     private static readonly PlacementLockKey PlacementHigh = PlacementKeyProtectorTests.Parse(PlacementLockClass.Placement, 'a');
     private static readonly PlacementLockKey Identity = PlacementKeyProtectorTests.Parse(PlacementLockClass.Identity, '1');
     private static readonly PlacementLockKey Head = PlacementKeyProtectorTests.Parse(PlacementLockClass.EvidenceHead, '0');
+    private static readonly ShardAlias East = ShardAlias.Parse("east");
+    private static readonly ShardAlias West = ShardAlias.Parse("west");
 
     [Fact]
     public void Create_DeduplicatesAndOrdersByClassThenOrdinal()
@@ -99,8 +102,67 @@ public sealed class PlacementLockSetTests
         var error = new PlacementLockWideningRequiredException(held, [Identity, PlacementLow]);
 
         error.Required.ShouldBe(PlacementLockSet.Create([PlacementLow, Identity]));
+        error.RequiredStages.ShouldBeNull();
         error.Message.ShouldNotContain(Identity.Keyed);
         error.InnerException.ShouldBeNull();
+    }
+
+    [Fact]
+    public void WideningRequired_CarriesTheUnionOfDeclaredAndDiscoveredStages()
+    {
+        PlacementLockSet held = PlacementLockSet.Create([PlacementLow]);
+        PlacementControlStages declared = PlacementControlStages.ForAuthorization(East);
+        PlacementControlStages discovered = PlacementControlStages.ForFenceInitiation([West]);
+
+        var error = new PlacementLockWideningRequiredException(held, declared, [Identity], discovered);
+
+        error.Required.ShouldBe(PlacementLockSet.Create([PlacementLow, Identity]));
+        error.RequiredStages.ShouldBe(declared.Union(discovered));
+        error.Message.ShouldNotContain(Identity.Keyed);
+        error.Message.ShouldNotContain("west");
+    }
+
+    [Fact]
+    public void WideningRequired_AcceptsStagesWithoutKeysAndKeysWithoutStages()
+    {
+        PlacementLockSet held = PlacementLockSet.Create([PlacementLow]);
+        PlacementControlStages declared = PlacementControlStages.ForAuthorization(East);
+
+        // Stronger M on a shard already held, no new key: K is unchanged and the stages widen.
+        var stronger = new PlacementLockWideningRequiredException(held, declared, [], PlacementControlStages.ForMembershipChange([East]));
+        stronger.Required.ShouldBe(held);
+        stronger.RequiredStages.ShouldBe(PlacementControlStages.ForMembershipChange([East]));
+
+        // A K-only unit that discovers it needs stages: they become the required stages.
+        var promoted = new PlacementLockWideningRequiredException(held, null, [PlacementLow], declared);
+        promoted.Required.ShouldBe(held);
+        promoted.RequiredStages.ShouldBe(declared);
+
+        // New keys with no discovered stage keep the declared stages.
+        var keysOnly = new PlacementLockWideningRequiredException(held, declared, [Head], null);
+        keysOnly.Required.ShouldBe(PlacementLockSet.Create([PlacementLow, Head]));
+        keysOnly.RequiredStages.ShouldBe(declared);
+    }
+
+    [Fact]
+    public void WideningRequired_RefusesStagesThatWidenNothing()
+    {
+        PlacementLockSet held = PlacementLockSet.Create([PlacementLow]);
+        PlacementControlStages declared = PlacementControlStages.ForMembershipChange([East, West]);
+
+        // Shared E on east is already held in a mode at least as strong, and so is shared M.
+        Should.Throw<ArgumentException>(() => new PlacementLockWideningRequiredException(
+            held, declared, [PlacementLow], PlacementControlStages.ForAuthorization(East)));
+        Should.Throw<ArgumentException>(() => new PlacementLockWideningRequiredException(held, declared, [], declared))
+            .ParamName.ShouldBe("discoveredStages");
+        Should.Throw<ArgumentException>(() => new PlacementLockWideningRequiredException(held, declared, [PlacementLow], null))
+            .ParamName.ShouldBe("discovered");
+        Should.Throw<ArgumentException>(() => new PlacementLockWideningRequiredException(held, declared, [], null));
+        Should.Throw<ArgumentException>(() => new PlacementLockWideningRequiredException(held, null, [], null));
+        Should.Throw<ArgumentException>(() => new PlacementLockWideningRequiredException(
+            held, null, [null!], PlacementControlStages.ForAuthorization(East)));
+        Should.Throw<ArgumentNullException>(() => new PlacementLockWideningRequiredException(null!, declared, [Head], null));
+        Should.Throw<ArgumentNullException>(() => new PlacementLockWideningRequiredException(held, declared, null!, null));
     }
 
     [Fact]

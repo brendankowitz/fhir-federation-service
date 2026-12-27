@@ -1,0 +1,116 @@
+using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Placement;
+
+namespace Ignixa.Federation.Placement.Sql.Units;
+
+/// <summary>
+/// One effective change a provider made through a unit and registered with it: its chain position, transition, target
+/// and the facts the provider derived. The unit matches the caller's drafts against these, never trusting a draft alone.
+/// </summary>
+/// <param name="Stream">The change's stream.</param>
+/// <param name="RecordKey">The chain's keyed record key, 64 lowercase hex characters.</param>
+/// <param name="Sequence">The position the change takes in its chain.</param>
+/// <param name="Transition">The transition.</param>
+/// <param name="Target">The pinned target.</param>
+/// <param name="Facts">The facts the provider derived; copied by the record's owner, never changed.</param>
+/// <param name="HeadLock">
+/// The provider-derived <see cref="PlacementLockClass.EvidenceHead"/> lock over the change's chain frame. The unit must hold
+/// it before the change is registered, so every manifest's affected keys include the head of every chain it writes.
+/// </param>
+internal sealed record UnitChange(
+    EvidenceStream Stream, string RecordKey, long Sequence, string Transition, Target Target, IReadOnlyDictionary<string, string> Facts, PlacementLockKey HeadLock);
+
+/// <summary>How one record moves its chain head: from <see cref="PreviousSequence"/>, or from nothing at genesis (0).</summary>
+/// <param name="PreviousSequence">The head's sequence the compare-and-set expects; 0 means insert the genesis head.</param>
+internal sealed record HeadStep(long PreviousSequence)
+{
+    /// <summary>Gets the step that inserts a new chain's head at sequence 1.</summary>
+    public static HeadStep Genesis { get; } = new(0);
+
+    /// <summary>Gets the step that advances a head from <paramref name="previousSequence"/>.</summary>
+    public static HeadStep Advance(long previousSequence) => new(previousSequence);
+
+    /// <summary>Gets a value indicating whether this step inserts the genesis head.</summary>
+    public bool IsGenesis => PreviousSequence == 0;
+}
+
+/// <summary>The unit's pure commit rules, kept apart from SQL so they are tested on their own.</summary>
+internal static class UnitChanges
+{
+    /// <summary>The fact every record of a unit carries: the unit binding (<see cref="EvidenceManifest.ComputeUnitBinding"/>).</summary>
+    internal const string UnitBindingFact = "unitBinding";
+
+    /// <summary>
+    /// Matches <paramref name="drafts"/> one to one, in order, to <paramref name="changes"/> and returns them with their
+    /// derived facts: the provider's facts and the unit binding. A supplied fact must be one of those and equal to it;
+    /// an omitted one is filled. The unit binding is computed from the drafts' logical positions.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// The lists differ in length, a draft's stream, key, sequence, transition, target or activation differs from its
+    /// change, or a supplied fact is unknown or conflicts.
+    /// </exception>
+    public static EvidenceDraft[] Bind(IReadOnlyList<UnitChange> changes, IReadOnlyList<EvidenceDraft> drafts, Guid activationId)
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        ArgumentNullException.ThrowIfNull(drafts);
+        if (changes.Count == 0 || changes.Count != drafts.Count)
+        {
+            throw new ArgumentException("Expected exactly one draft for each effective change.", nameof(drafts));
+        }
+
+        string binding = EvidenceManifest.ComputeUnitBinding(drafts);
+        var bound = new EvidenceDraft[drafts.Count];
+        for (int i = 0; i < drafts.Count; i++)
+        {
+            UnitChange change = changes[i];
+            EvidenceDraft draft = drafts[i] ?? throw new ArgumentException("A draft must not be null.", nameof(drafts));
+            if (draft.Stream != change.Stream || draft.RecordKey != change.RecordKey || draft.Sequence != change.Sequence
+                || draft.Transition != change.Transition || draft.Target != change.Target || draft.ActivationId != activationId)
+            {
+                throw new ArgumentException("A draft does not match its effective change.", nameof(drafts));
+            }
+
+            var facts = new Dictionary<string, string>(change.Facts, StringComparer.Ordinal) { [UnitBindingFact] = binding };
+            foreach (KeyValuePair<string, string> supplied in draft.Facts)
+            {
+                if (!facts.TryGetValue(supplied.Key, out string? derived) || !string.Equals(derived, supplied.Value, StringComparison.Ordinal))
+                {
+                    throw new ArgumentException("A supplied fact is unknown or conflicts with the derived value.", nameof(drafts));
+                }
+            }
+
+            bound[i] = new EvidenceDraft(draft.Stream, draft.RecordKey, draft.Transition, draft.Target, draft.ActivationId, draft.Sequence, draft.Utc, facts);
+        }
+
+        return bound;
+    }
+
+    /// <summary>
+    /// Plans one head step per record, in order: genesis for a chain with no head whose record is at 1, otherwise an
+    /// advance from the previous position, the stored head's or the earlier record's in this unit.
+    /// </summary>
+    /// <param name="drafts">The bound drafts, in dependency order.</param>
+    /// <param name="heads">The stored head sequence of each chain that has one, read under the unit's locks.</param>
+    /// <exception cref="ArgumentException">A record's sequence does not directly follow its chain's head.</exception>
+    public static HeadStep[] PlanHeads(IReadOnlyList<EvidenceDraft> drafts, IReadOnlyDictionary<(EvidenceStream Stream, string RecordKey), long> heads)
+    {
+        ArgumentNullException.ThrowIfNull(drafts);
+        ArgumentNullException.ThrowIfNull(heads);
+        var current = new Dictionary<(EvidenceStream, string), long>(heads);
+        var steps = new HeadStep[drafts.Count];
+        for (int i = 0; i < drafts.Count; i++)
+        {
+            (EvidenceStream, string) chain = (drafts[i].Stream, drafts[i].RecordKey);
+            long previous = current.TryGetValue(chain, out long head) ? head : 0;
+            if (drafts[i].Sequence != previous + 1)
+            {
+                throw new ArgumentException("A record does not directly follow its chain's head.", nameof(drafts));
+            }
+
+            steps[i] = previous == 0 ? HeadStep.Genesis : HeadStep.Advance(previous);
+            current[chain] = drafts[i].Sequence;
+        }
+
+        return steps;
+    }
+}

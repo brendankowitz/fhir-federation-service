@@ -3,6 +3,8 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Sockets;
 using Ignixa.Federation.Api.Diagnostics;
+using Ignixa.Federation.Api.Search;
+using Ignixa.Federation.Shards.UnitTests.Capabilities;
 using Ignixa.Federation.Shards.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -10,7 +12,11 @@ using Microsoft.AspNetCore.Http.Features;
 using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Tests.Integration.Reads;
 using Ignixa.Federation.Tests.Integration.Authentication;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
@@ -35,6 +41,7 @@ public sealed class FederationMetricsTests
     private static readonly Dictionary<string, string[]> OurTags = new(StringComparer.Ordinal)
     {
         [FederationMetrics.RequestsName] = ["route", "status", "issue", "cause"],
+        [FederationMetrics.RequestResultsName] = ["route", "result"],
         [FederationMetrics.RequestDurationName] = ["route", "status", "cause"],
         [FederationMetrics.RequestShardCallsName] = ["route"],
         [FederationMetrics.BudgetExhaustedName] = ["kind"],
@@ -175,9 +182,10 @@ public sealed class FederationMetricsTests
         recorder.Count(FederationMetrics.RequestsName, ("route", "search"), ("status", 500)).ShouldBe(0);
     }
 
-    // The resource is exactly service.name, service.version and service.instance.id. Each replica process generates its
-    // own instance id (the label a Prometheus OTLP receiver makes `instance`); of OTEL_RESOURCE_ATTRIBUTES, only a valid
-    // service.instance.id is used, and an invalid one stops startup without echoing it.
+    // The resource is exactly service.name, service.version, service.instance.id and, when set, service.namespace. Each
+    // replica process generates its own instance id (the label a Prometheus OTLP receiver makes `instance`); of
+    // OTEL_RESOURCE_ATTRIBUTES, only a valid service.instance.id and service.namespace are used, and an invalid one stops
+    // startup without echoing it.
     [Fact]
     public void AnExportingReplica_ReportsOnlyItsServiceIdentity_AndOnlyTheInstanceIdCanBeSet()
     {
@@ -190,7 +198,7 @@ public sealed class FederationMetricsTests
         {
             setup.Settings[FederationMetricsComposition.EndpointKey] = endpoint;
             setup.Settings["OTEL_SERVICE_NAME"] = "leak-service-7731";
-            setup.Settings[FederationMetricsComposition.ResourceAttributesKey] = "host.name=leak-host-7731,service.instance.id=pod-7,service.name=leak-7731";
+            setup.Settings[FederationMetricsComposition.ResourceAttributesKey] = "host.name=leak-host-7731,service.instance.id=pod-7,service.name=leak-7731,service.namespace=team-a";
         });
 
         Dictionary<string, object> attributes = Attributes(generated);
@@ -198,8 +206,9 @@ public sealed class FederationMetricsTests
         attributes["service.name"].ShouldBe(FederationMetricsComposition.ServiceName);
         Guid.TryParse(attributes["service.instance.id"].ShouldBeOfType<string>(), out _).ShouldBeTrue();
         Dictionary<string, object> set = Attributes(named);
-        set.Keys.Order(StringComparer.Ordinal).ShouldBe(["service.instance.id", "service.name", "service.version"]);
+        set.Keys.Order(StringComparer.Ordinal).ShouldBe(["service.instance.id", "service.name", "service.namespace", "service.version"]);
         set["service.instance.id"].ShouldBe("pod-7");
+        set["service.namespace"].ShouldBe("team-a");
         set["service.name"].ShouldBe(FederationMetricsComposition.ServiceName);
     }
 
@@ -220,6 +229,21 @@ public sealed class FederationMetricsTests
     [InlineData(" service.instance.id = pod-7 ,host.name=x", "pod-7")]
     public void TheInstanceId_IsTheOnlyAttributeRead(string? attributes, string? expected) =>
         FederationMetricsComposition.InstanceId(attributes).ShouldBe(expected);
+
+    // service.namespace names the deployment; a Prometheus OTLP receiver puts it in `job`, which is how the shipped alerts
+    // keep deployments sharing one Prometheus apart. It is validated like the instance id, and never echoed.
+    [Theory]
+    [InlineData("service.namespace=")]
+    [InlineData("service.namespace=team a")]
+    [InlineData("service.namespace=team/a")]
+    [InlineData("service.namespace=team-a-0123456789-0123456789-0123456789-0123456789-0123456789-01234")]
+    public void AnInvalidServiceNamespace_IsRefused_WithoutEchoingIt(string attributes)
+    {
+        InvalidOperationException refused = Should.Throw<InvalidOperationException>(
+            () => FederationMetricsComposition.ResourceAttribute(attributes, "service.namespace"));
+        refused.Message.ShouldContain("service.namespace");
+        refused.Message.ShouldNotContain("team");
+    }
 
     // Without export the readiness publisher does not exist, so a default host runs no extra readiness cycle (the stock
     // Redis check writes the store on each run).
@@ -300,15 +324,15 @@ public sealed class FederationMetricsTests
     // Each request is recorded once, when its response has been written or aborted, by the final cause; the response is
     // never changed. A handler that returns normally after its client left is still client_closed.
     [Theory]
-    [InlineData("ok", 200, "completed", "redeemed")]
-    [InlineData("left", 499, "client_closed", "cancelled")]
-    [InlineData("left-after-start", 200, "client_closed", "cancelled")]
-    [InlineData("threw", 500, "failed", "failed")]
-    [InlineData("left-then-threw", 499, "client_closed", "cancelled")]
-    [InlineData("request-deadline", 504, "request_deadline", "timeout")]
-    [InlineData("request-deadline-and-left", 504, "request_deadline", "timeout")]
-    [InlineData("transmission-deadline", 200, "transmission_deadline", "redeemed")]
-    public async Task EachRequestIsRecordedOnce_AtTheEnd_ByItsFinalCause(string scenario, int status, string cause, string redemption)
+    [InlineData("ok", 200, "completed", "redeemed", "ok")]
+    [InlineData("left", 499, "client_closed", "cancelled", "client_caused")]
+    [InlineData("left-after-start", 200, "client_closed", "cancelled", "client_caused")]
+    [InlineData("threw", 500, "failed", "failed", "server_error")]
+    [InlineData("left-then-threw", 499, "client_closed", "cancelled", "client_caused")]
+    [InlineData("request-deadline", 504, "request_deadline", "timeout", "server_error")]
+    [InlineData("request-deadline-and-left", 504, "request_deadline", "timeout", "server_error")]
+    [InlineData("transmission-deadline", 200, "transmission_deadline", "redeemed", "client_caused")]
+    public async Task EachRequestIsRecordedOnce_AtTheEnd_ByItsFinalCause(string scenario, int status, string cause, string redemption, string result)
     {
         using var recorder = new Recorder([FederationMetricsComposition.ExportedMeters[0]]);
         var response = new CapturedResponse();
@@ -361,6 +385,8 @@ public sealed class FederationMetricsTests
 
         recorder.Count(FederationMetrics.RequestsName).ShouldBe(1);
         recorder.Count(FederationMetrics.RequestsName, ("route", "search"), ("status", status), ("cause", cause)).ShouldBe(1);
+        recorder.Count(FederationMetrics.RequestResultsName).ShouldBe(1);
+        recorder.Count(FederationMetrics.RequestResultsName, ("route", "search"), ("result", result)).ShouldBe(1);
         recorder.Count(FederationMetrics.RequestDurationName, ("status", status), ("cause", cause)).ShouldBe(1);
         recorder.Count(FederationMetrics.ContinuationsName, ("store", "inline"), ("outcome", redemption)).ShouldBe(1);
         context.Response.StatusCode.ShouldBe(200, "the response itself is never changed");
@@ -387,6 +413,239 @@ public sealed class FederationMetricsTests
 
         await WaitForAsync(() => recorder.Count(FederationMetrics.RequestsName, ("status", 504), ("cause", "request_deadline")) == 2);
         recorder.Count(FederationMetrics.ContinuationsName, ("store", "inline"), ("outcome", "timeout")).ShouldBe(1);
+    }
+
+    // The early export is best effort: a flush that throws loses only that export, and a later request still exports.
+    [Fact]
+    public void TheBaselineExport_AfterAFlushThrows_StillExportsTheNextRequest()
+    {
+        int calls = 0;
+        using var second = new ManualResetEventSlim();
+        var export = new FederationMetricsComposition.BaselineExport(_ =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                throw new InvalidOperationException("The collector refused the export.");
+            }
+
+            second.Set();
+            return true;
+        });
+
+        export.Request();
+        SpinWait.SpinUntil(() => Volatile.Read(ref calls) == 1, TimeSpan.FromSeconds(10)).ShouldBeTrue();
+        export.Request();
+
+        second.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ShouldBeTrue("the request after a failed flush is exported");
+    }
+
+    // Shutdown waits for an export in progress, so the provider isn't disposed under it, but never past the host's
+    // shutdown token: a collector that hangs can't hold shutdown.
+    [Fact]
+    public async Task TheBaselineExport_StopJoinsAnExportInProgress_OnlyWithinTheShutdownToken()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var export = new FederationMetricsComposition.BaselineExport(_ =>
+        {
+            entered.Set();
+            release.Wait();
+            return true;
+        });
+        export.Request();
+        entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ShouldBeTrue();
+
+        Task stop = export.StopAsync(CancellationToken.None);
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        stop.IsCompleted.ShouldBeFalse("shutdown waits for the export in progress");
+        release.Set();
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        using var hang = new ManualResetEventSlim();
+        using var hungEntered = new ManualResetEventSlim();
+        try
+        {
+            var hung = new FederationMetricsComposition.BaselineExport(_ =>
+            {
+                hungEntered.Set();
+                hang.Wait();
+                return true;
+            });
+            hung.Request();
+            hungEntered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ShouldBeTrue("the flush that hangs is running");
+            using var shutdown = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+            await hung.StopAsync(shutdown.Token).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            hang.Set();
+        }
+    }
+
+    // Only a change of readiness asks for an export: the first report, then each move between ready and not ready, never
+    // a repeated report.
+    [Fact]
+    public void TheBaselineExport_IsRequestedOnlyWhenReadinessChanges()
+    {
+        int flushes = 0;
+        var export = new FederationMetricsComposition.BaselineExport(_ =>
+        {
+            Interlocked.Increment(ref flushes);
+            return true;
+        });
+        void Settle(int expected) =>
+            SpinWait.SpinUntil(() => Volatile.Read(ref flushes) >= expected, TimeSpan.FromSeconds(10)).ShouldBeTrue($"flush {expected}");
+
+        export.ReadinessPublished(ready: false);
+        Settle(1);
+        export.ReadinessPublished(ready: false);
+        export.ReadinessPublished(ready: true);
+        Settle(2);
+        export.ReadinessPublished(ready: true);
+        export.ReadinessPublished(ready: true);
+        Thread.Sleep(200);
+
+        Volatile.Read(ref flushes).ShouldBe(2, "a repeated report asks for nothing");
+    }
+
+    // However requests and shutdown interleave, shutdown never returns while a flush runs, and nothing flushes after it:
+    // the provider is disposed next.
+    [Fact]
+    public async Task TheBaselineExport_NeverFlushesPastShutdown_UnderConcurrentRequests()
+    {
+        for (int round = 0; round < 100; round++)
+        {
+            int active = 0;
+            int afterStop = 0;
+            int stopped = 0;
+            var export = new FederationMetricsComposition.BaselineExport(_ =>
+            {
+                if (Volatile.Read(ref stopped) == 1)
+                {
+                    Interlocked.Increment(ref afterStop);
+                }
+
+                Interlocked.Increment(ref active);
+                Thread.SpinWait(5_000);
+                Interlocked.Decrement(ref active);
+                return true;
+            });
+            Task[] requesters = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(
+                () =>
+                {
+                    for (int i = 0; i < 50; i++)
+                    {
+                        export.Request();
+                    }
+                },
+                TestContext.Current.CancellationToken))];
+
+            await export.StopAsync(CancellationToken.None);
+            Volatile.Write(ref stopped, 1);
+            Volatile.Read(ref active).ShouldBe(0, $"round {round}: a flush was running when shutdown returned");
+            await Task.WhenAll(requesters);
+            await Task.Delay(5, TestContext.Current.CancellationToken);
+            Volatile.Read(ref afterStop).ShouldBe(0, $"round {round}: a flush started after shutdown");
+        }
+    }
+
+    // The real provider and OTLP exporter against a collector that accepts and never answers: a host whose shutdown token
+    // has already expired stops the baseline export at once, so the provider is disposed while its flush still runs. A
+    // flush may outlive StopAsync only on an expired token. Nothing throws, into the host or as an unobserved task
+    // exception, and disposal stays bounded.
+    [Fact]
+    public async Task DisposingTheProviderUnderAFlush_AfterAnExpiredShutdownToken_NeverThrows_AndIsBounded()
+    {
+        const int Runs = 3;
+        int unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) => Interlocked.Increment(ref unobserved);
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        var disposals = new List<TimeSpan>();
+        try
+        {
+            for (int run = 0; run < Runs; run++)
+            {
+                using var silent = new TcpListener(IPAddress.Loopback, 0);
+                silent.Start();
+                var held = new System.Collections.Concurrent.ConcurrentBag<TcpClient>();
+                using var accepting = new CancellationTokenSource();
+                Task acceptor = Task.Run(
+                    async () =>
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                held.Add(await silent.AcceptTcpClientAsync(accepting.Token));
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                    },
+                    TestContext.Current.CancellationToken);
+
+                // Disposed below, where the disposal is what's timed.
+#pragma warning disable CA2000
+                SearchHost host = SearchHost.Start(setup =>
+                {
+                    setup.Settings[FederationMetricsComposition.EndpointKey] = $"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}";
+                    setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+                    setup.Settings["OTEL_EXPORTER_OTLP_TIMEOUT"] = "60000";
+                    setup.ConfigureServices = services => services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.Zero);
+                });
+#pragma warning restore CA2000
+                SpinWait.SpinUntil(() => !held.IsEmpty, TimeSpan.FromSeconds(10)).ShouldBeTrue($"run {run}: the startup flush reached the collector");
+
+                var disposing = System.Diagnostics.Stopwatch.StartNew();
+                Should.NotThrow(host.Dispose);
+                disposals.Add(disposing.Elapsed);
+
+                await accepting.CancelAsync();
+                foreach (TcpClient client in held)
+                {
+                    client.Dispose();
+                }
+
+                await acceptor;
+            }
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        TestContext.Current.SendDiagnosticMessage(
+            $"Disposal under a flush (s): {string.Join(", ", disposals.Select(d => d.TotalSeconds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)))}");
+        unobserved.ShouldBe(0);
+        disposals.Max().ShouldBeLessThan(TimeSpan.FromSeconds(10), "the SDK waits about 5 s per provider, not the 60 s export timeout");
+    }
+
+    // A host with no read host never reads shard rows, export on or not: the shard series limits are sized from the search
+    // composition's capture, never from live configuration, so a configuration that refuses the shard subtree can't stop
+    // a health-only host from starting.
+    [Fact]
+    public async Task AHealthOnlyHostWithExportOn_NeverReadsShardRows()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        ((IConfigurationBuilder)builder.Configuration).Add(new RefusingShardRows($"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}"));
+        builder.Services.AddSingleton(TestSpecifications.R4);
+        builder.AddFederationMetrics();
+        builder.AddPrimarySearch();
+        await using WebApplication host = builder.Build();
+
+        await host.StartAsync(TestContext.Current.CancellationToken);
+
+        host.Services.GetService<MeterProvider>().ShouldNotBeNull("export is on");
+        await host.StopAsync(TestContext.Current.CancellationToken);
     }
 
     // Shutdown with a collector that never answers is bounded by the SDK's own shutdown wait, not the export timeout.
@@ -548,5 +807,22 @@ public sealed class FederationMetricsTests
         private void Add<T>(Instrument instrument, T value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
             where T : struct =>
             _all.Enqueue((instrument.Meter.Name, instrument.Name, tags.ToArray(), Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    // Export on, a shard row present, and any listing of the shard subtree refused.
+    private sealed class RefusingShardRows : ConfigurationProvider, IConfigurationSource
+    {
+        public RefusingShardRows(string endpoint)
+        {
+            Data[FederationMetricsComposition.EndpointKey] = endpoint;
+            Data["Federation:Shards:0:Alias"] = "k7q2";
+        }
+
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => this;
+
+        public override IEnumerable<string> GetChildKeys(IEnumerable<string> earlierKeys, string? parentPath) =>
+            parentPath?.StartsWith("Federation:Shards", StringComparison.OrdinalIgnoreCase) == true
+                ? throw new InvalidOperationException("The shard rows can't be listed.")
+                : base.GetChildKeys(earlierKeys, parentPath);
     }
 }

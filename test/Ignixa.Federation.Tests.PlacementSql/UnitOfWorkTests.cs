@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.UnitTests.Evidence;
 using Ignixa.Federation.Placement.Sql;
 using Ignixa.Federation.Placement.Sql.Units;
 using Microsoft.Data.SqlClient;
@@ -11,7 +12,8 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// The A3.2 placement unit of work against a real SQL Server: shared fence F verified before anything else, K
 /// application locks in canonical order with every <c>sp_getapplock</c> result read, same-key units serialized and
 /// disjoint ones parallel, widening, deadlock-victim and settlement restarts within one budget, the uncertain COMMIT,
-/// and the refusal of every effective change until A3.3 can seal.
+/// and the refusal of every catalog change, which A3.3a cannot seal. The sealed ledger sequence is in
+/// <see cref="CommitSequenceTests"/>.
 /// </summary>
 /// <remarks>
 /// This proves SQL Server locking on one container (SQL Server 2025, READ_COMMITTED_SNAPSHOT ON, a CI_AS database), not
@@ -49,7 +51,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1);
     }
 
-    // No switch or seam lets A3.2 commit an effective change: it cannot append evidence or seal.
+    // No switch or seam lets a catalog change commit: A3.3a seals ledger changes only.
     [Fact]
     public async Task AUnitWithAnEffectiveChange_IsRefused_RolledBack_AndNeverRestarted()
     {
@@ -114,7 +116,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         int bodies = 0;
 
         // K would wait five minutes for the held key; a fence fault must fail long before, without ever asking for it.
-        Task<int> run = new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, TimeSpan.FromMinutes(5))
+        Task<int> run = new SqlPlacementUnits(db.ConnectionString, expectedDatabase, Activation, KeyId, TimeSpan.FromMinutes(5), new DurableEvidenceStore())
             .RunAsync(locks, (_, _) => Task.FromResult(++bodies), Ct);
         await Should.ThrowAsync<PlacementUnavailableException>(() => run.WaitAsync(TimeSpan.FromSeconds(30), Ct));
 
@@ -725,9 +727,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
     }
 
-    // A3.2 writes no seals, so a pending predecessor is never one it can settle: the stub never sends and the request is 503.
+    // A predecessor with no durable manifest can only be Uncertain, so settlement unblocks nothing and the request is 503.
     [Fact]
-    public async Task APendingPredecessor_Is503_FromTheSettlementStub()
+    public async Task APendingPredecessorWithNoManifest_IsUncertain_And503()
     {
         await using TestDatabase db = await ActivatedAsync();
         int bodies = 0;
@@ -741,10 +743,11 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         bodies.ShouldBe(1);
     }
 
-    // The runtime identity needs A3.1's documented grants plus A3.2's one new grant, SELECT on the activation row for F;
-    // sp_getapplock is open to every database user. Without that SELECT, F cannot be taken and the unit is 503.
+    // The runtime identity needs A3.1's documented grants, A3.2's SELECT on the activation row for F, and A3.3a's grants
+    // on the attempt tables: every ordinary unit reads its keys' latest attempt and seal after K. sp_getapplock is open to
+    // every database user. Without either, the unit is 503.
     [Fact]
-    public async Task TheRuntimeIdentity_OpensAndCommitsUnits_WithA32sGrants()
+    public async Task TheRuntimeIdentity_OpensAndCommitsUnits_WithTheDocumentedGrants()
     {
         await using TestDatabase db = await ActivatedAsync(contained: true);
         await db.ExecuteAsync(
@@ -754,17 +757,30 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
             """);
-        var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, KeyId, Long);
+        var units = new SqlPlacementUnits(db.ConnectionStringFor(Runtime, Password), db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
         PlacementLockSet locks = Set(Key(PlacementLockClass.Ledger, '1'), Key(PlacementLockClass.Identity, '1'));
 
         // A3.1's grants alone: F is refused.
         await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(locks, Ct));
 
-        // A3.2's one new grant.
+        // A3.2's one new grant: F is taken, but the settle-before-write read of the attempt tables is refused.
         await db.ExecuteAsync($"GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];");
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(locks, Ct));
+
+        // A3.3a's grants.
+        await db.ExecuteAsync(
+            $"""
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Seal] TO [{Runtime}];
+            """);
         int result = await units.RunAsync(locks, async (unit, token) =>
         {
             await unit.CommitAsync([], token);
@@ -779,7 +795,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         TestDatabase db, TdsCommitCutter.CutMode mode)
     {
         await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, mode);
-        var units = new SqlPlacementUnits(cutter.Through(db.ConnectionString), db.Name, Activation, KeyId, Long);
+        var units = new SqlPlacementUnits(cutter.Through(db.ConnectionString), db.Name, Activation, KeyId, Long, new DurableEvidenceStore());
         int bodies = 0;
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.CommittedAndSealed;
@@ -814,7 +830,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     private static PlacementLockSet Set(params PlacementLockKey[] keys) => PlacementLockSet.Create(keys);
 
     private static SqlPlacementUnits Units(TestDatabase db, TimeSpan? lockTimeout = null) =>
-        new(db.ConnectionString, db.Name, Activation, KeyId, lockTimeout ?? Long);
+        new(db.ConnectionString, db.Name, Activation, KeyId, lockTimeout ?? Long, new DurableEvidenceStore());
 
     private static async Task ProbeAsync(ISqlUnitContext unit, int id, CancellationToken token)
     {

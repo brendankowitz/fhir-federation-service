@@ -14,7 +14,8 @@ public sealed class MigrationCatalogPendingTests
         new MigrationSet("control", [Script("control", 1, "schema"), Script("control", 2, "history")]),
         new MigrationSet("demo", [Script("demo", 1, "one"), Script("demo", 2, "two"), Script("demo", 3, "three")]),
         new MigrationSet("empty", []),
-    ]);
+    ],
+    manifest: null);
 
     [Fact]
     public void EmptyHistory_PendsEveryScript_InSetThenVersionOrder()

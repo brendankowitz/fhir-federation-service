@@ -8,12 +8,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Created by <see cref="IPlacementCatalog.BeginAsync"/>, which takes shared activation fence F and verifies the
+/// Created by <c>IPlacementCatalog.BeginAsync</c>, which takes shared activation fence F and verifies the
 /// provider's bound activation and database under it, inside the unit's transaction, before returning the unit; the
 /// lock is held until the transaction ends (see the Activation remarks on <see cref="IPlacementCatalog"/>). A mismatch
 /// or missing value fails closed with <see cref="PlacementUnavailableException"/> and yields no unit. Every call that
 /// receives the unit borrows the same connection and transaction and never commits or disposes it. Reads inside the
-/// unit see its own provisional changes. Follow F → K → C as specified by <see cref="IPlacementCatalog"/>:
+/// unit see its own provisional changes. Follow F → M → E → K → C as specified by <see cref="IPlacementCatalog"/>, where
+/// M and E are taken only when the unit declares <see cref="Stages"/>:
 /// latest committed after the declared <see cref="Locks"/>, restart stale snapshots, and end the whole transaction
 /// before settlement or widening, as <see cref="PlacementUnitRunner"/> does. Bound Blob I/O and abort SQL on timeout.
 /// No Blob I/O under counter lock C.
@@ -65,9 +66,23 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <remarks>
     /// Every lock-requiring operation must be covered by it; otherwise the unit is doomed and the operation throws
     /// <see cref="PlacementLockWideningRequiredException"/> with this set united with the discovered keys. On
-    /// commit it becomes the manifest's affected keys and the pending-seal obligation, unchanged.
+    /// commit it becomes the manifest's affected keys and the K part of the pending-seal obligation, unchanged; a
+    /// control change's obligation also holds its control keys.
     /// </remarks>
     PlacementLockSet Locks { get; }
+
+    /// <summary>
+    /// Gets the control stages M and E this unit holds for its whole transaction, or <see langword="null"/> for a
+    /// K-only unit.
+    /// </summary>
+    /// <remarks>
+    /// Equals the stages passed to <c>IPlacementCatalog.BeginAsync</c>, unchanged. They are acquired after F and
+    /// before <see cref="Locks"/>, are never part of K or of the manifest's affected keys, and are released with the
+    /// transaction. <see cref="PlacementUnitRunner"/> carries them into every restart. A body that needs a stage this
+    /// unit lacks, or a stronger mode, raises <see cref="PlacementLockWideningRequiredException"/> with these stages
+    /// and the stages it needs.
+    /// </remarks>
+    PlacementControlStages? Stages { get; }
 
     /// <summary>Gets a value indicating whether <see cref="CommitAsync"/> has begun on this unit.</summary>
     /// <remarks>
@@ -138,9 +153,11 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <c>interactionKind</c>. The fingerprint and caller scope are keyed HMACs from
     /// <see cref="IPlacementKeyProtector"/>, each under its own versioned purpose domain, never plain hashes. It also
     /// derives the provider's fresh admission ID, fixed IDs and mappings for <c>Claimed</c>
-    /// or the exact <see cref="DispatchScope"/>, <c>permitCommitment</c> and sealed UTC <c>sendDeadline</c>
-    /// for <c>Dispatched</c>. At issuance generate a fresh cryptographically random 32-byte holder nonce.
-    /// Persist only its scope-bound <see cref="DispatchState.PermitCommitment"/>. The nonce stays in the live
+    /// or, for <c>Dispatched</c>, the sealed <see cref="PermitBinding"/> authority (the exact
+    /// <see cref="DispatchScope"/> with its PermitId, dispatch epoch, process incarnation, backend lineage and frozen
+    /// dispatch digest), the <c>permitCommitment</c> with its explicit <c>permitCommitmentVersion</c> and the sealed
+    /// UTC <c>sendDeadline</c>. At issuance generate a fresh cryptographically random 32-byte holder nonce.
+    /// Persist only its authority-bound <see cref="DispatchState.PermitCommitment"/>. The nonce stays in the live
     /// holder's memory; never log, transmit or include it in ledger, evidence or any other durable state.
     /// Admission, authorization and outcome each use separate attempts and seals. Only the original live
     /// authorization execution may consume the one-use capability after successful commit and seal.
@@ -160,7 +177,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <c>Unknown</c> requires neither a receipt nor a reason. Only <c>Resolved</c> can follow it. Even for a
     /// ledger-only change, <c>Resolved</c> requires the sanitized outcome and a reference to attributable proof of
     /// that outcome for the same ledger key and operation. Certified proof kinds establish that outcome. Enforce
-    /// <see cref="DispatchState"/> under F+K after pending settlement and authoritative reread. Recording Unknown
+    /// <see cref="DispatchState"/> under F+K after pending settlement and authoritative reread; authorization also
+    /// takes the <see cref="PlacementControlStages.ForAuthorization"/> stages (shared M plus shared E[shard]).
+    /// Recording Unknown
     /// after deadline plus skew retains every binding, reservation, expectation and cross-key barrier without
     /// fencing. In this contract version every resolution, even Applied or attested, requires matching
     /// <see cref="IDispatchFence"/> proof plus drain or the original live holder's certified final Applied proof for this exact consumed and finished
@@ -171,7 +190,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// implementation exists this path fails closed, as does declaring holder loss. For <c>Completed</c> and for
     /// late Applied independently authenticate durable consumption, conclusive dispatch finish and the certified
     /// outcome: definite for <c>Completed</c>, final success for late Applied. Under F+K recompute the commitment
-    /// from the exact original scope and consumed capability's private nonce and compare in fixed time with the
+    /// from the sealed <see cref="PermitBinding"/> authority and consumed capability's private nonce and compare in
+    /// fixed time with the
     /// original sealed Dispatched value on the locked read. Missing or mismatched commitment or nonce refuses
     /// <c>Completed</c> and late Applied. Loss of the live holder permanently loses both paths: recovery has
     /// only the commitment, records Unknown when due and, in this contract version, requires a fence verified via
@@ -243,7 +263,9 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// <para>
     /// <b>Receipts.</b> Append the complete manifest after all members. Persist the attempt, exact manifest
     /// receipt, member receipts, canonical heads and a pending-seal obligation that persists the complete frozen
-    /// <see cref="Locks"/> and is indexed by every key in it, in this same transaction. Neither members nor manifest carry final watermarks. Persist the contiguous range
+    /// <see cref="Locks"/> and is indexed by every key in it and, for a control change, by each of the control keys
+    /// its manifest records, in this same transaction. Neither members nor manifest carry final watermarks. Persist
+    /// the contiguous range
     /// and ordered catalog member map just before COMMIT. After confirmed commit release transaction locks and
     /// settle as in <see cref="IEvidenceRecovery.SettleAsync"/>. A seal or cleanup failure leaves recoverable
     /// committed work, not rollback. Unsealed bytes alone prove neither commit nor authorization. Even a durable

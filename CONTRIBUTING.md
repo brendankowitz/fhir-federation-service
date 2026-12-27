@@ -29,6 +29,10 @@ Warnings are errors, so a clean build is part of the change.
 5. Fill in the pull request template. Its headings are `Why`, `What changed`, `Scope`, `Tradeoffs`, `Blast Radius`, and `Verification`.
 6. Address review comments with new commits. Reviewers use [REVIEW.md](REVIEW.md).
 
+## Placement SQL migrations
+
+A pull request that adds or changes a script under `src/Ignixa.Federation.Placement.Sql/Migrations/` must regenerate `src/Ignixa.Federation.Placement.Sql/schema-manifest.json` in the same pull request. Never edit the manifest by hand. Without Docker, push the script, download the `schema-manifest` artifact from the failed Placement SQL run, replace the file with it, review the diff and commit. With Docker, regenerate it locally. [placement-sql.md](docs/vnext/placement-sql.md#what-verification-proves) has both procedures.
+
 ## Commit style
 
 Use `type(scope): subject`, for example `fix(api): return 503 when no shard is ready`. Write the subject in the imperative mood and keep it under about 72 characters.

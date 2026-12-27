@@ -98,8 +98,9 @@ public sealed class EvidenceManifest
 
     /// <summary>
     /// Gets the complete frozen lock set K: keyed lock identifiers only, including absent keys, every transaction
-    /// entry and every evidence head. It holds no reversible bytes. Pending-seal obligations persist the same set, and
-    /// recovery reacquires exactly it.
+    /// entry and every evidence head. It holds no reversible bytes. Pending-seal obligations persist the same set
+    /// (plus, for a control change, the control keys the manifest records beside it, which are never locked), and
+    /// recovery reacquires exactly this set.
     /// </summary>
     public PlacementLockSet AffectedKeys { get; }
 

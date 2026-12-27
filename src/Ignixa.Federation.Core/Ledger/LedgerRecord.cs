@@ -83,6 +83,6 @@ public sealed class LedgerRecord
         }
 
         var binding = new AdmissionBinding(ledgerKey, admissionId, facts.Fingerprint, target, [.. facts.Identities]);
-        return new LedgerRecord(DispatchState.Restore(binding, transition, scope: null, sendDeadline: null, permitCommitment: null), facts, stored, version);
+        return new LedgerRecord(DispatchState.Restore(binding, transition, sendDeadline: null, permitCommitment: null, authority: null), facts, stored, version);
     }
 }
