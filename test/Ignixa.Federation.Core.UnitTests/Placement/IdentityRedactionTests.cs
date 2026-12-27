@@ -35,6 +35,8 @@ public sealed class IdentityRedactionTests
         [typeof(ReservationOwner)] = Owner,
         [typeof(SentinelId)] = Sentinel,
         [typeof(ControlMarkerId)] = Marker,
+        [typeof(LineageWitness)] = new LineageWitness(
+            Marker.For(Identity.ShardAlias, Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1)),
         [typeof(CreatePlacement)] = new CreatePlacement(Patient, Id, Key, RequestedShard: null),
         [typeof(ReplacePlacement)] = new ReplacePlacement(Identity, Key),
         [typeof(DeletePlacement)] = new DeletePlacement(Identity),
@@ -101,6 +103,10 @@ public sealed class IdentityRedactionTests
             Should.Throw<ArgumentException>(() => new AdmissionBinding(
                 new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1),
                 [Identity, Sentinel.For(Identity)])),
+            Should.Throw<ArgumentException>(() => new LineageWitness(
+                Marker.For(ShardAlias.Parse("other"), Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
+            Should.Throw<ArgumentException>(() => new LineageWitness(
+                Identity, new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
         ];
 
         foreach (Exception failure in failures)
