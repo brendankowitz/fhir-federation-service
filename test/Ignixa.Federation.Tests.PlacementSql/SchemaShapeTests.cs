@@ -104,6 +104,11 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
         "[ledger].[Intent] (USER_TABLE) index [UQ_Intent_AdmissionId]: " +
         "expected 'UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC)', " +
         "found 'UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC) IGNORE_DUP_KEY'")]
+    [InlineData(
+        "ALTER INDEX [PK_Intent] ON [ledger].[Intent] SET (ALLOW_PAGE_LOCKS = OFF);",
+        "[ledger].[Intent] (USER_TABLE) index [PK_Intent]: " +
+        "expected 'PRIMARY KEY CLUSTERED ([LedgerKey] ASC)', " +
+        "found 'PRIMARY KEY CLUSTERED ([LedgerKey] ASC) NO_PAGE_LOCKS'")]
     public async Task AChangeOutsideTheRunner_IsASchemaShapeMismatch(string change, string difference)
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();

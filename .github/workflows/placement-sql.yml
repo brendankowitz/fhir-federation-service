@@ -73,7 +73,7 @@ jobs:
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 88
+          --minimum-expected-tests 89
 
       - name: Upload the regenerated schema manifest
         if: failure()
@@ -82,3 +82,4 @@ jobs:
           name: schema-manifest
           path: ${{ runner.temp }}/schema-manifest.json
           if-no-files-found: ignore
+          retention-days: 7

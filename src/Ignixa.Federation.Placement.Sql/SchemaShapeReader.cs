@@ -20,15 +20,15 @@ namespace Ignixa.Federation.Placement.Sql;
 /// <para>
 /// Not compared: permissions and ownership; statistics; storage (fill factor, padding, compression, partitioning,
 /// filegroups, data and text-image spaces); the other index options (<c>OPTIMIZE_FOR_SEQUENTIAL_KEY</c>,
-/// <c>STATISTICS_NORECOMPUTE</c>); sequence properties; alias-type definitions; indexes on table types (their names
-/// are generated); <c>NOT FOR REPLICATION</c> on identities, constraints and triggers; module options (schema binding,
-/// <c>EXECUTE AS</c>, ANSI settings) except as they appear in the module's text; extended properties; XML schema
-/// collections; full-text, XML and spatial index details; column encryption and masking functions; temporal and
-/// ledger-table settings; change tracking; database- and DDL-level triggers; row-level security predicates (a security
-/// policy in a registered schema is compared only as an object, and one in another schema is not seen, even when it
-/// binds a table here); and anything else outside the registered schemas. An identity sees only what it may:
-/// verification first requires <c>VIEW DEFINITION</c> on every schema with applied scripts, which is every registered
-/// set, because each set's first script creates its schema.
+/// <c>STATISTICS_NORECOMPUTE</c>); sequence properties; alias-type definitions; indexes and constraints on table types
+/// (the server names them, differently in every install); <c>NOT FOR REPLICATION</c> on identities, constraints and
+/// triggers; module options (schema binding, <c>EXECUTE AS</c>, ANSI settings) except as they appear in the module's
+/// text; extended properties; XML schema collections; full-text, XML and spatial index details; column encryption and
+/// masking functions; temporal and ledger-table settings; change tracking; database- and DDL-level triggers; row-level
+/// security predicates (a security policy in a registered schema is compared only as an object, and one in another
+/// schema is not seen, even when it binds a table here); and anything else outside the registered schemas. An identity
+/// sees only what it may: verification first requires <c>VIEW DEFINITION</c> on every schema with applied scripts,
+/// which is every registered set, because each set's first script creates its schema.
 /// </para>
 /// </remarks>
 internal static class SchemaShapeReader
@@ -36,9 +36,11 @@ internal static class SchemaShapeReader
     // One row per object (part NULL) and one per part. Schemas are matched by id, as in
     // SchemaDatabase.FindNonBinaryColumnsAsync, because SCHEMA_ID resolves under the catalog collation. A table type's
     // columns hang off its type_table_object_id, whose sys.objects row has a generated name, so table types come from
-    // sys.table_types and their 'TT' rows are skipped. The catalog views mix collations (the *_desc columns are
-    // Latin1_General_CI_AS_KS_WS, names follow the catalog collation), so every concatenation starts with an explicitly
-    // collated empty string, which settles its result's collation instead of raising a conflict.
+    // sys.table_types and their 'TT' rows are skipped. A table type's constraints hang off that same row and are named
+    // by the server too, so they are skipped as well: any name of theirs would differ in every install. The catalog
+    // views mix collations (the *_desc columns are Latin1_General_CI_AS_KS_WS, names follow the catalog collation), so
+    // every concatenation starts with an explicitly collated empty string, which settles its result's collation instead
+    // of raising a conflict.
     private const string ShapeQuery =
         """
         WITH [schemas] AS
@@ -51,6 +53,10 @@ internal static class SchemaShapeReader
             FROM [sys].[objects] AS [o]
             WHERE [o].[is_ms_shipped] = 0 AND [o].[type] <> 'TT'
               AND [o].[schema_id] IN (SELECT [schema_id] FROM [schemas])
+              AND NOT EXISTS
+              (
+                  SELECT 1 FROM [sys].[table_types] AS [tt] WHERE [tt].[type_table_object_id] = [o].[parent_object_id]
+              )
             UNION ALL
             SELECT [t].[type_table_object_id], [t].[schema_id], [t].[name], 'TT', N'TABLE_TYPE', 0
             FROM [sys].[table_types] AS [t]
