@@ -22,7 +22,8 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// </summary>
 public sealed class CounterDiagnosticsTests(SqlServerContainer sql)
 {
-    private const int Rounds = 120;
+    private const int Rounds = 300;
+    private const int RoundsPerDatabase = 5;
     private static readonly string LogPath = Environment.GetEnvironmentVariable("IGNIXA_DIAG_LOG") ?? Path.Combine(Path.GetTempPath(), "counter-diag.log");
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -32,17 +33,23 @@ public sealed class CounterDiagnosticsTests(SqlServerContainer sql)
     {
         using var log = new DiagLog(LogPath);
         using var errors = new SqlErrorListener(log);
+        var verdicts = new Dictionary<string, int>(StringComparer.Ordinal);
+        int failed = 0;
+        int failedOnFreshDatabase = 0;
+
+        // Like the original test, whose round 0 failed: a freshly migrated and provisioned database every few rounds.
+        for (int first = 0; first < Rounds; first += RoundsPerDatabase)
+        {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
         await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
         await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0);");
-        var verdicts = new Dictionary<string, int>(StringComparer.Ordinal);
-        int failed = 0;
-
-        for (int round = 0; round < Rounds; round++)
+        for (int round = first; round < first + RoundsPerDatabase; round++)
         {
-            log.Line($"===== round {round} =====");
+            log.Line($"===== round {round} (round {round % RoundsPerDatabase} on its database) =====");
             long before = await LockingReadAsync(db, log);
+#pragma warning disable CA2000 // disposed by await using; the analyzer misreads the nested loop
             await using var relay = DiagRelay.Start(db.ConnectionString, log);
+#pragma warning restore CA2000
             var relayed = new SqlEncryptionCounter(relay.Through(db.ConnectionString));
             EncryptionReservation warm = await relayed.ReserveAsync(1, 8, Ct);
             log.Line($"warm-up: {warm.Status} {warm.Count}");
@@ -67,15 +74,24 @@ public sealed class CounterDiagnosticsTests(SqlServerContainer sql)
             bool cut = await Task.WhenAny(relay.Cut, Task.Delay(TimeSpan.FromSeconds(30), Ct)) == relay.Cut;
             log.Line($"cut observed: {cut}");
             RoundState state = await StateAsync(db, log, "immediately");
-            await Task.Delay(1000, Ct);
-            RoundState later = await StateAsync(db, log, "after 1s");
-
             long expected = before + 16;
-            bool counted = state.Locking == expected || state.Plain == expected;
+            bool counted = state.Locking == expected && state.Plain == expected;
+            RoundState later = state;
+            if (!counted)
+            {
+                await Task.Delay(1000, Ct);
+                later = await StateAsync(db, log, "after 1s");
+            }
+
             log.Line($"before={before} expected={expected} plain={state.Plain} locking={state.Locking} plain1s={later.Plain} locking1s={later.Locking} counted={counted}");
             if (!counted)
             {
                 failed++;
+                if (round % RoundsPerDatabase == 0)
+                {
+                    failedOnFreshDatabase++;
+                }
+
                 foreach (string verdict in Classify(relay, state, later))
                 {
                     verdicts[verdict] = verdicts.GetValueOrDefault(verdict) + 1;
@@ -84,7 +100,9 @@ public sealed class CounterDiagnosticsTests(SqlServerContainer sql)
             }
         }
 
-        log.Line($"===== SUMMARY: {failed} of {Rounds} rounds not counted =====");
+        }
+
+        log.Line($"===== SUMMARY: {failed} of {Rounds} rounds not counted ({failedOnFreshDatabase} of them the first round on a fresh database) =====");
         foreach ((string verdict, int count) in verdicts)
         {
             log.Line($"  {verdict}: {count}");
@@ -189,7 +207,7 @@ public sealed class CounterDiagnosticsTests(SqlServerContainer sql)
         {
             await using var sessions = new SqlCommand(
                 """
-                SELECT s.session_id, s.program_name, s.status, s.open_transaction_count, CAST(ISNULL(t.transaction_id, 0) AS bigint), ISNULL(t.transaction_state, -1), ISNULL(t.name, '')
+                SELECT s.session_id, ISNULL(s.program_name, '(null)'), ISNULL(s.status, '(null)'), s.open_transaction_count, CAST(ISNULL(t.transaction_id, 0) AS bigint), ISNULL(t.transaction_state, -1), ISNULL(t.name, '')
                 FROM sys.dm_exec_sessions s
                 LEFT JOIN sys.dm_tran_session_transactions st ON st.session_id = s.session_id
                 LEFT JOIN sys.dm_tran_active_transactions t ON t.transaction_id = st.transaction_id
@@ -522,6 +540,7 @@ public sealed class CounterDiagnosticsTests(SqlServerContainer sql)
                         offset += length;
                         if ((status & 1) != 0)
                         {
+                            _log.Line($"relay #{exchange.Connection} withheld message hex {Convert.ToHexString([.. message])}");
                             exchange.Tokens = TokenWalker.Walk([.. message], _log, exchange.Connection);
                             exchange.ReplyEndedWithFinalDone = exchange.Tokens.LastOrDefault(t => t.StartsWith("DONE", StringComparison.Ordinal)) is { } last && last.Contains("more=False", StringComparison.Ordinal);
                             _log.Line($"relay #{exchange.Connection}: end of message; cutting");
@@ -665,6 +684,12 @@ public sealed class CounterDiagnosticsTests(SqlServerContainer sql)
                             columns.Clear();
                             if (count != 0xFFFF)
                             {
+                                // With column encryption negotiated, a CEK table (here, its 2-byte count of 0) precedes the columns.
+                                if (data[i + 6] is not (0x7F or 0x38 or 0x26) && data[i + 8] is 0x7F or 0x38 or 0x26)
+                                {
+                                    i += 2;
+                                }
+
                                 for (int c = 0; c < count; c++)
                                 {
                                     i += 4 + 2; // user type, flags

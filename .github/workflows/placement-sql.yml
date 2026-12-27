@@ -60,28 +60,48 @@ jobs:
           dotnet build test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj -c Release -warnaserror
 
       # DO NOT MERGE: counter diagnostics only (throwaway branch personal/bkowitz/zz-counter-diag).
-      - name: Counter diagnostics
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        env:
-          IGNIXA_DIAG_LOG: ${{ runner.temp }}/counter-diag.log
-        run: >-
-          dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
-          --configuration Release --no-build -- --show-live-output on --progress off
-          --filter-class "*CounterDiagnosticsTests"
-
-      - name: Original counter tests, once, for comparison
+      - name: Whole container suite, pass 1 (the diagnostics run inside it, under the same load as #129's failures)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         continue-on-error: true
+        env:
+          IGNIXA_DIAG_LOG: ${{ runner.temp }}/counter-diag-suite-1.log
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
-          --configuration Release --no-build -- --show-live-output on --progress off
-          --filter-class "*EncryptionCounterTests"
+          --configuration Release --no-build -- --progress off
+
+      - name: Whole container suite, pass 2 (the diagnostics run inside it, under the same load as #129's failures)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IGNIXA_DIAG_LOG: ${{ runner.temp }}/counter-diag-suite-2.log
+        run: >-
+          dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
+          --configuration Release --no-build -- --progress off
+
+      - name: Whole container suite, pass 3 (the diagnostics run inside it, under the same load as #129's failures)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IGNIXA_DIAG_LOG: ${{ runner.temp }}/counter-diag-suite-3.log
+        run: >-
+          dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
+          --configuration Release --no-build -- --progress off
+
+      - name: Counter diagnostics alone
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IGNIXA_DIAG_LOG: ${{ runner.temp }}/counter-diag-alone.log
+        run: >-
+          dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
+          --configuration Release --no-build -- --progress off
+          --filter-class "*CounterDiagnosticsTests"
 
       - name: Upload the diagnostics log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: counter-diag
-          path: ${{ runner.temp }}/counter-diag.log
+          path: ${{ runner.temp }}/counter-diag-*.log
           if-no-files-found: warn
           retention-days: 7
