@@ -90,6 +90,52 @@ public sealed class PlacementRecordTests
             .ParamName.ShouldBe("Identity");
     }
 
+    [Fact]
+    public void IdentityRecord_AcceptsASentinelRowCarryingItsTargetsResourceKey()
+    {
+        QualifiedIdentity sentinel = SentinelId.New().For(Identity);
+
+        new IdentityRecord(sentinel, Key, 1, IdentityState.Reserved, Owner).PlacementKey.ShouldBe(Key);
+    }
+
+    [Theory]
+    [InlineData("Observation", "A1")]
+    [InlineData("Encounter", "A1")]
+    public void IdentityRecord_RefusesASentinelRowWhoseResourceKeyNamesAnotherType(string type, string id)
+    {
+        QualifiedIdentity sentinel = SentinelId.New().For(Identity);
+
+        Should.Throw<ArgumentException>(() => new IdentityRecord(
+                sentinel, PlacementKeyTests.Resource("east", type, id), 1, IdentityState.Reserved, Owner))
+            .ParamName.ShouldBe("PlacementKey");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("ixfed-s-0123456789abcdef0123456789abcdef")]
+    [InlineData("ixfed-m-0123456789abcdef0123456789abcdef")]
+    [InlineData("ixfed-x")]
+    public void IdentityRecord_RefusesASentinelRowWhoseResourceKeyNamesAReservedRootId(string? id)
+    {
+        QualifiedIdentity sentinel = SentinelId.New().For(Identity);
+        string keyId = id ?? sentinel.Id.Value;
+
+        Should.Throw<ArgumentException>(() => new IdentityRecord(
+                sentinel, PlacementKeyTests.Resource("east", "Patient", keyId), 1, IdentityState.Reserved, Owner))
+            .ParamName.ShouldBe("PlacementKey");
+    }
+
+    [Theory]
+    [InlineData("Patient", "A2")]
+    [InlineData("Observation", "A1")]
+    [InlineData("Patient", "ixfed-s-0123456789abcdef0123456789abcdef")]
+    public void IdentityRecord_RefusesAnOrdinaryRowCarryingAForeignResourceKey(string type, string id)
+    {
+        Should.Throw<ArgumentException>(() =>
+                new IdentityRecord(Identity, PlacementKeyTests.Resource("east", type, id), 1, IdentityState.Reserved, Owner))
+            .ParamName.ShouldBe("PlacementKey");
+    }
+
     [Theory]
     [InlineData("ixfed-m-0123456789abcdef0123456789abcdef")]
     [InlineData("ixfed-x-0123456789abcdef0123456789abcdef")]
