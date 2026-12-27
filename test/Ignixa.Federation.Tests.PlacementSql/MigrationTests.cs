@@ -38,14 +38,16 @@ public sealed class MigrationTests(SqlServerContainer sql)
 
         using (new TransactionScope(TransactionScopeOption.Required, TransactionScopeAsyncFlowOption.Enabled))
         {
-            (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).Count.ShouldBe(2);
+            (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).Count.ShouldBe(DefaultScriptCount);
             Transaction.Current!.Rollback();
             await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
         }
 
-        (await db.HistoryAsync()).Count.ShouldBe(2);
+        (await db.HistoryAsync()).Count.ShouldBe(DefaultScriptCount);
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
     }
+
+    private static int DefaultScriptCount => MigrationCatalog.Default.Sets.SelectMany(set => set.Scripts).Count();
 
     [Fact]
     public async Task Rerun_AppliesNothing_AndLeavesTheHistoryAsItWas()
