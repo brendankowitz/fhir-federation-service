@@ -71,7 +71,7 @@ groups:
 
       # No replica of a deployment is ready, by the overall readiness each replica publishes (healthy or degraded is ready;
       # a replica with no readiness checks reports healthy). Every deployment (job) that exported readiness, or its startup
-      # request-result zeros, in the last day is expected, so one that dies before its first readiness publication counts; one with no ready replica now fires, including when none of its series remain, so one healthy
+      # request-result zero for route="search", result="ok" (one series every host baselines), in the last day is expected, so one that dies before its first readiness publication counts; one with no ready replica now fires, including when none of its series remain, so one healthy
       # deployment never hides another. With no readiness series at all, absent() fires. Pushed series get no staleness
       # markers: a replica that dies keeps its last value until Prometheus's lookback window (5m by default) passes its
       # last export, so a dead deployment pages at most lookback + one export interval + `for` after its last push. A
@@ -85,7 +85,7 @@ groups:
             (
               group by (job) (max_over_time(federation_health_status[1d]))
               or
-              group by (job) (max_over_time(federation_requests_results_total[1d]))
+              group by (job) (max_over_time(federation_requests_results_total{route="search",result="ok"}[1d]))
             )
             unless on (job)
             (count by (job) (federation_health_status >= 1) > 0)

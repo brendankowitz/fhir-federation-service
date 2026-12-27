@@ -114,7 +114,8 @@ internal static class FederationMetricsComposition
         // Registered after the OpenTelemetry host service, so it starts once the meter provider listens. Breakers tracked
         // before this host was composed belong to another host in the process.
         long composedAt = ShardMetrics.BreakersTracked;
-        builder.Services.AddHostedService(sp => new BaselineExport(timeout => sp.GetRequiredService<MeterProvider>().ForceFlush(timeout), composedAt));
+        builder.Services.AddSingleton(sp => new BaselineExport(timeout => sp.GetRequiredService<MeterProvider>().ForceFlush(timeout), composedAt));
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<BaselineExport>());
     }
 
     /// <summary>
@@ -195,13 +196,14 @@ internal static class FederationMetricsComposition
 
     // The publisher schedules each registration, so with no ready-tagged check it never runs. Such a host is ready
     // (/health/ready answers 200), and must not look like a dead replica, so its healthy readiness is published once here.
-    private sealed class ReadinessWithoutChecks(IOptions<HealthCheckServiceOptions> checks) : IHostedService
+    private sealed class ReadinessWithoutChecks(IOptions<HealthCheckServiceOptions> checks, BaselineExport export) : IHostedService
     {
         public Task StartAsync(CancellationToken cancellationToken)
         {
             if (!checks.Value.Registrations.Any(check => check.Tags.Contains("ready")))
             {
                 FederationMetrics.PublishHealth(new HealthReport(new Dictionary<string, HealthReportEntry>(), TimeSpan.Zero));
+                export.RequestAfterFirstReadiness();
             }
 
             return Task.CompletedTask;
@@ -228,6 +230,7 @@ internal static class FederationMetricsComposition
         private bool _running;
         private bool _stopped;
         private int _pending;
+        private int _readinessExported;
         private Task _export = Task.CompletedTask;
 
         public Task StartAsync(CancellationToken cancellationToken)
@@ -265,6 +268,19 @@ internal static class FederationMetricsComposition
         }
 
         private void OnBaselinesAdded(object? sender, EventArgs e) => Request();
+
+        /// <summary>
+        /// Asks, once per host, for an export after the first readiness report: the startup zeros make a deployment
+        /// expected by the no-ready-replicas alert, so its readiness must reach the collector without waiting for the
+        /// periodic export. Later reports wait for it.
+        /// </summary>
+        internal void RequestAfterFirstReadiness()
+        {
+            if (Interlocked.Exchange(ref _readinessExported, 1) == 0)
+            {
+                Request();
+            }
+        }
 
         /// <summary>Asks for one more export, coalesced with any that is running.</summary>
         internal void Request()
@@ -315,11 +331,12 @@ internal static class FederationMetricsComposition
         }
     }
 
-    private sealed class ReadinessPublisher : IHealthCheckPublisher
+    private sealed class ReadinessPublisher(BaselineExport export) : IHealthCheckPublisher
     {
         public Task PublishAsync(HealthReport report, CancellationToken cancellationToken)
         {
             FederationMetrics.PublishHealth(report);
+            export.RequestAfterFirstReadiness();
             return Task.CompletedTask;
         }
     }

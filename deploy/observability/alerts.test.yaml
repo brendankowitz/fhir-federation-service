@@ -573,6 +573,27 @@ tests:
             exp_annotations:
               summary: "No federation replica of team-b/ignixa-federation is ready."
 
+  # 14c. A healthy new deployment: its startup zeros arrive first, and its readiness follows within the publisher's delay
+  # (exported at once after the first report). It must not page, while another deployment is healthy.
+  - interval: 1m
+    input_series:
+      - series: 'federation_health_status{job="team-a/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="a1"}'
+        values: '2+0x15'
+      - series: 'federation_requests_results_total{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1",route="search",result="ok"}'
+        values: '0+0x15'
+      - series: 'federation_health_status{job="team-b/ignixa-federation",otel_scope_name="Ignixa.Federation",instance="b1"}'
+        values: '_ 2+0x14'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FederationNoReadyReplicas
+        exp_alerts: []
+
   # 15. First bursts in the ratio alerts: the request, shard-call and continuation series start at zero, so a burst of
   # failures in the first export after startup, and no more traffic, is counted by rate() and increase().
   - interval: 1m

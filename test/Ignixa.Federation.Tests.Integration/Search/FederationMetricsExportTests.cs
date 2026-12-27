@@ -12,6 +12,8 @@ using System.Text;
 using Ignixa.Federation.Api.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.Http;
 using Shouldly;
 
@@ -142,6 +144,40 @@ public sealed class FederationMetricsExportTests
         }
     }
 
+    // The startup zeros make a deployment expected by FederationNoReadyReplicas, so its first readiness must reach the
+    // collector at once, not at the next periodic export (an hour here), or a healthy new deployment could page.
+    [Fact]
+    public async Task TheFirstReadiness_IsExportedAtOnce_NotAtTheNextPeriodicExport()
+    {
+        await using Collector collector = await Collector.StartAsync();
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
+            setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+            setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+        });
+
+        await collector.WaitForAsync(e => e.Metrics.ContainsKey(FederationMetrics.HealthStatusName));
+    }
+
+    // The same for a host with no readiness checks, whose healthy readiness is published once at start.
+    [Fact]
+    public async Task TheFirstReadiness_OfAHostWithNoReadinessChecks_IsExportedAtOnce()
+    {
+        await using Collector collector = await Collector.StartAsync();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
+        builder.Configuration["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+        builder.Configuration["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+        builder.AddFederationMetrics();
+        await using WebApplication host = builder.Build();
+        await host.StartAsync(TestContext.Current.CancellationToken);
+
+        await collector.WaitForAsync(e => e.Metrics.ContainsKey(FederationMetrics.HealthStatusName));
+        await host.StopAsync(TestContext.Current.CancellationToken);
+    }
+
     // A host repeats the zero baselines only for its own shards: breakers that an earlier host left alive in the same process
     // (here 80) must neither appear in this host's startup export nor push its default series limit into overflow.
     [Fact]
@@ -167,6 +203,44 @@ public sealed class FederationMetricsExportTests
         export.Points.ShouldNotContain(
             p => repeated.Contains(p.Metric) && p.Tags.ContainsKey("shard") && earlierAliases.Contains(p.Tags["shard"]),
             "an earlier host's shards in this host's repeated baselines");
+        GC.KeepAlive(breakers);
+    }
+
+    // Through the real composition: a read host with 80 shard rows in its configuration sizes its shard series limits from
+    // the captured rows when its provider is built, so 80 shards' zeros keep their tags past the SDK's default limit.
+    [Fact]
+    public async Task AReadHostWithManyShardRows_SizesItsSeriesLimitsFromThem()
+    {
+        const int Shards = 80;
+        ShardRegistry many = ManyShards(Shards);
+        await using Collector collector = await Collector.StartAsync();
+        using SearchHost host = SearchHost.Start(setup =>
+        {
+            setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
+            setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+            setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+            setup.Capabilities = SearchWorld.Capabilities(registry: many);
+            int row = 0;
+            foreach (ShardDescriptor shard in many.Shards)
+            {
+                string prefix = $"Federation:Shards:{row++}:";
+                setup.Settings[prefix + "Id"] = shard.Id.Value;
+                setup.Settings[prefix + "Alias"] = shard.Alias.Value;
+                setup.Settings[prefix + "BaseUrl"] = shard.BaseUrl.ToString();
+                setup.Settings[prefix + "Profile"] = SearchWorld.PostCapable.Name;
+                setup.Settings[prefix + "Auth:Type"] = "ManagedIdentity";
+                setup.Settings[prefix + "Auth:Resource"] = "https://fhir.example";
+            }
+        });
+
+        // Created after the host started, so their zeros are recorded live into its provider.
+        List<ShardResilience> breakers = [.. many.Shards.Select(shard => new ShardResilience(shard))];
+        host.Services.GetRequiredService<MeterProvider>().ForceFlush(10_000).ShouldBeTrue();
+        string[] aliases = [.. many.Shards.Select(shard => shard.Alias.Value)];
+
+        Export export = await collector.WaitForAsync(e => aliases.All(alias => Zero(e, ShardMetrics.CallsName, ("shard", alias), ("stage", "read"), ("outcome", "error"))));
+
+        export.Points.ShouldNotContain(p => p.Tags.ContainsKey("otel.metric.overflow"), "no series folded into the overflow series");
         GC.KeepAlive(breakers);
     }
 
