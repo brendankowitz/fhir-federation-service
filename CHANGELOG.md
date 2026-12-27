@@ -207,7 +207,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   and its seal verified, and a resolution records that sealed attempt as an evidence dependency. Besides its own
   evidence work, a dispatch authorization unit may do one bounded lineage-register read under the control stages
   (`CurrentAsync`, or `FindRecoveryAsync` while a recovery is open); a lineage read taken before the stages or outside
-  the unit is never used, because a recovery can advance between that read and the commit. See
+  the unit is never used, because a recovery can advance between that read and the commit. The unit-body contracts
+  (spec "Lock sets and restart" item 10 and the `PlacementUnitRunner` remarks) state the same exception in the same
+  words: the read is authorization-only, and if it times out the unit's transaction aborts and the unit rolls back. See
   [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 ### Upgrade notes
