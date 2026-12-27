@@ -336,6 +336,33 @@ public sealed class SchemaShapeTests(SqlServerContainer sql)
     }
 
     [Fact]
+    public async Task AnExpectedObjectHiddenByAnObjectLevelDeny_StillRefusesVerification()
+    {
+        // The schema-level grant check cannot see an object-level DENY, and the count backstop reads the same filtered
+        // views, so a hidden object is not detected as hidden. An expected one is still missing from the read, so
+        // startup is refused; only the reason is misleading, which is why the kind is not asserted.
+        await using TestDatabase db = await sql.CreateDatabaseAsync(contained: true);
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        await db.ExecuteAsync(
+            $"""
+            CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
+            GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [{Runtime}];
+            """);
+        string runtime = db.ConnectionStringFor(Runtime, Password);
+        await PlacementSchema.VerifyAsync(runtime, Ct);
+
+        await db.ExecuteAsync($"DENY VIEW DEFINITION ON OBJECT::[ledger].[Intent] TO [{Runtime}];");
+
+        await Should.ThrowAsync<PlacementSchemaException>(
+            () => PlacementSchema.VerifyAsync(runtime, Ct),
+            "Verification passed although [ledger].[Intent] is hidden from the verifying identity by a DENY.");
+    }
+
+    [Fact]
     public async Task AHistoryTableThatLostADecodedColumn_IsASchemaShapeMismatch_NotAFailedQuery()
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();

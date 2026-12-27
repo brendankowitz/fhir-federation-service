@@ -85,10 +85,12 @@ internal static class SchemaDatabase
         return rows;
     }
 
-    /// <summary>Returns whether the session may read the definitions of every object in <paramref name="schema"/>.</summary>
+    /// <summary>Returns whether the session holds <c>VIEW DEFINITION</c> on <paramref name="schema"/>.</summary>
     /// <remarks>
     /// Without <c>VIEW DEFINITION</c>, <c>sys.columns</c> silently omits tables the identity has no permission on, and the
-    /// collation check would pass on what it cannot see. A schema that does not exist also reads as not visible.
+    /// collation check would pass on what it cannot see. A schema that does not exist also reads as not visible. The
+    /// permission is checked on the schema only, so it does not prove that every object in it is visible: an
+    /// object-level <c>DENY</c> still hides that object.
     /// </remarks>
     public static async Task<bool> CanViewDefinitionAsync(
         SqlConnection connection,

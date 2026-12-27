@@ -35,7 +35,10 @@ namespace Ignixa.Federation.Placement.Sql;
 /// sees only what it may: verification first requires <c>VIEW DEFINITION</c> on every schema with applied scripts,
 /// which is every registered set, because each set's first script creates its schema. A registered schema that is
 /// missing fails that check too, as <see cref="PlacementSchemaFailure.MetadataNotVisible"/>: without the grant the
-/// two cases look the same.
+/// two cases look the same. That check is schema-level and does not prove every object is visible, and the read and
+/// its count backstop share the same filtered catalog views, so an object-level <c>DENY</c> hides an extra object
+/// from verification and makes a hidden expected one read as drift: the reader detects accidental drift, not objects
+/// an administrator hides from it.
 /// </para>
 /// <para>
 /// Fail closed: a value the reader cannot resolve (a column whose type, bound rule or bound default, a constraint whose

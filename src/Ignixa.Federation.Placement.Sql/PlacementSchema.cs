@@ -111,14 +111,17 @@ public static class PlacementSchema
     /// <see cref="PlacementSchemaFailure.Pending"/>. A value the identity cannot resolve, such as a column of a type it
     /// cannot see, a schema spelled in another case on a case-insensitive catalog, or a gap between the catalog's
     /// object or column counts and what the read placed, is a <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>
-    /// too, never a silent omission.
+    /// too, never a silent omission. The check detects accidental drift, not objects hidden from it: the schema-level
+    /// <c>VIEW DEFINITION</c> check does not prove every object is visible, so an extra object hidden from the identity
+    /// by an object-level <c>DENY</c> passes, and an expected one hidden by it is refused as drift.
     /// </para>
     /// </remarks>
     /// <param name="connectionString">
     /// The runtime identity's connection string, naming the placement database with <c>Initial Catalog</c> or
     /// <c>Database</c>. It needs <c>SELECT</c> on <c>[control].[SchemaMigration]</c> and <c>VIEW DEFINITION</c> on each
-    /// registered schema (<c>control</c>, <c>unit</c>, <c>ledger</c> and <c>placement</c>). The connection never joins
-    /// an ambient <c>System.Transactions</c> transaction (<c>Enlist=false</c>, whatever the string says).
+    /// registered schema (<c>control</c>, <c>unit</c>, <c>ledger</c> and <c>placement</c>), and no object-level
+    /// <c>DENY</c> in those schemas. The connection never joins an ambient <c>System.Transactions</c> transaction
+    /// (<c>Enlist=false</c>, whatever the string says).
     /// </param>
     /// <param name="cancellationToken">Cancels the checks.</param>
     /// <exception cref="ArgumentException">
