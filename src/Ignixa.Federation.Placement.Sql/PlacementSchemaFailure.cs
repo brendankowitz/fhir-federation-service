@@ -56,4 +56,12 @@ public enum PlacementSchemaFailure
     /// changed.
     /// </summary>
     SystemDatabase,
+
+    /// <summary>
+    /// The fully applied schemas differ from the clean-install manifest this binary embeds: an object in a registered
+    /// schema was added, dropped or changed outside the runner. That covers objects by name and type, and table
+    /// columns, keys, indexes, check, default and foreign key constraints, and module definitions. Only verification
+    /// checks this; the message names the first differences, expected against found.
+    /// </summary>
+    SchemaShapeMismatch,
 }

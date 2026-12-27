@@ -19,6 +19,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the placement store: embedded per-set scripts, a `MigrateAsync` serialized by an applock, and a read-only
   `VerifyAsync`. Both refuse drift, an ahead or broken history, READ_COMMITTED_SNAPSHOT off and character columns that do
   not compare exactly. See [placement-sql](docs/vnext/placement-sql.md).
+- **Placement.Sql: `VerifyAsync` compares the schema shape with a clean-install manifest (#97).** The binary embeds
+  `schema-manifest.json`, generated from a clean install: every object in each registered schema with its columns,
+  keys, indexes, constraints, module text and types. Verification refuses any difference, such as a column dropped or
+  an index added by hand, with the new `PlacementSchemaFailure.SchemaShapeMismatch`, naming the first differences.
+  The manifest records each set's last script and checksum, and the catalog refuses to load a stale or malformed one
+  with `MigrationCatalogException`; a container test fails when it is out of date and regenerates it on request.
 - **Placement.Sql: refuses a script that ends the runner's transaction and begins another.** After each script the
   runner also compares `CURRENT_TRANSACTION_ID()` with the id it read when it began the transaction, and refuses a
   change with `ScriptChangedSession`. Before, `COMMIT; BEGIN TRAN;` passed the count check and failed only at commit,

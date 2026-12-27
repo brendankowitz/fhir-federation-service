@@ -5,9 +5,10 @@ namespace Ignixa.Federation.Placement.Sql;
 
 /// <summary>
 /// Applies and verifies the placement store's forward-only schema. There is no repair, no down script and no automatic
-/// fix: every mismatch the checks can see, in the applied history, the binary-collation rule or READ_COMMITTED_SNAPSHOT,
-/// is refused. They do not compare table structure (see <see cref="VerifyAsync(string, CancellationToken)"/>). A refused
-/// Verify changes nothing. A refused Migrate applies nothing further, but scripts committed earlier in the run stay applied.
+/// fix: every mismatch the checks can see, in the applied history, the binary-collation rule, READ_COMMITTED_SNAPSHOT
+/// or the schema shape against the clean-install manifest, is refused (see
+/// <see cref="VerifyAsync(string, CancellationToken)"/>). A refused Verify changes nothing. A refused Migrate applies
+/// nothing further, but scripts committed earlier in the run stay applied.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -86,13 +87,18 @@ public static class PlacementSchema
 
     /// <summary>
     /// Checks, read-only, the applied history and the rules this binary can check: every embedded script is applied with
-    /// the same checksum, in order, and nothing else is; READ_COMMITTED_SNAPSHOT is on; and every character column in a
-    /// registered schema compares exactly (_BIN2).
+    /// the same checksum, in order, and nothing else is; READ_COMMITTED_SNAPSHOT is on; every character column in a
+    /// registered schema compares exactly (_BIN2); and the registered schemas have exactly the shape a clean install
+    /// produces, as recorded in the embedded schema manifest.
     /// </summary>
     /// <remarks>
-    /// It does not prove the tables are unaltered: it compares no columns, keys, constraints or indexes against what the
-    /// scripts create. A structural check against a clean-install manifest is a required follow-up (issue #97) before the
-    /// ledger is used.
+    /// The shape check compares the objects in each registered schema with the manifest: columns (type, collation,
+    /// identity, computed definition, nullability and order), keys, indexes, check, default and foreign key constraints
+    /// (definition, enabled and trusted state), modules and triggers, user-defined types and table types. Any object
+    /// added, removed or changed outside the migration scripts is refused as
+    /// <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>. It does not compare permissions, statistics, storage
+    /// options, sequence properties, alias-type definitions, indexes on table types, or anything outside the registered
+    /// schemas.
     /// </remarks>
     /// <param name="connectionString">
     /// The runtime identity's connection string, naming the placement database with <c>Initial Catalog</c> or
@@ -111,7 +117,8 @@ public static class PlacementSchema
     /// The database does not match; <see cref="PlacementSchemaException.Kind"/> says how. That includes
     /// <see cref="PlacementSchemaFailure.SystemDatabase"/>, when the server reports that the opened session is in
     /// <c>master</c>, <c>model</c>, <c>msdb</c> or <c>tempdb</c>: the second check, made straight after the connection
-    /// opens and before anything else is read, because the server resolves the name by its own collation.
+    /// opens and before anything else is read, because the server resolves the name by its own collation. It also
+    /// includes <see cref="PlacementSchemaFailure.SchemaShapeMismatch"/>, whose message lists the first differences.
     /// </exception>
     /// <exception cref="SqlException">The connection or a metadata query failed.</exception>
     public static Task VerifyAsync(string connectionString, CancellationToken cancellationToken = default)
@@ -279,6 +286,36 @@ public static class PlacementSchema
         }
 
         await RequireBinaryCollationsAsync(connection, transaction: null, catalog, cancellationToken).ConfigureAwait(false);
+        if (catalog.Manifest is { } manifest)
+        {
+            await RequireManifestShapeAsync(connection, manifest, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task RequireManifestShapeAsync(
+        SqlConnection connection,
+        SchemaManifest manifest,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<SchemaShape> found = await SchemaShapeReader
+            .ReadAsync(connection, [.. manifest.Sets.Select(set => set.Name)], cancellationToken)
+            .ConfigureAwait(false);
+        string[] differences = [.. manifest.Differences(found)];
+        if (differences.Length == 0)
+        {
+            return;
+        }
+
+        const int Shown = 5;
+        string count = differences.Length.ToString(CultureInfo.InvariantCulture);
+        string more = differences.Length > Shown
+            ? $"; and {(differences.Length - Shown).ToString(CultureInfo.InvariantCulture)} more"
+            : string.Empty;
+        throw new PlacementSchemaException(
+            PlacementSchemaFailure.SchemaShapeMismatch,
+            $"The placement schemas differ from the clean-install schema manifest in {count} place(s): " +
+            $"{string.Join("; ", differences.Take(Shown))}{more}. The schema changes only through migration scripts; " +
+            "undo the change made outside them, or rebuild the database from the migrations.");
     }
 
     private static async Task<IReadOnlyList<string>> ApplyAsync(

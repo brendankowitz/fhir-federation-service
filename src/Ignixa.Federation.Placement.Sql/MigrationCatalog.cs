@@ -49,14 +49,27 @@ internal sealed partial class MigrationCatalog
     /// </summary>
     internal static readonly IReadOnlyList<string> RegisteredSets = [ControlSet, "unit", "ledger", "placement"];
 
-    private const string ResourceRoot = "Migrations";
+    /// <summary>The resource folder that holds the embedded scripts, one folder per set.</summary>
+    internal const string ResourceRoot = "Migrations";
 
-    private static readonly Lazy<MigrationCatalog> DefaultCatalog =
-        new(() => new MigrationCatalog(Load(typeof(MigrationCatalog).Assembly, ResourceRoot, RegisteredSets)));
+    private static readonly Lazy<MigrationCatalog> DefaultCatalog = new(() =>
+    {
+        var assembly = typeof(MigrationCatalog).Assembly;
+        return new MigrationCatalog(
+            Load(assembly, ResourceRoot, RegisteredSets),
+            SchemaManifest.Parse(ReadResource(assembly, SchemaManifest.ResourceName)));
+    });
 
     /// <param name="sets">The sets in application order; the first is <see cref="ControlSet"/>, and names are distinct.</param>
-    /// <exception cref="MigrationCatalogException">The first set is not <see cref="ControlSet"/>, or a name repeats.</exception>
-    public MigrationCatalog(IReadOnlyList<MigrationSet> sets)
+    /// <param name="manifest">
+    /// The shape a clean install of <paramref name="sets"/> produces, which verification then requires; null skips the
+    /// shape check, as the test-only catalogs do.
+    /// </param>
+    /// <exception cref="MigrationCatalogException">
+    /// The first set is not <see cref="ControlSet"/>, a name repeats, or <paramref name="manifest"/> does not name
+    /// exactly these sets, each tied to its current last script.
+    /// </exception>
+    public MigrationCatalog(IReadOnlyList<MigrationSet> sets, SchemaManifest? manifest = null)
     {
         if (sets.Count == 0 || sets[0].Name != ControlSet)
         {
@@ -68,15 +81,22 @@ internal sealed partial class MigrationCatalog
             throw new MigrationCatalogException($"Migration set '{repeated.Key}' is registered more than once.");
         }
 
+        manifest?.RequireTiedTo(sets);
         Sets = sets;
+        Manifest = manifest;
     }
 
     /// <summary>Gets the placement store's catalog, loaded from this assembly on first use.</summary>
-    /// <exception cref="MigrationCatalogException">The embedded scripts break a catalog rule.</exception>
+    /// <exception cref="MigrationCatalogException">
+    /// The embedded scripts break a catalog rule, or the embedded schema manifest is missing, malformed or stale.
+    /// </exception>
     public static MigrationCatalog Default => DefaultCatalog.Value;
 
     /// <summary>Gets the sets in application order.</summary>
     public IReadOnlyList<MigrationSet> Sets { get; }
+
+    /// <summary>Gets the clean-install shape verification requires; null when this catalog has none.</summary>
+    public SchemaManifest? Manifest { get; }
 
     /// <summary>
     /// Loads the named sets from the resources under <c>{root}/</c> in <paramref name="assembly"/>. Every resource under

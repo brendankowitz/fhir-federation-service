@@ -1,8 +1,8 @@
 # Placement SQL schema
 
-**Status:** P1a, plus A3.1. The migration runner and its checks are implemented. The `unit` set holds the activation row and the `ledger` set the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` is empty. No host calls the runner or the ledger yet, and the ledger must not be used before the table-structure verification of #97 lands, because `VerifyAsync` does not yet compare table structure.
+**Status:** P1a, plus A3.1. The migration runner and its checks are implemented. The `unit` set holds the activation row and the `ledger` set the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` is empty. No host calls the runner or the ledger yet. `VerifyAsync` compares the schema shape with a clean-install manifest ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)).
 
-The placement store keeps its state in one Azure SQL database. Its schema is forward-only: scripts embedded in the binary are applied in a fixed order, each exactly once, and every mismatch the checks can see between the database and the binary is refused rather than repaired. There are no down scripts, no repair command and no automatic fix. The checks cover the applied history, the exact-comparison rule and READ_COMMITTED_SNAPSHOT, not the structure of the tables; see [What verification proves](#what-verification-proves).
+The placement store keeps its state in one Azure SQL database. Its schema is forward-only: scripts embedded in the binary are applied in a fixed order, each exactly once, and every mismatch the checks can see between the database and the binary is refused rather than repaired. There are no down scripts, no repair command and no automatic fix. The checks cover the applied history, the exact-comparison rule, READ_COMMITTED_SNAPSHOT and, on verification, the shape of every registered schema against a clean-install manifest; see [What verification proves](#what-verification-proves).
 
 ## Projects
 
@@ -95,7 +95,7 @@ The **migrator** runs `MigrateAsync` as a deployment step. This runner requires 
 ALTER ROLE [db_owner] ADD MEMBER [migrator];
 ```
 
-The **runtime** identity runs `VerifyAsync` and nothing else here. It needs `SELECT` on the history and `VIEW DEFINITION` on each registered schema that has applied scripts, and no object-level `DENY` in a registered schema, which would hide objects from the check just as a missing grant does. Without `VIEW DEFINITION`, `sys.columns` silently hides the tables, so the collation check would pass on columns it cannot see; verification refuses with `MetadataNotVisible` instead. READ_COMMITTED_SNAPSHOT is read from the current database's row in `sys.databases`, which every user can see, so it needs no grant.
+The **runtime** identity runs `VerifyAsync` and nothing else here. It needs `SELECT` on the history and `VIEW DEFINITION` on each registered schema that has applied scripts, and no object-level `DENY` in a registered schema, which would hide objects from the check just as a missing grant does. Without `VIEW DEFINITION`, `sys.columns` silently hides the tables, so the collation check would pass on columns it cannot see; verification refuses with `MetadataNotVisible` instead. The same grants let the shape check read every object in those schemas. A registered schema with no applied scripts, such as `placement` today, needs no grant, and without one it reads as empty, which is also what its manifest records. READ_COMMITTED_SNAPSHOT is read from the current database's row in `sys.databases`, which every user can see, so it needs no grant.
 
 ```sql
 GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [runtime];
@@ -163,6 +163,7 @@ Each statement of a script waits at most `PlacementMigrationOptions.StatementLoc
 | `ScriptChangedSession` | After a script, or after the history inserts just before the commit, the session's transaction count, transaction state, database or transaction id is not what the runner set up. | Refuses the script; with a count of 0 or a changed transaction id its work may already be committed, so inspect and repair by hand | — |
 | `LockLost` | After a script runs, or after its history rows are inserted and just before the commit, the session no longer holds the migration applock. | Refuses the script | — |
 | `SystemDatabase` | The server reports (`SELECT DB_NAME()`) that the session is in `master`, `model`, `msdb` or `tempdb`. Made straight after the connection opens, after the connection-string check. | Refuses, before anything else | Refuses, before anything else |
+| `SchemaShapeMismatch` | A fully applied database's registered schemas differ from the clean-install manifest: an object, column, key, index, constraint, module or type was added, dropped or changed outside the scripts. The message lists the first five differences, expected against found. | — | Refuses, after every other check |
 
 All of these throw `PlacementSchemaException` with the `Kind` above. For scripts that keep the transaction rule, a refusal never leaves a script committed without its history row, and never partial DDL: the refused script, or a script that fails part-way, rolls back with its history row. A Migrate refusal or failure after some scripts of the same run have committed leaves those scripts committed and recorded; rerunning applies the rest. A refusal before any script, and every `VerifyAsync` call, changes nothing.
 
@@ -170,7 +171,24 @@ A connection lost while a script commits is the exception to "failed means rolle
 
 ### What verification proves
 
-`VerifyAsync` proves the applied history and the rules above: every embedded script is applied, by id and checksum, in order, and nothing else is; READ_COMMITTED_SNAPSHOT is on; and every character column in a registered schema is `_BIN2`. It does not prove the tables are unaltered: it compares no columns, keys, constraints or indexes against what the scripts create, so a column dropped or an index added by hand passes. A structural check against a clean-install manifest is a required follow-up ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)) before the ledger is used.
+`VerifyAsync` proves the applied history and the rules above: every embedded script is applied, by id and checksum, in order, and nothing else is; READ_COMMITTED_SNAPSHOT is on; and every character column in a registered schema is `_BIN2`. It then proves the registered schemas have exactly the shape a clean install of this binary's scripts produces ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)), and refuses any difference with `SchemaShapeMismatch`.
+
+The expected shape is `src/Ignixa.Federation.Placement.Sql/schema-manifest.json`, checked in and embedded in the assembly. For each set it lists, by name and type, every object in the schema and its parts:
+
+- tables: each column's type, collation, identity, computed definition and nullability, and the column order; each index's kind, uniqueness, key columns and their direction, included columns, filter and disabled state;
+- check, default and foreign key constraints: their definition as SQL Server normalizes it, and whether they are disabled or untrusted (`NOCHECK`);
+- views, procedures, functions and triggers: their text, and whether a trigger is disabled;
+- user-defined types and table types, sequences and synonyms, by name and type.
+
+It does not compare permissions, statistics, storage options (fill factor, compression, partitioning, filegroups), sequence properties, alias-type definitions, indexes on table types, or anything outside the registered schemas.
+
+The manifest is generated, never edited by hand. Each set records its last script's id and SHA-256, and the catalog refuses to load (`MigrationCatalogException`) when a set's last script differs, so adding or changing a script without regenerating the manifest fails every build's tests rather than verification in production. The container test `SchemaShapeTests.TheEmbeddedSchemaManifest_MatchesACleanInstall` migrates an empty database and fails when the manifest differs from what it reads; it also refuses any system-named constraint, whose generated name would differ in every install. To regenerate after adding a script (needs Docker):
+
+```sh
+IGNIXA_UPDATE_SCHEMA_MANIFEST=1 dotnet test --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj -c Release --filter-method "*SchemaManifest*"
+```
+
+In PowerShell, set `$env:IGNIXA_UPDATE_SCHEMA_MANIFEST = "1"` first. The test rewrites the file and fails, so the run is never mistaken for a pass; review the diff, commit it, and rerun without the variable. Migration does not check the shape: it trusts the history, and the deployment's verification afterwards catches any difference.
 
 ## Upgrade order
 
@@ -191,7 +209,7 @@ dotnet test --project test/Ignixa.Federation.Placement.Sql.UnitTests/Ignixa.Fede
 dotnet test --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj -c Release
 ```
 
-The second needs Docker. It starts one SQL Server container (`mcr.microsoft.com/mssql/server:2025-CU2-ubuntu-24.04`, pinned by digest) on a loopback port, and each test creates its own database with the case-insensitive collation `SQL_Latin1_General_CP1_CI_AS` and READ_COMMITTED_SNAPSHOT ON, unless the test is about the opposite. The identity tests use contained database users that hold exactly the grants above.
+The second needs Docker. It starts one SQL Server container (`mcr.microsoft.com/mssql/server:2025-CU2-ubuntu-24.04`, pinned by digest) on a loopback port, and each test creates its own database with the case-insensitive collation `SQL_Latin1_General_CP1_CI_AS` and READ_COMMITTED_SNAPSHOT ON, unless the test is about the opposite. The identity tests use contained database users that hold exactly the grants above. To regenerate the schema manifest, see [What verification proves](#what-verification-proves).
 
 ## What only Azure can prove
 

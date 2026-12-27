@@ -4,8 +4,9 @@ namespace Ignixa.Federation.Placement.Sql;
 
 /// <summary>
 /// The embedded migration catalog is invalid: a script is misnamed, numbered with a gap or duplicate, not UTF-8, blank,
-/// or split with <c>GO</c>; a script sits under an unregistered set folder; or a set is registered twice. This is a
-/// defect in the binary, found when the catalog loads, before any database is touched.
+/// or split with <c>GO</c>; a script sits under an unregistered set folder; a set is registered twice; or the embedded
+/// schema manifest is missing, malformed, names other sets, or is stale (generated before a set's last script was added
+/// or changed). This is a defect in the binary, found when the catalog loads, before any database is touched.
 /// </summary>
 [SuppressMessage(
     "Design",

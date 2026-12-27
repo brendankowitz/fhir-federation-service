@@ -1,0 +1,212 @@
+{
+  "sets": [
+    {
+      "name": "control",
+      "lastScript": "control/0002_schema_migration",
+      "lastScriptSha256": "fcd6517bc32fa9ab1bfbe89d87fc2b24920e79546e5014e537ab4c0624c511a5",
+      "objects": [
+        {
+          "name": "CK_SchemaMigration_Version",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Version]>=(1))",
+            "table": "[SchemaMigration]"
+          }
+        },
+        {
+          "name": "PK_SchemaMigration",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[SchemaMigration]"
+          }
+        },
+        {
+          "name": "SchemaMigration",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AppliedAtUtc]": "datetime2(7) NOT NULL",
+            "column [Name]": "varchar(128) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [Sequence]": "bigint IDENTITY(1, 1) NOT NULL",
+            "column [Set]": "varchar(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [Sha256]": "binary(32) NOT NULL",
+            "column [Version]": "int NOT NULL",
+            "column order": "[Set], [Version], [Name], [Sha256], [Sequence], [AppliedAtUtc]",
+            "index [PK_SchemaMigration]": "PRIMARY KEY CLUSTERED ([Set] ASC, [Version] ASC)"
+          }
+        }
+      ]
+    },
+    {
+      "name": "unit",
+      "lastScript": "unit/0002_activation",
+      "lastScriptSha256": "64ab2cc9edfdf594a02e835ae12919ffa7d5df02e5ceda9276b3e71f560c7046",
+      "objects": [
+        {
+          "name": "Activation",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [ActivationId]": "uniqueidentifier NOT NULL",
+            "column [DatabaseName]": "nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL",
+            "column [GateState]": "varchar(16) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [KeyId]": "varchar(64) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [PublishedWatermark]": "bigint NOT NULL",
+            "column [Singleton]": "tinyint NOT NULL",
+            "column order": "[Singleton], [ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]",
+            "index [PK_Activation]": "PRIMARY KEY CLUSTERED ([Singleton] ASC)"
+          }
+        },
+        {
+          "name": "CK_Activation_GateState",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([GateState]='Open' OR [GateState]='Closed')",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_KeyId",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (len([KeyId])>=(1) AND len([KeyId])<=(64) AND NOT [KeyId] like '%[^A-Za-z0-9._-]%')",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_PublishedWatermark",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([PublishedWatermark]>=(0))",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_Singleton",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Singleton]=(1))",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "DF_Activation_Singleton",
+          "type": "DEFAULT_CONSTRAINT",
+          "parts": {
+            "definition": "DEFAULT ((1)) FOR [Singleton]",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "PK_Activation",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Activation]"
+          }
+        }
+      ]
+    },
+    {
+      "name": "ledger",
+      "lastScript": "ledger/0002_intent",
+      "lastScriptSha256": "7706977d75f06136f755aa15c72efcec0fd99f2ea51bf9ef44034552cfbc8c70",
+      "objects": [
+        {
+          "name": "CK_Intent_Facts",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (datalength([Facts])>=(1) AND datalength([Facts])<=(1048576))",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "CK_Intent_FactsKeyVersion",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([FactsKeyVersion]>(0))",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "CK_Intent_State",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([State]='Resolved' OR [State]='Completed' OR [State]='Unknown' OR [State]='Dispatched' OR [State]='Claimed')",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "CK_Intent_Target",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([TargetGeneration]>(0) AND [TargetEpoch]>(0) AND len([TargetShardAlias])>=(1))",
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "FK_OperationIdentity_Intent",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([LedgerKey]) REFERENCES [ledger].[Intent] ([LedgerKey]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[OperationIdentity]"
+          }
+        },
+        {
+          "name": "Intent",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AdmissionId]": "uniqueidentifier NOT NULL",
+            "column [FactsKeyVersion]": "int NOT NULL",
+            "column [Facts]": "varbinary(max) NOT NULL",
+            "column [LedgerKey]": "binary(32) NOT NULL",
+            "column [RowVersion]": "timestamp NOT NULL",
+            "column [State]": "varchar(16) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [TargetEpoch]": "bigint NOT NULL",
+            "column [TargetGeneration]": "bigint NOT NULL",
+            "column [TargetShardAlias]": "varchar(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column order": "[LedgerKey], [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]",
+            "index [PK_Intent]": "PRIMARY KEY CLUSTERED ([LedgerKey] ASC)",
+            "index [UQ_Intent_AdmissionId]": "UNIQUE CONSTRAINT NONCLUSTERED ([AdmissionId] ASC)"
+          }
+        },
+        {
+          "name": "OperationIdentity",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [AdmissionId]": "uniqueidentifier NOT NULL",
+            "column [IdentityKey]": "binary(32) NOT NULL",
+            "column [LedgerKey]": "binary(32) NOT NULL",
+            "column order": "[LedgerKey], [AdmissionId], [IdentityKey]",
+            "index [IX_OperationIdentity_IdentityKey]": "NONCLUSTERED ([IdentityKey] ASC) INCLUDE ([AdmissionId])",
+            "index [PK_OperationIdentity]": "PRIMARY KEY CLUSTERED ([LedgerKey] ASC, [IdentityKey] ASC)"
+          }
+        },
+        {
+          "name": "PK_Intent",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Intent]"
+          }
+        },
+        {
+          "name": "PK_OperationIdentity",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[OperationIdentity]"
+          }
+        },
+        {
+          "name": "UQ_Intent_AdmissionId",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[Intent]"
+          }
+        }
+      ]
+    },
+    {
+      "name": "placement",
+      "lastScript": null,
+      "lastScriptSha256": null,
+      "objects": []
+    }
+  ]
+}
