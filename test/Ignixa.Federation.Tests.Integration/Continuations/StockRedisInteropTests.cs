@@ -23,16 +23,16 @@ public sealed class StockRedisInteropTests
 
     [Fact]
     [SuppressMessage("Performance", "CA1849:Call async methods when in an async method", Justification = "Exercise both synchronous and asynchronous adapter paths.")]
-    public async Task PrivateTlsPrimary_ServesAdapterOperations_LosesReadinessAndRecoversOnSameHost()
+    public async Task PrivateTlsPrimary_ServesAdapterOperations_DegradesAndRecoversOnSameHost()
     {
         using var fixture = new PrivateRedis();
         await fixture.StartAsync(disableInfo: true);
         using SearchHost host = fixture.Host(trustRoot: true);
-        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
+        await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         fixture.Stop();
         await fixture.StartAsync();
-        await host.WaitForReadinessAsync();
+        await StockRedisAssertions.StoreHealthyAsync(host);
         SearchResult page = await host.GetAsync(PagedQuery);
         page.StatusCode.ShouldBe(HttpStatusCode.OK);
         string bookmark = page.Link("next").ShouldNotBeNull();
@@ -49,14 +49,14 @@ public sealed class StockRedisInteropTests
         cache.Set("owned", [1], expiry);
 
         fixture.Stop();
-        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
+        await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         (await host.FollowAsync(bookmark)).StatusCode.ShouldBe(HttpStatusCode.ServiceUnavailable);
         await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("owned", token), fixture.ClientCredential);
         await StockRedisAssertions.UnavailableAsync(() => cache.SetAsync("new", [2], expiry, token), fixture.ClientCredential);
 
         await fixture.StartAsync();
-        await host.WaitForReadinessAsync();
+        await StockRedisAssertions.StoreHealthyAsync(host);
         (await host.FollowAsync(bookmark)).StatusCode.ShouldBe(HttpStatusCode.Gone);
         (await cache.GetAsync("owned", token)).ShouldBeNull(); // persistence disabled; never an in-memory fallback
         await cache.SetAsync("new", [3], expiry, token);
@@ -73,7 +73,7 @@ public sealed class StockRedisInteropTests
         using var fixture = new PrivateRedis(correctName);
         await fixture.StartAsync(requiresPassword: requiresPassword);
         using SearchHost host = fixture.Host(trustRoot, correctPassword);
-        await StockRedisAssertions.OnlyRedisFailsReadyAsync(host, fixture.ClientCredential);
+        await StockRedisAssertions.OnlyRedisIsDegradedAsync(host, fixture.ClientCredential);
         await AssertNoBookmarkAsync(host);
         IContinuationCache cache = host.Services.GetRequiredService<IContinuationCache>();
         await StockRedisAssertions.UnavailableAsync(() => cache.GetAsync("owned", TestContext.Current.CancellationToken), fixture.ClientCredential);
@@ -85,7 +85,7 @@ public sealed class StockRedisInteropTests
         using var fixture = new PrivateRedis();
         await fixture.StartAsync();
         using SearchHost host = fixture.Host(trustRoot: true);
-        await host.WaitForReadinessAsync();
+        await StockRedisAssertions.StoreHealthyAsync(host);
         IDatabase database = host.Services.GetRequiredKeyedService<ConnectionMultiplexer>(StockRedisContinuations.Section).GetDatabase(0);
         (IDatabase staged, ScriptPrefixingDatabase script) = ScriptPrefixingDatabase.Over(database);
         var cache = new RedisContinuationCache(StockRedisDatabase.Guard(staged), 10);

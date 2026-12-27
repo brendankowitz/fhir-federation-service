@@ -26,25 +26,25 @@ For the alert rules themselves, see [observability](observability.md#alerts-and-
 ## A2 Continuation store (Redis) lost
 
 **Detection.**
-- `FederationContinuationStoreDown` pages: `federation_health_check_status{check="continuation-redis"} == 0` on a replica for 5 minutes.
-- `/health/ready` is 503 on every replica that uses the store, and the `continuation-redis` check is Unhealthy. The probe runs on demand, so `/health/ready` reports the outage at once. The published gauge lags it by up to one publication period (30 s).
-- Because every replica goes not ready at once, `FederationNoReadyReplicas` can page too. This is today's behaviour, not the intended one: [#132](https://github.com/brendankowitz/fhir-federation-service/issues/132) changes a store outage to Degraded, with the store alert still paging.
+- `FederationContinuationStoreDown` pages: `federation_health_check_status{check="continuation-redis"} < 2` on a replica for 5 minutes.
+- The `continuation-redis` check is **Degraded** on every replica that uses the store, and `/health/ready` stays **200**: the replicas stay in rotation ([#132](https://github.com/brendankowitz/fhir-federation-service/issues/132)). The probe runs on demand, so the check reports the outage at once; the published gauge lags it by up to one publication period (30 s).
+- `FederationNoReadyReplicas` does not fire, and `FederationReplicaDegraded` raises no second ticket for this check. Readiness alone doesn't show the outage: look at the check or the alert.
 
 **Impact.**
 - Following a cached link (`ct=r1.…`) is **503 `transient`**. It is never a 400 or a 500, and never another caller's page.
 - A new search whose `next` link must be cached is 503 `transient`.
 - Another caller presenting someone else's link is still **403 `forbidden`**: the binding is checked from the reference, before the store is asked.
-- Searches whose link fits inline, and their `next` links, keep working **when a replica is called directly**. A load balancer that honours `/health/ready` takes every replica out of rotation, though, so behind it those searches fail too.
+- Reads, and searches whose link fits inline, with their `next` links, keep working, including behind a load balancer that honours `/health/ready`.
 - If the store fails part-way through a redemption (its read, the successor's write, or the predecessor's shortening), that attempt is 503 `transient`. This holds whether the store operation never happened or its response was lost. Retry the same link promptly while it is still valid: in the drill, a retry served the page, with no entry duplicated or skipped across the whole chain, for every step in both forms, with a second caller's chain interleaved. A retry is not guaranteed to work later: if the shortening happened but its reply was lost, the link's entry has at most 60 s left, and no entry ever outlives its original deadline.
-- An **unreachable** store answers 503 `transient`: retry later. A **reachable** store without the entry (expired, shortened and lapsed, or lost with the store's data) answers **410 Gone** (`not-found`): retrying won't help, so restart the search.
+- An **unreachable** store answers 503 `transient`: retry later. A **reachable** store without the entry (expired, one whose shortened TTL has expired, or lost with the store's data) answers **410 Gone** (`not-found`): retrying won't help, so restart the search.
 
 **Operator's steps.**
-1. Restore the store as a standalone, unreplicated Redis server: restart it, restore it from its own persistence, or fix the network path. Do not fail over to a replica: the stock adapter refuses a replicated server, including a promoted replica that keeps its replication history, so readiness and cached paging would stay failed ([Server paging](server-paging.md#configure-stock-redis-paging) excludes failover). Do not restart gateway replicas; they need nothing. Do not flush keys by hand.
-2. If the store came back **with its data** (from its persistence), outstanding links whose entries are still within their lifetimes redeem as before. An entry past its own deadline (15 minutes sliding, 1 hour absolute), or one shortened to 60 s by a redemption whose reply was lost, has lapsed: its link answers **410 Gone** (`not-found`), and the caller restarts the search.
+1. Restore the store as a standalone, unreplicated Redis server: restart it, restore it from its own persistence, or fix the network path. Do not fail over to a replica: the stock adapter refuses a replicated server, including a promoted replica that keeps its replication history, so cached paging would stay failed ([Server paging](server-paging.md#configure-stock-redis-paging) excludes failover). Do not restart gateway replicas; they need nothing, and the check turns Healthy on its own once the store answers. Do not flush keys by hand.
+2. If the store came back **with its data** (from its persistence), outstanding links whose entries are still within their lifetimes redeem as before. An entry past its own deadline (by default 15 minutes sliding and 1 hour absolute, set by `Federation:Tokens`), or one whose shortened TTL has expired (a redemption whose reply was lost shortens the entry to 60 s), has lapsed: its link answers **410 Gone** (`not-found`), and the caller restarts the search.
 3. If it came back **empty**, outstanding cached links answer **410 Gone** (`not-found`). Callers restart their searches. Nothing else is needed.
 
 **Verification.**
-- `/health/ready` is 200 on every replica, and `continuation-redis` publishes 2.
+- `continuation-redis` is Healthy and publishes 2 on every replica, and `FederationContinuationStoreDown` resolves.
 - `federation_continuations_total{store="cache",outcome="unavailable"}` stops increasing.
 - A synthetic search with a long query (so its link is cached) drains to its last page across replicas.
 
@@ -52,17 +52,17 @@ For the alert rules themselves, see [observability](observability.md#alerts-and-
 
 | Step | Time |
 | --- | --- |
-| Store down to `/health/ready` 503 on both replicas | 2–26 ms |
-| Store down to the published `continuation-redis` series reading 0 | 188–781 ms, with the publication period shortened to 1 s. Shipped: up to 5 s at start, then 30 s; the alert then waits `for: 5m`. |
-| Store restored with its data to the first successful page of an outstanding link | 3–9 ms |
-| Store restored empty to the first successful page of a restarted search | 6–15 ms |
-| Mid-redemption failure: a retry of the same link to its page | 9–25 ms |
+| Store down to `continuation-redis` Degraded on both replicas (`/health/ready` stays 200) | 2–30 ms |
+| Store down to the published `continuation-redis` series reading 1 | 195–829 ms, with the publication period shortened to 1 s. Shipped: up to 5 s at start, then 30 s; the alert then waits `for: 5m`. |
+| Store restored with its data to the first successful page of an outstanding link | 6–36 ms |
+| Store restored empty to the first successful page of a restarted search | 8–26 ms |
+| Mid-redemption failure: a retry of the same link to its page | 11–51 ms |
 
 **RPO.** None for gateway state: the store is a cache. If the store loses its data, outstanding cached links are lost, and the caller restarts the search.
 
 ## A3a Caller signing keys: rotation, retirement, discovery outage
 
-The gateway attempts to fetch the authority's discovery document and JWKS at start and every 5 minutes, and a token signed by a key it hasn't fetched triggers an attempt, at most once every 30 seconds. That schedule governs **attempts** only. The key set it holds is trusted for 1 hour from its **last successful** fetch, however discovery fares after that. See [authentication](authentication.md).
+The gateway attempts to fetch the authority's discovery document and JWKS at start and every 5 minutes, and a token signed by a key it hasn't fetched triggers an attempt, at most once every 30 seconds. That schedule governs **attempts** only. The key set it holds is trusted for 1 hour from its **last successful** fetch. Failed attempts after that fetch don't shorten or extend the hour. See [authentication](authentication.md).
 
 **Detection.**
 - Rotation and retirement raise no alert and need none.
@@ -78,7 +78,7 @@ The gateway attempts to fetch the authority's discovery document and JWKS at sta
 
 **Operator's steps.**
 1. **Planned rotation.** Publish the new key at least 5 minutes before signing with it; Entra ID does this itself. Nothing to do on the gateway.
-2. **Retiring a key urgently** (for example, the issuer's key is compromised). Retire it at the issuer, then restart the replicas so they fetch at once instead of within 5 minutes. A restart fetches at start, but the drill did not measure that path.
+2. **Retiring a key urgently** (for example, the issuer's key is compromised). Retire it at the issuer, then restart the replicas so they fetch at once instead of within 5 minutes. A restart fetches at start, but the drill did not measure that path. A restart helps only while discovery is reachable. If it isn't, a restarted replica comes up not ready (it has no keys), and the replicas that kept their loaded keys accept the retired key for up to an hour from their last successful fetch: take the affected replicas out of rotation, or block their traffic, while you restore discovery.
 3. **Discovery unavailable.** Restore the replicas' egress, DNS or TLS path to the authority (`Federation:Host:Authority`). The gateway retries every 30 s; no restart is needed. Do not disable token validation.
 
 **Verification.**
