@@ -16,8 +16,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <para>
 /// The only public way to make one is <see cref="Seal"/>, which encrypts through the protector; there is no public
 /// constructor over bare bytes, so a caller cannot wrap plaintext and call it sealed. Reading a stored record goes
-/// through an internal decoder that accepts only the stored document form (see <see cref="EvidenceFormat"/>), whose
-/// integrity is the record's content hash. Instances are immutable and own a private copy of the ciphertext.
+/// through an internal decoder that accepts only the canonical stored text (see <see cref="EvidenceFormat"/>); the
+/// record's content hash proves the bytes are the ones hashed, not that they are canonical, so the decoder checks that
+/// itself. Instances are immutable and own a private copy of the ciphertext.
 /// </para>
 /// <para>
 /// The plaintext is at most <see cref="MaxPlaintextBytes"/>, checked before sealing. The ciphertext is at most
@@ -79,9 +80,10 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <summary>Gets a read-only view of the stored ciphertext.</summary>
     /// <remarks>
     /// A span, not a <see cref="ReadOnlyMemory{T}"/>: a memory over the private array would hand that array back
-    /// through <c>MemoryMarshal.TryGetArray</c>.     The span is a read-only view, not isolation: an unsafe-by-convention API
-        /// such as <c>MemoryMarshal.GetReference</c>, callable without an <c>unsafe</c> context, can still reach and mutate
-        /// the bytes, which would change the payload's hash and equality. A caller that needs an isolated copy takes one with <c>ToArray()</c>.
+    /// through <c>MemoryMarshal.TryGetArray</c>. The span is a read-only view, not isolation: an unsafe-by-convention
+    /// API such as <c>MemoryMarshal.GetReference</c>, callable without an <c>unsafe</c> context, can still reach and
+    /// mutate the bytes, which would change the payload's hash and equality. A caller that needs an isolated copy takes
+    /// one with <c>ToArray()</c>.
     /// </remarks>
     [DebuggerBrowsable(DebuggerBrowsableState.Never)]
     public ReadOnlySpan<byte> Ciphertext => ciphertext;
@@ -282,12 +284,14 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// </summary>
     /// <remarks>
     /// <para>
-    /// This is the only path that builds a payload from bytes. It enforces the member set, the member order and the
-    /// value forms: exactly the two members in canonical order with unescaped names, a positive integer key version,
-    /// and unescaped canonical base64 whose encoded length is checked before it is decoded. It does not enforce the
-    /// byte-level canonical form of the object (whitespace between tokens, or comments when the caller's reader skips
-    /// them): the caller guarantees that by verifying the record's content hash over the raw stored bytes before
-    /// decoding. It does not authenticate either; <see cref="Open"/> authenticates the ciphertext.
+    /// This is the only path that builds a payload from bytes. It enforces the canonical text of the value: exactly the
+    /// two members in canonical order with unescaped names, a positive integer key version, unescaped canonical base64
+    /// whose encoded length is checked before it is decoded, and nothing between tokens but the required punctuation.
+    /// Whitespace, or a comment the caller's reader skips, moves a token from its canonical position and is refused. The
+    /// record's content hash cannot give this guarantee: it proves the stored bytes are the bytes that were hashed, not
+    /// that they are canonical. The record reader owns the same obligation for the rest of the record: it compares the
+    /// raw stored bytes with their canonical re-encoding before accepting them. This method does not authenticate;
+    /// <see cref="Open"/> authenticates the ciphertext.
     /// </para>
     /// <para>
     /// Every failure, including malformed JSON the reader itself rejects, is an <see cref="InvalidDataException"/> with
@@ -301,20 +305,32 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     {
         try
         {
+            // Each token must start exactly where the canonical text puts it, so the only bytes between tokens are the
+            // required punctuation: whitespace, or a comment the caller's reader skips, moves a token and is refused.
             Expect(reader.TokenType == JsonTokenType.StartObject);
-            ExpectProperty(ref reader, "keyVersion"u8);
-            Expect(reader.Read() && reader.TokenType == JsonTokenType.Number);
-            Expect(reader.TryGetInt32(out int keyVersion) && keyVersion > 0);
+            long next = reader.TokenStartIndex + 1;
 
-            ExpectProperty(ref reader, "ciphertext"u8);
+            ExpectProperty(ref reader, "keyVersion"u8, next);
+            next += QuotedNameAndColon("keyVersion"u8);
+
+            // JSON's number grammar has no sign or leading zero, and TryGetInt32 refuses a fraction or exponent, so a
+            // positive key version read here has exactly one text: its digits.
+            Expect(reader.Read() && reader.TokenType == JsonTokenType.Number && reader.TokenStartIndex == next);
+            Expect(reader.TryGetInt32(out int keyVersion) && keyVersion > 0);
+            next += ValueLength(ref reader) + 1;
+
+            ExpectProperty(ref reader, "ciphertext"u8, next);
+            next += QuotedNameAndColon("ciphertext"u8);
+
             // An escaped value is refused too: its raw text holds '\', which is not in the base64 alphabet.
-            Expect(reader.Read() && reader.TokenType == JsonTokenType.String);
-            long encodedLength = reader.HasValueSequence ? reader.ValueSequence.Length : reader.ValueSpan.Length;
+            Expect(reader.Read() && reader.TokenType == JsonTokenType.String && reader.TokenStartIndex == next);
+            long encodedLength = ValueLength(ref reader);
             Expect(encodedLength is > 0 and <= MaxEncodedCiphertextLength);
             byte[] ciphertext = DecodeCanonical(
                 reader.HasValueSequence ? reader.ValueSequence.ToArray() : reader.ValueSpan);
+            next += encodedLength + 2;
 
-            Expect(reader.Read() && reader.TokenType == JsonTokenType.EndObject);
+            Expect(reader.Read() && reader.TokenType == JsonTokenType.EndObject && reader.TokenStartIndex == next);
             return new ProtectedPayload(keyVersion, ciphertext);
         }
         catch (JsonException)
@@ -366,11 +382,19 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
         return buffer.AsSpan(0, written).ToArray();
     }
 
-    private static void ExpectProperty(ref Utf8JsonReader reader, ReadOnlySpan<byte> name) =>
+    // The property name token starts at its opening quote; the value starts after the closing quote and the colon.
+    private static void ExpectProperty(ref Utf8JsonReader reader, ReadOnlySpan<byte> name, long start) =>
         Expect(reader.Read()
             && reader.TokenType == JsonTokenType.PropertyName
+            && reader.TokenStartIndex == start
             && !reader.ValueIsEscaped
             && reader.ValueTextEquals(name));
+
+    private static int QuotedNameAndColon(ReadOnlySpan<byte> name) => name.Length + 3;
+
+    // The raw length of the current token's value: for a string, without its quotes.
+    private static long ValueLength(ref Utf8JsonReader reader) =>
+        reader.HasValueSequence ? reader.ValueSequence.Length : reader.ValueSpan.Length;
 
     private static void Expect(bool condition)
     {

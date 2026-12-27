@@ -179,6 +179,64 @@ public sealed class ProtectedPayloadTests
         Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
 
     [Theory]
+    [InlineData("""{ "keyVersion":1,"ciphertext":"AAAA"}""")]
+    [InlineData("""{"keyVersion" :1,"ciphertext":"AAAA"}""")]
+    [InlineData("""{"keyVersion": 1,"ciphertext":"AAAA"}""")]
+    [InlineData("""{"keyVersion":1 ,"ciphertext":"AAAA"}""")]
+    [InlineData("""{"keyVersion":1, "ciphertext":"AAAA"}""")]
+    [InlineData("""{"keyVersion":1,"ciphertext" :"AAAA"}""")]
+    [InlineData("""{"keyVersion":1,"ciphertext": "AAAA"}""")]
+    [InlineData("""{"keyVersion":1,"ciphertext":"AAAA" }""")]
+    [InlineData("{\"keyVersion\":1,\n\"ciphertext\":\"AAAA\"}")]
+    public void ReadFrom_RefusesWhitespaceBetweenTokens(string json) =>
+        Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
+
+    // A comment the caller's reader skips is invisible to the token stream, but it moves the next token.
+    [Theory]
+    [InlineData("""{/**/"keyVersion":1,"ciphertext":"AAAA"}""")]
+    [InlineData("""{"keyVersion":1,/**/"ciphertext":"AAAA"}""")]
+    [InlineData("""{"keyVersion":1,"ciphertext":"AAAA"/**/}""")]
+    public void ReadFrom_RefusesACommentTheReaderSkips(string json)
+    {
+        Should.Throw<InvalidDataException>(() =>
+        {
+            var reader = new Utf8JsonReader(
+                Encoding.UTF8.GetBytes(json), new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip });
+            reader.Read();
+            return ProtectedPayload.ReadFrom(ref reader);
+        });
+
+        Should.Throw<InvalidDataException>(() =>
+        {
+            var reader = new Utf8JsonReader(
+                Encoding.UTF8.GetBytes(json), new JsonReaderOptions { CommentHandling = JsonCommentHandling.Allow });
+            reader.Read();
+            return ProtectedPayload.ReadFrom(ref reader);
+        });
+    }
+
+    // Positions are relative to the value's own start, wherever the record puts it, and hold across buffer segments.
+    [Fact]
+    public void ReadFrom_ReadsTheCanonicalValueInsideARecordAtAnySegmentBoundary()
+    {
+        ProtectedPayload payload = Fixed(12, [0xFB, 0xFF, 0x01, 0x02]);
+        byte[] record = [.. """{"formatVersion":1,"protectedPayload":"""u8, .. Write(payload), .. "}"u8];
+
+        for (int at = 1; at < record.Length; at++)
+        {
+            var reader = new Utf8JsonReader(Split(record, at));
+            for (int token = 0; token < 5; token++)
+            {
+                reader.Read();
+            }
+
+            reader.TokenType.ShouldBe(JsonTokenType.StartObject);
+            ProtectedPayload.ReadFrom(ref reader).ShouldBe(payload);
+            reader.TokenType.ShouldBe(JsonTokenType.EndObject);
+        }
+    }
+
+    [Theory]
     [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA")]
     [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA\"")]
     [InlineData("{\"keyVersion\":1,\"ciph")]

@@ -174,7 +174,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   claim-facts envelope record, sequence 1 on its own ledger chain, is the one evidence record with a body:
   `EvidenceDraft.Payload`, ciphertext and key version, required on and allowed only on that record, which must be at
   sequence 1. The only public construction is `ProtectedPayload.Seal`, through `IReplayFactProtector`; reading a
-  stored record goes through an internal decoder of the canonical `protectedPayload` member, whose every failure is one
+  stored record goes through an internal decoder of the canonical `protectedPayload` member, which checks the canonical
+  text itself, down to the bytes between tokens (the content hash proves the bytes are the ones hashed, not that they
+  are canonical), and whose every failure is one
   fixed `InvalidDataException`. Plaintext is at most 1,048,576 bytes, checked before sealing; the protector may add at
   most 256 bytes of seal overhead, checked on write, and ciphertext is at most their sum, checked on read before
   decoding. `Ciphertext` is a read-only span, never a memory over the payload's own array; it is a view, not
