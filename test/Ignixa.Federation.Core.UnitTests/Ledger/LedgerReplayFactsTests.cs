@@ -226,4 +226,31 @@ public sealed class LedgerReplayFactsTests
         Should.Throw<ArgumentOutOfRangeException>(() => new ReplayFactsEnvelope(0, [1]));
         Should.Throw<ArgumentException>(() => new ReplayFactsEnvelope(1, []));
     }
+
+    // #118 (parent): opening zeroes the plaintext buffer once the facts are decoded, as ClaimFacts does. (Sealing zeroes
+    // its encoding too; a protector sees that buffer only as a span, so a test cannot hold it.)
+    [Fact]
+    public void Open_ZeroesThePlaintextItWasGiven()
+    {
+        var fixture = new LedgerFixture();
+        LedgerReplayFacts facts = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash);
+        var protector = new RetainingProtector();
+        ReplayFactsEnvelope envelope = facts.Seal(protector, fixture.LedgerKey, fixture.Target);
+
+        LedgerReplayFacts.Open(protector, fixture.LedgerKey, fixture.Target, envelope);
+
+        protector.LastPlaintext.ShouldNotBeNull().ShouldAllBe(b => b == 0);
+    }
+
+    // Seals by copying, and keeps the plaintext array it returns from Open.
+    private sealed class RetainingProtector : IReplayFactProtector
+    {
+        public byte[]? LastPlaintext { get; private set; }
+
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => plaintext.ToArray();
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => LastPlaintext = sealedFacts.ToArray();
+    }
 }
