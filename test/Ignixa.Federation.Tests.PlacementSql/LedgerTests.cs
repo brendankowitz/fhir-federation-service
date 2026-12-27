@@ -35,18 +35,15 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task FreshDatabase_AppliesTheUnitAndLedgerSets_AndVerifies()
+    public async Task FreshDatabase_AppliesTheDefaultCatalog_CreatesTheUnitAndLedgerTables_AndVerifies()
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
 
         IReadOnlyList<string> applied = await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
 
-        applied.ShouldBe(
-        [
-            "control/0001_control_schema", "control/0002_schema_migration",
-            "unit/0001_unit_schema", "unit/0002_activation", "unit/0003_attempt_tables",
-            "ledger/0001_ledger_schema", "ledger/0002_intent",
-        ]);
+        // Derived from the catalog, so a new set or script does not break this test; the unit and ledger scripts are
+        // pinned by name in MigrationCatalogLoadTests.
+        applied.ShouldBe(MigrationCatalog.Default.Sets.SelectMany(set => set.Scripts).Select(script => script.Id));
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
         (await db.ExistsAsync("[unit].[Activation]")).ShouldBeTrue();
         (await db.ExistsAsync("[ledger].[Intent]")).ShouldBeTrue();
@@ -500,6 +497,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
+            GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [{Runtime}];
             GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
@@ -567,6 +565,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
 
         await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, "CREATE TABLE [ledger].[Extra] ([Id] int NOT NULL);"));
+        await Should.ThrowAsync<SqlException>(
+            () => TestDatabase.ExecuteAsync(connection, "CREATE TABLE [placement].[Extra] ([Id] int NOT NULL);"));
     }
 
     [Fact]

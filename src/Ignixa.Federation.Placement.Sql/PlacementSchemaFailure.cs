@@ -21,7 +21,11 @@ public enum PlacementSchemaFailure
     /// <summary>A character column in a registered schema has a collation that is not <c>_BIN2</c> or <c>_BIN2_UTF8</c>.</summary>
     NonBinaryCollation,
 
-    /// <summary>The identity cannot read the metadata of a registered schema, so the collation rule cannot be checked.</summary>
+    /// <summary>
+    /// A registered schema with applied scripts is missing, or the identity lacks <c>VIEW DEFINITION</c> on it, so the
+    /// collation rule and the schema shape cannot be checked. Without the grant the two cases look the same; the
+    /// message names the schema.
+    /// </summary>
     MetadataNotVisible,
 
     /// <summary>
@@ -56,4 +60,14 @@ public enum PlacementSchemaFailure
     /// changed.
     /// </summary>
     SystemDatabase,
+
+    /// <summary>
+    /// The fully applied schemas differ from the clean-install manifest this binary embeds in a compared property: an
+    /// object in a registered schema was added or dropped, or a compared property of one changed, outside the runner.
+    /// The compared properties are objects by name and type; columns; keys and indexes, with their behavioural options;
+    /// check, default and foreign key constraints; and module definitions. Some properties are not compared; see
+    /// docs/vnext/placement-sql.md, "What verification proves". Only verification checks this; the message names the
+    /// first differences, expected against found.
+    /// </summary>
+    SchemaShapeMismatch,
 }
