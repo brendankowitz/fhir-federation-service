@@ -44,6 +44,7 @@ public sealed class IdentityRedactionTests
         [typeof(ReplacePlacement)] = new ReplacePlacement(Identity, Key),
         [typeof(DeletePlacement)] = new DeletePlacement(Identity),
         [typeof(IdentityRecord)] = Row,
+        [typeof(ReservedCreate)] = new ReservedCreate(Row, SentinelRow(Owner)),
         [typeof(Assignment)] = new Assignment(Key, Identity.ShardAlias, 1, 1),
         [typeof(RoutingSnapshot)] = new RoutingSnapshot(
             new string('0', 64), 1, 1, new ActivationVersion(Guid.NewGuid(), 0), new DeletePlacement(Identity),
@@ -111,6 +112,12 @@ public sealed class IdentityRedactionTests
                 Marker.For(ShardAlias.Parse("other"), Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
             Should.Throw<ArgumentException>(() => new LineageWitness(
                 Identity, new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
+            Should.Throw<ArgumentException>(() => new ReservedCreate(Row, SentinelRow(ReservationOwner.Parse(new string('f', 64))))),
+            Should.Throw<ArgumentException>(() => new ReservedCreate(Row, Row)),
+            Should.Throw<ArgumentException>(() => new IdentityRecord(
+                Sentinel.For(Identity), PlacementKey.CreateResource(Scope, Patient, Sentinel.Value), 1, IdentityState.Reserved, Owner)),
+            Should.Throw<ArgumentException>(() => new ReservedCreate(
+                Row, new IdentityRecord(Sentinel.For(Identity), PlacementKey.CreatePartition(Scope), 1, IdentityState.Reserved, Owner))),
         ];
 
         foreach (Exception failure in failures)
@@ -159,6 +166,9 @@ public sealed class IdentityRedactionTests
             }
         }
     }
+
+    private static IdentityRecord SentinelRow(ReservationOwner owner) =>
+        new(Sentinel.For(Identity), Key, 1, IdentityState.Reserved, owner);
 
     private static bool IsCompilerGenerated(Type type) =>
         type.Name.Contains('<', StringComparison.Ordinal) || type.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute));
