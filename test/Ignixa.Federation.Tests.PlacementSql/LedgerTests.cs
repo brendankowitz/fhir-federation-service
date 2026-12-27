@@ -188,12 +188,12 @@ public sealed class LedgerTests(SqlServerContainer sql)
         SqlPlacementUnits units = await UnitsAsync(db);
         PlacementLockSet locks = ClaimLocks(intent);
         PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await units.RunAsync(locks, async (unit, token) =>
         {
             (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
-            await unit.CommitAsync([ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)], token);
+            await unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), token);
             outcome = unit.Outcome;
             return 0;
         }, Ct);
@@ -201,8 +201,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(1);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1);
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(1);
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[ChainHead] WHERE [Stream] = 1 AND [Sequence] = 1;")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(2, "ClaimFacts, then Claimed");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[ChainHead] WHERE [Stream] = 1 AND [Sequence] = 1;")).ShouldBe(2, "two chains, each at genesis");
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[PendingMembership];")).ShouldBe(locks.Keys.Count);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
     }
@@ -220,7 +220,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         LedgerIntent intent = fixture.Intent();
         SqlPlacementUnits units = await UnitsAsync(db);
         bool claimed = false;
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await Should.ThrowAsync<ArgumentException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
         {
@@ -252,7 +252,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         LedgerIntent retry = IntentWithNewAdmission(fixture, [AnotherIdentity]);
         bool? second = null;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.NotFinished;
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await units.RunAsync(ClaimLocks(retry), async (unit, token) =>
         {
@@ -317,7 +317,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         SqlPlacementUnits units = await UnitsAsync(db);
         Exception? claimFailure = null;
         (int Rows, int OfTheAdmission, int OfTheIdentity) seenByTheClaim = (-1, -1, -1);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         // Created by the test's own setup, after the migration, as LockTests does: no migration script may create a
         // trigger. The database is the test's own, so the trigger goes with it.
@@ -372,7 +372,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         };
         SqlPlacementUnits units = await UnitsAsync(db);
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(PlacementLockSet.Create(all.Where(key => key != dropped)), Ct))
         {
@@ -397,8 +397,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         LedgerIntent intent = new LedgerFixture().Intent();
         SqlPlacementUnits units = await UnitsAsync(db);
-        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, new FailingRecordKeys(), Sealing(db.ConnectionString));
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, new FailingRecordKeys(), Sealing(db.ConnectionString), StoreFor(db.ConnectionString));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
         {
@@ -429,7 +429,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         LedgerIntent intent = new LedgerFixture().Intent();
         SqlPlacementUnits units = await UnitsAsync(db);
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
         while (allotment.Remaining > 0)
         {
             allotment.Protector.Seal(allotment.KeyVersion, [1], [2]);
@@ -484,7 +484,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             ClaimLocks(intent).Keys.Select(key => PlacementLockKey.Parse(PlacementLockKey.FormatVersion, key.Class, key.Keyed, OtherLineage)));
 
         SqlMutationLedger ledger = Ledger(db.ConnectionString);
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(foreignLocks, Ct))
         {
@@ -696,6 +696,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame),
             .. intent.Facts.Identities.Select(identity => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Ledger, frame)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.ClaimFacts, frame)),
         ]);
     }
 
@@ -707,7 +708,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
             new SqlParameter("@activation", UnitActivation),
             new SqlParameter("@keyId", keyId));
-        return new SqlPlacementUnits(connectionString ?? db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), new DurableEvidenceStore());
+        return new SqlPlacementUnits(connectionString ?? db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString));
     }
 
     // Claims as production does: one unit under the claim's locks, committed with the Claimed draft when the claim wins
@@ -715,11 +716,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static async Task<bool> ClaimSealedAsync(SqlPlacementUnits units, SqlMutationLedger ledger, LedgerIntent intent)
     {
         // The request's encryptions are taken before its unit runs, with nothing held.
-        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(1, Ct);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
         return await units.RunAsync(ClaimLocks(intent), async (unit, token) =>
         {
             bool won = await ledger.TryClaimAsync(intent, unit, allotment, token);
-            await unit.CommitAsync(won ? [ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)] : [], token);
+            await unit.CommitAsync(won ? ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow) : [], token);
             return won;
         }, Ct);
     }
@@ -774,7 +775,14 @@ public sealed class LedgerTests(SqlServerContainer sql)
     private static bool Contains(byte[] value, byte[] needle) => value.AsSpan().IndexOf(needle) >= 0;
 
     private static SqlMutationLedger Ledger(string connectionString, IReplayFactProtector? protector = null) =>
-        new SqlMutationLedger(connectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(connectionString, protector));
+        new SqlMutationLedger(connectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(connectionString, protector), StoreFor(connectionString));
+
+    // One evidence store per test database, shared by its units (which write the claim's evidence) and its ledger (whose
+    // read opens the claim facts from it).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DurableEvidenceStore> Stores = new(StringComparer.Ordinal);
+
+    private static DurableEvidenceStore StoreFor(string connectionString) =>
+        Stores.GetOrAdd(new SqlConnectionStringBuilder(connectionString).InitialCatalog, _ => new DurableEvidenceStore());
 
     // Counted sealing over the database's own encryption counter (rows provisioned by MigratedAsync).
     private static ReplayFactSealing Sealing(string connectionString, IReplayFactProtector? protector = null) =>
