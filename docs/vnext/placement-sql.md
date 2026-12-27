@@ -113,17 +113,18 @@ The runtime identity's data grants are exactly what its code uses; each slice th
 | Object | Runtime grant | Used by |
 |---|---|---|
 | `[control].[SchemaMigration]` | `SELECT` | `VerifyAsync` |
-| `[unit].[Activation]` | `SELECT` | The unit of work's activation check (A3.2 adds `UPDATE` for the gate and the published watermark). |
+| `[unit].[Activation]` | None | No A3.1 runtime code reads it. A3.2's activation fence F, its first runtime reader, adds `SELECT`; `UPDATE` for the gate and the published watermark comes later. |
 | `[ledger].[Intent]` | `SELECT`, `INSERT` | The ledger's claim (insert `Claimed` if L has no row) and read by L. A3.2 onward adds `UPDATE` for transitions; nothing ever deletes. |
 | `[ledger].[OperationIdentity]` | `SELECT`, `INSERT` | The frozen barrier, written with the claim and read with the record. Never updated or deleted. |
 
 ```sql
-GRANT SELECT ON OBJECT::[unit].[Activation] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [runtime];
 ```
 
 The ledger never stores replay facts unencrypted: `[ledger].[Intent].[Facts]` holds them sealed by an `IReplayFactProtector` (authenticated encryption bound to L, the pinned target in `[TargetShardAlias]`, `[TargetGeneration]` and `[TargetEpoch]`, and the key version, which `[FactsKeyVersion]` records). There is no production protector yet, so the ledger store refuses to start; replay key custody awaits a ruling.
+
+The ledger trusts outcomes, not session settings. A claim is decided by the row its `INSERT … OUTPUT` returns, never by a row count, so `NOCOUNT` cannot mislead it. After writing the identities it confirms, with one aggregate row in the same transaction, that exactly the expected identity keys exist under L; otherwise it fails and nothing commits, so a nonzero `SET ROWCOUNT` cannot leave a truncated barrier. A read is refused unless its stored identities are exactly those the sealed facts recompute, so a truncated read is unavailable, never a smaller set.
 
 A runtime identity without `SELECT` on the history fails either way:
 

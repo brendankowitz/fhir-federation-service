@@ -47,6 +47,16 @@ internal sealed class SqlMutationLedger : IMutationLedger
         WHERE NOT EXISTS (SELECT 1 FROM [ledger].[Intent] WITH (UPDLOCK, HOLDLOCK) WHERE [LedgerKey] = @ledgerKey);
         """;
 
+    // What the claim actually wrote under L, as one aggregate row whatever the session's ROWCOUNT: the row count, the rows
+    // of this admission, and SHA-256 over the keys' uppercase hex in key order.
+    private const string VerifyIdentities =
+        """
+        SELECT COUNT_BIG(*),
+               COALESCE(SUM(CASE WHEN [AdmissionId] = @admissionId THEN 1 ELSE 0 END), 0),
+               HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONVERT(varchar(64), [IdentityKey], 2)), '') WITHIN GROUP (ORDER BY [IdentityKey]))
+        FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;
+        """;
+
     private const string ReadIntent =
         """
         SELECT [State], [AdmissionId], [TargetShardAlias], [TargetGeneration], [TargetEpoch], [FactsKeyVersion], [Facts], [RowVersion]
@@ -155,7 +165,33 @@ internal sealed class SqlMutationLedger : IMutationLedger
             await identities.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        // The outcome, not the session's settings, decides: a nonzero SET ROWCOUNT silently truncates an INSERT, so the
+        // claim confirms that exactly the expected identity rows exist under L before it reports success. Otherwise it
+        // throws, and the caller's transaction must not commit (the standalone claim's is rolled back on disposal).
+        if (!await WroteExactlyAsync(connection, transaction, ledgerKey, binding.AdmissionId, intent.IdentityKeys, cancellationToken).ConfigureAwait(false))
+        {
+            throw new PlacementUnavailableException();
+        }
+
         return true;
+    }
+
+    private static async Task<bool> WroteExactlyAsync(
+        SqlConnection connection, SqlTransaction transaction, byte[] ledgerKey, Guid admissionId, IReadOnlyList<string> identityKeys, CancellationToken cancellationToken)
+    {
+        await using var verify = new SqlCommand(VerifyIdentities, connection, transaction);
+        verify.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = ledgerKey });
+        verify.Parameters.Add(new SqlParameter("@admissionId", SqlDbType.UniqueIdentifier) { Value = admissionId });
+        await using SqlDataReader row = await verify.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false) || row[2] is not byte[] digest)
+        {
+            return false;
+        }
+
+        // The keys are in ordinal order of their lowercase hex, which is their byte order, as ORDER BY [IdentityKey] sorts.
+        byte[] expected = SHA256.HashData(Encoding.ASCII.GetBytes(string.Concat(identityKeys).ToUpperInvariant()));
+        return row.GetInt64(0) == identityKeys.Count && Convert.ToInt64(row[1], CultureInfo.InvariantCulture) == identityKeys.Count
+            && CryptographicOperations.FixedTimeEquals(digest, expected);
     }
 
     /// <inheritdoc/>
@@ -166,13 +202,35 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new ArgumentException("Must be 64 lowercase hex characters.", nameof(ledgerKey));
         }
 
-        StoredIntent? stored;
-        var identities = new List<(string Key, Guid AdmissionId)>();
         try
         {
             await using var connection = new SqlConnection(_connectionString);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            await using var read = new SqlCommand(ReadIntent, connection);
+            return await ReadAsync(ledgerKey, connection, transaction: null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    /// <summary>
+    /// Reads L on a caller's connection (and transaction, if any). A short read is never trusted: the stored identities
+    /// must be exactly the ones the sealed facts recompute, so a result truncated by the session's settings is refused as
+    /// unavailable rather than returned as a smaller set.
+    /// </summary>
+    internal async Task<LedgerRecord?> ReadAsync(string ledgerKey, SqlConnection connection, SqlTransaction? transaction, CancellationToken cancellationToken)
+    {
+        if (!IsSha256Hex(ledgerKey))
+        {
+            throw new ArgumentException("Must be 64 lowercase hex characters.", nameof(ledgerKey));
+        }
+
+        StoredIntent? stored;
+        var identities = new List<(string Key, Guid AdmissionId)>();
+        try
+        {
+            await using var read = new SqlCommand(ReadIntent, connection, transaction);
             read.Parameters.Add(new SqlParameter("@ledgerKey", SqlDbType.Binary, 32) { Value = Convert.FromHexString(ledgerKey) });
             await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             stored = await reader.ReadAsync(cancellationToken).ConfigureAwait(false)

@@ -186,14 +186,54 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
 
         string before = await RowsAsync(db);
-        QualifiedIdentity another = new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Patient"), ResourceId.Parse("another-identity"));
         await using (var second = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
         {
-            (await ledger.TryClaimAsync(IntentWithNewAdmission(fixture, [another]), connection, second, Ct)).ShouldBeFalse();
+            (await ledger.TryClaimAsync(IntentWithNewAdmission(fixture, [AnotherIdentity]), connection, second, Ct)).ShouldBeFalse();
             await second.CommitAsync(Ct);
         }
 
         (await RowsAsync(db)).ShouldBe(before);
+    }
+
+    /// <summary>
+    /// SET ROWCOUNT 1 on the claim's session silently truncates the two-row identity insert. The claim checks what it
+    /// actually wrote, fails, and nothing commits: a fresh connection finds neither the intent nor any identity.
+    /// </summary>
+    [Fact]
+    public async Task ARowcountOnTheClaimSession_FailsTheClaim_AndNothingCommits()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        LedgerIntent twoIdentities = IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]);
+        await using (var connection = new SqlConnection(db.ConnectionString))
+        {
+            await connection.OpenAsync(Ct);
+            await TestDatabase.ExecuteAsync(connection, "SET ROWCOUNT 1;");
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct);
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(twoIdentities, connection, transaction, Ct));
+        }
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+    }
+
+    // A read truncated by the session's ROWCOUNT is refused, never returned as a smaller identity set: the stored identities
+    // must be exactly the ones the sealed facts recompute.
+    [Fact]
+    public async Task ARowcountOnTheReadSession_IsRefused_AsUnavailable()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        (await ledger.TryClaimAsync(IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]), Ct)).ShouldBeTrue();
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(2);
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await TestDatabase.ExecuteAsync(connection, "SET ROWCOUNT 1;");
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.ReadAsync(fixture.LedgerKey, connection, transaction: null, Ct));
     }
 
     // The store rebuilds L and the identity keys with its own federation and key protector before writing anything.
@@ -262,7 +302,6 @@ public sealed class LedgerTests(SqlServerContainer sql)
             GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{Runtime}];
             GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{Runtime}];
-            GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
             """);
@@ -275,10 +314,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
         await using var connection = new SqlConnection(runtime);
         await connection.OpenAsync(Ct);
-        await TestDatabase.ExecuteAsync(connection, "SELECT COUNT(*) FROM [unit].[Activation];");
 
+        // A3.1 has no runtime reader of the activation row; A3.2's fence F is the first and adds SELECT on it.
         foreach (string statement in new[]
         {
+            "SELECT COUNT(*) FROM [unit].[Activation];",
             "UPDATE [ledger].[Intent] SET [State] = 'Unknown';",
             "DELETE FROM [ledger].[Intent];",
             "DELETE FROM [ledger].[OperationIdentity];",
@@ -320,6 +360,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     private static SqlMutationLedger Ledger(string connectionString, IReplayFactProtector? protector = null) =>
         new SqlMutationLedger(connectionString, LedgerFixture.Federation, LedgerFixture.Keys, protector ?? Facts);
+
+    private static QualifiedIdentity AnotherIdentity { get; } =
+        new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Patient"), ResourceId.Parse("another-identity"));
 
     private static LedgerIntent IntentWithNewAdmission(LedgerFixture fixture, QualifiedIdentity[]? identities = null)
     {
