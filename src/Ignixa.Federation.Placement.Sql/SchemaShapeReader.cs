@@ -12,11 +12,12 @@ namespace Ignixa.Federation.Placement.Sql;
 /// <remarks>
 /// <para>
 /// Compared: every object SQL Server lists in the schema (tables, views, modules, constraints, triggers, sequences,
-/// synonyms), user-defined types and table types; each column's type, collation, identity, computed definition and
-/// nullability, and the column order; each index on a table or view with its kind, uniqueness, keys and their
-/// direction, included columns in their declared order, filter, disabled state, and the options that change behaviour
-/// (<c>IGNORE_DUP_KEY</c>, <c>ALLOW_ROW_LOCKS</c>, <c>ALLOW_PAGE_LOCKS</c>); each check, default and foreign key
-/// constraint's definition, enabled and trusted state; each module's text; and whether a trigger is disabled.
+/// synonyms), user-defined types and table types; each column's type, collation, identity, computed definition,
+/// <c>SPARSE</c>, <c>ROWGUIDCOL</c>, <c>FILESTREAM</c> and masked flags and nullability, and the column order; each
+/// index on a table or view with its kind, uniqueness, keys and their direction, included columns in their declared
+/// order, filter, disabled state, and the options that change behaviour (<c>IGNORE_DUP_KEY</c>,
+/// <c>ALLOW_ROW_LOCKS</c>, <c>ALLOW_PAGE_LOCKS</c>); each check, default and foreign key constraint's definition,
+/// enabled and trusted state; each module's text; and whether a trigger is disabled.
 /// </para>
 /// <para>
 /// Not compared: permissions and ownership; statistics; storage (fill factor, padding, compression, partitioning,
@@ -25,11 +26,14 @@ namespace Ignixa.Federation.Placement.Sql;
 /// (the server names them, differently in every install); <c>NOT FOR REPLICATION</c> on identities, constraints and
 /// triggers; module options (schema binding, <c>EXECUTE AS</c>, ANSI settings) except as they appear in the module's
 /// text; extended properties; XML schema collections; full-text, XML and spatial index details; column encryption and
-/// masking functions; temporal and ledger-table settings; change tracking; database- and DDL-level triggers; row-level
+/// the definition of a column's masking function (whether it is masked is compared); temporal and ledger-table
+/// settings; change tracking; database- and DDL-level triggers; row-level
 /// security predicates (a security policy in a registered schema is compared only as an object, and one in another
 /// schema is not seen, even when it binds a table here); and anything else outside the registered schemas. An identity
 /// sees only what it may: verification first requires <c>VIEW DEFINITION</c> on every schema with applied scripts,
-/// which is every registered set, because each set's first script creates its schema.
+/// which is every registered set, because each set's first script creates its schema. A registered schema that is
+/// missing fails that check too, as <see cref="PlacementSchemaFailure.MetadataNotVisible"/>: without the grant the
+/// two cases look the same.
 /// </para>
 /// <para>
 /// Fail closed: a value the reader cannot resolve (a column whose type, a constraint whose column, a foreign key whose
@@ -382,7 +386,9 @@ internal static class SchemaShapeReader
     /// <summary>
     /// Lists what is wrong with a schema as a whole: it is missing, its name is spelled differently from the set's
     /// (a case-insensitive catalog resolves <c>[Placement]</c> for <c>placement</c>), or the catalog lists more objects
-    /// or columns than the read produced, so some row could not be resolved into the shape.
+    /// or columns than the read produced, so some row could not be resolved into the shape. Verification reports a
+    /// missing registered schema as <see cref="PlacementSchemaFailure.MetadataNotVisible"/> before it reads the shape,
+    /// so the missing line is a backstop there.
     /// </summary>
     /// <param name="set">The set name the schema was requested by.</param>
     /// <param name="schemaName">

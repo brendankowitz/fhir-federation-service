@@ -300,7 +300,10 @@ public static class PlacementSchema
             {
                 throw new PlacementSchemaException(
                     PlacementSchemaFailure.MetadataNotVisible,
-                    $"This identity cannot read the definitions in schema [{schema}], so the exact-comparison rule cannot be checked. Grant VIEW DEFINITION ON SCHEMA::[{schema}].");
+                    $"Schema [{schema}] has applied scripts but is missing, or this identity cannot read its " +
+                    "definitions, so the exact-comparison rule and the schema shape cannot be checked; without " +
+                    "VIEW DEFINITION the two look the same. If the schema exists, grant VIEW DEFINITION ON " +
+                    $"SCHEMA::[{schema}]; if it was dropped outside the runner, repair the database.");
             }
         }
 
