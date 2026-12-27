@@ -544,6 +544,55 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
     }
 
+    // #118 (test 10): both of a claim's encryptions, the claim facts and the replay facts, go through the counted protector:
+    // one body run spends exactly EncryptionsPerClaim counts of its allotment.
+    [Fact]
+    public async Task AClaim_SpendsExactlyTwoCountedEncryptions()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        long before = allotment.Remaining;
+
+        await units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, token)).ShouldBeTrue();
+            await unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), token);
+            return 0;
+        }, Ct);
+
+        (before - allotment.Remaining).ShouldBe(SqlMutationLedger.EncryptionsPerClaim);
+    }
+
+    // #118 (test 10): an allotment one count short of a claim seals the claim facts, then cannot seal the replay facts: the
+    // claim fails with 503 before any SQL, and the unit is doomed with nothing written.
+    [Fact]
+    public async Task AnAllotmentOneCountShortOfAClaim_Fails503_WithNothingWritten()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        while (allotment.Remaining > 1)
+        {
+            allotment.Protector.Seal(allotment.KeyVersion, [1], [2]);
+        }
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+        {
+            await ledger.TryClaimAsync(intent, unit, allotment, token);
+            return 0;
+        }, Ct));
+
+        allotment.Remaining.ShouldBe(0, "the claim facts took the last count");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
+        StoreFor(db.ConnectionString).Count(DurableEvidenceStore.Boundary.Record).ShouldBe(0);
+    }
+
     // #118: an update or a delete writes its ClaimFacts record before its Claimed record, in one attempt, and a read opens
     // the claim facts and checks them against the admission.
     [Theory]

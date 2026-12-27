@@ -183,14 +183,55 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
 
         TdsRequest cutRequest = cutter.CutRequest.ShouldNotBeNull();
         cutRequest.Carries(Reservation).ShouldBeTrue("the request whose reply was cut is the reservation");
-        long afterCut = await ReservedAsync(db, 1);
+
+        // A locking read, so a row-versioned read under READ_COMMITTED_SNAPSHOT can never return an older count.
+        long afterCut = await LockedReservedAsync(db, 1);
 
         using (EncryptionAllotment allotment = await sealing.TakeAsync(1, Ct))
         {
             allotment.Remaining.ShouldBe(1 + PlacementUnitRunner.MaxRestarts);
         }
 
-        return new CutRound(counter.Calls, afterCut, await ReservedAsync(db, 1));
+        return new CutRound(counter.Calls, afterCut, await LockedReservedAsync(db, 1));
+    }
+
+    private static Task<long> LockedReservedAsync(TestDatabase db, int keyVersion) =>
+        db.ScalarAsync<long>(
+            "SELECT [Reserved] FROM [ledger].[EncryptionCounter] WITH (READCOMMITTEDLOCK) WHERE [KeyVersion] = @v;", new SqlParameter("@v", keyVersion));
+
+    /// <summary>
+    /// The reservation's reply is delivered up to its OUTPUT row, then the connection is cut: the client reads the row but
+    /// never the rest. The batch completed, so the block is counted; a grant is reported only once the batch is drained,
+    /// so the taker gets 503, nothing enters memory, and the next take reserves a fresh block (#129 follow-up b).
+    /// </summary>
+    [Fact]
+    public async Task AReservationWhoseOutputRowArrivesButNotTheRest_Is503_AndTheNextTakerReservesAgain()
+    {
+        await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
+        await RepeatCutsAsync(db, TdsCommitCutter.CutMode.AfterTheFirstRowOfTheNextReply, (round, before, cut) =>
+        {
+            cut.AfterCut.ShouldBe(before + 16, $"round {round}: the warm-up block and the block whose OUTPUT row alone arrived are both counted");
+            cut.Calls.ShouldBe(2, $"round {round}: the OUTPUT row alone granted nothing, so the next take reserved again");
+            cut.AfterNextTake.ShouldBe(before + 24, $"round {round}: the cut block was never handed out; a fresh one was reserved");
+        });
+    }
+
+    /// <summary>
+    /// A reservation never enlists in the caller's transaction: reserved inside a TransactionScope that is disposed without
+    /// completing, it is still counted, as a fresh connection outside the scope shows (#129 follow-up c).
+    /// </summary>
+    [Fact]
+    public async Task AReservationInsideAnAmbientTransactionThatRollsBack_StaysCounted()
+    {
+        await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
+        var counter = new SqlEncryptionCounter(db.ConnectionString);
+
+        using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            (await counter.ReserveAsync(1, 8, Ct)).ShouldBe(EncryptionReservation.Granted(8));
+        }
+
+        (await LockedReservedAsync(db, 1)).ShouldBe(8, "the reservation committed on its own; the rolled-back scope could not undo it");
     }
 
     // What one cut round observed: the counter's calls, and Reserved after the cut and after the next take.
