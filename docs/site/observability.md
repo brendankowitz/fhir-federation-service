@@ -57,6 +57,8 @@ Every label value comes from a closed set: a configured shard alias, a route nam
 | `federation.health.status` (gauge) | none | Is this replica ready? Its overall readiness, as `/health/ready` answers it: `2` healthy, `1` degraded (still ready), `0` unhealthy. Healthy when no readiness check is registered. |
 | `federation.health.check.status` (gauge) | `check` | Why not? `2` healthy, `1` degraded, `0` unhealthy, for each `ready`-tagged check. |
 | `federation.request.deadline_callback_faults` (observable counter) | none | Deadline callbacks that threw. Not a count of slow searches or 504s. |
+| `federation.ledger.encryption.reserved` (gauge) | `key_version` | Replay-fact encryptions reserved per key version, as this replica last saw them. Rotate the version at 2^27; new encryptions are refused at 2^28. Reported only by a host that writes the ledger. |
+| `federation.ledger.encryption.refusals` (counter) | `key_version`, `reason` (`limit`, `missing`, `unavailable`) | Refused encryption-counter refills: the version reached 2^28, its counter row was never provisioned, or the counter failed or its outcome is unknown. |
 
 **The readiness gauges lag `/health/ready`.** Only when export is configured, a background publisher runs the `ready`-tagged checks 5 seconds after start and then every 30 seconds, so the gauges are at most one period plus a check's own duration behind the probe. Each run adds that check's own work once per period per replica: four Redis operations for `continuation-redis`, and nothing for the capability, signing and probe checks, which read state already in memory. Without export there is no publisher and no extra work. Degraded keeps a replica ready; the write path will report it when writes are unavailable while reads still work.
 
@@ -91,6 +93,8 @@ The `shard {stage}` activity the shard client starts (tags `federation.shard.ali
 | `FederationReplicaSaturated` | ticket | A replica refuses more than 0.1 requests a second at capacity (16 in flight or 10,000 principals) for 5 minutes. | Add replicas, or look for slow requests holding slots. |
 | `FederationErrorRatio` | page | More than 5% of searches and reads answer 5xx over 10 minutes, with at least 100 requests. Requests the client ended (`client_closed`) or was too slow to take (`transmission_deadline`) are left out of both sides; a request deadline (504) counts. | The synthetic load test measured 2.6% (16 shards) and 3.1% (50 shards) under injected per-shard failures, so 5% clears that floor. Split by `status` and `issue`, then by `federation.search.shard_failures`. |
 | `FederationSearchLatencyP95` | ticket | Successful search p95 is above 300 ms for 15 minutes, with at least 100 searches. | About three times the measured 50-shard p95 (89.5 ms). Check `federation.shard.call.duration` for a slow shard. |
+| `FederationLedgerEncryptionRotationDue` | ticket | A replay key version's reserved count reached 2^27 on any replica. | Provision the next key version's counter row, then make that version current; the old version keeps opening its facts. |
+| `FederationLedgerEncryptionRefused` | page | A refill was refused at the 2^28 limit or for a missing counter row in 10 minutes. | Every ledger write sealed under that version fails with 503. Provision the missing row, or provision and make current a new key version. |
 | `FederationDeadlineCallbackFaults` | ticket | Any deadline callback fault in an hour. | Cancellation handling threw; collect logs and report it. |
 
 ### Caller-limit refusals

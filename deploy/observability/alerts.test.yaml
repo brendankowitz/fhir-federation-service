@@ -479,3 +479,40 @@ tests:
       - eval_time: 9m
         alertname: FederationShardBreakerOpen
         exp_alerts: []
+
+  # Ledger encryption counter: a key version whose reserved count reached 2^27 (134217728) on any replica tickets for
+  # rotation; one just below does not. A refill refused at the 2^28 limit or for a missing counter row pages; an
+  # unavailable counter (a failed or uncertain reservation) is not this alert.
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="3"}'
+        values: '134217728+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2",key_version="3"}'
+        values: '134216704+0x20'
+      - series: 'federation_ledger_encryption_reserved{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="2"}'
+        values: '134217727+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FederationLedgerEncryptionRotationDue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              key_version: "3"
+            exp_annotations:
+              summary: "Replay key version 3 has reserved at least 2^27 encryptions; make a new key version current."
+  - interval: 1m
+    input_series:
+      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="4",reason="missing"}'
+        values: '0 0 1 1 1 1 1'
+      - series: 'federation_ledger_encryption_refusals_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",key_version="1",reason="unavailable"}'
+        values: '0 1 2 3 4 5 6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: FederationLedgerEncryptionRefused
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              key_version: "4"
+              reason: missing
+            exp_annotations:
+              summary: "Replay key version 4 refuses encryptions (missing); ledger writes under it fail."

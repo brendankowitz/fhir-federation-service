@@ -145,6 +145,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   uses, and refuses an empty attempt, an undefined stream, a key of another length, a sequence below 1 or a malformed
   hash with `ArgumentException`. `EvidenceReceipt.Chain` and `Sequence` are now public. A receipt grants no authority:
   it is a claimed reference until the evidence store reads and verifies the bytes it names.
+- **Core ledger: counted replay-fact sealing (vNext A3.3b; public).** `ReplayFactSealing` reserves blocks of encryption
+  counts from an `IEncryptionCounter` (`EncryptionReservation` reports granted, limit reached or missing) and hands each
+  request an `EncryptionAllotment` whose protector seals only within it; `Opener` opens and never seals. Replay facts are
+  capped at 2^28 encryptions per key version. New metrics `federation.ledger.encryption.reserved` and
+  `federation.ledger.encryption.refusals`, with the alert rules `FederationLedgerEncryptionRotationDue` and
+  `FederationLedgerEncryptionRefused`.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 

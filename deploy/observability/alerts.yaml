@@ -180,3 +180,25 @@ groups:
           severity: ticket
         annotations:
           summary: "A request deadline callback threw; inspect cancellation handling."
+
+      # The replay-fact encryption counter (vNext A3.3b; docs/vnext/write-placement.md): every encryption is reserved
+      # before it happens, and a key version refuses new encryptions at 2^28. At 2^27 (134217728) the version must be
+      # rotated: provision a new version's counter row, then make that version current. The gauge is each replica's
+      # last-seen reserved count for a version, so the highest replica decides.
+      - alert: FederationLedgerEncryptionRotationDue
+        expr: |
+          max by (key_version) (federation_ledger_encryption_reserved) >= 134217728
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replay key version {{ $labels.key_version }} has reserved at least 2^27 encryptions; make a new key version current."
+
+      # A refill refused because the key version reached 2^28 (limit) or has no provisioned counter row (missing): every
+      # ledger write sealed under that version fails with 503 until a new, provisioned version is current.
+      - alert: FederationLedgerEncryptionRefused
+        expr: |
+          sum by (key_version, reason) (increase(federation_ledger_encryption_refusals_total{reason=~"limit|missing"}[10m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Replay key version {{ $labels.key_version }} refuses encryptions ({{ $labels.reason }}); ledger writes under it fail."

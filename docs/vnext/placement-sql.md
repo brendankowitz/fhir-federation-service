@@ -1,6 +1,6 @@
 # Placement SQL schema
 
-**Status:** P1a, A3.1 and A3.2 merged; A3.3a in review. The migration runner and its checks are implemented. The `unit` set holds the activation row and, from A3.3a, the commit bookkeeping tables `Attempt`, `Receipt`, `ChainHead`, `PendingMembership` and `Seal`; the `ledger` set holds the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` is empty. The unit of work that takes F on the activation row and K application locks is A3.2 (see [write placement](write-placement.md#a32-implementation-unit-of-work-locks-and-runner)). No host calls the runner or the ledger yet, and the ledger must not be used before the table-structure verification of #97 lands, because `VerifyAsync` does not yet compare table structure.
+**Status:** P1a, A3.1, A3.2 and A3.3a merged; A3.3b in progress. The migration runner and its checks are implemented. The `unit` set holds the activation row and, from A3.3a, the commit bookkeeping tables `Attempt`, `Receipt`, `ChainHead`, `PendingMembership` and `Seal`; the `ledger` set holds the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` is empty. The unit of work that takes F on the activation row and K application locks is A3.2 (see [write placement](write-placement.md#a32-implementation-unit-of-work-locks-and-runner)). No host calls the runner or the ledger yet, and the ledger must not be used before the table-structure verification of #97 lands, because `VerifyAsync` does not yet compare table structure.
 
 The placement store keeps its state in one Azure SQL database. Its schema is forward-only: scripts embedded in the binary are applied in a fixed order, each exactly once, and every mismatch the checks can see between the database and the binary is refused rather than repaired. There are no down scripts, no repair command and no automatic fix. The checks cover the applied history, the exact-comparison rule and READ_COMMITTED_SNAPSHOT, not the structure of the tables; see [What verification proves](#what-verification-proves).
 
@@ -120,6 +120,7 @@ The runtime identity's data grants are exactly what its code uses; each slice th
 | `[unit].[Receipt]` | `SELECT`, `INSERT` | A3.3a: one row per evidence record of an attempt. |
 | `[unit].[ChainHead]` | `SELECT`, `INSERT`, `UPDATE ([Sequence], [ContentHash], [AttemptId])` | A3.3a: genesis is inserted; later records advance the head by compare-and-set on those three columns only. |
 | `[unit].[PendingMembership]` | `SELECT`, `INSERT` | A3.3a: one row per key of the attempt's frozen lock set; read to find a key's latest, possibly unsettled, attempt. |
+| `[ledger].[EncryptionCounter]` | `SELECT`, `UPDATE ([Reserved])` | A3.3b: the replay-fact encryption counter, one row per key version; a block is reserved by one `UPDATE … OUTPUT`. No `INSERT` or `DELETE`: the operator provisions each row. |
 | `[unit].[Seal]` | `SELECT`, `INSERT` | A3.3a: the settled marker, with the manifest hash it seals under a composite foreign key to `[unit].[Attempt]`; a missing row on a key's latest attempt means unsettled. Only settlement checks the seal hash. |
 
 ```sql
@@ -132,7 +133,17 @@ GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [runtime];
 GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[unit].[Seal] TO [runtime];
+GRANT SELECT ON OBJECT::[ledger].[EncryptionCounter] TO [runtime];
+GRANT UPDATE ([Reserved]) ON OBJECT::[ledger].[EncryptionCounter] TO [runtime];
 ```
+
+**A3.3b operator step: provision each replay key version's counter.** Before a replay key version becomes current, an operator (the migrator identity, not the runtime) inserts its counter row at zero:
+
+```sql
+INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (@keyVersion, 0);
+```
+
+Without the row, sealing under that version is refused (503) and `FederationLedgerEncryptionRefused` pages with `reason="missing"`. Never lower `Reserved` or reuse a key version: after a database restore, retire every version in use and provision a new one (see [write placement](write-placement.md#watermarks-and-lossy-restore), #128). `EncryptionCounterTests.TheRuntimeIdentity_CanOnlyReadTheCounter_AndUpdateItsCount` holds the runtime to these two grants.
 
 **A3.3a runtime needs.** The commit bookkeeping tables are insert-only for the runtime; the only `UPDATE` is the chain head's compare-and-set, and nothing is ever deleted (settling inserts a `Seal` row rather than removing membership). `AttemptTablesTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml` holds the runtime to these grants, every other `UPDATE` and every `DELETE` refused.
 
