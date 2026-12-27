@@ -154,8 +154,14 @@ public sealed class ActivationFenceProof
 /// supplied; production writes stay off.
 /// </summary>
 /// <remarks>
-/// Only egress holds the mutation client and write credential. Register inflight[key, permit] BEFORE checking
-/// the installed fence state (a closed shard, or a permit epoch that is not the installed one), then write once.
+/// Only egress holds the mutation client and write credential. Under the send-registry lock, register
+/// inflight[key, permit] BEFORE checking the installed fence state (a closed shard, or a permit epoch that is not the
+/// installed one), so an installation either precedes the check or waits for the registration; then write once.
+/// The installed epoch is in memory and never decreases: change it only under the same lock, install a fence's epoch,
+/// closed, only when it is higher than the installed one, open a shard only for a reopen or fence-record read at the
+/// installed epoch, and ignore stale or repeated messages. A starting or joining process stays closed until it has
+/// read each shard's fence record latest committed after its join. An acknowledgement reports the epoch actually
+/// installed, so a stale fence message is never acknowledged as if it had taken effect.
 /// Deregister only after writing and receiving a response or after connection teardown. Mid-write teardown is
 /// possibly sent: retain the barrier and record Unknown when due. Installation prevents new sends, not execution of
 /// accepted work.
@@ -184,7 +190,8 @@ public interface IDispatchFence
     /// permit is then in the snapshot or already removed on verified termination. That egress sends only while joined
     /// is a local guard on the send path, not part of this argument. Suspended, partitioned or unreachable members do
     /// not count until they acknowledge or their termination is verified on the platform. Lease or heartbeat expiry is
-    /// never termination. Joiners install the current epochs before their egress opens and cannot hold an older permit.
+/// never termination. Joiners stay closed until they have installed the current epochs, so they cannot hold an
+/// older permit.
     /// Zero local requests after teardown or termination does not prove backend drain.
     /// Require authoritative backend quiescence or equivalent proof. Elapsed time is sufficient only with
     /// certified enforceable upper bounds on credential acceptance and all accepted execution including queues:

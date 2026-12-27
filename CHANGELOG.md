@@ -117,6 +117,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   [write-placement](docs/vnext/write-placement.md#commit), [Dispatch](docs/vnext/write-placement.md#dispatch) and
   [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
+- **Monotonic installed egress epoch (vNext, docs and XML only, dispatch still disabled).** Each egress process's
+  in-memory installed epoch per shard never decreases: it changes only under the send-registry lock, a fence message
+  installs its epoch only when higher, a reopen or fence-record read opens a shard only at the installed epoch, and
+  stale or repeated fence, reopen and join-initialization messages are ignored. A starting, joining or restarted
+  process stays closed until it reads each shard's fence record after its join. An `EgressAcknowledgement` reports
+  the epoch actually installed, so a stale fence message never counts as acknowledged. See
+  [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
+
 - **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
   when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.
   `PlacementUnitRunner` restarts on it from `BeginAsync` (nothing held) or from the live body (after disposal), under

@@ -4,23 +4,27 @@ using Ignixa.Federation.Core.Evidence;
 namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
-/// One egress member's acknowledgement that it installed a fence's epoch on one shard, with each dispatch it had
-/// registered there below that epoch classified as not sent or possibly sent.
+/// One egress member's acknowledgement of a fence on one shard: the epoch it actually installed there, with each
+/// dispatch it had registered there below that epoch classified as not sent or possibly sent.
 /// </summary>
 /// <remarks>
 /// A reference to a durable record, not evidence of drain: constructing one proves nothing until
 /// <see cref="IDispatchFence.VerifyAsync"/> reverifies the record behind <see cref="ContentHash"/>. The member writes it
 /// from its send registry under the registry lock, after waiting for every registered dispatch below the installed
-/// epoch, so the lists together name every such dispatch. That completeness, and treating a socket error, timeout or
-/// cancellation as possibly sent rather than not sent, are the member's obligations; this value checks only that the
-/// lists are disjoint and free of duplicates.
+/// epoch, so the lists together name every such dispatch. The installed epoch is read there and never decreases, so
+/// an acknowledgement of a stale fence message names a newer epoch and never counts for the stale fence. That
+/// completeness, reporting the epoch actually installed, and treating a socket error, timeout or cancellation as
+/// possibly sent rather than not sent, are the member's obligations; this value checks only that the lists are
+/// disjoint and free of duplicates.
 /// </remarks>
 public sealed record EgressAcknowledgement
 {
     /// <summary>Creates an acknowledgement value, for example one read back from the durable record.</summary>
     /// <param name="fenceId">The fence procedure acknowledged.</param>
     /// <param name="incarnation">The acknowledging member.</param>
-    /// <param name="installed">The epoch the member installed, on the shard it acknowledges.</param>
+    /// <param name="installed">
+    /// The epoch the member actually installed on the shard it acknowledges, read under its send-registry lock.
+    /// </param>
     /// <param name="notSent">Dispatch IDs registered below the epoch that never reached transport handoff.</param>
     /// <param name="possiblySent">Dispatch IDs registered below the epoch that may have reached the backend.</param>
     /// <param name="contentHash">The durable record's content hash.</param>
