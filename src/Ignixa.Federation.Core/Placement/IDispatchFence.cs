@@ -219,10 +219,19 @@ public interface IDispatchFence
     /// evidence of drain.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A fence is irreversible for every dispatch it covers, so its proof is not bound to one locked read and may outlive
     /// a reread or come from an earlier unit. Before <see cref="DispatchState.Resolve"/>, the resolving unit freshly locks
     /// and reads the <c>Unknown</c> row and calls this in that same unit; <see cref="DispatchState.Resolve"/> then
     /// refuses a proof that does not cover that row.
+    /// </para>
+    /// <para>
+    /// Before it accepts a proof, <c>VerifyAsync</c> requires the fence's initiating control attempt to be settled and
+    /// its seal verified: pending membership under each fenced shard's dispatch-epoch control key, read latest
+    /// committed, is settled as authorization settles it. A resolution records that sealed initiation attempt as one of
+    /// its evidence dependencies. A proof whose initiation is not sealed is refused, never accepted on the persisted
+    /// procedure alone.
+    /// </para>
     /// </remarks>
     /// <exception cref="PlacementUnavailableException">Any required evidence cannot be authenticated.</exception>
     Task VerifyAsync(DispatchFenceProof proof, CancellationToken cancellationToken = default);

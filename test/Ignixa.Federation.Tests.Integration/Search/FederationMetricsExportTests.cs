@@ -150,15 +150,18 @@ public sealed class FederationMetricsExportTests
     [Fact]
     public async Task TheFirstReadiness_IsExportedAtOnce_NotAtTheNextPeriodicExport()
     {
+        // Readiness is kept process-wide, so only a check named for this test proves this host's report was exported.
+        string check = "this-host-" + Guid.NewGuid().ToString("N");
         await using Collector collector = await Collector.StartAsync();
         using SearchHost host = SearchHost.Start(setup =>
         {
             setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
             setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
             setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+            setup.ConfigureServices = services => services.AddHealthChecks().AddCheck(check, () => HealthCheckResult.Healthy(), tags: ["ready"]);
         });
 
-        await collector.WaitForAsync(e => e.Metrics.ContainsKey(FederationMetrics.HealthStatusName));
+        await collector.WaitForAsync(e => CheckReading(e, check) == 2);
     }
 
     // Every change of readiness reaches the collector at once, not only the first report: a host whose first report is
@@ -168,6 +171,7 @@ public sealed class FederationMetricsExportTests
     {
         await using Collector collector = await Collector.StartAsync();
         int reports = 0;
+        string check = "first-report-unhealthy-" + Guid.NewGuid().ToString("N");
         using SearchHost host = SearchHost.Start(setup =>
         {
             setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
@@ -177,7 +181,7 @@ public sealed class FederationMetricsExportTests
             setup.ConfigureServices = services =>
             {
                 services.AddHealthChecks().AddCheck(
-                    "first-report-unhealthy",
+                    check,
                     () => Interlocked.Increment(ref reports) == 1 ? HealthCheckResult.Unhealthy() : HealthCheckResult.Healthy(),
                     tags: ["ready"]);
                 services.Configure<HealthCheckPublisherOptions>(options =>
@@ -188,17 +192,25 @@ public sealed class FederationMetricsExportTests
             };
         });
 
-        await collector.WaitForAsync(e => Readiness(e) == 0);
-        await collector.WaitForAsync(e => Readiness(e) == 2);
+        // This host's own check, in both payloads: a stale reading another host left in the process can't satisfy it.
+        await collector.WaitForAsync(e => CheckReading(e, check) == 0 && Readiness(e) == 0);
+        await collector.WaitForAsync(e => CheckReading(e, check) == 2 && Readiness(e) == 2);
     }
 
     private static long? Readiness(Export export) =>
         export.Points.FirstOrDefault(p => p.Metric == FederationMetrics.HealthStatusName)?.Value;
 
+    private static long? CheckReading(Export export, string check) =>
+        export.Points.FirstOrDefault(p => p.Metric == FederationMetrics.HealthCheckStatusName && p.Tags.GetValueOrDefault("check") == check)?.Value;
+
     // The same for a host with no readiness checks, whose healthy readiness is published once at start.
     [Fact]
     public async Task TheFirstReadiness_OfAHostWithNoReadinessChecks_IsExportedAtOnce()
     {
+        // An unhealthy reading left in the process first, so only this host's own healthy report can satisfy the wait.
+        FederationMetrics.PublishHealth(new HealthReport(
+            new Dictionary<string, HealthReportEntry> { ["earlier-host"] = new(HealthStatus.Unhealthy, null, TimeSpan.Zero, null, null) },
+            TimeSpan.Zero));
         await using Collector collector = await Collector.StartAsync();
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -209,7 +221,7 @@ public sealed class FederationMetricsExportTests
         await using WebApplication host = builder.Build();
         await host.StartAsync(TestContext.Current.CancellationToken);
 
-        await collector.WaitForAsync(e => e.Metrics.ContainsKey(FederationMetrics.HealthStatusName));
+        await collector.WaitForAsync(e => Readiness(e) == 2);
         await host.StopAsync(TestContext.Current.CancellationToken);
     }
 

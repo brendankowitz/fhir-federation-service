@@ -13,7 +13,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// are control stages, not mutation locks: they are never part of K, never persisted in a manifest's affected keys and
 /// never held while awaiting egress acknowledgement, drain, shard I/O or any other process. The only I/O under them is
 /// the unit's own bounded SQL and Blob evidence work (freeze, append, commit and seal steps 1–4), which aborts the
-/// transaction on timeout, as under K.
+/// transaction on timeout, as under K. The one exception is a dispatch authorization unit's single bounded,
+/// authorization-only read of the shard's current lineage from the external lineage register
+/// (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or <see cref="IBackendLineageAuthority.FindRecoveryAsync"/>
+/// while a recovery is open), taken inside the unit after its stages; if that read times out, the unit's transaction
+/// aborts and the unit rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable,
+/// because a recovery can advance between that read and the commit.
 /// </para>
 /// <para>
 /// The factories fix the modes. Dispatch authorization takes shared M and shared E on the target shard. A membership

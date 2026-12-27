@@ -78,6 +78,40 @@ public sealed class UnitChangesTests
         Should.Throw<ArgumentException>(() => UnitChanges.Bind(changes, drafts, activation));
     }
 
+    // The sealed claim facts reach the appended record: Bind used to rebuild the draft without them.
+    [Fact]
+    public void Bind_CarriesTheRegisteredPayload()
+    {
+        ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
+        UnitChange change = Change(KeyA, 1, EvidenceTransitions.ClaimFacts, payload);
+
+        EvidenceDraft bound = UnitChanges.Bind(
+            [change], [Draft(KeyA, 1, EvidenceTransitions.ClaimFacts, payload: TestPayloads.Sealed(1, 1, 2, 3))], Activation).ShouldHaveSingleItem();
+
+        bound.Payload.ShouldBe(payload);
+    }
+
+    // A ledger ClaimFacts draft without a payload cannot be built (EvidenceDraft refuses it), so the absent side is the change.
+    public static TheoryData<string> PayloadMismatches =>
+        ["another ciphertext", "another key version", "no payload on the change"];
+
+    [Theory]
+    [MemberData(nameof(PayloadMismatches))]
+    public void Bind_RefusesAPayloadThatDiffersFromTheChanges(string mismatch)
+    {
+        ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
+        ProtectedPayload drafted = mismatch switch
+        {
+            "another ciphertext" => TestPayloads.Sealed(1, 1, 2, 4),
+            "another key version" => TestPayloads.Sealed(2, 1, 2, 3),
+            _ => payload,
+        };
+        EvidenceDraft draft = Draft(KeyA, 1, EvidenceTransitions.ClaimFacts, payload: drafted);
+        UnitChange change = Change(KeyA, 1, EvidenceTransitions.ClaimFacts, mismatch == "no payload on the change" ? null : payload);
+
+        Should.Throw<ArgumentException>(() => UnitChanges.Bind([change], [draft], Activation));
+    }
+
     [Fact]
     public void PlanHeads_StartsANewChainAtGenesis_AndAdvancesAnExistingOneFromItsHead()
     {
@@ -111,14 +145,20 @@ public sealed class UnitChangesTests
         Should.Throw<ArgumentException>(() => UnitChanges.PlanHeads([Draft(KeyA, sequence, EvidenceTransitions.Claimed)], heads));
     }
 
-    private static UnitChange Change(string key, long sequence, string transition) =>
-        new(EvidenceStream.Ledger, key, sequence, transition, Target, ClaimFacts, HeadLock(key));
+    private static UnitChange Change(string key, long sequence, string transition, ProtectedPayload? payload = null) =>
+        new(EvidenceStream.Ledger, key, sequence, transition, Target, ClaimFacts, HeadLock(key), payload);
 
     // A well-formed evidence head lock; the pure rules never read it.
     private static PlacementLockKey HeadLock(string key) =>
         PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.EvidenceHead, key, "federation-key-1");
 
     private static EvidenceDraft Draft(
-        string key, long sequence, string transition, IReadOnlyDictionary<string, string>? facts = null, EvidenceStream stream = EvidenceStream.Ledger, Target? target = null) =>
-        new(stream, key, transition, target ?? Target, Activation, sequence, Utc, facts ?? new Dictionary<string, string>());
+        string key,
+        long sequence,
+        string transition,
+        IReadOnlyDictionary<string, string>? facts = null,
+        EvidenceStream stream = EvidenceStream.Ledger,
+        Target? target = null,
+        ProtectedPayload? payload = null) =>
+        new(stream, key, transition, target ?? Target, Activation, sequence, Utc, facts ?? new Dictionary<string, string>(), payload);
 }

@@ -19,6 +19,13 @@ namespace Ignixa.Federation.Core.Ledger;
 /// sealed unreadable, which recovery must treat as unavailable, never as absent.
 /// </para>
 /// <para>
+/// When the protector seals a <see cref="Evidence.ProtectedPayload"/>, its output must be at most
+/// <see cref="Evidence.ProtectedPayload.MaxSealOverheadBytes"/> longer than the plaintext;
+/// <see cref="Evidence.ProtectedPayload.Seal"/> refuses a longer result.
+/// That payload's associated data is built by the claim-facts envelope's codec, the same way
+/// <see cref="LedgerReplayFacts"/> builds its own.
+/// </para>
+/// <para>
 /// There is no production implementation yet: key custody needs a ruling. Until one exists no host can construct a
 /// ledger store, which refuses to start without a protector. Implementations are thread-safe.
 /// </para>
