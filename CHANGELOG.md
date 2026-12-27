@@ -178,6 +178,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   need attributable new-version evidence; the classifier never returns DefinitelyNotApplied and attributes a delete
   success only under a certified `Delete` capability; monotonic resolution (`DispatchState.Resolve` with a
   `MonotonicDispatchProof`) needs a Certified capability on the authorized, current lineage.
+- **Core placement: externally deleted identities are quarantined and suspend shard mutation (vNext; contract only).**
+  `IdentityState.Quarantined` keeps a committed identity's barrier and owner after an unexpected external delete and
+  is left only by the audited operator procedure (`QuarantineCleared` evidence, to Committed or Retired).
+  `ShardRouter` refuses replace, delete and create-at-destination with `PlacementRejectReason.Quarantined` (`503`,
+  payload-free, no `Retry-After`); the catalog's conflicts are unchanged. `MutationSuspension` names the shard-scoped
+  suspension (`ExternalDelete`, `LineageMismatch`, `LineageUnavailable`). Managed DELETE needs a certified `Delete`
+  capability, which neither declared profile has. No census, operator procedure or suspension store exists yet.
 
 ### Upgrade notes
 

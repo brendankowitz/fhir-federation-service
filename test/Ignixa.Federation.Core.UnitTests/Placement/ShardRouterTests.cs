@@ -183,6 +183,7 @@ public sealed class ShardRouterTests
     [Theory]
     [InlineData(IdentityState.Reserved, PlacementRejectReason.Occupied)]
     [InlineData(IdentityState.Retired, PlacementRejectReason.Retired)]
+    [InlineData(IdentityState.Quarantined, PlacementRejectReason.Quarantined)]
     public void ReplaceOrDelete_OfAnIdentityThatIsNotCommitted_IsRejected(IdentityState state, PlacementRejectReason reason)
     {
         IdentityRecord row = new(PatientOnEast, PatientKey, 1, state, Owner);
@@ -267,6 +268,8 @@ public sealed class ShardRouterTests
         { IdentityState.Reserved, [Assigned(PatientKey, East), Assigned(PatientKey, West)], PlacementRejectReason.AmbiguousAssignment },
         { IdentityState.Reserved, [Assigned(PatientKey, East, epoch: 2)], PlacementRejectReason.EpochMismatch },
         { IdentityState.Retired, [Assigned(PatientKey, West)], PlacementRejectReason.AssignmentShardDrift },
+        { IdentityState.Quarantined, [Assigned(PatientKey, West)], PlacementRejectReason.AssignmentShardDrift },
+        { IdentityState.Quarantined, [], PlacementRejectReason.MissingAssignment },
     };
 
     [Theory]
@@ -329,6 +332,7 @@ public sealed class ShardRouterTests
     [InlineData(IdentityState.Reserved, PlacementRejectReason.Occupied)]
     [InlineData(IdentityState.Committed, PlacementRejectReason.Occupied)]
     [InlineData(IdentityState.Retired, PlacementRejectReason.Retired)]
+    [InlineData(IdentityState.Quarantined, PlacementRejectReason.Quarantined)]
     public void Create_RequestedOnAnOccupiedShardWithoutAnAssignment_IsRejected(IdentityState state, PlacementRejectReason reason)
     {
         // The held row's own key is assigned to its shard, so the row is trusted and the conflict is the request's.
@@ -474,12 +478,21 @@ public sealed class ShardRouterTests
     [InlineData(IdentityState.Reserved, PlacementRejectReason.Occupied)]
     [InlineData(IdentityState.Committed, PlacementRejectReason.Occupied)]
     [InlineData(IdentityState.Retired, PlacementRejectReason.Retired)]
+    [InlineData(IdentityState.Quarantined, PlacementRejectReason.Quarantined)]
     public void Create_OntoAnOccupiedDestination_IsRejected(IdentityState state, PlacementRejectReason reason)
     {
         var input = new CreatePlacement(Organization, O1, EastPartition, RequestedShard: null);
         RoutingSnapshot snapshot = Snapshot(input, [Assigned(EastPartition, East)], [new IdentityRecord(OrganizationOnEast, EastPartition, 1, state, Owner)]);
 
         Resolve(input, snapshot).ShouldBe(new Reject(reason));
+    }
+
+    [Fact]
+    public void Quarantined_IsAStableRouterReason_NeverACatalogConflict()
+    {
+        // Mapped to 503 by the host, so it must never be confused with Occupied (409) or Retired (410).
+        ((int)PlacementRejectReason.Quarantined).ShouldBe(16);
+        Should.Throw<ArgumentOutOfRangeException>(() => new PlacementConflictException(PlacementRejectReason.Quarantined));
     }
 
     public static TheoryData<Assignment[], PlacementRejectReason> UntrustedOwnerDestinationRows => new()

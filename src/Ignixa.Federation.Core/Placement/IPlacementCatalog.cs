@@ -343,9 +343,13 @@ public interface IPlacementCatalog
     /// <summary>Moves an identity row one step along its lifecycle.</summary>
     /// <param name="expected">The full row the caller read; compared field by field under lock.</param>
     /// <param name="nextState">
-    /// <see cref="IdentityState.Committed"/> from <see cref="IdentityState.Reserved"/> on create proof, or
-    /// <see cref="IdentityState.Retired"/> from <see cref="IdentityState.Committed"/> on delete proof. A sentinel has no
-    /// legal successor.
+    /// A legal successor of the expected state. The legal successors are exactly: <see cref="IdentityState.Committed"/>
+    /// from <see cref="IdentityState.Reserved"/> on create proof; <see cref="IdentityState.Retired"/> from
+    /// <see cref="IdentityState.Committed"/> on delete proof; <see cref="IdentityState.Quarantined"/> from
+    /// <see cref="IdentityState.Committed"/> on census evidence of an unexpected external delete; and
+    /// <see cref="IdentityState.Committed"/> or <see cref="IdentityState.Retired"/> from
+    /// <see cref="IdentityState.Quarantined"/>, only by the fenced, audited operator procedure. A sentinel has no legal
+    /// successor.
     /// </param>
     /// <param name="unit">The live unit the transition joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the transition.</param>
@@ -356,9 +360,14 @@ public interface IPlacementCatalog
     /// <remarks>
     /// The caller supplies the proof reference in the evidence passed to <see cref="IPlacementUnitOfWork.CommitAsync"/>,
     /// not to this call. The unit fills or validates the identity and original owner from the frozen row, but cannot
-    /// derive proof. It verifies that the reference identifies certified, attributable create proof for
-    /// <see cref="IdentityState.Committed"/> or delete proof for <see cref="IdentityState.Retired"/> for that exact
-    /// identity and target. The reference must carry the proof's origin activation: the current activation or a
+    /// derive proof. It verifies that the reference identifies what the transition requires for that exact identity and
+    /// target: certified, attributable create proof from <see cref="IdentityState.Reserved"/> to
+    /// <see cref="IdentityState.Committed"/>; delete proof from <see cref="IdentityState.Committed"/> to
+    /// <see cref="IdentityState.Retired"/>; census evidence from <see cref="IdentityState.Committed"/> to
+    /// <see cref="IdentityState.Quarantined"/>; and, out of <see cref="IdentityState.Quarantined"/>, the operator's
+    /// attribution and audited attestation naming the resulting state, never a create or delete proof. The requirement
+    /// follows the transition, not the next state alone. The reference must carry the proof's origin activation: the
+    /// current activation or a
     /// predecessor in its verified activation lineage. The record itself always carries the current activation.
     /// A missing or mismatched reference or invalid origin dooms the unit and makes commit throw
     /// <see cref="ArgumentException"/> before any append.
@@ -371,13 +380,15 @@ public interface IPlacementCatalog
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="nextState"/> is not the one legal successor of the expected state, or <paramref name="expected"/>
-    /// is a sentinel, which has none. Thrown before the provider reads anything.
+    /// <paramref name="nextState"/> is not a legal successor of the expected state, or <paramref name="expected"/> is a
+    /// sentinel, which has none. Thrown before the provider reads anything.
     /// </exception>
     /// <exception cref="PlacementConflictException">
     /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry) and differs from
     /// <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
-    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>. The comparison sees the unit's own provisional
+    /// retired, otherwise <see cref="PlacementRejectReason.Occupied"/>, including a quarantined row. The catalog's conflict
+    /// set is unchanged: only the router reports <see cref="PlacementRejectReason.Quarantined"/>, which
+    /// <see cref="PlacementConflictException"/> refuses. The comparison sees the unit's own provisional
     /// rows, so the conflict is publishable only under the rule in the Units remarks.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">

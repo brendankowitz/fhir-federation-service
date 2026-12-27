@@ -4,9 +4,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// Values are persisted in diagnostics and mapped to HTTP status by the host; never reorder or reuse them. Only
 /// <see cref="Unassigned"/> is a normal outcome: it sends a create to admission, never to a caller. The request
-/// conflicts <see cref="Occupied"/>, <see cref="Retired"/>, <see cref="KeyChanged"/> and <see cref="ShardMismatch"/> are
-/// reported only after every identity row the decision reads agrees with its own key's assignment; a row that does not
-/// yields a persisted-data reason instead.
+/// conflicts <see cref="Occupied"/>, <see cref="Retired"/>, <see cref="KeyChanged"/> and <see cref="ShardMismatch"/>, and
+/// <see cref="Quarantined"/>, are reported only after every identity row the decision reads agrees with its own key's
+/// assignment; a row that does not yields a persisted-data reason instead.
 /// </remarks>
 public enum PlacementRejectReason
 {
@@ -75,4 +75,13 @@ public enum PlacementRejectReason
     /// pinned registry. A caller error (404), distinct from <see cref="UnknownShard"/>, which is persisted state.
     /// </summary>
     UnknownRequestedShard = 15,
+
+    /// <summary>
+    /// The identity a replace or delete names, or the one already held at a create's destination, is
+    /// <see cref="IdentityState.Quarantined"/>: the census found it deleted outside the federation, and only the
+    /// operator procedure clears it. The host maps it to 503 with a payload-free OperationOutcome (no shard alias,
+    /// identity, sentinel or quarantine reason in the body or headers) and sends no Retry-After, because no retry clears
+    /// it. A router reason only, never a catalog conflict: <see cref="PlacementConflictException"/> refuses it.
+    /// </summary>
+    Quarantined = 16,
 }

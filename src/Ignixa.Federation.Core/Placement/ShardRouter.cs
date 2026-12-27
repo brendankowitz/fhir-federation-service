@@ -110,7 +110,7 @@ public sealed class ShardRouter : IShardRouter
     }
 
     /// <summary>
-    /// Refuses a create whose exact destination identity is already held, live or retired. Called only after
+    /// Refuses a create whose exact destination identity is already held, live, retired or quarantined. Called only after
     /// <see cref="FirstUntrusted"/> has cleared the destination, so the held row is its single, trusted row.
     /// </summary>
     private static Reject? DestinationConflict(QualifiedIdentity destination, RoutingSnapshot snapshot)
@@ -118,7 +118,12 @@ public sealed class ShardRouter : IShardRouter
         IdentityRecord? held = RowsFor(destination, snapshot).SingleOrDefault();
         return held is null
             ? null
-            : Rejected(held.State == IdentityState.Retired ? PlacementRejectReason.Retired : PlacementRejectReason.Occupied);
+            : Rejected(held.State switch
+            {
+                IdentityState.Retired => PlacementRejectReason.Retired,
+                IdentityState.Quarantined => PlacementRejectReason.Quarantined,
+                _ => PlacementRejectReason.Occupied,
+            });
     }
 
     /// <summary>
@@ -182,6 +187,9 @@ public sealed class ShardRouter : IShardRouter
                 return Rejected(PlacementRejectReason.Occupied);
             case IdentityState.Retired:
                 return Rejected(PlacementRejectReason.Retired);
+            case IdentityState.Quarantined:
+                // Only the operator procedure clears a quarantine: unavailable, never occupied, retired or missing.
+                return Rejected(PlacementRejectReason.Quarantined);
         }
 
         // Only the stored key's assignment is consulted; a changed key never reaches a new mapping.

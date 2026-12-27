@@ -6,7 +6,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// The only catalog identity in the <see cref="ReservedIdNamespace"/> root is a canonical <see cref="SentinelId"/> in
 /// <see cref="IdentityState.Reserved"/>. A sentinel in any other state, a control marker, an id in the root's unassigned
-/// part, or a non-canonical or case-variant form is unrepresentable, so a sentinel can never be committed or retired.
+/// part, or a non-canonical or case-variant form is unrepresentable, so a sentinel can never leave Reserved.
 /// A provider that reads such a row reports it as inconsistent data and never builds a record from it.
 /// </remarks>
 /// <param name="Identity">The exact identity; in the reserved root, only a canonical sentinel.</param>
