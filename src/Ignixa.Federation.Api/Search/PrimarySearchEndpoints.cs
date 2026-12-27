@@ -1,12 +1,12 @@
 using Ignixa.Federation.Api.Diagnostics;
 using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Budgets;
+using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Api.Reads;
 using Ignixa.Federation.Api.Writes;
 using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Shards;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
@@ -27,8 +27,6 @@ namespace Ignixa.Federation.Api.Search;
 /// </remarks>
 internal static class PrimarySearchEndpoints
 {
-    /// <summary>The Data Protection application discriminator; instances that share a key ring and this name redeem each other's tokens.</summary>
-    private const string ApplicationName = "Ignixa.Federation";
     private const string SigningUnavailable = "Caller signing configuration is not ready.";
 
     /// <summary>How often the catalog worker asks its source for a fresh admission or refusal.</summary>
@@ -62,6 +60,11 @@ internal static class PrimarySearchEndpoints
                 throw new InvalidOperationException($"{WriteSettings.EnabledPath} requires a valid {SearchHostSettings.SectionName} section.");
             }
 
+            if (builder.Configuration.GetSection(ContinuationKeyRingSettings.SectionName).Exists())
+            {
+                throw new InvalidOperationException($"{ContinuationKeyRingSettings.SectionName} requires a valid {SearchHostSettings.SectionName} section.");
+            }
+
             return catalog
                 ? throw new InvalidOperationException($"{CatalogBackendSelection.ModePath} requires a valid {SearchHostSettings.SectionName} section.")
                 : builder;
@@ -73,7 +76,7 @@ internal static class PrimarySearchEndpoints
         // them, from the same copy (WriteSettings).
         FederationPolicy.AddStartupCheck(builder.Services, settings);
         builder.Services.AddAuthentication().AddFederationCallerJwtBearer(settings.Authority, settings.Issuer, settings.Audience);
-        builder.Services.AddDataProtection().SetApplicationName(ApplicationName);
+        ContinuationKeyRing.Add(builder.Services, builder.Configuration);
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddSingleton(services => new SigningConfiguration(
             settings.Authority,

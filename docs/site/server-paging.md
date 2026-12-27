@@ -22,12 +22,63 @@ The token saves **how to resume**, not the results. The protected state includes
 
 ### Replica and rollout checklist
 
-1. Provision a **durable, access-controlled key ring shared by all replicas of this gateway**. Keep the fixed application discriminator `Ignixa.Federation`. Host registration sets the name; it does not provision shared storage. Select the Data Protection key repository and at-rest protection for your environment. Do not share the ring across unrelated environments. [Host setup][host] · [cross-instance and wrong-ring tests][http-tests].
+1. Provision a **durable, access-controlled key ring shared by all replicas of this gateway**: set `Federation:KeyRing` as in [Configure the key ring](#configure-the-key-ring), or configure Data Protection in your own host. Keep the fixed application discriminator `Ignixa.Federation`. Do not share the ring across unrelated environments. [Host setup][host] · [cross-instance and wrong-ring tests][http-tests] · [shared-ring tests][ring-tests].
 2. Rotate by adding keys while retaining the decryption keys needed by outstanding links. Do not delete the ring on pod replacement. A missing key, different discriminator or wrong purpose fails authentication of the envelope (400), even when the caller presents a valid bearer token. Sticky sessions can hide this mistake until a pod is drained. [Protector][protector] · [redemption tests][redemption].
 3. Before draining replica A, obtain a next link on A and follow it through B using the same caller and public URL. Repeat after a restart and across a key rotation. Synchronize clocks and deploy compatible shard registries, definitions, token size limits and effective page sizes. Shared keys solve decryption, **not** replay against a different search plan. [Cross-instance, revision and page-size tests][http-tests] · [protector bounds and clock checks][protector]. See [Deployment and replicas](deployment.md).
 4. **Sorted links need every serving replica upgraded.** Shared keys are necessary, not sufficient. Certify privately, then roll out publicly: the stock profile never issues a sorted link, so bring up two **upgraded** replicas outside public traffic, an issuer A and a non-issuer B, with the same sort-certified configuration, the shared key ring and the same caller. Issue a sorted first page on A and redeem its next link on B with the path and `ct` unchanged, through a private route to B that applies the same path handling as the public ingress (the link is built on the public base, so sent unchanged it reaches the public ingress, and sent straight to port 8080 it fails if the base includes `/fhir`). Then upgrade **every** replica that can receive a next GET, and only then admit public sorted traffic. An unsorted token passing step 3 does not prove sorted compatibility. If you isolate sorted traffic to a dedicated upgraded pool instead, give that pool its own configured public base so that both its searches and the next GETs it emits stay on the pool: the next link is only `{public base}/{type}?ct=…` and carries no `_sort`, so routing on `_sort` strands continuations. [Sorted continuation redemption][route] · [sorted snapshot codec][sorted-codec].
 5. **Roll back with sorted links in mind.** A binary without the sorted decoder cannot read a sorted link. For an inline token, the older replica's protector answers first: 400 for a wrong ring or tampered token, 403 for a different caller, 410 for a link outside its validity window or whose saved dependency revision changed; a sorted link that passes all of those, including one whose plan or anchor drifted (visible only after decoding), gets 400 `invalid` without calling any owner, whereas on an upgraded replica 410 means the proof, plan or anchor genuinely changed (or the link expired). Before rolling back to one, drain sorted chains. Stop admitting sorted first pages, both `GET /{type}?_sort=…` and form `POST /{type}/_search` carrying `_sort`, but keep serving `ct`-only next GETs, including the successors they issue, on upgraded replicas whose sort certification, public base, compatible configuration and keys are unchanged; if the ingress cannot reliably tell a sorted first page from an unsorted one (`_sort` may be percent-encoded, and a POST may carry it in its URL or its body), let only continuation GETs (`?ct=…`) reach the draining pool. Keep that routing until the [drain deadline](#drain-deadline) of the sorted chains has passed. It is not a fresh `AbsoluteLifetime` counted from the cutoff or from today: a first page admitted just before the cutoff issues its first token after its shard fetches, and that chain's deadline runs from that issuance. Removing sort certification instead makes those links 410 at once. The older route refuses a sorted search, so after rollback affected clients must restart without that sort unless an upgraded pool still serves them. Ordinary unsorted **inline** links without a requested total stay compatible in both directions; links that request a total need every `next` receiver upgraded first (see the [paged-total rollout row](troubleshooting.md#the-first-page-worked-then-paging-broke)), and cached references have separate rollout requirements below. The stock profile never issues sorted links, because it does not certify a stable `_lastUpdated` order; the checklist applies once a certified profile is enabled. [Search support matrix](status.md) · [Sorted endpoint tests][sorted-tests].
 
+## Configure the key ring
+
+Every replica that can receive a next GET must hold the key that protected the link. Choose the ring with `Federation:KeyRing`; the `continuation-keys` readiness check reports which one the host found ([design §7.4.1][spec]).
+
+| Settings | Ring | `continuation-keys` |
+| --- | --- | --- |
+| `Path` | A directory every replica mounts | Healthy; Degraded when read-only or a certificate is near expiry; Unhealthy (not ready) without a usable key |
+| `Mode` = `Ephemeral` | In memory, one replica | Healthy. Links die with the process. |
+| None, and your host configures Data Protection itself | Yours | Healthy |
+| None | Data Protection's per-replica defaults | Degraded, with a startup warning: another replica, or a restart, answers 400 |
+
+The gateway can't tell that several replicas all run `Ephemeral` or the defaults: each one sees only itself, so that is on you. `Path` or `Mode` together with your own Data Protection setup refuses startup.
+
+A shared directory, encrypted at rest with a certificate (PKCS #12, RSA, with its private key):
+
+```json
+{
+  "Federation": {
+    "KeyRing": {
+      "Path": "/keys/continuation",
+      "Certificate": {
+        "Path": "/certs/keyring.pfx",
+        "PasswordEnvironmentVariable": "FEDERATION_KEYRING_CERT_PASSWORD"
+      }
+    }
+  }
+}
+```
+
+- **Certificate:**
+  - Startup refuses a certificate it can't load, that has no usable RSA private key, or that fails an encrypt-and-decrypt round trip.
+  - A certificate that has expired or expires within 30 days only warns and reports Degraded: it still decrypts, and a restart must not fail.
+  - After changing certificates, list the old ones under `PreviousCertificates` (each with `Path` and the optional `PasswordEnvironmentVariable`) until no key encrypted to them is still needed.
+- **Unencrypted keys:** `"AllowUnencryptedKeys": true` replaces the certificate, and every start logs a warning. On Linux, startup refuses an unencrypted key file readable by other users and warns when the directory is readable by others or key files by the group.
+- **Directory ownership:** the image runs as the .NET images' non-root `app` user (`APP_UID`, 1654 in current images). Give that user ownership of the directory and mode `0700`.
+- **Locking:**
+  - Data Protection's own key generation is off. A replica creates the first key, and each successor 3 days before the current key expires, only while it holds the OS lock on `ignixa-keyring.lock` in the directory. Windows enforces that lock as a share mode, and .NET on Linux as `flock`.
+  - A killed holder releases the lock with its process.
+  - The storage must enforce the lock across hosts. Local disk, SMB from Windows hosts and NFS v4 do. For an SMB share mounted on Linux, check that your kernel's client sends `flock` to the server rather than keeping it local. NFS mounted with `nolock` or `local_lock=all` doesn't enforce it. The gateway can't detect such a mount, and replicas on it can each create a first key and refuse each other's links for up to a day. [Ring][ring].
+- **Starting together:**
+  - Replicas can start in any order. A replica without a usable key stays not ready and retries every 2 seconds, and creates no key outside the lock.
+  - A ring left with only expired, revoked or undecryptable keys, for example after restoring an old backup, gets one new key the same way.
+  - A ring whose only key activates more than 5 minutes after a replica's clock makes that replica Unhealthy, with the clock named: fix time synchronisation; the replica won't create a competing key.
+- **Health cost:** a background cycle reads the directory every 60 seconds (every 2 while not ready) and readiness reports its cached result; probes never touch the share.
+- **Rotation and backup:**
+  - Keys are never deleted.
+  - Back up the directory together with every certificate's private key, and restrict who can read both: anyone who holds them can forge continuation links for this deployment.
+- **Compromise:**
+  1. Replace the directory with an empty one, and the certificate with a new one.
+  2. Restart every replica.
+  3. Expect every outstanding next link to get 400, and clients to restart their searches.
 ## Size and expiration
 
 | `Federation:Tokens` setting | Default | Operational meaning |
@@ -111,6 +162,8 @@ The [committed interoperability fixture][redis-interop] is a separate, opt-in si
 [host]: ../../src/Ignixa.Federation.Api/Search/PrimarySearchEndpoints.cs
 [spec]: ../superpowers/specs/2026-11-19-fhir-federation-service-design.md
 [http-tests]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchContinuationTests.cs
+[ring-tests]: ../../test/Ignixa.Federation.Tests.Integration/Continuations/ContinuationKeyRingTests.cs
+[ring]: ../../src/Ignixa.Federation.Api/Continuations/ContinuationKeyRing.cs
 [cached-http]: ../../test/Ignixa.Federation.Tests.Integration/Search/PrimarySearchCachedContinuationTests.cs
 [codec]: ../../src/Ignixa.Federation.Api/Continuations/UnsortedSnapshotCodec.cs
 [sorted-codec]: ../../src/Ignixa.Federation.Api/Continuations/SortedSnapshotCodec.cs
