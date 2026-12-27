@@ -325,10 +325,19 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(ClaimLocks(intent), async (unit, token) =>
         {
+            // Taken while the unit is open: the failed claim dooms it, and a doomed unit hands out no handles. The failure is
+            // the check's own verdict, not a SQL error, so the transaction these name is still live until disposal.
+            ISqlUnitContext context = unit;
+            SqlConnection connection = context.Connection;
+            SqlTransaction transaction = context.Transaction;
+
             claimFailure = await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(intent, unit, allotment, token));
 
             // What the claim's own check read, on its session and transaction, before the unit is disposed.
-            seenByTheClaim = await IdentityRowsOnUnitSessionAsync(unit, intent, token);
+            seenByTheClaim = await IdentityRowsInTransactionAsync(connection, transaction, intent, token);
+
+            // The claim doomed the unit: a body that went on to commit is refused, so the wrong rows cannot commit.
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], token));
             throw claimFailure;
         }, Ct));
 
@@ -728,10 +737,10 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
-    // The identity rows under the intent's L as the unit's own session and transaction see them, uncommitted writes
+    // The identity rows under the intent's L as a unit's own session and transaction see them, uncommitted writes
     // included: all of them, those under the intent's admission ID, and those under its one identity key.
-    private static async Task<(int Rows, int OfTheAdmission, int OfTheIdentity)> IdentityRowsOnUnitSessionAsync(
-        ISqlUnitContext unit, LedgerIntent intent, CancellationToken token)
+    private static async Task<(int Rows, int OfTheAdmission, int OfTheIdentity)> IdentityRowsInTransactionAsync(
+        SqlConnection connection, SqlTransaction transaction, LedgerIntent intent, CancellationToken token)
     {
         await using var count = new SqlCommand(
             """
@@ -740,8 +749,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
                    COALESCE(SUM(CASE WHEN [IdentityKey] = @identityKey THEN 1 ELSE 0 END), 0)
             FROM [ledger].[OperationIdentity] WHERE [LedgerKey] = @ledgerKey;
             """,
-            unit.Connection,
-            unit.Transaction);
+            connection,
+            transaction);
         count.Parameters.Add(new SqlParameter("@ledgerKey", System.Data.SqlDbType.Binary, 32) { Value = Convert.FromHexString(intent.Binding.LedgerKey) });
         count.Parameters.Add(new SqlParameter("@admissionId", System.Data.SqlDbType.UniqueIdentifier) { Value = intent.Binding.AdmissionId });
         count.Parameters.Add(new SqlParameter("@identityKey", System.Data.SqlDbType.Binary, 32) { Value = Convert.FromHexString(intent.IdentityKeys.Single()) });
