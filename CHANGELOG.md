@@ -143,6 +143,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   the stored bytes and receipt are kept. Evidence format v1 is now marked NOT FROZEN pending the owner's erasure
   decision. See [Protected claim-facts payload](docs/vnext/write-placement.md#protected-claim-facts-payload).
 
+- **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
+  disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled
+  and its seal verified, and a resolution records that sealed attempt as an evidence dependency. Besides its own
+  evidence work, a dispatch authorization unit may do one bounded lineage-register read under the control stages
+  (`CurrentAsync`, or `FindRecoveryAsync` while a recovery is open); a lineage read taken before the stages or outside
+  the unit is never used, because a recovery can advance between that read and the commit. See
+  [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails

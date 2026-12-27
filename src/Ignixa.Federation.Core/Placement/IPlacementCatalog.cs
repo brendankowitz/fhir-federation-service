@@ -64,8 +64,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// stage M and then each shard's dispatch-epoch stage E in canonical shard order, in the declared modes; a unit that
 /// declares none takes neither. M and E are control stages, never part of K, and are never held while awaiting
 /// egress acknowledgement, drain, shard I/O or any other process; the only I/O under them is the unit's own bounded
-/// SQL and Blob evidence work (freeze, append, commit and seal steps 1–4), which aborts the transaction on timeout,
-/// as under K. Then take
+/// SQL and Blob evidence work (freeze, append, commit and seal steps 1–4) and, in a dispatch authorization unit only,
+/// one bounded read of the shard's current lineage from the lineage register
+/// (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or <see cref="IBackendLineageAuthority.FindRecoveryAsync"/>
+/// while a recovery is open); each aborts the transaction on timeout, as under K. A lineage
+/// read before the stages is never used: one taken before the stages, or outside the unit, is not acceptable, because
+/// a recovery can advance between that read and the commit. Then take
 /// transaction-owned exclusive mutation locks K on the full declared <see cref="PlacementLockSet"/>, including absent
 /// keys: ledger, placement, exact identities, evidence heads, then ordinal <see cref="PlacementLockKey.Keyed"/> within
 /// class. An empty set cannot authorize mutation.
@@ -175,8 +179,12 @@ public interface IPlacementCatalog
     /// <paramref name="stages"/> and <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. M and E
     /// are released with the transaction and never held while awaiting egress acknowledgement, drain, shard I/O or any
     /// other process; the only I/O under them is the unit's own bounded SQL and Blob evidence work (freeze, append,
-    /// commit and seal steps 1–4), which aborts the transaction on timeout, as under K. A caller that must wait for
-    /// anything else ends the unit first. C, when taken at commit, is still last.
+    /// commit and seal steps 1–4) and, in a dispatch authorization unit only, one bounded read of the shard's current
+    /// lineage from the lineage register (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or
+    /// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open);
+    /// each aborts the transaction on timeout, as under K. A lineage read before the stages is never used: one taken
+    /// before the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and
+    /// the commit. A caller that must wait for anything else ends the unit first. C, when taken at commit, is still last.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="stages"/> or <paramref name="locks"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
