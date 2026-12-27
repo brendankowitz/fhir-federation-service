@@ -130,7 +130,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
         _evidence = evidence;
         _evidenceTimeout = evidenceTimeout ?? TimeSpan.FromSeconds(30);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_evidenceTimeout, TimeSpan.Zero, nameof(evidenceTimeout));
-        _connectionString = connectionString;
+        // Never enlisted, whatever the string says: a read inside a caller's TransactionScope must not join it, see its
+        // uncommitted work or keep it, and any lock taken in it, open across the evidence reads.
+        _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false }.ConnectionString;
         _federation = federation;
         _keys = keys;
         Sealing = sealing ?? throw new InvalidOperationException(NoReplayFactSealing);
