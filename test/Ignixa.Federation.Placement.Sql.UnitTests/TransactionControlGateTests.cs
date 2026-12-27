@@ -1,3 +1,4 @@
+using Microsoft.SqlServer.TransactSql.ScriptDom;
 using Shouldly;
 
 namespace Ignixa.Federation.Placement.Sql.UnitTests;
@@ -81,6 +82,21 @@ public sealed class TransactionControlGateTests
     [InlineData("SET LOCK_TIMEOUT 1000;", "SET LOCK_TIMEOUT")]
     [InlineData("IF 1 = 1 SET LOCK_TIMEOUT -1;", "SET LOCK_TIMEOUT")]
     [InlineData("EXEC(N'SET LOCK_TIMEOUT 0;')", "SET LOCK_TIMEOUT")]
+    [InlineData("SET ROWCOUNT 1; CREATE TABLE [demo].[X] ([Note] nvarchar(10) NULL);", "SET ROWCOUNT")]
+    [InlineData("IF 1 = 1 SET ROWCOUNT 1;", "SET ROWCOUNT")]
+    [InlineData("SET NOCOUNT ON;", "SET NOCOUNT")]
+    [InlineData("SET NOCOUNT ON; SET ANSI_NULLS ON;", "SET ANSI_NULLS")]
+    [InlineData("SET DATEFORMAT dmy;", "SET DATEFORMAT")]
+    [InlineData("SET DEADLOCK_PRIORITY /* low */ LOW, CONTEXT_INFO 0x01;", "SET CONTEXT_INFO")]
+    [InlineData("SET DEADLOCK_PRIORITY LOW; SET LANGUAGE us_english;", "SET LANGUAGE")]
+    [InlineData("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;", "SET TRANSACTION ISOLATION LEVEL")]
+    [InlineData("SETUSER;", "SETUSER")]
+    [InlineData("EXEC(N'SET ROWCOUNT 1;')", "SET ROWCOUNT")]
+    [InlineData("EXEC sp_executesql N'SET NOCOUNT ON;'", "SET NOCOUNT")]
+    [InlineData("EXECUTE AS USER = N'reader';", "EXECUTE AS")]
+    [InlineData("EXECUTE AS CALLER;", "EXECUTE AS")]
+    [InlineData("REVERT;", "REVERT")]
+    [InlineData("EXEC(N'EXECUTE AS USER = N''reader''; SELECT 1; REVERT;')", "EXECUTE AS")]
     [InlineData("CREATE SYNONYM [demo].[Run] FOR sp_executesql;", "CREATE SYNONYM")]
     [InlineData("CREATE SYNONYM [demo].[Run] FOR [master].[sys].[SP_RELEASEAPPLOCK];", "CREATE SYNONYM")]
     [InlineData("CREATE SYNONYM [demo].[Run] FOR \"sys\".\"sp_prepexec\";", "CREATE SYNONYM")]
@@ -133,7 +149,9 @@ public sealed class TransactionControlGateTests
     [InlineData("SELECT N'ROLLBACK TRAN; USE master;';")]
     [InlineData("-- COMMIT\nSELECT 1;")]
     [InlineData("/* ROLLBACK\nBEGIN TRAN */ SELECT 1;")]
-    [InlineData("SET NOCOUNT ON; SET ANSI_NULLS ON;")]
+    [InlineData("DECLARE @v int; SET @v = 1;")]
+    [InlineData("DECLARE @c CURSOR; SET @c = CURSOR FOR SELECT 1;")]
+    [InlineData("EXEC(N'DECLARE @v int; SET @v = 1;')")]
     [InlineData("EXEC(N'CREATE SCHEMA [demo] AUTHORIZATION [dbo];')")]
     [InlineData("EXEC(N'SELECT ''COMMIT'';')")]
     [InlineData("EXEC sp_executesql N'SELECT 1;'")]
@@ -163,7 +181,8 @@ public sealed class TransactionControlGateTests
     [InlineData("EXEC sys.sp_executesql N'SELECT 1;'")]
     [InlineData("[SYS].[SP_EXECUTESQL] N'SELECT 1'")]
     [InlineData("CREATE PROCEDURE [demo].[P] AS BEGIN SET LOCK_TIMEOUT 1000; SELECT 1; END")]
-    [InlineData("SET DEADLOCK_PRIORITY LOW; SET LANGUAGE us_english;")]
+    [InlineData("CREATE PROCEDURE [demo].[P] AS BEGIN SET ROWCOUNT 1; SET NOCOUNT ON; SELECT 1; END")]
+    [InlineData("CREATE PROCEDURE [demo].[P] AS BEGIN EXECUTE AS CALLER; SELECT 1; REVERT; END")]
     [InlineData("CREATE PROCEDURE [demo].[Outer] AS EXEC [demo].[Inner];")]
     [InlineData("CREATE OR ALTER PROCEDURE [demo].[Outer] AS BEGIN IF 1 = 1 EXEC demo.Callee; INSERT INTO t EXEC demo.Callee; END")]
     [InlineData("EXEC(N'CREATE PROCEDURE [demo].[Outer] AS EXEC [demo].[Inner];')")]
@@ -171,6 +190,76 @@ public sealed class TransactionControlGateTests
     public void Check_AllowsPlainScripts_LiteralExec_AndCallsOrTransactionControlInsideAProcedureBody(string sql)
     {
         TransactionControlGate.Check(sql).ShouldBeEmpty();
+    }
+
+    // Each ScriptDom statement type that sets session state or the security context, with a sample that parses to it.
+    // The gate must refuse every one outside a procedure body.
+    private static readonly Dictionary<Type, string> SessionStatementSamples = new()
+    {
+        [typeof(PredicateSetStatement)] = "SET NOCOUNT ON;",
+        [typeof(SetStatisticsStatement)] = "SET STATISTICS IO ON;",
+        [typeof(SetOffsetsStatement)] = "SET OFFSETS SELECT ON;",
+        [typeof(SetIdentityInsertStatement)] = "SET IDENTITY_INSERT [demo].[X] ON;",
+        [typeof(SetRowCountStatement)] = "SET ROWCOUNT 1;",
+        [typeof(SetTextSizeStatement)] = "SET TEXTSIZE 10;",
+        [typeof(SetTransactionIsolationLevelStatement)] = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
+        [typeof(SetCommandStatement)] = "SET DATEFORMAT dmy;",
+        [typeof(SetErrorLevelStatement)] = "SET ERRLVL 1;",
+        [typeof(SetUserStatement)] = "SETUSER;",
+        [typeof(ExecuteAsStatement)] = "EXECUTE AS CALLER;",
+        [typeof(RevertStatement)] = "REVERT;",
+    };
+
+    // SET-named statement types that are not session state, each with why and a sample the gate must allow.
+    private static readonly Dictionary<Type, string> AllowedSetStatementSamples = new()
+    {
+        // SET @variable assigns a local variable, which ends with the batch.
+        [typeof(SetVariableStatement)] = "DECLARE @v int; SET @v = 1;",
+    };
+
+    // ScriptDom has no common base for SET statements, so this enumerates them: every concrete statement type named
+    // Set..., every SetOnOffStatement (PredicateSetStatement is one), and EXECUTE AS and REVERT. A type a parser upgrade
+    // adds fails here until it has a sample above and the gate refuses it, or it is listed as allowed.
+    [Fact]
+    public void EverySessionStatementTypeInScriptDom_IsRefusedOrExplicitlyAllowed()
+    {
+        Type[] found =
+        [
+            .. typeof(TSqlStatement).Assembly.GetTypes()
+                .Where(type => typeof(TSqlStatement).IsAssignableFrom(type) && !type.IsAbstract)
+                .Where(type =>
+                    type.Name.StartsWith("Set", StringComparison.Ordinal)
+                    || typeof(SetOnOffStatement).IsAssignableFrom(type)
+                    || type == typeof(ExecuteAsStatement)
+                    || type == typeof(RevertStatement))
+                .OrderBy(type => type.Name, StringComparer.Ordinal),
+        ];
+
+        found.Select(type => type.Name).ShouldBe(
+            SessionStatementSamples.Keys.Concat(AllowedSetStatementSamples.Keys).Select(type => type.Name).Order(StringComparer.Ordinal),
+            "Every SET-style statement type needs a refused or allowed sample.");
+        foreach (Type type in found)
+        {
+            bool allowed = AllowedSetStatementSamples.TryGetValue(type, out string? sql);
+            sql ??= SessionStatementSamples[type];
+            LastStatement(sql).ShouldBeOfType(type, sql);
+            IReadOnlyList<string> violations = TransactionControlGate.Check(sql);
+            if (allowed)
+            {
+                violations.ShouldBeEmpty(sql);
+            }
+            else
+            {
+                violations.ShouldNotBeEmpty(sql);
+            }
+        }
+    }
+
+    private static TSqlStatement LastStatement(string sql)
+    {
+        TSqlFragment fragment = new TSql180Parser(true).Parse(new StringReader(sql), out IList<ParseError> errors);
+        errors.ShouldBeEmpty(sql);
+        return ((TSqlScript)fragment).Batches.Single().Statements[^1];
     }
 
     [Fact]

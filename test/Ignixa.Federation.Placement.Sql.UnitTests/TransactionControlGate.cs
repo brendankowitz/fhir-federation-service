@@ -16,8 +16,19 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// <para>
 /// Refused anywhere outside a procedure body, including inside <c>IF</c>, <c>WHILE</c>, <c>BEGIN…END</c> and
 /// <c>TRY…CATCH</c>: <c>BEGIN [DISTRIBUTED] TRAN[SACTION]</c>, <c>COMMIT</c>, <c>ROLLBACK</c> and <c>SAVE TRAN</c> in
-/// every form, <c>USE</c>, <c>SET XACT_ABORT</c>, <c>SET IMPLICIT_TRANSACTIONS</c>, <c>SET ANSI_DEFAULTS</c> (which
-/// sets implicit transactions with it), <c>SET LOCK_TIMEOUT</c> (the runner sets it), and every procedure call. A script that does not parse is refused too.
+/// every form, <c>USE</c>, every session SET statement and <c>EXECUTE AS</c>/<c>REVERT</c>, and every procedure call. A
+/// script that does not parse is refused too.
+/// </para>
+/// <para>
+/// A session setting or security context outlives the script, so it would change the runner's own statements after
+/// it: <c>SET XACT_ABORT</c>, <c>SET IMPLICIT_TRANSACTIONS</c>, <c>SET ANSI_DEFAULTS</c> (which sets implicit
+/// transactions with it) and <c>SET LOCK_TIMEOUT</c> undo what the runner set, <c>SET ROWCOUNT</c> would truncate its
+/// metadata checks, and <c>EXECUTE AS</c>, <c>REVERT</c> or <c>SETUSER</c> would run them as another principal. Rather
+/// than judge options one by one, every SET statement ScriptDom parses is refused, naming each option, except
+/// <c>SET @variable</c>, which assigns a local variable, and the options on
+/// <see cref="Visitor.AllowedSessionSettings"/>, each listed with why it cannot affect the runner. ScriptDom has no
+/// common base for SET statements, so the unit tests enumerate its statement types and fail when a parser upgrade adds
+/// one the gate neither refuses nor allows.
 /// </para>
 /// <para>
 /// A procedure call runs a body the gate never sees inside the runner's transaction, including one an earlier
@@ -93,6 +104,12 @@ internal static class TransactionControlGate
         private const string RunsUncheckedCode =
             "the gate does not check the called procedure's body, which would run inside the runner's transaction";
 
+        private const string SessionOutlivesScript =
+            "a session setting outlives the script and changes the runner's own statements, such as its metadata checks";
+
+        private const string SwitchesPrincipal =
+            "the security context outlives the script, so the runner's own statements would run as another principal";
+
         private const string FiresInsideTransactions =
             "a trigger runs inside the transaction of the statement that fires it, including a later migration's";
 
@@ -117,6 +134,26 @@ internal static class TransactionControlGate
                 ("sp_cursorprepexec", RunsAString),
                 ("sp_cursorexecute", RunsAString),
             }.ToFrozenDictionary(procedure => procedure.Name, StringComparer.OrdinalIgnoreCase);
+
+        // Session settings a script may change, by statement label (for example "SET NOCOUNT") with why it cannot
+        // change the runner's transaction or its own later statements. Empty: no shipped script sets one. Add an entry
+        // only for a script that needs it.
+        private static readonly FrozenDictionary<string, string> AllowedSessionSettings =
+            FrozenDictionary<string, string>.Empty;
+
+        // Settings with a more specific reason than SessionOutlivesScript.
+        private static readonly FrozenDictionary<string, string> SessionSettingReasons = new Dictionary<string, string>
+        {
+            ["SET XACT_ABORT"] = "the runner sets XACT_ABORT ON so any error dooms the script's transaction",
+            ["SET IMPLICIT_TRANSACTIONS"] = RunnerOwnsTransaction,
+
+            // ANSI_DEFAULTS ON sets IMPLICIT_TRANSACTIONS ON with it.
+            ["SET ANSI_DEFAULTS"] = RunnerOwnsTransaction,
+            ["SET LOCK_TIMEOUT"] = "the runner sets the statement lock timeout from its options",
+            ["EXECUTE AS"] = SwitchesPrincipal,
+            ["REVERT"] = SwitchesPrincipal,
+            ["SETUSER"] = SwitchesPrincipal,
+        }.ToFrozenDictionary(StringComparer.Ordinal);
 
         public List<string> Violations { get; } = [];
 
@@ -144,32 +181,68 @@ internal static class TransactionControlGate
 
         public override void Visit(UseStatement node) => Refuse(node, "USE", "the runner owns the session's database");
 
-        public override void Visit(PredicateSetStatement node)
+        // Every session SET statement. ScriptDom has no common base for them; the unit tests enumerate its statement
+        // types so a parser upgrade cannot add one that passes unseen. SET @variable is a SetVariableStatement and is
+        // not visited here.
+        public override void Visit(SetOnOffStatement node)
         {
-            if (node.Options.HasFlag(SetOptions.XactAbort))
+            // Name each option, so allowing one cannot let another in the same statement through: a predicate SET's
+            // options are the identifiers between SET and ON or OFF. Other forms (STATISTICS, OFFSETS, IDENTITY_INSERT)
+            // are named by the keyword after SET.
+            if (node is PredicateSetStatement)
             {
-                Refuse(node, "SET XACT_ABORT", "the runner sets XACT_ABORT ON so any error dooms the script's transaction");
+                bool named = false;
+                for (int index = node.FirstTokenIndex + 1; index <= node.LastTokenIndex; index++)
+                {
+                    TSqlParserToken token = node.ScriptTokenStream[index];
+                    if (token.TokenType == TSqlTokenType.Identifier)
+                    {
+                        RefuseSetting(node, "SET " + token.Text.ToUpperInvariant());
+                        named = true;
+                    }
+                }
+
+                // An option the tokenizer reads as a keyword is still refused, under the statement's own label.
+                if (named)
+                {
+                    return;
+                }
             }
 
-            if (node.Options.HasFlag(SetOptions.ImplicitTransactions))
-            {
-                Refuse(node, "SET IMPLICIT_TRANSACTIONS", RunnerOwnsTransaction);
-            }
+            RefuseSetting(node, "SET " + node.ScriptTokenStream[node.FirstTokenIndex + 1].Text.ToUpperInvariant());
+        }
 
-            // ANSI_DEFAULTS ON sets IMPLICIT_TRANSACTIONS ON with it.
-            if (node.Options.HasFlag(SetOptions.AnsiDefaults))
+        public override void Visit(SetCommandStatement node)
+        {
+            // A command's fragment covers only its value, so the option is the nearest token before it that is not
+            // whitespace or a comment.
+            foreach (SetCommand command in node.Commands)
             {
-                Refuse(node, "SET ANSI_DEFAULTS", RunnerOwnsTransaction);
+                int index = command.FirstTokenIndex - 1;
+                while (node.ScriptTokenStream[index].TokenType
+                    is TSqlTokenType.WhiteSpace or TSqlTokenType.SingleLineComment or TSqlTokenType.MultilineComment)
+                {
+                    index--;
+                }
+
+                RefuseSetting(node, "SET " + node.ScriptTokenStream[index].Text.ToUpperInvariant());
             }
         }
 
-        public override void Visit(GeneralSetCommand node)
-        {
-            if (node.CommandType == GeneralSetCommandType.LockTimeout)
-            {
-                Refuse(node, "SET LOCK_TIMEOUT", "the runner sets the statement lock timeout from its options");
-            }
-        }
+        public override void Visit(SetRowCountStatement node) => RefuseSetting(node, "SET ROWCOUNT");
+
+        public override void Visit(SetTextSizeStatement node) => RefuseSetting(node, "SET TEXTSIZE");
+
+        public override void Visit(SetTransactionIsolationLevelStatement node) =>
+            RefuseSetting(node, "SET TRANSACTION ISOLATION LEVEL");
+
+        public override void Visit(SetErrorLevelStatement node) => RefuseSetting(node, "SET ERRLVL");
+
+        public override void Visit(SetUserStatement node) => RefuseSetting(node, "SETUSER");
+
+        public override void Visit(ExecuteAsStatement node) => RefuseSetting(node, "EXECUTE AS");
+
+        public override void Visit(RevertStatement node) => RefuseSetting(node, "REVERT");
 
         // CREATE, ALTER and CREATE OR ALTER TRIGGER, at table, database or server scope. Visit rather than
         // ExplicitVisit, so the body is still walked and a COMMIT in it is reported as well.
@@ -280,6 +353,14 @@ internal static class TransactionControlGate
         }
 
         private static bool IsExecuteSql(string name) => string.Equals(name, "sp_executesql", StringComparison.OrdinalIgnoreCase);
+
+        private void RefuseSetting(TSqlFragment node, string setting)
+        {
+            if (!AllowedSessionSettings.ContainsKey(setting))
+            {
+                Refuse(node, setting, SessionSettingReasons.GetValueOrDefault(setting, SessionOutlivesScript));
+            }
+        }
 
         private void Refuse(TSqlFragment node, string statement, string reason) =>
             Violations.Add(string.Create(CultureInfo.InvariantCulture, $"line {node.StartLine}: {statement}: {reason}."));
