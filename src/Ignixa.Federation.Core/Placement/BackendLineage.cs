@@ -8,9 +8,16 @@ namespace Ignixa.Federation.Core.Placement;
 /// It is never derived from database identity, creation time or any platform id; those are evidence only.
 /// </summary>
 /// <remarks>
-/// "Lineage generation" is unrelated to <see cref="Target.Generation"/>. A proof that depends on a lineage is invalid
-/// once the register's generation for the shard is newer; consumers fail closed on any mismatch. Only
-/// <see cref="IBackendLineageAuthority"/> makes a lineage authoritative; constructing one proves nothing.
+/// <para>
+/// "Lineage generation" is unrelated to <see cref="Target.Generation"/>. A backend-dependent proof is accepted only if
+/// the lineage it was observed under equals both the dispatch's frozen lineage and the register's current one,
+/// compared by equality; consumers fail closed on any mismatch. Only <see cref="IBackendLineageAuthority"/> makes a
+/// lineage authoritative; constructing one proves nothing.
+/// </para>
+/// <para>
+/// A superseded lineage (<see cref="IsSupersededBy"/>, a later generation exists) is a different thing from a
+/// superseded <see cref="LineageRecovery"/> (a newer recovery replaced it before it reopened).
+/// </para>
 /// </remarks>
 public sealed record BackendLineage
 {
@@ -42,6 +49,10 @@ public sealed record BackendLineage
     /// <summary>Returns whether <paramref name="other"/> is a later generation of this lineage.</summary>
     /// <param name="other">The lineage to compare with.</param>
     /// <returns><see langword="true"/> when <paramref name="other"/> has a higher generation.</returns>
+    /// <remarks>
+    /// Orders generations for the register and recovery. It is never a test for accepting a proof: a proof needs
+    /// equality with the dispatch's frozen lineage and the register's current one, and "not superseded" is not enough.
+    /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="other"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">Another shard or token: the two are incomparable.</exception>
     public bool IsSupersededBy(BackendLineage other)

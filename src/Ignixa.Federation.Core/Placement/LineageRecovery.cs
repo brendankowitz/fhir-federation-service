@@ -6,7 +6,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// One shard's recovery, in the only legal order: close the activation, exclude old execution, advance the generation,
 /// install and verify the witness, seal evidence, reopen. Each step carries the SHA-256 hex of its sealed evidence.
 /// A recovery that stops anywhere before <see cref="LineageRecoveryStep.Reopened"/> keeps the shard closed; it is
-/// resumed, never restarted, and no step adopts an observed generation.
+/// resumed, never restarted, and no step adopts an observed generation. The restore itself is not a step: it runs
+/// after <see cref="LineageRecoveryStep.Excluded"/> and completes before
+/// <see cref="LineageRecoveryStep.GenerationAdvanced"/>. A later restore needs a new recovery from closure, which
+/// supersedes this one (see <see cref="IBackendLineageAuthority"/>).
 /// </summary>
 /// <remarks>
 /// Immutable: each step returns the next recovery and leaves this one unchanged. The value only orders steps and
@@ -47,8 +50,14 @@ public sealed class LineageRecovery
     /// Builds the first step request, <see cref="LineageRecoveryStep.Closed"/>, for closing the shard's write
     /// activation.
     /// </summary>
-    /// <param name="recoveryId">The recovery's identifier.</param>
-    /// <param name="from">The shard's current lineage.</param>
+    /// <param name="recoveryId">
+    /// The recovery's identifier, one the register has never recorded for the shard; a request with a recorded id is
+    /// only an idempotent retry.
+    /// </param>
+    /// <param name="from">
+    /// The shard's current lineage; while a recovery being superseded is open, its <see cref="From"/> before the
+    /// advance and its <see cref="To"/> from then on.
+    /// </param>
     /// <param name="closureEvidenceHash">The SHA-256 hex of the closure evidence.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.Closed"/>.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
