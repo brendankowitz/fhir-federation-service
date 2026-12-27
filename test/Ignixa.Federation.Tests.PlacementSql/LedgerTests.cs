@@ -700,6 +700,29 @@ public sealed class LedgerTests(SqlServerContainer sql)
         }
     }
 
+    // #151: the ledger's read never enlists in an ambient transaction, whatever the connection string says (Enlist=true
+    // here). Enlisted, it would join the caller's transaction, see its uncommitted work and keep that transaction, with any
+    // lock taken in it, open across the evidence reads; here, beside the caller's own enlisted connection, it would need a
+    // distributed transaction, which .NET refuses, and the read would fail with a non-503 error.
+    [Fact]
+    public async Task AReadInsideAnAmbientTransactionScope_NeverEnlists()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        string enlisting = new SqlConnectionStringBuilder(db.ConnectionString) { Enlist = true }.ConnectionString;
+        SqlMutationLedger ledger = Ledger(enlisting);
+
+        using (new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Required, System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await using var callers = new SqlConnection(enlisting);
+            await callers.OpenAsync(Ct);
+
+            (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+            System.Transactions.Transaction.Current!.TransactionInformation.DistributedIdentifier.ShouldBe(Guid.Empty, "the read never joined the scope");
+        }
+    }
+
     // An evidence store whose record reads never answer (ignoring cancellation) or cancel themselves.
     private sealed class StallingEvidence(DurableEvidenceStore inner, bool neverAnswers) : IEvidenceWriter
     {
