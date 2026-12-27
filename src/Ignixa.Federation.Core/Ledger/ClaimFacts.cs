@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -394,13 +395,14 @@ public sealed class ClaimFacts
     internal static int Entry(int value, string name) =>
         value is >= 0 and < MaxEntries ? value : throw new ArgumentOutOfRangeException(name, value, $"Must be 0 to {MaxEntries - 1}.");
 
-    private static T[] Copy<T>(IReadOnlyList<T> items, string name)
+    // A read-only view over a private copy: no caller can cast it back to an array and replace a validated entry.
+    private static ReadOnlyCollection<T> Copy<T>(IReadOnlyList<T> items, string name)
         where T : class
     {
         ArgumentNullException.ThrowIfNull(items, name);
         T[] copy = [.. items];
         return copy.Length is > 0 and <= MaxEntries && copy.All(item => item is not null)
-            ? copy
+            ? Array.AsReadOnly(copy)
             : throw new ArgumentException($"Expected 1 to {MaxEntries} entries, none null.", name);
     }
 
