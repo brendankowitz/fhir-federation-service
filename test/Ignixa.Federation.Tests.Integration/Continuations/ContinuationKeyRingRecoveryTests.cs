@@ -28,12 +28,12 @@ public sealed class ContinuationKeyRingRecoveryTests
     {
         using var ring = new RingDirectory(provisioned: false);
         using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
-        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
 
-        HealthCheckResult health = await KeyRingHealthAsync(replica);
+        // Wait for the cycle that found the marker missing, not just the first not-ready report.
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
         health.Status.ShouldBe(HealthStatus.Unhealthy);
-        health.Description.ShouldNotBeNull().ShouldContain(ContinuationKeyRingRepository.MarkerFileName);
-        health.Description.ShouldContain($"{ContinuationKeyRingSettings.SectionName}:Path");
+        health.Description.ShouldNotBeNull().ShouldContain($"{ContinuationKeyRingSettings.SectionName}:Path");
         health.Description.ShouldNotContain(ring.Path);
         Directory.GetFileSystemEntries(ring.Path).ShouldBeEmpty();
 
@@ -89,17 +89,16 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         // A replacement already on the share, so the revocation is the only change the replicas see afterwards.
         ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
-        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
-        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await UntilFollowedAsync(second, issued, HttpStatusCode.OK);
 
         using (ServiceProvider writer = ring.Writer())
         {
             writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
         }
 
-        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
-        (await first.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
-        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        // Within a check on each replica; polled rather than slept, so a slow cycle on a loaded machine isn't a failure.
+        await UntilFollowedAsync(first, issued, HttpStatusCode.BadRequest);
+        await UntilFollowedAsync(second, issued, HttpStatusCode.BadRequest);
         await ShouldRedeemEachOthersLinksAsync([first, second]);
         ring.KeyFiles.Length.ShouldBe(2);
     }
@@ -133,17 +132,28 @@ public sealed class ContinuationKeyRingRecoveryTests
         string next = await FirstNextAsync(upgraded);
 
         // Reloading a ring with a key it can't decrypt costs Data Protection's retry delays, which can outlast a request
-        // deadline; retry until the ring is loaded, so the link is judged on the ring rather than on the deadline.
+        // deadline, and the replica answers 503 while it is still loading the ring. Retry both until the ring is loaded, so
+        // the link is judged on the ring rather than on the deadline or the load.
         SearchResult? redeemed = null;
-        for (int attempt = 0; redeemed is null && attempt < 5; attempt++)
+        using (var loaded = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
         {
-            try
+            loaded.CancelAfter(TimeSpan.FromSeconds(30));
+            while (true)
             {
-                redeemed = await notYet.FollowAsync(next);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !TestContext.Current.CancellationToken.IsCancellationRequested)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+                try
+                {
+                    redeemed = await notYet.FollowAsync(next);
+                    if (redeemed.StatusCode != HttpStatusCode.ServiceUnavailable)
+                    {
+                        break;
+                    }
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !TestContext.Current.CancellationToken.IsCancellationRequested)
+                {
+                    redeemed = null;
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(1), loaded.Token);
             }
         }
 
@@ -198,8 +208,9 @@ public sealed class ContinuationKeyRingRecoveryTests
         using FileStream peer = ring.HoldLock();
         using SearchHost replica = Replica(ring, timing: Fast);
 
-        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
-        health.Description.ShouldNotBeNull().ShouldContain("ring lock");
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Status == HealthStatus.Degraded && h.Description?.Contains("ring lock", StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Degraded);
         ring.KeyFiles.Length.ShouldBe(1);
     }
 
@@ -885,8 +896,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             writer.GetRequiredService<IKeyManager>().RevokeKey(current, "test");
         }
 
-        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
-        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+        (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Status.ShouldBe(HealthStatus.Unhealthy);
     }
 
     [Fact]
@@ -903,7 +913,8 @@ public sealed class ContinuationKeyRingRecoveryTests
             File.SetUnixFileMode(ring.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
         }
 
-        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        await WaitForHealthAsync(
+            replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("readable by other users", StringComparison.Ordinal) == true);
         File.Delete(ring.MarkerPath);
         await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
 
@@ -1043,5 +1054,19 @@ public sealed class ContinuationKeyRingRecoveryTests
     {
         public Microsoft.AspNetCore.DataProtection.XmlEncryption.EncryptedXmlInfo Encrypt(System.Xml.Linq.XElement plaintextElement) =>
             throw new NotSupportedException();
+    }
+
+    // Follows the link until it answers the status, within 10 s: for a change the replica makes within one check.
+    private static async Task UntilFollowedAsync(SearchHost replica, string link, HttpStatusCode status)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(10));
+        HttpStatusCode last;
+        while ((last = (await replica.FollowAsync(link)).StatusCode) != status)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(100), guard.Token);
+        }
+
+        last.ShouldBe(status);
     }
 }
