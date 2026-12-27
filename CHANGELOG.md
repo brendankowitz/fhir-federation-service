@@ -9,6 +9,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **High-availability drills A2, A3 and A4, and the recovery runbook.** `test/Ignixa.Federation.Tests.Integration/Drills`
+  runs, in the normal suite, a lost and restored continuation store, a caller signing-key rotation and discovery
+  outage, a continuation key-ring rotation, revocation, backup and restore, and a slow, flaky, down or unauthorised
+  shard, each against in-process replicas, asserting what callers see and the series the alerts read, with a timed log.
+  [Recover from an outage](docs/site/recovery.md) is the operator's runbook built from them, with the measured times
+  and what to back up.
 - **Alerts per deployment, and first bursts in the ratio alerts (#98).** `OTEL_RESOURCE_ATTRIBUTES` may set a validated
   `service.namespace`, which Prometheus's OTLP receiver puts in `job`, and every shipped alert rule is evaluated per
   `job`: deployments sharing one Prometheus no longer hide or dilute each other. A new bounded counter,

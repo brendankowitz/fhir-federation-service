@@ -20,7 +20,7 @@ export default defineConfig({
         { label: 'Operate a gateway', items: [
           'operator', 'architecture', 'quickstart', 'deployment', 'binding',
           'shards', 'authentication', 'status', 'server-paging', 'limits',
-          'errors', 'observability', 'security', 'troubleshooting',
+          'errors', 'observability', 'security', 'troubleshooting', 'recovery',
         ] },
         { label: 'Build a client', items: [
           'client-developer-guide', 'client-http', 'client-bundles', 'client-reads',
