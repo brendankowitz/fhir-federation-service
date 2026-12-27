@@ -10,7 +10,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// <remarks>
 /// <para>
 /// Constructing a witness proves nothing: the register accepts witness evidence only from the authenticated observer
-/// and verifies it before recording <see cref="LineageRecoveryStep.WitnessVerified"/>.
+/// and verifies it before recording <see cref="LineageRecoveryStep.WitnessVerified"/>, refusing it unless
+/// <see cref="Marker"/> is the shard's registered current marker (same resource type, ordinally equal canonical id)
+/// and <see cref="Observed"/> is exactly the advanced lineage.
+/// </para>
+/// <para>
+/// A rollback within one generation leaves the marker and the generation unchanged, so it is excluded, not detected:
+/// see the restore exclusion obligation on <see cref="IBackendLineageAuthority"/>.
 /// </para>
 /// <para>
 /// Obligation, enforced later: the marker shares the backend's recovery boundary but is excluded at the source from
@@ -48,6 +54,7 @@ public sealed record LineageWitness
     /// <summary>Returns whether the observation is exactly <paramref name="expected"/>.</summary>
     /// <param name="expected">The lineage the register holds.</param>
     /// <returns><see langword="true"/> only when shard, token and generation all match.</returns>
+    /// <remarks>Checks the lineage only; the register also requires <see cref="Marker"/> to be the registered marker.</remarks>
     /// <exception cref="ArgumentNullException"><paramref name="expected"/> is <see langword="null"/>.</exception>
     public bool Confirms(BackendLineage expected)
     {

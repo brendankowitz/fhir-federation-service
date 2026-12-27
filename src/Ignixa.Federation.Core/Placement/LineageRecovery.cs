@@ -90,6 +90,10 @@ public sealed class LineageRecovery
     /// <param name="witness">The observation of the shard's lineage marker.</param>
     /// <param name="observationHash">The SHA-256 hex of the observation evidence.</param>
     /// <returns>The recovery at <see cref="LineageRecoveryStep.WitnessVerified"/>.</returns>
+    /// <remarks>
+    /// Checks the observed lineage only. The register's <see cref="IBackendLineageAuthority.RecordAsync"/> also refuses
+    /// the step unless the witness's marker is the shard's registered current marker.
+    /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="witness"/> is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
     /// The recovery is not at <see cref="LineageRecoveryStep.GenerationAdvanced"/>, or the witness does not confirm

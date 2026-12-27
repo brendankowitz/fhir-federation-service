@@ -7,11 +7,26 @@ namespace Ignixa.Federation.Core.Placement;
 /// the data a backend restore can roll back.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Obligations, not enforced by this contract: recovery exclusion must be technically enforced (old execution cannot
 /// reach the backend), not a runbook step; and the lineage marker is isolated as <see cref="LineageWitness"/>
 /// describes. Platform ids (Azure SQL <c>databaseId</c> and <c>creationDate</c>; SQL Server
 /// <c>recovery_fork_guid</c>, <c>family_guid</c> and <c>database_guid</c>) are recorded as evidence only and never
 /// compared as authority.
+/// </para>
+/// <para>
+/// Restore exclusion, also not enforced by this contract: a restore, replacement, storage or snapshot rollback, a
+/// failover that loses committed writes, or re-pointing the shard's route at a copy happens only through the fenced
+/// recovery (closure, then the full recovery that advances the generation), for administrators, automation and
+/// break-glass access too, with old execution excluded before restored state is reachable. A platform that cannot
+/// technically enforce this is ineligible for writes. Neither the marker nor the witness detects a rollback within one
+/// generation, so they are additional defence only and never replace exclusion.
+/// </para>
+/// <para>
+/// The register keeps the shard's current marker, and any retired markers it keeps, durably outside the backend data.
+/// Its marker registration and lookup members are not defined yet (issue #111); no shard can be activated for writes
+/// until they exist and are implemented.
+/// </para>
 /// </remarks>
 public interface IBackendLineageAuthority
 {
@@ -48,6 +63,12 @@ public interface IBackendLineageAuthority
     /// shape. It accepts witness evidence only from the authenticated observer.
     /// </para>
     /// <para>
+    /// It refuses <see cref="LineageRecoveryStep.WitnessVerified"/> unless both hold: the witness's
+    /// <see cref="LineageWitness.Marker"/> is the shard's registered current marker, with the same resource type and an
+    /// ordinally equal canonical id; and its <see cref="LineageWitness.Observed"/> is exactly <c>recovery.To</c>, the
+    /// lineage the generation advance produced.
+    /// </para>
+    /// <para>
     /// A recovery rebuilt with <see cref="LineageRecovery.Restore"/> carries no trust: the register accepts a step only
     /// as the successor of the recovery it has persisted itself, and never reaches
     /// <see cref="LineageRecoveryStep.WitnessVerified"/> from a caller's restored recovery.
@@ -62,8 +83,9 @@ public interface IBackendLineageAuthority
     /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery, is a new recovery while
-    /// one is open or from a lineage other than the current one, its step's sealed evidence does not verify, or it
-    /// advances from a generation that is no longer current.
+    /// one is open or from a lineage other than the current one, its step's sealed evidence does not verify, it
+    /// advances from a generation that is no longer current, or its witness's marker or observed lineage does not match
+    /// exactly.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<LineageRecovery> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);
