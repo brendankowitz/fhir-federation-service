@@ -24,14 +24,11 @@ namespace Ignixa.Federation.Shards.Configuration;
 /// Only a configuration root exposes its sources. A section, or a copy with one source, is read as merged, as before.
 /// A configuration added to a root as a source (<c>AddConfiguration</c>, a <see cref="ChainedConfigurationProvider"/>)
 /// is one provider whose children are already merged, and whose <c>TryGet</c> reports an explicit <c>null</c> as absent;
-/// when it is itself a root, its sources are expanded in its own precedence order, recursively, in its place. One that
-/// cannot be expanded (a section, or any other configuration) is one layer at its position, with its own merged view.
-/// Whether it sets a node is read from its parent's enumeration, not <c>TryGet</c>: a node it lists with no children is
-/// its clear (whatever the value: <c>null</c>, <c>""</c> or a value), and the cutoff applies over lower sources. A node it
-/// lists with an empty value and children of its own is ambiguous (an inner clear over inner children, or an empty parent
-/// beside its own children; the inner order cannot be seen), so it is refused. A <c>null</c> value beside children cannot
-/// be told from an ordinary parent through a merged view, so it merges: a <c>null</c> clear inside such a layer, over
-/// children inside the same layer, is not seen.
+/// when it is itself a root, its sources are expanded in its own precedence order, recursively, in its place, and the
+/// value a protected node reads is its highest source's own, an explicit <c>null</c> included. One that cannot be expanded
+/// (an overlay over a section, or any other configuration that is not a root) cannot show its layers, so if it supplies
+/// anything at or below a protected node (a value, an explicit <c>null</c>, an empty value or an empty parent marker) the
+/// host refuses to start (<see cref="SectionOverlay"/>). Such an overlay may supply any other setting.
 /// </para>
 /// </remarks>
 internal static class ConfigurationLayers
@@ -42,8 +39,15 @@ internal static class ConfigurationLayers
     /// <param name="configuration">The configuration; only a root's sources are inspected.</param>
     /// <param name="path">The section's full configuration path.</param>
     /// <param name="value">The clearing value, when the section is overridden.</param>
-    /// <returns><see langword="true"/> when the merged view would revive children from below a clear.</returns>
+    /// <returns>
+    /// <see langword="true"/> when the merged view would revive children from below a clear, or would read another value
+    /// than the highest source sets (a nested root's explicit <c>null</c>, which its chained provider reports as absent).
+    /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="configuration"/> or <paramref name="path"/> is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// A chained configuration that is not a root supplies something at or below <paramref name="path"/>
+    /// (<see cref="SectionOverlay"/>); no value is echoed.
+    /// </exception>
     public static bool OverridesInheritedChildren(IConfiguration configuration, string path, out string? value)
     {
         ArgumentNullException.ThrowIfNull(configuration);
@@ -56,23 +60,29 @@ internal static class ConfigurationLayers
         }
 
         var providers = new List<IConfigurationProvider>();
-        Expand(root, providers, new HashSet<IConfigurationRoot>(ReferenceEqualityComparer.Instance));
+        var opaque = new List<IConfigurationProvider>();
+        Expand(root, providers, opaque, new HashSet<IConfigurationRoot>(ReferenceEqualityComparer.Instance));
+        if (opaque.Any(source => Supplies(source, path)))
+        {
+            // Its layers cannot be seen, so a clear inside it could not be honoured.
+            throw new InvalidOperationException(SectionOverlay(path));
+        }
+
+        bool setAbove = false;
         for (int i = providers.Count - 1; i >= 0; i--)
         {
             // A source that sets the key beside children of its own merges; only one that sets it alone clears.
-            Layer layer = Probe(providers[i], path);
-            if (layer.Ambiguous)
-            {
-                // Read as overridden with no value, so the node's shape check refuses it, naming only its path.
-                return true;
-            }
-
-            if (!layer.Sets || layer.Children)
+            if (!providers[i].TryGet(path, out string? set))
             {
                 continue;
             }
 
-            string? set = layer.Value;
+            if (HasChildren(providers[i], path))
+            {
+                setAbove = true;
+                continue;
+            }
+
             for (int j = i - 1; j >= 0; j--)
             {
                 if (HasChildren(providers[j], path))
@@ -80,6 +90,14 @@ internal static class ConfigurationLayers
                     value = set;
                     return true;
                 }
+            }
+
+            // When it is the highest source that sets the key, its own value wins, even an explicit null that a nested root's
+            // chained provider reports as absent, which would let the merged view fall through to a lower value.
+            if (!setAbove && !string.Equals(set, configuration[path], StringComparison.Ordinal))
+            {
+                value = set;
+                return true;
             }
 
             return false;
@@ -142,57 +160,47 @@ internal static class ConfigurationLayers
         return new ConfigurationCapture(settings).GetSection(parent.Path);
     }
 
+    /// <summary>The refusal for a section overlay that supplies a grant or credential: the path and the supported route.</summary>
+    /// <param name="path">The protected node's full configuration path.</param>
+    /// <returns>The path-only failure.</returns>
+    public static string SectionOverlay(string path) =>
+        $"{path}: grants and credentials must come from a root or directly added configuration source, not a section overlay "
+        + "(AddConfiguration over a section); add them directly or chain the root instead.";
+
     private static bool HasChildren(IConfigurationProvider provider, string path) => provider.GetChildKeys([], path).Any();
+
+    // Whether the provider lists the node among its parent's children (any value, an explicit null or an empty marker) or
+    // has anything under it. A chained provider's TryGet reports null and empty values as absent, so it is not used.
+    private static bool Supplies(IConfigurationProvider provider, string path) =>
+        HasChildren(provider, path)
+        || provider.GetChildKeys([], ConfigurationPath.GetParentPath(path))
+            .Any(key => string.Equals(key, ConfigurationPath.GetSectionKey(path), StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Lists the root's sources in precedence order (lowest first), replacing each chained configuration that is a root
-    /// with its own sources, recursively. A chained configuration that is not a root, or that chains a root already being
-    /// expanded, stays as one layer in its place.
+    /// with its own sources, recursively; a chained configuration that is not a root, or that chains a root already being
+    /// expanded, goes to <paramref name="opaque"/>.
     /// </summary>
-    private static void Expand(IConfigurationRoot root, List<IConfigurationProvider> providers, HashSet<IConfigurationRoot> expanding)
+    private static void Expand(
+        IConfigurationRoot root, List<IConfigurationProvider> providers, List<IConfigurationProvider> opaque, HashSet<IConfigurationRoot> expanding)
     {
         expanding.Add(root);
         foreach (IConfigurationProvider provider in root.Providers)
         {
-            if (provider is ChainedConfigurationProvider { Configuration: IConfigurationRoot inner } && !expanding.Contains(inner))
+            if (provider is not ChainedConfigurationProvider chained)
             {
-                Expand(inner, providers, expanding);
+                providers.Add(provider);
+            }
+            else if (chained.Configuration is IConfigurationRoot inner && !expanding.Contains(inner))
+            {
+                Expand(inner, providers, opaque, expanding);
             }
             else
             {
-                providers.Add(provider);
+                opaque.Add(provider);
             }
         }
 
         expanding.Remove(root);
     }
-
-    /// <summary>
-    /// What one layer says about a node: whether it sets the node itself, with which value, whether it has children under
-    /// it, and whether it is ambiguous. A source reports a set key through <c>TryGet</c>, an explicit <c>null</c> included. A
-    /// chained configuration that could not be expanded reports <c>null</c> and <c>""</c> as absent there, so its own
-    /// listing of the parent's children decides whether it holds the node; see the type's remarks.
-    /// </summary>
-    private static Layer Probe(IConfigurationProvider provider, string path)
-    {
-        bool children = HasChildren(provider, path);
-        if (provider is not ChainedConfigurationProvider chained)
-        {
-            bool sets = provider.TryGet(path, out string? value);
-            return new Layer(sets, value, children, Ambiguous: false);
-        }
-
-        string key = ConfigurationPath.GetSectionKey(path);
-        bool listed = provider.GetChildKeys([], ConfigurationPath.GetParentPath(path))
-            .Any(child => string.Equals(child, key, StringComparison.OrdinalIgnoreCase));
-        if (!listed)
-        {
-            return new Layer(Sets: false, Value: null, children, Ambiguous: false);
-        }
-
-        string? merged = chained.Configuration[path];
-        return new Layer(Sets: true, merged, children, Ambiguous: children && merged is { Length: 0 });
-    }
-
-    private readonly record struct Layer(bool Sets, string? Value, bool Children, bool Ambiguous);
 }

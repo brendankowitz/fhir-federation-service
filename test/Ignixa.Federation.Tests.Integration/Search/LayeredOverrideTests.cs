@@ -296,100 +296,133 @@ public sealed class LayeredOverrideTests
     }
 
     /// <summary>
-    /// A chained source that is not a root (here a section of another configuration) is one layer with its own merged
-    /// view. Supplying grants, credentials or any other settings, with no clear, it merges like any other source and the
-    /// host starts with them.
+    /// An explicit <c>null</c> at a leaf in a nested root wins over a lower value, as in a source added directly, though
+    /// the nested root's chained provider reports it as absent: here a nested <c>Auth:ClientId: null</c> over a lower
+    /// user-assigned client id fails startup with the field's message instead of keeping the lower identity.
     /// </summary>
     [Theory]
-    [InlineData("Federation:Host:Roles:Other.Reader:0", "Patient")]
-    [InlineData("Federation:Shards:0:Auth:Resource", "https://fhir.example")]
-    [InlineData("Federation:Limits:MaxPageSize", "50")]
-    public async Task ASectionOverlaySupplyingSettingsWithoutAClear_Starts(string key, string value)
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task AnExplicitNullLeafInANestedRoot_WinsOverALowerValue(int levels)
+    {
+        Exception? failure = await TryStartAsync((outer, settings) =>
+        {
+            ((JsonObject)settings["Federation"]!["Shards"]!["0"]!["Auth"]!)["ClientId"] = "lower-reader-0d4e";
+            AddJson(outer, settings);
+            var innermost = new ConfigurationBuilder();
+            AddJson(innermost, Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = new JsonObject { ["ClientId"] = null } } }));
+            IConfiguration nested = innermost.Build();
+            for (int level = 1; level < levels; level++)
+            {
+                nested = new ConfigurationBuilder().AddConfiguration(nested).Build();
+            }
+
+            outer.AddConfiguration(nested);
+        });
+
+        failure.ShouldNotBeNull().Message.ShouldBe("Federation:Shards:0:Auth:ClientId: must be a single non-blank value; omit it to leave it unset.");
+        failure.Message.ShouldNotContain("lower-reader-0d4e");
+    }
+
+    /// <summary>
+    /// A chained source that cannot be expanded (an overlay over a section of another configuration) cannot show its
+    /// layers, so it is refused if it supplies anything at or below <c>Roles</c>, <c>WriteRoles</c>, <c>Auth</c> or
+    /// <c>WriteAuth</c>: a value, an explicit <c>null</c>, an empty value or an empty parent marker. The message names the
+    /// node and the supported route, never a value.
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Host:Roles", "Federation:Host:Roles:Other.Reader:0", "Patient", false)]
+    [InlineData("Federation:Host:Roles", "Federation:Host:Roles", null, false)]
+    [InlineData("Federation:Host:Roles", "Federation:Host:Roles", "", false)]
+    [InlineData("Federation:Host:Roles", "Federation:Host:Roles:Federation.Reader", "", false)]
+    [InlineData("Federation:Host:WriteRoles", "Federation:Host:WriteRoles:Other.Writer:0", "Patient", true)]
+    [InlineData("Federation:Shards:0:Auth", "Federation:Shards:0:Auth:Resource", "https://fhir.example", false)]
+    [InlineData("Federation:Shards:0:Auth", "Federation:Shards:0:Auth", null, false)]
+    [InlineData("Federation:Shards:0:Auth", "Federation:Shards:0:Auth", "", false)]
+    [InlineData("Federation:Shards:0:Auth", "Federation:Shards:0:Auth:ClientId", null, false)]
+    [InlineData("Federation:Shards:0:WriteAuth", "Federation:Shards:0:WriteAuth:ClientId", "overlay-writer-7a2c", true)]
+    public async Task ASectionOverlaySupplyingAGrantOrCredential_IsRefused(string node, string key, string? value, bool writes)
     {
         ArgumentNullException.ThrowIfNull(key);
-        IReadOnlyCollection<string>? roles = null;
-        Exception? failure = await TryStartAsync(
-            (outer, settings) =>
-            {
-                AddJson(outer, settings);
-                outer.AddConfiguration(new ConfigurationBuilder()
-                    .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{key}", (string?)value)])
-                    .Build()
-                    .GetSection("Wrapper"));
-            },
-            host => roles = host.Services.GetRequiredService<SearchHostSettings>().RoleGrants.Keys.ToArray());
+        Exception? failure = await TryStartAsync((outer, settings) => AddSectionOverlay(outer, settings, key, value), writes: writes);
 
-        failure.ShouldBeNull();
-        if (key.Contains("Roles", StringComparison.Ordinal))
+        failure.ShouldBeOfType<InvalidOperationException>().Message.ShouldBe(
+            $"{node}: grants and credentials must come from a root or directly added configuration source, not a section overlay "
+            + "(AddConfiguration over a section); add them directly or chain the root instead.");
+        if (!string.IsNullOrEmpty(value))
         {
-            roles.ShouldNotBeNull().ShouldContain("Other.Reader");
+            failure.ToString().ShouldNotContain(value);
         }
     }
 
     /// <summary>
-    /// An exact clear in such a layer (<c>Roles: null</c> or <c>Auth: null</c>, which its <c>TryGet</c> reports as absent)
-    /// is still its clear, read from its own listing of the parent's children: it cuts off the lower grants or credential,
-    /// as a root's clear does, and fails startup with the section's message.
+    /// A section overlay may supply any other setting. With writes off, <c>WriteRoles</c> and <c>WriteAuth</c> keep the
+    /// presence-only rule: an overlay supplying them is neither read nor refused.
     /// </summary>
     [Theory]
-    [InlineData("Roles", "null")]
-    [InlineData("Roles", "\"\"")]
-    [InlineData("Auth", "null")]
-    [InlineData("Auth", "\"\"")]
-    public async Task AnExactClearInASectionOverlay_CutsOffTheLowerSettings(string section, string clear)
+    [InlineData("Federation:Limits:MaxPageSize", "50")]
+    [InlineData("Federation:Host:WriteRoles:Other.Writer:0", "Patient")]
+    [InlineData("Federation:Shards:0:WriteAuth:ClientId", "overlay-writer-7a2c")]
+    public async Task ASectionOverlaySupplyingOtherSettings_Starts(string key, string value)
     {
-        (JsonObject cleared, string expected) = section == "Roles"
-            ? (Override("Host", new JsonObject { ["Roles"] = JsonNode.Parse(clear) }), RolesInvalid)
-            : (Override("Shards", new JsonObject { ["0"] = new JsonObject { ["Auth"] = JsonNode.Parse(clear) } }), "Federation:Shards:0:Auth: must be an object holding the credential's settings.");
+        Exception? failure = await TryStartAsync((outer, settings) => AddSectionOverlay(outer, settings, key, value));
 
-        Exception? failure = await TryStartAsync((outer, settings) =>
-        {
-            AddJson(outer, settings);
-            var wrapper = new ConfigurationBuilder();
-            AddJson(wrapper, new JsonObject { ["Wrapper"] = cleared });
-            outer.AddConfiguration(wrapper.Build().GetSection("Wrapper"));
-        });
-
-        failure.ShouldNotBeNull($"{section}: {clear} in a section overlay").Message.ShouldBe(expected);
+        failure.ShouldBeNull();
     }
 
     /// <summary>
-    /// Inside such a layer, a node with an empty value and children of its own could be an inner clear over inner children
-    /// or an empty parent beside its own children; the inner order cannot be seen, so it is refused with the path-only message.
+    /// The stock builder's own sources (the JSON files, environment variables, command line and any user secrets) are all
+    /// sources the layering rule can see: none is a chained configuration that is not a root, and grants and credentials
+    /// supplied from them start.
     /// </summary>
-    [Theory]
-    [InlineData("Roles")]
-    [InlineData("Auth")]
-    public async Task AnEmptyValueBesideChildrenInASectionOverlay_IsRefused(string section)
+    [Fact]
+    public async Task TheStockBuilderSources_AllExpand_AndAreNeverRefused()
     {
-        (string path, string child, string childValue, string expected) = section == "Roles"
-            ? ("Federation:Host:Roles", "Federation:Host:Roles:Other.Reader:0", "Patient", RolesInvalid)
-            : ("Federation:Shards:0:Auth", "Federation:Shards:0:Auth:Resource", "https://fhir.example", "Federation:Shards:0:Auth: must be an object holding the credential's settings.");
-
-        Exception? failure = await TryStartAsync((outer, settings) =>
+        WebApplicationBuilder stock = WebApplication.CreateBuilder(new WebApplicationOptions
         {
-            AddJson(outer, settings);
-            outer.AddConfiguration(new ConfigurationBuilder()
-                .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{child}", (string?)childValue)])
-                .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{path}", (string?)string.Empty)])
-                .Build()
-                .GetSection("Wrapper"));
+            Args = ["--Federation:Limits:MaxPageSize=50"],
+            EnvironmentName = "Development",
         });
+        Unexpandable((IConfigurationRoot)stock.Configuration).ShouldBeEmpty("every chained source in the stock builder is a root");
 
-        failure.ShouldNotBeNull().Message.ShouldBe(expected);
-        failure.Message.ShouldNotContain(childValue);
+        Exception? failure = await TryStartAsync(
+            (outer, settings) => AddJson(outer, settings),
+            args: [$"--Federation:Host:Roles:Command.Reader:0=Patient", "--Federation:Shards:0:Auth:Resource=https://fhir.example"]);
+
+        failure.ShouldBeNull();
+
+        static List<IConfigurationProvider> Unexpandable(IConfigurationRoot root) =>
+        [
+            .. root.Providers.SelectMany(provider => provider switch
+            {
+                ChainedConfigurationProvider { Configuration: IConfigurationRoot inner } => Unexpandable(inner),
+                ChainedConfigurationProvider chained => [chained],
+                _ => [],
+            }),
+        ];
+    }
+
+    // The scripted host's settings as JSON, then an overlay over a section of another configuration supplying one setting.
+    private static void AddSectionOverlay(IConfigurationBuilder outer, JsonObject settings, string key, string? value)
+    {
+        AddJson(outer, settings);
+        outer.AddConfiguration(new ConfigurationBuilder()
+            .AddInMemoryCollection([KeyValuePair.Create($"Wrapper:{key}", value)])
+            .Build()
+            .GetSection("Wrapper"));
     }
 
     private static void AddJson(IConfigurationBuilder builder, JsonObject json) =>
         builder.AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(json.ToJsonString())));
 
-    // A seeded host with writes off whose configuration the test composes from the scripted host's settings, as JSON.
-    private static async Task<Exception?> TryStartAsync(Action<IConfigurationBuilder, JsonObject> compose, Action<WebApplication>? started = null)
+    // A seeded host whose configuration the test composes from the scripted host's settings (with writes on or off), as JSON.
+    private static async Task<Exception?> TryStartAsync(Action<IConfigurationBuilder, JsonObject> compose, bool writes = false, string[]? args = null)
     {
         var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, writes);
         try
         {
-            WebApplicationBuilder builder = WebApplication.CreateBuilder();
+            WebApplicationBuilder builder = WebApplication.CreateBuilder(args ?? []);
             builder.WebHost.UseTestServer();
             compose(builder.Configuration, Json(setup.Settings));
             builder.Services.AddSingleton(TestSpecifications.R4);
@@ -400,7 +433,6 @@ public sealed class LayeredOverrideTests
             host.UseRouting();
             host.UsePrimarySearchBudget();
             await host.StartAsync(TestContext.Current.CancellationToken);
-            started?.Invoke(host);
             await host.StopAsync(TestContext.Current.CancellationToken);
             return null;
         }

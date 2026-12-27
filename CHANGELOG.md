@@ -87,14 +87,17 @@ startup with the path-only message shown, which never echoes a value. Fix the co
 - **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
   so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
   root is now expanded into its own sources, in their own order and recursively, and the clear wins as for any other
-  source. A nested configuration that is not a root (for example a section of another configuration) is one source with
-  its own merged view: it still supplies grants and credentials as before, and an exact clear in it (`null`, `""` or
-  `[]` at `Federation:Host:Roles`, `Federation:Host:WriteRoles`, `Federation:Shards:{n}:Auth`,
-  `Federation:Shards:{n}:WriteAuth` or any node under them), which it used to report as absent, now overrides lower
-  sources and fails startup with the section's message, as a clear in any other source does. Such a source that shows
-  an empty value (`""`) beside children at one of those nodes now fails startup the same way: its inner order cannot be
-  seen, so it could be a clear over inner settings. A `null` clear inside it over settings inside it is not seen; put
-  grants and credentials in a root, or a source added directly, to have every clear honoured.
+  source; an explicit `null` at a leaf in it (such as `Auth:ClientId: null`) wins over a lower value instead of reading
+  as absent.
+- **Grants or credentials from a section overlay.** Shape: `AddConfiguration(otherConfiguration.GetSection(...))`, a
+  configuration source over a section rather than a root, supplying anything at or below `Federation:Host:Roles`,
+  `Federation:Host:WriteRoles`, `Federation:Shards:{n}:Auth` or `Federation:Shards:{n}:WriteAuth` (a value, `null`, an
+  empty value or an empty parent marker). Who: custom hosts that compose configuration with `AddConfiguration` over a
+  section; the stock host, image and compose file do not. Used to start, with any clear inside the overlay ignored. Now
+  fails: `<path>: grants and credentials must come from a root or directly added configuration source, not a section
+  overlay (AddConfiguration over a section); add them directly or chain the root instead.` Fix: add those settings
+  directly, or `AddConfiguration` the root instead of a section. Overlays elsewhere in configuration still work, and with
+  writes disabled `WriteRoles` and `WriteAuth` are not read, so an overlay supplying only them still starts.
 - **Public API.** The `AddPrototypeShardBackend(IServiceCollection, IConfigurationRoot)` overload added earlier in this
   release is removed; the stock host registers the catalog backend from its security capture. The
   `AddPrototypeShardBackend(IServiceCollection, IConfigurationSection)` overload reads merged values once.
