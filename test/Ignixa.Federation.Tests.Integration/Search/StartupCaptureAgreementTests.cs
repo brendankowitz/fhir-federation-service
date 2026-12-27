@@ -111,6 +111,28 @@ public sealed class StartupCaptureAgreementTests : IDisposable
         rig.Credentials.Calls.ShouldBe(0);
     }
 
+    /// <summary>
+    /// A limit left at its default when the host was built, reloaded after the copy was resolved into an object (a group
+    /// with children), no longer binds: the check at start keeps its subtree, so the object is refused as a change instead
+    /// of its children being dropped and the default accepted.
+    /// </summary>
+    [Theory]
+    [InlineData("Federation:Timeouts:BackendCall")]
+    [InlineData("Federation:Limits:MaxResponseBytes")]
+    public async Task ADefaultedLimitReloadedIntoAnObject_AfterThePolicyIsResolved_FailsStartup(string key)
+    {
+        await using var rig = new CatalogBackendRig();
+        var overlay = new ReloadableSettings([]);
+
+        Exception? failure = await rig.TryStartAsync(overlay: overlay, beforeStart: services =>
+        {
+            services.GetRequiredService<FederationPolicy>().Failures.ShouldBeEmpty("the copy was resolved, and valid, before the reload");
+            overlay.Replace([KeyValuePair.Create($"{key}:Nested", (string?)"00:00:05")]);
+        });
+
+        failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldBe($"{key} {Restart}");
+    }
+
     // The pipeline resolved the continuation store before the reload, with the valid limit, so only startup is asserted.
     [Fact]
     public async Task AReloadOfTheInlineTokenLimit_AfterThePolicyIsResolved_FailsStartup()

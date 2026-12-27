@@ -22,7 +22,8 @@ namespace Ignixa.Federation.Api.Search;
 /// </param>
 /// <param name="ReadTransportRegistered">
 /// Whether a read transport registry is registered, known without resolving it, so the shard checks that need no profile
-/// can run (and fail) before <paramref name="ReadTransport"/> is called.
+/// can run (and fail) before <paramref name="ReadTransport"/> is called: <see langword="false"/> when it is known not to
+/// be, so nothing is resolved; <see langword="null"/> when the container cannot say, which is treated as registered.
 /// </param>
 internal sealed record BuilderCaptures(
     SearchHostSettings? Host,
@@ -30,7 +31,7 @@ internal sealed record BuilderCaptures(
     ShardTransportCapture? Transport,
     StockRedisContinuations.InlineLimitCapture? InlineLimit,
     ConfigurationCapture? Security = null,
-    bool ReadTransportRegistered = false)
+    bool? ReadTransportRegistered = false)
 {
     /// <summary>Gets a capture of nothing, for a copy checked on its own.</summary>
     public static BuilderCaptures None { get; } = new(null, static () => null, null, null);

@@ -220,7 +220,7 @@ internal sealed partial class FederationPolicy
             services.GetService<ShardTransportCapture>(),
             services.GetService<StockRedisContinuations.InlineLimitCapture>(),
             security,
-            services.GetService<IServiceProviderIsService>()?.IsService(typeof(ShardRegistry)) == true));
+            services.GetService<IServiceProviderIsService>()?.IsService(typeof(ShardRegistry))));
         services.AddSingleton(services => Capture(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
         services.AddSingleton<IValidateOptions<StartupCheck>>(services => new Validator(
             services.GetRequiredService<FederationPolicy>(), services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
@@ -294,7 +294,8 @@ internal sealed partial class FederationPolicy
         // registers its own transport controls its own credentials, but the gateway refuses one that differs. It is resolved
         // only once the write settings and every shard check that needs no profile hold, so nothing it does can mask their
         // path-only failures.
-        if (writeFailures.Count == 0 && built.ReadTransportRegistered)
+        // A container that cannot say whether one is registered is not taken to have none.
+        if (writeFailures.Count == 0 && built.ReadTransportRegistered is not false)
         {
             IReadOnlyList<string> shardFailures = ShardRegistry.CheckWithoutProfiles(options.Shards, writes.Enabled);
             if (shardFailures.Count > 0)
@@ -350,33 +351,51 @@ internal sealed partial class FederationPolicy
             return [];
         }
 
-        if (ReadSettled(configuration, read => PrimarySearchState.Snapshot(read, IsLimit, withSectionValue: false)) is not var (_, settings))
+        if (ReadSettled(configuration, read => PrimarySearchState.Snapshot(read, IsLimitOrParent, withSectionValue: false)) is not var (_, settings))
         {
             return [Unsettled];
         }
 
-        try
+        // Each captured limit is bound from its own subtree alone (the key and everything under it, so a limit that became
+        // an object is refused by the shape check rather than its children being dropped and the default bound). A parent's
+        // own value (a provider can report "" for one) belongs to the copy's checks, not this one. A limit that no longer
+        // binds has changed.
+        var changed = new List<string>();
+        foreach ((string key, string path) in CapturedLimits(built))
         {
-            // Only the three leaves are bound: a parent's own value (a provider can report "" for one) belongs to the copy's checks.
-            KeyValuePair<string, string?>[] leaves = [.. settings.Where(setting => LimitKeys.Contains(setting.Key, StringComparer.OrdinalIgnoreCase))];
-            return [.. ChangedLimits(PrimarySearchState.Bind(leaves), built).Select(ChangedDuringStartup)];
-        }
-        catch (InvalidOperationException)
-        {
-            // Bind names only paths. A captured limit that no longer binds has changed.
-            return [.. CapturedLimitPaths(built).Select(ChangedDuringStartup)];
+            KeyValuePair<string, string?>[] subtree = [.. settings.Where(setting => IsAtOrUnder(setting.Key, key))];
+            try
+            {
+                if (ChangedLimits(PrimarySearchState.Bind(subtree), built).Contains(path, StringComparer.Ordinal))
+                {
+                    changed.Add(ChangedDuringStartup(path));
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                changed.Add(ChangedDuringStartup(path));
+            }
         }
 
-        // The three limits and their parents, relative to the section; nothing else is read.
-        static bool IsLimit(string key) =>
-            LimitKeys.Any(limit => limit.Equals(key, StringComparison.OrdinalIgnoreCase)
-                || limit.StartsWith(key + ConfigurationPath.KeyDelimiter, StringComparison.OrdinalIgnoreCase));
+        return [.. changed];
+
+        // The three limits, everything under them, and their parents, relative to the section; nothing else is read.
+        static bool IsLimitOrParent(string key) =>
+            LimitKeys.Any(limit => IsAtOrUnder(key, limit) || limit.StartsWith(key + ConfigurationPath.KeyDelimiter, StringComparison.OrdinalIgnoreCase));
+
+        static bool IsAtOrUnder(string key, string limit) =>
+            key.Equals(limit, StringComparison.OrdinalIgnoreCase)
+            || key.StartsWith(limit + ConfigurationPath.KeyDelimiter, StringComparison.OrdinalIgnoreCase);
     }
 
     private static readonly string[] LimitKeys = ["Timeouts:BackendCall", "Limits:MaxResponseBytes", "Tokens:MaxInlineTokenBytes"];
 
-    private static IEnumerable<string> CapturedLimitPaths(BuilderCaptures built) =>
-        [.. built.Transport is null ? [] : new[] { BackendCallPath, MaxResponseBytesPath }, .. built.InlineLimit is null ? [] : new[] { InlineLimitPath }];
+    // The captured limits, each as its key relative to the section and its full path.
+    private static IEnumerable<(string Key, string Path)> CapturedLimits(BuilderCaptures built) =>
+        [
+            .. built.Transport is null ? [] : new[] { (LimitKeys[0], BackendCallPath), (LimitKeys[1], MaxResponseBytesPath) },
+            .. built.InlineLimit is null ? [] : new[] { (LimitKeys[2], InlineLimitPath) },
+        ];
 
     // Host and Shards entirely; of Writes, only the switch (and Writes itself, when it is a value), not other settings under it.
     private static bool IsCovered(string key)

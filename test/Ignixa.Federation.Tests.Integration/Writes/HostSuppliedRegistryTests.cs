@@ -65,6 +65,33 @@ public sealed class HostSuppliedRegistryTests
         failure.ShouldBeNull();
     }
 
+    /// <summary>
+    /// A container that cannot say whether a registry is registered (it does not expose <c>IServiceProviderIsService</c>,
+    /// so the startup check records "unknown") is not taken to have none: the profile-free checks run, then the registry
+    /// it returns is resolved and compared, so a host-supplied registry reading a shard as another principal still fails.
+    /// Not registered is the only state in which nothing is resolved.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WhenTheContainerCannotSayWhatIsRegistered_TheRegistryIsStillResolvedAndCompared(bool writes)
+    {
+        var setup = new SearchHostSetup();
+        QualifiedWriteTests.Configure(setup, enabled: writes);
+        IConfigurationRoot configuration = new ConfigurationBuilder().AddInMemoryCollection(setup.Settings).Build();
+        BuilderCaptures captures = BuilderCaptures.None with { Host = SearchHostSettings.Read(configuration) };
+        int resolved = 0;
+
+        FederationPolicy Capture(bool? registered, ShardRegistry registry) => FederationPolicy.Capture(
+            configuration, captures with { ReadTransport = () => { resolved++; return registry; }, ReadTransportRegistered = registered });
+
+        Capture(registered: null, Registry(shard0ClientId: OtherReader)).Failures.ShouldBe([WriteSettings.TransportMismatch]);
+        Capture(registered: null, Registry(shard0ClientId: null)).Failures.ShouldBeEmpty();
+        resolved.ShouldBe(2);
+        Capture(registered: false, Registry(shard0ClientId: OtherReader)).Failures.ShouldBeEmpty();
+        resolved.ShouldBe(2, "a registry known not to be registered is never resolved");
+    }
+
     // The fixture's two shards (SearchWorld), with shard 0 read as a user-assigned identity when a client id is given.
     private static ShardRegistry Registry(string? shard0ClientId)
     {

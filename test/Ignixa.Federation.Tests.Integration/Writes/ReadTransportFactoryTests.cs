@@ -66,12 +66,23 @@ public sealed class ReadTransportFactoryTests
     [InlineData("Federation:Shards:0:Id", LongId, "Federation:Shards:0:Id", false)]
     [InlineData("Federation:Shards:0:Auth:Type", "Kerberos", "Federation:Shards:0:Auth:Type", true)]
     [InlineData("Federation:Shards:0:Auth:Type", "Kerberos", "Federation:Shards:0:Auth:Type", false)]
-    public async Task AThrowingRegistryFactory_IsNotResolved_WhileAShardFailsAProfileFreeCheck(string key, string value, string path, bool writes)
+    [InlineData("Federation:Shards:0:Profile", " ", "Federation:Shards:0:Profile", true)]
+    [InlineData("Federation:Shards:0:Profile", " ", "Federation:Shards:0:Profile", false)]
+    [InlineData("Federation:Shards:0:Profile", null, "Federation:Shards:0:Profile", false)]
+    public async Task AThrowingRegistryFactory_IsNotResolved_WhileAShardFailsAProfileFreeCheck(string key, string? value, string path, bool writes)
     {
         ArgumentNullException.ThrowIfNull(key);
         var setup = new SearchHostSetup();
         QualifiedWriteTests.Configure(setup, enabled: writes);
-        setup.Settings[key] = value;
+        if (value is null)
+        {
+            setup.Settings.Remove(key);
+        }
+        else
+        {
+            setup.Settings[key] = value;
+        }
+
         int resolved = 0;
 
         Exception failure = await Should.ThrowAsync<Exception>(async () =>
@@ -95,7 +106,11 @@ public sealed class ReadTransportFactoryTests
 
         failure.ShouldBeOfType<OptionsValidationException>().Message.ShouldStartWith($"{path}:");
         failure.ToString().ShouldNotContain(Secret);
-        failure.ToString().ShouldNotContain(value);
+        if (!string.IsNullOrWhiteSpace(value))
+        {
+            failure.ToString().ShouldNotContain(value);
+        }
+
         resolved.ShouldBe(0, "the factory is not resolved while a profile-free shard check fails");
     }
 }

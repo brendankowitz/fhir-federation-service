@@ -76,7 +76,9 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   `Limits:MaxResponseBytes` and the stock Redis `Tokens:MaxInlineTokenBytes` fail the same way
   (`Federation:Timeouts:BackendCall`, `Federation:Limits:MaxResponseBytes`, `Federation:Tokens:MaxInlineTokenBytes`),
   and since #95 they are compared again during startup validation, however early the settings copy was resolved (the
-  request pipeline resolves it), so a change to them in between also fails startup. Stop the reload churn and restart.
+  request pipeline resolves it), so a change to them in between also fails startup, including a defaulted limit reloaded
+  into an object (a child such as `Federation:Limits:MaxResponseBytes:Nested` appearing), which now fails with the
+  limit's own path instead of being bound as the default. Stop the reload churn and restart.
 - **Startup validation is the freeze point.** The settings captured and checked when startup validation succeeds are
   what the host serves. Any later change, even one made before the first request, changes nothing for `Federation:Host`
   (including `Roles` and `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row, or for any other
@@ -95,13 +97,22 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   (seeded, published or admitted) that reads a shard as a different principal from the shard's configured `Auth` is
   refused with `Federation:Shards: the view reads a shard as a different principal from the shard's configured Auth.` (at
   startup the host fails to start; later the serving view keeps serving). The same principal under another audience is
-  accepted. Who: hosts that register their own `ShardRegistry` or publish their own views. Fix: build them from the
+  accepted. Read as the same principal means: both system-assigned managed identity; the same user-assigned client id;
+  or, for client credentials, the same client id in the same tenant (a tenant named by GUID in one place and by domain
+  in the other is treated as different and refused), because a multitenant app is a different service principal in
+  each tenant. Who: hosts that register their own `ShardRegistry` or publish their own views. Fix: build them from the
   configured shards and credentials.
+- **A host-supplied registry factory now runs at startup** (#95). A registered `ShardRegistry` is resolved during startup
+  validation to compare it with `Federation:Shards`, so a factory that throws, or that needs services only available
+  later, now stops the host instead of failing on first use. This also applies when the container cannot say whether a
+  `ShardRegistry` is registered (no `IServiceProviderIsService`): the registry it returns is resolved and compared.
 - **A custom read transport with an invalid shard** (#95). With a host-supplied `ShardRegistry` registered, a shard that
   fails a check needing no backend profile (an over-long id, a malformed base URL or alias, an unsupported credential
   type) used to reach the registry's factory, which could fail first with its own error, or be reported as
   `Federation:Shards does not match the shards of the registered read transport ...`. The factory is now not resolved:
-  startup fails with the shard's own path-only message. A section overlay under a shard row whose key is not a decimal
+  startup fails with the shard's own path-only message. An omitted or blank `Profile` is one of these checks
+  (`Federation:Shards:{n}:Profile: must name a supplied backend profile.`); that the profile exists is still checked
+  after the factory runs. A section overlay under a shard row whose key is not a decimal
   index now fails with the shard-list message, which never echoes the key, instead of the overlay message naming it.
 - **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
   so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
