@@ -85,8 +85,34 @@ public sealed class ShardRegistry
     {
         ArgumentNullException.ThrowIfNull(shards);
         ArgumentNullException.ThrowIfNull(profiles);
+        return Validate(shards, IndexProfiles(profiles), writesEnabled, out registry, out errors);
+    }
 
-        Dictionary<string, BackendProfile> profilesByName = IndexProfiles(profiles);
+    /// <summary>
+    /// Runs every check <see cref="TryCreate(IEnumerable{ShardOptions}, IEnumerable{BackendProfile}, bool, out ShardRegistry?, out IReadOnlyList{string})"/>
+    /// runs that needs no backend profile: each shard's id, alias, base URL and link aliases (and their uniqueness), its
+    /// credential, and, when <paramref name="writesEnabled"/>, its write credential and its separation from the read one.
+    /// A caller runs it before resolving anything that needs profiles, so a profile source can never mask these failures.
+    /// </summary>
+    /// <param name="shards">The configured shards, in ordinal order.</param>
+    /// <param name="writesEnabled">Whether write credentials are read, as for <c>TryCreate</c>.</param>
+    /// <returns>Every problem, each prefixed with its configuration path, as <c>TryCreate</c> reports it; empty when none.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="shards"/> is <see langword="null"/>.</exception>
+    public static IReadOnlyList<string> CheckWithoutProfiles(IEnumerable<ShardOptions> shards, bool writesEnabled)
+    {
+        ArgumentNullException.ThrowIfNull(shards);
+        _ = Validate(shards, profilesByName: null, writesEnabled, out _, out IReadOnlyList<string> errors);
+        return errors;
+    }
+
+    // Without profiles, nothing that needs one is checked and no registry is built.
+    private static bool Validate(
+        IEnumerable<ShardOptions> shards,
+        Dictionary<string, BackendProfile>? profilesByName,
+        bool writesEnabled,
+        out ShardRegistry? registry,
+        out IReadOnlyList<string> errors)
+    {
         ShardOptions?[] input = [.. shards];
         var found = new List<string>();
         if (input.Length == 0)
@@ -119,7 +145,8 @@ public sealed class ShardRegistry
                 }
             }
 
-            if (options.Profile is null || !profilesByName.TryGetValue(options.Profile, out BackendProfile? profile))
+            BackendProfile? profile = null;
+            if (profilesByName is not null && (options.Profile is null || !profilesByName.TryGetValue(options.Profile, out profile)))
             {
                 found.Add($"{path}:Profile: must name a supplied backend profile.");
                 profile = null;
@@ -142,7 +169,7 @@ public sealed class ShardRegistry
             }
         }
 
-        registry = found.Count == 0 ? new ShardRegistry(descriptors) : null;
+        registry = found.Count == 0 && profilesByName is not null ? new ShardRegistry(descriptors) : null;
         errors = found.AsReadOnly();
         return registry is not null;
     }

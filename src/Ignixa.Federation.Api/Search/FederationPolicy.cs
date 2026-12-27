@@ -219,7 +219,8 @@ internal sealed partial class FederationPolicy
             services.GetService<ShardRegistry>,
             services.GetService<ShardTransportCapture>(),
             services.GetService<StockRedisContinuations.InlineLimitCapture>(),
-            security));
+            security,
+            services.GetService<IServiceProviderIsService>()?.IsService(typeof(ShardRegistry)) == true));
         services.AddSingleton(services => Capture(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
         services.AddSingleton<IValidateOptions<StartupCheck>>(services => new Validator(
             services.GetRequiredService<FederationPolicy>(), services.GetRequiredService<IConfiguration>(), services.GetRequiredService<BuilderCaptures>()));
@@ -291,10 +292,19 @@ internal sealed partial class FederationPolicy
 
         // A registered read transport, with writes on or off, must read the copy's shards as the copy's principals: code that
         // registers its own transport controls its own credentials, but the gateway refuses one that differs. It is resolved
-        // only once the write settings hold, so it can never mask their path-only failures.
-        if (writeFailures.Count == 0 && built.ReadTransport() is { } readTransport && !WriteSettings.DescribesReadTransport(options.Shards, readTransport))
+        // only once the write settings and every shard check that needs no profile hold, so nothing it does can mask their
+        // path-only failures.
+        if (writeFailures.Count == 0 && built.ReadTransportRegistered)
         {
-            changed.Add(WriteSettings.TransportMismatch);
+            IReadOnlyList<string> shardFailures = ShardRegistry.CheckWithoutProfiles(options.Shards, writes.Enabled);
+            if (shardFailures.Count > 0)
+            {
+                changed.AddRange(ConfiguredPaths(shardFailures, settings));
+            }
+            else if (built.ReadTransport() is { } readTransport && !WriteSettings.DescribesReadTransport(options.Shards, readTransport))
+            {
+                changed.Add(WriteSettings.TransportMismatch);
+            }
         }
 
         // The transport and the stock Redis continuations consume what the builder read; the copy must hold the same values.

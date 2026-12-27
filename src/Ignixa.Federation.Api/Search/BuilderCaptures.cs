@@ -20,12 +20,17 @@ namespace Ignixa.Federation.Api.Search;
 /// The security capture (<c>Host</c>, <c>Writes:Enabled</c> and every <c>Shards</c> row) the read host and catalog transport were
 /// built from, which the copy takes those settings from; <see langword="null"/> for a copy checked on its own.
 /// </param>
+/// <param name="ReadTransportRegistered">
+/// Whether a read transport registry is registered, known without resolving it, so the shard checks that need no profile
+/// can run (and fail) before <paramref name="ReadTransport"/> is called.
+/// </param>
 internal sealed record BuilderCaptures(
     SearchHostSettings? Host,
     Func<ShardRegistry?> ReadTransport,
     ShardTransportCapture? Transport,
     StockRedisContinuations.InlineLimitCapture? InlineLimit,
-    ConfigurationCapture? Security = null)
+    ConfigurationCapture? Security = null,
+    bool ReadTransportRegistered = false)
 {
     /// <summary>Gets a capture of nothing, for a copy checked on its own.</summary>
     public static BuilderCaptures None { get; } = new(null, static () => null, null, null);

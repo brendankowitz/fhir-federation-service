@@ -159,14 +159,14 @@ public sealed class WriteSplitCaptureTests
     }
 
     /// <summary>
-    /// v1 never resolved a registry at startup for writes, so with writes off the startup check must not resolve the read
-    /// transport's registry: a custom factory for it must not run, or fail, because of write settings that are ignored.
-    /// With writes on it is resolved once, to compare each write credential with it.
+    /// With writes on or off, the startup check resolves a registered read transport's registry once, to check that it
+    /// reads the configured shards as the configured principals (#95). With writes off the ignored write settings play no
+    /// part in it.
     /// </summary>
     [Theory]
-    [InlineData(false, 0)]
+    [InlineData(false, 1)]
     [InlineData(true, 1)]
-    public async Task TheStartupCheck_ResolvesTheReadTransport_OnlyWhenWritesAreOn(bool writesEnabled, int resolutions)
+    public async Task TheStartupCheck_ResolvesTheReadTransportOnce_WithWritesOnOrOff(bool writesEnabled, int resolutions)
     {
         var setup = new SearchHostSetup();
         QualifiedWriteTests.Configure(setup);
