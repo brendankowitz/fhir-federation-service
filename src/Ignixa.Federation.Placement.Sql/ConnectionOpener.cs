@@ -26,19 +26,39 @@ internal static class ConnectionOpener
     /// <param name="cancellationToken">Cancels an attempt or the wait between attempts; cancellation is never retried.</param>
     /// <returns>A task that completes when the connection is open.</returns>
     /// <exception cref="SqlException">A failure that is not transient, or the third transient failure.</exception>
-    public static async Task OpenAsync(SqlConnection connection, CancellationToken cancellationToken)
+    public static Task OpenAsync(SqlConnection connection, CancellationToken cancellationToken) =>
+        OpenAsync(connection.OpenAsync, IsTransient, TimeProvider.System, cancellationToken);
+
+    /// <summary>
+    /// The retry loop of <see cref="OpenAsync(SqlConnection, CancellationToken)"/>, over any open, classifier and clock.
+    /// </summary>
+    /// <remarks>
+    /// The classifier is a parameter only because a <see cref="SqlException"/> cannot be constructed outside SqlClient;
+    /// tests pass their own exception and classifier, and production always passes <see cref="IsTransient(Exception)"/>.
+    /// </remarks>
+    /// <param name="open">Makes one attempt to open the connection.</param>
+    /// <param name="isTransient">Whether a later attempt can succeed after a failed one.</param>
+    /// <param name="time">The clock the waits between attempts run on.</param>
+    /// <param name="cancellationToken">Cancels an attempt or the wait between attempts; cancellation is never retried.</param>
+    /// <returns>A task that completes when an attempt succeeds.</returns>
+    /// <exception cref="Exception">A failure that is not transient, or the third transient failure, as thrown.</exception>
+    internal static async Task OpenAsync(
+        Func<CancellationToken, Task> open,
+        Func<Exception, bool> isTransient,
+        TimeProvider time,
+        CancellationToken cancellationToken)
     {
         for (int attempt = 0; ; attempt++)
         {
             try
             {
-                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                await open(cancellationToken).ConfigureAwait(false);
                 return;
             }
-            catch (SqlException error) when (
-                attempt < Backoff.Length && !cancellationToken.IsCancellationRequested && IsTransient(error))
+            catch (Exception error) when (
+                attempt < Backoff.Length && !cancellationToken.IsCancellationRequested && isTransient(error))
             {
-                await Task.Delay(Backoff[attempt], cancellationToken).ConfigureAwait(false);
+                await Task.Delay(Backoff[attempt], time, cancellationToken).ConfigureAwait(false);
             }
         }
     }
@@ -48,6 +68,7 @@ internal static class ConnectionOpener
     /// <returns><see langword="true"/> when the error is transient.</returns>
     public static bool IsTransient(int number) => TransientNumbers.Contains(number);
 
-    private static bool IsTransient(SqlException error) =>
-        error.Errors.Cast<SqlError>().Any(item => IsTransient(item.Number));
+    // Only a SqlException is classified; anything else, including cancellation, fails at once.
+    internal static bool IsTransient(Exception error) =>
+        error is SqlException sql && sql.Errors.Cast<SqlError>().Any(item => IsTransient(item.Number));
 }
