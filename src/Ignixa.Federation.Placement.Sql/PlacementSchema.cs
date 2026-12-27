@@ -28,13 +28,18 @@ public static class PlacementSchema
     // or procedure call returns with a different @@TRANCOUNT. It does not stop the batch, even under XACT_ABORT.
     private const int TransactionCountMismatch = 266;
 
+    // Never the placement store. Without a database the login's default is used, which may be any of these or another
+    // application's database.
+    private static readonly string[] SystemDatabases = ["master", "model", "msdb", "tempdb"];
+
     /// <summary>
     /// Applies the scripts this binary embeds that the database has not yet applied, in set order and then version order.
     /// Each script commits atomically with its history row.
     /// </summary>
     /// <param name="connectionString">
-    /// A migrator identity's connection string. The runner opens its own unpooled connection from it, so closing that
-    /// connection always ends the session and releases the applock.
+    /// A migrator identity's connection string, naming the placement database with <c>Initial Catalog</c> or
+    /// <c>Database</c>. The runner opens its own unpooled connection from it, so closing that connection always ends the
+    /// session and releases the applock.
     /// </param>
     /// <param name="options">The applock and statement lock timeouts; <see langword="null"/> uses the defaults.</param>
     /// <param name="cancellationToken">Cancels waiting for the lock or running a script; the running script rolls back.</param>
@@ -48,6 +53,11 @@ public static class PlacementSchema
     /// runs by the changed transaction count or <c>CURRENT_TRANSACTION_ID()</c>; one whose EXEC or procedure call changed
     /// the count raises SQL Server error 266, which is converted here, with that <see cref="SqlException"/> as the inner
     /// exception.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="connectionString"/> is blank or does not parse, or does not name an application database: its
+    /// <c>Initial Catalog</c> is missing, blank or a system database (<c>master</c>, <c>model</c>, <c>msdb</c> or
+    /// <c>tempdb</c>). Thrown before any connection is opened.
     /// </exception>
     /// <exception cref="PlacementMigrationLockException">The applock was not granted, usually because another migrator held it for the whole timeout.</exception>
     /// <exception cref="SqlException">
@@ -65,7 +75,7 @@ public static class PlacementSchema
         PlacementMigrationOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        RequireApplicationDatabase(connectionString);
         return MigrateAsync(MigrationCatalog.Default, connectionString, options ?? new PlacementMigrationOptions(), cancellationToken);
     }
 
@@ -80,16 +90,50 @@ public static class PlacementSchema
     /// ledger is used.
     /// </remarks>
     /// <param name="connectionString">
-    /// The runtime identity's connection string. It needs <c>SELECT</c> on <c>[control].[SchemaMigration]</c> and
-    /// <c>VIEW DEFINITION</c> on each registered schema that has applied scripts.
+    /// The runtime identity's connection string, naming the placement database with <c>Initial Catalog</c> or
+    /// <c>Database</c>. It needs <c>SELECT</c> on <c>[control].[SchemaMigration]</c> and <c>VIEW DEFINITION</c> on each
+    /// registered schema that has applied scripts.
     /// </param>
     /// <param name="cancellationToken">Cancels the checks.</param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="connectionString"/> is blank or does not parse, or does not name an application database: its
+    /// <c>Initial Catalog</c> is missing, blank or a system database (<c>master</c>, <c>model</c>, <c>msdb</c> or
+    /// <c>tempdb</c>). Thrown before any connection is opened.
+    /// </exception>
     /// <exception cref="PlacementSchemaException">The database does not match; <see cref="PlacementSchemaException.Kind"/> says how.</exception>
     /// <exception cref="SqlException">The connection or a metadata query failed.</exception>
     public static Task VerifyAsync(string connectionString, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        RequireApplicationDatabase(connectionString);
         return VerifyAsync(MigrationCatalog.Default, connectionString, cancellationToken);
+    }
+
+    // Both entry points check this synchronously, before any connection exists. Without a database the session would
+    // land in the login's default database, which may belong to another application, and the schema would be created or
+    // checked there. SqlConnectionStringBuilder keeps the value as written, so whitespace and one pair of enclosing
+    // brackets are removed before comparing.
+    private static void RequireApplicationDatabase(string connectionString)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        string database = new SqlConnectionStringBuilder(connectionString).InitialCatalog.Trim();
+        if (database.Length >= 2 && database[0] == '[' && database[^1] == ']')
+        {
+            database = database[1..^1].Replace("]]", "]", StringComparison.Ordinal).Trim();
+        }
+
+        if (database.Length == 0)
+        {
+            throw new ArgumentException(
+                "The connection string must name the placement database with Initial Catalog or Database; without one the session uses the login's default database, which may belong to another application.",
+                nameof(connectionString));
+        }
+
+        if (SystemDatabases.Contains(database, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                string.Create(CultureInfo.InvariantCulture, $"The connection string names the system database '{database}'; it must name the placement database."),
+                nameof(connectionString));
+        }
     }
 
     /// <summary>Applies <paramref name="catalog"/>; the public overload passes <see cref="MigrationCatalog.Default"/>.</summary>

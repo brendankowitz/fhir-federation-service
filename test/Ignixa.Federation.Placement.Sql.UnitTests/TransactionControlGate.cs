@@ -17,7 +17,7 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// Refused anywhere outside a procedure body, including inside <c>IF</c>, <c>WHILE</c>, <c>BEGIN…END</c> and
 /// <c>TRY…CATCH</c>: <c>BEGIN [DISTRIBUTED] TRAN[SACTION]</c>, <c>COMMIT</c>, <c>ROLLBACK</c> and <c>SAVE TRAN</c> in
 /// every form, <c>USE</c>, <c>SET XACT_ABORT</c>, <c>SET IMPLICIT_TRANSACTIONS</c>, <c>SET ANSI_DEFAULTS</c> (which
-/// sets implicit transactions with it), and every procedure call. A script that does not parse is refused too.
+/// sets implicit transactions with it), <c>SET LOCK_TIMEOUT</c> (the runner sets it), and every procedure call. A script that does not parse is refused too.
 /// </para>
 /// <para>
 /// A procedure call runs a body the gate never sees inside the runner's transaction, including one an earlier
@@ -160,6 +160,14 @@ internal static class TransactionControlGate
             if (node.Options.HasFlag(SetOptions.AnsiDefaults))
             {
                 Refuse(node, "SET ANSI_DEFAULTS", RunnerOwnsTransaction);
+            }
+        }
+
+        public override void Visit(GeneralSetCommand node)
+        {
+            if (node.CommandType == GeneralSetCommandType.LockTimeout)
+            {
+                Refuse(node, "SET LOCK_TIMEOUT", "the runner sets the statement lock timeout from its options");
             }
         }
 

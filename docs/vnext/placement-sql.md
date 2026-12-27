@@ -51,6 +51,7 @@ In every case where the runner's transaction ended, nothing is recorded for the 
 - `BEGIN TRAN`/`BEGIN TRANSACTION`, `BEGIN DISTRIBUTED TRANSACTION`, `COMMIT`, `ROLLBACK` and `SAVE TRAN`/`SAVE TRANSACTION`, in any form, wherever they appear: mid-line, after a comment, inside `IF`/`WHILE`/`BEGIN…END`/`TRY…CATCH`, and inside trigger and function bodies;
 - `USE`;
 - `SET XACT_ABORT`, `SET IMPLICIT_TRANSACTIONS` and `SET ANSI_DEFAULTS` (which sets implicit transactions with it), either value: the runner sets the session's transaction behaviour;
+- `SET LOCK_TIMEOUT`: the runner sets the statement lock timeout from `PlacementMigrationOptions.StatementLockTimeout`;
 - every procedure call: `EXEC` or `EXECUTE` of a named procedure under any schema, quoting or case, a bare procedure name as the batch's first statement, `EXEC @variable`, `EXEC @r = …` and `INSERT … EXEC`, wherever it appears, including inside `IF`/`WHILE`/`BEGIN…END`/`TRY…CATCH` and inside an `EXEC` literal. The called procedure's body runs inside the runner's transaction and the gate never sees it, even when an earlier migration created it, so the gate refuses the call. `sp_releaseapplock` is named in the message, since it would release the runner's migration lock. The only exceptions are `sp_executesql` (next item) and a short allow-list of system procedures in the gate, each with why it cannot touch the transaction; the list is empty because no shipped script calls one. Both match only an unqualified or `sys`-qualified name with no database or server part, so `[demo].[sp_executesql]`, `master..sp_executesql` or a linked-server name is refused as a call;
 - `EXEC` of anything but a single string literal (a concatenation or a variable), and `sp_executesql` with a statement that is not a single string literal. A literal is parsed and checked by the same rules, so `EXEC(N'COMMIT')` is refused and `EXEC(N'SELECT ''COMMIT''')` is allowed;
 - `EXEC` of the other system procedures that run a string or a prepared statement, outright, under any schema, quoting or case: `sp_sqlexec`, `sp_prepare`, `sp_prepexec`, `sp_execute`, `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec` and `sp_cursorexecute`;
@@ -86,6 +87,8 @@ Both entry points enforce it through `sys.columns`, `sys.objects`, `sys.table_ty
 ## Identities and grants
 
 Two identities use the database. Neither needs a server-level permission.
+
+Both connection strings must name the placement database with `Initial Catalog` (or `Database`). `MigrateAsync` and `VerifyAsync` throw `ArgumentException`, before opening any connection, when it is missing, empty or blank, because the session would otherwise use the login's default database, which may belong to another application, or when it is `master`, `model`, `msdb` or `tempdb`, compared case-insensitively after removing surrounding whitespace and one pair of enclosing brackets.
 
 The **migrator** runs `MigrateAsync` as a deployment step. This runner requires it to be a member of `db_owner`: it checks the membership first and refuses anyone else with `NotMigrator`, and its applock uses the `db_owner` principal (see [Applock and timeout](#applock-and-timeout)). That is the runner's rule, not SQL Server's; the DDL itself needs less.
 

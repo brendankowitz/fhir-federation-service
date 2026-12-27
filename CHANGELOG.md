@@ -25,7 +25,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   with an `InvalidOperationException`. A script whose `EXEC` or called procedure changes the transaction count (SQL
   Server error 266) is refused with `ScriptChangedSession` too, rather than a raw `SqlException`, and either refusal
   says the work may be committed whenever the runner's transaction ended. A ScriptDom unit-test gate keeps shipped
-  scripts from controlling their transaction, session or applock at all.
+  scripts from controlling their transaction, session or applock at all, including a top-level `SET LOCK_TIMEOUT`,
+  which the runner sets (it stays allowed inside a procedure body).
+- **Placement.Sql: `MigrateAsync` and `VerifyAsync` require the connection string to name an application database.**
+  They throw `ArgumentException` before opening any connection when `Initial Catalog`/`Database` is missing, empty or
+  blank, which would run against the login's default database, possibly another application's, or names `master`,
+  `model`, `msdb` or `tempdb` (in any case, with brackets or surrounding whitespace).
 - **Placement.Sql gate: refuses every procedure call and trigger in a migration script.** A call runs a body the gate
   never checks inside the runner's transaction, including a procedure an earlier migration created, so `EXEC` of a
   named or variable procedure, a bare procedure name and `INSERT … EXEC` are refused outside a procedure body, except
