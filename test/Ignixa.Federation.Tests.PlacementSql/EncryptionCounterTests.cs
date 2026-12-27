@@ -60,6 +60,33 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[EncryptionCounter];")).ShouldBe(1, "the runtime never inserts a row");
     }
 
+    // #141: a database that forces delayed durability could lose a reservation already handed out, so nothing is counted:
+    // the counter reports it, the sealing's take is 503, and Reserved does not change.
+    [Fact]
+    public async Task UnderForcedDelayedDurability_AReservationIsRefused_AndNothingIsCounted()
+    {
+        await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;");
+        var counter = new SqlEncryptionCounter(db.ConnectionString);
+
+        (await counter.ReserveAsync(1, 1024, Ct)).ShouldBe(EncryptionReservation.DurabilityForced);
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => new ReplayFactSealing(new TestReplayFactProtector(), counter).TakeAsync(1, Ct));
+
+        (await ReservedAsync(db, 1)).ShouldBe(0);
+    }
+
+    // #141: ALLOWED only lets a transaction opt in; the reservation's autocommitted UPDATE never does.
+    [Fact]
+    public async Task UnderAllowedDelayedDurability_ReservationsAreGranted()
+    {
+        await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = ALLOWED;");
+
+        (await new SqlEncryptionCounter(db.ConnectionString).ReserveAsync(1, 1024, Ct)).ShouldBe(EncryptionReservation.Granted(1024));
+        (await ReservedAsync(db, 1)).ShouldBe(1024);
+    }
+
     // Repeated in the test body so one CI run exercises the cut several times; each attempt uses its own relay. An attempt
     // whose reservation went out on a connection opened after arming is not a cut: the relay lets it through and the attempt
     // is repeated, up to MaxAttempts. A test where no attempt cut the reservation fails; it never passes without a cut.

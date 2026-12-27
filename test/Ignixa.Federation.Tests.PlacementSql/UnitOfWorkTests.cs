@@ -51,6 +51,24 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1);
     }
 
+    // #141: ALLOWED lets a transaction opt in to delayed durability, but a unit's COMMIT never does, so units run.
+    [Fact]
+    public async Task UnderAllowedDelayedDurability_AUnitCommits()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = ALLOWED;");
+
+        int result = await Units(db).RunAsync(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
+        {
+            await ProbeAsync(unit, 1, token);
+            await unit.CommitAsync([], token);
+            return 42;
+        }, Ct);
+
+        result.ShouldBe(42);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1);
+    }
+
     // No switch or seam lets a catalog change commit: A3.3a seals ledger changes only.
     [Fact]
     public async Task AUnitWithAnEffectiveChange_IsRefused_RolledBack_AndNeverRestarted()
@@ -84,7 +102,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
     }
 
-    public static TheoryData<string> FenceFaults => ["another expected database", "stored name in another case", "stored name with a trailing space", "another activation", "a closed gate", "no activation row", "another stored key lineage", "a lock set from another lineage"];
+    public static TheoryData<string> FenceFaults => ["another expected database", "stored name in another case", "stored name with a trailing space", "another activation", "a closed gate", "no activation row", "another stored key lineage", "a lock set from another lineage", "delayed durability forced"];
 
     /// <summary>
     /// F is verified before any K lock and before the body: with a K key held elsewhere and a five-minute lock timeout, a
@@ -109,6 +127,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             case "no activation row": await db.ExecuteAsync("DELETE FROM [unit].[Activation];"); break;
             case "another stored key lineage": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [KeyId] = 'federation-key-2';"); break;
             case "a lock set from another lineage": locks = PlacementLockSet.Create([PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('1', 64), "federation-key-2")]); break;
+            case "delayed durability forced": await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;"); break;
         }
 
         await using AppLockSession holder = await AppLockSession.OpenAsync(db);
