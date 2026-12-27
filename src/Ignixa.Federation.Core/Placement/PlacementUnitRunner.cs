@@ -57,7 +57,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// <b>Body.</b> The body does SQL and Blob evidence work only: no shard I/O, no dispatch, publication or
-/// acknowledgement. It completes its unit through <see cref="IPlacementUnitOfWork.CommitAsync"/>, with an empty
+/// acknowledgement. The one exception is a dispatch authorization unit's single bounded, authorization-only read of the
+/// shard's current lineage from the external lineage register (<c>CurrentAsync</c>, or <c>FindRecoveryAsync</c> while
+/// a recovery is open), taken inside the unit after its stages; if that read times out, the unit's transaction aborts
+/// and the unit rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable, because a
+/// recovery can advance between that read and the commit. The body completes its unit through
+/// <see cref="IPlacementUnitOfWork.CommitAsync"/>, with an empty
 /// evidence list when it made no effective change. The runner reads <see cref="IPlacementUnitOfWork.Outcome"/> before
 /// disposing the unit and returns the body's result only for
 /// <see cref="PlacementUnitOutcome.CommittedAndSealed"/> or <see cref="PlacementUnitOutcome.NoEffectiveChange"/>.

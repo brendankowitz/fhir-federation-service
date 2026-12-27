@@ -485,10 +485,12 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         && durable.Dependencies.SequenceEqual(built.Dependencies);
 
     // The same decision as the one appended: everything but the time, which adoption may keep from an earlier append.
-    private static bool SameDecision(EvidenceRecord durable, EvidenceRecord appended) =>
+    // The payload compares byte for byte (key version and ciphertext) and is never decrypted.
+    internal static bool SameDecision(EvidenceRecord durable, EvidenceRecord appended) =>
         durable.AttemptId == appended.AttemptId && durable.Stream == appended.Stream && durable.RecordKey == appended.RecordKey
         && durable.Sequence == appended.Sequence && durable.Transition == appended.Transition && durable.Target == appended.Target
         && durable.ActivationId == appended.ActivationId && durable.PrevHash == appended.PrevHash
+        && Equals(durable.Draft.Payload, appended.Draft.Payload)
         && durable.Facts.Count == appended.Facts.Count
         && durable.Facts.All(fact => appended.Facts.TryGetValue(fact.Key, out string? value) && string.Equals(value, fact.Value, StringComparison.Ordinal));
 
