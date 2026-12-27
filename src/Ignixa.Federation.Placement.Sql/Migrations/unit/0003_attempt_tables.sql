@@ -27,7 +27,8 @@ CREATE TABLE [unit].[Attempt]
     CONSTRAINT [UQ_Attempt_AttemptSeq] UNIQUE ([AttemptSeq]),
     CONSTRAINT [UQ_Attempt_AttemptId_AttemptSeq] UNIQUE ([AttemptId], [AttemptSeq]),
     CONSTRAINT [UQ_Attempt_AttemptId_Manifest] UNIQUE ([AttemptId], [ManifestContentHash]),
-    CONSTRAINT [CK_Attempt_Catalog] CHECK (([CatalogCount] = 0 AND [CatalogFirst] IS NULL) OR ([CatalogCount] > 0 AND [CatalogFirst] >= 1))
+    -- Both sides test CatalogFirst's nullness explicitly: a CHECK passes when it is UNKNOWN, and NULL >= 1 is UNKNOWN.
+    CONSTRAINT [CK_Attempt_Catalog] CHECK (([CatalogCount] = 0 AND [CatalogFirst] IS NULL) OR ([CatalogCount] > 0 AND [CatalogFirst] IS NOT NULL AND [CatalogFirst] >= 1))
 );
 
 CREATE TABLE [unit].[Receipt]
