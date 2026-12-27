@@ -221,7 +221,10 @@ groups:
           summary: "Replay key version {{ $labels.key_version }}{{ if $labels.job }} of {{ $labels.job }}{{ end }} has reserved at least 2^27 encryptions; make a new key version current."
 
       # A refill refused because the key version reached 2^28 (limit) or has no provisioned counter row (missing): every
-      # ledger write sealed under that version fails with 503 until a new, provisioned version is current. Each series is
+      # ledger write sealed under that version fails with 503 until a new, provisioned version is current. After a database
+      # restore, missing can mean a version first used after the backup: retire every version that could have sealed
+      # anything between the backup and the recovery, and provision a missing row at 0 only for a version that has
+      # demonstrably never sealed anything. Each series is
       # tested before aggregating: one that grew in 10 minutes, or one above 0 that did not exist 10 minutes ago. The
       # counter is created by its first refusal, so its first exported sample is already 1 and increase() alone would
       # never see that refusal. The same test makes a collection gap longer than about 10 minutes look new: the alert can
