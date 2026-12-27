@@ -39,7 +39,9 @@ public static class PlacementSchema
     /// <param name="connectionString">
     /// A migrator identity's connection string, naming the placement database with <c>Initial Catalog</c> or
     /// <c>Database</c>. The runner opens its own unpooled connection from it, so closing that connection always ends the
-    /// session and releases the applock.
+    /// session and releases the applock. The connection never joins an ambient <c>System.Transactions</c> transaction
+    /// (<c>Enlist=false</c>, whatever the string says): each script commits in the runner's own transaction even inside a
+    /// caller's <c>TransactionScope</c>, and that scope's rollback does not undo it.
     /// </param>
     /// <param name="options">The applock and statement lock timeouts; <see langword="null"/> uses the defaults.</param>
     /// <param name="cancellationToken">Cancels waiting for the lock or running a script; the running script rolls back.</param>
@@ -92,7 +94,8 @@ public static class PlacementSchema
     /// <param name="connectionString">
     /// The runtime identity's connection string, naming the placement database with <c>Initial Catalog</c> or
     /// <c>Database</c>. It needs <c>SELECT</c> on <c>[control].[SchemaMigration]</c> and <c>VIEW DEFINITION</c> on each
-    /// registered schema that has applied scripts.
+    /// registered schema that has applied scripts. The connection never joins an ambient <c>System.Transactions</c>
+    /// transaction (<c>Enlist=false</c>, whatever the string says).
     /// </param>
     /// <param name="cancellationToken">Cancels the checks.</param>
     /// <exception cref="ArgumentException">
@@ -107,6 +110,16 @@ public static class PlacementSchema
         RequireApplicationDatabase(connectionString);
         return VerifyAsync(MigrationCatalog.Default, connectionString, cancellationToken);
     }
+
+    /// <summary>
+    /// Parses <paramref name="connectionString"/> with enlistment in an ambient <c>System.Transactions</c> transaction
+    /// forced off, whatever the caller set. Each script must commit in the runner's own transaction: enlisted, the
+    /// connection would join the caller's transaction, which nests the runner's and decides whether anything commits.
+    /// </summary>
+    /// <param name="connectionString">The caller's connection string.</param>
+    /// <returns>A builder for the connection the runner or verifier opens.</returns>
+    internal static SqlConnectionStringBuilder Unenlisted(string connectionString) =>
+        new(connectionString) { Enlist = false };
 
     // Both entry points check this synchronously, before any connection exists. Without a database the session would
     // land in the login's default database, which may belong to another application, and the schema would be created or
@@ -151,7 +164,9 @@ public static class PlacementSchema
         // The applock belongs to the session. Connection resiliency could silently reopen a broken connection as a new
         // session without the lock, so it is off: a broken connection fails the migration instead. Only the open, before
         // the lock exists, is retried.
-        var builder = new SqlConnectionStringBuilder(connectionString) { Pooling = false, ConnectRetryCount = 0 };
+        SqlConnectionStringBuilder builder = Unenlisted(connectionString);
+        builder.Pooling = false;
+        builder.ConnectRetryCount = 0;
         await using var connection = new SqlConnection(builder.ConnectionString);
         await ConnectionOpener.OpenAsync(connection, cancellationToken).ConfigureAwait(false);
         string database = connection.Database;
@@ -207,12 +222,12 @@ public static class PlacementSchema
 
     /// <summary>Verifies against <paramref name="catalog"/>; the public overload passes <see cref="MigrationCatalog.Default"/>.</summary>
     /// <param name="catalog">The sets to verify against.</param>
-    /// <param name="connectionString">The runtime identity's connection string, used as given.</param>
+    /// <param name="connectionString">The runtime identity's connection string, used as given except that enlistment is off.</param>
     /// <param name="cancellationToken">Cancels the checks.</param>
     /// <returns>A task that completes when the database is verified.</returns>
     internal static async Task VerifyAsync(MigrationCatalog catalog, string connectionString, CancellationToken cancellationToken)
     {
-        await using var connection = new SqlConnection(connectionString);
+        await using var connection = new SqlConnection(Unenlisted(connectionString).ConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         await RequireReadCommittedSnapshotAsync(connection, cancellationToken).ConfigureAwait(false);

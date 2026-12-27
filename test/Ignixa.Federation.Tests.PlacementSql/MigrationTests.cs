@@ -1,3 +1,4 @@
+using System.Transactions;
 using Ignixa.Federation.Placement.Sql;
 using Shouldly;
 
@@ -23,6 +24,25 @@ public sealed class MigrationTests(SqlServerContainer sql)
         applied.ShouldBe(["control/0001_control_schema", "control/0002_schema_migration"]);
         (await db.ColumnAsync("SELECT CONCAT([Set], '/', [Version], ' ', [Name], ' ', CONVERT(varchar(64), [Sha256], 2)) FROM [control].[SchemaMigration] ORDER BY [Version];"))
             .ShouldBe(MigrationCatalog.Default.Sets[0].Scripts.Select(script => $"control/{script.Version} {script.Name} {Convert.ToHexString(script.Sha256.AsSpan())}"));
+        await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
+    }
+
+    // Each script commits in the runner's own transaction. An enlisted connection would join the caller's ambient
+    // transaction instead, so its rollback would undo every script and history row; an enlisted Verify could not open
+    // under an aborted one.
+    [Fact]
+    public async Task AmbientTransactionThatRollsBack_NeitherUndoesTheScripts_NorStopsVerify()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync();
+
+        using (new TransactionScope(TransactionScopeOption.Required, TransactionScopeAsyncFlowOption.Enabled))
+        {
+            (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).Count.ShouldBe(2);
+            Transaction.Current!.Rollback();
+            await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
+        }
+
+        (await db.HistoryAsync()).Count.ShouldBe(2);
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
     }
 

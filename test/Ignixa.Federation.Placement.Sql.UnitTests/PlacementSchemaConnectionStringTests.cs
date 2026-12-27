@@ -1,3 +1,4 @@
+using Microsoft.Data.SqlClient;
 using Shouldly;
 
 namespace Ignixa.Federation.Placement.Sql.UnitTests;
@@ -6,7 +7,7 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 /// Both entry points refuse a connection string that does not name the placement database, before opening any
 /// connection: without a database the login's default one would be used, and a system database is never the placement
 /// store. Each refusal is thrown synchronously, before a task exists, so no connection can have been attempted; the
-/// server is unroutable as well.
+/// server is unroutable as well. Both also turn off enlistment in an ambient transaction, whatever the caller set.
 /// </summary>
 public sealed class PlacementSchemaConnectionStringTests
 {
@@ -42,6 +43,18 @@ public sealed class PlacementSchemaConnectionStringTests
     {
         Should.Throw<ArgumentException>(() => PlacementSchema.VerifyAsync(connectionString))
             .ParamName.ShouldBe("connectionString");
+    }
+
+    [Theory]
+    [InlineData("Server=s;Database=placement;")]
+    [InlineData("Server=s;Database=placement;Enlist=true;")]
+    [InlineData("Server=s;Database=placement;enlist=True;Pooling=true;")]
+    public void Unenlisted_TurnsEnlistmentOff_EvenWhenTheCallerTurnedItOn(string connectionString)
+    {
+        var built = new SqlConnectionStringBuilder(PlacementSchema.Unenlisted(connectionString).ConnectionString);
+
+        built.Enlist.ShouldBeFalse();
+        built.InitialCatalog.ShouldBe("placement");
     }
 
     // A name that only contains a system database's name is an application database. The token is already cancelled,
