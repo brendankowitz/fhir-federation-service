@@ -561,11 +561,11 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     }
 
     /// <summary>
-    /// The session is killed before COMMIT's reply arrives: the outcome is unknown, never reported as rolled back, never
-    /// restarted, and with settlement stubbed the caller gets 503.
+    /// The session is killed before COMMIT is sent: the unit checks its transaction first, finds the session gone, and
+    /// reports the transaction rolled back (never sent, so never unknown), with 503 and no restart.
     /// </summary>
     [Fact]
-    public async Task AnUncertainCommit_IsUnknown_And503_WithoutRestart()
+    public async Task ASessionKilledBeforeCommitIsSent_IsRolledBack_And503_WithoutRestart()
     {
         await using TestDatabase db = await ActivatedAsync();
         int bodies = 0;
@@ -597,8 +597,44 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         }, Ct));
 
         bodies.ShouldBe(1);
+        commit.ShouldBe(SqlUnitCommit.RolledBack);
+        outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
+    }
+
+    /// <summary>
+    /// COMMIT is sent and the connection is lost before its reply arrives (a relay forwards COMMIT, waits for the server's
+    /// answer and drops the connection instead of passing it on). The unit cannot know the outcome: Unknown, 503, never
+    /// restarted and never reported rolled back. Here the server did commit, as a fresh connection shows.
+    /// </summary>
+    [Fact]
+    public async Task ACommitWhoseReplyIsLost_IsUnknown_And503_ThoughItCommitted()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        (int bodies, SqlUnitCommit commit, PlacementUnitOutcome outcome) =
+            await CommitThroughCutterAsync(db, TdsCommitCutter.CutMode.AfterCommitReachesTheServer);
+
+        bodies.ShouldBe(1);
         commit.ShouldBe(SqlUnitCommit.Unknown);
         outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1, "the server committed; only its reply was lost");
+    }
+
+    /// <summary>
+    /// COMMIT never reaches the server (the relay drops the connection instead of forwarding it). To the unit this looks
+    /// the same as a lost reply: Unknown and 503, never assumed rolled back. Here nothing committed.
+    /// </summary>
+    [Fact]
+    public async Task ACommitThatNeverReachesTheServer_IsUnknown_And503_AndNothingCommitted()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        (int bodies, SqlUnitCommit commit, PlacementUnitOutcome outcome) =
+            await CommitThroughCutterAsync(db, TdsCommitCutter.CutMode.BeforeCommitReachesTheServer);
+
+        bodies.ShouldBe(1);
+        commit.ShouldBe(SqlUnitCommit.Unknown);
+        outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
     }
 
     // A3.2 writes no seals, so a pending predecessor is never one it can settle: the stub never sends and the request is 503.
@@ -648,6 +684,40 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         }, Ct);
 
         result.ShouldBe(5);
+    }
+
+    // Runs one unit through a relay that cuts the connection at its COMMIT, after the body wrote one probe row.
+    private static async Task<(int Bodies, SqlUnitCommit Commit, PlacementUnitOutcome Outcome)> CommitThroughCutterAsync(
+        TestDatabase db, TdsCommitCutter.CutMode mode)
+    {
+        await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, mode);
+        var units = new SqlPlacementUnits(cutter.Through(db.ConnectionString), db.Name, Activation, KeyId, Long);
+        int bodies = 0;
+        SqlUnitCommit commit = SqlUnitCommit.NotSent;
+        PlacementUnitOutcome outcome = PlacementUnitOutcome.CommittedAndSealed;
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => units.RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
+        {
+            bodies++;
+            await ProbeAsync(unit, 1, token);
+
+            // The connection is idle here, so the relay frames from the next request on.
+            cutter.Arm();
+            try
+            {
+                await unit.CommitAsync([], token);
+            }
+            finally
+            {
+                commit = unit.Commit;
+                outcome = unit.Outcome;
+            }
+
+            return 0;
+        }, Ct));
+
+        await cutter.Cut.WaitAsync(Long, Ct);
+        return (bodies, commit, outcome);
     }
 
     private static PlacementLockKey Key(PlacementLockClass lockClass, char digit) =>

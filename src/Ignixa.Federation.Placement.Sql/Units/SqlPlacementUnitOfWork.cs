@@ -178,8 +178,10 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         if (!await IsLiveAsync().ConfigureAwait(false))
         {
-            // The transaction already ended without COMMIT, as after a deadlock or error the body swallowed: known not
-            // committed, so a rollback, never an unknown outcome and never success.
+            // The transaction already ended without this unit sending COMMIT, as after a deadlock or error the body
+            // swallowed, or the session's death. It is known not committed only because nothing else may end it: a
+            // provider never commits, rolls back or replaces the unit's transaction (ISqlUnitContext). So a rollback,
+            // never an unknown outcome and never success.
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }

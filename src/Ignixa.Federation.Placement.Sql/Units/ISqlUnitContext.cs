@@ -8,9 +8,18 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// take an application lock or dispose either object; the unit owns all of that.
 /// </summary>
 /// <remarks>
+/// <para>
+/// A provider must never commit, roll back or replace the unit's transaction, by API or by T-SQL (<c>COMMIT</c>,
+/// <c>ROLLBACK</c>, <c>BEGIN TRANSACTION</c>, <c>SAVE TRANSACTION</c> or a procedure that does). The unit's outcome rests on
+/// it: when the unit finds its transaction already ended before it sent COMMIT, it reports the transaction rolled back,
+/// which is true only because nothing but the server (a deadlock, an error under <c>XACT_ABORT</c>, a dead session) can
+/// have ended it.
+/// </para>
+/// <para>
 /// Reads after the unit's locks are taken must be latest-committed: the database runs READ_COMMITTED_SNAPSHOT, so a
 /// provider reads with <c>WITH (READCOMMITTEDLOCK)</c> rather than from the row-version store. Both properties throw
 /// <see cref="InvalidOperationException"/> once the unit is committing, committed, doomed or disposed.
+/// </para>
 /// </remarks>
 internal interface ISqlUnitContext
 {
