@@ -9,6 +9,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Alerts per deployment, and first bursts in the ratio alerts (#98).** `OTEL_RESOURCE_ATTRIBUTES` may set a validated
+  `service.namespace`, which Prometheus's OTLP receiver puts in `job`, and every shipped alert rule is evaluated per
+  `job`: deployments sharing one Prometheus no longer hide or dilute each other. A new bounded counter,
+  `federation.requests.results` {`route`, `result`: `ok`, `server_error`, `client_caused`}, drives `FederationErrorRatio`.
+  It starts at zero, as do every shard call outcome and continuation outcome the ratio alerts count, so a first burst
+  after startup is counted.
 - **Shared continuation key ring (#96).** `Federation:KeyRing:Path` puts the Data Protection keys in a directory every
   replica mounts, encrypted with `Certificate` (or, explicitly, `AllowUnencryptedKeys`). Every key is created under an
   OS lock in that directory, so replicas starting together, or after restoring a ring with no usable key, share one key

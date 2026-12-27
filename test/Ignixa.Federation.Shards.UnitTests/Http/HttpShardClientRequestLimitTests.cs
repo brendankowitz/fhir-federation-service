@@ -3,6 +3,7 @@ using System.Text;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Search;
 using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Diagnostics;
 using Ignixa.Federation.Shards.Http;
 using Shouldly;
 
@@ -204,6 +205,24 @@ public sealed class HttpShardClientRequestLimitTests
         failure.Failure.ShouldBe(ShardCallFailure.InvalidNextLink);
         shard.Server.Requests.ShouldHaveSingleItem().Target.ShouldBe(GetTarget);
         shard.Meter.Sends.Count.ShouldBe(1);
+    }
+
+    // An oversized backend continuation is refused before any send, like an oversized search: unsent, reason rejected. An
+    // unsent call has no answer to be malformed, so it never uses that reason.
+    [Fact]
+    public async Task NextLinkOverTheLimit_IsCountedAsUnsentRejected_LikeAnOversizedSearch()
+    {
+        using var metrics = new FlowMetrics();
+        string next = "?ct=" + new string('x', 60);
+        await using var shard = ShardHarness.Start(ShardHarness.Follow, limits: Only(ShardSearchMethod.Get, GetTarget.Length));
+        shard.Server.Respond(ScriptedResponse.Json(shard.SarahPage(next: next)));
+        ShardPage first = await shard.Client.SearchAsync(shard.SarahRequest(), Ct);
+
+        await Should.ThrowAsync<ShardCallException>(() => metrics.Observe(() => shard.Client.ContinueAsync(first.Next!, Ct)));
+
+        metrics.Count(ShardMetrics.UnsentCallsName, ("reason", "rejected")).ShouldBe(1);
+        metrics.Count(ShardMetrics.UnsentCallsName, ("reason", "malformed")).ShouldBe(0);
+        metrics.Count(ShardMetrics.CallsName).ShouldBe(0);
     }
 
     [Fact]
