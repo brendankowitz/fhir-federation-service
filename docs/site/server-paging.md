@@ -84,7 +84,8 @@ If the marker disappears later, for example because the share was unmounted, rep
 - **Unencrypted keys:** `"AllowUnencryptedKeys": true` replaces the certificate, and every start logs a warning.
 - **File permissions (Linux):**
   - The gateway writes every key and the lock file owner-only (`0600`) whatever the umask.
-  - It refuses to start while a plaintext key file, whatever the current certificate setting, is readable by users who can also search every directory above it. It warns when the group can read one.
+  - It refuses to start while a plaintext key file, whatever the current certificate setting, is readable by users who can also search every directory above its real location, with symbolic links resolved. It warns when the group can read one.
+  - It also refuses a key file that is itself a symbolic link.
   - If the check can't complete at startup, the replica stays not ready until the cycle completes it.
 - **Locking:**
   - Data Protection's own key generation is off. A replica creates the first key, and each successor 3 days before the current key expires, only while it holds the OS lock on `ignixa-keyring.lock` in the directory. Windows enforces that lock as a share mode, and .NET on Linux as `flock`.
@@ -99,7 +100,7 @@ If the marker disappears later, for example because the share was unmounted, rep
 - **Outages and readiness:**
   - Each check reads the directory every 60 seconds, or every 2 while not ready. Readiness reports the cached result plus the time the loaded key stays usable, and probes never touch the share.
   - If the share becomes unreadable, holds a malformed file, or a call to it hangs, replicas keep running and retrying. They stay ready (Degraded) while the key they already loaded is valid, and become not ready the moment it expires.
-  - Shutdown never waits for a hung share call.
+  - Neither startup nor shutdown waits for a hung share call: Data Protection's own startup loader is replaced by the background check.
 - **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds.
 - **Rotation and backup:**
   - Keys are never deleted.

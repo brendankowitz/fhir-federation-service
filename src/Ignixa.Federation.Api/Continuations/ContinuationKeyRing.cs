@@ -40,7 +40,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     private const string ProbePurpose = "Ignixa.Federation.KeyRing.Probe";
     private const string ExposedKeyMessage =
-        "A plaintext continuation key is readable by other users; restrict the ring directory and its key files to the gateway's user.";
+        "A continuation key file is a symbolic link, or a plaintext key is readable by other users; keep real key files in the ring directory and restrict them to the gateway's user.";
 
     private readonly ContinuationKeyRingSettings _settings;
     private readonly IServiceProvider _services;
@@ -108,6 +108,13 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 ?? manager.ImplementationFactory?.Invoke(sp) as IKeyManager
                 ?? (IKeyManager)ActivatorUtilities.CreateInstance(sp, manager.ImplementationType!)));
             services.AddSingleton<IKeyManager>(sp => sp.GetRequiredService<RefreshableKeyManager>());
+
+            // Data Protection's own hosted loader reads the ring synchronously while the host starts, so a hung share would
+            // block startup and the health endpoints with it. The cycle loads the ring off the start path instead.
+            foreach (ServiceDescriptor loader in services.Where(IsFrameworkLoader).ToList())
+            {
+                services.Remove(loader);
+            }
         }
 
         // The provider registration this host expects; an earlier or later one means the host supplied its own.
@@ -143,7 +150,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             ? _services.GetRequiredService<SharedRing>() is var ring
                 && (ring.Replaced || !ReferenceEquals(options.XmlRepository, ring.Repository)
                     || !ReferenceEquals(options.XmlEncryptor, ring.Encryptor) || options.AutoGenerateKeys)
-            : options.XmlRepository is not null);
+            : options.XmlRepository is not null || options.XmlEncryptor is not null);
         switch (_settings.Mode)
         {
             case ContinuationKeyRingMode.Unset when hostSupplied:
@@ -163,6 +170,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 Publish(HealthCheckResult.Healthy("Ephemeral continuation keys, acknowledged: links die with this process."));
                 break;
             default:
+                if (Registration.FrameworkLoaderRestored)
+                {
+                    LogLoaderRestored(_logger);
+                }
+
                 await RefuseExposedKeysAtStartupAsync(cancellationToken).ConfigureAwait(false);
                 if (_settings.AllowUnencryptedKeys)
                 {
@@ -241,6 +253,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         // of readiness until the files are fixed.
         if (FindExposedKey() is { } exposed)
         {
+            // Not usable again until a clean scan and a key load: an outage path must not restore readiness meanwhile.
+            _usableUntil = null;
             LogExposedKey(_logger, exposed);
             return HealthCheckResult.Unhealthy(ExposedKeyMessage);
         }
@@ -324,7 +338,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             : current.ExpirationDate;
 
     /// <summary>Decides whether the ring needs its first usable key or a successor, as Data Protection would.</summary>
-    private static Need Assess(IKeyManager keys, IDefaultKeyResolver resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all)
+    private Need Assess(IKeyManager keys, IDefaultKeyResolver resolver, out IKey? current, out string? clock, out IReadOnlyCollection<IKey> all)
     {
         clock = null;
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -332,6 +346,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         current = resolver.ResolveDefaultKeyPolicy(now, all).DefaultKey;
         if (current is null)
         {
+            // No usable key now, whatever was loaded before: a failure later in this cycle must not report it usable.
+            _usableUntil = null;
+
             // A key created beyond the allowed skew was made by a replica whose clock is ahead of this one; a key created
             // here would split the ring again. A pending successor was created in the past and doesn't count.
             if (all.Where(k => !k.IsRevoked && k.CreationDate > now + MaxClockSkew).Min(k => (DateTimeOffset?)k.ActivationDate) is { } activation)
@@ -465,20 +482,22 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     /// <summary>
-    /// Finds a plaintext key file (a <c>key</c> element holding its master key unencrypted, whatever the certificate
-    /// setting) that users other than the owner can reach and read, through every directory above it (Linux).
-    /// Encrypted keys, revocations and unparseable files are not its concern; the cycle handles malformed elements.
+    /// Finds a key file that is a symbolic link, or a plaintext key file (a <c>key</c> element holding its master key
+    /// unencrypted, whatever the certificate setting) that users other than the owner can reach and read through every
+    /// directory above its physical location (Linux). Encrypted keys, revocations and unparseable files are not its
+    /// concern; the cycle handles malformed elements.
     /// </summary>
-    /// <returns>The exposed file's name, or <see langword="null"/>.</returns>
+    /// <returns>The offending file's name, or <see langword="null"/>.</returns>
     private string? FindExposedKey()
     {
-        // A fresh object: FileSystemInfo caches its first stat, and an operator's chmod must be seen on the next cycle.
-        var directory = new DirectoryInfo(_settings.Directory!.FullName);
         if (OperatingSystem.IsWindows() || !_services.GetRequiredService<SharedRing>().Repository.IsProvisioned)
         {
             return null;
         }
 
+        // The physical directory, every link resolved, as fresh objects: a link can lead out of a private parent into a
+        // public one, and FileSystemInfo caches its first stat while an operator's chmod must be seen on the next cycle.
+        var directory = new DirectoryInfo(PhysicalPath(_settings.Directory!.FullName, depth: 0));
         bool othersReach = true;
         bool groupReaches = true;
         for (DirectoryInfo? step = directory; step is not null; step = step.Parent)
@@ -490,6 +509,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         bool groupExposed = false;
         foreach (FileInfo file in directory.EnumerateFiles("*.xml"))
         {
+            // A linked key file could live anywhere, with any permissions; the gateway never writes one.
+            if (file.LinkTarget is not null)
+            {
+                return file.Name;
+            }
+
             if (!IsPlaintextKey(file))
             {
                 continue;
@@ -509,6 +534,27 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         return null;
+    }
+
+    /// <summary>Resolves every symbolic link in an absolute path, as <c>realpath</c> does.</summary>
+    /// <exception cref="IOException">The links nest too deeply, or form a loop.</exception>
+    private static string PhysicalPath(string path, int depth)
+    {
+        if (depth > 40)
+        {
+            throw new IOException("Too many levels of symbolic links in the key ring path.");
+        }
+
+        string resolved = System.IO.Path.GetPathRoot(path)!;
+        foreach (string part in path[resolved.Length..].Split(System.IO.Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var next = new DirectoryInfo(System.IO.Path.Combine(resolved, part));
+            resolved = next.LinkTarget is null
+                ? next.FullName
+                : PhysicalPath(next.ResolveLinkTarget(returnFinalTarget: true)!.FullName, depth + 1);
+        }
+
+        return resolved;
     }
 
     private static bool IsPlaintextKey(FileInfo file)
@@ -537,11 +583,14 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     [LoggerMessage(Level = LogLevel.Warning, Message = "A plaintext continuation key file is readable by the group.")]
     private static partial void LogExposedToGroup(ILogger logger);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Plaintext continuation key file {File} is readable by other users; this replica stays out of readiness.")]
+    [LoggerMessage(Level = LogLevel.Error, Message = "Continuation key file {File} is a symbolic link or a plaintext key readable by other users; this replica stays out of readiness.")]
     private static partial void LogExposedKey(ILogger logger, string file);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Key ring certificate {Thumbprint} has expired or expires soon ({NotAfter:O}); it still decrypts, so the host starts.")]
     private static partial void LogCertificateExpiring(ILogger logger, string thumbprint, DateTime notAfter);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Data Protection's startup loader was registered again after the continuation key ring; a hung share can block this host's startup.")]
+    private static partial void LogLoaderRestored(ILogger logger);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Created the {Kind} continuation key under the key ring lock.")]
     private static partial void LogKeyCreated(ILogger logger, string kind);
@@ -581,5 +630,13 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     {
         public bool HostSuppliedProvider =>
             registeredBefore || !ReferenceEquals(services.Last(d => d.ServiceType == typeof(IDataProtectionProvider)), expected);
+
+        /// <summary>Gets a value indicating whether a later AddDataProtection call registered the framework's loader again.</summary>
+        public bool FrameworkLoaderRestored => services.Any(IsFrameworkLoader);
     }
+
+    /// <summary>Data Protection's own hosted service, which loads the ring synchronously at startup.</summary>
+    private static bool IsFrameworkLoader(ServiceDescriptor descriptor) =>
+        descriptor.ServiceType == typeof(IHostedService)
+        && descriptor.ImplementationType?.Assembly == typeof(KeyManagementOptions).Assembly;
 }

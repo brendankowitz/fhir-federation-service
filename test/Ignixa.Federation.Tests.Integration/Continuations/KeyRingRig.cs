@@ -121,16 +121,20 @@ internal static class KeyRingRig
         return health;
     }
 
-    /// <summary>Replaces the host's key manager with one whose reads can be held, standing in for a hung share call.</summary>
-    public static Action<IServiceCollection> GateKeyReads(ManualResetEventSlim open) => services =>
+    /// <summary>
+    /// Replaces the host's key manager with one whose reads can be held, standing in for a hung share call, and whose key
+    /// writes can fail, standing in for a full share.
+    /// </summary>
+    public static Action<IServiceCollection> GateKeyReads(ManualResetEventSlim open, Func<bool>? failWrites = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
-        services.AddSingleton<IKeyManager>(sp => new GatedKeyManager((IKeyManager)ring.ImplementationFactory!(sp), open));
+        services.AddSingleton<IKeyManager>(sp => new GatedKeyManager((IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false)));
     };
 
-    private sealed class GatedKeyManager(IKeyManager inner, ManualResetEventSlim open) : IKeyManager
+    private sealed class GatedKeyManager(IKeyManager inner, ManualResetEventSlim open, Func<bool> failWrites) : IKeyManager
     {
-        public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate) => inner.CreateNewKey(activationDate, expirationDate);
+        public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate) =>
+            failWrites() ? throw new IOException("The share is full.") : inner.CreateNewKey(activationDate, expirationDate);
 
         public IReadOnlyCollection<IKey> GetAllKeys()
         {

@@ -198,7 +198,7 @@ Every replica that can redeem a link must hold the key that protected it. Settin
   - `Path` or `Mode = Ephemeral` together with a host-supplied Data Protection setup fails startup.
   - A host-supplied setup is any of: a provider registered before or after the gateway's own, a different key repository, a different key encryptor, or key generation turned back on.
   - `Path` with `Mode = Ephemeral`, or a `Mode` other than `Ephemeral`, also fails startup.
-  - With no `Federation:KeyRing`, any of those means the host owns the ring.
+  - With no `Federation:KeyRing`, any of those means the host owns the ring, including a key encryptor configured on its own.
 - **Not detectable:** the gateway can't tell that several replicas all run Ephemeral or Unconfigured; each one sees only itself. The deployment guide says so.
 
 Shared directory:
@@ -221,7 +221,7 @@ Shared directory:
   - Making it primary first breaks any replica not yet updated as soon as a key written with it becomes the default. That replica reports Unhealthy and refuses the links protected with that key.
 - **Files and permissions (Linux):**
   - The gateway writes every key and its lock file owner-only (`0600`), whatever the process umask, and publishes a key under its final name in one step.
-  - Startup refuses a plaintext key that users other than the owner can reach and read: one stored unencrypted, whatever the current certificate setting. "Reach" means every directory above the file lets them search it.
+  - Startup refuses a plaintext key that users other than the owner can reach and read: one stored unencrypted, whatever the current certificate setting. "Reach" means every directory above the file lets them search it, judged on the physical path with every symbolic link resolved.
   - Startup warns when the group can read a plaintext key.
   - Encrypted keys, revocations and malformed files are not judged here.
   - If the check can't run (an I/O error, or 10 seconds without an answer), startup carries on. The cycle repeats the check before the replica becomes ready, and reports Unhealthy while a key is exposed.
