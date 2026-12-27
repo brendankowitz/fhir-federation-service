@@ -272,12 +272,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unreachable until a provider meets the new **Lineage exclusion** obligations, and writes stay disabled. See
   [Lineage exclusion](docs/vnext/write-placement.md#lineage-exclusion).
 
-- **Core placement: catalog obligations for pending membership, doom, the counter after a restore and the commit
-  refusal (vNext [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML only).**
+- **Core placement: addendum 9 rulings carried in the #139 PR, catalog obligations for pending membership, doom,
+  the counter after a restore and the commit refusal (vNext
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML only).**
   Every read, standalone or enlisted, checks pending membership for every dependency it consumes, immutable
-  assignments outside K included. A unit registers its effective change after its locked read decides to mutate and
-  before the mutation; a decided loss registers nothing, any failure from registration onward dooms the unit, and a
-  compare-and-set known only at execution records only after a confirmed win. After a restore only the recovery
+  assignments outside K included. Any failed catalog operation dooms its unit, including cancellation and failures
+  between SQL execution and change registration. While the A3.3c refusal is in force, every catalog mutation, a
+  compare-and-set included, records the effective-change refusal before any mutation SQL runs, and the unit rolls
+  back without COMMIT whatever the outcome. Once A3.3c lifts it, a mutation decided at the locked read records after
+  that decision and before the write, a loss decided there records nothing, and a compare-and-set known only at
+  execution records only after a confirmed win taken from what was written (`OUTPUT` or a read-back, never a row
+  count alone); an unconfirmed or ambiguous outcome dooms the unit. After a restore only the recovery
   identity, under closed F and exclusive C, sets the catalog counter to the fully accounted H, never decrements it,
   and keeps recovery closed when the counter is above H or H is below a verified watermark; the next mutation gets
   H+1. The catalog commit refusal stays until every enabled transition can bind, protect, seal, reopen and verify its

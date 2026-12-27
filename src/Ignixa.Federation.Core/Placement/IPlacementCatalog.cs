@@ -42,11 +42,15 @@ namespace Ignixa.Federation.Core.Placement;
 /// dependency it consumes, including immutable assignments outside the unit's lock set; unresolved membership requires
 /// settlement before publication or dependent mutation. A unit from another catalog, provider or database, or one
 /// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
-/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit. A mutation
-/// registers its effective change after its locked read has decided to mutate and before it is attempted; a decided
-/// loss registers nothing. Any failure from registration onward dooms the unit, cancellation included, and a
-/// compare-and-set whose outcome is known only at execution records its change only after a confirmed win, inside
-/// the same doom scope.
+/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed catalog operation dooms its unit,
+/// including cancellation and failures between SQL execution and change registration. While the catalog commit
+/// refusal is in force (until A3.3c lifts it), every mutation, a compare-and-set included, records the effective-change
+/// refusal before any mutation SQL runs; the unit's commit then refuses it, and its work rolls back without COMMIT
+/// whatever the outcome. Once the refusal is lifted, a mutation decided at its locked read records its effective change
+/// after that decision and before the write, and a loss decided at the read records nothing. A compare-and-set whose
+/// outcome is known only at execution records its change only after a confirmed win, inside the same doom scope,
+/// taking that outcome from what was actually written (<c>OUTPUT</c> or a read-back, never a row count alone); an
+/// unconfirmed or ambiguous outcome dooms the unit.
 /// </para>
 /// <para>
 /// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and
