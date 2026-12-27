@@ -1,0 +1,153 @@
+using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
+using Shouldly;
+
+namespace Ignixa.Federation.Core.UnitTests.Evidence;
+
+/// <summary>
+/// The test-only durable evidence store keeps the <see cref="IEvidenceWriter"/> contract the commit sequence relies on:
+/// create-only attempt paths, adoption of the same decision with the original bytes and receipt, refusal of a different
+/// one, and the fault boundaries the unit-of-work tests inject.
+/// </summary>
+public sealed class DurableEvidenceStoreTests
+{
+    private static readonly Guid Activation = Guid.Parse("0e7d2c1b-6a59-4f48-8e37-2d1c0b9a8f76");
+    private static readonly Guid Attempt = Guid.Parse("5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d");
+    private static readonly string RecordKey = new('3', 64);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task ARecord_IsStoredUnderItsCanonicalName_AndReadsBackVerified()
+    {
+        var store = new DurableEvidenceStore();
+        EvidenceRecord record = Record(DateTimeOffset.UnixEpoch);
+
+        EvidenceReceipt receipt = await store.AppendAsync(record, Ct);
+
+        receipt.ShouldBe(EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Ledger, Convert.FromHexString(RecordKey), 1, receipt.ContentHash));
+        (await store.ReadRecordAsync(receipt, Ct)).ShouldBe(record);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.ReadRecordAsync(new EvidenceReceipt(receipt.BlobName, new string('0', 64)), Ct));
+    }
+
+    // A retry of the same decision at another time adopts the original: its bytes, time and receipt.
+    [Fact]
+    public async Task TheSameDecisionAtAnotherTime_AdoptsTheOriginal()
+    {
+        var store = new DurableEvidenceStore();
+        EvidenceReceipt original = await store.AppendAsync(Record(DateTimeOffset.UnixEpoch), Ct);
+
+        EvidenceReceipt adopted = await store.AppendAsync(Record(DateTimeOffset.UnixEpoch.AddMinutes(5)), Ct);
+
+        adopted.ShouldBe(original);
+        (await store.ReadRecordAsync(adopted, Ct)).Utc.ShouldBe(DateTimeOffset.UnixEpoch);
+    }
+
+    [Fact]
+    public async Task ADifferentDecisionAtTheSamePath_IsRefused()
+    {
+        var store = new DurableEvidenceStore();
+        await store.AppendAsync(Record(DateTimeOffset.UnixEpoch), Ct);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendAsync(Record(DateTimeOffset.UnixEpoch, epoch: 9), Ct));
+    }
+
+    // A lost response leaves the bytes durable; the retry adopts them.
+    [Fact]
+    public async Task ALostRecordResponse_LeavesItDurable_AndTheRetryAdoptsIt()
+    {
+        var store = new DurableEvidenceStore();
+        store.FailNext(DurableEvidenceStore.Boundary.Record, DurableEvidenceStore.Fault.LoseResponse);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendAsync(Record(DateTimeOffset.UnixEpoch), Ct));
+        EvidenceReceipt retried = await store.AppendAsync(Record(DateTimeOffset.UnixEpoch.AddSeconds(1)), Ct);
+
+        (await store.ReadRecordAsync(retried, Ct)).Utc.ShouldBe(DateTimeOffset.UnixEpoch);
+        store.Count(DurableEvidenceStore.Boundary.Record).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task AFailureBeforeTheWrite_WritesNothing()
+    {
+        var store = new DurableEvidenceStore();
+        store.FailNext(DurableEvidenceStore.Boundary.Record, DurableEvidenceStore.Fault.FailBeforeWrite);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendAsync(Record(DateTimeOffset.UnixEpoch), Ct));
+
+        store.Count(DurableEvidenceStore.Boundary.Record).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AManifest_IsCreateOnly_ReadsBack_AndAdoptsOnlyAnIdenticalOne()
+    {
+        var store = new DurableEvidenceStore();
+        EvidenceManifest manifest = await ManifestAsync(store);
+
+        ManifestReceipt receipt = await store.AppendManifestAsync(manifest, Ct);
+
+        (await store.AppendManifestAsync(manifest, Ct)).ShouldBe(receipt);
+        (await store.GetManifestAsync(Attempt, Ct)).ShouldNotBeNull().Receipt.ShouldBe(receipt);
+        (await store.GetManifestAsync(Guid.NewGuid(), Ct)).ShouldBeNull();
+        EvidenceManifest other = new(Attempt, Activation, new string('b', 64), manifest.Members, manifest.AffectedKeys.Keys, []);
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendManifestAsync(other, Ct));
+    }
+
+    [Fact]
+    public async Task AnUnavailableManifest_Throws_AndIsNeverAbsence()
+    {
+        var store = new DurableEvidenceStore();
+        await store.AppendManifestAsync(await ManifestAsync(store), Ct);
+        store.FailNext(DurableEvidenceStore.Boundary.Manifest, DurableEvidenceStore.Fault.Unavailable);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.GetManifestAsync(Attempt, Ct));
+    }
+
+    // The seal's bytes carry the time it was written. A retry after a lost response, at a later time, adopts the original
+    // seal (its bytes, time and receipt) because it binds the same attempt, manifest and mapping.
+    [Fact]
+    public async Task ALostSealResponse_IsAdopted_WithTheOriginalTime_NotDuplicated()
+    {
+        var clock = new ManualClock(DateTimeOffset.UnixEpoch);
+        var store = new DurableEvidenceStore(clock);
+        EvidenceManifest manifest = await ManifestAsync(store);
+        ManifestReceipt manifestReceipt = await store.AppendManifestAsync(manifest, Ct);
+        var seal = new CommitSeal(manifest, manifestReceipt, VersionRange.Empty(Activation));
+        store.FailNext(DurableEvidenceStore.Boundary.Seal, DurableEvidenceStore.Fault.LoseResponse);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendSealAsync(seal, Ct));
+        SealReceipt original = (await store.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull();
+        clock.Now = DateTimeOffset.UnixEpoch.AddMinutes(3);
+        SealReceipt adopted = await store.AppendSealAsync(seal, Ct);
+
+        adopted.ShouldBe(original);
+        store.SealedUtc(Attempt).ShouldBe(DateTimeOffset.UnixEpoch);
+        store.Count(DurableEvidenceStore.Boundary.Seal).ShouldBe(1);
+        (await store.VerifySealAsync(Guid.NewGuid(), Ct)).ShouldBeNull();
+    }
+
+    private static EvidenceRecord Record(DateTimeOffset utc, long epoch = 7) =>
+        new EvidenceDraft(
+            EvidenceStream.Ledger,
+            RecordKey,
+            EvidenceTransitions.Claimed,
+            new Target(ShardAlias.Parse("k7q2"), 3, epoch),
+            Activation,
+            1,
+            utc,
+            new Dictionary<string, string> { ["unitBinding"] = new string('a', 64) }).Bind(Attempt, predecessor: null);
+
+    private static async Task<EvidenceManifest> ManifestAsync(DurableEvidenceStore store)
+    {
+        EvidenceReceipt member = await store.AppendAsync(Record(DateTimeOffset.UnixEpoch), Ct);
+        PlacementLockKey key = PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.Ledger, new string('4', 64), "federation-key-1");
+        return new EvidenceManifest(Attempt, Activation, new string('a', 64), [new ManifestMember(member, predecessor: null)], [key], []);
+    }
+
+    private sealed class ManualClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+}

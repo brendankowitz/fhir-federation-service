@@ -109,9 +109,7 @@ public sealed record EvidenceDraft(
                 : throw new ArgumentException("Missing predecessor.", nameof(predecessor));
         }
 
-        string stream = Stream == EvidenceStream.Placement ? "placement" : "ledger";
-        string keyHash = Convert.ToHexStringLower(SHA256.HashData(Convert.FromHexString(RecordKey)));
-        if (predecessor.Sequence != Sequence - 1 || predecessor.Chain != $"{stream}/{keyHash}")
+        if (predecessor.Sequence != Sequence - 1 || predecessor.Chain != EvidenceReceipt.ChainName(Stream, Convert.FromHexString(RecordKey)))
         {
             throw new ArgumentException("Receipt does not precede this position.", nameof(predecessor));
         }

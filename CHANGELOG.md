@@ -9,6 +9,15 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Shared continuation key ring (#96).** `Federation:KeyRing:Path` puts the Data Protection keys in a directory every
+  replica mounts, encrypted with `Certificate` (or, explicitly, `AllowUnencryptedKeys`). Every key is created under an
+  OS lock in that directory, so replicas starting together, or after restoring a ring with no usable key, share one key
+  instead of refusing each other's links for up to a day. The directory must carry an operator-created
+  `ignixa-keyring.id` marker, so an unmounted share never becomes a private ring; keys are written owner-only;
+  readiness follows the loaded key's validity without touching the share. `Mode` = `Ephemeral` acknowledges a single in-memory ring.
+  A new `continuation-keys` readiness check is Degraded, with a startup warning, when no ring is configured, and
+  Unhealthy while a shared ring has no usable key. A link under a key revoked on the share is refused within one check
+  on every replica, from the key id in the link, whatever ring Data Protection still has cached.
 - **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
   independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must name a different principal from
   `Auth`; while writes are disabled both are ignored, so stale write settings cannot affect a read-only host. Enabled,
@@ -130,6 +139,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `PlacementUnitRunner` restarts on it from `BeginAsync` (nothing held) or from the live body (after disposal), under
   the same lock set and control stages (the widened ones after a widening), within the budget of three restarts it
   shares with widening and settlement, and never once `CommitStarted` is set.
+
+- **Core evidence: `EvidenceReceipt.ForRecord` (vNext A3.3a; public).** Builds a record's receipt from its typed
+  position (attempt, stream, 32-byte record key, sequence, content hash) through the one blob-name formatter the writer
+  uses, and refuses an empty attempt, an undefined stream, a key of another length, a sequence below 1 or a malformed
+  hash with `ArgumentException`. `EvidenceReceipt.Chain` and `Sequence` are now public. A receipt grants no authority:
+  it is a claimed reference until the evidence store reads and verifies the bytes it names.
+- **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
+  enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 
 - **Core evidence: `ProtectedPayload` and the ledger `ClaimFacts` transition (vNext #118 codec; no write path).** The
   claim-facts envelope record, sequence 1 on its own ledger chain, is the one evidence record with a body:

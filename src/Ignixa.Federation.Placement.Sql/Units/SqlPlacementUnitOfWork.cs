@@ -1,3 +1,4 @@
+using System.Data;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 using Microsoft.Data.SqlClient;
@@ -5,22 +6,32 @@ using Microsoft.Data.SqlClient;
 namespace Ignixa.Federation.Placement.Sql.Units;
 
 /// <summary>
-/// The one SQL Server unit of work the catalog and the ledger share (A3.2): a connection and transaction that hold
-/// shared activation fence F and every lock in K from <see cref="SqlPlacementUnits.BeginAsync"/> until the transaction
-/// ends. Opened only by <see cref="SqlPlacementUnits"/>.
+/// The one SQL Server unit of work the catalog and the ledger share: a connection and transaction that hold shared
+/// activation fence F and every lock in K from <see cref="SqlPlacementUnits.BeginAsync(PlacementLockSet, CancellationToken)"/>
+/// until the transaction ends. Opened only by <see cref="SqlPlacementUnits"/>.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>A3.2 commits only units with no effective change.</b> This slice cannot append evidence, write a manifest or
-/// seal, so <see cref="CommitAsync"/> refuses every unit that recorded an effective catalog or ledger change
-/// (<see cref="RecordEffectiveChange"/>) and every non-empty evidence list, rolling back without sending COMMIT. There
-/// is no switch around it; A3.3 replaces the refusal with the sealed commit.
+/// <b>Sealed commit, ledger changes only (A3.3a).</b> A provider registers each effective change it made through the
+/// unit (<see cref="RecordChange"/>; only the ledger claim does so yet). <see cref="CommitAsync"/> then matches the
+/// caller's drafts to those changes, appends every record and the manifest through <see cref="IEvidenceWriter"/> while
+/// F and K are held, persists the attempt, receipts, chain heads and pending membership in the same transaction,
+/// commits once, and settles its own attempt in a fresh transaction; only a verified seal makes the unit
+/// <see cref="PlacementUnitOutcome.CommittedAndSealed"/>. A change the unit cannot seal yet, a catalog change or an
+/// identity reservation (<see cref="RecordEffectiveChange"/>), is still refused: the unit rolls back without COMMIT.
+/// </para>
+/// <para>
+/// <b>Settle before any write.</b> An ordinary unit that found an unsettled attempt on one of its keys when it opened
+/// refuses every operation, and <see cref="CommitAsync"/>, with <see cref="PlacementSettlementRequiredException"/>, so
+/// the runner settles it first.
 /// </para>
 /// <para>
 /// <b>Commit phases.</b> <see cref="CommitStarted"/> is set on entry, before any statement that could commit. Every
-/// failure before COMMIT is sent rolls back and surfaces as <see cref="PlacementUnavailableException"/>. A failure while
-/// COMMIT is in flight is an unknown outcome (<see cref="SqlUnitCommit.Unknown"/>): it is never reported as rolled back,
-/// never restarted, and with settlement stubbed in A3.2 nothing decides it, so the caller gets the payload-free 503.
+/// failure before COMMIT is sent rolls back and surfaces as <see cref="PlacementUnavailableException"/>, except drafts
+/// that do not match the unit's changes, which roll back with <see cref="ArgumentException"/>. A failure while COMMIT is
+/// in flight is an unknown outcome (<see cref="SqlUnitCommit.Unknown"/>): never reported as rolled back, never
+/// restarted, and left to settlement, so the caller gets the payload-free 503. A committed attempt whose own settlement
+/// does not seal it is also 503; its pending membership blocks its keys until a later settlement.
 /// </para>
 /// <para>
 /// Single sequential caller; not thread-safe. A failed lock check (<see cref="RequireLocks"/>) dooms the unit.
@@ -28,20 +39,77 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// </remarks>
 internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitContext
 {
+    private const string ReadHead =
+        """
+        SELECT h.[Sequence], h.[ContentHash], h.[AttemptId], a.[ManifestContentHash], r.[AttemptId], r.[ContentHash]
+        FROM [unit].[ChainHead] h WITH (READCOMMITTEDLOCK)
+        LEFT JOIN [unit].[Attempt] a WITH (READCOMMITTEDLOCK) ON a.[AttemptId] = h.[AttemptId]
+        LEFT JOIN [unit].[Receipt] r WITH (READCOMMITTEDLOCK) ON r.[Stream] = h.[Stream] AND r.[RecordKey] = h.[RecordKey] AND r.[Sequence] = h.[Sequence]
+        WHERE h.[Stream] = @stream AND h.[RecordKey] = @key;
+        """;
+
+    private const string InsertAttempt =
+        """
+        INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
+        OUTPUT INSERTED.[AttemptSeq]
+        VALUES (@attempt, @activation, @binding, @manifest, 0, NULL);
+        """;
+
+    private const string InsertReceipt =
+        """
+        INSERT INTO [unit].[Receipt] ([AttemptId], [Ordinal], [Stream], [RecordKey], [Sequence], [ContentHash])
+        VALUES (@attempt, @ordinal, @stream, @key, @sequence, @hash);
+        """;
+
+    // A chain's first record inserts its head; the primary key makes a concurrent or stale genesis fail.
+    private const string InsertHead =
+        """
+        INSERT INTO [unit].[ChainHead] ([Stream], [RecordKey], [Sequence], [ContentHash], [AttemptId])
+        OUTPUT INSERTED.[Sequence]
+        VALUES (@stream, @key, @sequence, @hash, @attempt);
+        """;
+
+    // Every later record advances its head by a compare-and-set on the predecessor's position and content hash.
+    private const string AdvanceHead =
+        """
+        UPDATE [unit].[ChainHead] SET [Sequence] = @sequence, [ContentHash] = @hash, [AttemptId] = @attempt
+        OUTPUT INSERTED.[Sequence]
+        WHERE [Stream] = @stream AND [RecordKey] = @key AND [Sequence] = @previous AND [ContentHash] = @previousHash;
+        """;
+
+    private const string InsertMembership =
+        """
+        INSERT INTO [unit].[PendingMembership] ([KeyClass], [Keyed], [AttemptSeq], [AttemptId])
+        VALUES (@class, @keyed, @seq, @attempt);
+        """;
+
+    // What the attempt actually wrote, as one aggregate row whatever the session's ROWCOUNT.
+    private const string CountWritten =
+        """
+        SELECT (SELECT COUNT_BIG(*) FROM [unit].[Receipt] WHERE [AttemptId] = @attempt),
+               (SELECT COUNT_BIG(*) FROM [unit].[PendingMembership] WHERE [AttemptId] = @attempt);
+        """;
+
+    private readonly SqlPlacementUnits _units;
     private readonly SqlConnection _connection;
     private readonly SqlTransaction _transaction;
+    private readonly Guid? _unsettled;
+    private readonly List<UnitChange> _changes = [];
     private State _state = State.Open;
     private bool _hasEffectiveChange;
     private bool _deadlockVictim;
     private bool _commitStarted;
     private PlacementUnitOutcome _outcome;
 
-    internal SqlPlacementUnitOfWork(SqlConnection connection, SqlTransaction transaction, Guid activationId, PlacementLockSet locks)
+    internal SqlPlacementUnitOfWork(
+        SqlPlacementUnits units, SqlConnection connection, SqlTransaction transaction, Guid activationId, PlacementLockSet locks, Guid? unsettled)
     {
+        _units = units;
         _connection = connection;
         _transaction = transaction;
         ActivationId = activationId;
         Locks = locks;
+        _unsettled = unsettled;
     }
 
     private enum State
@@ -94,14 +162,46 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     SqlTransaction ISqlUnitContext.Transaction => Usable()._transaction;
 
     /// <summary>
-    /// Records that a provider sharing this unit inserted or changed a catalog or ledger row through it: an effective
-    /// change, which needs evidence and a seal. A3.2 cannot seal, so <see cref="CommitAsync"/> then refuses the unit.
+    /// Records that a provider sharing this unit inserted or changed a catalog row, or reserved an identity, through it:
+    /// an effective change this slice cannot seal, so <see cref="CommitAsync"/> then refuses the unit.
     /// </summary>
     /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
     internal void RecordEffectiveChange()
     {
         _ = Usable();
         _hasEffectiveChange = true;
+    }
+
+    /// <summary>
+    /// Registers a sealable effective change a provider made through the unit, once its write is known to have won.
+    /// <see cref="CommitAsync"/> matches the caller's drafts one to one, in order, against the registered changes. The
+    /// unit must hold the change's evidence head lock; a provider requires it with its other locks before writing.
+    /// </summary>
+    /// <param name="change">The change, with the facts and head lock the provider derived.</param>
+    /// <exception cref="ArgumentException">The change's head lock is not an evidence head lock.</exception>
+    /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold the head lock; the unit is doomed.</exception>
+    /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
+    internal void RecordChange(UnitChange change)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        if (change.HeadLock is null || change.HeadLock.Class != PlacementLockClass.EvidenceHead)
+        {
+            Doom();
+            throw new ArgumentException("A change needs its chain's evidence head lock.", nameof(change));
+        }
+
+        RequireLocks([change.HeadLock]);
+        _changes.Add(change);
+    }
+
+    /// <summary>Asks for the settlement of the unsettled attempt the unit found on one of its keys when it opened, if any.</summary>
+    /// <exception cref="PlacementSettlementRequiredException">A predecessor attempt on a locked key is unsettled.</exception>
+    internal void ThrowIfSettlementRequired()
+    {
+        if (_unsettled is Guid predecessor)
+        {
+            throw new PlacementSettlementRequiredException(predecessor);
+        }
     }
 
     /// <summary>
@@ -157,6 +257,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new InvalidOperationException("The placement unit is no longer usable.");
         }
 
+        // Before commit starts, so the runner can still settle the predecessor and restart.
+        ThrowIfSettlementRequired();
+
         // Freeze: from here nothing else runs on the unit, and the phase is set before any statement that could commit.
         _state = State.Committing;
         _commitStarted = true;
@@ -164,17 +267,98 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         if (_hasEffectiveChange)
         {
-            // An effective change needs its evidence appended and its seal verified, which A3.2 cannot do.
+            // A catalog change or identity reservation needs a catalog range in its seal, which A3.3a cannot allocate.
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
 
-        if (frozen.Length > 0)
+        if (_changes.Count == 0)
         {
-            await RollBackAsync().ConfigureAwait(false);
-            throw new ArgumentException("A unit with no effective change takes an empty evidence list.", nameof(evidence));
+            if (frozen.Length > 0)
+            {
+                await RollBackAsync().ConfigureAwait(false);
+                throw new ArgumentException("A unit with no effective change takes an empty evidence list.", nameof(evidence));
+            }
+
+            await CommitTransactionAsync(cancellationToken).ConfigureAwait(false);
+            _outcome = PlacementUnitOutcome.NoEffectiveChange;
+            return;
         }
 
+        EvidenceDraft[] bound;
+        try
+        {
+            bound = UnitChanges.Bind(_changes, frozen, ActivationId);
+        }
+        catch (ArgumentException)
+        {
+            // The caller's drafts do not match what the unit changed: invalid evidence, nothing appended.
+            await RollBackAsync().ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        Guid attemptId = Guid.NewGuid();
+        try
+        {
+            await StageAsync(attemptId, bound, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            // Before COMMIT every failure rolls back: a failed or uncertain append, a stale head, a store error or the
+            // caller's cancellation. Payload-free: a SQL error can quote key values. Durable evidence of the attempt
+            // stays noncanonical: no SQL attempt row refers to it.
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        await CommitTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+        // Committed. Only a verified seal, written and recorded in a fresh F+K transaction, makes the unit's work
+        // visible; anything else leaves its pending membership to block its keys until a later settlement.
+        AttemptOutcome settled;
+        try
+        {
+            settled = await _units.Settler.SettleAsync(attemptId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        if (settled != AttemptOutcome.CommittedSealed)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        _outcome = PlacementUnitOutcome.CommittedAndSealed;
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask DisposeAsync()
+    {
+        if (_state == State.Disposed)
+        {
+            return;
+        }
+
+        if (_state is State.Open or State.Doomed)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+        }
+
+        _state = State.Disposed;
+        await _transaction.DisposeAsync().ConfigureAwait(false);
+        await _connection.DisposeAsync().ConfigureAwait(false);
+    }
+
+    // Sends COMMIT once the unit is known live and the caller has not cancelled; the unit is Committing.
+    private async Task CommitTransactionAsync(CancellationToken cancellationToken)
+    {
         if (cancellationToken.IsCancellationRequested)
         {
             await RollBackAsync().ConfigureAwait(false);
@@ -207,33 +391,207 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
         catch (Exception failure) when (failure is SqlException or InvalidOperationException)
         {
-            // Unknown, not rolled back: settlement decides it, and in A3.2 nothing can, so the caller gets 503.
+            // Unknown, not rolled back: settlement decides it, and the caller gets the payload-free 503.
             _state = State.Finished;
             throw new PlacementUnavailableException();
         }
 
         Commit = SqlUnitCommit.Committed;
         _state = State.Finished;
-        _outcome = PlacementUnitOutcome.NoEffectiveChange;
-    }
 
-    /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
-    {
-        if (_state == State.Disposed)
-        {
-            return;
-        }
-
-        if (_state is State.Open or State.Doomed)
-        {
-            await RollBackAsync().ConfigureAwait(false);
-        }
-
-        _state = State.Disposed;
+        // Release the pooled connection now, not at disposal: settlement opens its own from the same pool, and a unit that
+        // kept this one could wait on itself (Max Pool Size=1) or exhaust a busy pool. Nothing runs on it after COMMIT.
         await _transaction.DisposeAsync().ConfigureAwait(false);
         await _connection.DisposeAsync().ConfigureAwait(false);
     }
+
+    // The precommit sequence under F and K: read each chain's head latest-committed, append every record bound to its
+    // actual predecessor receipt, append the manifest, then persist the attempt, receipts, heads and pending membership
+    // in the unit's transaction and check what was written. Blob I/O here is allowed: only C forbids it, and C is not
+    // taken by a ledger-only unit.
+    private async Task StageAsync(Guid attemptId, EvidenceDraft[] bound, CancellationToken cancellationToken)
+    {
+        IEvidenceWriter writer = _units.Writer;
+        var heads = new Dictionary<(EvidenceStream Stream, string RecordKey), StoredHead>();
+        foreach ((EvidenceStream Stream, string RecordKey) chain in bound.Select(d => (d.Stream, d.RecordKey)).Distinct())
+        {
+            if (await ReadHeadAsync(chain.Stream, chain.RecordKey, cancellationToken).ConfigureAwait(false) is { } head)
+            {
+                heads[chain] = head;
+            }
+        }
+
+        HeadStep[] steps = UnitChanges.PlanHeads(bound, heads.ToDictionary(h => h.Key, h => h.Value.Sequence));
+        var members = new ManifestMember[bound.Length];
+        var dependencies = new Dictionary<Guid, ManifestReceipt>();
+        var inUnit = new Dictionary<(EvidenceStream, string), EvidenceReceipt>();
+        for (int i = 0; i < bound.Length; i++)
+        {
+            EvidenceDraft draft = bound[i];
+            (EvidenceStream, string) chain = (draft.Stream, draft.RecordKey);
+            byte[] key = Convert.FromHexString(draft.RecordKey);
+            EvidenceReceipt? predecessor = null;
+            if (inUnit.TryGetValue(chain, out EvidenceReceipt? earlier))
+            {
+                predecessor = earlier;
+            }
+            else if (heads.TryGetValue(chain, out StoredHead? head))
+            {
+                predecessor = EvidenceReceipt.ForRecord(head.AttemptId, draft.Stream, key, head.Sequence, head.ContentHash);
+                dependencies.TryAdd(head.AttemptId, new ManifestReceipt(head.AttemptId, head.ManifestContentHash));
+            }
+
+            EvidenceRecord record = draft.Bind(attemptId, predecessor);
+            EvidenceReceipt receipt = await _units.BoundedAsync(token => writer.AppendAsync(record, token), cancellationToken).ConfigureAwait(false);
+            if (receipt != EvidenceReceipt.ForRecord(attemptId, draft.Stream, key, draft.Sequence, receipt.ContentHash))
+            {
+                // The writer returned a receipt for another position or attempt.
+                throw new PlacementUnavailableException();
+            }
+
+            // The receipt is only a claim until the store reads the bytes it names back and they verify against its hash:
+            // a hash of other bytes fails the read, and the bytes must be this decision.
+            EvidenceRecord durable = await _units.BoundedAsync(token => writer.ReadRecordAsync(receipt, token), cancellationToken).ConfigureAwait(false);
+            if (!SameDecision(durable, record))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            members[i] = new ManifestMember(receipt, predecessor);
+            inUnit[chain] = receipt;
+        }
+
+        var manifest = new EvidenceManifest(
+            attemptId, ActivationId, bound[0].Facts[UnitChanges.UnitBindingFact], members, Locks.Keys, [.. dependencies.Values]);
+        ManifestReceipt manifestReceipt = await _units.BoundedAsync(token => writer.AppendManifestAsync(manifest, token), cancellationToken).ConfigureAwait(false);
+
+        // As for records: the receipt must be the one the store reads back for this attempt's durable manifest.
+        // Its contents must be the manifest built here, or SQL would commit against a manifest settlement cannot match.
+        (EvidenceManifest Manifest, ManifestReceipt Receipt)? stored =
+            await _units.BoundedAsync(token => writer.GetManifestAsync(attemptId, token), cancellationToken).ConfigureAwait(false);
+        if (manifestReceipt.AttemptId != attemptId || stored is not { } read || read.Receipt != manifestReceipt || !SameManifest(read.Manifest, manifest))
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
+    }
+
+    // The same manifest: attempt, activation, binding, ordered members with their predecessors, affected keys and dependencies.
+    internal static bool SameManifest(EvidenceManifest durable, EvidenceManifest built) =>
+        durable.AttemptId == built.AttemptId && durable.ActivationId == built.ActivationId && durable.UnitBinding == built.UnitBinding
+        && durable.Members.SequenceEqual(built.Members)
+        && durable.AffectedKeys.Keys.SequenceEqual(built.AffectedKeys.Keys)
+        && durable.Dependencies.SequenceEqual(built.Dependencies);
+
+    // The same decision as the one appended: everything but the time, which adoption may keep from an earlier append.
+    private static bool SameDecision(EvidenceRecord durable, EvidenceRecord appended) =>
+        durable.AttemptId == appended.AttemptId && durable.Stream == appended.Stream && durable.RecordKey == appended.RecordKey
+        && durable.Sequence == appended.Sequence && durable.Transition == appended.Transition && durable.Target == appended.Target
+        && durable.ActivationId == appended.ActivationId && durable.PrevHash == appended.PrevHash
+        && durable.Facts.Count == appended.Facts.Count
+        && durable.Facts.All(fact => appended.Facts.TryGetValue(fact.Key, out string? value) && string.Equals(value, fact.Value, StringComparison.Ordinal));
+
+    private async Task<StoredHead?> ReadHeadAsync(EvidenceStream stream, string recordKey, CancellationToken cancellationToken)
+    {
+        await using SqlCommand read = Command(ReadHead);
+        read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)stream });
+        read.Parameters.Add(new SqlParameter("@key", SqlDbType.Binary, 32) { Value = Convert.FromHexString(recordKey) });
+        await using SqlDataReader row = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        // The head must be its chain position's canonical receipt row (same stream, key and sequence, written by the same
+        // attempt with the same hash), and its attempt row must name a manifest. Anything else fails closed before any
+        // evidence is appended, rather than commit an advance settlement would then reject.
+        return row[0] is long sequence && row[1] is byte[] hash && row[2] is Guid attempt && row[3] is byte[] manifest
+            && row[4] is Guid receiptAttempt && receiptAttempt == attempt && row[5] is byte[] receiptHash && receiptHash.AsSpan().SequenceEqual(hash)
+            ? new StoredHead(sequence, Convert.ToHexStringLower(hash), attempt, Convert.ToHexStringLower(manifest))
+            : throw new PlacementUnavailableException();
+    }
+
+    private async Task PersistAsync(
+        EvidenceManifest manifest, ManifestReceipt manifestReceipt, EvidenceDraft[] bound, HeadStep[] steps, CancellationToken cancellationToken)
+    {
+        Guid attemptId = manifest.AttemptId;
+        long attemptSeq;
+        await using (SqlCommand attempt = Command(InsertAttempt))
+        {
+            attempt.Parameters.Add(new SqlParameter("@attempt", SqlDbType.UniqueIdentifier) { Value = attemptId });
+            attempt.Parameters.Add(new SqlParameter("@activation", SqlDbType.UniqueIdentifier) { Value = ActivationId });
+            attempt.Parameters.Add(Hash("@binding", manifest.UnitBinding));
+            attempt.Parameters.Add(Hash("@manifest", manifestReceipt.ContentHash));
+            attemptSeq = await attempt.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long seq
+                ? seq
+                : throw new PlacementUnavailableException();
+        }
+
+        for (int i = 0; i < manifest.Members.Count; i++)
+        {
+            ManifestMember member = manifest.Members[i];
+            EvidenceReceipt receipt = member.Receipt;
+            EvidenceStream stream = bound[i].Stream;
+            byte[] key = Convert.FromHexString(bound[i].RecordKey);
+            await using (SqlCommand insert = Command(InsertReceipt))
+            {
+                insert.Parameters.Add(new SqlParameter("@attempt", SqlDbType.UniqueIdentifier) { Value = attemptId });
+                insert.Parameters.Add(new SqlParameter("@ordinal", SqlDbType.Int) { Value = i });
+                insert.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)stream });
+                insert.Parameters.Add(new SqlParameter("@key", SqlDbType.Binary, 32) { Value = key });
+                insert.Parameters.Add(new SqlParameter("@sequence", SqlDbType.BigInt) { Value = receipt.Sequence });
+                insert.Parameters.Add(Hash("@hash", receipt.ContentHash));
+                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            // One compare-and-set per record, so the head always names the chain's last receipt in this unit.
+            await using SqlCommand head = Command(steps[i].IsGenesis ? InsertHead : AdvanceHead);
+            head.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)stream });
+            head.Parameters.Add(new SqlParameter("@key", SqlDbType.Binary, 32) { Value = key });
+            head.Parameters.Add(new SqlParameter("@sequence", SqlDbType.BigInt) { Value = receipt.Sequence });
+            head.Parameters.Add(Hash("@hash", receipt.ContentHash));
+            head.Parameters.Add(new SqlParameter("@attempt", SqlDbType.UniqueIdentifier) { Value = attemptId });
+            if (!steps[i].IsGenesis)
+            {
+                head.Parameters.Add(new SqlParameter("@previous", SqlDbType.BigInt) { Value = steps[i].PreviousSequence });
+                head.Parameters.Add(Hash("@previousHash", member.Predecessor!.ContentHash));
+            }
+
+            // No OUTPUT row means the head moved since it was read: a stale head fails the unit.
+            if (await head.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not long advanced || advanced != receipt.Sequence)
+            {
+                throw new PlacementUnavailableException();
+            }
+        }
+
+        foreach (PlacementLockKey key in Locks.Keys)
+        {
+            await using SqlCommand member = Command(InsertMembership);
+            member.Parameters.Add(new SqlParameter("@class", SqlDbType.TinyInt) { Value = (byte)key.Class });
+            member.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(key.Keyed) });
+            member.Parameters.Add(new SqlParameter("@seq", SqlDbType.BigInt) { Value = attemptSeq });
+            member.Parameters.Add(new SqlParameter("@attempt", SqlDbType.UniqueIdentifier) { Value = attemptId });
+            await member.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using SqlCommand count = Command(CountWritten);
+        count.Parameters.Add(new SqlParameter("@attempt", SqlDbType.UniqueIdentifier) { Value = attemptId });
+        await using SqlDataReader written = await count.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await written.ReadAsync(cancellationToken).ConfigureAwait(false)
+            || written[0] is not long receipts || receipts != manifest.Members.Count
+            || written[1] is not long memberships || memberships != Locks.Keys.Count)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    // Only this class's constant statements are passed; every value is a parameter.
+#pragma warning disable CA2100
+    private SqlCommand Command(string text) => new(text, _connection, _transaction) { CommandTimeout = _units.CommandTimeoutSeconds };
+#pragma warning restore CA2100
+
+    private static SqlParameter Hash(string name, string hex) => new(name, SqlDbType.Binary, 32) { Value = Convert.FromHexString(hex) };
 
     // Rolls back a transaction known not to have committed, ignoring the caller's token. If the session is already gone,
     // the server has rolled it back; closing the connection ends it either way.
@@ -276,9 +634,19 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     }
 
     // Usable only while open and while its transaction has not ended underneath it: a provider never gets a connection
-    // whose transaction is gone, on which its statements would run in autocommit.
-    private SqlPlacementUnitOfWork Usable() =>
-        _state == State.Open && _transaction.Connection is not null
-            ? this
-            : throw new InvalidOperationException("The placement unit is no longer usable.");
+    // whose transaction is gone, on which its statements would run in autocommit. An unsettled predecessor on a locked
+    // key is settled before any operation: the provider's next step asks for it.
+    private SqlPlacementUnitOfWork Usable()
+    {
+        if (_state != State.Open || _transaction.Connection is null)
+        {
+            throw new InvalidOperationException("The placement unit is no longer usable.");
+        }
+
+        ThrowIfSettlementRequired();
+        return this;
+    }
+
+    // A chain's latest committed head, its record's attempt, and that attempt's manifest hash (all hashes lowercase hex).
+    private sealed record StoredHead(long Sequence, string ContentHash, Guid AttemptId, string ManifestContentHash);
 }
