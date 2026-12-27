@@ -70,4 +70,12 @@ public enum PlacementSchemaFailure
     /// first differences, expected against found.
     /// </summary>
     SchemaShapeMismatch,
+
+    /// <summary>
+    /// The database's <c>DELAYED_DURABILITY</c> is <c>FORCED</c> (or not visible): the server acknowledges commits before
+    /// their log is on disk, so a crash could lose ledger commits and encryption counts the gateway already acted on
+    /// (#141). <c>DISABLED</c> and <c>ALLOWED</c> are accepted. The migrator never changes the setting. Nothing was read or
+    /// changed.
+    /// </summary>
+    DelayedDurabilityForced,
 }

@@ -38,6 +38,17 @@ internal static class SchemaDatabase
         return value is bool on ? on : null;
     }
 
+    /// <summary>
+    /// Reads the database's <c>delayed_durability</c> setting (0 DISABLED, 1 ALLOWED, 2 FORCED); <see langword="null"/> when
+    /// the row is not visible.
+    /// </summary>
+    public static async Task<int?> ReadDelayedDurabilityAsync(SqlConnection connection, CancellationToken cancellationToken) =>
+        await ScalarAsync(
+            connection,
+            transaction: null,
+            "SELECT CAST([delayed_durability] AS int) FROM [sys].[databases] WHERE [database_id] = DB_ID();",
+            cancellationToken).ConfigureAwait(false) as int?;
+
     /// <summary>Returns whether the session's user is a member of <c>db_owner</c>, the migrator role.</summary>
     public static async Task<bool> IsMigratorAsync(SqlConnection connection, CancellationToken cancellationToken)
     {

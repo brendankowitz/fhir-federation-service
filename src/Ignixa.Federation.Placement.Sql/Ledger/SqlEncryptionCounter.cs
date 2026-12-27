@@ -21,6 +21,16 @@ namespace Ignixa.Federation.Placement.Sql.Ledger;
 /// a missing (unprovisioned) row.
 /// </para>
 /// <para>
+/// <b>Durable commits only (#141).</b> With <c>DELAYED_DURABILITY = FORCED</c> the server acknowledges a commit before its
+/// log is on disk, so a crash could lose a reservation already handed out and used. The <c>UPDATE</c> counts only while
+/// the database's <c>delayed_durability</c> is <c>DISABLED</c> or <c>ALLOWED</c> (an autocommitted statement never opts
+/// in), and the batch's closing read returns the setting with the count, on the same connection and in the same round
+/// trip. FORCED without a grant is <see cref="EncryptionReservation.DurabilityForced"/>. A grant that the closing read finds
+/// FORCED (or cannot read) may not be durable, and a refusal with room for the block means the setting changed between the
+/// statements: both are uncertain, so the block counts as used and is never handed out. A switch to FORCED after the
+/// closing read cannot affect a commit already made.
+/// </para>
+/// <para>
 /// Every failure, including a timeout or a lost reply after the server counted, is the payload-free
 /// <see cref="PlacementUnavailableException"/>: the caller treats the block as used. Cancellation surfaces as
 /// <see cref="OperationCanceledException"/>. Thread-safe; each call opens its own connection.
@@ -33,9 +43,16 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
         SET IMPLICIT_TRANSACTIONS OFF;
         UPDATE [ledger].[EncryptionCounter] SET [Reserved] = [Reserved] + @count
         OUTPUT INSERTED.[Reserved]
-        WHERE [KeyVersion] = @keyVersion AND [Reserved] + @count <= 268435456;
-        SELECT [Reserved] FROM [ledger].[EncryptionCounter] WHERE [KeyVersion] = @keyVersion;
+        WHERE [KeyVersion] = @keyVersion AND [Reserved] + @count <= 268435456
+          AND EXISTS (SELECT 1 FROM [sys].[databases] WHERE [database_id] = DB_ID() AND [delayed_durability] IN (0, 1));
+        SELECT CAST(d.[delayed_durability] AS int), c.[Reserved]
+        FROM [sys].[databases] AS d
+        LEFT JOIN [ledger].[EncryptionCounter] AS c ON c.[KeyVersion] = @keyVersion
+        WHERE d.[database_id] = DB_ID();
         """;
+
+    // sys.databases.delayed_durability: 0 DISABLED, 1 ALLOWED, 2 FORCED.
+    private const int DurabilityForced = 2;
 
     private readonly string _connectionString;
 
@@ -56,6 +73,7 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
         ArgumentOutOfRangeException.ThrowIfLessThan(count, ReplayFactSealing.MinBlockSize);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(count, ReplayFactSealing.MaxBlockSize);
         long? granted = null;
+        int? durability = null;
         long? current = null;
         try
         {
@@ -72,7 +90,13 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
 
             if (await rows.NextResultAsync(cancellationToken).ConfigureAwait(false) && await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                current = rows[0] is long value ? value : throw new PlacementUnavailableException();
+                durability = rows[0] as int?;
+                current = rows[1] switch
+                {
+                    long value => value,
+                    DBNull => null,
+                    _ => throw new PlacementUnavailableException(),
+                };
             }
 
             // Read to the end: the OUTPUT row may precede the commit, so only a fully drained batch reports a grant, and an
@@ -88,8 +112,28 @@ internal sealed class SqlEncryptionCounter : IEncryptionCounter
             throw new PlacementUnavailableException();
         }
 
-        return granted is long reserved
-            ? EncryptionReservation.Granted(reserved)
-            : current is long atLimit ? EncryptionReservation.LimitReached(atLimit) : EncryptionReservation.Missing;
+        return Outcome(granted, durability, current, count);
+    }
+
+    /// <summary>Decides a drained batch's outcome from its reads.</summary>
+    /// <param name="granted">The count the <c>UPDATE</c>'s <c>OUTPUT</c> row returned, if any.</param>
+    /// <param name="durability">The database's <c>delayed_durability</c> at the closing read; null when not visible.</param>
+    /// <param name="current">The key version's count at the closing read; null when it has no row.</param>
+    /// <param name="count">The block size asked for.</param>
+    /// <returns>The definite outcome.</returns>
+    /// <exception cref="PlacementUnavailableException">The outcome is uncertain: the block counts as used.</exception>
+    internal static EncryptionReservation Outcome(long? granted, int? durability, long? current, int count)
+    {
+        bool durable = durability is 0 or 1;
+        return (granted, durable) switch
+        {
+            ({ } reserved, true) => EncryptionReservation.Granted(reserved),
+            (null, false) when durability == DurabilityForced => EncryptionReservation.DurabilityForced,
+            (null, true) when current is null => EncryptionReservation.Missing,
+            (null, true) when current + count > ReplayFactSealing.Limit => EncryptionReservation.LimitReached(current.Value),
+
+            // A grant that may not be durable, a refusal with room for the block, or a setting that cannot be read.
+            _ => throw new PlacementUnavailableException(),
+        };
     }
 }
