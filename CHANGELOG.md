@@ -277,6 +277,74 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139) specifies the exclusion. See
   [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
+- **Core placement: a committed activation closure excludes lineage advances (vNext
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML only, writes still
+  disabled).** This settles the question the #127 bullet above leaves open. The register records a recovery's
+  `Closed` step only on authenticated evidence of a closure of the activation committed under exclusive F, and every
+  ordinary unit holds shared F, so no lineage advance lands between a backend-dependent decision's register read and
+  its COMMIT. That read is one bounded `CurrentAsync` read inside the unit, for dispatch authorization, holder
+  completion and monotonic, physical and late-Applied resolution alike; `FindRecoveryAsync` is for recovery only,
+  never for ordinary authorization. The register also requires, before `Excluded`, that the closure still holds and
+  that SQL fencing, evidence-writer revocation, egress exclusion and backend drain are authenticated, and before
+  `GenerationAdvanced`, in v1, authenticated completion of an authorized restore, replacement or route re-point after
+  verified exclusion, with no authority for any of them outstanding; a witness mismatch alone never permits
+  advancement, marker repair or reopening, and the shard keeps its closure, reservations and barriers; SQL opens
+  only after the confirmed `Reopened`. A `Closed` step names the recovery it supersedes, or none when no recovery is
+  open. Backend-dependent completion and resolution are now admissible by contract but stay
+  unreachable until a provider meets the new **Lineage exclusion** obligations, and writes stay disabled. See
+  [Lineage exclusion](docs/vnext/write-placement.md#lineage-exclusion).
+
+- **Core placement: addendum 9 rulings carried in the #139 PR, catalog obligations for pending membership, doom,
+  the counter after a restore, the commit refusal, pruned keys and the create pair's expected owner (vNext
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML only).**
+  Every read, standalone or enlisted, checks pending membership for every dependency it consumes, immutable
+  assignments outside K included. Any failed catalog operation dooms its unit, including cancellation and failures
+  between SQL execution and change registration. While the A3.3c refusal is in force, every catalog mutation, a
+  compare-and-set included, records the effective-change refusal before any mutation SQL runs, and the unit rolls
+  back without COMMIT whatever the outcome. Once A3.3c lifts it, a mutation decided at the locked read records after
+  that decision and before the write, a loss decided there records nothing, and a compare-and-set known only at
+  execution records only after a confirmed win taken from what was written (`OUTPUT` or a read-back, never a row
+  count alone); an unconfirmed or ambiguous outcome dooms the unit. After a restore only the recovery
+  identity, under closed F and exclusive C, sets the catalog counter to the fully accounted H, never decrements it,
+  and keeps recovery closed when the counter is above H or H is below a verified watermark; the next mutation gets
+  H+1. The catalog commit refusal stays until every enabled transition can bind, protect, seal, reopen and verify its
+  replay facts, recovery from zero surviving SQL included. After authorization, reuse of an authenticated tombstoned
+  (pruned) key returns `422` `invalid` with its own message, whatever the submitted fingerprint, without `Retry-After`,
+  admission or dispatch, and never as a fingerprint mismatch; until authenticated tombstone reads exist, or if one does
+  not verify, the answer is a payload-free `503`. The owner a create's reservation is given is provisional: at freeze,
+  before evidence append, every newly reserved pair is matched bijectively to its create entry in the unit's winning
+  `Claimed` binding and checked against the owner derived from that entry, and a missing, ambiguous or differing
+  binding aborts the unit; a restore rebuilds pairs from the frozen sentinel map, never by grouping rows with equal
+  owners, and create commits may not be enabled until this is implemented. A reservation owner names one create for
+  this target. The pre-send check and the pair inventory count only admissions whose commit is confirmed, so durable
+  evidence of an attempt excluded from the recovery cut needs no pair; that exclusion is not a rollback. See
+  [Placement catalog contract](docs/vnext/write-placement.md#placement-catalog-contract-proposed) and
+  [Provider obligations not yet demonstrated](docs/vnext/write-placement.md#provider-obligations-not-yet-demonstrated).
+
+- **Core placement: addendum 10 rulings carried in the #139 PR, reconciliation under a Closed gate and absence that
+  stays uncertain (vNext [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML
+  only).** In v1 an absent attempt row stays `Uncertain`: nothing proves an intact primary, so `ProvenRolledBack`
+  stays unreachable, and being left out of the recovery cut is not a rollback and never authorises an ordinary
+  restart. `ReconcileAsync` runs under a durable Closed gate, holding exclusive F per SQL batch only, and every batch
+  validates the active recovery ID, activation, phase and `GateVersion`; no SQL lock spans the fence, the drain or
+  inventory I/O. Suspected placement loss requires a fresh activation and an isolated fresh database name, while
+  backend-only recovery with established placement continuity keeps the activation. See
+  [Watermarks and lossy restore](docs/vnext/write-placement.md#watermarks-and-lossy-restore).
+
+- **Core placement: the admission binding freezes the request's top-level interaction (vNext
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139)).** `AdmissionBinding` takes a required
+  `DispatchInteraction` (now public) and refuses a shape the interaction cannot have: a standalone update or delete
+  binds one identity and no sentinel, a standalone create one identity and its sentinel, and a transaction one or
+  more identities. An update binding is update-only, never an upsert. Monotonic resolution with
+  `IfMatchUpdateApplied` now requires a standalone update, so a transaction holding a single update entry no longer
+  passes as one; the restored state rechecks the frozen interaction. `LedgerRecord.Restore` takes the interaction from
+  the stored kind by an ordinal match on `update` or `delete`, the only kinds a claim admits, and the SQL ledger's read
+  reports any other stored kind as unavailable (`503`). `LedgerIntent.Create` refuses a binding whose interaction is
+  not the claimed kind, through the same mapping, so no claim can read back as another interaction. Because the
+  restored binding must have that interaction's shape, a stored update or delete row carrying more than one identity
+  now reads as a payload-free `503`; this is intended, as no claim can write one. Writes stay disabled. See
+  [Capability status](docs/vnext/write-placement.md#capability-status).
+
 ### Changed
 
 - **A continuation store outage keeps the replica ready (#132).** With stock Redis paging configured, a Redis outage now

@@ -5,7 +5,7 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <summary>Repairs publication and lineage. Neither path returns, recreates or uses a send permit.</summary>
 public interface IEvidenceRecovery
 {
-    /// <summary>Settles a single attempt on the intact primary, never by exclusion.</summary>
+    /// <summary>Settles a single attempt in place, never by exclusion.</summary>
     /// <remarks>
     /// <para>
     /// Release the entire discovering transaction before settlement. Source K from the verified durable
@@ -19,8 +19,9 @@ public interface IEvidenceRecovery
     /// exclusive K as the writer over every affected key, including absences, in canonical order. Never widen or
     /// recurse under held locks; a settlement that needs more locks restarts as <see cref="PlacementUnitRunner"/> does.
     /// Read attempt, pending membership and preconditions latest-committed after K; restart a stale snapshot even
-    /// if taken under F. Only absence after the original transaction ended on the intact primary proves rollback;
-    /// timeout, failover and restore never do. Uncertainty blocks conflicts. Leave rolled-back bytes noncanonical.
+    /// if taken under F. In v1 absence stays Uncertain: nothing proves an intact primary, and timeout, failover and
+    /// restore never prove rollback. Only fenced recovery exclusion sets such an attempt aside, and that is not a
+    /// rollback. Uncertainty blocks conflicts. Leave rolled-back bytes noncanonical.
     /// For committed SQL verify manifest, membership (exactly the affected keys plus any recorded control keys; any
     /// other pending row means Uncertain), predecessor receipts, range and map; finish the original
     /// seal, persist its receipt and clear pending atomically. Concurrent settlers serialize on the full set:
@@ -37,8 +38,9 @@ public interface IEvidenceRecovery
     /// <param name="cancellationToken">Cancels settlement; SQL work aborts and the outcome stays unknown.</param>
     /// <returns>
     /// The attempt's disposition after settlement, classified by <see cref="AttemptSettlement.Classify"/>:
-    /// <see cref="AttemptOutcome.CommittedSealed"/> once the original seal is finished and pending is cleared, or
-    /// <see cref="AttemptOutcome.ProvenRolledBack"/> on proven absence. Any other value, including
+    /// <see cref="AttemptOutcome.CommittedSealed"/> once the original seal is finished and pending is cleared
+    /// (<see cref="AttemptOutcome.ProvenRolledBack"/>, for proven absence, is unreachable in v1, where absence stays
+    /// <see cref="AttemptOutcome.Uncertain"/>). Any other value, including
     /// <see cref="AttemptOutcome.Uncertain"/> and a <see cref="AttemptOutcome.CommittedPending"/> whose seal could not be
     /// finished, leaves the attempt's conflicts blocked; <see cref="PlacementUnitRunner"/> then answers with the
     /// payload-free 503 at once, as it does when this method throws for any reason other than the caller's own

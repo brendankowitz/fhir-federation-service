@@ -2,22 +2,6 @@ using Ignixa.Federation.Core.Shards;
 
 namespace Ignixa.Federation.Core.Placement;
 
-/// <summary>The interaction a dispatch performed, which decides how its response is classified.</summary>
-internal enum DispatchInteraction
-{
-    /// <summary>A create at the reserved ID.</summary>
-    Create = 1,
-
-    /// <summary>A conditional update.</summary>
-    Update = 2,
-
-    /// <summary>A conditional delete.</summary>
-    Delete = 3,
-
-    /// <summary>A whole frozen transaction.</summary>
-    Transaction = 4,
-}
-
 /// <summary>
 /// Maps a dispatch response to Applied or indeterminate (<see langword="null"/>). It never returns
 /// <see cref="DispatchFact.Finished"/>, <see cref="DispatchFact.DefinitelyNotApplied"/> or

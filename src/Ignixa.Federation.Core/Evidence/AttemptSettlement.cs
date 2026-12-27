@@ -10,7 +10,10 @@ public enum SqlAttempt
     Uncertain,
     /// <summary>Canonical SQL membership and manifest receipt verified.</summary>
     Committed,
-    /// <summary>Absent on the intact primary after transaction end under all affected locks.</summary>
+    /// <summary>
+    /// Absent on an intact primary after transaction end under all affected locks. Unreachable in v1: nothing proves an
+    /// intact primary, so absence stays <see cref="Uncertain"/>.
+    /// </summary>
     ProvenAbsent,
     /// <summary>No surviving committed SQL after a lossy restore; not proof of rollback.</summary>
     MissingAfterRestore,
@@ -38,7 +41,9 @@ public enum AttemptOutcome
     CommittedSealed,
     /// <summary>Complete the original seal before publication.</summary>
     CommittedPending,
-    /// <summary>Leave immutable noncanonical evidence; a fresh attempt may reuse logical positions.</summary>
+    /// <summary>
+    /// Leave immutable noncanonical evidence; a fresh attempt may reuse logical positions. Unreachable in v1.
+    /// </summary>
     ProvenRolledBack,
     /// <summary>Audit an exclusion from a lossy cut, never a rollback.</summary>
     ExcludedAfterFence,

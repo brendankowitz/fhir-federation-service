@@ -90,6 +90,42 @@ public sealed class LedgerIntentTests
         Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(identities: [other]), LedgerFixture.Keys));
     }
 
+    // The claimed kind is what a read restores as the binding's interaction, so a binding that disagrees with it is refused
+    // at creation: a one-entry transaction claimed as "update" would otherwise read back as a standalone update.
+    [Theory]
+    [InlineData("update", DispatchInteraction.Transaction)]
+    [InlineData("update", DispatchInteraction.Delete)]
+    [InlineData("delete", DispatchInteraction.Update)]
+    [InlineData("delete", DispatchInteraction.Transaction)]
+    public void Create_RefusesABindingWhoseInteractionDiffersFromTheClaimedKind(string kind, DispatchInteraction interaction)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+        var binding = new AdmissionBinding(fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, interaction, fixture.Identities);
+
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys))
+            .ParamName.ShouldBe("binding");
+    }
+
+    // No create, or interaction that may create, is claimed until the catalog slice, so a kind outside the claim's ordinal
+    // vocabulary is the caller's bad input, refused before any store sees it, whatever binding comes with it.
+    [Theory]
+    [InlineData("create", DispatchInteraction.Create)]
+    [InlineData("create", DispatchInteraction.Transaction)]
+    [InlineData("transaction", DispatchInteraction.Transaction)]
+    [InlineData("patch", DispatchInteraction.Update)]
+    [InlineData("Update", DispatchInteraction.Update)]
+    public void Create_RefusesAKindNoClaimAdmits(string kind, DispatchInteraction interaction)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+        Dictionary<QualifiedIdentity, SentinelId>? sentinels =
+            interaction == DispatchInteraction.Create ? new() { [fixture.Identities[0]] = SentinelId.New() } : null;
+        var binding = new AdmissionBinding(
+            fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, interaction, fixture.Identities, sentinels);
+
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys))
+            .Message.ShouldStartWith("The interaction kind is not one a claim admits.");
+    }
+
     [Fact]
     public void Restore_RebuildsTheClaimedState_FromVerifiedFacts()
     {
@@ -122,5 +158,40 @@ public sealed class LedgerIntentTests
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, Guid.NewGuid(), fixture.Facts(), keys, 1, LedgerFixture.Keys));
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), [new string('f', 64)], 1, LedgerFixture.Keys));
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Dispatched, fixture.Target, fixture.AdmissionId, fixture.Facts(), keys, 1, LedgerFixture.Keys));
+    }
+
+    // The stored kind is the binding's frozen top-level interaction, so a restored update stays eligible for the
+    // capability certified for a standalone update, and a restored delete never is.
+    [Theory]
+    [InlineData("update", DispatchInteraction.Update)]
+    [InlineData("delete", DispatchInteraction.Delete)]
+    public void Restore_FreezesTheStoredKindAsTheBindingsInteraction(string kind, DispatchInteraction expected)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+
+        LedgerRecord record = LedgerRecord.Restore(
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.Intent().IdentityKeys, 1, LedgerFixture.Keys);
+
+        record.Binding.Interaction.ShouldBe(expected);
+    }
+
+    // A kind no claim admits, or an admitted kind spelled otherwise, is inconsistent stored data: the match is ordinal and
+    // never guesses an interaction.
+    [Theory]
+    [InlineData("create")]
+    [InlineData("transaction")]
+    [InlineData("patch")]
+    [InlineData("Update")]
+    [InlineData("DELETE")]
+    [InlineData(" update")]
+    public void Restore_RefusesAStoredKindNoClaimAdmits(string kind)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+        LedgerReplayFacts facts = fixture.Facts();
+        string[] keys = LedgerIntent.IdentityKeysOf(facts, LedgerFixture.Keys);
+
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, facts, keys, 1, LedgerFixture.Keys))
+            .ParamName.ShouldBe("facts");
     }
 }

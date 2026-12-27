@@ -24,7 +24,8 @@ public interface IMutationLedger
     /// <returns>The verified record, or <see langword="null"/> when L has no record.</returns>
     /// <exception cref="ArgumentException"><paramref name="ledgerKey"/> is not 64 lowercase hex characters.</exception>
     /// <exception cref="Placement.PlacementUnavailableException">
-    /// The store failed, the stored record does not verify, or the attempt that wrote it is not yet settled (sealed): an
+    /// The store failed, the stored record does not verify (including a stored update or delete row carrying more than
+    /// one identity, which no claim can write), or the attempt that wrote it is not yet settled (sealed): an
     /// unsealed record is never returned.
     /// </exception>
     Task<LedgerRecord?> ReadAsync(string ledgerKey, CancellationToken cancellationToken);

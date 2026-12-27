@@ -52,7 +52,10 @@ public sealed class LedgerRecord
     /// <param name="keys">The federation identity key protector.</param>
     /// <returns>The record.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Any stored value disagrees with what the facts recompute, or the state is not <c>Claimed</c>.</exception>
+    /// <exception cref="ArgumentException">
+    /// Any stored value disagrees with what the facts recompute, the state is not <c>Claimed</c>, the stored interaction
+    /// kind is not <c>update</c> or <c>delete</c> (ordinal), or the identities do not have that interaction's shape.
+    /// </exception>
     public static LedgerRecord Restore(
         string federation,
         string ledgerKey,
@@ -82,7 +85,9 @@ public sealed class LedgerRecord
             throw new ArgumentException("The stored operation identities differ from the replay facts.", nameof(identityKeys));
         }
 
-        var binding = new AdmissionBinding(ledgerKey, admissionId, facts.Fingerprint, target, [.. facts.Identities]);
+        // The same mapping LedgerIntent.Create required of the claim; a stored kind outside it is inconsistent data.
+        var binding = new AdmissionBinding(
+            ledgerKey, admissionId, facts.Fingerprint, target, LedgerIntent.InteractionOf(facts), [.. facts.Identities]);
         return new LedgerRecord(DispatchState.Restore(binding, transition, sendDeadline: null, permitCommitment: null, authority: null), facts, stored, version);
     }
 }

@@ -364,9 +364,9 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await SealRowAsync(db, attempt)).ShouldBe(string.Concat(Enumerable.Repeat("ab", 32)));
     }
 
-    // 14: write-placement.md:224 proves rollback only from absence on the intact primary after the original transaction
-    // ended. A3.3a has no intact-primary signal (it arrives in A3.4), so a missing attempt row is Uncertain here. That is
-    // this slice's limit, not the contract.
+    // 14: write-placement.md#single-attempt-settlement proves rollback only from absence on the intact primary after the
+    // original transaction ended. A3.3a has no intact-primary signal (it arrives in A3.4), so a missing attempt row is
+    // Uncertain here. That is this slice's limit, not the contract.
     [Fact]
     public async Task ADurableManifestWithNoAttemptRow_IsUncertain_BecauseA33aCannotProveTheIntactPrimary()
     {
@@ -945,7 +945,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         Guid admission = Guid.NewGuid();
         return LedgerIntent.Create(
             LedgerFixture.Federation,
-            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, identities),
+            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, identities),
             fixture.Facts(admissionId: admission, identities: identities),
             LedgerFixture.Keys);
     }

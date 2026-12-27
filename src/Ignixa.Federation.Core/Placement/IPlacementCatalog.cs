@@ -38,9 +38,19 @@ namespace Ignixa.Federation.Core.Placement;
 /// back or fails, the caller publishes a <c>409</c> or <c>410</c> from it only if that conflict was decided from
 /// sealed committed rows; otherwise it re-checks in a fresh gated transaction (a standalone read or a new unit) or returns
 /// <c>503</c>. A standalone read sees committed rows only but must still apply the pending-seal barrier; it never
-/// publishes status from an unsealed row. A unit from another catalog, provider or database, or one
+/// publishes status from an unsealed row. Every read, standalone or enlisted, checks pending membership for every
+/// dependency it consumes, including immutable assignments outside the unit's lock set; unresolved membership requires
+/// settlement before publication or dependent mutation. A unit from another catalog, provider or database, or one
 /// that is disposed, committed, committing or doomed, is rejected (<see cref="ArgumentException"/> for a foreign unit,
-/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed operation dooms its unit.
+/// <see cref="InvalidOperationException"/> for one no longer usable). Any failed catalog operation dooms its unit,
+/// including cancellation and failures between SQL execution and change registration. While the catalog commit
+/// refusal is in force (until A3.3c lifts it), every mutation, a compare-and-set included, records the effective-change
+/// refusal before any mutation SQL runs; the unit's commit then refuses it, and its work rolls back without COMMIT
+/// whatever the outcome. Once the refusal is lifted, a mutation decided at its locked read records its effective change
+/// after that decision and before the write, and a loss decided at the read records nothing. A compare-and-set whose
+/// outcome is known only at execution records its change only after a confirmed win, inside the same doom scope,
+/// taking that outcome from what was actually written (<c>OUTPUT</c> or a read-back, never a row count alone); an
+/// unconfirmed or ambiguous outcome dooms the unit.
 /// </para>
 /// <para>
 /// <b>Activation.</b> A provider is bound at construction to an externally configured expected activation GUID and
@@ -65,14 +75,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// declares none takes neither. M and E are control stages, never part of K, and are never held while awaiting
 /// egress acknowledgement, drain, shard I/O or any other process; the only I/O under them is the unit's own bounded
 /// SQL and Blob evidence work (freeze, append, commit and seal steps 1–4), which aborts the transaction on timeout, as
-/// under K. The one exception is a dispatch authorization unit's single bounded, authorization-only read of the shard's
-/// current lineage from the external lineage register (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or
-/// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after its
-/// stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken before
-/// the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and the commit.
-/// Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to exclusive E or
-/// exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder completion and resolution
-/// do not share this exception; how their units read current lineage is part of issue #139.
+/// under K. The one exception is dispatch authorization's single bounded read of the shard's current lineage from the
+/// external lineage register (<see cref="IBackendLineageAuthority.CurrentAsync"/>), taken inside the unit after its
+/// stages, as every backend-dependent decision unit takes it; if that read times out, the unit's transaction aborts
+/// and the unit rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable. The stages
+/// do not exclude a recovery advance between that read and COMMIT; the committed activation closure under exclusive F
+/// does (issue #139).
 /// Then take
 /// transaction-owned exclusive mutation locks K on the full declared <see cref="PlacementLockSet"/>, including absent
 /// keys: ledger, placement, exact identities, evidence heads, then ordinal <see cref="PlacementLockKey.Keyed"/> within
@@ -116,8 +124,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// snapshot, persist v+n and map v+i to catalog member i in manifest order. Hold C through immediate COMMIT,
 /// never during Blob I/O. No shard I/O under SQL locks. Pending SQL is not publishable until seal verification
 /// and cleanup. Concurrent settlers serialize on the same full K; the second sees cleanup or adopts the same
-/// seal. Absence proves rollback only after the transaction ended on the intact primary, never on timeout,
-/// failover or restore.
+/// seal. In v1 absence stays Uncertain: nothing proves an intact primary, and timeout, failover and restore never
+/// prove rollback. Only fenced recovery exclusion sets such an attempt aside, and that is not a rollback.
 /// </para>
 /// <para>
 /// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw
@@ -183,16 +191,14 @@ public interface IPlacementCatalog
     /// <paramref name="stages"/> and <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. M and E
     /// are released with the transaction and never held while awaiting egress acknowledgement, drain, shard I/O or any
     /// other process; the only I/O under them is the unit's own bounded SQL and Blob evidence work (freeze, append,
-    /// commit and seal steps 1–4), which aborts the transaction on timeout, as under K. The one exception is a dispatch
-    /// authorization unit's single bounded, authorization-only read of the shard's current lineage from the external
-    /// lineage register (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or
-    /// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after
-    /// its stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken
-    /// before the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and
-    /// the commit. Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to
-    /// exclusive E or exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder
-    /// completion and resolution do not share this exception; how their units read current lineage is part of issue
-    /// #139. A caller that must wait for anything else ends the unit first. C, when taken at commit, is still last.
+    /// commit and seal steps 1–4), which aborts the transaction on timeout, as under K. The one exception is dispatch
+    /// authorization's single bounded read of the shard's current lineage from the external lineage register
+    /// (<see cref="IBackendLineageAuthority.CurrentAsync"/>), taken inside the unit after its stages, as every
+    /// backend-dependent decision unit takes it; if that read times out, the unit's transaction aborts and the unit
+    /// rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable. The stages do not
+    /// exclude a recovery advance between that read and COMMIT; the committed activation closure under exclusive F
+    /// does (issue #139). A caller that must wait for anything else ends the unit first. C, when taken at commit, is
+    /// still last.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="stages"/> or <paramref name="locks"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">
@@ -323,7 +329,10 @@ public interface IPlacementCatalog
     /// is always a canonical sentinel on the target's shard and type.
     /// </param>
     /// <param name="placementKey">The key the target is placed by.</param>
-    /// <param name="reservationOwner">The ledger-derived owner of both rows; never a raw caller key.</param>
+    /// <param name="reservationOwner">
+    /// The ledger-derived owner of both rows; never a raw caller key. It is provisional until freeze verifies it (see
+    /// the remarks).
+    /// </param>
     /// <param name="unit">The live unit the pair joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the reservation.</param>
     /// <returns>
@@ -374,13 +383,24 @@ public interface IPlacementCatalog
     /// ahead of every conflict and is never repaired: no missing row is inserted.
     /// </para>
     /// <para>
-    /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one create (a batch
-    /// child has its own owner; see <see cref="ReservationOwner"/>), and that create's admission binding froze
-    /// <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation that create makes for that target is
-    /// this pair, so a target the same owner holds without that sentinel can only be a broken half of it. The owner is
-    /// derived from the ledger kind and lookup, not from the admission, so this holds only because a lookup is never
-    /// admitted again while catalog rows it owns exist: pruning keeps a tombstone that refuses it (see the Ledger key
-    /// tombstones obligation in the write-placement design).
+    /// <b>The owner is verified at freeze.</b> The provider may insert <paramref name="reservationOwner"/> as supplied;
+    /// it is provisional until the unit freezes. At freeze, before evidence append, every newly reserved pair is matched
+    /// bijectively to its owning create entry in the same unit's winning <c>Claimed</c> binding, irrespective of
+    /// enlistment order; the expected owner is derived from that entry's ledger kind and lookup, or its stable keyed
+    /// child key, and both provisional rows and any pair index the provider keeps are verified against that owner and
+    /// the frozen sentinel map. A missing, ambiguous or differing binding aborts the unit. An existing admission reuses
+    /// its frozen reservations and never reserves again. Census-owned identities use their separate deterministic
+    /// derivation and do not establish create pairs. No provider implements this yet, and create commits may not be
+    /// enabled until one does (see the Expected owner obligation in the write-placement design).
+    /// </para>
+    /// <para>
+    /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one create for this
+    /// target (a batch child has its own owner; see <see cref="ReservationOwner"/>), and that create's admission
+    /// binding froze <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation that create makes for
+    /// that target is this pair, so a target the same owner holds without that sentinel can only be a broken half of
+    /// it. The owner is derived from the ledger kind and lookup, not from the admission, so this holds only because a
+    /// lookup is never admitted again while catalog rows it owns exist: pruning keeps a tombstone that refuses it (see
+    /// the Ledger key tombstones obligation in the write-placement design).
     /// </para>
     /// <para>
     /// <b>Limit: another owner's half pair is not detected here.</b> The provider identifies a pair only through

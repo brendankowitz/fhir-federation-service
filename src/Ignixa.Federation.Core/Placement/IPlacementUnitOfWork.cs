@@ -245,11 +245,11 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// never admits a proof from an older <see cref="BackendLineage"/> generation. A backend-dependent proof or
     /// outcome must also have been observed under a <see cref="BackendLineage"/> equal to both the dispatch's frozen
     /// lineage and the register's current lineage (<see cref="IBackendLineageAuthority.CurrentAsync"/>), compared
-    /// by equality and rechecked before sealing. F+K alone does not exclude a lineage advance between that read and
-    /// COMMIT, and the exclusion for holder completion and resolution is not yet specified (issue #139). Dispatch
+    /// by equality and rechecked before sealing. The unit reads the current lineage inside the unit, and the committed
+    /// activation closure under exclusive F excludes an advance between that read and COMMIT (issue #139). Dispatch
     /// records carry the frozen lineage in <see cref="PermitBinding"/>, and the monotonic proof carries its lineage;
-    /// other proofs carry none yet, so for them this is an obligation, not enforced. Until it is, backend-dependent
-    /// completion and resolution stay unavailable.
+    /// other proofs carry none yet, so for them this is an obligation, not enforced. Until it is, and until a provider
+    /// meets the lineage-exclusion obligations, backend-dependent completion and resolution stay unavailable.
     /// </para>
     /// <para>
     /// <b>Chain.</b> For each record, in order, the unit finds its predecessor's actual durable receipt: the receipt
@@ -273,7 +273,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// and ordered catalog member map just before COMMIT. After confirmed commit release transaction locks and
     /// settle as in <see cref="IEvidenceRecovery.SettleAsync"/>. A seal or cleanup failure leaves recoverable
     /// committed work, not rollback. Unsealed bytes alone prove neither commit nor authorization. Even a durable
-    /// Resolved from a proven rollback remains noncanonical; retry with fresh attempt paths.
+    /// Resolved from an attempt whose commit is not confirmed, or that recovery excluded, remains noncanonical; retry
+    /// with fresh attempt paths.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="evidence"/> is <see langword="null"/>.</exception>
