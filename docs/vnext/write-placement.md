@@ -406,6 +406,34 @@ A3.1 adds the store-agnostic ledger contract and its minimal SQL store; nothing 
 - **Operation identities.** Each exact identity is persisted as its operation identity key, the `Keyed` value of its identity lock, `ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity)).Keyed`, never as text: the same single persisted index key the identity's K lock and identity record use. The store rebuilds L and these keys with its own federation and identity key before writing, and refuses an intent built with others.
 - **Schema.** See [Placement SQL schema](placement-sql.md): `[unit].[Activation]`, `[ledger].[Intent]` and `[ledger].[OperationIdentity]`, every character column `_BIN2`, keys binary, and the runtime grants in its Permission sets. The ledger must not be used before #97's table-structure verification lands.
 
+### A3.2 implementation (unit of work, locks and runner)
+
+A3.2 adds the one SQL unit of work the catalog and the ledger share, its F and K locks and its runner integration. It commits only units with no effective change: nothing it opens can append evidence or seal until A3.3, and no host wires it.
+
+- **Unit.** `SqlPlacementUnits` opens `SqlPlacementUnitOfWork`, which implements `IPlacementUnitOfWork`. Providers borrow it through the internal `ISqlUnitContext`, which exposes only the connection and the transaction: they never begin, commit or roll back, take an application lock or dispose either. Their reads after the locks are latest-committed (`READCOMMITTEDLOCK`, since the database runs READ_COMMITTED_SNAPSHOT). Connections never enlist in an ambient transaction.
+- **F.** A shared lock on the singleton `[unit].[Activation]` row, taken first by a `HOLDLOCK` read (a locking read, never from the row-version store) and held until the transaction ends; activation will take it exclusively. Under it the stored database name, `DB_NAME()` and the configured name must be equal, compared ordinally, so case, collation and trailing spaces never match. The stored activation must equal the configured one, the gate must be `Open`, and the stored key lineage must equal both the configured lineage and the lock set's. Anything else, a missing row included, is the payload-free 503, before any K lock and before any catalog or ledger read.
+- **K.** One transaction-owned exclusive `sp_getapplock` per key, named `{Class}:{Keyed}`, one at a time in `PlacementLockSet`'s canonical order. Every return value is read, and a negative one is never treated as acquired:
+  - `0` or `1`: acquired;
+  - `-3` (deadlock victim): a restart;
+  - `-1` (timeout) and anything else: 503.
+
+  The F wait is bounded by the same lock timeout. M (membership) and E (epoch) are reserved slots between F and K and take nothing yet; C, the counter, arrives with sealing in A3.3.
+- **Restarts.** `PlacementUnitRunner` restarts on widening, settlement and deadlock victims, sharing one budget of three restarts, then 503. A deadlock victim is `sp_getapplock` returning `-3`, or SQL error 1205 before commit starts, translated to the payload-free `PlacementDeadlockVictimException` (a Core addition). A restart rolls back, releases everything and reruns the whole body; no state carries over. Widening (`RequireLocks`) is raised before any write under the missing key. Settlement is a stub that never sends: A3.2 writes no seals, so any pending predecessor fails closed with 503.
+- **Commit.** `CommitAsync` sets `CommitStarted` before any statement that could commit. It refuses every unit that recorded an effective catalog or ledger change, and any non-empty evidence list, rolling back without sending COMMIT; there is no switch or seam around this. A COMMIT that gets no confirmation, for example because the connection was killed, is Unknown: never reported as rolled back and never restarted. With settlement stubbed nothing can decide it, so the caller gets 503.
+- **Grants.** One new grant: `SELECT` on `[unit].[Activation]`, because F is the first runtime read of that row (A3.1 grants nothing on it). `sp_getapplock` is open to every database user. See [Permission sets](placement-sql.md#permission-sets).
+- **Evidence.** The container tests (SQL Server 2025, READ_COMMITTED_SNAPSHOT ON, a CI_AS database) prove SQL Server locking only, not Azure SQL failover or restore:
+  - fence faults are refused before K or the body;
+  - K is taken in canonical order;
+  - units on the same key serialize, and units on disjoint keys run in parallel;
+  - 120 overlapping random units never deadlock;
+  - widening reruns the body with no carried state;
+  - the restart budget is enforced;
+  - both deadlock-victim paths restart (1205 in the body, `-3` while taking K);
+  - a lock timeout is 503;
+  - an uncertain COMMIT is Unknown and 503;
+  - the settlement stub returns 503;
+  - the runtime identity works with A3.1's grants plus A3.2's one new grant, and is refused F without it.
+
 ## Credentials and failure modes
 
 Keep v1 read-only per-shard credentials unchanged. Use separate per-shard identities for mutations. Give each identity only the required operations and use a separate administrative identity for moves. Role policies authorize interaction, type, and placement before dispatch. Do not enable a grant that the backend cannot enforce independently. Reject SMART tokens as in v1. Use the same exact HTTPS origin and base-path policy for every backend hop. Never forward caller tokens or follow redirects. Block other writers to managed resources through backend authorization, including direct writes at URLs published by D1. Audit caller, operation, placement, epoch, correlation ID, and outcome to a protected sink. Exclude payloads, credential material, and raw idempotency keys.
