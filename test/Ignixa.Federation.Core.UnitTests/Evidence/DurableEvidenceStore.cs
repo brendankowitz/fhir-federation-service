@@ -99,31 +99,49 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
     /// </summary>
     public Func<Boundary, Task>? BeforeAppend { get; set; }
 
+    /// <summary>Gets or sets a hook awaited after every append that returned its receipt: the document is durable.</summary>
+    public Func<Boundary, Task>? AfterAppend { get; set; }
+
+    /// <summary>The attempts that have a durable manifest, whatever happened to them in SQL.</summary>
+    public IReadOnlyList<Guid> ManifestAttempts()
+    {
+        lock (_gate)
+        {
+            return [.. _manifests.Keys];
+        }
+    }
+
     /// <inheritdoc/>
     public async Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(record);
-        await HookAsync(Boundary.Record).ConfigureAwait(false);
-        return await AppendRecord(record, cancellationToken).ConfigureAwait(false);
+        await HookAsync(BeforeAppend, Boundary.Record).ConfigureAwait(false);
+        var receipt = await AppendRecord(record, cancellationToken).ConfigureAwait(false);
+        await HookAsync(AfterAppend, Boundary.Record).ConfigureAwait(false);
+        return receipt;
     }
 
     /// <inheritdoc/>
     public async Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(manifest);
-        await HookAsync(Boundary.Manifest).ConfigureAwait(false);
-        return await AppendManifest(manifest, cancellationToken).ConfigureAwait(false);
+        await HookAsync(BeforeAppend, Boundary.Manifest).ConfigureAwait(false);
+        var receipt = await AppendManifest(manifest, cancellationToken).ConfigureAwait(false);
+        await HookAsync(AfterAppend, Boundary.Manifest).ConfigureAwait(false);
+        return receipt;
     }
 
     /// <inheritdoc/>
     public async Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(seal);
-        await HookAsync(Boundary.Seal).ConfigureAwait(false);
-        return await AppendSeal(seal, cancellationToken).ConfigureAwait(false);
+        await HookAsync(BeforeAppend, Boundary.Seal).ConfigureAwait(false);
+        var receipt = await AppendSeal(seal, cancellationToken).ConfigureAwait(false);
+        await HookAsync(AfterAppend, Boundary.Seal).ConfigureAwait(false);
+        return receipt;
     }
 
-    private Task HookAsync(Boundary boundary) => BeforeAppend is { } hook ? hook(boundary) : Task.CompletedTask;
+    private static Task HookAsync(Func<Boundary, Task>? hook, Boundary boundary) => hook is null ? Task.CompletedTask : hook(boundary);
 
     private Task<EvidenceReceipt> AppendRecord(EvidenceRecord record, CancellationToken cancellationToken)
     {

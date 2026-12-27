@@ -1,0 +1,850 @@
+using System.Data;
+using System.Diagnostics;
+using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Ledger;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Core.UnitTests.Evidence;
+using Ignixa.Federation.Core.UnitTests.Ledger;
+using Ignixa.Federation.Placement.Sql;
+using Ignixa.Federation.Placement.Sql.Ledger;
+using Ignixa.Federation.Placement.Sql.Units;
+using Microsoft.Data.SqlClient;
+using Shouldly;
+using Boundary = Ignixa.Federation.Core.UnitTests.Evidence.DurableEvidenceStore.Boundary;
+using Fault = Ignixa.Federation.Core.UnitTests.Evidence.DurableEvidenceStore.Fault;
+
+namespace Ignixa.Federation.Tests.PlacementSql;
+
+/// <summary>
+/// The A3.3a ledger-only commit sequence against a real SQL Server, with a durable evidence store fake: every fault
+/// boundary (evidence, manifest, before COMMIT, COMMIT, seal, seal row) is never reported sealed unless it is, blocks
+/// later units on the same keys until settled, and settles without duplicating anything.
+/// </summary>
+/// <remarks>
+/// SQL Server behaviour on one container, not Azure SQL failover; the evidence store is a fake standing in for Blob
+/// storage. The COMMIT cuts use <see cref="TdsCommitCutter"/>, a TCP relay, not a product seam.
+/// </remarks>
+public sealed class CommitSequenceTests(SqlServerContainer sql)
+{
+    private const string Runtime = "commit_runtime";
+    private const string Password = "Runtime-Pa55word-For-Tests";
+    private const string NoRows = "intent=0 attempt=0 receipt=0 head=0 membership=0 seal=0";
+    private const string SealedClaim = "intent=1 attempt=1 receipt=1 head=1 membership=2 seal=1";
+    private const string UnsealedClaim = "intent=1 attempt=1 receipt=1 head=1 membership=2 seal=0";
+
+    private static readonly Guid Activation = Guid.Parse("2b7e5c1a-9d4f-4a83-b6e2-0c5d8f1a3e97");
+    private static readonly TimeSpan Long = TimeSpan.FromSeconds(60);
+    private static readonly TestReplayFactProtector Facts = new();
+    private static readonly IReadOnlyDictionary<string, string> NoFacts = new Dictionary<string, string>(StringComparer.Ordinal);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static QualifiedIdentity Shared { get; } =
+        new(ShardAlias.Parse(LedgerFixture.Alias), ResourceType.Parse("Patient"), ResourceId.Parse("shared-identity"));
+
+    // 1
+    [Fact]
+    public async Task ARecordAppendThatFailsBeforeTheWrite_Is503_RolledBack_AndARetrySeals()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        store.FailNext(Boundary.Record, Fault.FailBeforeWrite);
+
+        ClaimRun failed = await ClaimAsync(units, Ledger(db), intent);
+
+        failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Record).ShouldBe(0);
+        (await ClaimAsync(units, Ledger(db), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
+    // 2
+    [Fact]
+    public async Task ARecordWhoseAppendResponseIsLost_Is503_RolledBack_ItsBytesStayNoncanonical_AndARetrySealsUnderANewAttempt()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        store.FailNext(Boundary.Record, Fault.LoseResponse);
+
+        ClaimRun failed = await ClaimAsync(units, Ledger(db), intent);
+
+        failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Record).ShouldBe(1, "the record is durable, but no attempt row refers to it");
+        store.Count(Boundary.Manifest).ShouldBe(0);
+
+        (await ClaimAsync(units, Ledger(db), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        store.Count(Boundary.Record).ShouldBe(2, "the retry is a new attempt with its own record");
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+    }
+
+    // 3
+    [Fact]
+    public async Task AManifestAppendThatFails_Is503_RolledBack_AndNothingIsInSql()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        store.FailNext(Boundary.Manifest, Fault.FailBeforeWrite);
+
+        ClaimRun failed = await ClaimAsync(Units(db, store), Ledger(db), new LedgerFixture().Intent());
+
+        failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Manifest).ShouldBe(0);
+    }
+
+    // 4
+    [Fact]
+    public async Task AManifestWhoseAppendResponseIsLost_Is503_RolledBack_AndItsKeysAreNotBlocked()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        store.FailNext(Boundary.Manifest, Fault.LoseResponse);
+
+        ClaimRun failed = await ClaimAsync(units, Ledger(db), intent);
+
+        failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Manifest).ShouldBe(1, "the manifest is durable, with no attempt row");
+
+        ClaimRun next = await ClaimAsync(units, Ledger(db), intent);
+        next.Bodies.ShouldBe(1, "no pending membership was committed, so nothing needs settling");
+        next.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
+    // 5
+    [Fact]
+    public async Task CancellationAfterTheManifestAndBeforeCommit_Is503_NotACancellation_AndRolledBack()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db);
+        LedgerIntent intent = new LedgerFixture().Intent();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        store.AfterAppend = boundary => boundary == Boundary.Manifest ? caller.CancelAsync() : Task.CompletedTask;
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, Ct)).ShouldBeTrue();
+            await Should.ThrowAsync<PlacementUnavailableException>(
+                () => unit.CommitAsync([ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)], caller.Token));
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        store.Count(Boundary.Manifest).ShouldBe(1);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+    }
+
+    // 6
+    [Fact]
+    public async Task AGenesisHeadInsertedUnderTheUnit_FailsItsHeadInsert_Is503_AndRolledBack()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var fixture = new LedgerFixture();
+        byte[] chain = Convert.FromHexString(LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, LedgerFrame(fixture))));
+        Guid intruder = Guid.NewGuid();
+        store.BeforeAppend = async boundary =>
+        {
+            if (boundary == Boundary.Manifest)
+            {
+                await InsertHeadAsync(db, intruder, chain);
+            }
+        };
+
+        ClaimRun failed = await ClaimAsync(Units(db, store), Ledger(db), fixture.Intent());
+
+        failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<Guid>("SELECT [AttemptId] FROM [unit].[ChainHead];")).ShouldBe(intruder, "the stale head is left as it was");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1, "only the intruder's attempt");
+    }
+
+    // 7
+    [Fact]
+    public async Task AnAdvanceWhoseHeadMovedUnderTheUnit_FailsItsCompareAndSet_Is503_AndRolledBack()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        (PlacementLockSet locks, string recordKey) = SyntheticChain();
+        Target target = new LedgerFixture().Target;
+        (await AppendSyntheticAsync(units, locks, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        store.BeforeAppend = async boundary =>
+        {
+            if (boundary == Boundary.Manifest)
+            {
+                await db.ExecuteAsync("UPDATE [unit].[ChainHead] SET [ContentHash] = @hash;", Binary("@hash", 0x22));
+            }
+        };
+
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => AppendSyntheticAsync(units, locks, target, recordKey, (2, EvidenceTransitions.Dispatched)));
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(1);
+        (await db.ScalarAsync<string>("SELECT CONCAT([Sequence], ':', CONVERT(varchar(64), [ContentHash], 2)) FROM [unit].[ChainHead];"))
+            .ShouldBe("1:" + new string('2', 64), "the compare-and-set wrote nothing");
+    }
+
+    // 8
+    [Fact]
+    public async Task ACommitWhoseReplyIsLost_IsUnknown_And503_ThenTheNextUnitSettlesIt_AndLoses()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var fixture = new LedgerFixture();
+        await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, TdsCommitCutter.CutMode.AfterCommitReachesTheServer);
+
+        ClaimRun lost = await ClaimAsync(Units(db, store, cutter.Through(db.ConnectionString)), Ledger(db), fixture.Intent(), cutter.Arm);
+        await cutter.Cut.WaitAsync(Long, Ct);
+
+        lost.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        lost.Bodies.ShouldBe(1);
+        lost.Commit.ShouldBe(SqlUnitCommit.Unknown);
+        lost.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        (await RowsAsync(db)).ShouldBe(UnsealedClaim, "the server committed; only its reply was lost");
+
+        ClaimRun next = await ClaimAsync(Units(db, store), Ledger(db), IntentFor(fixture, fixture.Identities));
+        next.Bodies.ShouldBe(2, "the first body asked for settlement, then the restart ran");
+        next.Won.ShouldBe(false);
+        next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+        store.Count(Boundary.Seal).ShouldBe(1);
+    }
+
+    // 9
+    [Fact]
+    public async Task ACommitThatNeverReachesTheServer_IsUnknown_And503_AndALaterClaimSeals()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var fixture = new LedgerFixture();
+        await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, TdsCommitCutter.CutMode.BeforeCommitReachesTheServer);
+
+        ClaimRun lost = await ClaimAsync(Units(db, store, cutter.Through(db.ConnectionString)), Ledger(db), fixture.Intent(), cutter.Arm);
+        await cutter.Cut.WaitAsync(Long, Ct);
+
+        lost.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        lost.Commit.ShouldBe(SqlUnitCommit.Unknown);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        store.Count(Boundary.Manifest).ShouldBe(1);
+
+        ClaimRun next = await ClaimAsync(Units(db, store), Ledger(db), fixture.Intent());
+        next.Bodies.ShouldBe(1);
+        next.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
+    // 10
+    [Fact]
+    public async Task ASealWriteThatFails_LeavesTheAttemptCommittedButNotSealed_And503_UntilTheNextUnitSettlesIt()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var fixture = new LedgerFixture();
+        SqlPlacementUnits units = Units(db, store);
+        store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
+
+        ClaimRun unsealed = await ClaimAsync(units, Ledger(db), fixture.Intent());
+
+        unsealed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        unsealed.Commit.ShouldBe(SqlUnitCommit.Committed);
+        unsealed.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished, "committed is never reported as sealed");
+        (await RowsAsync(db)).ShouldBe(UnsealedClaim);
+        store.Count(Boundary.Seal).ShouldBe(0);
+
+        ClaimRun next = await ClaimAsync(units, Ledger(db), IntentFor(fixture, fixture.Identities));
+        next.Bodies.ShouldBe(2);
+        next.Won.ShouldBe(false);
+        next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+    }
+
+    // 11
+    [Fact]
+    public async Task ASealWhoseAppendResponseIsLost_IsAdoptedByTheNextSettlement_WithItsOriginalTime_NotWrittenTwice()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var clock = new SteppedClock(new DateTimeOffset(2026, 12, 1, 8, 0, 0, TimeSpan.Zero));
+        var store = new DurableEvidenceStore(clock);
+        var fixture = new LedgerFixture();
+        SqlPlacementUnits units = Units(db, store);
+        store.FailNext(Boundary.Seal, Fault.LoseResponse);
+
+        ClaimRun unsealed = await ClaimAsync(units, Ledger(db), fixture.Intent());
+
+        unsealed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        unsealed.Commit.ShouldBe(SqlUnitCommit.Committed);
+        store.Count(Boundary.Seal).ShouldBe(1, "the seal is durable; only its response was lost");
+        (await RowsAsync(db)).ShouldBe(UnsealedClaim);
+        Guid attempt = (await AttemptsAsync(db)).Single();
+        DateTimeOffset sealedAt = clock.Now;
+        clock.Now = sealedAt.AddHours(1);
+
+        ClaimRun next = await ClaimAsync(units, Ledger(db), IntentFor(fixture, fixture.Identities));
+
+        next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
+        store.Count(Boundary.Seal).ShouldBe(1);
+        store.SealedUtc(attempt).ShouldBe(sealedAt, "adoption keeps the original seal's time");
+        (await SealRowAsync(db, attempt)).ShouldBe((await store.VerifySealAsync(attempt, Ct))!.ContentHash);
+    }
+
+    // 12
+    [Fact]
+    public async Task ASealRowInsertThatIsRefused_Is503_TheSealStaysDurable_AndTheNextSettlementAdoptsIt()
+    {
+        await using TestDatabase db = await ActivatedAsync(contained: true);
+        await db.ExecuteAsync(
+            $"""
+            CREATE USER [{Runtime}] WITH PASSWORD = '{Password}';
+            GRANT SELECT ON OBJECT::[unit].[Activation] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
+            GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Seal] TO [{Runtime}];
+            """);
+        string runtime = db.ConnectionStringFor(Runtime, Password);
+        var store = new DurableEvidenceStore();
+        var fixture = new LedgerFixture();
+        SqlPlacementUnits units = Units(db, store, runtime);
+
+        ClaimRun unsealed = await ClaimAsync(units, Ledger(db, runtime), fixture.Intent());
+
+        unsealed.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        unsealed.Commit.ShouldBe(SqlUnitCommit.Committed);
+        store.Count(Boundary.Seal).ShouldBe(1);
+        (await RowsAsync(db)).ShouldBe(UnsealedClaim);
+
+        await db.ExecuteAsync($"GRANT INSERT ON OBJECT::[unit].[Seal] TO [{Runtime}];");
+        ClaimRun next = await ClaimAsync(units, Ledger(db, runtime), IntentFor(fixture, fixture.Identities));
+
+        next.Bodies.ShouldBe(2);
+        next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
+        store.Count(Boundary.Seal).ShouldBe(1);
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+    }
+
+    // 13
+    [Fact]
+    public async Task ASealRowNamingAnotherSealHash_IsUncertain_AndTheRowIsLeftAlone()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Guid attempt = await CommitUnsealedAsync(db, units, store, new LedgerFixture());
+        await db.ExecuteAsync(
+            "INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) SELECT [AttemptId], [ManifestContentHash], @hash FROM [unit].[Attempt] WHERE [AttemptId] = @a;",
+            new SqlParameter("@a", attempt), Binary("@hash", 0xab));
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
+
+        (await SealRowAsync(db, attempt)).ShouldBe(string.Concat(Enumerable.Repeat("ab", 32)));
+    }
+
+    // 14: write-placement.md:224 proves rollback only from absence on the intact primary after the original transaction
+    // ended. A3.3a has no intact-primary signal (it arrives in A3.4), so a missing attempt row is Uncertain here. That is
+    // this slice's limit, not the contract.
+    [Fact]
+    public async Task ADurableManifestWithNoAttemptRow_IsUncertain_BecauseA33aCannotProveTheIntactPrimary()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        store.FailNext(Boundary.Manifest, Fault.LoseResponse);
+        (await ClaimAsync(units, Ledger(db), new LedgerFixture().Intent())).Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        Guid attempt = store.ManifestAttempts().Single();
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+    }
+
+    // 15
+    [Fact]
+    public async Task AnAttemptWithNoDurableManifest_IsUncertain()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+
+        (await Units(db, new DurableEvidenceStore()).Settler.SettleAsync(Guid.NewGuid(), Ct)).ShouldBe(AttemptOutcome.Uncertain);
+    }
+
+    // 16
+    [Fact]
+    public async Task AUnitOverAKeyWithAnUnsettledAttempt_RefusesEveryOperation_AndItsCommit_BeforeCommitStarts()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        var fixture = new LedgerFixture();
+        Guid attempt = await CommitUnsealedAsync(db, units, store, fixture);
+        LedgerIntent retry = IntentFor(fixture, fixture.Identities);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(retry), Ct))
+        {
+            (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => Ledger(db).TryClaimAsync(retry, unit, Ct)))
+                .PredecessorAttemptId.ShouldBe(attempt);
+            Should.Throw<PlacementSettlementRequiredException>(() => ((ISqlUnitContext)unit).Connection);
+            await Should.ThrowAsync<PlacementSettlementRequiredException>(() => unit.CommitAsync([], Ct));
+            unit.CommitStarted.ShouldBeFalse();
+        }
+
+        (await RowsAsync(db)).ShouldBe(UnsealedClaim);
+    }
+
+    // 17
+    [Fact]
+    public async Task AcrossAMixedRunOfFaults_NoKeyEverHasMoreThanOneUnsettledAttempt()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        (Boundary, Fault)?[] faults =
+        [
+            null, (Boundary.Seal, Fault.FailBeforeWrite), (Boundary.Seal, Fault.LoseResponse), (Boundary.Manifest, Fault.LoseResponse),
+            (Boundary.Seal, Fault.FailBeforeWrite), (Boundary.Record, Fault.FailBeforeWrite), (Boundary.Seal, Fault.FailBeforeWrite),
+            (Boundary.Record, Fault.LoseResponse), null, (Boundary.Seal, Fault.LoseResponse), null, null,
+        ];
+
+        for (int i = 0; i < faults.Length; i++)
+        {
+            if (faults[i] is { } fault)
+            {
+                store.FailNext(fault.Item1, fault.Item2);
+            }
+
+            // Every claim has its own L but shares one identity, so every unit locks the shared identity key.
+            _ = await ClaimAsync(units, Ledger(db), IntentFor(new LedgerFixture($"mixed-{i}"), [Shared]));
+            (await KeysWithTwoUnsettledAsync(db)).ShouldBe(0, $"after run {i}");
+        }
+
+        (await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM [unit].[Attempt] a WHERE NOT EXISTS (SELECT 1 FROM [unit].[Seal] s WHERE s.[AttemptId] = a.[AttemptId]);"))
+            .ShouldBe(0, "the clean runs at the end settled every attempt");
+    }
+
+    // 18
+    [Fact]
+    public async Task TwoLockedKeysAndOneRecord_GiveTwoMemberships_OneReceipt_AndOneHead_CommittedAndSealed()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        ClaimLocks(intent).Keys.Count.ShouldBe(2);
+
+        ClaimRun run = await ClaimAsync(Units(db, new DurableEvidenceStore()), Ledger(db), intent);
+
+        run.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+        Guid attempt = (await AttemptsAsync(db)).Single();
+        (await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM [unit].[ChainHead] h JOIN [unit].[Receipt] r ON r.[AttemptId] = h.[AttemptId] AND r.[RecordKey] = h.[RecordKey] AND r.[Sequence] = h.[Sequence] AND r.[ContentHash] = h.[ContentHash] WHERE h.[AttemptId] = @a AND h.[Sequence] = 1;",
+            new SqlParameter("@a", attempt))).ShouldBe(1);
+    }
+
+    // 19
+    [Fact]
+    public async Task TwoRecordsOnOneChainInOneUnit_LeaveTheHeadOnTheLastReceipt()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        (PlacementLockSet locks, string recordKey) = SyntheticChain();
+
+        (await AppendSyntheticAsync(Units(db, new DurableEvidenceStore()), locks, new LedgerFixture().Target, recordKey,
+            (1, EvidenceTransitions.Claimed), (2, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(2);
+        (await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM [unit].[ChainHead] h JOIN [unit].[Receipt] r ON r.[AttemptId] = h.[AttemptId] AND r.[Ordinal] = 1 AND r.[Sequence] = h.[Sequence] AND r.[ContentHash] = h.[ContentHash] WHERE h.[Sequence] = 2;"))
+            .ShouldBe(1);
+    }
+
+    // 20
+    [Fact]
+    public async Task AnAdvanceInALaterUnit_DependsOnThePriorManifest_AndMovesTheHead()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        (PlacementLockSet locks, string recordKey) = SyntheticChain();
+        Target target = new LedgerFixture().Target;
+
+        (await AppendSyntheticAsync(units, locks, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await AppendSyntheticAsync(units, locks, target, recordKey, (2, EvidenceTransitions.Dispatched))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+
+        IReadOnlyList<Guid> attempts = await AttemptsAsync(db);
+        attempts.Count.ShouldBe(2);
+        string first = (await db.ScalarAsync<string>(
+            "SELECT LOWER(CONVERT(varchar(64), [ManifestContentHash], 2)) FROM [unit].[Attempt] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempts[0])));
+        EvidenceManifest second = (await store.GetManifestAsync(attempts[1], Ct))!.Value.Manifest;
+        second.Dependencies.ShouldBe([new ManifestReceipt(attempts[0], first)]);
+        (await db.ScalarAsync<Guid>("SELECT [AttemptId] FROM [unit].[ChainHead] WHERE [Sequence] = 2;")).ShouldBe(attempts[1]);
+    }
+
+    // 21
+    [Fact]
+    public async Task EvidenceIoThatHangsUnderTheLocks_IsBounded_RolledBack_503_AndReleasesTheLocks()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var hang = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.BeforeAppend = boundary => boundary == Boundary.Manifest ? hang.Task : Task.CompletedTask;
+        SqlPlacementUnits units = Units(db, store, evidenceTimeout: TimeSpan.FromSeconds(2));
+        LedgerIntent intent = new LedgerFixture().Intent();
+        var elapsed = Stopwatch.StartNew();
+
+        ClaimRun hung = await ClaimAsync(units, Ledger(db), intent);
+
+        elapsed.Elapsed.ShouldBeLessThan(Long);
+        hung.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        hung.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        foreach (PlacementLockKey key in ClaimLocks(intent).Keys)
+        {
+            (await IsHeldAsync(db, key.LockName)).ShouldBeFalse(key.Class.ToString());
+        }
+
+        store.BeforeAppend = null;
+        hang.SetResult();
+        (await ClaimAsync(units, Ledger(db), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+    }
+
+    // 22
+    [Fact]
+    public async Task APredecessorOverTwoKeys_IsSettledUnderItsWholeSet_WhenTheNextUnitWantsOnlyOne()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        var fixture = new LedgerFixture();
+        _ = await CommitUnsealedAsync(db, units, store, fixture);
+        PlacementLockKey[] both = [.. ClaimLocks(fixture.Intent()).Keys];
+
+        int bodies = 0;
+        await units.RunAsync(PlacementLockSet.Create([both.Single(key => key.Class == PlacementLockClass.Identity)]), async (unit, token) =>
+        {
+            bodies++;
+            await unit.CommitAsync([], token);
+            return 0;
+        }, Ct);
+
+        bodies.ShouldBe(2, "the identity key alone asked for settlement, which took the manifest's whole set");
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+
+        int ledgerOnly = 0;
+        await units.RunAsync(PlacementLockSet.Create([both.Single(key => key.Class == PlacementLockClass.Ledger)]), async (unit, token) =>
+        {
+            ledgerOnly++;
+            await unit.CommitAsync([], token);
+            return 0;
+        }, Ct);
+        ledgerOnly.ShouldBe(1, "the ledger key was unblocked by the same settlement");
+    }
+
+    // 23
+    [Fact]
+    public async Task TwoSettlersRacing_WriteOneSeal_AndOneSealRow_AndBothReportSettled()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Guid attempt = await CommitUnsealedAsync(db, units, store, new LedgerFixture());
+
+        AttemptOutcome[] outcomes = await Task.WhenAll(units.Settler.SettleAsync(attempt, Ct), units.Settler.SettleAsync(attempt, Ct));
+
+        outcomes.ShouldBe([AttemptOutcome.CommittedSealed, AttemptOutcome.CommittedSealed]);
+        store.Count(Boundary.Seal).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
+    }
+
+    // 24
+    [Fact]
+    public async Task ASealRowCommitWhoseReplyIsLost_IsFoundByTheNextSettler_WhichWritesNoSecondRow()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Guid attempt = await CommitUnsealedAsync(db, units, store, new LedgerFixture());
+        await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, TdsCommitCutter.CutMode.AfterCommitReachesTheServer);
+
+        // The settlement connection is idle when the seal is appended; its next COMMIT is the seal row's.
+        store.BeforeAppend = boundary =>
+        {
+            if (boundary == Boundary.Seal)
+            {
+                cutter.Arm();
+            }
+
+            return Task.CompletedTask;
+        };
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => Units(db, store, cutter.Through(db.ConnectionString)).Settler.SettleAsync(attempt, Ct));
+        await cutter.Cut.WaitAsync(Long, Ct);
+        store.BeforeAppend = null;
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1, "the server committed the seal row");
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.CommittedSealed);
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(1);
+        store.Count(Boundary.Seal).ShouldBe(1);
+    }
+
+    // 25
+    [Fact]
+    public async Task ADurableManifestWhoseHashDiffersFromTheAttemptRow_IsUncertain_AndItsKeysStayBlocked()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        var fixture = new LedgerFixture();
+        Guid attempt = await CommitUnsealedAsync(db, units, store, fixture);
+        await db.ExecuteAsync("UPDATE [unit].[Attempt] SET [ManifestContentHash] = @hash WHERE [AttemptId] = @a;", Binary("@hash", 0x33), new SqlParameter("@a", attempt));
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
+
+        ClaimRun blocked = await ClaimAsync(units, Ledger(db), IntentFor(fixture, fixture.Identities));
+        blocked.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        blocked.Bodies.ShouldBe(1, "settlement was Uncertain, so the runner answered 503 without a restart");
+        (await RowsAsync(db)).ShouldBe(UnsealedClaim);
+    }
+
+    public static TheoryData<string> Misreports => ["another attempt's record path", "a record hash of other bytes", "a manifest hash of other bytes"];
+
+    // 26
+    [Theory]
+    [MemberData(nameof(Misreports))]
+    public async Task AWriterReceiptForTheWrongPathOrHash_IsRefusedBeforeCommit(string misreport)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new MisreportingWriter(store, misreport));
+
+        ClaimRun refused = await ClaimAsync(units, Ledger(db), new LedgerFixture().Intent());
+
+        refused.Failure.ShouldBeOfType<PlacementUnavailableException>();
+        refused.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await RowsAsync(db)).ShouldBe(NoRows);
+    }
+
+    // Commits a winning claim whose own seal write fails: the attempt is committed and pending, and returned.
+    private static async Task<Guid> CommitUnsealedAsync(TestDatabase db, SqlPlacementUnits units, DurableEvidenceStore store, LedgerFixture fixture)
+    {
+        store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
+        ClaimRun run = await ClaimAsync(units, Ledger(db), fixture.Intent());
+        run.Commit.ShouldBe(SqlUnitCommit.Committed);
+        run.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        return (await AttemptsAsync(db)).Single();
+    }
+
+    // Claims as production does: one unit through the runner under the claim's locks, committed with the Claimed draft when
+    // the claim wins and with no evidence when it loses. Failures are captured with what the unit reported.
+    private static async Task<ClaimRun> ClaimAsync(SqlPlacementUnits units, SqlMutationLedger ledger, LedgerIntent intent, Action? beforeCommit = null)
+    {
+        var run = new ClaimRun();
+        try
+        {
+            await units.RunAsync(ClaimLocks(intent), async (unit, token) =>
+            {
+                run.Bodies++;
+                run.Won = await ledger.TryClaimAsync(intent, unit, token);
+                beforeCommit?.Invoke();
+                try
+                {
+                    await unit.CommitAsync(run.Won == true ? [ledger.ClaimedDraft(intent, unit.ActivationId, DateTimeOffset.UtcNow)] : [], token);
+                }
+                finally
+                {
+                    run.Commit = unit.Commit;
+                    run.Outcome = unit.Outcome;
+                }
+
+                return 0;
+            }, Ct);
+        }
+        catch (Exception failure) when (failure is PlacementUnavailableException or ArgumentException)
+        {
+            run.Failure = failure;
+        }
+
+        return run;
+    }
+
+    // Appends records on one synthetic ledger chain through a unit, registering each as the unit's change directly: no
+    // provider makes two records on one chain yet.
+    private static Task<PlacementUnitOutcome> AppendSyntheticAsync(
+        SqlPlacementUnits units, PlacementLockSet locks, Target target, string recordKey, params (long Sequence, string Transition)[] records) =>
+        units.RunAsync(locks, async (unit, token) =>
+        {
+            var drafts = new List<EvidenceDraft>();
+            foreach ((long sequence, string transition) in records)
+            {
+                unit.RecordChange(new UnitChange(EvidenceStream.Ledger, recordKey, sequence, transition, target, NoFacts));
+                drafts.Add(new EvidenceDraft(EvidenceStream.Ledger, recordKey, transition, target, unit.ActivationId, sequence, DateTimeOffset.UtcNow, NoFacts));
+            }
+
+            await unit.CommitAsync(drafts, token);
+            return unit.Outcome;
+        }, Ct);
+
+    private static (PlacementLockSet Locks, string RecordKey) SyntheticChain()
+    {
+        var fixture = new LedgerFixture("synthetic");
+        PlacementFrame frame = LedgerFrame(fixture);
+        return (PlacementLockSet.Create([LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame)]),
+            LedgerFixture.Keys.ProtectRecordKey(PlacementFrame.Chain(EvidenceChainKind.Ledger, frame)));
+    }
+
+    private static PlacementFrame LedgerFrame(LedgerFixture fixture) =>
+        PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, LedgerFixture.InteractionKind, fixture.Token);
+
+    private static PlacementLockSet ClaimLocks(LedgerIntent intent) => PlacementLockSet.Create(
+    [
+        LedgerFixture.Keys.ProtectLock(
+            PlacementLockClass.Ledger,
+            PlacementFrame.Ledger(LedgerFixture.Federation, intent.Facts.StableCaller, intent.Facts.InteractionKind, intent.Facts.IdempotencyToken)),
+        .. intent.Facts.Identities.Select(identity => LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity))),
+    ]);
+
+    // The fixture's L under a new admission and the given identities.
+    private static LedgerIntent IntentFor(LedgerFixture fixture, QualifiedIdentity[] identities)
+    {
+        Guid admission = Guid.NewGuid();
+        return LedgerIntent.Create(
+            LedgerFixture.Federation,
+            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, identities),
+            fixture.Facts(admissionId: admission, identities: identities),
+            LedgerFixture.Keys);
+    }
+
+    private static SqlPlacementUnits Units(TestDatabase db, DurableEvidenceStore store, string? connectionString = null, TimeSpan? evidenceTimeout = null) =>
+        new(connectionString ?? db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, store, evidenceTimeout);
+
+    private static SqlMutationLedger Ledger(TestDatabase db, string? connectionString = null) =>
+        new(connectionString ?? db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Facts);
+
+    private static SqlParameter Binary(string name, byte fill) => new(name, SqlDbType.Binary, 32) { Value = Enumerable.Repeat(fill, 32).ToArray() };
+
+    private static Task<string> RowsAsync(TestDatabase db) =>
+        db.ScalarAsync<string>(
+            """
+            SELECT CONCAT(
+                'intent=', (SELECT COUNT(*) FROM [ledger].[Intent]),
+                ' attempt=', (SELECT COUNT(*) FROM [unit].[Attempt]),
+                ' receipt=', (SELECT COUNT(*) FROM [unit].[Receipt]),
+                ' head=', (SELECT COUNT(*) FROM [unit].[ChainHead]),
+                ' membership=', (SELECT COUNT(*) FROM [unit].[PendingMembership]),
+                ' seal=', (SELECT COUNT(*) FROM [unit].[Seal]));
+            """);
+
+    private static async Task<IReadOnlyList<Guid>> AttemptsAsync(TestDatabase db) =>
+        [.. (await db.ColumnAsync("SELECT CONVERT(varchar(36), [AttemptId]) FROM [unit].[Attempt] ORDER BY [AttemptSeq];")).Select(Guid.Parse)];
+
+    private static Task<string> SealRowAsync(TestDatabase db, Guid attempt) =>
+        db.ScalarAsync<string>("SELECT LOWER(CONVERT(varchar(64), [ContentHash], 2)) FROM [unit].[Seal] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempt));
+
+    private static Task<int> KeysWithTwoUnsettledAsync(TestDatabase db) =>
+        db.ScalarAsync<int>(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT p.[KeyClass], p.[Keyed] FROM [unit].[PendingMembership] p
+                WHERE NOT EXISTS (SELECT 1 FROM [unit].[Seal] s WHERE s.[AttemptId] = p.[AttemptId])
+                GROUP BY p.[KeyClass], p.[Keyed] HAVING COUNT(*) > 1) unsettled;
+            """);
+
+    private static async Task InsertHeadAsync(TestDatabase db, Guid attempt, byte[] chain) =>
+        await db.ExecuteAsync(
+            """
+            INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
+            VALUES (@a, NEWID(), @hash, @hash, 0, NULL);
+            INSERT INTO [unit].[ChainHead] ([Stream], [RecordKey], [Sequence], [ContentHash], [AttemptId]) VALUES (1, @key, 1, @hash, @a);
+            """,
+            new SqlParameter("@a", attempt), new SqlParameter("@key", SqlDbType.Binary, 32) { Value = chain }, Binary("@hash", 0x11));
+
+    // Whether another session holds the application lock: APPLOCK_TEST from a fresh session reports it not grantable.
+    private static async Task<bool> IsHeldAsync(TestDatabase db, string name) =>
+        await db.ScalarAsync<int>("SELECT APPLOCK_TEST('public', @name, 'Exclusive', 'Session');", new SqlParameter("@name", name)) == 0;
+
+    private async Task<TestDatabase> ActivatedAsync(bool contained = false)
+    {
+        TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        await db.ExecuteAsync(
+            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
+            new SqlParameter("@activation", Activation),
+            new SqlParameter("@keyId", LedgerFixture.KeyId));
+        return db;
+    }
+
+    /// <summary>What one claim run reported.</summary>
+    private sealed class ClaimRun
+    {
+        public int Bodies { get; set; }
+
+        public bool? Won { get; set; }
+
+        public SqlUnitCommit Commit { get; set; } = SqlUnitCommit.NotSent;
+
+        public PlacementUnitOutcome Outcome { get; set; } = PlacementUnitOutcome.NotFinished;
+
+        public Exception? Failure { get; set; }
+    }
+
+    /// <summary>A clock a test moves by hand.</summary>
+    private sealed class SteppedClock(DateTimeOffset start) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = start;
+
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    /// <summary>A writer that stores truthfully through the fake but reports a wrong receipt.</summary>
+    private sealed class MisreportingWriter(DurableEvidenceStore store, string misreport) : IEvidenceWriter
+    {
+        public async Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default)
+        {
+            EvidenceReceipt actual = await store.AppendAsync(record, cancellationToken);
+            return misreport switch
+            {
+                "another attempt's record path" => EvidenceReceipt.ForRecord(
+                    Guid.NewGuid(), record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, actual.ContentHash),
+                "a record hash of other bytes" => new EvidenceReceipt(actual.BlobName, Other(actual.ContentHash)),
+                _ => actual,
+            };
+        }
+
+        public async Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
+        {
+            ManifestReceipt actual = await store.AppendManifestAsync(manifest, cancellationToken);
+            return misreport == "a manifest hash of other bytes" ? new ManifestReceipt(actual.AttemptId, Other(actual.ContentHash)) : actual;
+        }
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+            store.GetManifestAsync(attemptId, cancellationToken);
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) =>
+            store.ReadRecordAsync(receipt, cancellationToken);
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) =>
+            store.AppendSealAsync(seal, cancellationToken);
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+            store.VerifySealAsync(attemptId, cancellationToken);
+
+        private static string Other(string hash) => (hash[0] == '0' ? "1" : "0") + hash[1..];
+    }
+}

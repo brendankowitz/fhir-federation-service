@@ -12,7 +12,8 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// The A3.2 placement unit of work against a real SQL Server: shared fence F verified before anything else, K
 /// application locks in canonical order with every <c>sp_getapplock</c> result read, same-key units serialized and
 /// disjoint ones parallel, widening, deadlock-victim and settlement restarts within one budget, the uncertain COMMIT,
-/// and the refusal of every effective change until A3.3 can seal.
+/// and the refusal of every catalog change, which A3.3a cannot seal. The sealed ledger sequence is in
+/// <see cref="CommitSequenceTests"/>.
 /// </summary>
 /// <remarks>
 /// This proves SQL Server locking on one container (SQL Server 2025, READ_COMMITTED_SNAPSHOT ON, a CI_AS database), not
@@ -50,7 +51,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1);
     }
 
-    // No switch or seam lets A3.2 commit an effective change: it cannot append evidence or seal.
+    // No switch or seam lets a catalog change commit: A3.3a seals ledger changes only.
     [Fact]
     public async Task AUnitWithAnEffectiveChange_IsRefused_RolledBack_AndNeverRestarted()
     {
@@ -726,9 +727,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
     }
 
-    // A3.2 writes no seals, so a pending predecessor is never one it can settle: the stub never sends and the request is 503.
+    // A predecessor with no durable manifest can only be Uncertain, so settlement unblocks nothing and the request is 503.
     [Fact]
-    public async Task APendingPredecessor_Is503_FromTheSettlementStub()
+    public async Task APendingPredecessorWithNoManifest_IsUncertain_And503()
     {
         await using TestDatabase db = await ActivatedAsync();
         int bodies = 0;
