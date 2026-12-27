@@ -15,18 +15,20 @@ internal sealed class LedgerFixture
 {
     public const string Federation = "federation-test";
     public const string KeyId = "federation-identity.1";
-    public const string InteractionKind = "create";
+    // An update: the ledger claims no create, or interaction that may create, until #118.
+    public const string InteractionKind = "update";
     public const string Alias = "k7q2";
 
-    public LedgerFixture(string suffix = "1")
+    public LedgerFixture(string suffix = "1", string interactionKind = InteractionKind)
     {
+        Interaction = interactionKind;
         RawIdempotencyKey = $"raw-idempotency-key-5d0c-{suffix}";
         StableCaller = $"caller-oid-8b14-{suffix}";
         ResourceIdText = $"resource-id-3e71-{suffix}";
         Body = $$"""{"resourceType":"Patient","id":"{{ResourceIdText}}","name":[{"family":"Body-Marker-{{suffix}}"}]}""";
         Identities = [new QualifiedIdentity(ShardAlias.Parse(Alias), ResourceType.Parse("Patient"), ResourceId.Parse(ResourceIdText))];
         Token = Keys.ProtectIdempotencyKey(Encoding.UTF8.GetBytes(RawIdempotencyKey));
-        LedgerKey = Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, InteractionKind, Token));
+        LedgerKey = Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, Interaction, Token));
         Fingerprint = Keys.ProtectFingerprint(Encoding.UTF8.GetBytes(Body));
         AdmissionId = Guid.NewGuid();
         Target = new Target(ShardAlias.Parse(Alias), 3, 7);
@@ -37,6 +39,8 @@ internal sealed class LedgerFixture
     public static string CallerScopeHash { get; } = new('c', 64);
 
     public static string GrantDigest { get; } = new('d', 64);
+
+    public string Interaction { get; }
 
     public string RawIdempotencyKey { get; }
 
@@ -62,7 +66,7 @@ internal sealed class LedgerFixture
 
     public LedgerReplayFacts Facts(
         Guid? admissionId = null, string? fingerprint = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, string? stableCaller = null) =>
-        new(stableCaller ?? StableCaller, InteractionKind, Token, fingerprint ?? Fingerprint, CallerScopeHash, GrantDigest, admissionId ?? AdmissionId, identities ?? Identities);
+        new(stableCaller ?? StableCaller, Interaction, Token, fingerprint ?? Fingerprint, CallerScopeHash, GrantDigest, admissionId ?? AdmissionId, identities ?? Identities);
 
     public LedgerIntent Intent() => LedgerIntent.Create(Federation, Binding(), Facts(), Keys);
 }
