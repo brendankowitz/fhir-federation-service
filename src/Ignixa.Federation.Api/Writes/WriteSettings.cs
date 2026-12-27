@@ -33,7 +33,7 @@ internal sealed class WriteSettings
     /// The failure when the configured shards are not the ones a registered read transport was built with. The stock
     /// catalog transport is built from the same security capture as the copy, so it cannot differ: a later shard change is
     /// reported as <c>Federation:Shards changed during startup</c>. Only a registry the host supplied itself, built from
-    /// other settings, can fail this way.
+    /// other settings, can fail this way; <see cref="FederationPolicy"/> checks it with writes on or off.
     /// </summary>
     internal const string TransportMismatch =
         "Federation:Shards does not match the shards of the registered read transport, which was built from other settings.";
@@ -106,13 +106,6 @@ internal sealed class WriteSettings
     /// The roles read admission actually grants (the registered read host's), not the copy's <c>Roles</c>: a reload between
     /// the two captures must not let a role read and write.
     /// </param>
-    /// <param name="readTransport">
-    /// Resolves the registry the read transport was built from, or <see langword="null"/> when none is registered. The
-    /// copy's shards must be that registry's shards, read as the same principals, for the same reason. It is called at most
-    /// once, and only when the switch is valid and on and every raw read and write credential, and the shard list itself,
-    /// passed its check: with writes off nothing is resolved, as in v1, and a factory that throws or reads the settings
-    /// itself can never replace a credential's path-only failure.
-    /// </param>
     /// <param name="readCredentialsValid">
     /// Whether every shard's raw <c>Auth</c> passed its check. When it did not, the shards are neither bound nor compared
     /// with the read transport, so the caller's credential failure is the only one reported for it.
@@ -123,7 +116,6 @@ internal sealed class WriteSettings
         IConfiguration configuration,
         IReadOnlyList<KeyValuePair<string, string?>> settings,
         IEnumerable<string> readRoles,
-        Func<ShardRegistry?> readTransport,
         bool readCredentialsValid,
         List<string> failures)
     {
@@ -151,7 +143,7 @@ internal sealed class WriteSettings
             failures.Add($"{HostPath}:{WriteRolesKey} must not name a role that {HostPath}:Roles also names.");
         }
 
-        ValidateCredentials(configuration, settings, readTransport, readCredentialsValid, failures);
+        ValidateCredentials(configuration, settings, readCredentialsValid, failures);
         return failures.Count == before ? new WriteSettings(true, grants!.AsReadOnly()) : Disabled;
     }
 
@@ -161,14 +153,10 @@ internal sealed class WriteSettings
     /// or an empty object would leave the shard looking as if it had none, and a dropped or blank field would turn a
     /// user-assigned managed identity into the host's system-assigned one. Then each pair, on the bound list, is checked as
     /// the registry checks it, and its bound position is mapped back to the configured key by
-    /// <see cref="FederationPolicy.ConfiguredPaths"/>. When a read transport is registered (catalog mode), the copy's shards
-    /// must first be the transport's: the same registry version and the same read principal for each shard, or startup
-    /// fails with <see cref="TransportMismatch"/>. The stock catalog transport is built from the copy's own security capture,
-    /// so with it this holds by construction and a later change fails as changed during startup instead; the check guards
-    /// a registry the host supplied itself, built from other settings. Its admission probes run before
-    /// any view is prepared, so this is what keeps them from reading as a write identity; once it holds, the copy's
-    /// <c>Auth</c> is the identity the transport reads each shard as, and one comparison with it is enough. These are the
-    /// early checks; the authoritative one is against the read credential of each view before it is installed
+    /// <see cref="FederationPolicy.ConfiguredPaths"/>. A registered read transport must describe the copy's shards, read as
+    /// the same principals, with writes on or off (<see cref="FederationPolicy"/>, <see cref="TransportMismatch"/>), so the
+    /// copy's <c>Auth</c> is the identity the transport reads each shard as and one comparison with it is enough. These are
+    /// the early checks; the authoritative one is against the read credential of each view before it is installed
     /// (<see cref="PrimarySearch.Create"/>). The raw shape is <see cref="ShardCredentialSettings"/>'s, as for <c>Auth</c>: an unknown field is refused.
     /// </summary>
     /// <remarks>
@@ -178,7 +166,6 @@ internal sealed class WriteSettings
     private static void ValidateCredentials(
         IConfiguration configuration,
         IReadOnlyList<KeyValuePair<string, string?>> settings,
-        Func<ShardRegistry?> readTransport,
         bool readCredentialsValid,
         List<string> failures)
     {
@@ -222,15 +209,6 @@ internal sealed class WriteSettings
         {
             var shards = new List<ShardOptions>();
             configuration.GetSection(ShardsPath).Bind(shards);
-            // The copy's shards must be the transport's, read as the same principals; then the copy's Auth is the identity the
-            // transport reads each shard as, and one comparison with it covers both.
-            // Resolved only now, once every raw credential has passed: nothing it does can mask a path-only failure.
-            if (readTransport() is { } transport && !DescribesReadTransport(shards, transport))
-            {
-                failures.Add(TransportMismatch);
-                return;
-            }
-
             var pairs = new List<string>();
             for (int position = 0; position < shards.Count; position++)
             {
@@ -246,7 +224,7 @@ internal sealed class WriteSettings
     /// version (id, alias, canonical base URL and link aliases, profile and ordinal) and reads each shard as the same
     /// principal. Write credentials are not part of it.
     /// </summary>
-    private static bool DescribesReadTransport(List<ShardOptions> shards, ShardRegistry readTransport)
+    internal static bool DescribesReadTransport(IEnumerable<ShardOptions> shards, ShardRegistry readTransport)
     {
         BackendProfile[] profiles = [.. readTransport.Shards.Select(shard => shard.Profile).DistinctBy(profile => profile.Name)];
         return ShardRegistry.TryCreate(shards, profiles, out ShardRegistry? configured, out _)

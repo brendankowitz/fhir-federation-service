@@ -75,17 +75,67 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   `Federation:Writes:Enabled` or `Federation:Shards`. The catalog transport's `Timeouts:BackendCall` and
   `Limits:MaxResponseBytes` and the stock Redis `Tokens:MaxInlineTokenBytes` fail the same way
   (`Federation:Timeouts:BackendCall`, `Federation:Limits:MaxResponseBytes`, `Federation:Tokens:MaxInlineTokenBytes`),
-  but they are compared only when the settings copy is created, which can be before startup validation (the request
-  pipeline resolves it): a change to them in between is not yet detected (#95). Stop the reload churn and restart.
+  and since #95 they are compared again during startup validation, however early the settings copy was resolved (the
+  request pipeline resolves it), so a change to them in between also fails startup, including a defaulted limit reloaded
+  into an object (a child such as `Federation:Limits:MaxResponseBytes:Nested` appearing), which now fails with the
+  limit's own path instead of being bound as the default. The security settings and those limits are read again in one
+  reload-token window and retried together, so a reload of a grant or credential signalled while the limits are read
+  fails startup instead of leaving the earlier grants or credentials in force. Only the limits the host captured are read
+  again: a host without the stock Redis continuations no longer rereads `Tokens:MaxInlineTokenBytes`, and a host without
+  the catalog transport no longer rereads the other two, so a change to one of them no longer fails startup. Stop the
+  reload churn and restart.
+- **Repeated shard indexes** (#95). Two `Federation:Shards` keys naming one index (`0` and `00`) used to be refused only
+  with writes enabled or by the catalog transport; with writes off on another host, both rows were bound as two shards.
+  They now fail startup with `Federation:Shards: must not repeat an index.` in both write modes, before the list is bound
+  or a host-supplied registry is resolved. Fix: give each row its own index.
+- **Policy failures before a host-supplied registry** (#95). An invalid policy setting (such as
+  `Federation:Limits:MaxPageSize` above its maximum) is now reported before a registered `ShardRegistry` is resolved,
+  and the registry is not resolved at all, so its factory can neither mask the policy's path-only message nor run first.
+  The same holds for a captured limit that changed before the settings copy was taken: its `… changed during startup`
+  message is reported and the registry is not resolved.
 - **Startup validation is the freeze point.** The settings captured and checked when startup validation succeeds are
   what the host serves. Any later change, even one made before the first request, changes nothing for `Federation:Host`
   (including `Roles` and `WriteRoles`), `Federation:Writes:Enabled` or any `Federation:Shards` row, or for any other
   setting the copy holds: restart the host to apply it.
 - **Trust boundary.** These checks cover the settings the stock host reads. Code that registers its own read transport
   (its own `ShardRegistry` or `IShardClientFactory`) or publishes its own capability views is trusted: it controls the
-  credentials it reads with. With writes enabled, the host still requires a registered registry to describe exactly the
-  configured shards, read as the same principals, and checks each view's read credentials against `WriteAuth` before
-  installing it, but it cannot see how such code acquires or uses credentials.
+  credentials it reads with. The host still requires, with writes on or off, a registered registry to describe exactly the
+  configured shards read as the same principals, and every view to read each shard as the principal its configured
+  `Auth` names (with writes enabled, each view's read credentials are also checked against `WriteAuth`), but it cannot
+  see how such code acquires or uses credentials.
+- **A custom read transport or view that reads a shard as another principal** (#95). Used to start with writes disabled:
+  only with writes enabled was a registered `ShardRegistry` compared with `Federation:Shards`, and a view's read
+  credentials compared with `WriteAuth`. Now, with writes on or off, a registered registry that does not describe the
+  configured shards read as the same principals fails startup with `Federation:Shards does not match the shards of the
+  registered read transport, which was built from other settings.`, before any owner call or credential use; and a view
+  (seeded, published or admitted) that reads a shard as a different principal from the shard's configured `Auth` is
+  refused with `Federation:Shards: the view reads a shard as a different principal from the shard's configured Auth.` (at
+  startup the host fails to start; later the serving view keeps serving). The same principal under another audience is
+  accepted. Read as the same principal means: both system-assigned managed identity; the same user-assigned client id;
+  or, for client credentials, the same client id in the same tenant (a tenant named by GUID in one place and by domain
+  in the other is treated as different and refused), because a multitenant app is a different service principal in
+  each tenant. Who: hosts that register their own `ShardRegistry` or publish their own views. Fix: build them from the
+  configured shards and credentials.
+- **A host-supplied registry factory now runs at startup** (#95). A registered `ShardRegistry` is resolved during startup
+  validation to compare it with `Federation:Shards`, so a factory that throws, or that needs services only available
+  later, now stops the host instead of failing on first use. This also applies when the container cannot say whether a
+  `ShardRegistry` is registered (no `IServiceProviderIsService`): the configured shard rows get the checks that need no
+  profile, then the container is asked and only a registry it returns is compared. A cold host with no shards starts as
+  before; one with shard rows that fail those checks now fails startup even if it registers no registry, because the
+  container cannot say so without running a factory. The message names the row and setting and says why, for example
+  `Federation:Shards:0:Profile: must name a supplied backend profile (checked at startup because the service container
+  cannot report whether a read transport is registered).` This applies only to a container without
+  `IServiceProviderIsService`; every v1 shape still starts on the stock host and any container that implements it, either
+  as a service or on the provider itself. Fix:
+  correct the named setting, or use such a container.
+- **A custom read transport with an invalid shard** (#95). With a host-supplied `ShardRegistry` registered, a shard that
+  fails a check needing no backend profile (an over-long id, a malformed base URL or alias, an unsupported credential
+  type) used to reach the registry's factory, which could fail first with its own error, or be reported as
+  `Federation:Shards does not match the shards of the registered read transport ...`. The factory is now not resolved:
+  startup fails with the shard's own path-only message. An omitted or blank `Profile` is one of these checks
+  (`Federation:Shards:{n}:Profile: must name a supplied backend profile.`); that the profile exists is still checked
+  after the factory runs. A section overlay under a shard row whose key is not a decimal
+  index now fails with the shard-list message, which never echoes the key, instead of the overlay message naming it.
 - **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
   so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
   root is now expanded into its own sources, in their own order and recursively, and the clear wins as for any other
@@ -106,7 +156,12 @@ startup with the path-only message shown, which never echoes a value. Fix the co
 - **Unread shard fields in the catalog backend's section reader.** `AddPrototypeShardBackend(IServiceCollection,
   IConfigurationSection)` records a shard row field it does not use (anything other than `Id`, `Alias`, `BaseUrl`,
   `Profile`, `Auth`, `LinkBaseAliases` and `WireLimits`, including `WriteAuth`) by presence alone and never reads it, so
-  a source that fails on such a field no longer stops registration. Every `Auth` field is still read and checked.
+  a source that fails on such a field no longer stops registration. Every `Auth` field is still read and checked. The
+  reader also captures the shard rows only when the section's reload token did not fire during the capture, retrying
+  up to three times: a reload in between used to be able to mix two generations' credential fields (the old fields with
+  a new `Resource`, selecting a system-assigned identity). A section that keeps reloading now refuses registration with
+  `Federation:Shards changed while it was being read; register the backend once its configuration is stable.` A source
+  that changes without signalling its reload token is not detected.
 - **Write-only settings with writes disabled.** With `Federation:Writes:Enabled` off, `Federation:Host:WriteRoles` and
   each shard's `WriteAuth` are now recorded only as present and never read. No shape error fired for them with writes
   off before either, so none is lost; but a configuration source that failed, or kept signalling reloads, when they were

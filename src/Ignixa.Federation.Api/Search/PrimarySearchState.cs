@@ -165,12 +165,15 @@ internal sealed partial class PrimarySearchState : IHealthCheck, IFederationCapa
     }
 
     // The nodes the layering rule covers: at or under the read and write grants, and each shard's read and write credential.
+    // A shard row whose key is not a decimal index is left to the shard-list check, which refuses it without echoing the key:
+    // the layering diagnostics name their path, which would carry the key's text.
     private static bool IsUnderGrantOrCredential(string path)
     {
         string[] segments = path.Split(ConfigurationPath.KeyDelimiter);
         return (segments.Length >= 3 && Is(segments[0], FederationOptions.SectionName) && Is(segments[1], "Host")
                 && (Is(segments[2], "Roles") || Is(segments[2], "WriteRoles")))
             || (segments.Length >= 4 && Is(segments[0], FederationOptions.SectionName) && Is(segments[1], nameof(FederationOptions.Shards))
+                && ConfigurationIndex.TryParse(segments[2], out _)
                 && (Is(segments[3], nameof(ShardOptions.Auth)) || Is(segments[3], nameof(ShardOptions.WriteAuth))));
 
         static bool Is(string segment, string name) => string.Equals(segment, name, StringComparison.OrdinalIgnoreCase);

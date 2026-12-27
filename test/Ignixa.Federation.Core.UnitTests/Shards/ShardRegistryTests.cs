@@ -148,6 +148,46 @@ public sealed class ShardRegistryTests
         Should.Throw<ArgumentNullException>(() => registry.HasSameShardsAndReadPrincipalsAs(null!)).ParamName.ShouldBe("other");
     }
 
+    /// <summary>
+    /// Read equivalence is stricter than write separation: a multitenant app has a separate service principal in each
+    /// tenant, so client credentials read as the same principal only with the same client id and the same tenant. A tenant
+    /// spelled as a domain in one and a GUID in the other cannot be matched offline and is not equivalent. A managed
+    /// identity and an app registration are never equivalent.
+    /// </summary>
+    [Fact]
+    public void HasSameShardsAndReadPrincipalsAs_RequiresTheSameTenantForClientCredentials()
+    {
+        ShardRegistry Registry(string clientId, string tenantId, string resource = "https://fhir.example", string secret = "east-secret")
+        {
+            ShardOptions east = East();
+            east.Auth = Auth("ClientCredentials", clientId, tenantId, resource, secret);
+            return ShardRegistry.Create([east, West()], Profiles);
+        }
+
+        const string Tenant = "11111111-1111-1111-1111-111111111111";
+        ShardRegistry registry = Registry("reader-app", Tenant);
+
+        registry.HasSameShardsAndReadPrincipalsAs(Registry("READER-APP", Tenant.ToUpperInvariant(), "https://other.example", "other-secret"))
+            .ShouldBeTrue("the same app in the same tenant, whatever the case, audience or secret reference");
+        registry.HasSameShardsAndReadPrincipalsAs(Registry("reader-app", "22222222-2222-2222-2222-222222222222")).ShouldBeFalse("the same app in another tenant");
+        registry.HasSameShardsAndReadPrincipalsAs(Registry("reader-app", "contoso.onmicrosoft.com")).ShouldBeFalse("a tenant domain cannot be matched to a GUID");
+
+        ShardOptions managed = East();
+        managed.Auth = Auth("ManagedIdentity", "reader-app", null, "https://fhir.example", "unused");
+        registry.HasSameShardsAndReadPrincipalsAs(ShardRegistry.Create([managed, West()], Profiles)).ShouldBeFalse("a managed identity is not the app registration");
+    }
+
+    /// <summary>The write separation rule is unchanged: one client id is one principal in any tenant.</summary>
+    [Fact]
+    public void ValidateWriteAuth_StillTreatsOneClientIdAsOnePrincipal_InAnyTenant()
+    {
+        ShardOptions shard = East();
+        shard.Auth = Auth("ClientCredentials", "shared-app", "11111111-1111-1111-1111-111111111111", "https://fhir.example", "read-secret");
+        shard.WriteAuth = Auth("ClientCredentials", "shared-app", "22222222-2222-2222-2222-222222222222", "https://fhir.example", "write-secret");
+
+        ShardRegistry.ValidateWriteAuth(shard, "0").ShouldNotBeEmpty();
+    }
+
     [Fact]
     public void ValidateWriteAuth_RefusesNullArguments()
     {
