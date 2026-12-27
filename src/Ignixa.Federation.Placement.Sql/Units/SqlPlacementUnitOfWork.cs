@@ -173,10 +173,16 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     }
 
     /// <summary>
-    /// Registers a sealable effective change a provider made through the unit, once its write is known to have won.
-    /// <see cref="CommitAsync"/> matches the caller's drafts one to one, in order, against the registered changes. The
-    /// unit must hold the change's evidence head lock; a provider requires it with its other locks before writing.
+    /// Registers a sealable effective change a provider makes through the unit. <see cref="CommitAsync"/> matches the
+    /// caller's drafts one to one, in order, against the registered changes. The unit must hold the change's evidence
+    /// head lock; a provider requires it with its other locks before writing.
     /// </summary>
+    /// <remarks>
+    /// When a provider records depends on where its write can lose. A write decided under the held locks records after its
+    /// locked read decides to write and before the statement runs. A compare-and-set that can lose at execution records
+    /// only after its <c>OUTPUT</c> confirms the win. Either way a decided loss records nothing, and any failure after
+    /// recording dooms the unit.
+    /// </remarks>
     /// <param name="change">The change, with the facts and head lock the provider derived.</param>
     /// <exception cref="ArgumentException">The change's head lock is not an evidence head lock.</exception>
     /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold the head lock; the unit is doomed.</exception>

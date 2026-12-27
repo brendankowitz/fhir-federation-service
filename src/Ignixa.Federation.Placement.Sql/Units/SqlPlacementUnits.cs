@@ -1,4 +1,5 @@
 using System.Data;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
@@ -132,6 +133,9 @@ internal sealed class SqlPlacementUnits
     /// <summary>Gets the configured activation every unit is fenced to.</summary>
     internal Guid ExpectedActivation => _expectedActivation;
 
+    /// <summary>Gets the configured identity-key lineage every unit's lock set and the fence must carry.</summary>
+    internal string KeyId => _keyId;
+
     /// <summary>Gets the server-side wait for one lock request (F or a K lock), in the whole milliseconds SQL Server takes.</summary>
     internal int LockTimeoutMilliseconds => _lockTimeoutMilliseconds;
 
@@ -195,6 +199,52 @@ internal sealed class SqlPlacementUnits
             throw new PlacementUnavailableException();
         }
 
+        return await OpenFencedAsync(
+                async (connection, transaction, token) =>
+                {
+                    foreach (PlacementLockKey key in locks.Keys)
+                    {
+                        await TakeAsync(connection, transaction, key, token).ConfigureAwait(false);
+                    }
+
+                    Guid? pending = forSettlement ? null : await FindUnsettledAsync(connection, transaction, locks, token).ConfigureAwait(false);
+                    return new SqlPlacementUnitOfWork(this, connection, transaction, _expectedActivation, locks, pending);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Opens a standalone short read transaction: shared F, with the activation and database verified under it, and no
+    /// K. Its statements read under the database's read-committed snapshot. The caller owns the connection and the
+    /// transaction and disposes both; disposing rolls the transaction back, releasing F.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels opening the transaction.</param>
+    /// <returns>The open connection and its transaction.</returns>
+    /// <exception cref="PlacementUnavailableException">
+    /// The fence did not verify, or the store failed, a deadlock included: a standalone read is not a unit, so it is never
+    /// restarted (<see cref="PlacementUnitRunner"/>). Nothing is held.
+    /// </exception>
+    internal async Task<(SqlConnection Connection, SqlTransaction Transaction)> BeginReadAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await OpenFencedAsync((connection, transaction, _) => Task.FromResult((connection, transaction)), cancellationToken).ConfigureAwait(false);
+        }
+        catch (PlacementDeadlockVictimException)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    // The one open-and-fence path, for units and standalone reads alike, so every check made at F reaches both: opens a
+    // connection, applies the session settings, begins the transaction, takes F with its checks, then runs underFence.
+    // On any failure it abandons the transaction and the connection, so nothing is held; SqlClient's own failures (a
+    // SqlException can quote key values; an InvalidOperationException reports, say, an exhausted pool) never leave as they
+    // are: cancellation first, then the payload-free signals, a deadlock victim or 503. On success the result owns both.
+    [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "underFence's result owns the connection on success; every failure disposes it.")]
+    private async Task<T> OpenFencedAsync<T>(Func<SqlConnection, SqlTransaction, CancellationToken, Task<T>> underFence, CancellationToken cancellationToken)
+    {
         var connection = new SqlConnection(_connectionString);
         SqlTransaction? transaction = null;
         try
@@ -210,20 +260,11 @@ internal sealed class SqlPlacementUnits
 
             transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
             await TakeFenceAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-            foreach (PlacementLockKey key in locks.Keys)
-            {
-                await TakeAsync(connection, transaction, key, cancellationToken).ConfigureAwait(false);
-            }
-
-            Guid? pending = forSettlement ? null : await FindUnsettledAsync(connection, transaction, locks, cancellationToken).ConfigureAwait(false);
-            return new SqlPlacementUnitOfWork(this, connection, transaction, _expectedActivation, locks, pending);
+            return await underFence(connection, transaction, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception failure)
         {
             await AbandonAsync(connection, transaction).ConfigureAwait(false);
-
-            // SqlClient's own failures (a SqlException can quote key values; an InvalidOperationException reports, say, an
-            // exhausted pool) never leave here as they are: cancellation first, then the payload-free signals.
             if (failure is SqlException or InvalidOperationException)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -367,7 +408,8 @@ internal sealed class SqlPlacementUnits
         }
     }
 
-    // The catalog the runner needs only to open units; Linden's catalog replaces it and delegates BeginAsync here.
+    // The catalog the runner needs only to open units. SqlPlacementCatalog is the full catalog over the same units; it opens
+    // units by delegating BeginAsync here the same way, so the runner's restarts open exactly what a catalog caller opens.
     private sealed class Opener(SqlPlacementUnits units) : IPlacementCatalog
     {
         public async Task<IPlacementUnitOfWork> BeginAsync(PlacementLockSet locks, CancellationToken cancellationToken = default) =>
