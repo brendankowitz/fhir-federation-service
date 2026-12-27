@@ -15,15 +15,16 @@ public sealed class MigrationTests(SqlServerContainer sql)
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task FreshInstall_AppliesTheControlSet_RecordsTheEmbeddedChecksums_AndVerifies()
+    public async Task FreshInstall_AppliesEveryRegisteredSet_RecordsTheEmbeddedChecksums_AndVerifies()
     {
         await using TestDatabase db = await sql.CreateDatabaseAsync();
 
         IReadOnlyList<string> applied = await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
 
-        applied.ShouldBe(["control/0001_control_schema", "control/0002_schema_migration"]);
-        (await db.ColumnAsync("SELECT CONCAT([Set], '/', [Version], ' ', [Name], ' ', CONVERT(varchar(64), [Sha256], 2)) FROM [control].[SchemaMigration] ORDER BY [Version];"))
-            .ShouldBe(MigrationCatalog.Default.Sets[0].Scripts.Select(script => $"control/{script.Version} {script.Name} {Convert.ToHexString(script.Sha256.AsSpan())}"));
+        applied.ShouldBe(MigrationCatalog.Default.Sets.SelectMany(set => set.Scripts).Select(script => script.Id));
+        applied.Take(2).ShouldBe(["control/0001_control_schema", "control/0002_schema_migration"]);
+        (await db.ColumnAsync("SELECT CONCAT([Set], '/', [Version], ' ', [Name], ' ', CONVERT(varchar(64), [Sha256], 2)) FROM [control].[SchemaMigration] ORDER BY [Sequence];"))
+            .ShouldBe(MigrationCatalog.Default.Sets.SelectMany(set => set.Scripts).Select(script => $"{script.Set}/{script.Version} {script.Name} {Convert.ToHexString(script.Sha256.AsSpan())}"));
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
     }
 
@@ -37,14 +38,16 @@ public sealed class MigrationTests(SqlServerContainer sql)
 
         using (new TransactionScope(TransactionScopeOption.Required, TransactionScopeAsyncFlowOption.Enabled))
         {
-            (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).Count.ShouldBe(2);
+            (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).Count.ShouldBe(DefaultScriptCount);
             Transaction.Current!.Rollback();
             await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
         }
 
-        (await db.HistoryAsync()).Count.ShouldBe(2);
+        (await db.HistoryAsync()).Count.ShouldBe(DefaultScriptCount);
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
     }
+
+    private static int DefaultScriptCount => MigrationCatalog.Default.Sets.SelectMany(set => set.Scripts).Count();
 
     [Fact]
     public async Task Rerun_AppliesNothing_AndLeavesTheHistoryAsItWas()

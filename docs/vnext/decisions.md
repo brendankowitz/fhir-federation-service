@@ -51,6 +51,7 @@ Record the accepted defaults and where each is implemented. PR names describe sl
 - **Consequences:** Clients must supply `Idempotency-Key` and keep it across retries. Clients without that support cannot write. Operators must keep the durable ledger available and reconcile unknown writes before moving affected data.
 - **v1 impact:** D5 still applies to reads. Write retries do not use the v1 search snapshot store.
 - **Implementing PR:** **Mutation ledger and reconciliation**. See [retries and consistency](write-placement.md#retries-and-consistency).
+- **Progress:** A3.1 (local, stacked on P1a) adds the ledger contract, the sealed replay facts seam and the `unit` and `ledger` schemas with a claim-and-read SQL store. Production replay key custody awaits a ruling; until then no ledger store starts. Dispatch, unit-of-work locks, evidence and recovery follow in A3.2 to A3.7.
 
 ## V5
 
