@@ -26,6 +26,7 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 public sealed class LedgerTests(SqlServerContainer sql)
 {
     private const int PermissionDenied = 229;
+    private const int ColumnPermissionDenied = 230;
     private const string Runtime = "ledger_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
 
@@ -389,16 +390,27 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
     }
 
-    // The replay facts cannot carry a create's frozen sentinels yet, so a claim whose binding has one is refused before
-    // any SQL, never sealed without it.
-    [Fact]
-    public async Task AClaimWhoseBindingCarriesASentinel_IsRefused_WithNothingWritten()
+    // (interaction kind, whether the binding carries a sentinel): a create with and without one, an update with one, and a
+    // transaction, which may create.
+    public static TheoryData<string, bool> UnclaimableIntents => new()
+    {
+        { "create", false },
+        { "create", true },
+        { "update", true },
+        { "transaction", false },
+    };
+
+    // No create can be claimed until #118: the Claimed evidence and replay facts cannot carry a create's sentinels,
+    // assigned IDs or reservations. A create, an interaction that may create, or a binding with a sentinel is refused before
+    // any SQL, whatever its sentinel map says, and nothing is written.
+    [Theory]
+    [MemberData(nameof(UnclaimableIntents))]
+    public async Task ACreateOrAnInteractionThatMayCreate_IsRefused_WithNothingWritten(string interactionKind, bool withSentinel)
     {
         await using TestDatabase db = await MigratedAsync();
-        var fixture = new LedgerFixture();
-        var binding = new AdmissionBinding(
-            fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, fixture.Identities,
-            new Dictionary<QualifiedIdentity, SentinelId> { [fixture.Identities[0]] = SentinelId.New() });
+        var fixture = new LedgerFixture(interactionKind: interactionKind);
+        Dictionary<QualifiedIdentity, SentinelId>? sentinels = withSentinel ? new() { [fixture.Identities[0]] = SentinelId.New() } : null;
+        var binding = new AdmissionBinding(fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, fixture.Identities, sentinels);
         LedgerIntent intent = LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys);
         SqlPlacementUnits units = await UnitsAsync(db);
 
@@ -475,7 +487,25 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using var connection = new SqlConnection(runtime);
         await connection.OpenAsync(Ct);
 
-        // The claim and its sealed commit run under exactly the documented grants; nothing else is allowed.
+        // Every granted read is allowed: the activation row (fence F) and every ledger and attempt table.
+        foreach (string read in new[]
+        {
+            "SELECT COUNT(*) FROM [unit].[Activation];",
+            "SELECT COUNT(*) FROM [ledger].[Intent];",
+            "SELECT COUNT(*) FROM [ledger].[OperationIdentity];",
+            "SELECT COUNT(*) FROM [unit].[Attempt];",
+            "SELECT COUNT(*) FROM [unit].[Receipt];",
+            "SELECT COUNT(*) FROM [unit].[ChainHead];",
+            "SELECT COUNT(*) FROM [unit].[PendingMembership];",
+            "SELECT COUNT(*) FROM [unit].[Seal];",
+            "SELECT COUNT(*) FROM [control].[SchemaMigration];",
+        })
+        {
+            await Should.NotThrowAsync(() => TestDatabase.ExecuteAsync(connection, read), read);
+        }
+
+        // The claim and its sealed commit run under exactly the documented grants table; nothing else is allowed. Column
+        // grants on the chain head make a denied column update error 230 rather than 229.
         foreach (string statement in new[]
         {
             "UPDATE [ledger].[Intent] SET [State] = 'Unknown';",
@@ -484,11 +514,23 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "UPDATE [ledger].[OperationIdentity] SET [AdmissionId] = NEWID();",
             "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (NEWID(), N'x', 'Closed', 0, 'k');",
             "UPDATE [unit].[Activation] SET [PublishedWatermark] = 1;",
+            "DELETE FROM [unit].[Activation];",
+            "UPDATE [unit].[Attempt] SET [CatalogCount] = 0;",
+            "DELETE FROM [unit].[Attempt];",
+            "UPDATE [unit].[Receipt] SET [ContentHash] = [ContentHash];",
+            "DELETE FROM [unit].[Receipt];",
+            "UPDATE [unit].[ChainHead] SET [Stream] = [Stream];",
+            "DELETE FROM [unit].[ChainHead];",
+            "UPDATE [unit].[PendingMembership] SET [AttemptSeq] = [AttemptSeq];",
+            "DELETE FROM [unit].[PendingMembership];",
+            "UPDATE [unit].[Seal] SET [ContentHash] = [ContentHash];",
+            "DELETE FROM [unit].[Seal];",
+            "INSERT INTO [control].[SchemaMigration] ([Set], [Version], [Name], [Sha256], [AppliedAtUtc]) VALUES ('x', 1, 'x', 0x00, SYSUTCDATETIME());",
             "DELETE FROM [control].[SchemaMigration];",
         })
         {
             SqlException error = await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, statement), statement);
-            error.Number.ShouldBe(PermissionDenied, statement);
+            error.Number.ShouldBeOneOf([PermissionDenied, ColumnPermissionDenied], statement);
         }
 
         await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, "CREATE TABLE [ledger].[Extra] ([Id] int NOT NULL);"));

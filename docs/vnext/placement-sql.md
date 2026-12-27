@@ -108,7 +108,7 @@ GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [runtime];
 
 ### Permission sets
 
-The runtime identity's data grants are exactly what its code uses; each slice that adds a statement adds its grant here. A test (`LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml`) holds the runtime to this list: it can verify, claim and read, and every other DML or DDL on these schemas is refused with permission denied.
+The runtime identity's data grants are exactly what its code uses; each slice that adds a statement adds its grant here. A test (`LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml`) grants exactly this table and holds the runtime to it: it can verify, read every granted table, claim through a sealed unit and read the record back, and every other `INSERT`, `UPDATE`, `DELETE` or DDL on these schemas is refused with permission denied.
 
 | Object | Runtime grant | Used by |
 |---|---|---|

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Frozen;
 using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -37,6 +38,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
     internal const string NoReplayFactProtector =
         "The mutation ledger needs a replay fact protector (IReplayFactProtector) to seal its replay facts, and none is configured. "
         + "The ledger never stores replay facts unencrypted; production replay key custody is not implemented yet.";
+
+    // The interaction kinds a claim is admitted for until #118: neither can create (upserts are rejected, V1).
+    private static readonly FrozenSet<string> ClaimableKinds = FrozenSet.ToFrozenSet(["update", "delete"], StringComparer.Ordinal);
 
     // SQL Server allows 2100 parameters per command; each identity row takes one.
     private const int IdentitiesPerBatch = 1000;
@@ -236,11 +240,12 @@ internal sealed class SqlMutationLedger : IMutationLedger
         // Before anything is written: the intent must be this store's, or ReadAsync could never verify what it wrote.
         intent.RequireBuiltWith(_federation, _keys);
 
-        // The replay facts do not carry a create's frozen sentinels yet, so a record restored from them would lose the
-        // pairing dispatch corroborates. Refuse rather than seal an admission that drops them.
-        if (binding.Sentinels.Count > 0)
+        // No create can be claimed until the Claimed evidence and replay facts are complete (#118): they cannot carry a
+        // create's frozen sentinels, assigned IDs or reservations yet. The interaction kind is free text, so only kinds
+        // that cannot create are admitted, whatever the sentinel map says; a binding with sentinels is refused too.
+        if (!ClaimableKinds.Contains(intent.Facts.InteractionKind) || binding.Sentinels.Count > 0)
         {
-            throw new ArgumentException("The ledger cannot persist an admission's sentinels yet.", nameof(intent));
+            throw new ArgumentException("The ledger cannot claim a create, or an interaction that may create, yet (#118).", nameof(intent));
         }
 
         ReplayFactsEnvelope envelope;

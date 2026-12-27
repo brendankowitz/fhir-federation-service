@@ -133,7 +133,8 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         {
             // The original seal is absent: before writing it, the evidence it seals must read back and verify. Anything
             // unreadable or inconsistent leaves the attempt pending.
-            if (!await MembersVerifyAsync(manifest, cancellationToken).ConfigureAwait(false))
+            if (!await MembersVerifyAsync(manifest, cancellationToken).ConfigureAwait(false)
+                || !await DependenciesVerifyAsync(manifest, cancellationToken).ConfigureAwait(false))
             {
                 return AttemptOutcome.Uncertain;
             }
@@ -178,6 +179,31 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
 
             if (member.Predecessor is { } predecessor && predecessor.AttemptId != attemptId
                 && await ReadAsync(predecessor, cancellationToken).ConfigureAwait(false) is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Reads each direct dependency's durable manifest (bounded) and requires the receipt the store reads back to be the
+    // one the manifest names. Absent, unreadable or different is a failure.
+    private async Task<bool> DependenciesVerifyAsync(EvidenceManifest manifest, CancellationToken cancellationToken)
+    {
+        foreach (ManifestReceipt dependency in manifest.Dependencies)
+        {
+            (EvidenceManifest Manifest, ManifestReceipt Receipt)? stored;
+            try
+            {
+                stored = await _units.BoundedAsync(token => _writer.GetManifestAsync(dependency.AttemptId, token), cancellationToken).ConfigureAwait(false);
+            }
+            catch (PlacementUnavailableException)
+            {
+                return false;
+            }
+
+            if (stored is not { } read || read.Receipt != dependency || read.Manifest.AttemptId != dependency.AttemptId)
             {
                 return false;
             }

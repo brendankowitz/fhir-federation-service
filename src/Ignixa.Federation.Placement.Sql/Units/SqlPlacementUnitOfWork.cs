@@ -41,9 +41,10 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 {
     private const string ReadHead =
         """
-        SELECT h.[Sequence], h.[ContentHash], h.[AttemptId], a.[ManifestContentHash]
+        SELECT h.[Sequence], h.[ContentHash], h.[AttemptId], a.[ManifestContentHash], r.[AttemptId], r.[ContentHash]
         FROM [unit].[ChainHead] h WITH (READCOMMITTEDLOCK)
         LEFT JOIN [unit].[Attempt] a WITH (READCOMMITTEDLOCK) ON a.[AttemptId] = h.[AttemptId]
+        LEFT JOIN [unit].[Receipt] r WITH (READCOMMITTEDLOCK) ON r.[Stream] = h.[Stream] AND r.[RecordKey] = h.[RecordKey] AND r.[Sequence] = h.[Sequence]
         WHERE h.[Stream] = @stream AND h.[RecordKey] = @key;
         """;
 
@@ -487,8 +488,11 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             return null;
         }
 
-        // A head whose attempt row is missing cannot name its manifest: fail closed rather than treat the chain as new.
+        // The head must be its chain position's canonical receipt row (same stream, key and sequence, written by the same
+        // attempt with the same hash), and its attempt row must name a manifest. Anything else fails closed before any
+        // evidence is appended, rather than commit an advance settlement would then reject.
         return row[0] is long sequence && row[1] is byte[] hash && row[2] is Guid attempt && row[3] is byte[] manifest
+            && row[4] is Guid receiptAttempt && receiptAttempt == attempt && row[5] is byte[] receiptHash && receiptHash.AsSpan().SequenceEqual(hash)
             ? new StoredHead(sequence, Convert.ToHexStringLower(hash), attempt, Convert.ToHexStringLower(manifest))
             : throw new PlacementUnavailableException();
     }

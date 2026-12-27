@@ -31,6 +31,7 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
     private readonly Dictionary<Guid, StoredManifest> _manifests = [];
     private readonly Dictionary<Guid, StoredSeal> _seals = [];
     private readonly Dictionary<Boundary, Fault> _faults = [];
+    private readonly HashSet<Guid> _unreadableManifests = [];
 
     /// <summary>A kind of document, for fault injection and counting.</summary>
     public enum Boundary
@@ -108,6 +109,35 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         lock (_gate)
         {
             _records.Remove(blobName);
+        }
+    }
+
+    /// <summary>Loses one attempt's manifest: a later read finds it definitively absent.</summary>
+    public void LoseManifest(Guid attemptId)
+    {
+        lock (_gate)
+        {
+            _manifests.Remove(attemptId);
+        }
+    }
+
+    /// <summary>Makes every later read of one attempt's manifest fail as unavailable.</summary>
+    public void MakeManifestUnreadable(Guid attemptId)
+    {
+        lock (_gate)
+        {
+            _unreadableManifests.Add(attemptId);
+        }
+    }
+
+    /// <summary>Replaces one attempt's stored manifest hash, as if different bytes were stored under its name.</summary>
+    public void AlterManifestHash(Guid attemptId)
+    {
+        lock (_gate)
+        {
+            StoredManifest stored = _manifests[attemptId];
+            string hash = stored.Receipt.ContentHash;
+            _manifests[attemptId] = stored with { Receipt = new ManifestReceipt(attemptId, (hash[0] == '0' ? "1" : "0") + hash[1..]) };
         }
     }
 
@@ -209,6 +239,11 @@ internal sealed class DurableEvidenceStore(TimeProvider? clock = null) : IEviden
         lock (_gate)
         {
             ThrowIfUnavailable(Boundary.Manifest);
+            if (_unreadableManifests.Contains(attemptId))
+            {
+                throw new PlacementUnavailableException();
+            }
+
             return Task.FromResult<(EvidenceManifest, ManifestReceipt)?>(
                 _manifests.TryGetValue(attemptId, out StoredManifest? stored) ? (stored.Manifest, stored.Receipt) : null);
         }

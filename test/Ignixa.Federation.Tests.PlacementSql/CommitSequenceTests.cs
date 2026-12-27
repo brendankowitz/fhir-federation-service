@@ -727,10 +727,13 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         "a member record the store cannot read",
         "a lost member record",
         "a lost external predecessor record",
+        "a dependency manifest that is absent",
+        "a dependency manifest the store cannot read",
+        "a dependency manifest stored with another hash",
     ];
 
-    // 31 (PR #121 _1K, _2c): the second of two attempts on one chain is committed but unsealed, then one piece of what
-    // settlement checks is corrupted. Settlement is Uncertain, writes no seal and no seal row, and the attempt stays pending.
+    // 31 (PR #121 _1K, _2c, JTODG): the second of two attempts on one chain is committed but unsealed, then one piece of
+    // what settlement checks is corrupted. Settlement is Uncertain, writes no seal and no seal row, and the attempt stays pending.
     [Theory]
     [MemberData(nameof(Corruptions))]
     public async Task SettlingAnAttemptWhoseEvidenceOrSqlIsCorrupt_IsUncertain_AndWritesNoSeal(string corruption)
@@ -776,8 +779,17 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             case "a lost member record":
                 store.Lose(member.Receipt.BlobName);
                 break;
-            default:
+            case "a lost external predecessor record":
                 store.Lose(member.Predecessor!.BlobName);
+                break;
+            case "a dependency manifest that is absent":
+                store.LoseManifest(first);
+                break;
+            case "a dependency manifest the store cannot read":
+                store.MakeManifestUnreadable(first);
+                break;
+            default:
+                store.AlterManifestHash(first);
                 break;
         }
 
@@ -787,6 +799,35 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
         store.Count(Boundary.Seal).ShouldBe(seals, "no seal is written for evidence that does not verify");
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal] WHERE [AttemptId] = @b;", new SqlParameter("@b", second))).ShouldBe(0);
+    }
+
+    public static TheoryData<string> HeadCorruptions => ["the head's hash", "the head's receipt row hash"];
+
+    // 32 (PR #121 JTODU): a chain head that is not its position's canonical receipt row fails the next unit on the chain
+    // before any evidence is appended, with nothing committed.
+    [Theory]
+    [MemberData(nameof(HeadCorruptions))]
+    public async Task AHeadThatDisagreesWithItsReceiptRow_FailsTheNextUnit_BeforeAnyEvidence_With503(string corruption)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        Target target = new LedgerFixture().Target;
+        (await AppendSyntheticAsync(units, locks, headLock, target, recordKey, (1, EvidenceTransitions.Claimed))).ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        await db.ExecuteAsync(
+            corruption == "the head's hash"
+                ? "UPDATE [unit].[ChainHead] SET [ContentHash] = @hash;"
+                : "UPDATE [unit].[Receipt] SET [ContentHash] = @hash;",
+            Binary("@hash", 0x88));
+        int records = store.Count(Boundary.Record);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(
+            () => AppendSyntheticAsync(units, locks, headLock, target, recordKey, (2, EvidenceTransitions.Dispatched)));
+
+        store.Count(Boundary.Record).ShouldBe(records, "nothing is appended on a head that does not verify");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(1);
     }
 
     // Commits a winning claim whose own seal write fails: the attempt is committed and pending, and returned.
