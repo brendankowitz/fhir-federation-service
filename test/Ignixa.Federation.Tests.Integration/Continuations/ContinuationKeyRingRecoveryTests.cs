@@ -5,6 +5,7 @@ using Ignixa.Federation.Api.Continuations;
 using Ignixa.Federation.Tests.Integration.Search;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.KeyManagement.Internal;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
@@ -517,6 +518,52 @@ public sealed class ContinuationKeyRingRecoveryTests
         {
             root.Delete(recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task OnlyKeyRevokedWhileReplacementsKeepFailing_RefusesEveryRedemption_EvenAfterAFailedFrameworkRefresh()
+    {
+        using var ring = new RingDirectory();
+        bool shareFull = false;
+        using var open = new ManualResetEventSlim(initialState: true);
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, () => Volatile.Read(ref shareFull)));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        string issued = await FirstNextAsync(replica);
+        CloseRefreshWindow(replica);
+        Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
+
+        Volatile.Write(ref shareFull, true);
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
+        }
+
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        IKeyRingProvider framework = replica.Services.GetRequiredService<IKeyRingProvider>();
+        bool refreshFailed = false;
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            // With no usable key the framework's own refresh fails, and puts back the ring it had cached before the
+            // revocation for a while, after which it no longer throws; the link must stay refused all the same.
+            try
+            {
+                _ = framework.GetCurrentKeyRing();
+            }
+            catch (InvalidOperationException)
+            {
+                refreshFailed = true;
+            }
+
+            (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+        }
+
+        refreshFailed.ShouldBeTrue();
+
+        Volatile.Write(ref shareFull, false);
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+        ring.KeyFiles.Length.ShouldBe(2);
+        (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
     [Fact]

@@ -102,7 +102,7 @@ If the marker disappears later, for example because the share was unmounted, rep
   - Each check reads the directory every 60 seconds, or every 2 while not ready. Readiness reports the cached result plus the time the loaded key stays usable, and probes never touch the share.
   - If the share becomes unreadable, holds a malformed file, or a call to it hangs, replicas keep running and retrying. They stay ready (Degraded) while the key they already loaded is valid, and become not ready the moment it expires.
   - Neither startup nor shutdown waits for a hung share call: Data Protection's own startup loader is replaced by the background check.
-- **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds.
+- **Revocation:** a key revoked on the share stops working on every replica within one check, about 60 seconds. While a replica has no usable key at all, for example because its only key was revoked and no replacement can be written, it refuses every link itself and is not ready.
 - **Rotation and backup:**
   - Keys are never deleted.
   - Back up the directory, including its marker, together with every certificate's private key. Restrict who can read both: anyone who holds them can forge continuation links for this deployment.
@@ -114,6 +114,7 @@ If the marker disappears later, for example because the share was unmounted, rep
 - **Known limits:**
   - Expiring Data Protection's cache and a local protect-and-unprotect round trip don't prove which key the framework actually loaded.
   - Locking on live SMB and NFS shares hasn't been tested.
+  - Once a replacement key can be written after the only key was revoked, the framework may keep using its pre-revocation ring for up to about two minutes, still accepting links protected with the revoked key.
   - A follow-up issue tracks both.
 
 ## Size and expiration

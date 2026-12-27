@@ -115,6 +115,14 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             {
                 services.Remove(loader);
             }
+
+            // Continuations see the framework's provider through the gate, closed until the cycle has loaded a usable key.
+            ServiceDescriptor provider = services.Last(d => d.ServiceType == typeof(IDataProtectionProvider));
+            services.Remove(provider);
+            services.AddSingleton(sp => new ContinuationKeyGate(provider.ImplementationInstance as IDataProtectionProvider
+                ?? provider.ImplementationFactory?.Invoke(sp) as IDataProtectionProvider
+                ?? (IDataProtectionProvider)ActivatorUtilities.CreateInstance(sp, provider.ImplementationType!)));
+            services.AddSingleton<IDataProtectionProvider>(sp => sp.GetRequiredService<ContinuationKeyGate>());
         }
 
         // The provider registration this host expects; an earlier or later one means the host supplied its own.
@@ -293,9 +301,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 ?? (writable ? "The continuation key ring has no usable key." : "The continuation key ring has no usable key and can't be written."));
         }
 
-        IDataProtector probe = _services.GetRequiredService<IDataProtectionProvider>().CreateProtector(ProbePurpose);
+        ContinuationKeyGate gate = _services.GetRequiredService<ContinuationKeyGate>();
+        IDataProtector probe = gate.Inner.CreateProtector(ProbePurpose);
         _ = probe.Unprotect(probe.Protect([1]));
         _usableUntil = UsableUntil(current!, all, resolver);
+        gate.Usable = true;
 
         if (!writable)
         {
@@ -347,8 +357,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         if (current is null)
         {
             // No usable key now, whatever was loaded before. Readiness says so at once, so a later step of this cycle that fails,
-            // or hangs on the share, can't leave the replica reporting a key it no longer has.
+            // or hangs on the share, can't leave the replica reporting a key it no longer has; and links are refused at once,
+            // whatever ring the framework still has cached.
             _usableUntil = null;
+            _services.GetRequiredService<ContinuationKeyGate>().Usable = false;
             Publish(HealthCheckResult.Unhealthy("The continuation key ring has no usable key."));
 
             // A key created beyond the allowed skew was made by a replica whose clock is ahead of this one; a key created

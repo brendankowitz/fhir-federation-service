@@ -1,4 +1,6 @@
+using System.Security.Cryptography;
 using System.Xml.Linq;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.DataProtection.Repositories;
 
@@ -154,5 +156,39 @@ internal sealed class RefreshableKeyManager(IKeyManager inner) : IKeyManager, ID
             _following.Unregister();
             _expire.Dispose();
         }
+    }
+}
+
+/// <summary>
+/// Data Protection for continuations, refused while the key ring cycle's latest assessment found no usable key. A failed
+/// framework refresh can bring back a ring cached before a revocation for minutes at a time, so in that state links are
+/// refused here rather than by the framework's cache. The replica is not ready meanwhile, so no valid link is lost.
+/// </summary>
+internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IDataProtectionProvider
+{
+    private volatile bool _usable;
+
+    /// <summary>Gets the framework's provider, which the cycle's own probe uses.</summary>
+    public IDataProtectionProvider Inner { get; } = inner;
+
+    /// <summary>Gets or sets a value indicating whether the latest assessment found a usable key that this replica loaded.</summary>
+    public bool Usable
+    {
+        get => _usable;
+        set => _usable = value;
+    }
+
+    /// <inheritdoc />
+    public IDataProtector CreateProtector(string purpose) => new GatedProtector(Inner.CreateProtector(purpose), this);
+
+    private sealed class GatedProtector(IDataProtector inner, ContinuationKeyGate gate) : IDataProtector
+    {
+        public IDataProtector CreateProtector(string purpose) => new GatedProtector(inner.CreateProtector(purpose), gate);
+
+        public byte[] Protect(byte[] plaintext) =>
+            gate.Usable ? inner.Protect(plaintext) : throw new InvalidOperationException("The continuation key ring has no usable key.");
+
+        public byte[] Unprotect(byte[] protectedData) =>
+            gate.Usable ? inner.Unprotect(protectedData) : throw new CryptographicException("The continuation key ring has no usable key.");
     }
 }
