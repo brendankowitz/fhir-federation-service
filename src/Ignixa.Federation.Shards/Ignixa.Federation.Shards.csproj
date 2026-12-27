@@ -9,6 +9,8 @@
     <!-- The tests reach two internal seams: trusting only a generated loopback leaf certificate, and the
          credential construction the Azure provider delegates to (so no real identity is ever contacted). -->
     <InternalsVisibleTo Include="Ignixa.Federation.Shards.UnitTests" />
+    <!-- The host takes the one security capture (ConfigurationCapture) and hands it to the catalog registration. -->
+    <InternalsVisibleTo Include="Ignixa.Federation.Api" />
   </ItemGroup>
 
   <ItemGroup>
