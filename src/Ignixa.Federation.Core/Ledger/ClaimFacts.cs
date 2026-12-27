@@ -271,6 +271,19 @@ public sealed class ClaimFacts
         }
     }
 
+    /// <summary>
+    /// Returns whether these facts belong to the admission: its ID and interaction kind, exactly its identities as the
+    /// entries' own identities, and its target for every entry.
+    /// </summary>
+    internal bool BelongsTo(Guid admissionId, string interactionKind, IReadOnlyCollection<QualifiedIdentity> identities, Target target)
+    {
+        QualifiedIdentity[] entries = [.. EntryIdentities];
+        return AdmissionId == admissionId
+            && string.Equals(InteractionKind, interactionKind, StringComparison.Ordinal)
+            && entries.Length == identities.Count && entries.ToHashSet().SetEquals(identities)
+            && Targets.All(entry => entry.Target == target);
+    }
+
     /// <summary>Returns a redacted description that reveals no fact.</summary>
     /// <returns>A redacted description.</returns>
     public override string ToString() => $"ClaimFacts {{ Entries = {Targets.Count}, <redacted> }}";

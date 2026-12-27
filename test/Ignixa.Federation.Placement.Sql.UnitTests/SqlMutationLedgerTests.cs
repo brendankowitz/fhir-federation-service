@@ -26,7 +26,7 @@ public sealed class SqlMutationLedgerTests
     public void WithoutCountedReplayFactSealing_TheStoreRefusesToStart()
     {
         InvalidOperationException error = Should.Throw<InvalidOperationException>(
-            () => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing: null));
+            () => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing: null, Evidence));
 
         error.Message.ShouldBe(SqlMutationLedger.NoReplayFactSealing);
     }
@@ -34,8 +34,49 @@ public sealed class SqlMutationLedgerTests
     [Fact]
     public void WithoutAConnectionStringOrFederation_TheStoreRefusesToStart()
     {
-        Should.Throw<ArgumentException>(() => new SqlMutationLedger(" ", "federation", Keys, sealing: null));
-        Should.Throw<ArgumentException>(() => new SqlMutationLedger("Server=unused", string.Empty, Keys, sealing: null));
+        Should.Throw<ArgumentException>(() => new SqlMutationLedger(" ", "federation", Keys, sealing: null, Evidence));
+        Should.Throw<ArgumentException>(() => new SqlMutationLedger("Server=unused", string.Empty, Keys, sealing: null, Evidence));
+    }
+
+    // #118: a read opens the claim facts from their evidence, so the store needs the evidence store its units write to.
+    [Fact]
+    public void WithoutAnEvidenceStore_TheStoreRefusesToStart()
+    {
+        var sealing = new ReplayFactSealing(new NoProtector(), new NoCounter());
+
+        Should.Throw<ArgumentNullException>(() => new SqlMutationLedger("Server=unused;Database=unused", "federation", Keys, sealing, evidence: null!));
+    }
+
+    private static readonly IEvidenceWriter Evidence = new NoEvidence();
+
+    // Construction never touches these.
+    private sealed class NoEvidence : IEvidenceWriter
+    {
+        public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
+    private sealed class NoProtector : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => throw new NotSupportedException();
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw new NotSupportedException();
+    }
+
+    private sealed class NoCounter : IEncryptionCounter
+    {
+        public Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     [Theory]
@@ -45,7 +86,7 @@ public sealed class SqlMutationLedgerTests
     {
         (SqlMutationLedger.StoredIntent stored, (string, Guid)[] identities) = Row(kind);
 
-        LedgerRecord record = SqlMutationLedger.Verify(Federation, Keys, PassThrough.Instance, LedgerKey(kind), stored, identities);
+        LedgerRecord record = Verify(kind, stored, identities);
 
         record.Binding.Interaction.ShouldBe(expected);
     }
@@ -61,7 +102,7 @@ public sealed class SqlMutationLedgerTests
         (SqlMutationLedger.StoredIntent stored, (string, Guid)[] identities) = Row(kind);
 
         Should.Throw<PlacementUnavailableException>(
-            () => SqlMutationLedger.Verify(Federation, Keys, PassThrough.Instance, LedgerKey(kind), stored, identities));
+            () => Verify(kind, stored, identities));
     }
 
     // A read that returns fewer identity rows than the sealed facts recompute (as a session's SET ROWCOUNT truncates it) is
@@ -73,7 +114,7 @@ public sealed class SqlMutationLedgerTests
         (SqlMutationLedger.StoredIntent stored, _) = Row("update");
 
         Should.Throw<PlacementUnavailableException>(
-            () => SqlMutationLedger.Verify(Federation, Keys, PassThrough.Instance, LedgerKey("update"), stored, []));
+            () => Verify("update", stored, []));
     }
 
     private static string LedgerKey(string kind) => Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, kind, Token));
@@ -82,7 +123,7 @@ public sealed class SqlMutationLedgerTests
     private static (SqlMutationLedger.StoredIntent Stored, (string, Guid)[] Identities) Row(string kind)
     {
         var facts = new LedgerReplayFacts(
-            StableCaller, kind, Token, new string('b', 64), new string('c', 64), new string('d', 64), Admission, [Identity]);
+            StableCaller, kind, Token, new string('b', 64), new string('c', 64), new string('d', 64), Admission, [Identity], new string('e', 64));
         ReplayFactsEnvelope envelope = facts.Seal(PassThrough.Instance, LedgerKey(kind), Target);
         var stored = new SqlMutationLedger.StoredIntent(
             EvidenceTransitions.Claimed,
@@ -94,6 +135,15 @@ public sealed class SqlMutationLedgerTests
             envelope.Ciphertext.ToArray(),
             1);
         return (stored, [(LedgerIntent.OperationIdentityKey(Identity, Keys), Admission)]);
+    }
+
+    // Opens the row and restores it with the claim facts a claim of this kind would have sealed: one entry, its identity
+    // on the row's target, so only the kind or the identity rows can fail verification.
+    private static LedgerRecord Verify(string kind, SqlMutationLedger.StoredIntent stored, (string, Guid)[] identities)
+    {
+        (LedgerReplayFacts facts, Target target) = SqlMutationLedger.Open(PassThrough.Instance, LedgerKey(kind), stored, identities);
+        var claimFacts = new ClaimFacts(Admission, kind, [new IdentityMapEntry(0, 0, Identity)], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
+        return SqlMutationLedger.Verify(Federation, Keys, LedgerKey(kind), stored, facts, target, claimFacts, identities);
     }
 
     /// <summary>TEST ONLY. Seals nothing: these tests verify the stored kind, not the AEAD.</summary>

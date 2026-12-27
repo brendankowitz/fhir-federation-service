@@ -75,11 +75,7 @@ public sealed class LedgerIntent
             throw new ArgumentException("The replay facts of an admission carry no claim-facts hash; the store sets it.", nameof(facts));
         }
 
-        if (claimFacts.AdmissionId != binding.AdmissionId
-            || !string.Equals(claimFacts.InteractionKind, facts.InteractionKind, StringComparison.Ordinal)
-            || !claimFacts.EntryIdentities.ToHashSet().SetEquals(binding.Identities)
-            || claimFacts.EntryIdentities.Count() != binding.Identities.Count
-            || claimFacts.Targets.Any(target => target.Target != binding.Target))
+        if (!claimFacts.BelongsTo(binding.AdmissionId, facts.InteractionKind, binding.Identities, binding.Target))
         {
             throw new ArgumentException("The claim facts belong to another admission.", nameof(claimFacts));
         }

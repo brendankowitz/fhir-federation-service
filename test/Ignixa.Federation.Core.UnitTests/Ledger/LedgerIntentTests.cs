@@ -57,7 +57,7 @@ public sealed class LedgerIntentTests
         var fixture = new LedgerFixture();
         LedgerIntent intent = fixture.Intent();
         LedgerRecord record = LedgerRecord.Restore(
-            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), intent.IdentityKeys, 1, LedgerFixture.Keys);
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), intent.IdentityKeys, 1, LedgerFixture.Keys);
         string original = intent.IdentityKeys[0];
 
         foreach (IReadOnlyList<string> exposed in new[] { intent.IdentityKeys, record.IdentityKeys })
@@ -133,7 +133,7 @@ public sealed class LedgerIntentTests
         LedgerIntent intent = fixture.Intent();
 
         LedgerRecord record = LedgerRecord.Restore(
-            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), intent.IdentityKeys, 42, LedgerFixture.Keys);
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), intent.IdentityKeys, 42, LedgerFixture.Keys);
 
         record.State.Transition.ShouldBe(EvidenceTransitions.Claimed);
         record.Binding.LedgerKey.ShouldBe(fixture.LedgerKey);
@@ -153,11 +153,11 @@ public sealed class LedgerIntentTests
         IReadOnlyList<string> keys = fixture.Intent().IdentityKeys;
 
         // Facts that rebuild another ledger key, another admission, other identity keys, or a state this format cannot restore.
-        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, other.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), keys, 1, LedgerFixture.Keys));
-        Should.Throw<ArgumentException>(() => LedgerRecord.Restore("another-federation", fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), keys, 1, LedgerFixture.Keys));
-        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, Guid.NewGuid(), fixture.Facts(), keys, 1, LedgerFixture.Keys));
-        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), [new string('f', 64)], 1, LedgerFixture.Keys));
-        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Dispatched, fixture.Target, fixture.AdmissionId, fixture.Facts(), keys, 1, LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, other.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), keys, 1, LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore("another-federation", fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), keys, 1, LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, Guid.NewGuid(), fixture.Facts(), fixture.ClaimFactsFor(), keys, 1, LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), [new string('f', 64)], 1, LedgerFixture.Keys));
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Dispatched, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), keys, 1, LedgerFixture.Keys));
     }
 
     // The stored kind is the binding's frozen top-level interaction, so a restored update stays eligible for the
@@ -170,7 +170,7 @@ public sealed class LedgerIntentTests
         var fixture = new LedgerFixture(interactionKind: kind);
 
         LedgerRecord record = LedgerRecord.Restore(
-            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.Intent().IdentityKeys, 1, LedgerFixture.Keys);
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.ClaimFactsFor(), fixture.Intent().IdentityKeys, 1, LedgerFixture.Keys);
 
         record.Binding.Interaction.ShouldBe(expected);
     }
@@ -191,7 +191,7 @@ public sealed class LedgerIntentTests
         string[] keys = LedgerIntent.IdentityKeysOf(facts, LedgerFixture.Keys);
 
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(
-            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, facts, keys, 1, LedgerFixture.Keys))
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, facts, fixture.ClaimFactsFor(), keys, 1, LedgerFixture.Keys))
             .ParamName.ShouldBe("facts");
     }
 
