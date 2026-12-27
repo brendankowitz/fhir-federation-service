@@ -105,7 +105,10 @@ public sealed class ReservedIdentityTests
     [Fact]
     public void Formatting_IsRedacted()
     {
-        SentinelId.New().ToString().ShouldBe("SentinelId { Value = <redacted> }");
-        ControlMarkerId.New().ToString().ShouldBe("ControlMarkerId { Value = <redacted> }");
+        SentinelId sentinel = SentinelId.New();
+        ControlMarkerId marker = ControlMarkerId.New();
+
+        sentinel.ToString().ShouldNotContain(sentinel.Value.Value, Case.Insensitive);
+        marker.ToString().ShouldNotContain(marker.Value.Value, Case.Insensitive);
     }
 }

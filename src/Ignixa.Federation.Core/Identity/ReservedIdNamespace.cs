@@ -6,13 +6,14 @@ namespace Ignixa.Federation.Core.Identity;
 
 /// <summary>
 /// The permanently reserved resource-id namespace for gateway control identities. A reserved id is never
-/// client-addressable, never allocated to a clinical resource and never imported.
+/// client-addressable and never names a clinical resource.
 /// </summary>
 /// <remarks>
 /// The root is reserved as a whole; sentinels and control markers are its only assigned sub-namespaces, and they are
 /// disjoint. Matching ignores case because a backend may fold case. The prefixes are a persisted contract from the
-/// first write activation: they never change, and no admission, allocation or import path may emit or accept a
-/// reserved id for a clinical resource.
+/// first write activation and never change. Enforced today by the qualified write route and by
+/// <see cref="Placement.AdmissionBinding"/>; bundle entry ids, gateway id allocation and import must refuse a reserved
+/// id when they are built.
 /// </remarks>
 public static class ReservedIdNamespace
 {

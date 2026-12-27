@@ -174,6 +174,21 @@ public sealed class ProxiedReadRequestTests
         binding.Calls.ShouldBeEmpty();
     }
 
+    [Fact]
+    public async Task AReservedControlId_IsReadThroughToTheBackend_NotRefused()
+    {
+        // The reserved namespace is refused on the write route only; a read of such an id is forwarded like any other.
+        const string Id = "ixfed-s-0123456789abcdef0123456789abcdef";
+        var binding = new ScriptedReadBinding();
+        using var host = ProxiedReadTests.Start(binding);
+
+        ReadResponse result = await ReadResponse.GetAsync(host, "/shards/k7q2/Patient/" + Id, host.Token());
+
+        result.Status.ShouldBe(404);
+        binding.Calls.Count.ShouldBe(1);
+        binding.Calls[0].Key.Id.Value.ShouldBe(Id);
+    }
+
     [Theory]
     [InlineData("/shards/k7q2/Patient/dup/extra")]
     [InlineData("/shards/k7q2/patient/dup")]

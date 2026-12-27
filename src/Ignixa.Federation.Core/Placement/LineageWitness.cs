@@ -19,12 +19,12 @@ public sealed record LineageWitness
     /// <param name="marker">The observed marker's exact identity.</param>
     /// <param name="observed">The lineage the marker records.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">The marker is not a control-marker id or is on another shard.</exception>
+    /// <exception cref="ArgumentException">The marker is not a canonical control-marker id or is on another shard.</exception>
     public LineageWitness(QualifiedIdentity marker, BackendLineage observed)
     {
         ArgumentNullException.ThrowIfNull(marker);
         ArgumentNullException.ThrowIfNull(observed);
-        if (!ReservedIdNamespace.IsControlMarker(marker.Id) || marker.ShardAlias != observed.Shard)
+        if (!ControlMarkerId.TryParse(marker.Id.Value, out _) || marker.ShardAlias != observed.Shard)
         {
             throw new ArgumentException("Expected a control marker on the observed shard.", nameof(marker));
         }

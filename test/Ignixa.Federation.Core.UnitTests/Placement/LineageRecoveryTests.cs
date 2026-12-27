@@ -169,6 +169,9 @@ public sealed class LineageRecoveryTests
         Should.Throw<ArgumentException>(() => new LineageWitness(marker.For(ShardAlias.Parse("west"), Marker), Advanced));
         Should.Throw<ArgumentException>(() => new LineageWitness(SentinelId.New().For(new QualifiedIdentity(East, Marker, ResourceId.Parse("b1"))), Advanced));
         Should.Throw<ArgumentException>(() => new LineageWitness(new QualifiedIdentity(East, Marker, ResourceId.Parse("b1")), Advanced));
+        Should.Throw<ArgumentException>(() => new LineageWitness(
+            new QualifiedIdentity(East, Marker, ResourceId.Parse(marker.Value.Value.ToUpperInvariant())), Advanced));
+        Should.Throw<ArgumentException>(() => new LineageWitness(new QualifiedIdentity(East, Marker, ResourceId.Parse("ixfed-m-1")), Advanced));
         Should.Throw<ArgumentNullException>(() => new LineageWitness(null!, Advanced));
         Should.Throw<ArgumentNullException>(() => new LineageWitness(marker.For(East, Marker), null!));
     }
