@@ -571,6 +571,48 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         snapshot.Identities.ShouldBe([new IdentityRecord(Target, KeyA, 1, IdentityState.Committed, Owner)]);
     }
 
+    // The owner probe binds one destination per registered shard; the key's assignment picks West's, so East's row at
+    // the same type and id is never read.
+    [Fact]
+    public async Task ACreateRead_ReturnsOnlyItsOwnersRow_WhenAnotherShardHoldsTheSameName()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, West);
+        QualifiedIdentity west = new(West, Patient, Target.Id);
+        await SeedIdentityAsync(db, Target, KeyA, IdentityState.Committed, Owner);
+        await SeedIdentityAsync(db, west, KeyA, IdentityState.Committed, Owner);
+        SqlPlacementCatalog catalog = Catalog(Units(db));
+
+        RoutingSnapshot snapshot = await catalog.ReadAsync(new CreatePlacement(Patient, Target.Id, KeyA, null), cancellationToken: Ct);
+
+        snapshot.Assignments.ShouldBe([new Assignment(KeyA, West, 1, 1)]);
+        snapshot.Identities.ShouldBe([new IdentityRecord(west, KeyA, 1, IdentityState.Committed, Owner)]);
+    }
+
+    // The registry cannot name a destination on an unregistered owner, so the read cannot seek it or check it for a
+    // pending attempt: it fails closed rather than answer without it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACreateRead_WhoseKeyIsAssignedToAnUnregisteredShard_IsAPayloadFree503(bool inUnit)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await SeedAssignmentAsync(db, KeyA, Unregistered);
+        SqlPlacementUnits units = Units(db);
+        SqlPlacementCatalog catalog = Catalog(units);
+
+        SqlPlacementUnitOfWork? unit = inUnit ? await units.BeginAsync(ClaimLocks(KeyA), Ct) : null;
+        await using (unit)
+        {
+            (await Should.ThrowAsync<PlacementUnavailableException>(
+                () => catalog.ReadAsync(new CreatePlacement(Patient, Target.Id, KeyA, null), unit, Ct))).InnerException.ShouldBeNull();
+            if (unit is not null)
+            {
+                await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+            }
+        }
+    }
+
     [Fact]
     public async Task AnEnlistedRead_ReturnsEveryRow_WhateverTheSessionsRowcount()
     {
