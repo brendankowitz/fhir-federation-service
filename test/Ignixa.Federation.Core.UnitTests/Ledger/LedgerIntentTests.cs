@@ -90,6 +90,42 @@ public sealed class LedgerIntentTests
         Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, fixture.Binding(), fixture.Facts(identities: [other]), LedgerFixture.Keys));
     }
 
+    // The claimed kind is what a read restores as the binding's interaction, so a binding that disagrees with it is refused
+    // at creation: a one-entry transaction claimed as "update" would otherwise read back as a standalone update.
+    [Theory]
+    [InlineData("update", DispatchInteraction.Transaction)]
+    [InlineData("update", DispatchInteraction.Delete)]
+    [InlineData("delete", DispatchInteraction.Update)]
+    [InlineData("delete", DispatchInteraction.Transaction)]
+    public void Create_RefusesABindingWhoseInteractionDiffersFromTheClaimedKind(string kind, DispatchInteraction interaction)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+        var binding = new AdmissionBinding(fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, interaction, fixture.Identities);
+
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys))
+            .ParamName.ShouldBe("binding");
+    }
+
+    // No create, or interaction that may create, is claimed until #118, so a kind outside the claim's ordinal vocabulary
+    // is the caller's bad input, refused before any store sees it, whatever binding comes with it.
+    [Theory]
+    [InlineData("create", DispatchInteraction.Create)]
+    [InlineData("create", DispatchInteraction.Transaction)]
+    [InlineData("transaction", DispatchInteraction.Transaction)]
+    [InlineData("patch", DispatchInteraction.Update)]
+    [InlineData("Update", DispatchInteraction.Update)]
+    public void Create_RefusesAKindNoClaimAdmits(string kind, DispatchInteraction interaction)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+        Dictionary<QualifiedIdentity, SentinelId>? sentinels =
+            interaction == DispatchInteraction.Create ? new() { [fixture.Identities[0]] = SentinelId.New() } : null;
+        var binding = new AdmissionBinding(
+            fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, interaction, fixture.Identities, sentinels);
+
+        Should.Throw<ArgumentException>(() => LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys))
+            .Message.ShouldStartWith("The interaction kind is not one a claim admits.");
+    }
+
     [Fact]
     public void Restore_RebuildsTheClaimedState_FromVerifiedFacts()
     {

@@ -64,6 +64,18 @@ public sealed class SqlMutationLedgerTests
             () => SqlMutationLedger.Verify(Federation, Keys, PassThrough.Instance, LedgerKey(kind), stored, identities));
     }
 
+    // A read that returns fewer identity rows than the sealed facts recompute (as a session's SET ROWCOUNT truncates it) is
+    // refused as unavailable, never returned as a smaller identity set. Every V1 claim binds one identity, so a truncated
+    // read is one that returns none.
+    [Fact]
+    public void ARowWithFewerIdentityRowsThanItsFacts_IsUnavailable()
+    {
+        (SqlMutationLedger.StoredIntent stored, _) = Row("update");
+
+        Should.Throw<PlacementUnavailableException>(
+            () => SqlMutationLedger.Verify(Federation, Keys, PassThrough.Instance, LedgerKey("update"), stored, []));
+    }
+
     private static string LedgerKey(string kind) => Keys.ProtectLedgerLookup(PlacementFrame.Ledger(Federation, StableCaller, kind, Token));
 
     // The row a claim of this kind would have stored, sealed for its own L so only the kind can fail verification.

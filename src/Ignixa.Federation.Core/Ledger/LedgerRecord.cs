@@ -85,17 +85,9 @@ public sealed class LedgerRecord
             throw new ArgumentException("The stored operation identities differ from the replay facts.", nameof(identityKeys));
         }
 
-        var binding = new AdmissionBinding(ledgerKey, admissionId, facts.Fingerprint, target, InteractionOf(facts), [.. facts.Identities]);
+        // The same mapping LedgerIntent.Create required of the claim; a stored kind outside it is inconsistent data.
+        var binding = new AdmissionBinding(
+            ledgerKey, admissionId, facts.Fingerprint, target, LedgerIntent.InteractionOf(facts), [.. facts.Identities]);
         return new LedgerRecord(DispatchState.Restore(binding, transition, sendDeadline: null, permitCommitment: null, authority: null), facts, stored, version);
     }
-
-    // The stored interaction kind, matched ordinally, is the binding's top-level interaction. A claim admits only kinds
-    // that cannot create (V1 rejects upserts), so any other stored kind is inconsistent data, never a guess. #118, or the
-    // catalog slice, widens this vocabulary when it admits more kinds, never before.
-    private static DispatchInteraction InteractionOf(LedgerReplayFacts facts) => facts.InteractionKind switch
-    {
-        "update" => DispatchInteraction.Update,
-        "delete" => DispatchInteraction.Delete,
-        _ => throw new ArgumentException("The stored interaction kind is not one a claim admits.", nameof(facts)),
-    };
 }

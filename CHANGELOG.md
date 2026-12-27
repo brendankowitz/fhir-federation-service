@@ -277,8 +277,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   `IfMatchUpdateApplied` now requires a standalone update, so a transaction holding a single update entry no longer
   passes as one; the restored state rechecks the frozen interaction. `LedgerRecord.Restore` takes the interaction from
   the stored kind by an ordinal match on `update` or `delete`, the only kinds a claim admits, and the SQL ledger's read
-  reports any other stored kind as unavailable (`503`). Writes stay disabled. See
-  [Capability status](docs/vnext/write-placement.md#capability-status).
+  reports any other stored kind as unavailable (`503`). `LedgerIntent.Create` refuses a binding whose interaction is
+  not the claimed kind, through the same mapping, so no claim can read back as another interaction. Writes stay
+  disabled. See [Capability status](docs/vnext/write-placement.md#capability-status).
 
 ### Upgrade notes
 

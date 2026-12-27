@@ -32,7 +32,10 @@ public sealed class LedgerIntent
     /// </summary>
     public IReadOnlyList<string> IdentityKeys { get; }
 
-    /// <summary>Builds the intent, checking that the facts belong to the binding and rebuild its ledger key.</summary>
+    /// <summary>
+    /// Builds the intent, checking that the facts belong to the binding and rebuild its ledger key, and that the facts'
+    /// interaction kind is the binding's frozen interaction, so a record read back restores the binding it was claimed with.
+    /// </summary>
     /// <param name="federation">The configured federation identity, never taken from the facts.</param>
     /// <param name="binding">The sealed admission binding.</param>
     /// <param name="facts">The replay facts.</param>
@@ -40,7 +43,9 @@ public sealed class LedgerIntent
     /// <returns>The intent.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// The facts name another admission, fingerprint or identity set, or rebuild another ledger key than the binding's.
+    /// The facts name another admission, fingerprint or identity set, rebuild another ledger key than the binding's, or
+    /// carry an interaction kind that is not <c>update</c> or <c>delete</c> (ordinal); or the binding's interaction is not
+    /// the one the facts' kind names.
     /// </exception>
     public static LedgerIntent Create(string federation, AdmissionBinding binding, LedgerReplayFacts facts, IPlacementKeyProtector keys)
     {
@@ -51,6 +56,11 @@ public sealed class LedgerIntent
         if (facts.Fingerprint != binding.Fingerprint || !facts.Identities.SetEquals(binding.Identities))
         {
             throw new ArgumentException("The replay facts belong to another admission.", nameof(facts));
+        }
+
+        if (InteractionOf(facts) != binding.Interaction)
+        {
+            throw new ArgumentException("The binding's interaction is not the claimed interaction kind.", nameof(binding));
         }
 
         return new LedgerIntent(binding, facts, IdentityKeysOf(facts, keys));
@@ -107,6 +117,17 @@ public sealed class LedgerIntent
             throw new ArgumentException("The replay facts belong to another admission.", nameof(facts));
         }
     }
+
+    // The facts' interaction kind, matched ordinally, is the binding's top-level interaction: Create requires it of a claim
+    // and Restore rebuilds the binding from it, through this one mapping so the two never drift. A claim admits only kinds
+    // that cannot create (V1 rejects upserts); any other kind is refused, never guessed. #118, or the catalog slice, widens
+    // this vocabulary when it admits more kinds, never before.
+    internal static DispatchInteraction InteractionOf(LedgerReplayFacts facts) => facts.InteractionKind switch
+    {
+        "update" => DispatchInteraction.Update,
+        "delete" => DispatchInteraction.Delete,
+        _ => throw new ArgumentException("The interaction kind is not one a claim admits.", nameof(facts)),
+    };
 
     /// <summary>The operation identity keys of the facts' identities, in ordinal order.</summary>
     internal static string[] IdentityKeysOf(LedgerReplayFacts facts, IPlacementKeyProtector keys) =>

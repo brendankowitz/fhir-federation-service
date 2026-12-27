@@ -272,7 +272,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
     /// SET ROWCOUNT 1 on the claim's session silently truncates the two-row identity insert. The claim checks what it
     /// actually wrote and fails, dooming its unit; a fresh connection finds neither the intent nor any identity.
     /// </summary>
-    [Fact]
+    /// <remarks>
+    /// Skipped until #118: every claimable V1 intent is a standalone update or delete, which binds exactly one identity,
+    /// so no consistent claim has a multi-row identity insert for ROWCOUNT to truncate. The check stays in the claim.
+    /// </remarks>
+    [Fact(Skip = "Unreachable until #118 admits a multi-identity claim: every V1 claim binds one identity, so ROWCOUNT 1 truncates nothing.")]
     public async Task ARowcountOnTheClaimSession_FailsTheClaim_AndNothingCommits()
     {
         await using TestDatabase db = await MigratedAsync();
@@ -298,8 +302,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
     public static TheoryData<string> MissingClaimLocks => ["the ledger lock", "one identity lock", "the evidence head lock"];
 
     /// <summary>
-    /// An enlisted claim writes only under its own locks: without the ledger-frame lock, the lock of one of its exact
-    /// identities, or its ledger chain's evidence head lock, it asks to widen before any SQL, dooms the unit and writes nothing. Opened with BeginAsync, so
+    /// An enlisted claim writes only under its own locks: without the ledger-frame lock, the lock of its exact identity,
+    /// or its ledger chain's evidence head lock, it asks to widen before any SQL, dooms the unit and writes nothing. Opened with BeginAsync, so
     /// no runner retries it under the wider set.
     /// </summary>
     [Theory]
@@ -307,13 +311,14 @@ public sealed class LedgerTests(SqlServerContainer sql)
     public async Task AClaimWithoutOneOfItsLocks_AsksToWiden_AndWritesNothing(string missing)
     {
         await using TestDatabase db = await MigratedAsync();
-        var fixture = new LedgerFixture();
-        LedgerIntent twoIdentities = IntentWithNewAdmission(fixture, [fixture.Identities[0], AnotherIdentity]);
-        PlacementLockKey[] all = [.. ClaimLocks(twoIdentities).Keys];
+
+        // A standalone update, which binds exactly one identity, so its claim takes exactly one identity lock.
+        LedgerIntent intent = new LedgerFixture().Intent();
+        PlacementLockKey[] all = [.. ClaimLocks(intent).Keys];
         PlacementLockKey dropped = missing switch
         {
             "the ledger lock" => all.Single(key => key.Class == PlacementLockClass.Ledger),
-            "one identity lock" => all.First(key => key.Class == PlacementLockClass.Identity),
+            "one identity lock" => all.Single(key => key.Class == PlacementLockClass.Identity),
             _ => all.Single(key => key.Class == PlacementLockClass.EvidenceHead),
         };
         SqlPlacementUnits units = await UnitsAsync(db);
@@ -323,7 +328,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(PlacementLockSet.Create(all.Where(key => key != dropped)), Ct))
         {
             PlacementLockWideningRequiredException widen = await Should.ThrowAsync<PlacementLockWideningRequiredException>(
-                () => ledger.TryClaimAsync(twoIdentities, unit, allotment, Ct));
+                () => ledger.TryClaimAsync(intent, unit, allotment, Ct));
             widen.Required.Covers(dropped).ShouldBeTrue();
             await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
         }
@@ -443,8 +448,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
     }
 
     // A read truncated by the session's ROWCOUNT is refused, never returned as a smaller identity set: the stored identities
-    // must be exactly the ones the sealed facts recompute.
-    [Fact]
+    // must be exactly the ones the sealed facts recompute. Skipped until #118, as for the claim: a V1 record holds one
+    // identity row, which ROWCOUNT 1 does not truncate. SqlMutationLedgerTests covers the refusal without SQL.
+    [Fact(Skip = "Unreachable until #118 admits a multi-identity claim; SqlMutationLedgerTests.ARowWithFewerIdentityRowsThanItsFacts_IsUnavailable covers it.")]
     public async Task ARowcountOnTheReadSession_IsRefused_AsUnavailable()
     {
         await using TestDatabase db = await MigratedAsync();
@@ -478,38 +484,6 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
-    }
-
-    // (interaction kind, whether the binding carries a sentinel): a create with and without one, an update with one, and a
-    // transaction, which may create.
-    public static TheoryData<string, bool> UnclaimableIntents => new()
-    {
-        { "create", false },
-        { "create", true },
-        { "update", true },
-        { "transaction", false },
-    };
-
-    // No create can be claimed until #118: the Claimed evidence and replay facts cannot carry a create's sentinels,
-    // assigned IDs or reservations. A create, an interaction that may create, or a binding with a sentinel is refused before
-    // any SQL, whatever its sentinel map says, and nothing is written.
-    [Theory]
-    [MemberData(nameof(UnclaimableIntents))]
-    public async Task ACreateOrAnInteractionThatMayCreate_IsRefused_WithNothingWritten(string interactionKind, bool withSentinel)
-    {
-        await using TestDatabase db = await MigratedAsync();
-        var fixture = new LedgerFixture(interactionKind: interactionKind);
-        Dictionary<QualifiedIdentity, SentinelId>? sentinels = withSentinel ? new() { [fixture.Identities[0]] = SentinelId.New() } : null;
-        // A transaction binding admits any sentinel map, so only the claim's own kind and sentinel gate refuses it.
-        var binding = new AdmissionBinding(
-            fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, DispatchInteraction.Transaction, fixture.Identities, sentinels);
-        LedgerIntent intent = LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys);
-        SqlPlacementUnits units = await UnitsAsync(db);
-
-        await Should.ThrowAsync<ArgumentException>(() => ClaimSealedAsync(units, Ledger(db.ConnectionString), intent));
-
-        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
     }
 
@@ -736,11 +710,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
         Guid admission = Guid.NewGuid();
         QualifiedIdentity[] frozen = identities ?? fixture.Identities;
 
-        // The fixture's kind is "update", which binds one identity; more than one can only be a transaction's entries.
-        DispatchInteraction interaction = frozen.Length == 1 ? DispatchInteraction.Update : DispatchInteraction.Transaction;
+        // The fixture's kind is "update", a standalone update that binds one identity. A claim of more is a transaction's,
+        // which no V1 claim admits (#118); only the skipped ROWCOUNT tests ask for one.
         return LedgerIntent.Create(
             LedgerFixture.Federation,
-            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, interaction, frozen),
+            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, frozen),
             fixture.Facts(admissionId: admission, identities: frozen),
             LedgerFixture.Keys);
     }
