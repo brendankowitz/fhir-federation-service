@@ -33,10 +33,10 @@ internal sealed class SearchHost : IDisposable
     {
         Shards = setup.Shards;
         IdentityProvider = setup.IdentityProvider;
-        _ownedRing = setup.Protection is null ? new IsolatedKeyRing() : null;
+        _ownedRing = setup.Protection is null && !setup.UseConfiguredKeyRing ? new IsolatedKeyRing() : null;
         try
         {
-            IDataProtectionProvider protection = setup.Protection ?? _ownedRing!.CreateProvider();
+            IDataProtectionProvider? protection = setup.UseConfiguredKeyRing ? null : setup.Protection ?? _ownedRing!.CreateProvider();
             _root = new WebApplicationFactory<Program>();
 
             _factory = _root.WithWebHostBuilder(builder =>
@@ -55,7 +55,11 @@ internal sealed class SearchHost : IDisposable
 
                 builder.ConfigureTestServices(services =>
                 {
-                    services.AddSingleton(protection);
+                    if (protection is not null)
+                    {
+                        services.AddSingleton(protection);
+                    }
+
                     services.AddSingleton(TestSpecifications.R4);
                     if (setup.Time is { } time)
                     {
@@ -304,6 +308,12 @@ internal sealed class SearchHostSetup
 
     /// <summary>Gets or sets a shared Data Protection provider; when unset the host gets its own isolated key ring.</summary>
     public IDataProtectionProvider? Protection { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the host uses the key ring its own <c>Federation:KeyRing</c> settings choose,
+    /// with no provider registered by the test.
+    /// </summary>
+    public bool UseConfiguredKeyRing { get; set; }
 
     /// <summary>Gets or sets the clock registered for the host, or <see langword="null"/> for the host's default.</summary>
     public TimeProvider? Time { get; set; }

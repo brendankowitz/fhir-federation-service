@@ -82,4 +82,65 @@ public sealed class EvidenceReceiptTests
         Should.Throw<ArgumentException>(() => new EvidenceReceipt(Name, hash));
         Should.Throw<ArgumentException>(() => new EvidenceReceipt(Name, new string('a', 65)));
     }
+
+    private static readonly Guid Attempt = Guid.Parse("abcdefab-2222-3333-4444-555555555555");
+
+    private static readonly byte[] RecordKey = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+
+    // ForRecord builds the name with the one formatter, and the constructor parses it back to the same fields.
+    [Theory]
+    [InlineData(EvidenceStream.Placement, "placement")]
+    [InlineData(EvidenceStream.Ledger, "ledger")]
+    public void ForRecord_RoundTripsThroughTheBlobName(EvidenceStream stream, string streamName)
+    {
+        string keyHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(RecordKey));
+
+        EvidenceReceipt receipt = EvidenceReceipt.ForRecord(Attempt, stream, RecordKey, 42, Hash);
+
+        receipt.BlobName.ShouldBe($"attempts/{Attempt:D}/{streamName}/{keyHash}/0000000042.json");
+        receipt.AttemptId.ShouldBe(Attempt);
+        receipt.Chain.ShouldBe($"{streamName}/{keyHash}");
+        receipt.Sequence.ShouldBe(42);
+        receipt.ContentHash.ShouldBe(Hash);
+        var parsed = new EvidenceReceipt(receipt.BlobName, receipt.ContentHash);
+        parsed.ShouldBe(receipt);
+        (parsed.AttemptId, parsed.Chain, parsed.Sequence).ShouldBe((receipt.AttemptId, receipt.Chain, receipt.Sequence));
+    }
+
+    // The key is copied: changing the caller's buffer afterwards changes nothing.
+    [Fact]
+    public void ForRecord_CopiesTheRecordKey()
+    {
+        byte[] key = [.. RecordKey];
+        EvidenceReceipt receipt = EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Ledger, key, 1, Hash);
+        string name = receipt.BlobName;
+
+        key[0] ^= 0xff;
+
+        receipt.BlobName.ShouldBe(name);
+        EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Ledger, RecordKey, 1, Hash).ShouldBe(receipt);
+    }
+
+    public static TheoryData<string> InvalidRecordInputs =>
+        ["undefined stream", "sequence zero", "negative sequence", "empty attempt", "short hash", "uppercase hash", "31-byte key", "33-byte key", "empty key"];
+
+    [Theory]
+    [MemberData(nameof(InvalidRecordInputs))]
+    public void ForRecord_RefusesAnInvalidInput(string input)
+    {
+        (Guid attempt, EvidenceStream stream, byte[] key, long sequence, string hash) = input switch
+        {
+            "undefined stream" => (Attempt, (EvidenceStream)7, RecordKey, 1L, Hash),
+            "sequence zero" => (Attempt, EvidenceStream.Ledger, RecordKey, 0L, Hash),
+            "negative sequence" => (Attempt, EvidenceStream.Ledger, RecordKey, -1L, Hash),
+            "empty attempt" => (Guid.Empty, EvidenceStream.Ledger, RecordKey, 1L, Hash),
+            "short hash" => (Attempt, EvidenceStream.Ledger, RecordKey, 1L, new string('a', 63)),
+            "uppercase hash" => (Attempt, EvidenceStream.Ledger, RecordKey, 1L, new string('A', 64)),
+            "31-byte key" => (Attempt, EvidenceStream.Ledger, RecordKey[..31], 1L, Hash),
+            "33-byte key" => (Attempt, EvidenceStream.Ledger, [.. RecordKey, 0], 1L, Hash),
+            _ => (Attempt, EvidenceStream.Ledger, Array.Empty<byte>(), 1L, Hash),
+        };
+
+        Should.Throw<ArgumentException>(() => EvidenceReceipt.ForRecord(attempt, stream, key, sequence, hash)).ShouldBeAssignableTo<ArgumentException>();
+    }
 }

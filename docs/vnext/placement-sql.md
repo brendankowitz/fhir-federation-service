@@ -1,6 +1,6 @@
 # Placement SQL schema
 
-**Status:** P1a, plus A3.1 and A3.2. The migration runner and its checks are implemented. The `unit` set holds the activation row and the `ledger` set the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` holds only its schema. The unit of work that takes F on the activation row and K application locks is A3.2 (see [write placement](write-placement.md#a32-implementation-unit-of-work-locks-and-runner)). No host calls the runner or the ledger yet. `VerifyAsync` compares the schema shape with a clean-install manifest ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)).
+**Status:** P1a, A3.1, A3.2 and A3.3a. The migration runner and its checks are implemented. The `unit` set holds the activation row and, from A3.3a, the commit bookkeeping tables `Attempt`, `Receipt`, `ChainHead`, `PendingMembership` and `Seal`; the `ledger` set holds the mutation ledger's `Intent` and `OperationIdentity` tables (A3.1); `placement` holds only its schema. The unit of work that takes F on the activation row and K application locks is A3.2 (see [write placement](write-placement.md#a32-implementation-unit-of-work-locks-and-runner)). No host calls the runner or the ledger yet. `VerifyAsync` compares the schema shape with a clean-install manifest ([#97](https://github.com/brendankowitz/fhir-federation-service/issues/97)).
 
 The placement store keeps its state in one Azure SQL database. Its schema is forward-only: scripts embedded in the binary are applied in a fixed order, each exactly once, and every mismatch the checks can see between the database and the binary is refused rather than repaired. There are no down scripts, no repair command and no automatic fix. The checks cover the applied history, the exact-comparison rule, READ_COMMITTED_SNAPSHOT and, on verification, the shape of every registered schema against a clean-install manifest; see [What verification proves](#what-verification-proves).
 
@@ -107,7 +107,7 @@ GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [runtime];
 
 ### Permission sets
 
-The runtime identity's data grants are exactly what its code uses; each slice that adds a statement adds its grant here. A test (`LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml`) holds the runtime to this list: it can verify, claim and read, and every other DML or DDL on these schemas is refused with permission denied.
+The runtime identity's data grants are exactly what its code uses; each slice that adds a statement adds its grant here. A test (`LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml`) grants exactly this table and holds the runtime to it: it can verify, read every granted table, claim through a sealed unit and read the record back, and every other `INSERT`, `UPDATE`, `DELETE` or DDL on these schemas is refused with permission denied.
 
 | Object | Runtime grant | Used by |
 |---|---|---|
@@ -115,19 +115,32 @@ The runtime identity's data grants are exactly what its code uses; each slice th
 | `[unit].[Activation]` | `SELECT` | The unit of work's shared fence F and its activation check (A3.2). `UPDATE` for the gate and the published watermark arrives with A3.3. |
 | `[ledger].[Intent]` | `SELECT`, `INSERT` | The ledger's claim (insert `Claimed` if L has no row) and read by L. A3.3 onward adds `UPDATE` for transitions; nothing ever deletes. |
 | `[ledger].[OperationIdentity]` | `SELECT`, `INSERT` | The frozen barrier, written with the claim and read with the record. Never updated or deleted. |
+| `[unit].[Attempt]` | `SELECT`, `INSERT` | A3.3a: one row per committed attempt (its existence means SQL committed); never updated or deleted. |
+| `[unit].[Receipt]` | `SELECT`, `INSERT` | A3.3a: one row per evidence record of an attempt. |
+| `[unit].[ChainHead]` | `SELECT`, `INSERT`, `UPDATE ([Sequence], [ContentHash], [AttemptId])` | A3.3a: genesis is inserted; later records advance the head by compare-and-set on those three columns only. |
+| `[unit].[PendingMembership]` | `SELECT`, `INSERT` | A3.3a: one row per key of the attempt's frozen lock set; read to find a key's latest, possibly unsettled, attempt. |
+| `[unit].[Seal]` | `SELECT`, `INSERT` | A3.3a: the settled marker, with the manifest hash it seals under a composite foreign key to `[unit].[Attempt]`; a missing row on a key's latest attempt means unsettled. Only settlement checks the seal hash. |
 
 ```sql
 GRANT SELECT ON OBJECT::[unit].[Activation] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [runtime];
+GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [runtime];
+GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [runtime];
+GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [runtime];
+GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [runtime];
+GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [runtime];
+GRANT SELECT, INSERT ON OBJECT::[unit].[Seal] TO [runtime];
 ```
+
+**A3.3a runtime needs.** The commit bookkeeping tables are insert-only for the runtime; the only `UPDATE` is the chain head's compare-and-set, and nothing is ever deleted (settling inserts a `Seal` row rather than removing membership). `AttemptTablesTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml` holds the runtime to these grants, every other `UPDATE` and every `DELETE` refused.
 
 **A3.2 runtime needs.** The unit of work adds one grant, `SELECT` on `[unit].[Activation]`:
 - F is a `HOLDLOCK` read of `[unit].[Activation]`, the first runtime read of that row, so A3.2 adds that `SELECT` (A3.1 grants nothing on it);
 - K is `sp_getapplock` with `@LockOwner = 'Transaction'`, which every database user may execute through `public`;
 - nothing new is read or written on any table.
 
-`UnitOfWorkTests.TheRuntimeIdentity_OpensAndCommitsUnits_WithA32sGrants` runs units under exactly these grants, and fails without the new `SELECT`.
+`UnitOfWorkTests.TheRuntimeIdentity_OpensAndCommitsUnits_WithTheDocumentedGrants` runs units under exactly the documented grants: A3.1's alone are refused F, and since A3.3a A3.2's are refused too, because every unit reads its keys' latest attempt and seal after K.
 
 The ledger never stores replay facts unencrypted: `[ledger].[Intent].[Facts]` holds them sealed by an `IReplayFactProtector` (authenticated encryption bound to L, the pinned target in `[TargetShardAlias]`, `[TargetGeneration]` and `[TargetEpoch]`, and the key version, which `[FactsKeyVersion]` records). There is no production protector yet, so the ledger store refuses to start; replay key custody awaits a ruling.
 

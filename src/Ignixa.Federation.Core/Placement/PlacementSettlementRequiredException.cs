@@ -10,7 +10,7 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// The body raises this before any write, when a locked read shows pending membership: a predecessor whose seal is
 /// not yet verified. Settling inside the unit would widen or recurse under held locks, so the runner disposes the unit
-/// first, releasing every lock, then calls <see cref="Evidence.IEvidenceRecovery.SettleAsync"/> for
+/// first, releasing every lock and stage, then calls <see cref="Evidence.IEvidenceRecovery.SettleAsync"/> for
 /// <see cref="PredecessorAttemptId"/>. That call takes the predecessor's complete manifest K in its own transaction.
 /// The restart declares this unit's own lock set again, never the predecessor's keys. Settlement never returns,
 /// reissues or uses a send permit.

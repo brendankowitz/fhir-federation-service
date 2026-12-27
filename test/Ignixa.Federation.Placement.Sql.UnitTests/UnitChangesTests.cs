@@ -1,0 +1,124 @@
+using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Placement;
+using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Placement.Sql.Units;
+using Shouldly;
+
+namespace Ignixa.Federation.Placement.Sql.UnitTests;
+
+/// <summary>
+/// The unit's pure commit rules: drafts match the registered changes one to one and get their derived facts, and each
+/// record on a chain advances the head from exactly the previous position (genesis at 1).
+/// </summary>
+public sealed class UnitChangesTests
+{
+    private static readonly Guid Activation = Guid.Parse("2b6e9f10-3c4d-4e5f-8a9b-0c1d2e3f4a5b");
+    private static readonly Target Target = new(ShardAlias.Parse("k7q2"), 3, 7);
+    private static readonly string KeyA = new('a', 64);
+    private static readonly string KeyB = new('b', 64);
+    private static readonly DateTimeOffset Utc = DateTimeOffset.UnixEpoch;
+
+    private static readonly IReadOnlyDictionary<string, string> ClaimFacts = new Dictionary<string, string>
+    {
+        ["admissionId"] = "5d2c1b0a-9f8e-4d7c-8b6a-5f4e3d2c1b0a",
+        ["fingerprint"] = new string('f', 64),
+    };
+
+    [Fact]
+    public void Bind_FillsTheProvidersFacts_AndTheUnitBinding()
+    {
+        UnitChange change = Change(KeyA, 1, EvidenceTransitions.Claimed);
+
+        EvidenceDraft[] bound = UnitChanges.Bind([change], [Draft(KeyA, 1, EvidenceTransitions.Claimed)], Activation);
+
+        string binding = EvidenceManifest.ComputeUnitBinding([Draft(KeyA, 1, EvidenceTransitions.Claimed)]);
+        bound.ShouldHaveSingleItem().Facts.ShouldBe(
+            new Dictionary<string, string>(ClaimFacts) { [UnitChanges.UnitBindingFact] = binding }, ignoreOrder: true);
+    }
+
+    [Fact]
+    public void Bind_AcceptsSuppliedFactsThatAgree()
+    {
+        UnitChange change = Change(KeyA, 1, EvidenceTransitions.Claimed);
+        string binding = EvidenceManifest.ComputeUnitBinding([Draft(KeyA, 1, EvidenceTransitions.Claimed)]);
+        var supplied = new Dictionary<string, string>(ClaimFacts) { [UnitChanges.UnitBindingFact] = binding };
+
+        UnitChanges.Bind([change], [Draft(KeyA, 1, EvidenceTransitions.Claimed, supplied)], Activation)
+            .ShouldHaveSingleItem().Facts.Count.ShouldBe(supplied.Count);
+    }
+
+    public static TheoryData<string> Mismatches =>
+    [
+        "missing draft", "extra draft", "another stream", "another key", "another sequence", "another transition",
+        "another target", "another activation", "a conflicting fact", "an extra fact", "a wrong unit binding", "no change",
+    ];
+
+    [Theory]
+    [MemberData(nameof(Mismatches))]
+    public void Bind_RefusesAnyMismatch(string mismatch)
+    {
+        UnitChange change = Change(KeyA, 1, EvidenceTransitions.Claimed);
+        EvidenceDraft draft = Draft(KeyA, 1, EvidenceTransitions.Claimed);
+        (UnitChange[] changes, EvidenceDraft[] drafts, Guid activation) = mismatch switch
+        {
+            "missing draft" => (new[] { change }, Array.Empty<EvidenceDraft>(), Activation),
+            "extra draft" => ([change], [draft, Draft(KeyB, 1, EvidenceTransitions.Claimed)], Activation),
+            "another stream" => ([change], [Draft(KeyA, 1, EvidenceTransitions.Reserved, stream: EvidenceStream.Placement)], Activation),
+            "another key" => ([change], [Draft(KeyB, 1, EvidenceTransitions.Claimed)], Activation),
+            "another sequence" => ([change], [Draft(KeyA, 2, EvidenceTransitions.Claimed)], Activation),
+            "another transition" => ([change], [Draft(KeyA, 1, EvidenceTransitions.Dispatched)], Activation),
+            "another target" => ([change], [Draft(KeyA, 1, EvidenceTransitions.Claimed, target: new Target(ShardAlias.Parse("k7q2"), 3, 8))], Activation),
+            "another activation" => ([change], [draft], Guid.NewGuid()),
+            "a conflicting fact" => ([change], [Draft(KeyA, 1, EvidenceTransitions.Claimed, new Dictionary<string, string> { ["fingerprint"] = new string('e', 64) })], Activation),
+            "an extra fact" => ([change], [Draft(KeyA, 1, EvidenceTransitions.Claimed, new Dictionary<string, string> { ["note"] = "x" })], Activation),
+            "a wrong unit binding" => ([change], [Draft(KeyA, 1, EvidenceTransitions.Claimed, new Dictionary<string, string> { [UnitChanges.UnitBindingFact] = new string('0', 64) })], Activation),
+            _ => ([], [draft], Activation),
+        };
+
+        Should.Throw<ArgumentException>(() => UnitChanges.Bind(changes, drafts, activation));
+    }
+
+    [Fact]
+    public void PlanHeads_StartsANewChainAtGenesis_AndAdvancesAnExistingOneFromItsHead()
+    {
+        EvidenceDraft[] drafts = [Draft(KeyA, 1, EvidenceTransitions.Claimed), Draft(KeyB, 4, EvidenceTransitions.Claimed)];
+
+        UnitChanges.PlanHeads(drafts, new Dictionary<(EvidenceStream, string), long> { [(EvidenceStream.Ledger, KeyB)] = 3 })
+            .ShouldBe([HeadStep.Genesis, HeadStep.Advance(3)]);
+    }
+
+    // One compare-and-set per record: the second record on a chain advances from the first, written in the same unit.
+    [Fact]
+    public void PlanHeads_AdvancesTwiceForTwoRecordsOnOneChain()
+    {
+        EvidenceDraft[] drafts = [Draft(KeyA, 1, EvidenceTransitions.Claimed), Draft(KeyA, 2, EvidenceTransitions.Dispatched)];
+
+        UnitChanges.PlanHeads(drafts, new Dictionary<(EvidenceStream, string), long>()).ShouldBe([HeadStep.Genesis, HeadStep.Advance(1)]);
+    }
+
+    [Theory]
+    [InlineData(2, 0)]
+    [InlineData(5, 3)]
+    [InlineData(3, 3)]
+    public void PlanHeads_RefusesAPositionThatDoesNotFollowTheHead(long sequence, long head)
+    {
+        var heads = new Dictionary<(EvidenceStream, string), long>();
+        if (head > 0)
+        {
+            heads[(EvidenceStream.Ledger, KeyA)] = head;
+        }
+
+        Should.Throw<ArgumentException>(() => UnitChanges.PlanHeads([Draft(KeyA, sequence, EvidenceTransitions.Claimed)], heads));
+    }
+
+    private static UnitChange Change(string key, long sequence, string transition) =>
+        new(EvidenceStream.Ledger, key, sequence, transition, Target, ClaimFacts, HeadLock(key));
+
+    // A well-formed evidence head lock; the pure rules never read it.
+    private static PlacementLockKey HeadLock(string key) =>
+        PlacementLockKey.Parse(PlacementLockKey.FormatVersion, PlacementLockClass.EvidenceHead, key, "federation-key-1");
+
+    private static EvidenceDraft Draft(
+        string key, long sequence, string transition, IReadOnlyDictionary<string, string>? facts = null, EvidenceStream stream = EvidenceStream.Ledger, Target? target = null) =>
+        new(stream, key, transition, target ?? Target, Activation, sequence, Utc, facts ?? new Dictionary<string, string>());
+}

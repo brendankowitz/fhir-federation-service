@@ -11,8 +11,9 @@ public interface IEvidenceRecovery
     /// Release the entire discovering transaction before settlement. Source K from the verified durable
     /// <see cref="EvidenceManifest.AffectedKeys"/> returned by <see cref="IEvidenceWriter.GetManifestAsync"/>
     /// or the original committer's own frozen <see cref="IPlacementUnitOfWork.Locks"/>, never from a possibly
-    /// missing SQL row: the manifest and the pending-seal obligation persist the same complete keyed set, and
-    /// recovery reacquires exactly those locks. Require the matching
+    /// missing SQL row: the manifest and the pending-seal obligation persist the same complete keyed set, plus, for a
+    /// control change, the control keys its manifest records beside <see cref="EvidenceManifest.AffectedKeys"/>
+    /// (never locked), and recovery reacquires exactly the affected keys' locks. Require the matching
     /// manifest even with a frozen set; absent, unreadable, unavailable or inconsistent means only Uncertain.
     /// Fail closed before inferring absence. In a fresh transaction acquire shared F and the same transaction-owned
     /// exclusive K as the writer over every affected key, including absences, in canonical order. Never widen or
@@ -20,7 +21,8 @@ public interface IEvidenceRecovery
     /// Read attempt, pending membership and preconditions latest-committed after K; restart a stale snapshot even
     /// if taken under F. Only absence after the original transaction ended on the intact primary proves rollback;
     /// timeout, failover and restore never do. Uncertainty blocks conflicts. Leave rolled-back bytes noncanonical.
-    /// For committed SQL verify manifest, membership, predecessor receipts, range and map; finish the original
+    /// For committed SQL verify manifest, membership (exactly the affected keys plus any recorded control keys; any
+    /// other pending row means Uncertain), predecessor receipts, range and map; finish the original
     /// seal, persist its receipt and clear pending atomically. Concurrent settlers serialize on the full set:
     /// the second sees the cleared obligation or adopts the identical seal. Bound Blob I/O, abort SQL on timeout,
     /// never take C. No dispatch, even when settling a committed authorization.
