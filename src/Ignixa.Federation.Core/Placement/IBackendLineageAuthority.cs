@@ -23,6 +23,15 @@ namespace Ignixa.Federation.Core.Placement;
 /// generation, so they are additional defence only and never replace exclusion.
 /// </para>
 /// <para>
+/// The restore, replacement or re-pointing happens after exclusion and completes before the generation advance. It
+/// may start only against a recovery this register has durably recorded through
+/// <see cref="LineageRecoveryStep.Excluded"/> and not yet advanced. From the advance until the durable
+/// <see cref="LineageRecoveryStep.Reopened"/> none happens: a later one first records a new recovery from closure,
+/// which supersedes the open one, and the register then refuses the superseded recovery's
+/// <see cref="LineageRecoveryStep.WitnessVerified"/> and <see cref="LineageRecoveryStep.Reopened"/>. A crash between
+/// the restore and the advance leaves the shard closed.
+/// </para>
+/// <para>
 /// The register keeps the shard's current marker, and any retired markers it keeps, durably outside the backend data.
 /// Its marker registration and lookup members are not defined yet (issue #111); no shard can be activated for writes
 /// until they exist and are implemented.
@@ -39,7 +48,7 @@ public interface IBackendLineageAuthority
     /// </exception>
     Task<BackendLineage> CurrentAsync(ShardAlias shard, CancellationToken cancellationToken);
 
-    /// <summary>Returns the shard's recovery that has not reopened, or <see langword="null"/>.</summary>
+    /// <summary>Returns the shard's open recovery, neither reopened nor superseded, or <see langword="null"/>.</summary>
     /// <param name="shard">The shard.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The open recovery, to be resumed; or <see langword="null"/> when none is open.</returns>
@@ -47,8 +56,9 @@ public interface IBackendLineageAuthority
     Task<LineageRecovery?> FindRecoveryAsync(ShardAlias shard, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Durably records <paramref name="recovery"/>, which must be a <see cref="LineageRecoveryStep.Closed"/> recovery
-    /// from the current lineage when none is open, or the immediate successor of the persisted one. At
+    /// Durably records <paramref name="recovery"/>, which must be the immediate successor of the persisted open
+    /// recovery, or a <see cref="LineageRecoveryStep.Closed"/> recovery from the register's current lineage. A new
+    /// closed recovery while one is open supersedes the open one. At
     /// <see cref="LineageRecoveryStep.GenerationAdvanced"/> the register's generation becomes <c>recovery.To</c>.
     /// </summary>
     /// <param name="recovery">The recovery at its next step.</param>
@@ -60,7 +70,9 @@ public interface IBackendLineageAuthority
     /// <remarks>
     /// <para>
     /// The register verifies each step's sealed evidence before recording it, never only the step order and the hash
-    /// shape. It accepts witness evidence only from the authenticated observer.
+    /// shape, and requires that evidence to name this shard, this <see cref="LineageRecovery.RecoveryId"/> and this
+    /// step, so evidence sealed for another recovery or step is refused. It accepts witness evidence only from the
+    /// authenticated observer.
     /// </para>
     /// <para>
     /// It refuses <see cref="LineageRecoveryStep.WitnessVerified"/> unless both hold: the witness's
@@ -82,16 +94,21 @@ public interface IBackendLineageAuthority
     /// outcome is unknown.
     /// </para>
     /// <para>
+    /// Supersession is durable: the register records which recovery a new closed recovery superseded and refuses every
+    /// later step of the superseded one, including <see cref="LineageRecoveryStep.WitnessVerified"/> and
+    /// <see cref="LineageRecoveryStep.Reopened"/>.
+    /// </para>
+    /// <para>
     /// Likewise, only the durable record of the <see cref="LineageRecoveryStep.Reopened"/> step lets the shard reopen. A
     /// call whose outcome is unknown doesn't count: the shard stays closed until the register confirms the record
     /// (issue #109).
     /// </para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery, is a new recovery while
-    /// one is open or from a lineage other than the current one, its step's sealed evidence does not verify, it
-    /// advances from a generation that is no longer current, or its witness's marker or observed lineage does not match
-    /// exactly.
+    /// <paramref name="recovery"/> is not the immediate successor of the persisted recovery, belongs to a superseded
+    /// recovery, is a new recovery from a lineage other than the current one, its step's sealed evidence does not
+    /// verify, it advances from a generation that is no longer current, or its witness's marker or observed lineage
+    /// does not match exactly.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<LineageRecovery> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);

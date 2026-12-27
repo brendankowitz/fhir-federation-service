@@ -6,7 +6,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// One shard's recovery, in the only legal order: close the activation, exclude old execution, advance the generation,
 /// install and verify the witness, seal evidence, reopen. Each step carries the SHA-256 hex of its sealed evidence.
 /// A recovery that stops anywhere before <see cref="LineageRecoveryStep.Reopened"/> keeps the shard closed; it is
-/// resumed, never restarted, and no step adopts an observed generation.
+/// resumed, never restarted, and no step adopts an observed generation. The restore itself is not a step: it runs
+/// after <see cref="LineageRecoveryStep.Excluded"/> and completes before
+/// <see cref="LineageRecoveryStep.GenerationAdvanced"/>. A later restore needs a new recovery from closure, which
+/// supersedes this one (see <see cref="IBackendLineageAuthority"/>).
 /// </summary>
 /// <remarks>
 /// Immutable: each step returns the next recovery and leaves this one unchanged. The value only orders steps and
