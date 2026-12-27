@@ -14,7 +14,10 @@ public sealed class AdmissionBinding
     /// <param name="admissionId">The sealed admission ID.</param>
     /// <param name="fingerprint">The keyed request fingerprint.</param>
     /// <param name="target">The pinned target and epoch.</param>
-    /// <param name="identities">Every exact identity the admission mutates, all on the target shard.</param>
+    /// <param name="identities">
+    /// Every exact identity the admission mutates, each listed once and all on the target shard. A repeat is refused, not
+    /// collapsed: the identity count is what a single-identity proof such as <see cref="IfMatchUpdateApplied"/> relies on.
+    /// </param>
     /// <param name="sentinels">
     /// The sentinel frozen for each create entry, keyed by the entry's target in <paramref name="identities"/>;
     /// <see langword="null"/> or empty when the admission has no create entry. The binding does not know which
@@ -22,7 +25,7 @@ public sealed class AdmissionBinding
     /// entry's interaction, refuses a create without one.
     /// </param>
     /// <exception cref="ArgumentException">
-    /// The identities are empty, span another shard or include a reserved control id; or a sentinel is
+    /// The identities are empty, not distinct, span another shard or include a reserved control id; or a sentinel is
     /// <see langword="null"/>, keyed by an identity that is not bound, or shared by two targets.
     /// </exception>
     public AdmissionBinding(
@@ -34,6 +37,7 @@ public sealed class AdmissionBinding
         IReadOnlyDictionary<QualifiedIdentity, SentinelId>? sentinels = null)
     {
         ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(identities);
         LedgerKey = EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey));
         AdmissionId = EvidenceGuard.Nonempty(admissionId, nameof(admissionId));
         Fingerprint = EvidenceGuard.Sha256Hex(fingerprint, nameof(fingerprint));
@@ -42,6 +46,11 @@ public sealed class AdmissionBinding
         if (Identities.Count == 0 || Identities.Any(id => id is null || id.ShardAlias != target.ShardAlias))
         {
             throw new ArgumentException("Expected exact identities on one target shard.", nameof(identities));
+        }
+
+        if (Identities.Count != identities.Count)
+        {
+            throw new ArgumentException("Expected distinct identities.", nameof(identities));
         }
 
         // Every sentinel is in the reserved namespace, so this also keeps the sentinels disjoint from the identities.

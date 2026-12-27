@@ -68,6 +68,16 @@ public sealed class DispatchStateTests
     }
 
     [Fact]
+    public void Binding_RefusesARepeatedIdentity_RatherThanCollapsingIt()
+    {
+        // Value equality, not reference: a second parse of the same identity is the same identity.
+        Should.Throw<ArgumentException>(() => Bind([X, Patient("x")], []));
+        Should.Throw<ArgumentException>(() => Bind([X, Y, X], []));
+        Should.Throw<ArgumentException>(() => Bind([X, X], new() { [X] = SentinelId.New() }));
+        Bind([X, Y], []).Identities.Count.ShouldBe(2);
+    }
+
+    [Fact]
     public void Binding_RefusesASentinelThatIsAlsoABoundIdentity()
     {
         SentinelId sentinel = SentinelId.New();
