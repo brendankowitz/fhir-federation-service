@@ -63,15 +63,70 @@ public sealed class FederationMetricsExportTests
         }
     }
 
+    // Every shard's zero baselines reach the collector in an export at startup, before any traffic and long before the
+    // periodic reader's first export, so a burst of credential failures or breaker opens right after start is counted by
+    // increase() rather than becoming the series' first sample.
+    [Fact]
+    public async Task TheStartupExport_CarriesEveryShardsZeroBaselines_BeforeAnyTraffic()
+    {
+        await using Collector collector = await Collector.StartAsync();
+        await using var rig = new CatalogBackendRig();
+        using SearchHost host = rig.Start(setup =>
+        {
+            setup.Settings[FederationMetricsComposition.EndpointKey] = collector.Endpoint;
+            setup.Settings["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf";
+
+            // An hour: only the startup export can arrive within the wait below.
+            setup.Settings["OTEL_METRIC_EXPORT_INTERVAL"] = "3600000";
+        });
+        string[] aliases = [.. rig.Registry.Shards.Select(s => s.Alias.Value)];
+
+        Export export = await collector.WaitForAsync(e => aliases.All(alias => Zero(e, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.UnsentCallsName, alias, ("reason", "credential_unavailable"))));
+
+        foreach (string alias in aliases)
+        {
+            Zero(export, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.BreakerTransitionsName, alias, ("to", "open")).ShouldBeTrue(alias);
+            Zero(export, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.CallsName, alias, ("outcome", "auth_failure")).ShouldBeTrue(alias);
+        }
+    }
+
+    private static bool Zero(Export export, string metric, string shard, (string Key, string Value) tag) =>
+        export.Points.Any(p => p.Metric == metric && p.Tags.GetValueOrDefault("shard") == shard && p.Tags.GetValueOrDefault(tag.Key) == tag.Value && p.Value == 0);
+
+    // The decoder finds an exemplar wherever OTLP puts one, so a zero count is a real absence: one exemplar in a histogram
+    // data point and one in a sum's data point, each built by hand from the protobuf field numbers.
+    [Fact]
+    public void TheDecoder_FindsExemplarsInHistogramAndNumberDataPoints()
+    {
+        byte[] exemplar = Proto.Fixed64Field(3, 1);
+        byte[] histogramPoint = [.. Proto.Field(9, Proto.Field(1, "k"u8.ToArray())), .. Proto.Field(8, exemplar), .. Proto.Fixed64Field(11, 1)];
+        byte[] numberPoint = [.. Proto.Field(7, Proto.Field(1, "k"u8.ToArray())), .. Proto.Field(5, exemplar)];
+        byte[] histogram = Proto.Field(9, Proto.Field(1, histogramPoint));
+        byte[] sum = Proto.Field(7, Proto.Field(1, numberPoint));
+        byte[] metrics = [.. Proto.Field(2, [.. Proto.Field(1, "h"u8.ToArray()), .. histogram]), .. Proto.Field(2, [.. Proto.Field(1, "s"u8.ToArray()), .. sum])];
+        byte[] request = Proto.Field(1, Proto.Field(2, metrics));
+
+        Export export = Export.Decode(request);
+
+        export.Exemplars.ShouldBe(2);
+        export.Metrics["h"].ShouldBe(["k"]);
+        export.Metrics["s"].ShouldBe(["k"]);
+    }
+
     // One decoded ExportMetricsServiceRequest: resource attributes, the tag keys of every data point by metric, and the
     // exemplar count.
-    private sealed record Export(IReadOnlyDictionary<string, string> Resource, IReadOnlyDictionary<string, IReadOnlyList<string>> Metrics, int Exemplars)
+    private sealed record Export(
+        IReadOnlyDictionary<string, string> Resource,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> Metrics,
+        int Exemplars,
+        IReadOnlyList<Point> Points)
     {
         // Field numbers from opentelemetry-proto: collector/metrics/v1, resource/v1, common/v1 and metrics/v1.
         public static Export Decode(byte[] body)
         {
             var resource = new Dictionary<string, string>(StringComparer.Ordinal);
             var metrics = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var points = new List<Point>();
             int exemplars = 0;
             foreach ((int field, ReadOnlyMemory<byte> resourceMetrics) in Proto.Messages(body))
             {
@@ -95,20 +150,20 @@ public sealed class FederationMetricsExportTests
                         {
                             if (scopePart == 2)
                             {
-                                exemplars += Metric(metric, metrics);
+                                exemplars += Metric(metric, metrics, points);
                             }
                         }
                     }
                 }
             }
 
-            return new Export(resource, metrics.ToDictionary(m => m.Key, IReadOnlyList<string> (m) => m.Value, StringComparer.Ordinal), exemplars);
+            return new Export(resource, metrics.ToDictionary(m => m.Key, IReadOnlyList<string> (m) => m.Value, StringComparer.Ordinal), exemplars, points);
         }
 
         // Metric: 1 name; 5 gauge, 7 sum, 9 histogram, 10 exponential histogram, 11 summary, each holding data points in field 1.
-        // NumberDataPoint: 7 attributes, 5 exemplars. HistogramDataPoint: 9 attributes, 11 exemplars.
+        // NumberDataPoint: 7 attributes, 5 exemplars. HistogramDataPoint: 9 attributes, 8 exemplars (11 is min).
         // ExponentialHistogramDataPoint: 1 attributes, 11 exemplars. SummaryDataPoint: 7 attributes.
-        private static int Metric(ReadOnlyMemory<byte> metric, Dictionary<string, List<string>> metrics)
+        private static int Metric(ReadOnlyMemory<byte> metric, Dictionary<string, List<string>> metrics, List<Point> points)
         {
             string name = string.Empty;
             int exemplars = 0;
@@ -124,7 +179,7 @@ public sealed class FederationMetricsExportTests
                 (int attributes, int exemplar) = field switch
                 {
                     5 or 7 => (7, 5),
-                    9 => (9, 11),
+                    9 => (9, 8),
                     10 => (1, 11),
                     11 => (7, -1),
                     _ => (-1, -1),
@@ -141,7 +196,12 @@ public sealed class FederationMetricsExportTests
                         continue;
                     }
 
-                    keys.AddRange(Attributes(point, attributes).Select(a => a.Key));
+                    var tags = Attributes(point, attributes).ToDictionary(a => a.Key, a => a.Value, StringComparer.Ordinal);
+                    keys.AddRange(tags.Keys);
+
+                    // A sum's or gauge's integer value is NumberDataPoint field 6, as_int (sfixed64).
+                    long? number = field is 5 or 7 && Proto.Fixed(point).Where(f => f.Field == 6).Select(f => (long?)f.Value).FirstOrDefault() is { } raw ? raw : null;
+                    points.Add(new Point(name, tags, number));
                     exemplars += Proto.Messages(point).Count(p => p.Field == exemplar);
                 }
             }
@@ -184,6 +244,9 @@ public sealed class FederationMetricsExportTests
         }
     }
 
+    /// <summary>One data point: its metric, attributes and, for a sum or gauge, its integer value.</summary>
+    private sealed record Point(string Metric, IReadOnlyDictionary<string, string> Tags, long? Value);
+
     // The protobuf wire format, just enough to walk messages: varint, 64-bit, length-delimited and 32-bit fields.
     private static class Proto
     {
@@ -219,6 +282,61 @@ public sealed class FederationMetricsExportTests
             }
 
             return fields;
+        }
+
+        /// <summary>The 64-bit fields of a message, by field number, as their raw bits.</summary>
+        public static List<(int Field, long Value)> Fixed(ReadOnlyMemory<byte> message)
+        {
+            var fields = new List<(int, long)>();
+            ReadOnlySpan<byte> span = message.Span;
+            int at = 0;
+            while (at < span.Length)
+            {
+                ulong tag = Varint(span, ref at);
+                switch ((int)(tag & 7))
+                {
+                    case 0:
+                        Varint(span, ref at);
+                        break;
+                    case 1:
+                        fields.Add(((int)(tag >> 3), BitConverter.ToInt64(span.Slice(at, 8))));
+                        at += 8;
+                        break;
+                    case 2:
+                        int skip = (int)Varint(span, ref at);
+                        at += skip;
+                        break;
+                    case 5:
+                        at += 4;
+                        break;
+                    default:
+                        throw new InvalidDataException($"Unsupported wire type {tag & 7}.");
+                }
+            }
+
+            return fields;
+        }
+
+        /// <summary>A length-delimited field: tag, length, bytes.</summary>
+        public static byte[] Field(int number, byte[] value) => [.. Varint((ulong)((number << 3) | 2)), .. Varint((ulong)value.Length), .. value];
+
+        /// <summary>A 64-bit field: tag, eight bytes.</summary>
+        public static byte[] Fixed64Field(int number, ulong value) => [.. Varint((ulong)((number << 3) | 1)), .. Fixed64(value)];
+
+        /// <summary>Eight little-endian bytes.</summary>
+        public static byte[] Fixed64(ulong value) => BitConverter.GetBytes(value);
+
+        private static byte[] Varint(ulong value)
+        {
+            var bytes = new List<byte>();
+            do
+            {
+                byte next = (byte)(value & 0x7F);
+                value >>= 7;
+                bytes.Add(value == 0 ? next : (byte)(next | 0x80));
+            }
+            while (value != 0);
+            return [.. bytes];
         }
 
         private static ulong Varint(ReadOnlySpan<byte> span, ref int at)

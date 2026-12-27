@@ -181,7 +181,9 @@ internal static class FederationMetrics
     /// sent); <c>transmission_deadline</c> when the transmission deadline aborted the response; <c>client_closed</c> when
     /// the client left and neither deadline fired, whether or not the handler then returned normally (status 499 unless
     /// one was sent); <c>failed</c> for an unhandled exception (status 500 unless one was sent); otherwise
-    /// <c>completed</c>. A continuation redemption the request made is counted at the same moment, with the same cause.
+    /// <c>completed</c>. A continuation redemption the request made is counted at the same moment: <c>timeout</c> for a
+    /// request deadline, <c>cancelled</c> for a client that left, <c>failed</c> for a failed request, otherwise the outcome
+    /// of the page it produced.
     /// </remarks>
     /// <param name="app">The host.</param>
     public static void UseFederationRequestMetrics(this IApplicationBuilder app) => app.Use(async (http, next) =>
@@ -246,6 +248,9 @@ internal static class FederationMetrics
             {
                 "request_deadline" => "timeout",
                 "client_closed" => "cancelled",
+
+                // The page was produced but could not be delivered, such as a response body that failed to write.
+                "failed" => "failed",
                 _ => outcome,
             };
             Continuations.Add(1, new KeyValuePair<string, object?>("store", store), new KeyValuePair<string, object?>("outcome", final));

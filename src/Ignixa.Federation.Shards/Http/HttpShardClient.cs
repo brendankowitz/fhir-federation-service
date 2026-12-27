@@ -746,10 +746,14 @@ public sealed class HttpShardClient : IShardClient, IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (!FitsLimits(type, query, post, out Uri uri))
         {
-            throw Failure(
+            ShardCallException oversized = Failure(
                 tooLarge,
                 post ? "The POST search form exceeds the shard's configured size limit." : "The GET search target exceeds the shard's configured size limit.",
                 fault: ShardFault.None);
+
+            // Nothing is sent and no activity starts, but the refusal is counted as an unsent call.
+            ShardMetrics.RecordUnsent(_shard.Alias.Value, Stage, oversized);
+            throw oversized;
         }
 
         using Activity? activity = ShardActivity.StartBackendCall(_shard.Alias.Value, Stage);

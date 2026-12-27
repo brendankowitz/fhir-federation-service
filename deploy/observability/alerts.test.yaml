@@ -460,3 +460,22 @@ tests:
               shard: west
             exp_annotations:
               summary: "The federation credential for shard west is refused or unavailable."
+
+  # 13. The documented limit: a burst that happened before the startup export (or while the collector was unreachable) so
+  # that Prometheus first observes the series already at 3, and then no more failures, is not counted. Rules do not page
+  # on a series that appears at 3, which would page falsely after any gap in collection.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_unsent_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",reason="credential_unavailable"}'
+        values: '3 3 3 3 3 3 3 3 3 3'
+      - series: 'federation_shard_breaker_state{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west"}'
+        values: '1 2 2 2 2 2 2 2 2 2'
+      - series: 'federation_shard_breaker_transitions_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",to="open"}'
+        values: '3 3 3 3 3 3 3 3 3 3'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FederationShardAuthFailing
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: FederationShardBreakerOpen
+        exp_alerts: []

@@ -1,5 +1,6 @@
 using Ignixa.Federation.Api.Metadata;
 using Ignixa.Federation.Core.Diagnostics;
+using Ignixa.Federation.Shards.Diagnostics;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 using OpenTelemetry.Metrics;
@@ -85,6 +86,9 @@ internal static class FederationMetricsComposition
                 .AddMeter(ExportedMeters)
                 .SetExemplarFilter(ExemplarFilterType.AlwaysOff)
                 .AddOtlpExporter());
+
+        // Registered after the OpenTelemetry host service, so it starts once the meter provider listens.
+        builder.Services.AddHostedService<BaselineExport>();
     }
 
     /// <summary>
@@ -139,6 +143,62 @@ internal static class FederationMetricsComposition
         }
 
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    // Sends the shards' zero series (ShardMetrics.Baseline) in one export as soon as they exist, ahead of the periodic
+    // reader, so a failure burst before the first periodic export is still counted by increase(). The export runs in the
+    // background, never awaited by startup, readiness or a request, and is best effort: a collector that is down only
+    // loses this early zero, as it would any export. Requests that arrive while one runs are coalesced into one more.
+    private sealed class BaselineExport(MeterProvider provider) : IHostedService
+    {
+        private const int FlushTimeoutMilliseconds = 10_000;
+
+        private int _running;
+        private int _pending;
+
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            ShardMetrics.BaselinesAdded += Request;
+
+            // Shards baselined before the provider listened are recorded again now that it does.
+            ShardMetrics.RepeatBaselines();
+            Request(null, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken)
+        {
+            ShardMetrics.BaselinesAdded -= Request;
+            return Task.CompletedTask;
+        }
+
+        private void Request(object? sender, EventArgs e)
+        {
+            Volatile.Write(ref _pending, 1);
+            if (Interlocked.CompareExchange(ref _running, 1, 0) == 0)
+            {
+                _ = Task.Run(Export);
+            }
+        }
+
+        private void Export()
+        {
+            while (true)
+            {
+                while (Interlocked.Exchange(ref _pending, 0) == 1)
+                {
+                    provider.ForceFlush(FlushTimeoutMilliseconds);
+                }
+
+                Volatile.Write(ref _running, 0);
+
+                // A request that arrived after the last flush, but saw this export still running, is served here.
+                if (Volatile.Read(ref _pending) == 0 || Interlocked.CompareExchange(ref _running, 1, 0) != 0)
+                {
+                    return;
+                }
+            }
+        }
     }
 
     private sealed class ReadinessPublisher : IHealthCheckPublisher

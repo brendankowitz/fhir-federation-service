@@ -56,6 +56,8 @@ public static class ShardMetrics
 
     private static readonly string[] Stages = ["metadata", "search", "read"];
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Baselined = new(StringComparer.Ordinal);
+
     static ShardMetrics() => FederationTelemetry.Meter.CreateObservableGauge(
         BreakerStateName, ObserveBreakers, "{state}", "Circuit-breaker state by shard alias: 0 closed, 1 open, 2 half-open.");
 
@@ -83,11 +85,37 @@ public static class ShardMetrics
         UnsentCalls.Add(1, new("shard", shard), new("stage", stage), new("reason", Outcome(failure)));
 
     /// <summary>
+    /// Raised after a shard's zero series are created, so an exporter can send them before any traffic does: a counter
+    /// Prometheus first observes at 3 has no earlier sample for <c>increase()</c> to count from. Handlers must be cheap;
+    /// they run on the thread that built the shard client.
+    /// </summary>
+    public static event EventHandler? BaselinesAdded;
+
+    /// <summary>
+    /// Records the zero series again for every shard baselined so far, for a meter listener that started after they were
+    /// first recorded. Adding zero changes no count.
+    /// </summary>
+    public static void RepeatBaselines()
+    {
+        foreach (string shard in Baselined.Keys)
+        {
+            Record(shard);
+        }
+    }
+
+    /// <summary>
     /// Creates, at zero, the series the shipped alerts count with <c>increase()</c> for one shard, so a first burst is
-    /// counted: a series that first appears at 3 has no earlier sample to increase from.
+    /// counted once the zero has been exported: a series that first appears at 3 has no earlier sample to increase from.
     /// </summary>
     /// <param name="shard">The configured alias.</param>
     internal static void Baseline(string shard)
+    {
+        Baselined.TryAdd(shard, 0);
+        Record(shard);
+        BaselinesAdded?.Invoke(null, EventArgs.Empty);
+    }
+
+    private static void Record(string shard)
     {
         BreakerTransitions.Add(0, new("shard", shard), new("to", "open"));
         foreach (string stage in Stages)

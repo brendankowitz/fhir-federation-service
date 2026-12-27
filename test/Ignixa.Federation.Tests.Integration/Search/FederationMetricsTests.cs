@@ -303,7 +303,7 @@ public sealed class FederationMetricsTests
     [InlineData("ok", 200, "completed", "redeemed")]
     [InlineData("left", 499, "client_closed", "cancelled")]
     [InlineData("left-after-start", 200, "client_closed", "cancelled")]
-    [InlineData("threw", 500, "failed", "redeemed")]
+    [InlineData("threw", 500, "failed", "failed")]
     [InlineData("left-then-threw", 499, "client_closed", "cancelled")]
     [InlineData("request-deadline", 504, "request_deadline", "timeout")]
     [InlineData("request-deadline-and-left", 504, "request_deadline", "timeout")]

@@ -646,6 +646,22 @@ public sealed class HttpShardClientBreakerTests
         metrics.Count(ShardMetrics.UnsentCallsName).ShouldBe(0);
     }
 
+    // A search too large for the shard's limits is refused before any send or activity, and counted as unsent.
+    [Fact]
+    public async Task AnOversizedSearch_IsCountedAsUnsentRejected()
+    {
+        using var metrics = new FlowMetrics();
+        await using var shard = ShardHarness.Start();
+        ShardSearchRequest oversized = shard.Request(ShardSearchMethod.Get, 10, "name", new string('x', 1024 * 1024));
+
+        ShardCallException refused = await Should.ThrowAsync<ShardCallException>(() => metrics.Observe(() => shard.Client.SearchAsync(oversized, Ct)));
+
+        refused.Failure.ShouldBe(ShardCallFailure.RequestTooLarge);
+        shard.Server.Requests.ShouldBeEmpty();
+        metrics.Count(ShardMetrics.UnsentCallsName, ("reason", "rejected")).ShouldBe(1);
+        metrics.Count(ShardMetrics.CallsName).ShouldBe(0);
+    }
+
     // The series the alerts count with increase() exist at zero as soon as a shard's breaker does, so a first burst of
     // opens or credential failures is counted rather than becoming the series' first sample.
     [Fact]
