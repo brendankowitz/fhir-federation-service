@@ -61,8 +61,8 @@ public sealed class DispatchStateTests
     {
         Bind(interaction, [X], []).Interaction.ShouldBe(interaction);
 
-        Should.Throw<ArgumentException>(() => Bind(interaction, [X, Y], []));
-        Should.Throw<ArgumentException>(() => Bind(interaction, [X], new() { [X] = SentinelId.New() }));
+        Should.Throw<ArgumentException>(() => Bind(interaction, [X, Y], [])).ParamName.ShouldBe("identities");
+        Should.Throw<ArgumentException>(() => Bind(interaction, [X], new() { [X] = SentinelId.New() })).ParamName.ShouldBe("sentinels");
     }
 
     [Fact]
@@ -72,10 +72,10 @@ public sealed class DispatchStateTests
 
         Bind(DispatchInteraction.Create, [X], new() { [X] = sentinel }).Sentinels[X].ShouldBe(sentinel);
 
-        Should.Throw<ArgumentException>(() => Bind(DispatchInteraction.Create, [X], []));
-        Should.Throw<ArgumentException>(() => Bind(DispatchInteraction.Create, [X, Y], new() { [X] = sentinel }));
+        Should.Throw<ArgumentException>(() => Bind(DispatchInteraction.Create, [X], [])).ParamName.ShouldBe("sentinels");
+        Should.Throw<ArgumentException>(() => Bind(DispatchInteraction.Create, [X, Y], new() { [X] = sentinel })).ParamName.ShouldBe("identities");
         Should.Throw<ArgumentException>(
-            () => Bind(DispatchInteraction.Create, [X, Y], new() { [X] = sentinel, [Y] = SentinelId.New() }));
+            () => Bind(DispatchInteraction.Create, [X, Y], new() { [X] = sentinel, [Y] = SentinelId.New() })).ParamName.ShouldBe("identities");
     }
 
     [Fact]

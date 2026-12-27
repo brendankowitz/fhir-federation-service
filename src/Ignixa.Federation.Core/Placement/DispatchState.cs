@@ -95,9 +95,10 @@ public sealed class AdmissionBinding
         };
         if (!shaped)
         {
+            // Name what failed: with exactly one identity bound, only the sentinel count can be wrong.
             throw new ArgumentException(
                 "Expected one identity and no sentinel for an update or delete, or one identity and its sentinel for a create.",
-                nameof(identities));
+                Identities.Count == 1 ? nameof(sentinels) : nameof(identities));
         }
     }
 

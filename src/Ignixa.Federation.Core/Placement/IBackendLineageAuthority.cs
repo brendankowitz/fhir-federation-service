@@ -106,15 +106,18 @@ public interface IBackendLineageAuthority
     /// <para>
     /// Before recording <see cref="LineageRecoveryStep.Closed"/> it requires authenticated evidence of a committed
     /// closure of this activation and database under exclusive F, bound to the recovery id, the shard, the shard's
-    /// current lineage and the predecessor; durable, not replayable, and interlocked against reopening. An intended
-    /// closure, a lock or an unconfirmed COMMIT is not enough. Before <see cref="LineageRecoveryStep.Excluded"/> it
-    /// requires that the closure still holds; that SQL fencing, evidence-writer revocation, egress exclusion on every
-    /// instance and backend drain (queued and deferred effects included) are authenticated; and that superseded
-    /// restores have completed or been stopped. Before <see cref="LineageRecoveryStep.GenerationAdvanced"/> it requires
-    /// the same unsuperseded recovery at <see cref="LineageRecoveryStep.Excluded"/>, a verified completed restore and no
-    /// restore authority that could land later. SQL opens only after the confirmed
-    /// <see cref="LineageRecoveryStep.Reopened"/>, the witness, sealed evidence, the census and reconciliation
-    /// approval (issue #139).
+    /// current lineage and the predecessor: the recovery this one supersedes, which is the shard's open recovery when one
+    /// is open and an explicit none when none is (the shard's first recovery, or any after the last one reopened). The
+    /// evidence is durable, not replayable, and interlocked against reopening. An intended closure, a lock or an
+    /// unconfirmed COMMIT is not enough. Before <see cref="LineageRecoveryStep.Excluded"/> it requires that the closure
+    /// still holds; that SQL fencing, evidence-writer revocation, egress exclusion on every instance and backend drain
+    /// (queued and deferred effects included) are authenticated; and that superseded restores have completed or been
+    /// stopped. Before <see cref="LineageRecoveryStep.GenerationAdvanced"/> it requires the same unsuperseded recovery at
+    /// <see cref="LineageRecoveryStep.Excluded"/>, its restore, replacement or re-pointing verified completed, and no
+    /// authority for any restore, replacement or re-pointing that could land later. Whether a recovery that makes none
+    /// may advance is open for the owner; until it is decided the register refuses that advance. SQL opens only after
+    /// the confirmed <see cref="LineageRecoveryStep.Reopened"/>, the witness, sealed evidence, the census and
+    /// reconciliation approval (issue #139).
     /// </para>
     /// <para>
     /// It refuses <see cref="LineageRecoveryStep.WitnessVerified"/> unless both hold: the witness's
@@ -153,7 +156,10 @@ public interface IBackendLineageAuthority
     /// recovery, is a new recovery from a lineage other than the shard's current one, reuses a recorded id without
     /// being identical to the recorded recovery, names as superseded a recovery that is not the shard's open one (or
     /// names none while one is open), its step's sealed evidence does not verify, it advances from a generation that is
-    /// no longer current, or its witness's marker or observed lineage does not match exactly.
+    /// no longer current, or its witness's marker or observed lineage does not match exactly. Also refused: a
+    /// <see cref="LineageRecoveryStep.Closed"/> step without authenticated evidence of a committed closure under
+    /// exclusive F, and a <see cref="LineageRecoveryStep.GenerationAdvanced"/> step without a verified completed restore,
+    /// replacement or re-pointing, or with authority for any of them still outstanding.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<LineageRecovery> RecordAsync(LineageRecovery recovery, CancellationToken cancellationToken);

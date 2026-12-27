@@ -17,9 +17,10 @@ public enum LineageRecoveryStep
 {
     /// <summary>
     /// The closure step; its evidence must be authenticated evidence of a committed closure of this activation and
-    /// database under exclusive F, bound to the recovery id, the shard, its current lineage and the predecessor. An
-    /// intended closure, a lock or an unconfirmed COMMIT is not enough. From that committed closure until authorized
-    /// reactivation no ordinary transaction commits a new backend-dependent decision.
+    /// database under exclusive F, bound to the recovery id, the shard, its current lineage and the predecessor: the
+    /// recovery this one supersedes, which is the shard's open recovery when one is open and an explicit none when none
+    /// is. An intended closure, a lock or an unconfirmed COMMIT is not enough. From that committed closure until
+    /// authorized reactivation no ordinary transaction commits a new backend-dependent decision.
     /// </summary>
     Closed = 1,
 
@@ -34,8 +35,9 @@ public enum LineageRecoveryStep
     /// <summary>
     /// The generation advance by one; its evidence is the advance request's sealed evidence. Only the register's
     /// durable record of this step is the advance, a compare-and-set on the previous generation, and the register
-    /// records it only for the same unsuperseded recovery at <see cref="Excluded"/>, with a verified completed restore
-    /// and no restore authority that could land later.
+    /// records it only for the same unsuperseded recovery at <see cref="Excluded"/>, with its restore, replacement or
+    /// re-pointing verified completed and no authority for any restore, replacement or re-pointing that could land
+    /// later. Whether a recovery that makes none may advance is open for the owner; until then the register refuses it.
     /// </summary>
     GenerationAdvanced = 3,
 

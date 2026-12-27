@@ -264,8 +264,10 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   completion and monotonic, physical and late-Applied resolution alike; `FindRecoveryAsync` is for recovery only,
   never for ordinary authorization. The register also requires, before `Excluded`, that the closure still holds and
   that SQL fencing, evidence-writer revocation, egress exclusion and backend drain are authenticated, and before
-  `GenerationAdvanced` a verified completed restore with no restore authority outstanding; SQL opens only after the
-  confirmed `Reopened`. Backend-dependent completion and resolution are now admissible by contract but stay
+  `GenerationAdvanced` a verified completed restore, replacement or re-pointing with no authority for any of them
+  outstanding (whether a recovery with none may advance is an open owner question; until then it may not); SQL opens
+  only after the confirmed `Reopened`. A `Closed` step names the recovery it supersedes, or none when no recovery is
+  open. Backend-dependent completion and resolution are now admissible by contract but stay
   unreachable until a provider meets the new **Lineage exclusion** obligations, and writes stay disabled. See
   [Lineage exclusion](docs/vnext/write-placement.md#lineage-exclusion).
 
