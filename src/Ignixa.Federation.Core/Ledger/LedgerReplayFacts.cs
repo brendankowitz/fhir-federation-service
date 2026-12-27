@@ -244,7 +244,7 @@ public sealed class LedgerReplayFacts
     /// <exception cref="InvalidDataException">The bytes are not exactly one valid v1 encoding.</exception>
     internal static LedgerReplayFacts Decode(ReadOnlySpan<byte> bytes)
     {
-        var reader = new FieldReader(bytes);
+        var reader = new PlacementFraming.FieldReader(bytes, "Malformed ledger replay facts.");
         if (!reader.Next().SequenceEqual(Magic) || !reader.Next().SequenceEqual([FormatVersion]))
         {
             throw new InvalidDataException("Not ledger replay facts in format v1.");
@@ -341,38 +341,6 @@ public sealed class LedgerReplayFacts
         catch (EncoderFallbackException e)
         {
             throw new ArgumentException("Must be valid UTF-8 text.", name, e);
-        }
-    }
-
-    /// <summary>Reads length-prefixed fields; any read past the end is malformed.</summary>
-    private ref struct FieldReader(ReadOnlySpan<byte> bytes)
-    {
-        private ReadOnlySpan<byte> _rest = bytes;
-
-        public ReadOnlySpan<byte> Next()
-        {
-            if (_rest.Length < sizeof(uint))
-            {
-                throw new InvalidDataException("Malformed ledger replay facts.");
-            }
-
-            uint length = BinaryPrimitives.ReadUInt32BigEndian(_rest);
-            if (length > (uint)(_rest.Length - sizeof(uint)))
-            {
-                throw new InvalidDataException("Malformed ledger replay facts.");
-            }
-
-            ReadOnlySpan<byte> field = _rest.Slice(sizeof(uint), (int)length);
-            _rest = _rest[(sizeof(uint) + (int)length)..];
-            return field;
-        }
-
-        public readonly void End()
-        {
-            if (!_rest.IsEmpty)
-            {
-                throw new InvalidDataException("Malformed ledger replay facts.");
-            }
         }
     }
 }
