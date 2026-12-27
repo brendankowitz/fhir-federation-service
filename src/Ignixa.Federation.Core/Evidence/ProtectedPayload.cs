@@ -161,13 +161,14 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// attempt writes those frozen bytes, so that hash equals the frozen <see cref="EvidenceTransitions.Claimed"/>
     /// draft's <c>claimFactsHash</c>, which the placement unit checks before the first append. It is never recomputed
     /// from the stored blob, which would make the check vacuous, and never read from a stored <c>Claimed</c> record.
-    /// With the write rule, the durable ciphertext, created or adopted, always matches it.
+    /// With the write rule, the durable <c>ClaimFacts</c> ciphertext, created or adopted, always hashes to the frozen
+    /// <c>Claimed</c> draft's <c>claimFactsHash</c>.
     /// </para>
     /// <para>
     /// A stored blob therefore adopts only if its ciphertext is byte-identical to the frozen payload's: a resealed
     /// candidate never adopts a frozen blob, and a stored blob from a resealed draft never adopts. A resealed candidate
     /// that is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which is why resealing
-    /// within an attempt is forbidden; replay refuses that mismatch. The plaintext comparison is defence in depth: a
+    /// within an attempt is forbidden; replay refuses that mismatch. The plaintext comparison is defence in depth. A
     /// payload that does not open is unavailable, never adoptable.
     /// </para>
     /// <para>

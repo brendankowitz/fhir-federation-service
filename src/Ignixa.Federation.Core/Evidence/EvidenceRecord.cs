@@ -51,6 +51,9 @@ public sealed record EvidenceRecord
     /// <summary>Gets the immutable replay facts.</summary>
     public IReadOnlyDictionary<string, string> Facts => Draft.Facts;
 
+    /// <summary>Gets the protected body; present only on the ledger ClaimFacts record.</summary>
+    public ProtectedPayload? Payload => Draft.Payload;
+
     /// <summary>Omits the key and facts.</summary>
     public override string ToString() => $"EvidenceRecord {{ Stream = {Stream}, Transition = {Transition}, Sequence = {Sequence} }}";
 }
