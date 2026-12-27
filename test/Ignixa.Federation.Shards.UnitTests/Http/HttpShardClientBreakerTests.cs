@@ -673,7 +673,7 @@ public sealed class HttpShardClientBreakerTests
         await using (shard)
         {
             metrics.Count(ShardMetrics.BreakerTransitionsName, ("shard", ShardHarness.ShardAlias), ("to", "open")).ShouldBe(1);
-            foreach (string outcome in new[] { "ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure" })
+            foreach (string outcome in new[] { "ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure", "rejected", "error" })
             {
                 metrics.Count(ShardMetrics.CallsName, ("shard", ShardHarness.ShardAlias), ("outcome", outcome)).ShouldBe(3, outcome);
             }

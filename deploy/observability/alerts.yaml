@@ -6,6 +6,8 @@
 # builds job from service.namespace and service.name, so give each deployment that shares a Prometheus its own
 # service.namespace (OTEL_RESOURCE_ATTRIBUTES=service.namespace=<deployment>) and every rule below is evaluated per job.
 # Thresholds marked STARTING are not measured on native backends: tune them on your own traffic.
+# Load a new version of these rules only after every replica runs the release that exports what they read, and a full
+# 10-minute window of its data has been collected (docs/site/observability.md, "Rolling out new rules").
 #
 # The counters behind increase() and the ratio alerts are exported at zero from start (failure outcomes included), so a
 # first burst is counted rather than lost as a series' first sample.

@@ -473,6 +473,47 @@ public sealed class FederationMetricsTests
         }
     }
 
+    // However requests and shutdown interleave, shutdown never returns while a flush runs, and nothing flushes after it:
+    // the provider is disposed next.
+    [Fact]
+    public async Task TheBaselineExport_NeverFlushesPastShutdown_UnderConcurrentRequests()
+    {
+        for (int round = 0; round < 100; round++)
+        {
+            int active = 0;
+            int afterStop = 0;
+            int stopped = 0;
+            var export = new FederationMetricsComposition.BaselineExport(_ =>
+            {
+                if (Volatile.Read(ref stopped) == 1)
+                {
+                    Interlocked.Increment(ref afterStop);
+                }
+
+                Interlocked.Increment(ref active);
+                Thread.SpinWait(5_000);
+                Interlocked.Decrement(ref active);
+                return true;
+            });
+            Task[] requesters = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(
+                () =>
+                {
+                    for (int i = 0; i < 50; i++)
+                    {
+                        export.Request();
+                    }
+                },
+                TestContext.Current.CancellationToken))];
+
+            await export.StopAsync(CancellationToken.None);
+            Volatile.Write(ref stopped, 1);
+            Volatile.Read(ref active).ShouldBe(0, $"round {round}: a flush was running when shutdown returned");
+            await Task.WhenAll(requesters);
+            await Task.Delay(5, TestContext.Current.CancellationToken);
+            Volatile.Read(ref afterStop).ShouldBe(0, $"round {round}: a flush started after shutdown");
+        }
+    }
+
     // Shutdown with a collector that never answers is bounded by the SDK's own shutdown wait, not the export timeout.
     [Fact]
     public void ShutdownWithAnUnreachableCollector_IsBounded()

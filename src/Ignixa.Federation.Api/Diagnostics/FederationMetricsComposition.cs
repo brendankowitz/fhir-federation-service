@@ -42,6 +42,12 @@ internal static class FederationMetricsComposition
     /// <summary>The <c>service.name</c> the exporter reports.</summary>
     public const string ServiceName = "ignixa-federation";
 
+    // The configured shards, whose count sizes the shard instruments' series limits.
+    private const string ShardsKey = "Federation:Shards";
+
+    // The SDK's series limit per instrument, kept as the floor.
+    private const int DefaultSeriesLimit = 2000;
+
     /// <summary>The longest operator-set <c>service.instance.id</c> or <c>service.namespace</c>.</summary>
     public const int MaxInstanceIdLength = 64;
 
@@ -91,13 +97,38 @@ internal static class FederationMetricsComposition
                     serviceVersion: MetadataEndpoints.SoftwareVersion,
                     autoGenerateServiceInstanceId: false,
                     serviceInstanceId: instanceId))
-            .WithMetrics(metrics => metrics
-                .AddMeter(ExportedMeters)
-                .SetExemplarFilter(ExemplarFilterType.AlwaysOff)
-                .AddOtlpExporter());
+            .WithMetrics(metrics =>
+            {
+                metrics
+                    .AddMeter(ExportedMeters)
+                    .SetExemplarFilter(ExemplarFilterType.AlwaysOff)
+                    .AddOtlpExporter();
+                AddShardViews(metrics, builder.Configuration.GetSection(ShardsKey).GetChildren().Count());
+            });
 
         // Registered after the OpenTelemetry host service, so it starts once the meter provider listens.
         builder.Services.AddHostedService(sp => new BaselineExport(timeout => sp.GetRequiredService<MeterProvider>().ForceFlush(timeout)));
+    }
+
+    /// <summary>
+    /// Sizes the series limit of every instrument tagged with <c>shard</c> for twice the configured shards, so a registry
+    /// that replaces every shard still fits: a cumulative exporter keeps a removed shard's series. Past the SDK's limit of
+    /// 2,000 series per instrument, new series lose their tags and fold into one overflow series, where a per-shard alert
+    /// can't see them.
+    /// </summary>
+    /// <param name="metrics">The meter provider builder.</param>
+    /// <param name="shards">The number of configured shards.</param>
+    internal static void AddShardViews(MeterProviderBuilder metrics, int shards)
+    {
+        // federation.search.shard_failures has 3 reasons per shard: timeout, contract_violation and failed.
+        var seriesPerShard = new Dictionary<string, int>(ShardMetrics.SeriesPerShard, StringComparer.Ordinal)
+        {
+            [FederationMetrics.ShardFailuresName] = 3,
+        };
+        foreach ((string instrument, int series) in seriesPerShard)
+        {
+            metrics.AddView(instrument, new MetricStreamConfiguration { CardinalityLimit = Math.Max(DefaultSeriesLimit, 2 * shards * series) });
+        }
     }
 
     /// <summary>
@@ -170,7 +201,11 @@ internal static class FederationMetricsComposition
     {
         private const int FlushTimeoutMilliseconds = 10_000;
 
-        private int _running;
+        // One lock admits a worker, publishes its task and takes the shutdown snapshot, so shutdown always sees the
+        // running worker and nothing starts after it; flushing and awaiting happen outside it.
+        private readonly Lock _gate = new();
+        private bool _running;
+        private bool _stopped;
         private int _pending;
         private Task _export = Task.CompletedTask;
 
@@ -191,10 +226,17 @@ internal static class FederationMetricsComposition
             ShardMetrics.BaselinesAdded -= OnBaselinesAdded;
 
             // An export in progress finishes before the provider is disposed under it, but never past the host's shutdown
-            // token, so a collector that hangs can't hold shutdown.
+            // token, so a collector that hangs can't hold shutdown. No export starts after this.
+            Task export;
+            lock (_gate)
+            {
+                _stopped = true;
+                export = _export;
+            }
+
             try
             {
-                await Volatile.Read(ref _export).WaitAsync(cancellationToken).ConfigureAwait(false);
+                await export.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -206,10 +248,16 @@ internal static class FederationMetricsComposition
         /// <summary>Asks for one more export, coalesced with any that is running.</summary>
         internal void Request()
         {
-            Volatile.Write(ref _pending, 1);
-            if (Interlocked.CompareExchange(ref _running, 1, 0) == 0)
+            lock (_gate)
             {
-                Volatile.Write(ref _export, Task.Run(Export));
+                _pending = 1;
+                if (_stopped || _running)
+                {
+                    return;
+                }
+
+                _running = true;
+                _export = Task.Run(Export);
             }
         }
 
@@ -221,28 +269,26 @@ internal static class FederationMetricsComposition
         {
             while (true)
             {
+                lock (_gate)
+                {
+                    // A request that arrived during the last flush saw this worker running and is served here; after
+                    // shutdown nothing more is flushed.
+                    if (_pending == 0 || _stopped)
+                    {
+                        _running = false;
+                        return;
+                    }
+
+                    _pending = 0;
+                }
+
                 try
                 {
-                    while (Interlocked.Exchange(ref _pending, 0) == 1)
-                    {
-                        flush(FlushTimeoutMilliseconds);
-                    }
+                    flush(FlushTimeoutMilliseconds);
                 }
                 catch (Exception)
                 {
                     // The periodic reader exports the same series at its next interval.
-                }
-                finally
-                {
-                    // A full fence, so the read of _pending below can't move ahead of this reset: a request at the hand-off
-                    // either sees this export running and is served by it, or starts the next one.
-                    Interlocked.Exchange(ref _running, 0);
-                }
-
-                // A request that arrived after the last flush, but saw this export still running, is served here.
-                if (Volatile.Read(ref _pending) == 0 || Interlocked.CompareExchange(ref _running, 1, 0) != 0)
-                {
-                    return;
                 }
             }
         }

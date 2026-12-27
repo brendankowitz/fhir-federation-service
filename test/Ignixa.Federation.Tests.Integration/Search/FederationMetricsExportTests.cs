@@ -1,4 +1,12 @@
 using System.Collections.Concurrent;
+using Ignixa.Federation.Core.Configuration;
+using Ignixa.Federation.Core.Diagnostics;
+using Ignixa.Federation.Core.Shards;
+using Ignixa.Federation.Shards.Diagnostics;
+using Ignixa.Federation.Shards.Http;
+using OpenTelemetry;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
 using System.Net;
 using System.Text;
 using Ignixa.Federation.Api.Diagnostics;
@@ -90,7 +98,7 @@ public sealed class FederationMetricsExportTests
             Zero(export, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.BreakerTransitionsName, alias, ("to", "open")).ShouldBeTrue(alias);
             foreach (string stage in new[] { "metadata", "search", "read" })
             {
-                foreach (string outcome in new[] { "ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure" })
+                foreach (string outcome in new[] { "ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure", "rejected", "error" })
                 {
                     Zero(export, Ignixa.Federation.Shards.Diagnostics.ShardMetrics.CallsName, ("shard", alias), ("stage", stage), ("outcome", outcome))
                         .ShouldBeTrue($"{alias}/{stage}/{outcome}");
@@ -114,6 +122,53 @@ public sealed class FederationMetricsExportTests
             }
         }
     }
+
+    // Past the SDK's default of 2,000 series per instrument, a shard's series lose their tags and fold into one overflow
+    // series, where the per-shard alerts can't see them. The limits are sized from the configured shards.
+    [Fact]
+    public async Task ManyShards_KeepEveryShardsLabelledZeros_PastTheSdksDefaultSeriesLimit()
+    {
+        const int Shards = 80;
+        await using Collector collector = await Collector.StartAsync();
+        MeterProviderBuilder builder = Sdk.CreateMeterProviderBuilder()
+            .AddMeter(FederationTelemetry.Name)
+            .AddOtlpExporter(otlp =>
+            {
+                otlp.Endpoint = new Uri(collector.Endpoint + "/v1/metrics");
+                otlp.Protocol = OtlpExportProtocol.HttpProtobuf;
+            });
+        FederationMetricsComposition.AddShardViews(builder, Shards);
+        using MeterProvider provider = builder.Build();
+        ShardRegistry registry = ManyShards(Shards);
+        List<ShardResilience> breakers = [.. registry.Shards.Select(shard => new ShardResilience(shard))];
+        provider.ForceFlush(10_000).ShouldBeTrue();
+
+        Export export = await collector.WaitForAsync(e => e.Metrics.ContainsKey(ShardMetrics.CallsName));
+        export.Points.ShouldNotContain(p => p.Tags.ContainsKey("otel.metric.overflow"), "no series folded into the overflow series");
+        foreach (string alias in registry.Shards.Select(shard => shard.Alias.Value))
+        {
+            foreach (string stage in new[] { "metadata", "search", "read" })
+            {
+                foreach (string outcome in new[] { "ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure", "rejected", "error" })
+                {
+                    Zero(export, ShardMetrics.CallsName, ("shard", alias), ("stage", stage), ("outcome", outcome)).ShouldBeTrue($"{alias}/{stage}/{outcome}");
+                }
+            }
+        }
+
+        GC.KeepAlive(breakers);
+    }
+
+    private static ShardRegistry ManyShards(int count) => ShardRegistry.Create(
+        [.. Enumerable.Range(0, count).Select(i => new ShardOptions
+        {
+            Id = $"s{i:D3}",
+            Alias = $"s{i:D3}",
+            BaseUrl = $"https://s{i:D3}.synthetic.example/fhir/",
+            Profile = SearchWorld.PostCapable.Name,
+            Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.example" },
+        })],
+        [SearchWorld.PostCapable]);
 
     private static bool Zero(Export export, string metric, string shard, (string Key, string Value) tag) =>
         Zero(export, metric, ("shard", shard), tag);

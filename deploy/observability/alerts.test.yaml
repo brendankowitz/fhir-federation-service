@@ -604,6 +604,40 @@ tests:
             exp_annotations:
               summary: "More than 2% of continuation pages are failing."
 
+  # 15b. A mixed first burst: attempts rejected while reading the answer count as traffic, so with their zero baseline
+  # the burst passes the 100-call guard and its server errors fire; had rejected first appeared at 40, the guard would see
+  # only 70 calls and stay quiet.
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="ok"}'
+        values: '0 60 60 60 60 60 60 60 60 60'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="rejected"}'
+        values: '0 40 40 40 40 40 40 40 40 40'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="server_error"}'
+        values: '0 10 10 10 10 10 10 10 10 10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationShardErrorRatio
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: ignixa-federation
+              shard: west
+            exp_annotations:
+              summary: "More than 5% of calls to shard west are failing."
+  - interval: 1m
+    input_series:
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="ok"}'
+        values: '0 60 60 60 60 60 60 60 60 60'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="rejected"}'
+        values: '40 40 40 40 40 40 40 40 40 40'
+      - series: 'federation_shard_calls_total{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1",shard="west",stage="search",outcome="server_error"}'
+        values: '0 10 10 10 10 10 10 10 10 10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FederationShardErrorRatio
+        exp_alerts: []
+
   # 16. The documented limit for the ratio alerts: series Prometheus first observes after the burst (exported before the
   # zeros reached it, or after a collection gap), with no more traffic, are not counted.
   - interval: 1m

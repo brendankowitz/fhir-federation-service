@@ -37,6 +37,19 @@ public static class ShardMetrics
     /// <summary>The breaker-transition counter, tagged <c>shard</c> and <c>to</c> (<c>open</c>, <c>half_open</c> or <c>closed</c>).</summary>
     public const string BreakerTransitionsName = "federation.shard.breaker.transitions";
 
+    /// <summary>
+    /// Gets, for each instrument tagged with <c>shard</c>, the most series one shard can have: every stage with every
+    /// outcome, reason, result or target state. An exporter sizes each instrument's series limit from it.
+    /// </summary>
+    public static IReadOnlyDictionary<string, int> SeriesPerShard => new Dictionary<string, int>(StringComparer.Ordinal)
+    {
+        [CallsName] = Stages.Length * OutcomeNames.Length,
+        [UnsentCallsName] = Stages.Length * OutcomeNames.Length,
+        [CallDurationName] = Stages.Length * 2,
+        [BreakerTransitionsName] = 3,
+        [BreakerStateName] = 1,
+    };
+
     private static readonly Counter<long> Calls = FederationTelemetry.Meter.CreateCounter<long>(
         CallsName, "{attempt}", "Call attempts sent to a shard over the network, by shard alias, stage and outcome.");
 
@@ -56,9 +69,14 @@ public static class ShardMetrics
 
     private static readonly string[] Stages = ["metadata", "search", "read"];
 
-    // Every outcome the shipped error-ratio and auth alerts count, failures and their denominator alike.
+    // Every outcome the shipped error-ratio and auth alerts count, failures and their denominator alike: all but
+    // cancelled, which neither side counts.
     private static readonly string[] AlertedOutcomes =
-        ["ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure"];
+        ["ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure", "rejected", "error"];
+
+    // Every name Outcome can return, which bounds the outcome and reason tags of the call counters.
+    private static readonly string[] OutcomeNames =
+        ["ok", "timeout", "auth_failure", "credential_unavailable", "throttled", "server_error", "client_error", "malformed", "transport", "not_found", "circuit_open", "rejected", "error", "cancelled"];
 
     static ShardMetrics() => FederationTelemetry.Meter.CreateObservableGauge(
         BreakerStateName, ObserveBreakers, "{state}", "Circuit-breaker state by shard alias: 0 closed, 1 open, 2 half-open.");
