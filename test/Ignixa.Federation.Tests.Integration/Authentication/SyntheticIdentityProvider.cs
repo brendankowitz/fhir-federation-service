@@ -33,10 +33,19 @@ internal sealed class SyntheticIdentityProvider : HttpMessageHandler
 
     private readonly ConcurrentQueue<Uri> _requests = new();
     private volatile bool _rotated;
+    private volatile bool _replacementPublished;
+    private volatile bool _signingWithReplacement;
 
     public Func<Uri, HttpResponseMessage, CancellationToken, Task>? BeforeResponse { get; set; }
 
+    /// <summary>Retires the trusted key: the JWKS lists only the replacement, which signs every new token.</summary>
     public void Rotate() => _rotated = true;
+
+    /// <summary>Publishes the replacement key in the JWKS next to the trusted one, as an issuer does ahead of a rollover.</summary>
+    public void PublishReplacement() => _replacementPublished = true;
+
+    /// <summary>Signs new tokens with the replacement key; the JWKS is unchanged.</summary>
+    public void SignWithReplacement() => _signingWithReplacement = true;
 
     /// <summary>Gets or sets the issuer that the discovery document advertises; the tests use it to separate it from the pinned issuer.</summary>
     public string AdvertisedIssuer { get; set; } = TrustedIssuer;
@@ -96,7 +105,7 @@ internal sealed class SyntheticIdentityProvider : HttpMessageHandler
         }
 
         using RSA? untrustedSigner = request.UntrustedSigner ? RSA.Create(2048) : null;
-        bool rotated = _rotated;
+        bool rotated = _rotated || _signingWithReplacement;
 
         lock (_keyGate)
         {
@@ -180,26 +189,28 @@ internal sealed class SyntheticIdentityProvider : HttpMessageHandler
     private string JwksDocument()
     {
         bool rotated = _rotated;
-        RSAParameters parameters;
+        (string Kid, RSAParameters Parameters)[] published;
         lock (_keyGate)
         {
-            parameters = (rotated ? _replacementKey.Value : _trustedKey).ExportParameters(includePrivateParameters: false);
+            // The replacement key is generated only once it is published.
+            RSAParameters Trusted() => _trustedKey.ExportParameters(includePrivateParameters: false);
+            RSAParameters Replacement() => _replacementKey.Value.ExportParameters(includePrivateParameters: false);
+            published = rotated ? [(ReplacementKeyId, Replacement())]
+                : _replacementPublished ? [(KeyId, Trusted()), (ReplacementKeyId, Replacement())]
+                : [(KeyId, Trusted())];
         }
 
         return JsonSerializer.Serialize(new
         {
-            keys = new[]
+            keys = published.Select(key => new
             {
-                new
-                {
-                    kty = "RSA",
-                    use = "sig",
-                    alg = "RS256",
-                    kid = rotated ? ReplacementKeyId : KeyId,
-                    n = Base64UrlEncoder.Encode(parameters.Modulus),
-                    e = Base64UrlEncoder.Encode(parameters.Exponent),
-                },
-            },
+                kty = "RSA",
+                use = "sig",
+                alg = "RS256",
+                kid = key.Kid,
+                n = Base64UrlEncoder.Encode(key.Parameters.Modulus),
+                e = Base64UrlEncoder.Encode(key.Parameters.Exponent),
+            }),
         });
     }
 }

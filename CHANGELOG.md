@@ -9,6 +9,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **High-availability drills A2, A3 and A4, and the recovery runbook.** `test/Ignixa.Federation.Tests.Integration/Drills`
+  runs, in the normal suite, a lost and restored continuation store, a caller signing-key rotation and discovery
+  outage, a continuation key-ring rotation, revocation, backup and restore, and a slow, flaky, down or unauthorised
+  shard, each against in-process replicas, asserting what callers see and the series the alerts read, with a timed log.
+  [Recover from an outage](docs/site/recovery.md) is the operator's runbook built from them, with the measured times
+  and what to back up.
 - **Shared continuation key ring (#96).** `Federation:KeyRing:Path` puts the Data Protection keys in a directory every
   replica mounts, encrypted with `Certificate` (or, explicitly, `AllowUnencryptedKeys`). Every key is created under an
   OS lock in that directory, so replicas starting together, or after restoring a ring with no usable key, share one key

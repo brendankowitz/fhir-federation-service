@@ -504,7 +504,8 @@ public sealed class FederationMetricsTests
         }
     }
 
-    private sealed class Recorder : IDisposable
+    /// <summary>Records every measurement of the named meters; the high-availability drills reuse it.</summary>
+    internal sealed class Recorder : IDisposable
     {
         private readonly MeterListener _listener = new();
         private readonly ConcurrentQueue<(string Meter, string Instrument, KeyValuePair<string, object?>[] Tags, double Value)> _all = new();
@@ -533,6 +534,9 @@ public sealed class FederationMetricsTests
         public int Count(string instrument, params (string Key, object Value)[] tags) => Matching(instrument, tags).Count();
 
         public double Last(string instrument, params (string Key, object Value)[] tags) => Matching(instrument, tags).Last().Value;
+
+        /// <summary>Gets the sum of a counter's recorded increments, as <c>increase()</c> over the recording would see it.</summary>
+        public double Sum(string instrument, params (string Key, object Value)[] tags) => Matching(instrument, tags).Sum(m => m.Value);
 
         public void Dispose() => _listener.Dispose();
 
