@@ -179,6 +179,61 @@ public sealed class ReplayFactSealingTests
         refusals.Of(Version, "limit").ShouldBe(0, "no false limit refusal");
     }
 
+    // #143: a refill whose every taker gave up and that then fails is still observed, so its fault never surfaces as an
+    // UnobservedTaskException once the task is collected.
+    [Fact]
+    public async Task ARefillThatFailsAfterEveryTakerCancelled_LeavesNoUnobservedException()
+    {
+        const int Version = 7145;
+        int unobserved = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            if (e.Exception.InnerExceptions.Any(inner => inner is PlacementUnavailableException))
+            {
+                Interlocked.Increment(ref unobserved);
+            }
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            var counter = new FakeEncryptionCounter();
+            counter.Provision(Version);
+            await AbandonAFailingRefillAsync(counter, Version);
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        unobserved.ShouldBe(0);
+    }
+
+    // In its own method, so nothing on the test's stack keeps the refill task alive for the collection above.
+    private static async Task AbandonAFailingRefillAsync(FakeEncryptionCounter counter, int version)
+    {
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(version), counter, blockSize: PerRequest);
+        counter.Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gaveUp = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        Task<EncryptionAllotment> taker = sealing.TakeAsync(1, gaveUp.Token);
+        await WaitUntilAsync(() => counter.Calls == 1);
+        await gaveUp.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => taker);
+
+        using var refusals = new RefusalListener();
+        counter.LoseNextReply();
+        counter.Hold.SetResult();
+
+        // The refill counts its refusal just before it faults; give it a moment to finish.
+        await WaitUntilAsync(() => refusals.Of(version, "unavailable") == 1);
+        await Task.Delay(100, Ct);
+    }
+
     // #131: the first time a sealer uses a key version, every refusal reason is reported at 0, so the first refusal is an
     // increase the alert can see.
     [Fact]

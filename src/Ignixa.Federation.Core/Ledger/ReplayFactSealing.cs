@@ -159,8 +159,14 @@ public sealed class ReplayFactSealing
                     throw new PlacementUnavailableException();
                 }
 
-                // Single-flight: the first short taker starts the refill, the rest wait for the same one.
-                pool.Refill ??= RefillAsync(pool, keyVersion);
+                // Single-flight: the first short taker starts the refill, the rest wait for the same one. Its fault is
+                // observed here too, so a refill every taker stopped waiting for never surfaces as unobserved.
+                if (pool.Refill is null)
+                {
+                    pool.Refill = RefillAsync(pool, keyVersion);
+                    pool.Refill.ContinueWith(static failed => _ = failed.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+
                 refill = pool.Refill;
             }
 
