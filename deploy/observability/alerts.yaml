@@ -74,6 +74,9 @@ groups:
       # markers: a replica that dies keeps its last value until Prometheus's lookback window (5m by default) passes its
       # last export, so a dead deployment pages at most lookback + one export interval + `for` after its last push. A
       # deployment silent for over a day drops out of the expected set: add an absent() rule per job to page for ever.
+      # The rule can't tell a retired deployment from a dead one: retiring a deployment, or changing its job (first setting
+      # service.namespace, or renaming one), pages for the old job until it leaves the 1-day window, so silence
+      # job="<old job>" for a day when you do.
       - alert: FederationNoReadyReplicas
         expr: |
           (
