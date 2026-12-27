@@ -172,8 +172,9 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
     private const uint PayloadMagic = 0x09F0C9F0;
     private const int HeaderLength = 20;
 
-    // UTC ticks of the time the loaded key stops being usable; 0 when no usable key is loaded.
-    private long _usableUntilTicks;
+    // The shared ring's latest state and the gate's deadline decided from it, replaced together as one reference, so
+    // readiness and the gate always read the same decision.
+    private Published _published = new(KeyRingState.Initial, null);
 
     // The ids the cycle's latest successful read of the ring found revoked; replaced whole, never edited.
     private FrozenSet<Guid> _revoked = FrozenSet<Guid>.Empty;
@@ -181,18 +182,22 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
     /// <summary>Gets the framework's provider, which the cycle's own probe uses.</summary>
     public IDataProtectionProvider Inner { get; } = inner;
 
+    /// <summary>Gets the shared ring's latest state, which readiness decides from.</summary>
+    public KeyRingState State => Volatile.Read(ref _published).State;
+
     /// <summary>
-    /// Gets or sets when the key the cycle last loaded stops being usable, or <see langword="null"/> when its latest
-    /// assessment found none. Readiness publishes the same value, so the two can't disagree.
+    /// Gets when the gate stops protecting and redeeming links, or <see langword="null"/> when it is closed: decided from
+    /// <see cref="State"/> by <see cref="ContinuationKeyRingReadiness.Decide"/>.
     /// </summary>
-    public DateTimeOffset? UsableUntil
-    {
-        get => Interlocked.Read(ref _usableUntilTicks) is var ticks and not 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
-        set => Interlocked.Exchange(ref _usableUntilTicks, value?.UtcTicks ?? 0);
-    }
+    public DateTimeOffset? UsableUntil => Volatile.Read(ref _published).GateUntil;
 
     /// <summary>Gets a value indicating whether links may be protected and redeemed now.</summary>
     public bool Usable => UsableUntil > DateTimeOffset.UtcNow;
+
+    /// <summary>Publishes the shared ring's new state; the gate's deadline follows from it in the same write.</summary>
+    /// <param name="state">What the key ring cycle now knows.</param>
+    public void Publish(KeyRingState state) =>
+        Volatile.Write(ref _published, new Published(state, ContinuationKeyRingReadiness.Decide(state, DateTimeOffset.UtcNow).GateUntil));
 
     /// <summary>
     /// The key id a Data Protection payload names in its header, or <see langword="null"/> when it has no readable header.
@@ -236,4 +241,6 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
             : gate.IsRevoked(protectedData) ? throw new CryptographicException("The continuation key has been revoked.")
             : inner.Unprotect(protectedData);
     }
+
+    private sealed record Published(KeyRingState State, DateTimeOffset? GateUntil);
 }

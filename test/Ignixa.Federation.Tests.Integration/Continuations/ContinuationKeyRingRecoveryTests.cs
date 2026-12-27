@@ -642,6 +642,57 @@ public sealed class ContinuationKeyRingRecoveryTests
         }
     }
 
+    // A replica known to lag the current key stays not ready through an outage that follows: only a probe that shows it has
+    // caught up clears the lag, and a cycle that reads nothing (here, the marker hidden) can't.
+    [Fact]
+    public async Task ReplicaKnownToLag_StaysNotReadyThroughAMissingMarker_UntilItLoadsTheCurrentKey()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset handover = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(60);
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), handover);
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var refreshes = new ManualResetEventSlim(initialState: true);
+        string hidden = ring.MarkerPath + ".hidden";
+        try
+        {
+            using FileStream peer = ring.HoldLock();
+            using SearchHost warm = Replica(ring, timing: Fast);
+            using SearchHost stalled = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, frameworkRefreshesOpen: refreshes));
+            (await WaitForCheckedHealthAsync(warm)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            (await WaitForCheckedHealthAsync(stalled)).Status.ShouldNotBe(HealthStatus.Unhealthy);
+            CloseRefreshWindow(stalled);
+            refreshes.Reset();
+            Guid successor = ring.CreateKey(handover, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+            string issued = await IssuedUnderAsync(warm, successor);
+            await WaitForHealthAsync(stalled, h => h.Status == HealthStatus.Unhealthy);
+
+            File.Move(ring.MarkerPath, hidden);
+            using (var outage = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+            {
+                outage.CancelAfter(TimeSpan.FromSeconds(3));
+                while (!outage.IsCancellationRequested)
+                {
+                    (await KeyRingHealthAsync(stalled)).Status.ShouldBe(HealthStatus.Unhealthy, "a known lag survives an outage");
+                    await Task.Delay(100, TestContext.Current.CancellationToken);
+                }
+            }
+
+            DateTimeOffset.UtcNow.ShouldBeLessThan(handover, "the outage was observed before the old key expired");
+            File.Move(hidden, ring.MarkerPath);
+            refreshes.Set();
+            await WaitForHealthAsync(stalled, h => h.Status != HealthStatus.Unhealthy);
+            (await stalled.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            refreshes.Set();
+            if (File.Exists(hidden))
+            {
+                File.Move(hidden, ring.MarkerPath);
+            }
+        }
+    }
+
     [Fact]
     public async Task NonDefaultKeyRevokedWhileTheDefaultIsHeld_RefusesItsLinks_WhileFrameworkRefreshesFail()
     {
@@ -715,7 +766,8 @@ public sealed class ContinuationKeyRingRecoveryTests
             writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
         }
 
-        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        // Seeing the replacement alone already makes the replica lag (not ready, gate open); wait for the revocation.
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("no longer usable", StringComparison.Ordinal) == true);
         (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
         Volatile.Read(ref failed).ShouldBeGreaterThan(0);
 
