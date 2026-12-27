@@ -16,12 +16,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// Fence initiation refuses a shard that is already closed, so a second fence never moves the epoch past the one the
 /// open fence awaits.</item>
 /// <item>While <see cref="IsClosed"/>, dispatch authorization on the shard refuses.</item>
-/// <item>The shard reopens only in its own unit under exclusive membership and exclusive epoch stages on it, which
-/// reads this record latest committed and reopens only when <see cref="ClosedByFence"/> is the reopening fence's
-/// procedure ID, <see cref="Current"/> is the epoch that fence advanced the shard to, and the fence's
-/// <see cref="DispatchFenceProof"/> is verified and sealed. Any other state refuses with no change. A retry of a reopen
-/// already durably recorded and sealed returns that recorded result and changes nothing, even if a later fence has
-/// closed the shard since: it means the reopen happened, not that the shard is open now.</item>
+/// <item>The shard reopens only in its own unit under exclusive membership and exclusive epoch stages on it. A reopen
+/// for fence A decides in order: it settles any attempt on the shard's dispatch-epoch control key; if A's reopen of the
+/// shard is durably recorded and sealed, it returns that recorded result and changes nothing, even if a later fence
+/// has closed the shard since (the reopen happened, not that the shard is open now); otherwise it reads this record
+/// latest committed and reopens only when <see cref="ClosedByFence"/> is A's procedure ID, <see cref="Current"/> is
+/// the epoch A advanced the shard to, and A's <see cref="DispatchFenceProof"/> is verified and sealed; otherwise it
+/// refuses with no change.</item>
 /// </list>
 /// </remarks>
 public sealed record ShardDispatchFence

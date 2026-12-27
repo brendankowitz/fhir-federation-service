@@ -111,8 +111,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   (key classes 5 and 6, never mutation locks or `PlacementLockClass` values) in its own transaction, and dispatch
   authorization reads them only after taking its stages, settling an unsealed control attempt rather than refusing.
   A shard reopens only in its own unit under `ForFenceInitiation` stages, and only while `ClosedByFence` and
-  `Current` still name the reopening fence; a retry of a sealed reopen returns its recorded result. See
-  [write-placement](docs/vnext/write-placement.md#dispatch-fence-and-drain).
+  `Current` still name the reopening fence; a retry of a sealed reopen returns its recorded result, meaning the reopen
+  happened, not that the shard is open. A control change's manifest records its control keys beside
+  `AffectedKeys`, and settlement requires pending membership to be exactly both. See
+  [write-placement](docs/vnext/write-placement.md#commit), [Dispatch](docs/vnext/write-placement.md#dispatch) and
+  [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 - **Core placement: `PlacementDeadlockVictimException` (vNext A3.2; public, payload-free).** A placement store raises it
   when it chose a unit's transaction as a deadlock victim before COMMIT was sent, after rolling back.
