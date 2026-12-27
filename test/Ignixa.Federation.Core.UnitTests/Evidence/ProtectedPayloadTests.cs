@@ -373,6 +373,57 @@ public sealed class ProtectedPayloadTests
             () => ProtectedPayload.CanAdoptClaimFacts(candidate, Aad, candidate, Aad, null!, aes));
     }
 
+    [Fact]
+    public void ProtectorFailures_SurfaceWithAFixedMessageAndNoInnerException()
+    {
+        const string Secret = "plaintext-secret-7f3a";
+        var aes = new TestReplayFactProtector();
+        ProtectedPayload sealedPayload = ProtectedPayload.Seal(aes, 1, Facts, Aad);
+        foreach (Exception failure in new Exception[]
+        {
+            new CryptographicException($"key 1 failed for {Secret}", new InvalidOperationException(Secret)),
+            new InvalidOperationException(Secret),
+        })
+        {
+            var throwing = new ThrowingProtector(failure);
+
+            CryptographicException seal = Should.Throw<CryptographicException>(
+                () => ProtectedPayload.Seal(throwing, 1, Facts, Aad));
+            CryptographicException open = Should.Throw<CryptographicException>(() => sealedPayload.Open(throwing, Aad));
+            CryptographicException adopt = Should.Throw<CryptographicException>(() => ProtectedPayload.CanAdoptClaimFacts(
+                sealedPayload, Aad, sealedPayload, Aad, sealedPayload.ComputeCiphertextHash(), throwing));
+
+            seal.Message.ShouldBe("The replay fact protector could not seal the protected payload.");
+            open.Message.ShouldBe(
+                "The protected payload could not be opened: its key version has no key, or it does not authenticate.");
+            adopt.Message.ShouldBe(open.Message);
+            foreach (CryptographicException error in new[] { seal, open, adopt })
+            {
+                error.ShouldNotBeSameAs(failure);
+                error.InnerException.ShouldBeNull();
+                error.ToString().ShouldNotContain(Secret);
+            }
+        }
+    }
+
+    [Fact]
+    public void ProtectorCancellation_PropagatesUnchanged()
+    {
+        var aes = new TestReplayFactProtector();
+        ProtectedPayload sealedPayload = ProtectedPayload.Seal(aes, 1, Facts, Aad);
+        foreach (OperationCanceledException cancelled in new[] { new OperationCanceledException(), new TaskCanceledException() })
+        {
+            var throwing = new ThrowingProtector(cancelled);
+
+            Should.Throw<OperationCanceledException>(() => ProtectedPayload.Seal(throwing, 1, Facts, Aad))
+                .ShouldBeSameAs(cancelled);
+            Should.Throw<OperationCanceledException>(() => sealedPayload.Open(throwing, Aad)).ShouldBeSameAs(cancelled);
+            Should.Throw<OperationCanceledException>(() => ProtectedPayload.CanAdoptClaimFacts(
+                sealedPayload, Aad, sealedPayload, Aad, sealedPayload.ComputeCiphertextHash(), throwing))
+                .ShouldBeSameAs(cancelled);
+        }
+    }
+
     private static EvidenceDraft ClaimFactsDraft(ProtectedPayload? payload) =>
         Draft(EvidenceStream.Ledger, EvidenceTransitions.ClaimFacts, payload);
 
@@ -467,5 +518,15 @@ public sealed class ProtectedPayloadTests
             Opens++;
             return inner is not null ? inner.Open(keyVersion, sealedFacts, associatedData) : sealedFacts[..^overhead].ToArray();
         }
+    }
+
+    /// <summary>TEST ONLY. Throws the given exception from every seal and open.</summary>
+    private sealed class ThrowingProtector(Exception failure) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => 1;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) => throw failure;
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw failure;
     }
 }

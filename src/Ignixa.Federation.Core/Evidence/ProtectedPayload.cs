@@ -25,7 +25,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </para>
 /// <para>
 /// <see cref="ToString"/>, the debugger display and every exception message name only the key version and the length;
-/// none carries plaintext or ciphertext.
+/// none carries plaintext or ciphertext. A protector failure in <see cref="Seal"/> or <see cref="Open"/> surfaces as a
+/// <see cref="CryptographicException"/> with a fixed message and no inner exception, because the protector's own
+/// exception can quote plaintext or associated data; only <see cref="OperationCanceledException"/> passes unchanged.
 /// </para>
 /// </remarks>
 [DebuggerDisplay("{ToString(),nq}")]
@@ -52,6 +54,16 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
 
     /// <summary>The one message of every stored-payload read failure.</summary>
     internal const string MalformedMessage = "The stored protected payload is malformed or out of bounds.";
+
+    /// <summary>The one message of every protector failure while sealing.</summary>
+    internal const string SealFailedMessage = "The replay fact protector could not seal the protected payload.";
+
+    /// <summary>
+    /// The one message of every protector failure while opening. The protector's contract reports a missing key and a
+    /// failed authentication with the same exception type, so the message names both.
+    /// </summary>
+    internal const string OpenFailedMessage =
+        "The protected payload could not be opened: its key version has no key, or it does not authenticate.";
 
     private readonly byte[] ciphertext;
 
@@ -89,9 +101,11 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <paramref name="plaintext"/> exceeds <see cref="MaxPlaintextBytes"/>; the protector is not called.
     /// </exception>
     /// <exception cref="CryptographicException">
-    /// The protector failed, or returned an empty result or one more than <see cref="MaxSealOverheadBytes"/> longer
-    /// than the plaintext (and so possibly longer than <see cref="MaxCiphertextBytes"/>).
+    /// The protector failed (any exception but cancellation, surfaced with one fixed message and no inner exception),
+    /// or returned an empty result or one more than <see cref="MaxSealOverheadBytes"/> longer than the plaintext (and
+    /// so possibly longer than <see cref="MaxCiphertextBytes"/>).
     /// </exception>
+    /// <exception cref="OperationCanceledException">The protector was cancelled; propagated unchanged.</exception>
     public static ProtectedPayload Seal(
         IReplayFactProtector protector,
         int keyVersion,
@@ -105,9 +119,19 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
             throw new ArgumentException($"The plaintext must be at most {MaxPlaintextBytes} bytes.", nameof(plaintext));
         }
 
+        byte[]? sealedBytes;
+        try
+        {
+            sealedBytes = protector.Seal(keyVersion, plaintext, associatedData);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The protector's message or inner exception can quote the plaintext or associated data; neither leaves here.
+            throw new CryptographicException(SealFailedMessage);
+        }
+
         // The plaintext is within MaxPlaintextBytes, so the relative bound also keeps the output within
         // MaxCiphertextBytes.
-        byte[]? sealedBytes = protector.Seal(keyVersion, plaintext, associatedData);
         if (sealedBytes is null || sealedBytes.Length == 0 || sealedBytes.Length - plaintext.Length > MaxSealOverheadBytes)
         {
             throw new CryptographicException(
@@ -170,6 +194,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <exception cref="CryptographicException">
     /// A payload does not open. The evidence is unavailable, never absent and never adoptable.
     /// </exception>
+    /// <exception cref="OperationCanceledException">The protector was cancelled; propagated unchanged.</exception>
     public static bool CanAdoptClaimFacts(
         ProtectedPayload stored,
         ReadOnlySpan<byte> storedAssociatedData,
@@ -207,11 +232,23 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <param name="associatedData">The associated data the payload was sealed with.</param>
     /// <returns>The plaintext, owned by the caller, who should clear it when done.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="protector"/> is null.</exception>
-    /// <exception cref="CryptographicException">The key version has no key, or the payload does not authenticate.</exception>
+    /// <exception cref="CryptographicException">
+    /// The protector failed: the key version has no key, or the payload does not authenticate. The protector's contract
+    /// does not tell these apart, so the exception carries one fixed message and no inner exception.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">The protector was cancelled; propagated unchanged.</exception>
     public byte[] Open(IReplayFactProtector protector, ReadOnlySpan<byte> associatedData)
     {
         ArgumentNullException.ThrowIfNull(protector);
-        return protector.Open(KeyVersion, ciphertext, associatedData);
+        try
+        {
+            return protector.Open(KeyVersion, ciphertext, associatedData);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // As in Seal: the protector's message or inner exception can quote the associated data.
+            throw new CryptographicException(OpenFailedMessage);
+        }
     }
 
     /// <summary>

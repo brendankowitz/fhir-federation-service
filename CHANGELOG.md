@@ -180,7 +180,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   decoding. `Ciphertext` is a read-only span, never a memory over the payload's own array; it is a view, not
   isolation (`MemoryMarshal.GetReference`, unsafe by convention but callable without an `unsafe` context, can still
   reach and mutate the bytes), so a caller that needs isolation copies with
-  `ToArray()`. `ToString`, the debugger display and exceptions are redacted. The record's content hash covers the
+  `ToArray()`. `ToString`, the debugger display and exceptions are redacted; a protector failure in `Seal` or `Open`
+  surfaces as a `CryptographicException` with a fixed message and no inner exception, and only cancellation passes
+  unchanged. The record's content hash covers the
   ciphertext and key version. The payload is sealed once, before the freeze, and every retry within the attempt
   writes those frozen bytes; resealing requires a new attempt. The `Claimed` record's `claimFactsHash` is the SHA-256
   of the frozen `ClaimFacts` draft's ciphertext, and the unit checks that equality before the first append. In
