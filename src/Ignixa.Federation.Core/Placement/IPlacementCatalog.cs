@@ -313,8 +313,9 @@ public interface IPlacementCatalog
     /// its own stored key's assignment, under the same lock. An inconsistent existing row takes precedence over every
     /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
     /// <see cref="PlacementUnavailableException"/>. So, once trusted, is an existing row in
-    /// <see cref="IdentityState.Quarantined"/>: a quarantined identity never yields a conflict, so no 409 or 410 can be
-    /// published for it.
+    /// <see cref="IdentityState.Quarantined"/>: the catalog never publishes a 409 or 410 for a quarantined row, and the
+    /// router never reports one as <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/>
+    /// or <see cref="PlacementRejectReason.MissingIdentity"/>.
     /// </para>
     /// <para>
     /// Provider obligation: accept an <paramref name="identity"/> in the <see cref="Identity.ReservedIdNamespace"/> root only as

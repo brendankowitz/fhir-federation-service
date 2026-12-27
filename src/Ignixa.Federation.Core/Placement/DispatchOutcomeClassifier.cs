@@ -87,7 +87,8 @@ internal static class DispatchOutcomeClassifier
     /// <param name="interaction">The interaction that was dispatched.</param>
     /// <param name="status">The HTTP status, or null when no response arrived.</param>
     /// <param name="corroboration">
-    /// The response content a create, update or transaction success needs; ignored for a single delete.
+    /// The response content a create, update or transaction success needs. For a single delete only its scope is
+    /// checked: a corroboration for another dispatch still makes the result indeterminate.
     /// </param>
     /// <param name="profile">
     /// The write profile of the backend's pinned build. Used only for the delete gate: a delete success, alone or as a

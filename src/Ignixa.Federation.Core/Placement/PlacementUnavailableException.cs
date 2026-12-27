@@ -4,7 +4,8 @@ namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
 /// The placement catalog could not give a trustworthy answer: the provider failed, persisted data is inconsistent, a
-/// fence was lost, or a commit outcome is unknown.
+/// fence was lost, a commit outcome is unknown, or a trusted identity row is <see cref="IdentityState.Quarantined"/>
+/// (no retry clears it, so never send <c>Retry-After</c>).
 /// </summary>
 /// <remarks>
 /// <para>
