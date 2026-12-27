@@ -98,13 +98,15 @@ public sealed class PlacementRecordTests
         new IdentityRecord(sentinel, Key, 1, IdentityState.Reserved, Owner).PlacementKey.ShouldBe(Key);
     }
 
-    [Fact]
-    public void IdentityRecord_RefusesASentinelRowWhoseResourceKeyNamesAnotherType()
+    [Theory]
+    [InlineData("Observation", "A1")]
+    [InlineData("Encounter", "A1")]
+    public void IdentityRecord_RefusesASentinelRowWhoseResourceKeyNamesAnotherType(string type, string id)
     {
         QualifiedIdentity sentinel = SentinelId.New().For(Identity);
 
         Should.Throw<ArgumentException>(() => new IdentityRecord(
-                sentinel, PlacementKeyTests.Resource("east", "Observation", "A1"), 1, IdentityState.Reserved, Owner))
+                sentinel, PlacementKeyTests.Resource("east", type, id), 1, IdentityState.Reserved, Owner))
             .ParamName.ShouldBe("PlacementKey");
     }
 

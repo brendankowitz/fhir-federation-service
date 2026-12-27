@@ -212,14 +212,17 @@ public interface IPlacementCatalog
     /// <returns>
     /// The row, or <see langword="null"/> only when the identity is proven absent. A stored row in the reserved root is
     /// returned only as a canonical sentinel in <see cref="IdentityState.Reserved"/>; any other is never returned and
-    /// never read as absent. A sentinel row is returned only once its target, resolved through the sentinel's key (see
-    /// <see cref="IdentityRecord"/>), is held with the same key, owner and placement epoch.
+    /// never read as absent. A canonical sentinel row in <see cref="IdentityState.Reserved"/> is returned whatever its
+    /// key's kind, partition or resource, without checking its pair: a sentinel row alone never identifies its target.
+    /// A pair is identified only through the admission binding's frozen sentinel map
+    /// (<see cref="AdmissionBinding.Sentinels"/>), and for a resource key the sentinel's key must also equal the
+    /// target's. Its caller checks it there: the paired-sentinel check before send compares the row this method
+    /// returns for <c>sentinel.For(target)</c> with the target's.
     /// </returns>
     /// <exception cref="PlacementUnavailableException">
     /// Provider failure, an activation or database mismatch, or inconsistent persisted data (see the Failures remarks),
     /// including a stored row in the reserved root that is not a canonical <see cref="SentinelId"/> in
-    /// <see cref="IdentityState.Reserved"/>, and a sentinel row whose target is missing or does not match it. Both are
-    /// payload-free.
+    /// <see cref="IdentityState.Reserved"/>. It is payload-free.
     /// </exception>
     Task<IdentityRecord?> FindIdentityAsync(
         QualifiedIdentity identity,
@@ -257,10 +260,10 @@ public interface IPlacementCatalog
     /// <see cref="SentinelId"/> in <see cref="IdentityState.Reserved"/> is inconsistent data: a committed or retired
     /// sentinel, a control marker, an id in the root's unassigned part, or a non-canonical or case-variant form. The
     /// provider throws <see cref="PlacementUnavailableException"/> and never builds an <see cref="IdentityRecord"/> from
-    /// it, so it never reaches the router as an occupied or retired row. So is a sentinel row whose target, resolved
-    /// through the sentinel's key (see <see cref="IdentityRecord"/>), is missing or does not carry the same key, owner
-    /// and placement epoch: a payload-free <see cref="PlacementUnavailableException"/>. The same holds for
-    /// <see cref="FindIdentityAsync"/>.
+    /// it, so it never reaches the router as an occupied or retired row. The same holds for
+    /// <see cref="FindIdentityAsync"/>. Neither read checks a sentinel's pair: a sentinel row alone never identifies its
+    /// target, which is identified only through the admission binding's frozen sentinel map (see
+    /// <see cref="ReserveCreateAsync"/>).
     /// </para>
     /// </remarks>
     Task<RoutingSnapshot> ReadAsync(
@@ -325,8 +328,9 @@ public interface IPlacementCatalog
     /// <paramref name="placementKey"/>; <see cref="ReservedCreate.Sentinel"/> is the row at
     /// <c>sentinel.For(target)</c>. Both are owned by <paramref name="reservationOwner"/>, carry
     /// <paramref name="placementKey"/>, whatever its kind, and carry the <see cref="Assignment.PlacementEpoch"/> of the
-    /// key's assignment; a resource-keyed sentinel row therefore names its target's id (see
-    /// <see cref="IdentityRecord"/>). The pair is provisional and private to <paramref name="unit"/> until it commits.
+    /// key's assignment; a resource-keyed sentinel row therefore carries its target's id (see
+    /// <see cref="IdentityRecord"/>), though that id never identifies the target (see the remarks). The pair is
+    /// provisional and private to <paramref name="unit"/> until it commits.
     /// </returns>
     /// <remarks>
     /// <para>
@@ -343,10 +347,11 @@ public interface IPlacementCatalog
     /// <para>
     /// <b>The sentinel.</b> The sentinel row stays <see cref="IdentityState.Reserved"/> permanently and is never
     /// committed: <see cref="TransitionAsync"/> refuses any transition of a sentinel, whatever proof is offered. It
-    /// carries <paramref name="placementKey"/>, so a later read resolves its target through that key; a missing or
-    /// mismatched target is a payload-free <see cref="PlacementUnavailableException"/> (see
-    /// <see cref="FindIdentityAsync"/>). A row already held at <c>sentinel.For(target)</c> is never a conflict of its
-    /// own: it is half of a complete pair or inconsistent data (below).
+    /// carries <paramref name="placementKey"/>, but neither row references the other, so a sentinel row alone never
+    /// identifies its target. A pair is identified only through the admission binding's frozen sentinel map
+    /// (<see cref="AdmissionBinding.Sentinels"/>), as this call's <paramref name="sentinel"/> is, and for a resource key
+    /// the sentinel's key must also equal the target's. A row already held at <c>sentinel.For(target)</c> is never a
+    /// conflict of its own: it is half of a complete pair or inconsistent data (below).
     /// </para>
     /// <para>
     /// <b>An existing pair.</b> A reserve of an identity already held is refused, even for the same owner: the call
@@ -356,20 +361,29 @@ public interface IPlacementCatalog
     /// leaves one behind, so it is not inconsistent data: once its target row is trusted (below), it takes the target's
     /// ordinary outcome, <see cref="PlacementRejectReason.Occupied"/> when the target is
     /// <see cref="IdentityState.Reserved"/> or <see cref="IdentityState.Committed"/>,
-    /// <see cref="PlacementRejectReason.Retired"/> when it is <see cref="IdentityState.Retired"/>, or
+    /// <see cref="PlacementRejectReason.Retired"/> when it is <see cref="IdentityState.Retired"/>, unavailable when it is
+    /// <see cref="IdentityState.Quarantined"/> (a payload-free <see cref="PlacementUnavailableException"/>, as below), or
     /// <see cref="PlacementRejectReason.ShardMismatch"/> as for any reservation. A half pair is inconsistent data: a row
     /// at <c>sentinel.For(target)</c> with no row at <paramref name="target"/>, or one that does not carry the target
     /// row's key, owner and placement epoch; or a target held by <paramref name="reservationOwner"/>, in any state, with
-    /// no row at <c>sentinel.For(target)</c>. The owner belongs to one admission, whose binding freezes this sentinel, so
-    /// that target can only be the same admission's half pair. A half pair is a payload-free
-    /// <see cref="PlacementUnavailableException"/> ahead of every conflict and is never repaired: no missing row is
-    /// inserted.
+    /// no row at <c>sentinel.For(target)</c>. A half pair is a payload-free <see cref="PlacementUnavailableException"/>
+    /// ahead of every conflict and is never repaired: no missing row is inserted.
     /// </para>
     /// <para>
-    /// The provider finds a pair only through <c>sentinel.For(target)</c>: a target row does not name its sentinel, and
-    /// another admission's sentinel is not this call's. So a target held by another owner, with no row at
-    /// <c>sentinel.For(target)</c>, takes its ordinary outcome; its own pair is checked when its sentinel is read (see
-    /// <see cref="FindIdentityAsync"/>).
+    /// <b>Why the same owner's target is a half pair.</b> <paramref name="reservationOwner"/> names one admission, and
+    /// that admission's binding froze <paramref name="sentinel"/> for <paramref name="target"/>. Every reservation the
+    /// admission makes for that target is this pair, so a target the same owner holds without that sentinel can only be
+    /// a broken half of it.
+    /// </para>
+    /// <para>
+    /// <b>Limit: another owner's half pair is not detected here.</b> The provider identifies a pair only through
+    /// <c>sentinel.For(target)</c>, the sentinel this call's binding froze: neither row references the other, and another
+    /// admission's sentinel is not this call's. So a target held by another owner, with no row at
+    /// <c>sentinel.For(target)</c>, takes its ordinary outcome even when that owner's own sentinel is missing. This
+    /// cannot cause a wrong create: a target held in any state is refused as <see cref="PlacementRejectReason.Occupied"/>,
+    /// <see cref="PlacementRejectReason.Retired"/>, <see cref="PlacementRejectReason.ShardMismatch"/> or unavailable, and
+    /// nothing is inserted. That admission's own pair is checked by its paired-sentinel check before send, through its
+    /// binding's frozen sentinel map, not by <see cref="FindIdentityAsync"/>, which never checks a sentinel's pair.
     /// </para>
     /// <para>
     /// <b>Unchanged refusals.</b> The sentinel is on the target's shard by construction, so the pair adds no shard case.

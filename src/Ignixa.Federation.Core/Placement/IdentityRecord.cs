@@ -13,10 +13,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// A resource key names the row's own type and id, except on a sentinel row. A sentinel row carries its target's key
 /// (see <see cref="ReservedCreate"/>), so its resource key names its own type and its target's id, which is never in
-/// the reserved root. A read of a sentinel row resolves its target through that key: the target is the row at the
-/// sentinel's shard and type with the key's id. A provider that finds that target missing, or not carrying the same
-/// key, owner and placement epoch, reports the sentinel as inconsistent data (a payload-free
-/// <see cref="PlacementUnavailableException"/>).
+/// the reserved root. That id never identifies the target: neither row references the other, and a pair is identified
+/// only through the admission binding's frozen sentinel map (<see cref="AdmissionBinding.Sentinels"/>). For a resource
+/// key, the sentinel's key must also equal the target's. A record checks only its own row, so it cannot check either.
 /// </para>
 /// </remarks>
 /// <param name="Identity">The exact identity; in the reserved root, only a canonical sentinel.</param>

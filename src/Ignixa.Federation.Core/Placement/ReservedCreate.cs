@@ -14,9 +14,10 @@ namespace Ignixa.Federation.Core.Placement;
 /// unit inserted are the provider's obligations.
 /// </para>
 /// <para>
-/// The sentinel carries its target's key whatever its kind, so a resource-keyed sentinel row names its target's id
-/// (see <see cref="IdentityRecord"/>). A read of a sentinel row resolves its target through that key, and a missing or
-/// mismatched target is inconsistent data, a payload-free <see cref="PlacementUnavailableException"/>.
+/// The sentinel carries its target's key whatever its kind, so a resource-keyed sentinel row carries its target's id
+/// (see <see cref="IdentityRecord"/>). That id never identifies the target: a pair is identified only through the
+/// admission binding's frozen sentinel map (<see cref="AdmissionBinding.Sentinels"/>), and for a resource key the
+/// sentinel's key must also equal the target's, which this constructor checks for every key kind.
 /// </para>
 /// </remarks>
 public sealed record ReservedCreate
