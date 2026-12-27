@@ -109,7 +109,10 @@ internal sealed class SqlMutationLedger : IMutationLedger
     /// The counted replay fact sealing; required. The ledger seals only through an allotment taken from it and opens through
     /// its open-only protector, so it has no uncounted encryption path.
     /// </param>
-    /// <exception cref="ArgumentException"><paramref name="connectionString"/> or <paramref name="federation"/> is empty.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="connectionString"/> or <paramref name="federation"/> is empty, or the connection string sets
+    /// <c>Command Timeout=0</c> (an infinite wait).
+    /// </exception>
     /// <param name="evidence">
     /// The evidence store the claim's units write to: a read opens the claim facts from its ClaimFacts record and checks
     /// them against its Claimed record and the replay facts.
@@ -134,8 +137,15 @@ internal sealed class SqlMutationLedger : IMutationLedger
         _evidenceTimeout = evidenceTimeout ?? TimeSpan.FromSeconds(30);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_evidenceTimeout, TimeSpan.Zero, nameof(evidenceTimeout));
         // Never enlisted, whatever the string says: a read inside a caller's TransactionScope must not join it, see its
-        // uncommitted work or keep it, and any lock taken in it, open across the evidence reads.
-        _connectionString = new SqlConnectionStringBuilder(connectionString) { Enlist = false }.ConnectionString;
+        // uncommitted work or keep it, and any lock taken in it, open across the evidence reads. Never an infinite command
+        // timeout: a locking replay read waits on a claim in flight only as long as the command timeout allows.
+        var builder = new SqlConnectionStringBuilder(connectionString) { Enlist = false };
+        if (builder.CommandTimeout == 0)
+        {
+            throw new ArgumentException("Command Timeout=0 waits forever; the ledger needs a positive command timeout.", nameof(connectionString));
+        }
+
+        _connectionString = builder.ConnectionString;
         _federation = federation;
         _keys = keys;
         Sealing = sealing ?? throw new InvalidOperationException(NoReplayFactSealing);
