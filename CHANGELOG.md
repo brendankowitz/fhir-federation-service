@@ -97,6 +97,12 @@ startup with the path-only message shown, which never echoes a value. Fix the co
   startup the host fails to start; later the serving view keeps serving). The same principal under another audience is
   accepted. Who: hosts that register their own `ShardRegistry` or publish their own views. Fix: build them from the
   configured shards and credentials.
+- **A custom read transport with an invalid shard** (#95). With a host-supplied `ShardRegistry` registered, a shard that
+  fails a check needing no backend profile (an over-long id, a malformed base URL or alias, an unsupported credential
+  type) used to reach the registry's factory, which could fail first with its own error, or be reported as
+  `Federation:Shards does not match the shards of the registered read transport ...`. The factory is now not resolved:
+  startup fails with the shard's own path-only message. A section overlay under a shard row whose key is not a decimal
+  index now fails with the shard-list message, which never echoes the key, instead of the overlay message naming it.
 - **Nested configuration.** A configuration added as a source (`AddConfiguration`) used to be read as one merged source,
   so a clear inside it (`null`, `""` or `[]`) could leave a lower grant or credential in force. A nested configuration
   root is now expanded into its own sources, in their own order and recursively, and the clear wins as for any other

@@ -501,6 +501,23 @@ public sealed class LayeredOverrideTests
     }
 
     /// <summary>
+    /// A section overlay under a shard row whose key is not a decimal index never reaches the overlay diagnostic, which
+    /// names the path: the row is refused by the shard-list check, which never echoes a key, so key text (here with a line
+    /// break and a secret-looking value) never appears in the startup failure (#95).
+    /// </summary>
+    [Fact]
+    public async Task ASectionOverlayUnderAMalformedShardKey_DoesNotEchoTheKey()
+    {
+        const string Key = "not-an-index\nsecret-like-9c0e";
+        Exception? failure = await TryStartAsync((outer, settings) => AddSectionOverlay(outer, settings, $"Federation:Shards:{Key}:Auth:Resource", "https://fhir.example"));
+
+        failure.ShouldNotBeNull();
+        failure.ToString().ShouldNotContain("not-an-index");
+        failure.ToString().ShouldNotContain("secret-like-9c0e");
+        failure.Message.ShouldContain("Federation:Shards");
+    }
+
+    /// <summary>
     /// A section overlay may supply any other setting. With writes off, <c>WriteRoles</c> and <c>WriteAuth</c> keep the
     /// presence-only rule: an overlay supplying them is neither read nor refused.
     /// </summary>
