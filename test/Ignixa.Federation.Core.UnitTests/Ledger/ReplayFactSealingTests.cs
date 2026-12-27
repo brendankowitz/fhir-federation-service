@@ -78,6 +78,7 @@ public sealed class ReplayFactSealingTests
     [Theory]
     [InlineData("limit")]
     [InlineData("missing")]
+    [InlineData("durability")]
     public async Task ARefusedRefill_Is503_AndCountsARefusal(string refusal)
     {
         const int Version = 7101;
@@ -86,6 +87,11 @@ public sealed class ReplayFactSealingTests
         {
             counter.Provision(Version, ReplayFactSealing.Limit - 4);
         }
+        else if (refusal == "durability")
+        {
+            counter.Provision(Version);
+            counter.ForceDelayedDurability();
+        }
 
         var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: 8);
         using var refusals = new RefusalListener();
@@ -93,6 +99,75 @@ public sealed class ReplayFactSealingTests
         await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
 
         refusals.Of(Version, refusal).ShouldBe(1);
+    }
+
+    // #141 (JXsVc): a take that the key version's remaining capacity, as last seen, cannot cover in whole blocks is refused
+    // before any refill, so no capacity is spent on a take that would fail anyway.
+    [Fact]
+    public async Task ATakeTheRemainingCapacityCannotCover_IsRefusedBeforeAnyRefill()
+    {
+        const int Version = 7142;
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(Version, ReplayFactSealing.Limit - (2 * PerRequest) + 1);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: 1);
+        using var refusals = new RefusalListener();
+        using (EncryptionAllotment spent = await sealing.TakeAsync(1, Ct))
+        {
+            // Started, so nothing returns. Seen: Limit - PerRequest + 1; PerRequest - 1 counts remain, one short of a take.
+            spent.Protector.Seal(Version, Plaintext, AssociatedData);
+        }
+
+        int calls = counter.Calls;
+        long reserved = counter.Reserved(Version);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct));
+
+        counter.Calls.ShouldBe(calls, "refused before any refill");
+        counter.Reserved(Version).ShouldBe(reserved, "no capacity was spent");
+        refusals.Of(Version, "limit").ShouldBe(1);
+    }
+
+    // #141 (JXsVi): a taker whose refill failed rechecks the pool, where an allotment returned meanwhile may cover it.
+    [Fact]
+    public async Task ATakerWhoseRefillFails_TakesWhatWasReturnedMeanwhile()
+    {
+        const int Version = 7143;
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(Version);
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: PerRequest);
+        EncryptionAllotment first = await sealing.TakeAsync(1, Ct);
+        counter.Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<EncryptionAllotment> second = sealing.TakeAsync(1, Ct);
+        await WaitUntilAsync(() => counter.Calls == 2);
+
+        first.Dispose();
+        counter.LoseNextReply();
+        counter.Hold.SetResult();
+
+        using EncryptionAllotment taken = await second;
+        taken.Remaining.ShouldBe(PerRequest);
+    }
+
+    // #131: the first time a sealer uses a key version, every refusal reason is reported at 0, so the first refusal is an
+    // increase the alert can see.
+    [Fact]
+    public async Task EveryRefusalReason_StartsAtZero_ForAKeyVersionInUse()
+    {
+        const int Version = 7141;
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(Version);
+        using var refusals = new RefusalListener();
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter);
+
+        using (await sealing.TakeAsync(1, Ct))
+        {
+        }
+
+        foreach (string reason in new[] { "limit", "missing", "durability", "unavailable" })
+        {
+            refusals.Reported(Version, reason).ShouldBeTrue(reason);
+            refusals.Of(Version, reason).ShouldBe(0, reason);
+        }
     }
 
     [Fact]
@@ -344,10 +419,29 @@ public sealed class ReplayFactSealingTests
     }
 
     /// <summary>Counts refusals by key version and reason while it lives.</summary>
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        while (!condition())
+        {
+            await Task.Delay(5, deadline.Token);
+        }
+    }
+
     private sealed class RefusalListener : IDisposable
     {
         private readonly MeterListener _listener = new();
         private readonly Dictionary<(int, string), long> _counts = [];
+        private readonly HashSet<(int, string)> _reported = [];
+
+        public bool Reported(int keyVersion, string reason)
+        {
+            lock (_counts)
+            {
+                return _reported.Contains((keyVersion, reason));
+            }
+        }
 
         public RefusalListener()
         {
@@ -372,6 +466,7 @@ public sealed class ReplayFactSealingTests
                 {
                     lock (_counts)
                     {
+                        _reported.Add((keyVersion, reason));
                         _counts[(keyVersion, reason)] = _counts.GetValueOrDefault((keyVersion, reason)) + value;
                     }
                 }

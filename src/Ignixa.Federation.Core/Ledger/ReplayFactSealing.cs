@@ -20,15 +20,25 @@ namespace Ignixa.Federation.Core.Ledger;
 /// </para>
 /// <para>
 /// <b>Refills.</b> One refill at a time per key version (single-flight); concurrent takers wait for it. A refill the counter
-/// refuses (at <see cref="Limit"/>, or with no provisioned counter) or cannot confirm (a timeout or a lost reply) adds
-/// nothing to memory and is the payload-free <see cref="PlacementUnavailableException"/>; an unconfirmed block stays counted
-/// and is never handed out. A crash loses what is in memory. So the durable count only grows, and covers every nonce.
+/// refuses (at <see cref="Limit"/>, with no provisioned counter, or because the database forces delayed durability) or
+/// cannot confirm (a timeout or a lost reply) adds nothing to memory and is the payload-free
+/// <see cref="PlacementUnavailableException"/>; an unconfirmed block stays counted and is never handed out. A taker whose
+/// refill failed takes from memory if an allotment returned meanwhile covers it, and fails otherwise. A take the key
+/// version's remaining capacity, as last seen, cannot cover in whole blocks is refused before any refill, so no capacity is
+/// spent on it. So the durable count only grows, and covers every nonce.
+/// </para>
+/// <para>
+/// <b>What a crash loses.</b> <see cref="MaxBlockSize"/> bounds one refill, not the loss: a crash loses every count this
+/// process holds and has not used, the unused counts in memory and the unused remainder of every outstanding allotment.
+/// A take larger than a block holds several blocks, so the loss can be several blocks. Lost counts are never reused; they
+/// only bring the next rotation closer.
 /// </para>
 /// <para>
 /// <b>Alerting.</b> <see cref="ReservedMetricName"/> gauges the reserved count of the key version this process currently
 /// seals under, as last seen by it, for the rotation alert at <see cref="AlertThreshold"/>; a version no longer current is
 /// not reported, so the alert clears once a new version is current. <see cref="RefusalsMetricName"/> counts refused refills
-/// by <c>reason</c> (<c>limit</c>, <c>missing</c>, <c>unavailable</c>). The host may also log; Core does not.
+/// by <c>reason</c> (<c>limit</c>, <c>missing</c>, <c>durability</c>, <c>unavailable</c>), each reported at 0 when this
+/// sealer first uses a key version, so a first refusal is an increase. The host may also log; Core does not.
 /// </para>
 /// <para>
 /// <b>No uncounted path.</b> A store takes this type, never a raw <see cref="IReplayFactProtector"/>, and seals only through
@@ -49,7 +59,10 @@ public sealed class ReplayFactSealing
     /// <summary>The default block size.</summary>
     public const int DefaultBlockSize = 1024;
 
-    /// <summary>The largest block size: a crash loses at most 2^16 of a key version's 2^28 counts.</summary>
+    /// <summary>
+    /// The largest block size: the most one refill reserves. It does not bound what a crash loses, which is every unused
+    /// count this process holds, in memory and in outstanding allotments (see the remarks).
+    /// </summary>
     public const int MaxBlockSize = 65536;
 
     /// <summary>The gauge of reserved counts per key version, tagged <c>key_version</c>.</summary>
@@ -62,7 +75,10 @@ public sealed class ReplayFactSealing
     private static readonly ConditionalWeakTable<ReplayFactSealing, object?> Live = new();
 
     private static readonly Counter<long> Refusals = FederationTelemetry.Meter.CreateCounter<long>(
-        RefusalsMetricName, "{refill}", "Refused encryption-counter refills, by key version and reason (limit, missing, unavailable).");
+        RefusalsMetricName, "{refill}", "Refused encryption-counter refills, by key version and reason (limit, missing, durability, unavailable).");
+
+    // Every refusal reason, each reported at 0 when a sealer first uses a key version.
+    private static readonly string[] RefusalReasons = ["limit", "missing", "durability", "unavailable"];
 
     private readonly IReplayFactProtector _protector;
     private readonly IEncryptionCounter _counter;
@@ -121,7 +137,7 @@ public sealed class ReplayFactSealing
         }
 
         int keyVersion = _protector.CurrentKeyVersion;
-        Pool pool = _pools.GetOrAdd(keyVersion, _ => new Pool());
+        Pool pool = PoolFor(keyVersion);
         while (true)
         {
             Task refill;
@@ -133,19 +149,45 @@ public sealed class ReplayFactSealing
                     return new EncryptionAllotment(this, _protector, keyVersion, count);
                 }
 
+                // Refused before any refill when the capacity last seen cannot cover the shortfall in whole blocks: the
+                // counter would grant blocks up to the limit and then refuse, spending capacity on a take that fails.
+                long blocks = (count - pool.Available + _blockSize - 1) / _blockSize;
+                if (_reserved.TryGetValue(keyVersion, out long seen) && seen + (blocks * _blockSize) > Limit)
+                {
+                    Refuse(keyVersion, "limit");
+                    throw new PlacementUnavailableException();
+                }
+
                 // Single-flight: the first short taker starts the refill, the rest wait for the same one.
                 pool.Refill ??= RefillAsync(pool, keyVersion);
                 refill = pool.Refill;
             }
 
-            await refill.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await refill.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (PlacementUnavailableException)
+            {
+                // The refill failed, but an allotment returned meanwhile may cover this take.
+                lock (pool)
+                {
+                    if (pool.Available >= count)
+                    {
+                        pool.Available -= count;
+                        return new EncryptionAllotment(this, _protector, keyVersion, count);
+                    }
+                }
+
+                throw;
+            }
         }
     }
 
     // Returns an allotment no encryption started from.
     internal void Return(int keyVersion, long count)
     {
-        Pool pool = _pools.GetOrAdd(keyVersion, _ => new Pool());
+        Pool pool = PoolFor(keyVersion);
         lock (pool)
         {
             pool.Available += count;
@@ -185,8 +227,14 @@ public sealed class ReplayFactSealing
                     Observe(keyVersion, reservation.Count);
                     Refuse(keyVersion, "limit");
                     throw new PlacementUnavailableException();
-                default:
+                case EncryptionReservationStatus.Missing:
                     Refuse(keyVersion, "missing");
+                    throw new PlacementUnavailableException();
+                case EncryptionReservationStatus.DurabilityForced:
+                    Refuse(keyVersion, "durability");
+                    throw new PlacementUnavailableException();
+                default:
+                    Refuse(keyVersion, "unavailable");
                     throw new PlacementUnavailableException();
             }
         }
@@ -217,6 +265,17 @@ public sealed class ReplayFactSealing
 
         return current.Select(pair => new Measurement<long>(pair.Value, new KeyValuePair<string, object?>("key_version", pair.Key)));
     }
+
+    // The key version's pool; the first use reports every refusal reason at 0 for it (#131).
+    private Pool PoolFor(int keyVersion) => _pools.GetOrAdd(keyVersion, version =>
+    {
+        foreach (string reason in RefusalReasons)
+        {
+            Refusals.Add(0, new KeyValuePair<string, object?>("key_version", version), new KeyValuePair<string, object?>("reason", reason));
+        }
+
+        return new Pool();
+    });
 
     private void Observe(int keyVersion, long reserved) =>
         _reserved.AddOrUpdate(keyVersion, reserved, (_, seen) => Math.Max(seen, reserved));

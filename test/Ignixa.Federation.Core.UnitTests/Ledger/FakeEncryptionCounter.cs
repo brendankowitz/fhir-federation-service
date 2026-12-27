@@ -13,6 +13,7 @@ internal sealed class FakeEncryptionCounter : IEncryptionCounter
     private readonly Dictionary<int, long> _reserved = [];
     private int _calls;
     private bool _loseNextReply;
+    private bool _durabilityForced;
 
     /// <summary>Gets or sets a gate every reserve waits on before it counts, to hold refills in flight.</summary>
     public TaskCompletionSource? Hold { get; set; }
@@ -38,6 +39,15 @@ internal sealed class FakeEncryptionCounter : IEncryptionCounter
         }
     }
 
+    /// <summary>Every reserve refuses, counting nothing, as a database with <c>DELAYED_DURABILITY = FORCED</c> does.</summary>
+    public void ForceDelayedDurability()
+    {
+        lock (_gate)
+        {
+            _durabilityForced = true;
+        }
+    }
+
     /// <summary>The next reserve counts, then reports failure: an uncertain outcome.</summary>
     public void LoseNextReply()
     {
@@ -57,6 +67,11 @@ internal sealed class FakeEncryptionCounter : IEncryptionCounter
 
         lock (_gate)
         {
+            if (_durabilityForced)
+            {
+                return EncryptionReservation.DurabilityForced;
+            }
+
             if (!_reserved.TryGetValue(keyVersion, out long reserved))
             {
                 return EncryptionReservation.Missing;

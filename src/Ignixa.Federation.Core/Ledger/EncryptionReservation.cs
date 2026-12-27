@@ -18,6 +18,12 @@ public enum EncryptionReservationStatus
 
     /// <summary>Nothing was reserved: the key version has no counter (it was never provisioned).</summary>
     Missing = 3,
+
+    /// <summary>
+    /// Nothing was reserved: the database acknowledges commits before they are durable (<c>DELAYED_DURABILITY = FORCED</c>),
+    /// so a crash could lose a reservation already handed out (#141).
+    /// </summary>
+    DurabilityForced = 4,
 }
 
 /// <summary>The definite outcome of one counter reservation. An uncertain outcome is never one of these: it throws.</summary>
@@ -32,10 +38,16 @@ public sealed record EncryptionReservation
     /// <summary>Gets the outcome when the key version has no counter.</summary>
     public static EncryptionReservation Missing { get; } = new(EncryptionReservationStatus.Missing, 0);
 
+    /// <summary>Gets the outcome when the database forces delayed durability.</summary>
+    public static EncryptionReservation DurabilityForced { get; } = new(EncryptionReservationStatus.DurabilityForced, 0);
+
     /// <summary>Gets what happened.</summary>
     public EncryptionReservationStatus Status { get; }
 
-    /// <summary>Gets the key version's reserved count after the call; 0 when <see cref="EncryptionReservationStatus.Missing"/>.</summary>
+    /// <summary>
+    /// Gets the key version's reserved count after the call; 0 when <see cref="EncryptionReservationStatus.Missing"/> or
+    /// <see cref="EncryptionReservationStatus.DurabilityForced"/>.
+    /// </summary>
     public long Count { get; }
 
     /// <summary>A reservation that succeeded, leaving <paramref name="count"/> reserved.</summary>
