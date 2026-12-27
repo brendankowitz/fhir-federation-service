@@ -327,9 +327,25 @@
     },
     {
       "name": "ledger",
-      "lastScript": "ledger/0002_intent",
-      "scriptsSha256": "98abb196df477e54d36563e27292bdc74a2723a2ace660dfff40a060b58af44a",
+      "lastScript": "ledger/0003_encryption_counter",
+      "scriptsSha256": "4c75195ce43a07138770f4b8d372a4dd658b85d1bac5d00a2090d819a7274b6c",
       "objects": [
+        {
+          "name": "CK_EncryptionCounter_KeyVersion",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([KeyVersion]>=(1))",
+            "table": "[EncryptionCounter]"
+          }
+        },
+        {
+          "name": "CK_EncryptionCounter_Reserved",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Reserved]>=(0) AND [Reserved]<=(268435456))",
+            "table": "[EncryptionCounter]"
+          }
+        },
         {
           "name": "CK_Intent_Facts",
           "type": "CHECK_CONSTRAINT",
@@ -360,6 +376,16 @@
           "parts": {
             "definition": "CHECK ([TargetGeneration]>(0) AND [TargetEpoch]>(0) AND len([TargetShardAlias])>=(1))",
             "table": "[Intent]"
+          }
+        },
+        {
+          "name": "EncryptionCounter",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [KeyVersion]": "int NOT NULL",
+            "column [Reserved]": "bigint NOT NULL",
+            "column order": "[KeyVersion], [Reserved]",
+            "index [PK_EncryptionCounter]": "PRIMARY KEY CLUSTERED ([KeyVersion] ASC)"
           }
         },
         {
@@ -398,6 +424,13 @@
             "column order": "[LedgerKey], [AdmissionId], [IdentityKey]",
             "index [IX_OperationIdentity_IdentityKey]": "NONCLUSTERED ([IdentityKey] ASC) INCLUDE ([AdmissionId])",
             "index [PK_OperationIdentity]": "PRIMARY KEY CLUSTERED ([LedgerKey] ASC, [IdentityKey] ASC)"
+          }
+        },
+        {
+          "name": "PK_EncryptionCounter",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[EncryptionCounter]"
           }
         },
         {
