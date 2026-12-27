@@ -15,8 +15,9 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// <para>
 /// <b>Lock order F → M → E → K → C.</b> Every unit first takes shared activation fence F: a shared lock on the singleton
 /// <c>[unit].[Activation]</c> row, read with <c>HOLDLOCK</c>, a locking read that never comes from the row-version store
-/// (so it is latest-committed under READ_COMMITTED_SNAPSHOT) and holds the lock until the transaction ends; activation
-/// itself will take it exclusively. Under F the unit requires the stored database
+/// (so it is latest-committed under READ_COMMITTED_SNAPSHOT) and holds the lock until the transaction ends. Activation
+/// and closure will take it exclusively, with an <c>XLOCK, HOLDLOCK, ROWLOCK</c> read as their first fenced statement
+/// (an update lock would not wait for the shared F of open units). Under F the unit requires the stored database
 /// name, <c>DB_NAME()</c> and the expected name to be equal, compared ordinally (so case, collation and trailing spaces
 /// never make two names equal), the stored activation to be the expected one, the gate to be open and the stored key
 /// lineage to be the configured one. Anything else, a missing row included, rolls back and throws

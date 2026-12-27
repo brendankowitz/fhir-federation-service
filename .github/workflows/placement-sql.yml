@@ -69,4 +69,4 @@ jobs:
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 101
+          --minimum-expected-tests 102

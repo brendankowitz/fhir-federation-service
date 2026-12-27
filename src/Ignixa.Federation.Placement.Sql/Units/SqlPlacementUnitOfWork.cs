@@ -31,7 +31,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private readonly SqlConnection _connection;
     private readonly SqlTransaction _transaction;
     private State _state = State.Open;
-    private int _effectiveChanges;
+    private bool _hasEffectiveChange;
     private bool _deadlockVictim;
     private bool _commitStarted;
     private PlacementUnitOutcome _outcome;
@@ -96,7 +96,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     internal void RecordEffectiveChange()
     {
         _ = Usable();
-        _effectiveChanges++;
+        _hasEffectiveChange = true;
     }
 
     /// <summary>
@@ -157,7 +157,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _commitStarted = true;
         EvidenceDraft[] frozen = [.. evidence];
 
-        if (_effectiveChanges > 0)
+        if (_hasEffectiveChange)
         {
             // An effective change needs its evidence appended and its seal verified, which A3.2 cannot do.
             await RollBackAsync().ConfigureAwait(false);

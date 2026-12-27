@@ -503,12 +503,12 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
     }
 
     /// <summary>
-    /// Closing the gate takes exclusive F (an exclusive, held lock on the same row) and waits for every open unit holding
-    /// shared F to end. A unit that opens while the close is still open is seen waiting behind it; once the close
-    /// commits, that unit gets 503, as does any unit opened afterwards.
+    /// Closing the gate takes exclusive F with its first fenced read, <c>XLOCK, HOLDLOCK, ROWLOCK</c> on the activation
+    /// row, and that read itself waits for every open unit holding shared F. A unit that opens while the close is still
+    /// open is seen waiting behind it; once the close commits, that unit gets 503, as does any unit opened afterwards.
     /// </summary>
     [Fact]
-    public async Task ClosingTheGate_WaitsForOpenUnits_AndUnitsAfterItGet503()
+    public async Task ClosingTheGate_WaitsForOpenUnitsAtItsFirstRead_AndUnitsAfterItGet503()
     {
         await using TestDatabase db = await ActivatedAsync();
         SqlPlacementUnits units = Units(db);
@@ -516,19 +516,14 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         await using var closer = new SqlConnection(db.ConnectionString);
         await closer.OpenAsync(Ct);
         await using var closing = (SqlTransaction)await closer.BeginTransactionAsync(Ct);
-        await using var command = new SqlCommand(
-            """
-            SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;
-            UPDATE [unit].[Activation] SET [GateState] = 'Closed' WHERE [Singleton] = 1;
-            """,
-            closer,
-            closing);
-        Task close;
+        await using var fence = new SqlCommand(
+            "SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;", closer, closing);
+        Task<object?> firstRead;
         try
         {
-            close = command.ExecuteNonQueryAsync(Ct);
+            firstRead = fence.ExecuteScalarAsync(Ct);
             await WaitForRowLockWaitAsync(db);
-            close.IsCompleted.ShouldBeFalse("the close waits for the open unit's shared F");
+            firstRead.IsCompleted.ShouldBeFalse("the closer's first read, not just its UPDATE, waits for the open unit's shared F");
 
             await open.CommitAsync([], Ct);
         }
@@ -537,8 +532,13 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             await open.DisposeAsync();
         }
 
+        (await firstRead.WaitAsync(Long, Ct)).ShouldBe("Open");
+        await using (var close = new SqlCommand("UPDATE [unit].[Activation] SET [GateState] = 'Closed' WHERE [Singleton] = 1;", closer, closing))
+        {
+            await close.ExecuteNonQueryAsync(Ct);
+        }
+
         // The close now holds exclusive F, uncommitted. A unit opening now must be seen waiting behind it.
-        await close.WaitAsync(Long, Ct);
         Task<SqlPlacementUnitOfWork> waiting = units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '2')), Ct);
         await WaitForRowLockWaitAsync(db);
         waiting.IsCompleted.ShouldBeFalse("the opening unit waits behind exclusive F");
@@ -546,6 +546,26 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         await closing.CommitAsync(Ct);
         await Should.ThrowAsync<PlacementUnavailableException>(() => waiting.WaitAsync(Long, Ct));
         await Should.ThrowAsync<PlacementUnavailableException>(() => units.BeginAsync(Set(Key(PlacementLockClass.Ledger, '3')), Ct));
+    }
+
+    /// <summary>
+    /// Why exclusive F is XLOCK and never UPDLOCK: an update lock is compatible with the shared F an open unit holds, so
+    /// an UPDLOCK read of the activation row completes at once instead of waiting for the unit.
+    /// </summary>
+    [Fact]
+    public async Task AnUpdlockRead_DoesNotWaitForAnOpenUnit_SoItIsNotExclusiveF()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await using SqlPlacementUnitOfWork open = await Units(db).BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct);
+        await using var reader = new SqlConnection(db.ConnectionString);
+        await reader.OpenAsync(Ct);
+        await using var transaction = (SqlTransaction)await reader.BeginTransactionAsync(Ct);
+        await using var read = new SqlCommand(
+            "SELECT [GateState] FROM [unit].[Activation] WITH (UPDLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;", reader, transaction);
+
+        (await read.ExecuteScalarAsync(Ct).WaitAsync(Long, Ct)).ShouldBe("Open", "the read completes while the unit still holds shared F");
+
+        await transaction.RollbackAsync(Ct);
     }
 
     /// <summary>
