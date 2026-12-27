@@ -235,7 +235,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   links fit inline keep working, and only creating or following a cached link answers 503 `transient`. There is no
   setting to restore the old behaviour. `FederationContinuationStoreDown` now fires on anything short of healthy, so the
   outage still pages, and `FederationReplicaDegraded` no longer raises a second ticket for this check. Load the updated
-  rules when you upgrade; with the old rules a store outage pages nothing. Readiness alone no longer shows that a
+  `FederationContinuationStoreDown` and `FederationReplicaDegraded` rules before upgrading any replica: with the old
+  rules an upgraded replica's store outage pages nothing, and the new ones also match older replicas. Readiness alone no longer shows that a
   replica can reach Redis (for example after a password rotation): check `continuation-redis` itself.
 
 ### Upgrade notes
