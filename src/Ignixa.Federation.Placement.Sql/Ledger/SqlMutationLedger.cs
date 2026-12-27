@@ -129,12 +129,34 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new PlacementUnavailableException();
         }
 
-        unit.RequireLocks(ClaimLocks(intent.Facts));
+        // Everything derivable is derived before any SQL: the locks and the change a winning claim registers. A protector
+        // failure here writes nothing; it still dooms the unit, like every failure in this claim.
+        PlacementLockKey[] locks;
+        UnitChange change;
+        try
+        {
+            locks = ClaimLocks(intent.Facts);
+            change = ClaimChange(intent);
+        }
+        catch
+        {
+            unit.Doom();
+            throw;
+        }
+
+        unit.RequireLocks(locks);
         ISqlUnitContext context = unit;
         bool won;
         try
         {
             won = await ClaimAsync(intent, context.Connection, context.Transaction, cancellationToken).ConfigureAwait(false);
+
+            // Only a winning insert is a change; a losing claim wrote nothing. Registration stays inside the scope that
+            // dooms the unit, so a winning insert can never be left in an open unit with no registered change.
+            if (won)
+            {
+                unit.RecordChange(change);
+            }
         }
         catch (SqlException sql)
         {
@@ -152,12 +174,6 @@ internal sealed class SqlMutationLedger : IMutationLedger
         {
             unit.Doom();
             throw;
-        }
-
-        // Only a winning insert is a change; a losing claim wrote nothing.
-        if (won)
-        {
-            unit.RecordChange(ClaimChange(intent));
         }
 
         return won;

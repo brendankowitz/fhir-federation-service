@@ -291,6 +291,11 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             await RollBackAsync().ConfigureAwait(false);
             throw;
         }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
 
         Guid attemptId = Guid.NewGuid();
         try
@@ -388,6 +393,11 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
         Commit = SqlUnitCommit.Committed;
         _state = State.Finished;
+
+        // Release the pooled connection now, not at disposal: settlement opens its own from the same pool, and a unit that
+        // kept this one could wait on itself (Max Pool Size=1) or exhaust a busy pool. Nothing runs on it after COMMIT.
+        await _transaction.DisposeAsync().ConfigureAwait(false);
+        await _connection.DisposeAsync().ConfigureAwait(false);
     }
 
     // The precommit sequence under F and K: read each chain's head latest-committed, append every record bound to its

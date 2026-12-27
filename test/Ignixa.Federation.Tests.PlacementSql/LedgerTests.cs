@@ -329,6 +329,39 @@ public sealed class LedgerTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
     }
 
+    /// <summary>
+    /// A protector that fails while the claim derives its change (the ledger chain's record key) fails it before any SQL,
+    /// and the unit is doomed: a body that swallows the failure and commits cannot commit anything. Before the fix the
+    /// record key was derived after the insert and outside the dooming scope, so this committed a bare claim.
+    /// </summary>
+    [Fact]
+    public async Task AProtectorThatFailsWhileTheClaimDerivesItsChange_LeavesNothingCommitted_EvenWhenTheBodySwallowsIt()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        SqlPlacementUnits units = await UnitsAsync(db);
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, new FailingRecordKeys(), Facts);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            try
+            {
+                await ledger.TryClaimAsync(intent, unit, Ct);
+            }
+            catch (InvalidOperationException)
+            {
+                // The body swallows the protector's failure and tries to commit what it has.
+            }
+
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+            unit.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        }
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(0);
+    }
+
     // A unit whose locks come from another key lineage than the store's is refused before any SQL; nothing is written.
     [Fact]
     public async Task AClaimInAUnitOfAnotherKeyLineage_IsRefused_AndWritesNothing()
@@ -636,6 +669,22 @@ public sealed class LedgerTests(SqlServerContainer sql)
         var facts = new LedgerReplayFacts(
             fixture.StableCaller, LedgerFixture.InteractionKind, token, fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, fixture.AdmissionId, fixture.Identities);
         return LedgerIntent.Create(federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, fixture.Identities), facts, keys);
+    }
+
+    /// <summary>The fixture's protector, except that deriving a chain's record key fails.</summary>
+    private sealed class FailingRecordKeys : IPlacementKeyProtector
+    {
+        public string KeyId => LedgerFixture.Keys.KeyId;
+
+        public PlacementLockKey ProtectLock(PlacementLockClass lockClass, PlacementFrame frame) => LedgerFixture.Keys.ProtectLock(lockClass, frame);
+
+        public string ProtectRecordKey(PlacementFrame chainFrame) => throw new InvalidOperationException("record key derivation failed");
+
+        public string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest) => LedgerFixture.Keys.ProtectFingerprint(canonicalRequest);
+
+        public string ProtectLedgerLookup(PlacementFrame ledgerFrame) => LedgerFixture.Keys.ProtectLedgerLookup(ledgerFrame);
+
+        public string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey) => LedgerFixture.Keys.ProtectIdempotencyKey(idempotencyKey);
     }
 
     private static Task<string> RowsAsync(TestDatabase db) =>

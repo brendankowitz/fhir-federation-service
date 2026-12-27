@@ -830,6 +830,21 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Receipt];")).ShouldBe(1);
     }
 
+    // 33 (#123 item 1): the unit releases its pooled connection after a confirmed COMMIT, before settlement opens its own,
+    // so with a pool of one connection a winning claim still commits and seals inline.
+    [Fact]
+    public async Task WithAPoolOfOneConnection_AWinningClaimCommitsAndSealsInline()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        string onePool = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 5 }.ConnectionString;
+
+        ClaimRun run = await ClaimAsync(Units(db, new DurableEvidenceStore(), onePool), Ledger(db), new LedgerFixture().Intent());
+
+        run.Failure.ShouldBeNull();
+        run.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+    }
+
     // Commits a winning claim whose own seal write fails: the attempt is committed and pending, and returned.
     private static async Task<Guid> CommitUnsealedAsync(TestDatabase db, SqlPlacementUnits units, DurableEvidenceStore store, LedgerFixture fixture)
     {
