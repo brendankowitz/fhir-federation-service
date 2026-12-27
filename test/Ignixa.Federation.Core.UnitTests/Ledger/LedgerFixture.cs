@@ -62,7 +62,15 @@ internal sealed class LedgerFixture
 
     public Target Target { get; }
 
-    public AdmissionBinding Binding() => new(LedgerKey, AdmissionId, Fingerprint, Target, Identities);
+    public AdmissionBinding Binding() => new(LedgerKey, AdmissionId, Fingerprint, Target, BoundInteraction(), Identities);
+
+    // The fixture binds one identity, so its kind is a standalone update or delete.
+    private DispatchInteraction BoundInteraction() => Interaction switch
+    {
+        "update" => DispatchInteraction.Update,
+        "delete" => DispatchInteraction.Delete,
+        _ => throw new InvalidOperationException("The fixture binds only an update or a delete."),
+    };
 
     public LedgerReplayFacts Facts(
         Guid? admissionId = null, string? fingerprint = null, IReadOnlyCollection<QualifiedIdentity>? identities = null, string? stableCaller = null) =>

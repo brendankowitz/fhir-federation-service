@@ -52,16 +52,16 @@ public sealed class IfMatchUpdateApplied : MonotonicDispatchProof
     internal override WriteCapability RequiredCapability => WriteCapability.MonotonicIfMatchUpdateApplied;
 
     /// <summary>
-    /// Gets whether <paramref name="binding"/> is a single conditional update of <see cref="Target"/>: its only identity,
-    /// with no sentinel, as a create target would have.
+    /// Gets whether <paramref name="binding"/> is a standalone conditional update of <see cref="Target"/>: its frozen
+    /// top-level interaction is <see cref="DispatchInteraction.Update"/>, and so (by the binding's shape rule) its only
+    /// identity is <see cref="Target"/> and it has no sentinel.
     /// </summary>
     /// <remarks>
-    /// The binding does not record each identity's interaction, so one update's successor says nothing about any other
-    /// bound identity: in a transaction a sibling entry may be a delete (indeterminate without a certified
-    /// <see cref="WriteCapability.Delete"/>) or another update that never applied. A multi-identity binding therefore
-    /// needs a proof of every frozen entry's effect (<see cref="WriteCapability.MonotonicTransactionApplied"/>), never
-    /// this one.
+    /// One update's successor says nothing about any other entry: in a transaction a sibling entry may be a delete
+    /// (indeterminate without a certified <see cref="WriteCapability.Delete"/>) or another update that never applied,
+    /// and a transaction with a single update entry is still a transaction. A transaction therefore needs a proof of
+    /// every frozen entry's effect (<see cref="WriteCapability.MonotonicTransactionApplied"/>), never this one.
     /// </remarks>
     internal override bool IsWithin(AdmissionBinding binding) =>
-        binding.Identities.Count == 1 && binding.Identities.Contains(Target) && !binding.Sentinels.ContainsKey(Target);
+        binding.Interaction == DispatchInteraction.Update && binding.Identities.Contains(Target);
 }

@@ -14,34 +14,51 @@ public sealed class AdmissionBinding
     /// <param name="admissionId">The sealed admission ID.</param>
     /// <param name="fingerprint">The keyed request fingerprint.</param>
     /// <param name="target">The pinned target and epoch.</param>
+    /// <param name="interaction">
+    /// The top-level interaction the admission dispatches, frozen with the binding. It fixes the binding's shape:
+    /// <see cref="DispatchInteraction.Update"/> and <see cref="DispatchInteraction.Delete"/> bind exactly one identity
+    /// and no sentinel; <see cref="DispatchInteraction.Create"/> binds exactly one identity and its sentinel;
+    /// <see cref="DispatchInteraction.Transaction"/> binds one or more entries, even when it holds a single update.
+    /// <see cref="DispatchInteraction.Update"/> means an update that cannot create: an upsert, which could create, is
+    /// never an <see cref="DispatchInteraction.Update"/> binding (V1 rejects upserts).
+    /// </param>
     /// <param name="identities">
     /// Every exact identity the admission mutates, each listed once and all on the target shard. A repeat is refused, not
     /// collapsed: the identity count is what a single-identity proof such as <see cref="IfMatchUpdateApplied"/> relies on.
     /// </param>
     /// <param name="sentinels">
     /// The sentinel frozen for each create entry, keyed by the entry's target in <paramref name="identities"/>;
-    /// <see langword="null"/> or empty when the admission has no create entry. The binding does not know which
-    /// identities are creates, so it cannot tell that one lacks its sentinel; dispatch corroboration, which knows each
-    /// entry's interaction, refuses a create without one.
+    /// <see langword="null"/> or empty when the admission has no create entry. The binding does not know which entries
+    /// of a transaction are creates, so it cannot tell that one lacks its sentinel; dispatch corroboration, which knows
+    /// each entry's interaction, refuses a create without one.
     /// </param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="interaction"/> is not a defined interaction.</exception>
     /// <exception cref="ArgumentException">
-    /// The identities are empty, not distinct, span another shard or include a reserved control id; or a sentinel is
-    /// <see langword="null"/>, keyed by an identity that is not bound, or shared by two targets.
+    /// The identities are empty, not distinct, span another shard or include a reserved control id; a sentinel is
+    /// <see langword="null"/>, keyed by an identity that is not bound, or shared by two targets; or the identities and
+    /// sentinels do not have the shape <paramref name="interaction"/> requires.
     /// </exception>
     public AdmissionBinding(
         string ledgerKey,
         Guid admissionId,
         string fingerprint,
         Target target,
+        DispatchInteraction interaction,
         IReadOnlyList<QualifiedIdentity> identities,
         IReadOnlyDictionary<QualifiedIdentity, SentinelId>? sentinels = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(identities);
+        if (!Enum.IsDefined(interaction))
+        {
+            throw new ArgumentOutOfRangeException(nameof(interaction), "Expected a defined dispatch interaction.");
+        }
+
         LedgerKey = EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey));
         AdmissionId = EvidenceGuard.Nonempty(admissionId, nameof(admissionId));
         Fingerprint = EvidenceGuard.Sha256Hex(fingerprint, nameof(fingerprint));
         Target = target;
+        Interaction = interaction;
         Identities = identities.ToFrozenSet();
         if (Identities.Count == 0 || Identities.Any(id => id is null || id.ShardAlias != target.ShardAlias))
         {
@@ -69,6 +86,19 @@ public sealed class AdmissionBinding
         {
             throw new ArgumentException("Expected a distinct sentinel for each create target.", nameof(sentinels));
         }
+
+        bool shaped = interaction switch
+        {
+            DispatchInteraction.Update or DispatchInteraction.Delete => Identities.Count == 1 && Sentinels.Count == 0,
+            DispatchInteraction.Create => Identities.Count == 1 && Sentinels.Count == 1,
+            _ => true,
+        };
+        if (!shaped)
+        {
+            throw new ArgumentException(
+                "Expected one identity and no sentinel for an update or delete, or one identity and its sentinel for a create.",
+                nameof(identities));
+        }
     }
 
     /// <summary>
@@ -85,6 +115,12 @@ public sealed class AdmissionBinding
 
     /// <summary>Gets the pinned target and epoch.</summary>
     public Target Target { get; }
+
+    /// <summary>
+    /// Gets the top-level interaction, frozen with the binding. A <see cref="DispatchInteraction.Transaction"/> stays a
+    /// transaction whatever its entries, so a proof that settles only a standalone update never settles one.
+    /// </summary>
+    public DispatchInteraction Interaction { get; }
 
     /// <summary>Gets all exact identities, including the originally assigned POST IDs.</summary>
     public FrozenSet<QualifiedIdentity> Identities { get; }

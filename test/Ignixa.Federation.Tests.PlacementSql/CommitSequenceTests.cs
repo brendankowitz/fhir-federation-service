@@ -945,7 +945,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         Guid admission = Guid.NewGuid();
         return LedgerIntent.Create(
             LedgerFixture.Federation,
-            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, identities),
+            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, identities),
             fixture.Facts(admissionId: admission, identities: identities),
             LedgerFixture.Keys);
     }

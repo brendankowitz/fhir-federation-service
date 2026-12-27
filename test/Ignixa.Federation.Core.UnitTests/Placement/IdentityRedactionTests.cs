@@ -49,8 +49,8 @@ public sealed class IdentityRedactionTests
             new string('0', 64), 1, 1, new ActivationVersion(Guid.NewGuid(), 0), new DeletePlacement(Identity),
             [new Assignment(Key, Identity.ShardAlias, 1, 1)], [Row]),
         [typeof(AdmissionBinding)] = new AdmissionBinding(
-            new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1), [Identity],
-            new Dictionary<QualifiedIdentity, SentinelId> { [Identity] = Sentinel }),
+            new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1), DispatchInteraction.Create,
+            [Identity], new Dictionary<QualifiedIdentity, SentinelId> { [Identity] = Sentinel }),
     };
 
     public static TheoryData<string> SampleTypes() => [.. Samples.Keys.Select(type => type.FullName!)];
@@ -105,8 +105,11 @@ public sealed class IdentityRedactionTests
             Should.Throw<ArgumentOutOfRangeException>(() => new IdentityRecord(Identity, Key, 0, IdentityState.Reserved, Owner)),
             Should.Throw<ArgumentOutOfRangeException>(() => new IdentityRecord(Identity, Key, 1, (IdentityState)99, Owner)),
             Should.Throw<ArgumentException>(() => new AdmissionBinding(
-                new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1),
+                new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1), DispatchInteraction.Transaction,
                 [Identity, Sentinel.For(Identity)])),
+            Should.Throw<ArgumentException>(() => new AdmissionBinding(
+                new string('a', 64), Guid.NewGuid(), new string('b', 64), new Target(Identity.ShardAlias, 1, 1), DispatchInteraction.Update,
+                [Identity], new Dictionary<QualifiedIdentity, SentinelId> { [Identity] = Sentinel })),
             Should.Throw<ArgumentException>(() => new LineageWitness(
                 Marker.For(ShardAlias.Parse("other"), Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
             Should.Throw<ArgumentException>(() => new LineageWitness(

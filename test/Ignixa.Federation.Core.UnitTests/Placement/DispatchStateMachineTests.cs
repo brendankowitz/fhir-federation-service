@@ -181,7 +181,8 @@ public sealed class DispatchStateMachineTests
     {
         public Run()
         {
-            Claimed = new DispatchState(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, new(East, 1, 3), [X]));
+            Claimed = new DispatchState(
+                new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, new(East, 1, 3), DispatchInteraction.Update, [X]));
             var authorization = new ClaimAuthorization(Claimed, Authority, Fingerprint);
             Dispatched = Claimed.Authorize(authorization, Deadline);
             Holder = authorization.Permit.Consume(new string('d', 64));

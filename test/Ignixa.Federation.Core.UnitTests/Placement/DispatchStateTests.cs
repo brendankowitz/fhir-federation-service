@@ -35,9 +35,10 @@ public sealed class DispatchStateTests
     {
         SentinelId sentinel = SentinelId.New();
 
-        var binding = new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, [X, Y],
+        var binding = new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, DispatchInteraction.Transaction, [X, Y],
             new Dictionary<QualifiedIdentity, SentinelId> { [X] = sentinel });
 
+        binding.Interaction.ShouldBe(DispatchInteraction.Transaction);
         binding.Sentinels.Count.ShouldBe(1);
         binding.Sentinels[X].ShouldBe(sentinel);
         binding.SentinelIdentities.ShouldBe([sentinel.For(X)]);
@@ -47,9 +48,49 @@ public sealed class DispatchStateTests
     [Fact]
     public void Binding_WithoutSentinels_HasNone()
     {
-        new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, [X]).Sentinels.ShouldBeEmpty();
-        new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, [X], new Dictionary<QualifiedIdentity, SentinelId>())
+        new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, DispatchInteraction.Update, [X]).Sentinels.ShouldBeEmpty();
+        new AdmissionBinding(
+                LedgerKey, Scope.AdmissionId, Fingerprint, Owner, DispatchInteraction.Delete, [X], new Dictionary<QualifiedIdentity, SentinelId>())
             .SentinelIdentities.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(DispatchInteraction.Update)]
+    [InlineData(DispatchInteraction.Delete)]
+    public void Binding_OfAStandaloneUpdateOrDelete_HoldsOneIdentityAndNoSentinel(DispatchInteraction interaction)
+    {
+        Bind(interaction, [X], []).Interaction.ShouldBe(interaction);
+
+        Should.Throw<ArgumentException>(() => Bind(interaction, [X, Y], []));
+        Should.Throw<ArgumentException>(() => Bind(interaction, [X], new() { [X] = SentinelId.New() }));
+    }
+
+    [Fact]
+    public void Binding_OfAStandaloneCreate_HoldsOneIdentityAndItsSentinel()
+    {
+        SentinelId sentinel = SentinelId.New();
+
+        Bind(DispatchInteraction.Create, [X], new() { [X] = sentinel }).Sentinels[X].ShouldBe(sentinel);
+
+        Should.Throw<ArgumentException>(() => Bind(DispatchInteraction.Create, [X], []));
+        Should.Throw<ArgumentException>(() => Bind(DispatchInteraction.Create, [X, Y], new() { [X] = sentinel }));
+        Should.Throw<ArgumentException>(
+            () => Bind(DispatchInteraction.Create, [X, Y], new() { [X] = sentinel, [Y] = SentinelId.New() }));
+    }
+
+    [Fact]
+    public void Binding_OfATransaction_KeepsItsInteraction_EvenWithOneEntry()
+    {
+        // A one-entry transaction is still a transaction: its shape alone never makes it a standalone update.
+        Bind(DispatchInteraction.Transaction, [X], []).Interaction.ShouldBe(DispatchInteraction.Transaction);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(99)]
+    public void Binding_RefusesAnUndefinedInteraction(int value)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(() => Bind((DispatchInteraction)value, [X], []));
     }
 
     [Fact]
@@ -814,7 +855,7 @@ public sealed class DispatchStateTests
     // A holder-NotSent DefinitelyNotApplied for any scope, from a live dispatch of that scope.
     private static DispatchEvidence NotSent(DispatchScope scope)
     {
-        var claimed = new DispatchState(new AdmissionBinding(LedgerKey, scope.AdmissionId, Fingerprint, Owner, [X]));
+        var claimed = new DispatchState(new AdmissionBinding(LedgerKey, scope.AdmissionId, Fingerprint, Owner, DispatchInteraction.Update, [X]));
         var authorization = new ClaimAuthorization(claimed, AuthorityFor(scope), Fingerprint);
         DispatchState dispatched = claimed.Authorize(authorization, Deadline);
         return NotSent(dispatched, authorization.Permit.Consume(ConsumptionHash)).Outcome;
@@ -825,10 +866,15 @@ public sealed class DispatchStateTests
         WholeDispatchCertification.FromDrainedHistory(fence, locked, HistoryHash));
 
     private static DispatchState Claim(params QualifiedIdentity[] identities) =>
-        new(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, identities));
+        new(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, DispatchInteraction.Transaction, identities));
 
+    // A transaction binds any count of identities and sentinels, so only the rules common to every interaction apply.
     private static AdmissionBinding Bind(QualifiedIdentity[] identities, Dictionary<QualifiedIdentity, SentinelId> sentinels) =>
-        new(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, identities, sentinels);
+        Bind(DispatchInteraction.Transaction, identities, sentinels);
+
+    private static AdmissionBinding Bind(
+        DispatchInteraction interaction, QualifiedIdentity[] identities, Dictionary<QualifiedIdentity, SentinelId> sentinels) =>
+        new(LedgerKey, Scope.AdmissionId, Fingerprint, Owner, interaction, identities, sentinels);
 
     private static DispatchState Dispatch(params QualifiedIdentity[] identities)
     {

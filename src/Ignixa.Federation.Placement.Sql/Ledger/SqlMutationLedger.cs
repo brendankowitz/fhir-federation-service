@@ -427,25 +427,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             return null;
         }
 
-        LedgerReplayFacts facts;
-        LedgerRecord record;
-        try
-        {
-            if (identities.Any(identity => identity.AdmissionId != stored.AdmissionId))
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            var target = new Target(ShardAlias.Parse(stored.Alias), stored.Generation, stored.Epoch);
-            facts = LedgerReplayFacts.Open(_opener, ledgerKey, target, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
-            record = LedgerRecord.Restore(
-                _federation, ledgerKey, stored.State, target, stored.AdmissionId, facts, [.. identities.Select(identity => identity.Key)], stored.Version, _keys);
-        }
-        catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
-        {
-            // The stored row does not verify: tampered, sealed for another L, or inconsistent with its facts.
-            throw new PlacementUnavailableException();
-        }
+        LedgerRecord record = Verify(_federation, _keys, _opener, ledgerKey, stored, identities);
 
         // A record is returned only once its attempt is settled: while the latest attempt on the ledger key has no seal
         // row, the committed row may never be sealed, so the read fails closed rather than return an unsealed record.
@@ -454,7 +436,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             await using var latest = new SqlCommand(LatestLedgerAttempt, connection, transaction);
             latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32)
             {
-                Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(facts)).Keyed),
+                Value = Convert.FromHexString(_keys.ProtectLock(PlacementLockClass.Ledger, LedgerFrame(record.Facts)).Keyed),
             });
             if (await latest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not 1)
             {
@@ -491,5 +473,37 @@ internal sealed class SqlMutationLedger : IMutationLedger
     private static bool IsSha256Hex(string? value) =>
         value is { Length: 64 } && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
-    private sealed record StoredIntent(string State, Guid AdmissionId, string Alias, long Generation, long Epoch, int KeyVersion, byte[] Facts, ulong Version);
+    /// <summary>
+    /// Opens and restores a stored row and its identity rows. A row that does not verify (tampered, sealed for another L,
+    /// inconsistent with its facts, or holding an interaction kind no claim admits) is the payload-free unavailable
+    /// failure, never the <see cref="ArgumentException"/> a caller's bad input gets.
+    /// </summary>
+    /// <exception cref="PlacementUnavailableException">The stored row does not verify.</exception>
+    internal static LedgerRecord Verify(
+        string federation,
+        IPlacementKeyProtector keys,
+        IReplayFactProtector opener,
+        string ledgerKey,
+        StoredIntent stored,
+        IReadOnlyList<(string Key, Guid AdmissionId)> identities)
+    {
+        try
+        {
+            if (identities.Any(identity => identity.AdmissionId != stored.AdmissionId))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            var target = new Target(ShardAlias.Parse(stored.Alias), stored.Generation, stored.Epoch);
+            LedgerReplayFacts facts = LedgerReplayFacts.Open(opener, ledgerKey, target, new ReplayFactsEnvelope(stored.KeyVersion, stored.Facts));
+            return LedgerRecord.Restore(
+                federation, ledgerKey, stored.State, target, stored.AdmissionId, facts, [.. identities.Select(identity => identity.Key)], stored.Version, keys);
+        }
+        catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    internal sealed record StoredIntent(string State, Guid AdmissionId, string Alias, long Generation, long Epoch, int KeyVersion, byte[] Facts, ulong Version);
 }

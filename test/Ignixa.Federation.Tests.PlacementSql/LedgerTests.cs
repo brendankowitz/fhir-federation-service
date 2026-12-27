@@ -501,7 +501,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture(interactionKind: interactionKind);
         Dictionary<QualifiedIdentity, SentinelId>? sentinels = withSentinel ? new() { [fixture.Identities[0]] = SentinelId.New() } : null;
-        var binding = new AdmissionBinding(fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, fixture.Identities, sentinels);
+        // A transaction binding admits any sentinel map, so only the claim's own kind and sentinel gate refuses it.
+        var binding = new AdmissionBinding(
+            fixture.LedgerKey, fixture.AdmissionId, fixture.Fingerprint, fixture.Target, DispatchInteraction.Transaction, fixture.Identities, sentinels);
         LedgerIntent intent = LedgerIntent.Create(LedgerFixture.Federation, binding, fixture.Facts(), LedgerFixture.Keys);
         SqlPlacementUnits units = await UnitsAsync(db);
 
@@ -733,9 +735,12 @@ public sealed class LedgerTests(SqlServerContainer sql)
     {
         Guid admission = Guid.NewGuid();
         QualifiedIdentity[] frozen = identities ?? fixture.Identities;
+
+        // The fixture's kind is "update", which binds one identity; more than one can only be a transaction's entries.
+        DispatchInteraction interaction = frozen.Length == 1 ? DispatchInteraction.Update : DispatchInteraction.Transaction;
         return LedgerIntent.Create(
             LedgerFixture.Federation,
-            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, frozen),
+            new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, interaction, frozen),
             fixture.Facts(admissionId: admission, identities: frozen),
             LedgerFixture.Keys);
     }
@@ -749,7 +754,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         string fingerprint = keys.ProtectFingerprint(Encoding.UTF8.GetBytes(fixture.Body));
         var facts = new LedgerReplayFacts(
             fixture.StableCaller, LedgerFixture.InteractionKind, token, fingerprint, LedgerFixture.CallerScopeHash, LedgerFixture.GrantDigest, fixture.AdmissionId, fixture.Identities);
-        return LedgerIntent.Create(federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, fixture.Identities), facts, keys);
+        return LedgerIntent.Create(
+            federation, new AdmissionBinding(ledgerKey, fixture.AdmissionId, fingerprint, fixture.Target, DispatchInteraction.Update, fixture.Identities), facts, keys);
     }
 
     /// <summary>The fixture's protector, except that deriving a chain's record key fails.</summary>

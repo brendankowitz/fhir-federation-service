@@ -52,7 +52,10 @@ public sealed class LedgerRecord
     /// <param name="keys">The federation identity key protector.</param>
     /// <returns>The record.</returns>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Any stored value disagrees with what the facts recompute, or the state is not <c>Claimed</c>.</exception>
+    /// <exception cref="ArgumentException">
+    /// Any stored value disagrees with what the facts recompute, the state is not <c>Claimed</c>, the stored interaction
+    /// kind is not <c>update</c> or <c>delete</c> (ordinal), or the identities do not have that interaction's shape.
+    /// </exception>
     public static LedgerRecord Restore(
         string federation,
         string ledgerKey,
@@ -82,7 +85,17 @@ public sealed class LedgerRecord
             throw new ArgumentException("The stored operation identities differ from the replay facts.", nameof(identityKeys));
         }
 
-        var binding = new AdmissionBinding(ledgerKey, admissionId, facts.Fingerprint, target, [.. facts.Identities]);
+        var binding = new AdmissionBinding(ledgerKey, admissionId, facts.Fingerprint, target, InteractionOf(facts), [.. facts.Identities]);
         return new LedgerRecord(DispatchState.Restore(binding, transition, sendDeadline: null, permitCommitment: null, authority: null), facts, stored, version);
     }
+
+    // The stored interaction kind, matched ordinally, is the binding's top-level interaction. A claim admits only kinds
+    // that cannot create (V1 rejects upserts), so any other stored kind is inconsistent data, never a guess. #118, or the
+    // catalog slice, widens this vocabulary when it admits more kinds, never before.
+    private static DispatchInteraction InteractionOf(LedgerReplayFacts facts) => facts.InteractionKind switch
+    {
+        "update" => DispatchInteraction.Update,
+        "delete" => DispatchInteraction.Delete,
+        _ => throw new ArgumentException("The stored interaction kind is not one a claim admits.", nameof(facts)),
+    };
 }

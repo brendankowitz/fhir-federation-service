@@ -119,12 +119,37 @@ public sealed class MonotonicResolutionTests
     {
         Should.Throw<InvalidOperationException>(() => Unknown().Resolve(Proof(target: Stranger), Lineage, Certified));
 
-        DispatchState create = Unknown([Created], withSentinel: Created);
+        DispatchState create = Unknown([Created], withSentinel: Created, interaction: DispatchInteraction.Create);
         Should.Throw<InvalidOperationException>(() => create.Resolve(Proof(target: Created), Lineage, Certified));
     }
 
-    // The binding records no interaction per identity, so one update's successor proves nothing about a sibling entry:
-    // a delete (Q-P2 leaves its success indeterminate) or another update that never applied. Only a proof of every
+    // A delete of the proof's target is not an update of it: the frozen interaction, not the identity, decides.
+    [Fact]
+    public void Resolve_RefusesAStandaloneDeleteOfTheTarget()
+    {
+        DispatchState delete = Unknown([Updatee], interaction: DispatchInteraction.Delete);
+
+        Should.Throw<InvalidOperationException>(() => delete.Resolve(Proof(), Lineage, Certified));
+        delete.Transition.ShouldBe(EvidenceTransitions.Unknown);
+    }
+
+    // A transaction with one update entry is still a transaction: its top-level response is not the update's, so the
+    // capability certified for a standalone conditional update proves nothing about it, fresh or restored.
+    [Fact]
+    public void Resolve_RefusesAOneEntryTransaction_AndTheStateStaysUnknown()
+    {
+        DispatchState unknown = Unknown([Updatee], interaction: DispatchInteraction.Transaction);
+
+        Should.Throw<InvalidOperationException>(() => unknown.Resolve(Proof(), Lineage, Certified));
+        Should.Throw<InvalidOperationException>(() => Restore(unknown).Resolve(Proof(), Lineage, Certified));
+
+        unknown.Transition.ShouldBe(EvidenceTransitions.Unknown);
+        unknown.ResolutionBasis.ShouldBeNull();
+        unknown.Blocks([Updatee]).ShouldBeTrue();
+    }
+
+    // A transaction's binding records no interaction per entry, so one update's successor proves nothing about a sibling
+    // entry: a delete (Q-P2 leaves its success indeterminate) or another update that never applied. Only a proof of every
     // frozen entry's effect could settle these; certifying the single-update capability must not.
     [Theory]
     [InlineData("update-and-delete")]
@@ -134,9 +159,9 @@ public sealed class MonotonicResolutionTests
     {
         DispatchState unknown = shape switch
         {
-            "update-and-delete" => Unknown([Updatee, Deletee]),
-            "update-and-update" => Unknown([Updatee, SecondUpdatee]),
-            _ => Unknown([Updatee, Created], withSentinel: Created),
+            "update-and-delete" => Unknown([Updatee, Deletee], interaction: DispatchInteraction.Transaction),
+            "update-and-update" => Unknown([Updatee, SecondUpdatee], interaction: DispatchInteraction.Transaction),
+            _ => Unknown([Updatee, Created], withSentinel: Created, interaction: DispatchInteraction.Transaction),
         };
 
         Should.Throw<InvalidOperationException>(() => unknown.Resolve(Proof(), Lineage, Certified));
@@ -240,14 +265,20 @@ public sealed class MonotonicResolutionTests
         new(scope ?? Scope, lineage ?? Lineage, pin ?? Certified.Pin, Evidence, target ?? Updatee, expectedVersion, Evidence, Evidence);
 
     // A single conditional update by default: the only binding an IfMatchUpdateApplied proof can settle.
-    private static DispatchState Claim(IReadOnlyList<QualifiedIdentity>? identities = null, QualifiedIdentity? withSentinel = null) =>
+    private static DispatchState Claim(
+        IReadOnlyList<QualifiedIdentity>? identities = null,
+        QualifiedIdentity? withSentinel = null,
+        DispatchInteraction interaction = DispatchInteraction.Update) =>
         new(new AdmissionBinding(
-            LedgerKey, Scope.AdmissionId, Fingerprint, new Target(East, 1, 3), identities ?? [Updatee],
+            LedgerKey, Scope.AdmissionId, Fingerprint, new Target(East, 1, 3), interaction, identities ?? [Updatee],
             withSentinel is null ? null : new Dictionary<QualifiedIdentity, SentinelId> { [withSentinel] = SentinelId.New() }));
 
-    private static DispatchState Unknown(IReadOnlyList<QualifiedIdentity>? identities = null, QualifiedIdentity? withSentinel = null)
+    private static DispatchState Unknown(
+        IReadOnlyList<QualifiedIdentity>? identities = null,
+        QualifiedIdentity? withSentinel = null,
+        DispatchInteraction interaction = DispatchInteraction.Update)
     {
-        DispatchState claimed = Claim(identities, withSentinel);
+        DispatchState claimed = Claim(identities, withSentinel, interaction);
         var authorization = new ClaimAuthorization(claimed, Authority, Fingerprint);
         DispatchState dispatched = claimed.Authorize(authorization, Deadline);
         authorization.Permit.Consume(ConsumptionHash);

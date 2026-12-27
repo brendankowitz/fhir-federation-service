@@ -218,7 +218,8 @@ public sealed class NotSentProofTests
 
     private static DispatchEvidence Finished(DispatchScope scope) => new(scope, DispatchFact.Finished, LedgerKey);
 
-    private static DispatchState Claim() => new(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, new Target(East, 1, 3), [X]));
+    private static DispatchState Claim() =>
+        new(new AdmissionBinding(LedgerKey, Scope.AdmissionId, Fingerprint, new Target(East, 1, 3), DispatchInteraction.Update, [X]));
 
     private static (DispatchState Dispatched, ConsumedCapability Holder) LiveDispatch()
     {

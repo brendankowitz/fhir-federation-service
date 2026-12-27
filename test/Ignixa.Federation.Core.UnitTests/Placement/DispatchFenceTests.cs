@@ -214,7 +214,7 @@ public sealed class DispatchFenceTests
     private static DispatchState Claimed(ShardAlias shard)
     {
         var identity = new QualifiedIdentity(shard, ResourceType.Parse("Patient"), ResourceId.Parse("x"));
-        return new DispatchState(new AdmissionBinding(Hash, Guid.NewGuid(), Hash, new Target(shard, 1, 3), [identity]));
+        return new DispatchState(new AdmissionBinding(Hash, Guid.NewGuid(), Hash, new Target(shard, 1, 3), DispatchInteraction.Update, [identity]));
     }
 
     private static DispatchState Dispatched(Guid activationId, DispatchEpoch epoch)

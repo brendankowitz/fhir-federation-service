@@ -123,4 +123,39 @@ public sealed class LedgerIntentTests
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), [new string('f', 64)], 1, LedgerFixture.Keys));
         Should.Throw<ArgumentException>(() => LedgerRecord.Restore(LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Dispatched, fixture.Target, fixture.AdmissionId, fixture.Facts(), keys, 1, LedgerFixture.Keys));
     }
+
+    // The stored kind is the binding's frozen top-level interaction, so a restored update stays eligible for the
+    // capability certified for a standalone update, and a restored delete never is.
+    [Theory]
+    [InlineData("update", DispatchInteraction.Update)]
+    [InlineData("delete", DispatchInteraction.Delete)]
+    public void Restore_FreezesTheStoredKindAsTheBindingsInteraction(string kind, DispatchInteraction expected)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+
+        LedgerRecord record = LedgerRecord.Restore(
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, fixture.Facts(), fixture.Intent().IdentityKeys, 1, LedgerFixture.Keys);
+
+        record.Binding.Interaction.ShouldBe(expected);
+    }
+
+    // A kind no claim admits, or an admitted kind spelled otherwise, is inconsistent stored data: the match is ordinal and
+    // never guesses an interaction.
+    [Theory]
+    [InlineData("create")]
+    [InlineData("transaction")]
+    [InlineData("patch")]
+    [InlineData("Update")]
+    [InlineData("DELETE")]
+    [InlineData(" update")]
+    public void Restore_RefusesAStoredKindNoClaimAdmits(string kind)
+    {
+        var fixture = new LedgerFixture(interactionKind: kind);
+        LedgerReplayFacts facts = fixture.Facts();
+        string[] keys = LedgerIntent.IdentityKeysOf(facts, LedgerFixture.Keys);
+
+        Should.Throw<ArgumentException>(() => LedgerRecord.Restore(
+            LedgerFixture.Federation, fixture.LedgerKey, EvidenceTransitions.Claimed, fixture.Target, fixture.AdmissionId, facts, keys, 1, LedgerFixture.Keys))
+            .ParamName.ShouldBe("facts");
+    }
 }

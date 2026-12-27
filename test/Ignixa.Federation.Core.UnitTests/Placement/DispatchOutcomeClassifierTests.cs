@@ -575,6 +575,7 @@ public sealed class DispatchOutcomeClassifierTests
         AdmissionId,
         new string('b', 64),
         new Target(Reserved.ShardAlias, 1, 1),
+        DispatchInteraction.Transaction,
         [.. identities],
         creates.ToDictionary(target => target, _ => SentinelId.New()));
 

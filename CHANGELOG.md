@@ -269,6 +269,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unreachable until a provider meets the new **Lineage exclusion** obligations, and writes stay disabled. See
   [Lineage exclusion](docs/vnext/write-placement.md#lineage-exclusion).
 
+- **Core placement: the admission binding freezes the request's top-level interaction (vNext
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139)).** `AdmissionBinding` takes a required
+  `DispatchInteraction` (now public) and refuses a shape the interaction cannot have: a standalone update or delete
+  binds one identity and no sentinel, a standalone create one identity and its sentinel, and a transaction one or
+  more identities. An update binding is update-only, never an upsert. Monotonic resolution with
+  `IfMatchUpdateApplied` now requires a standalone update, so a transaction holding a single update entry no longer
+  passes as one; the restored state rechecks the frozen interaction. `LedgerRecord.Restore` takes the interaction from
+  the stored kind by an ordinal match on `update` or `delete`, the only kinds a claim admits, and the SQL ledger's read
+  reports any other stored kind as unavailable (`503`). Writes stay disabled. See
+  [Capability status](docs/vnext/write-placement.md#capability-status).
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
