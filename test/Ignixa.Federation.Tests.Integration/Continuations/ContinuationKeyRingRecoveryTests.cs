@@ -82,23 +82,28 @@ public sealed class ContinuationKeyRingRecoveryTests
     public async Task KeyRevokedOnTheShare_StopsWorkingOnEveryReplica_WithinACycle()
     {
         using var ring = new RingDirectory();
-        using SearchHost first = Replica(ring, timing: Fast);
-        using SearchHost second = Replica(ring, timing: Fast);
+        using var open = new ManualResetEventSlim(initialState: true);
+        var cycles = new CycleReads[] { new(), new() };
+        using SearchHost first = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: cycles[0].OnRead));
+        using SearchHost second = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: cycles[1].OnRead));
         string issued = await FirstNextAsync(first);
         Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
 
         // A replacement already on the share, so the revocation is the only change the replicas see afterwards.
         ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
-        await UntilFollowedAsync(second, issued, HttpStatusCode.OK);
+        await CycleReads.CompletedAfterAsync(cycles);
+        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
         using (ServiceProvider writer = ring.Writer())
         {
             writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
         }
 
-        // Within a check on each replica; polled rather than slept, so a slow cycle on a loaded machine isn't a failure.
-        await UntilFollowedAsync(first, issued, HttpStatusCode.BadRequest);
-        await UntilFollowedAsync(second, issued, HttpStatusCode.BadRequest);
+        // Within one check: once each replica has completed a check that read the ring after the revocation, the very next
+        // request is refused there.
+        await CycleReads.CompletedAfterAsync(cycles);
+        (await first.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
         await ShouldRedeemEachOthersLinksAsync([first, second]);
         ring.KeyFiles.Length.ShouldBe(2);
     }
@@ -1056,17 +1061,30 @@ public sealed class ContinuationKeyRingRecoveryTests
             throw new NotSupportedException();
     }
 
-    // Follows the link until it answers the status, within 10 s: for a change the replica makes within one check.
-    private static async Task UntilFollowedAsync(SearchHost replica, string link, HttpStatusCode status)
+    // Counts a replica's own ring checks by their reads of the share, leaving out Data Protection's refreshes.
+    private sealed class CycleReads
     {
-        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        guard.CancelAfter(TimeSpan.FromSeconds(10));
-        HttpStatusCode last;
-        while ((last = (await replica.FollowAsync(link)).StatusCode) != status)
+        private int _reads;
+
+        public void OnRead()
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(100), guard.Token);
+            if (!Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _reads);
+            }
         }
 
-        last.ShouldBe(status);
+        // Waits until every replica has completed a check whose read began after this call. Checks run one at a time and
+        // one that takes the ring lock reads twice, so a third read means the first check that began afterwards is done.
+        public static async Task CompletedAfterAsync(CycleReads[] replicas)
+        {
+            int[] from = [.. replicas.Select(r => Volatile.Read(ref r._reads))];
+            using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            guard.CancelAfter(TimeSpan.FromSeconds(30));
+            while (replicas.Select((r, i) => Volatile.Read(ref r._reads) - from[i]).Any(d => d < 3))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(20), guard.Token);
+            }
+        }
     }
 }

@@ -557,8 +557,11 @@ public sealed class FederationMetricsTests
     public async Task DisposingTheProviderUnderAFlush_AfterAnExpiredShutdownToken_NeverThrows_AndIsBounded()
     {
         const int Runs = 3;
-        int unobserved = 0;
-        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) => Interlocked.Increment(ref unobserved);
+
+        // The event is process-wide: another test's leftover task can surface here. Only a fault from the export path (the
+        // OpenTelemetry SDK or exporter, or the host's export composition) fails this test; any other is printed in full.
+        var unobserved = new ConcurrentQueue<Exception>();
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e) => unobserved.Enqueue(e.Exception);
         TaskScheduler.UnobservedTaskException += OnUnobserved;
         var disposals = new List<TimeSpan>();
         try
@@ -622,7 +625,18 @@ public sealed class FederationMetricsTests
 
         TestContext.Current.SendDiagnosticMessage(
             $"Disposal under a flush (s): {string.Join(", ", disposals.Select(d => d.TotalSeconds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)))}");
-        unobserved.ShouldBe(0);
+        static bool FromTheExportPath(Exception fault) =>
+            fault.ToString() is var text
+            && (text.Contains("OpenTelemetry", StringComparison.Ordinal)
+                || text.Contains(nameof(FederationMetricsComposition), StringComparison.Ordinal));
+        Exception[] faults = [.. unobserved];
+        foreach (Exception other in faults.Where(f => !FromTheExportPath(f)))
+        {
+            TestContext.Current.SendDiagnosticMessage($"Unobserved task exception from outside the export path (not failing this test):{Environment.NewLine}{other}");
+            TestContext.Current.TestOutputHelper?.WriteLine($"Unobserved task exception from outside the export path:{Environment.NewLine}{other}");
+        }
+
+        faults.Where(FromTheExportPath).Select(f => f.ToString()).ShouldBeEmpty();
         disposals.Max().ShouldBeLessThan(TimeSpan.FromSeconds(10), "the SDK waits about 5 s per provider, not the 60 s export timeout");
     }
 
