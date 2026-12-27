@@ -28,7 +28,7 @@ For the alert rules themselves, see [observability](observability.md#alerts-and-
 **Detection.**
 - `FederationContinuationStoreDown` pages: `federation_health_check_status{check="continuation-redis"} == 0` on a replica for 5 minutes.
 - `/health/ready` is 503 on every replica that uses the store, and the `continuation-redis` check is Unhealthy. The probe runs on demand, so `/health/ready` reports the outage at once. The published gauge lags it by up to one publication period (30 s).
-- Because every replica goes not ready at once, `FederationNoReadyReplicas` can page too.
+- Because every replica goes not ready at once, `FederationNoReadyReplicas` can page too. This is today's behaviour, not the intended one: [#132](https://github.com/brendankowitz/fhir-federation-service/issues/132) changes a store outage to Degraded, with the store alert still paging.
 
 **Impact.**
 - Following a cached link (`ct=r1.…`) is **503 `transient`**. It is never a 400 or a 500, and never another caller's page.
@@ -66,12 +66,12 @@ The gateway fetches the authority's discovery document and JWKS at start and eve
 **Detection.**
 - Rotation and retirement raise no alert and need none.
 - If discovery stays down past the hour, the `caller-signing` check becomes Unhealthy and `/health/ready` is 503. `FederationReplicaNotReady` fires (`check="caller-signing"`) after its 5 minutes. Replicas that fetched together expire together, so `FederationNoReadyReplicas` may follow.
-- Before that hour, the only signal is the warning log `Caller signing configuration refresh failed.`, once per attempt. No metric counts failed refreshes, so alert on the log if you want earlier warning.
+- Before that hour, the only signal is the warning log `Caller signing configuration refresh failed.`, once per attempt. No metric counts failed refreshes yet, so alert on the log if you want earlier warning; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a refresh-failure counter, the last success time and an alert.
 
 **Impact.**
 - **New key, published ahead.** The issuer publishes a second key in its JWKS, and the gateway picks it up at its next scheduled fetch. Tokens signed with the new key are then accepted at once, without a restart, and the old key's tokens keep working.
 - **New key, signed with before the gateway fetched it.** Its tokens are 401 until the triggered refetch, at most 30 s later. [SigningReadinessTests][signing] covers this.
-- **Old key retired.** Its tokens are **still accepted until the gateway's next scheduled fetch** (up to 5 minutes), then refused with 401 and a `Bearer` challenge. A key the gateway already knows never triggers a refetch.
+- **Old key retired.** Its tokens are **still accepted until the gateway's next scheduled fetch** (up to 5 minutes), then refused with 401 and a `Bearer` challenge. The 5-minute window is kept by design; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a maximum key age. A key the gateway already knows never triggers a refetch.
 - **Discovery unavailable for less than the hour.** Nothing changes for callers.
 - **Discovery unavailable past the hour.** Every authenticated request is **503 `transient`**, before any shard call. No token is verified on stale keys, including tokens that would have been valid.
 
@@ -111,7 +111,7 @@ See [configure the key ring](server-paging.md#configure-the-key-ring) for the se
 - **Restored ring missing a key.** Links under the missing key are 400. Links under keys it holds still redeem, and new searches work. If the restored keys are still valid, the replica uses them and creates none.
 - **Restored ring holding only an expired key.** The replica creates a new usable key under the ring's lock and is ready, and new searches work. Links under the expired key **still redeem** while their own continuation deadline holds: Data Protection decrypts with expired keys, and only revocation or removal stops them.
 - **Restored ring without its certificate.** Every key is undecryptable, so this is a lost ring: all outstanding links are 400 and a new key is created. That replica took 5–6 s to become ready, against under 0.5 s for the others.
-- **Restored from a backup taken before a revocation.** The backup **reinstates the revoked key**, and its links redeem again on the restored replica.
+- **Restored from a backup taken before a revocation.** The backup **reinstates the revoked key**, and its links redeem again on the restored replica. This is today's behaviour, not the intended one: [#134](https://github.com/brendankowitz/fhir-federation-service/issues/134) adds a revocation record kept outside the backups, reconciled before a replica is ready.
 
 **Operator's steps.**
 1. **Compromise.** Follow the [compromise procedure](server-paging.md#configure-the-key-ring): a new directory and a new certificate, then restart every replica.
