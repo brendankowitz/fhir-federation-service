@@ -331,17 +331,20 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         _lagging = loaded != current.KeyId;
-        if (all.FirstOrDefault(k => k.KeyId == loaded) is { IsRevoked: false } held && held.ExpirationDate > DateTimeOffset.UtcNow)
+        if (all.FirstOrDefault(k => k.KeyId == loaded) is not { IsRevoked: false } held || held.ExpirationDate <= DateTimeOffset.UtcNow)
         {
-            KeyLoaded(held.ExpirationDate);
+            // The provider serves a key that is gone, revoked or expired, whatever else the ring now holds: its links
+            // must not be honoured, so close the gate until it loads a usable one.
+            NoUsableKey();
+            return HealthCheckResult.Unhealthy($"Data Protection still protects with key {loaded}, which is no longer usable; it hasn't loaded the current key {current.KeyId} yet.");
         }
+
+        KeyLoaded(held.ExpirationDate);
 
         if (_lagging)
         {
-            // Not extended: the gate keeps the deadline of the key this provider last showed, and closes when it passes.
-            return UsableUntil() > DateTimeOffset.UtcNow
-                ? HealthCheckResult.Degraded($"Data Protection still protects with key {loaded}; it hasn't loaded the current key {current.KeyId} yet.")
-                : HealthCheckResult.Unhealthy($"Data Protection hasn't loaded the current continuation key {current.KeyId}.");
+            // Extended only to the end of the older key this provider still serves; the gate closes when that passes.
+            return HealthCheckResult.Degraded($"Data Protection still protects with key {loaded}; it hasn't loaded the current key {current.KeyId} yet.");
         }
 
         if (!writable)

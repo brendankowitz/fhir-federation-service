@@ -625,6 +625,44 @@ public sealed class ContinuationKeyRingRecoveryTests
     }
 
     [Fact]
+    public async Task ReplicaStillServingARevokedKey_WhileAUsableOneExists_IsNotReady_AndRefusesItsLinks()
+    {
+        using var ring = new RingDirectory();
+        Guid revoked = ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var refreshes = new ManualResetEventSlim(initialState: true);
+        try
+        {
+            using FileStream peer = ring.HoldLock();
+            using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, frameworkRefreshesOpen: refreshes));
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+            string issued = await FirstNextAsync(replica);
+
+            // A peer writes a usable replacement and revokes the old key; this provider's own refresh is stalled, so it
+            // still serves the old key.
+            refreshes.Reset();
+            ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromHours(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+            using (ServiceProvider writer = ring.Writer())
+            {
+                writer.GetRequiredService<IKeyManager>().RevokeKey(revoked, "test");
+            }
+
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+            (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+
+            refreshes.Set();
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+            CloseRefreshWindow(replica);
+            (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            refreshes.Set();
+        }
+    }
+
+    [Fact]
     public async Task NormalRotation_KeepsEveryReplicaReadyAcrossTheOldKeysExpiry_AndLinksRedeemAcrossThem()
     {
         using var ring = new RingDirectory();
