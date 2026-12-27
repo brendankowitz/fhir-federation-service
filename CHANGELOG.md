@@ -60,6 +60,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   type: it is built only through its public static builders `Exact`, `Ledger`, `Placement` and `Chain`, and its bytes
   and kind are not public. The public `EvidenceChainKind` enum names the evidence chain a `Chain` frame is built for. See
   [write-placement](docs/vnext/write-placement.md).
+- **Reserved control id namespace (vNext, dispatch still disabled).** Resource ids starting `ixfed-`, in any letter
+  case, are reserved for gateway control identities (create sentinels and shard lineage markers) and refused with
+  `400` `invalid` on qualified writes, the same answer as any other invalid id.
+- **Backend lineage, recovery-order and shard alias binding contracts (vNext, dispatch still disabled).** Core
+  contracts for an external lineage register, the six-step shard recovery order with its witness cross-check, and the
+  per-activation alias-to-shard-id binding that refuses renaming or reusing an alias. A restore runs only between
+  exclusion and the generation advance, a later one needs a new recovery that supersedes the open one, and a
+  backend-dependent proof must match the dispatch's and the register's current lineage exactly; these are documented
+  obligations. Contracts only: no register, observer or lineage marker exists yet.
+- **Sentinels stay reserved, and the reserved root stays out of the catalog (vNext, dispatch still disabled).**
+  `IdentityRecord` throws `ArgumentException` for any identity in the `ixfed-` root other than a canonical create
+  sentinel in the `Reserved` state, so a sentinel can never be committed or retired, and a lineage marker or any other
+  reserved id is never a catalog identity. The catalog contract refuses every transition of a sentinel and reads a
+  stored row that breaks the rule as unavailable (`503`), never as occupied or retired.
 
 ### Upgrade notes
 

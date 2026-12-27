@@ -142,7 +142,16 @@ public interface IPlacementCatalog
     /// <param name="identity">The exact identity.</param>
     /// <param name="unit">The unit to borrow, or <see langword="null"/> for a standalone short read transaction.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
-    /// <returns>The row, or <see langword="null"/> only when the identity is proven absent.</returns>
+    /// <returns>
+    /// The row, or <see langword="null"/> only when the identity is proven absent. A stored row in the reserved root is
+    /// returned only as a canonical sentinel in <see cref="IdentityState.Reserved"/>; any other is never returned and
+    /// never read as absent.
+    /// </returns>
+    /// <exception cref="PlacementUnavailableException">
+    /// Provider failure, an activation or database mismatch, or inconsistent persisted data (see the Failures remarks),
+    /// including a stored row in the reserved root that is not a canonical <see cref="SentinelId"/> in
+    /// <see cref="IdentityState.Reserved"/>.
+    /// </exception>
     Task<IdentityRecord?> FindIdentityAsync(
         QualifiedIdentity identity,
         IPlacementUnitOfWork? unit = null,
@@ -174,6 +183,14 @@ public interface IPlacementCatalog
     /// every assignment of each such row's key. A replace also reads every assignment of its input key.
     /// </description></item>
     /// </list>
+    /// <para>
+    /// A stored row in the <see cref="Identity.ReservedIdNamespace"/> root that is not a canonical
+    /// <see cref="SentinelId"/> in <see cref="IdentityState.Reserved"/> is inconsistent data: a committed or retired
+    /// sentinel, a control marker, an id in the root's unassigned part, or a non-canonical or case-variant form. The
+    /// provider throws <see cref="PlacementUnavailableException"/> and never builds an <see cref="IdentityRecord"/> from
+    /// it, so it never reaches the router as an occupied or retired row. The same holds for
+    /// <see cref="FindIdentityAsync"/>.
+    /// </para>
     /// </remarks>
     Task<RoutingSnapshot> ReadAsync(
         PlacementInput input,
@@ -236,8 +253,18 @@ public interface IPlacementCatalog
     /// reservation conflict, including <see cref="PlacementRejectReason.ShardMismatch"/>, and is reported as
     /// <see cref="PlacementUnavailableException"/>.
     /// </para>
+    /// <para>
+    /// Provider obligation: accept an <paramref name="identity"/> in the <see cref="Identity.ReservedIdNamespace"/> root only as
+    /// the canonical sentinel of a bound create target (<see cref="AdmissionBinding.Sentinels"/>), never a control marker,
+    /// an id in the root's unassigned part or a case variant. This call has no input to verify the pairing yet
+    /// (issue #113), so until it does a conforming provider refuses every reserved id.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="identity"/> is in the reserved root; until issue #113 supplies the pairing, a conforming provider
+    /// refuses it before any read or insert.
+    /// </exception>
     /// <exception cref="PlacementConflictException">
     /// Only once any row already held at <paramref name="identity"/> agrees with its own stored key's assignment: the
     /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired, otherwise
@@ -252,7 +279,8 @@ public interface IPlacementCatalog
     /// held at <paramref name="identity"/> that disagrees with its own stored key's assignment is inconsistent data,
     /// never an <see cref="PlacementRejectReason.Occupied"/>, <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.ShardMismatch"/> conflict, whatever <paramref name="placementKey"/>'s assignment
-    /// says.
+    /// says. So is a row already held in the reserved root that is not a canonical sentinel in
+    /// <see cref="IdentityState.Reserved"/>.
     /// </exception>
     Task<IdentityRecord> ReserveIdentityAsync(
         QualifiedIdentity identity,
@@ -265,7 +293,8 @@ public interface IPlacementCatalog
     /// <param name="expected">The full row the caller read; compared field by field under lock.</param>
     /// <param name="nextState">
     /// <see cref="IdentityState.Committed"/> from <see cref="IdentityState.Reserved"/> on create proof, or
-    /// <see cref="IdentityState.Retired"/> from <see cref="IdentityState.Committed"/> on delete proof.
+    /// <see cref="IdentityState.Retired"/> from <see cref="IdentityState.Committed"/> on delete proof. A sentinel has no
+    /// legal successor.
     /// </param>
     /// <param name="unit">The live unit the transition joins; it is provisional until that unit commits.</param>
     /// <param name="cancellationToken">Cancels the transition.</param>
@@ -282,9 +311,18 @@ public interface IPlacementCatalog
     /// predecessor in its verified activation lineage. The record itself always carries the current activation.
     /// A missing or mismatched reference or invalid origin dooms the unit and makes commit throw
     /// <see cref="ArgumentException"/> before any append.
+    /// <para>
+    /// A <see cref="SentinelId"/> is never transitioned, whatever proof is offered. <see cref="IdentityRecord"/> can hold a
+    /// sentinel only in <see cref="IdentityState.Reserved"/>, whose only successor would be
+    /// <see cref="IdentityState.Committed"/>, so a sentinel has no legal successor and the call throws
+    /// <see cref="ArgumentException"/> before the provider reads anything.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="unit"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="nextState"/> is not the one legal successor of the expected state.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="nextState"/> is not the one legal successor of the expected state, or <paramref name="expected"/>
+    /// is a sentinel, which has none. Thrown before the provider reads anything.
+    /// </exception>
     /// <exception cref="PlacementConflictException">
     /// Only once the current row is trusted (see the <see cref="PlacementUnavailableException"/> entry) and differs from
     /// <paramref name="expected"/>: <see cref="PlacementRejectReason.Retired"/> when it is
@@ -297,7 +335,8 @@ public interface IPlacementCatalog
     /// for the expected identity, well formed (a defined <see cref="IdentityState"/>, key, owner and epoch), and exactly
     /// one assignment for that row's stored key, well formed and on a registered shard whose alias and
     /// <see cref="Assignment.PlacementEpoch"/> match the row. An absent row (identity rows are never deleted), more than
-    /// one row, a malformed row or assignment, a missing or ambiguous assignment, an unregistered shard, or an alias or
+    /// one row, a malformed row or assignment, a row in the reserved root that is not a canonical sentinel in
+    /// <see cref="IdentityState.Reserved"/>, a missing or ambiguous assignment, an unregistered shard, or an alias or
     /// epoch mismatch is inconsistent data. It is never a <see cref="PlacementRejectReason.Retired"/> or
     /// <see cref="PlacementRejectReason.Occupied"/> conflict, and no comparison with <paramref name="expected"/>
     /// happens first.

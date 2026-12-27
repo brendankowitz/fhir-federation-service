@@ -1,6 +1,7 @@
 using System.Collections.Frozen;
 using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Identity;
 
 namespace Ignixa.Federation.Core.Placement;
 
@@ -8,7 +9,28 @@ namespace Ignixa.Federation.Core.Placement;
 public sealed class AdmissionBinding
 {
     /// <summary>Freezes the original single-shard identity set before admission, including every transaction entry.</summary>
-    public AdmissionBinding(string ledgerKey, Guid admissionId, string fingerprint, Target target, IReadOnlyList<QualifiedIdentity> identities)
+    /// <param name="ledgerKey">The ledger lookup L.</param>
+    /// <param name="admissionId">The sealed admission ID.</param>
+    /// <param name="fingerprint">The keyed request fingerprint.</param>
+    /// <param name="target">The pinned target and epoch.</param>
+    /// <param name="identities">Every exact identity the admission mutates, all on the target shard.</param>
+    /// <param name="sentinels">
+    /// The sentinel frozen for each create entry, keyed by the entry's target in <paramref name="identities"/>;
+    /// <see langword="null"/> or empty when the admission has no create entry. The binding does not know which
+    /// identities are creates, so it cannot tell that one lacks its sentinel; dispatch corroboration, which knows each
+    /// entry's interaction, refuses a create without one.
+    /// </param>
+    /// <exception cref="ArgumentException">
+    /// The identities are empty, span another shard or include a reserved control id; or a sentinel is
+    /// <see langword="null"/>, keyed by an identity that is not bound, or shared by two targets.
+    /// </exception>
+    public AdmissionBinding(
+        string ledgerKey,
+        Guid admissionId,
+        string fingerprint,
+        Target target,
+        IReadOnlyList<QualifiedIdentity> identities,
+        IReadOnlyDictionary<QualifiedIdentity, SentinelId>? sentinels = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         LedgerKey = EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey));
@@ -19,6 +41,23 @@ public sealed class AdmissionBinding
         if (Identities.Count == 0 || Identities.Any(id => id is null || id.ShardAlias != target.ShardAlias))
         {
             throw new ArgumentException("Expected exact identities on one target shard.", nameof(identities));
+        }
+
+        // Every sentinel is in the reserved namespace, so this also keeps the sentinels disjoint from the identities.
+        if (Identities.Any(id => ReservedIdNamespace.IsReserved(id.Id)))
+        {
+            throw new ArgumentException("Expected no identity in the reserved control namespace.", nameof(identities));
+        }
+
+        Sentinels = (sentinels ?? FrozenDictionary<QualifiedIdentity, SentinelId>.Empty).ToFrozenDictionary();
+        if (Sentinels.Any(pair => pair.Value is null || !Identities.Contains(pair.Key)))
+        {
+            throw new ArgumentException("Expected each sentinel to be non-null and keyed by a bound identity.", nameof(sentinels));
+        }
+
+        if (Sentinels.Values.Distinct().Count() != Sentinels.Count)
+        {
+            throw new ArgumentException("Expected a distinct sentinel for each create target.", nameof(sentinels));
         }
     }
 
@@ -39,6 +78,15 @@ public sealed class AdmissionBinding
 
     /// <summary>Gets all exact identities, including the originally assigned POST IDs.</summary>
     public FrozenSet<QualifiedIdentity> Identities { get; }
+
+    /// <summary>Gets the sentinel frozen for each create target; empty when there is none.</summary>
+    public FrozenDictionary<QualifiedIdentity, SentinelId> Sentinels { get; }
+
+    /// <summary>
+    /// Gets each sentinel's exact identity, on its target's shard and type; the catalog reserves it with its target
+    /// and never commits it.
+    /// </summary>
+    public IEnumerable<QualifiedIdentity> SentinelIdentities => Sentinels.Select(pair => pair.Value.For(pair.Key));
 }
 
 /// <summary>
