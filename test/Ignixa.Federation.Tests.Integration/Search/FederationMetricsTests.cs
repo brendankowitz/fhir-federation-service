@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Sockets;
+using Ignixa.Federation.Api.Authentication;
 using Ignixa.Federation.Api.Diagnostics;
 using Ignixa.Federation.Api.Search;
 using Ignixa.Federation.Shards.UnitTests.Capabilities;
@@ -57,6 +58,8 @@ public sealed class FederationMetricsTests
         ["federation.shard.breaker.transitions"] = ["shard", "to"],
         ["federation.caller.rejections"] = ["reason"],
         ["federation.request.deadline_callback_faults"] = [],
+        [SigningConfiguration.RefreshFailuresName] = [],
+        [SigningConfiguration.LastSuccessName] = [],
     };
 
     // .NET runtime tag keys: generations, CPU modes and exception type names, all fixed by the runtime.

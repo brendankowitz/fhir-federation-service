@@ -897,3 +897,38 @@ tests:
       - eval_time: 25m
         alertname: FederationNoReadyReplicas
         exp_alerts: []
+
+  # 18. Caller signing-key refresh (#133). r1 last fetched its keys at time 0 and every fetch since has failed: a ticket
+  # once 15 minutes have passed (from 16m, after its 1m for), a page at 40 (from 41m). r2 fetches every 5 minutes and
+  # fires neither.
+  - interval: 1m
+    input_series:
+      - series: 'federation_caller_signing_last_success_seconds{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r1"}'
+        values: '0+0x50'
+      - series: 'federation_caller_signing_last_success_seconds{job="ignixa-federation",otel_scope_name="Ignixa.Federation",instance="r2"}'
+        values: '0 0 0 0 0 300 300 300 300 300 600 600 600 600 600 900 900 900 900 900 1200 1200 1200 1200 1200 1500 1500 1500 1500 1500 1800 1800 1800 1800 1800 2100 2100 2100 2100 2100 2400 2400 2400 2400 2400 2700 2700 2700 2700 2700 3000'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FederationCallerSigningRefreshFailing
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: FederationCallerSigningRefreshFailing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: ignixa-federation
+              instance: r1
+            exp_annotations:
+              summary: "Replica r1 has not refreshed its caller signing keys for over 15 minutes."
+      - eval_time: 40m
+        alertname: FederationCallerSigningKeysExpiring
+        exp_alerts: []
+      - eval_time: 42m
+        alertname: FederationCallerSigningKeysExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: ignixa-federation
+              instance: r1
+            exp_annotations:
+              summary: "Replica r1 will refuse every caller within 20 minutes: its signing keys are over 40 minutes old."
