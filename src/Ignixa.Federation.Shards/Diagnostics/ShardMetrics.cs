@@ -60,8 +60,6 @@ public static class ShardMetrics
     private static readonly string[] AlertedOutcomes =
         ["ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure"];
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Baselined = new(StringComparer.Ordinal);
-
     static ShardMetrics() => FederationTelemetry.Meter.CreateObservableGauge(
         BreakerStateName, ObserveBreakers, "{state}", "Circuit-breaker state by shard alias: 0 closed, 1 open, 2 half-open.");
 
@@ -86,7 +84,11 @@ public static class ShardMetrics
     /// <param name="stage">The stage: <c>metadata</c>, <c>search</c> or <c>read</c>.</param>
     /// <param name="failure">What the call threw.</param>
     internal static void RecordUnsent(string shard, string stage, Exception? failure) =>
-        UnsentCalls.Add(1, new("shard", shard), new("stage", stage), new("reason", Outcome(failure)));
+        UnsentCalls.Add(1, new("shard", shard), new("stage", stage), new("reason", UnsentReason(failure)));
+
+    // An unsent call has no answer that could be malformed: the only failure that maps to malformed here is an oversized
+    // backend continuation, refused before any send exactly like an oversized search, so it is rejected too.
+    private static string UnsentReason(Exception? failure) => Outcome(failure) is var reason && reason == "malformed" ? "rejected" : reason;
 
     /// <summary>
     /// Raised after a shard's zero series are created, so an exporter can send them before any traffic does: a counter
@@ -96,12 +98,13 @@ public static class ShardMetrics
     public static event EventHandler? BaselinesAdded;
 
     /// <summary>
-    /// Records the zero series again for every shard baselined so far, for a meter listener that started after they were
-    /// first recorded. Adding zero changes no count.
+    /// Records the zero series again for the shard of every breaker still alive, for a meter listener that started after
+    /// they were first recorded. A shard whose breakers have all been collected, such as one from a host that has gone, is
+    /// left out. Adding zero changes no count.
     /// </summary>
     public static void RepeatBaselines()
     {
-        foreach (string shard in Baselined.Keys)
+        foreach (string shard in Breakers.Select(b => b.Key.Observe().Alias).Distinct(StringComparer.Ordinal))
         {
             Record(shard);
         }
@@ -114,7 +117,6 @@ public static class ShardMetrics
     /// <param name="shard">The configured alias.</param>
     internal static void Baseline(string shard)
     {
-        Baselined.TryAdd(shard, 0);
         Record(shard);
         BaselinesAdded?.Invoke(null, EventArgs.Empty);
     }

@@ -409,6 +409,70 @@ public sealed class FederationMetricsTests
         recorder.Count(FederationMetrics.ContinuationsName, ("store", "inline"), ("outcome", "timeout")).ShouldBe(1);
     }
 
+    // The early export is best effort: a flush that throws loses only that export, and a later request still exports.
+    [Fact]
+    public void TheBaselineExport_AfterAFlushThrows_StillExportsTheNextRequest()
+    {
+        int calls = 0;
+        using var second = new ManualResetEventSlim();
+        var export = new FederationMetricsComposition.BaselineExport(_ =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                throw new InvalidOperationException("The collector refused the export.");
+            }
+
+            second.Set();
+            return true;
+        });
+
+        export.Request();
+        SpinWait.SpinUntil(() => Volatile.Read(ref calls) == 1, TimeSpan.FromSeconds(10)).ShouldBeTrue();
+        export.Request();
+
+        second.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ShouldBeTrue("the request after a failed flush is exported");
+    }
+
+    // Shutdown waits for an export in progress, so the provider isn't disposed under it, but never past the host's
+    // shutdown token: a collector that hangs can't hold shutdown.
+    [Fact]
+    public async Task TheBaselineExport_StopJoinsAnExportInProgress_OnlyWithinTheShutdownToken()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var export = new FederationMetricsComposition.BaselineExport(_ =>
+        {
+            entered.Set();
+            release.Wait();
+            return true;
+        });
+        export.Request();
+        entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken).ShouldBeTrue();
+
+        Task stop = export.StopAsync(CancellationToken.None);
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        stop.IsCompleted.ShouldBeFalse("shutdown waits for the export in progress");
+        release.Set();
+        await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        using var hang = new ManualResetEventSlim();
+        try
+        {
+            var hung = new FederationMetricsComposition.BaselineExport(_ =>
+            {
+                hang.Wait();
+                return true;
+            });
+            hung.Request();
+            using var shutdown = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+            await hung.StopAsync(shutdown.Token).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            hang.Set();
+        }
+    }
+
     // Shutdown with a collector that never answers is bounded by the SDK's own shutdown wait, not the export timeout.
     [Fact]
     public void ShutdownWithAnUnreachableCollector_IsBounded()

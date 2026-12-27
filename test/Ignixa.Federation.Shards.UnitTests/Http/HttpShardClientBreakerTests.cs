@@ -1,3 +1,4 @@
+using Ignixa.Federation.Core.Configuration;
 using Ignixa.Federation.Core.Identity;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Shards.Credentials;
@@ -672,10 +673,53 @@ public sealed class HttpShardClientBreakerTests
         await using (shard)
         {
             metrics.Count(ShardMetrics.BreakerTransitionsName, ("shard", ShardHarness.ShardAlias), ("to", "open")).ShouldBe(1);
-            metrics.Count(ShardMetrics.CallsName, ("shard", ShardHarness.ShardAlias), ("outcome", "auth_failure")).ShouldBe(3);
+            foreach (string outcome in new[] { "ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure" })
+            {
+                metrics.Count(ShardMetrics.CallsName, ("shard", ShardHarness.ShardAlias), ("outcome", outcome)).ShouldBe(3, outcome);
+            }
+
             metrics.Count(ShardMetrics.UnsentCallsName, ("shard", ShardHarness.ShardAlias), ("reason", "credential_unavailable")).ShouldBe(3);
         }
     }
+
+    // Zeros are sent again, for a listener that starts later, only for shards whose breakers are alive: a shard from a host
+    // that has gone (its breaker collected) is not exported by the next host in the same process.
+    [Fact]
+    public async Task RepeatedBaselines_CoverOnlyLiveBreakers()
+    {
+        using var metrics = new FlowMetrics();
+        var live = new ShardResilience(Descriptor("zq9a"));
+        CreateAndDrop(Descriptor("zq9b"));
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        await metrics.Observe(() =>
+        {
+            ShardMetrics.RepeatBaselines();
+            return Task.FromResult(0);
+        });
+
+        metrics.Count(ShardMetrics.BreakerTransitionsName, ("shard", "zq9a")).ShouldBe(1);
+        metrics.Count(ShardMetrics.BreakerTransitionsName, ("shard", "zq9b")).ShouldBe(0);
+        GC.KeepAlive(live);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void CreateAndDrop(ShardDescriptor shard) => _ = new ShardResilience(shard);
+
+    private static ShardDescriptor Descriptor(string alias) => ShardRegistry.Create(
+        [
+            new ShardOptions
+            {
+                Id = alias,
+                Alias = alias,
+                BaseUrl = $"https://{alias}.synthetic.example/fhir",
+                Profile = ShardHarness.Follow.Name,
+                Auth = new AuthOptions { Type = "ManagedIdentity", Resource = "https://fhir.synthetic.example" },
+            },
+        ],
+        [ShardHarness.Follow]).Shards.Single();
 
     private static async Task TripAsync(ShardHarness shard, int failures = ShardResilience.MinimumThroughput)
     {

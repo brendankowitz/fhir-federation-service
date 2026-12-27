@@ -97,7 +97,7 @@ internal static class FederationMetricsComposition
                 .AddOtlpExporter());
 
         // Registered after the OpenTelemetry host service, so it starts once the meter provider listens.
-        builder.Services.AddHostedService<BaselineExport>();
+        builder.Services.AddHostedService(sp => new BaselineExport(timeout => sp.GetRequiredService<MeterProvider>().ForceFlush(timeout)));
     }
 
     /// <summary>
@@ -165,50 +165,79 @@ internal static class FederationMetricsComposition
     // reader, so a failure burst before the first periodic export is still counted by increase(). The export runs in the
     // background, never awaited by startup, readiness or a request, and is best effort: a collector that is down only
     // loses this early zero, as it would any export. Requests that arrive while one runs are coalesced into one more.
-    private sealed class BaselineExport(MeterProvider provider) : IHostedService
+    /// <param name="flush">Exports what the provider holds now, within the given milliseconds.</param>
+    internal sealed class BaselineExport(Func<int, bool> flush) : IHostedService
     {
         private const int FlushTimeoutMilliseconds = 10_000;
 
         private int _running;
         private int _pending;
+        private Task _export = Task.CompletedTask;
 
         public Task StartAsync(CancellationToken cancellationToken)
         {
-            ShardMetrics.BaselinesAdded += Request;
+            ShardMetrics.BaselinesAdded += OnBaselinesAdded;
 
             // Shards baselined before the provider listened are recorded again now that it does, with the request and
             // continuation series the ratio alerts read.
             ShardMetrics.RepeatBaselines();
             FederationMetrics.RecordBaselines();
-            Request(null, EventArgs.Empty);
+            Request();
             return Task.CompletedTask;
         }
 
-        public Task StopAsync(CancellationToken cancellationToken)
+        public async Task StopAsync(CancellationToken cancellationToken)
         {
-            ShardMetrics.BaselinesAdded -= Request;
-            return Task.CompletedTask;
+            ShardMetrics.BaselinesAdded -= OnBaselinesAdded;
+
+            // An export in progress finishes before the provider is disposed under it, but never past the host's shutdown
+            // token, so a collector that hangs can't hold shutdown.
+            try
+            {
+                await Volatile.Read(ref _export).WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
         }
 
-        private void Request(object? sender, EventArgs e)
+        private void OnBaselinesAdded(object? sender, EventArgs e) => Request();
+
+        /// <summary>Asks for one more export, coalesced with any that is running.</summary>
+        internal void Request()
         {
             Volatile.Write(ref _pending, 1);
             if (Interlocked.CompareExchange(ref _running, 1, 0) == 0)
             {
-                _ = Task.Run(Export);
+                Volatile.Write(ref _export, Task.Run(Export));
             }
         }
 
+        [System.Diagnostics.CodeAnalysis.SuppressMessage(
+            "Design",
+            "CA1031:Do not catch general exception types",
+            Justification = "Best effort: a flush that fails loses only this early export, as a failed periodic export would.")]
         private void Export()
         {
             while (true)
             {
-                while (Interlocked.Exchange(ref _pending, 0) == 1)
+                try
                 {
-                    provider.ForceFlush(FlushTimeoutMilliseconds);
+                    while (Interlocked.Exchange(ref _pending, 0) == 1)
+                    {
+                        flush(FlushTimeoutMilliseconds);
+                    }
                 }
-
-                Volatile.Write(ref _running, 0);
+                catch (Exception)
+                {
+                    // The periodic reader exports the same series at its next interval.
+                }
+                finally
+                {
+                    // A full fence, so the read of _pending below can't move ahead of this reset: a request at the hand-off
+                    // either sees this export running and is served by it, or starts the next one.
+                    Interlocked.Exchange(ref _running, 0);
+                }
 
                 // A request that arrived after the last flush, but saw this export still running, is served here.
                 if (Volatile.Read(ref _pending) == 0 || Interlocked.CompareExchange(ref _running, 1, 0) != 0)
