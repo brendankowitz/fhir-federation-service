@@ -15,8 +15,8 @@ namespace Ignixa.Federation.Placement.Sql;
 /// Migration is a deployment step run by a migrator identity after writers stop and before the new version starts. This
 /// runner requires the migrator to be a member of <c>db_owner</c>: it checks the membership first, and its applock uses
 /// the <c>db_owner</c> principal. SQL Server itself needs less for the DDL. A host never migrates on startup; it calls
-/// <see cref="VerifyAsync(string, CancellationToken)"/> with its read-only runtime identity and refuses to serve when
-/// verification fails.
+/// <see cref="VerifyAsync(string, CancellationToken)"/> with its runtime identity, which holds no DDL permission, and
+/// refuses to serve when verification fails.
 /// </para>
 /// <para>Both methods are safe to call concurrently: migrators serialize on the applock named <see cref="LockResource"/>.</para>
 /// </remarks>

@@ -95,7 +95,7 @@ The **migrator** runs `MigrateAsync` as a deployment step. This runner requires 
 ALTER ROLE [db_owner] ADD MEMBER [migrator];
 ```
 
-The **runtime** identity runs `VerifyAsync` and nothing else here. It needs `SELECT` on the history and `VIEW DEFINITION` on each registered schema (`control`, `unit`, `ledger` and `placement`), each granted on that schema and never database-wide, and no object-level `DENY` in a registered schema, which would hide objects from the check just as a missing grant does. Without `VIEW DEFINITION`, `sys.columns` silently hides the tables, so the collation check would pass on columns it cannot see; verification refuses with `MetadataNotVisible` instead. The same grants let the shape check read every object in those schemas: without them an object added to a schema would be invisible to it, so every registered set's first script creates its schema and the grant is required on every one, `placement` included, although it holds no objects yet. READ_COMMITTED_SNAPSHOT is read from the current database's row in `sys.databases`, which every user can see, so it needs no grant.
+The **runtime** identity runs `VerifyAsync`, the unit of work and the ledger, and never migrates; its complete grant script is under [Permission sets](#permission-sets). For `VerifyAsync` it needs `SELECT` on the history and `VIEW DEFINITION` on each registered schema (`control`, `unit`, `ledger` and `placement`), each granted on that schema and never database-wide, and no object-level `DENY` in a registered schema, which would hide objects from the check just as a missing grant does. Without `VIEW DEFINITION`, `sys.columns` silently hides the tables, so the collation check would pass on columns it cannot see; verification refuses with `MetadataNotVisible` instead. The same grants let the shape check read every object in those schemas: without them an object added to a schema would be invisible to it, so every registered set's first script creates its schema and the grant is required on every one, `placement` included, although it holds no objects yet. READ_COMMITTED_SNAPSHOT is read from the current database's row in `sys.databases`, which every user can see, so it needs no grant.
 
 ```sql
 GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [runtime];
@@ -107,11 +107,12 @@ GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [runtime];
 
 ### Permission sets
 
-The runtime identity's data grants are exactly what its code uses; each slice that adds a statement adds its grant here. A test (`LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml`) grants exactly this table and holds the runtime to it: it can verify, read every granted table, claim through a sealed unit and read the record back, and every other `INSERT`, `UPDATE`, `DELETE` or DDL on these schemas is refused with permission denied.
+The runtime identity's grants are exactly what its code uses; each slice that adds a statement adds its grant here. The script below is the complete set, `VerifyAsync`'s grants included. A test (`LedgerTests.TheRuntimeIdentity_CanDoExactlyTheGrantedDml`) grants exactly this script and holds the runtime to it: it can verify, read every granted table, claim through a sealed unit and read the record back, and every other `INSERT`, `UPDATE`, `DELETE` or DDL on these schemas is refused with permission denied.
 
 | Object | Runtime grant | Used by |
 |---|---|---|
 | `[control].[SchemaMigration]` | `SELECT` | `VerifyAsync` |
+| Schemas `[control]`, `[unit]`, `[ledger]` and `[placement]` | `VIEW DEFINITION`, on each schema and never database-wide | `VerifyAsync`: the exact-comparison rule and the shape check read every object in these schemas (see [Identities and grants](#identities-and-grants)). It grants no access to data. |
 | `[unit].[Activation]` | `SELECT` | The unit of work's shared fence F and its activation check (A3.2). `UPDATE` for the gate and the published watermark arrives with A3.3. |
 | `[ledger].[Intent]` | `SELECT`, `INSERT` | The ledger's claim (insert `Claimed` if L has no row) and read by L. A3.3 onward adds `UPDATE` for transitions; nothing ever deletes. |
 | `[ledger].[OperationIdentity]` | `SELECT`, `INSERT` | The frozen barrier, written with the claim and read with the record. Never updated or deleted. |
@@ -122,6 +123,11 @@ The runtime identity's data grants are exactly what its code uses; each slice th
 | `[unit].[Seal]` | `SELECT`, `INSERT` | A3.3a: the settled marker, with the manifest hash it seals under a composite foreign key to `[unit].[Attempt]`; a missing row on a key's latest attempt means unsettled. Only settlement checks the seal hash. |
 
 ```sql
+GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [runtime];
+GRANT VIEW DEFINITION ON SCHEMA::[control] TO [runtime];
+GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [runtime];
+GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [runtime];
+GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [runtime];
 GRANT SELECT ON OBJECT::[unit].[Activation] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [runtime];
 GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [runtime];
