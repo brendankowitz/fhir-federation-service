@@ -28,6 +28,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
     private const byte TransactionManagerRequest = 0x0E;
     private const ushort CommitTransaction = 7;
     private const int HeaderLength = 8;
+    private const byte EndOfMessage = 0x01;
 
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly IPEndPoint _server;
@@ -52,6 +53,13 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
 
         /// <summary>Drop both sides instead of forwarding COMMIT.</summary>
         BeforeCommitReachesTheServer,
+
+        /// <summary>
+        /// Forward the next whole request after arming, whatever it is, wait for the server's reply, then drop both sides
+        /// without forwarding it: for an autocommitted statement, which sends no COMMIT. Arm only while the relayed
+        /// connection is idle, so the next request is the one under test.
+        /// </summary>
+        AfterNextRequestReachesTheServer,
     }
 
     /// <summary>Completes once the connection has been cut at a COMMIT.</summary>
@@ -67,12 +75,17 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
         return cutter;
     }
 
-    /// <summary>Rewrites <paramref name="connectionString"/> to connect through the relay, unpooled, with only the login encrypted.</summary>
-    public string Through(string connectionString) => new SqlConnectionStringBuilder(connectionString)
+    /// <summary>
+    /// Rewrites <paramref name="connectionString"/> to connect through the relay with only the login encrypted, unpooled
+    /// unless <paramref name="pooled"/>: a pooled connection, opened and returned once, lets a test arm the relay while that
+    /// connection is idle before code that opens its own connection reuses it.
+    /// </summary>
+    public string Through(string connectionString, bool pooled = false) => new SqlConnectionStringBuilder(connectionString)
     {
         DataSource = $"127.0.0.1,{((IPEndPoint)_listener.LocalEndpoint).Port}",
         Encrypt = SqlConnectionEncryptOption.Optional,
-        Pooling = false,
+        Pooling = pooled,
+        MaxPoolSize = pooled ? 1 : 100,
         ConnectRetryCount = 0,
     }.ConnectionString;
 
@@ -152,7 +165,15 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
 
                     byte[] packet = [.. pending.GetRange(0, length)];
                     pending.RemoveRange(0, length);
-                    if (IsCommit(packet))
+                    if (_mode == CutMode.AfterNextRequestReachesTheServer)
+                    {
+                        // The last packet of the next request (end-of-message status bit): its reply is what is dropped.
+                        if ((packet[1] & EndOfMessage) != 0)
+                        {
+                            commitForwarded.TrySetResult();
+                        }
+                    }
+                    else if (IsCommit(packet))
                     {
                         if (_mode == CutMode.BeforeCommitReachesTheServer)
                         {
@@ -188,7 +209,7 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                 }
 
                 // Bytes after COMMIT was forwarded are its reply: the server has committed. The client never sees them.
-                if (_mode == CutMode.AfterCommitReachesTheServer && commitForwarded.IsCompleted)
+                if (_mode is CutMode.AfterCommitReachesTheServer or CutMode.AfterNextRequestReachesTheServer && commitForwarded.IsCompleted)
                 {
                     CloseAll();
                     _cut.TrySetResult();
