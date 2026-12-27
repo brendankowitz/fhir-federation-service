@@ -22,7 +22,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <c>Retired</c>, sanitized outcome and attributed ledger receipt for
 /// <c>Completed</c>, and sanitized outcome and attributable proof reference for <c>Resolved</c>. The record carries
 /// the current writing activation. Each proof reference and attributed ledger receipt must carry its origin
-/// activation, either the current activation or a predecessor in its verified activation lineage.
+/// activation, either the current activation or a predecessor in its verified activation lineage. The unit also
+/// checks that the frozen <see cref="EvidenceTransitions.Claimed"/> draft's <c>claimFactsHash</c> equals the frozen
+/// <see cref="EvidenceTransitions.ClaimFacts"/> draft's <see cref="ProtectedPayload.ComputeCiphertextHash"/>.
 /// Missing or mismatched required caller evidence or conflicting derived values doom the unit with
 /// <see cref="ArgumentException"/>. All such errors are rejected before this writer is called except a conflict
 /// with the audit receipt bound into an attestation-backed <c>Resolved</c>. The unit checks the proof reference
@@ -41,14 +43,32 @@ namespace Ignixa.Federation.Core.Evidence;
 /// existing record and adopts it only if it is the same decision: same stream, key, sequence, predecessor, transition,
 /// full target and writing activation, the same unit binding, and equal decoded, allowlisted semantic facts
 /// including any proof origin. The writer never adopts or fills in a record missing a required fact. Adoption does not
-/// require equal <see cref="EvidenceRecord.Utc"/> or equal raw fact strings, so a retry whose timestamp or randomized
-/// ciphertext differs is still the same decision. For the ledger stream the keyed fingerprint, the caller-scope HMAC under
+/// require equal <see cref="EvidenceRecord.Utc"/> or equal raw fact strings, so a retry whose timestamp differs is
+/// still the same decision; a <see cref="EvidenceTransitions.ClaimFacts"/> payload must be byte-identical (see below).
+/// For the ledger stream the keyed fingerprint, the caller-scope HMAC under
 /// <c>Ignixa.Federation/callerScope/v1</c>, the keyed grant digest under <c>Ignixa.Federation/grant/v1</c> and the
 /// interaction kind must also be identical; a missing or different one never adopts. Adoption keeps the original
 /// UTC and bytes and returns the existing record's receipt, not the candidate's. It proves durability only, not that
 /// SQL committed or that a resend is permitted. Because the adopted record's time can differ from the candidate's, its
 /// content hash can too, so a successor's predecessor hash is never fixed before its predecessor is durable: the next
 /// record names the returned receipt's content hash, which a placement unit binds at commit.
+/// </para>
+/// <para>
+/// A ledger <see cref="EvidenceTransitions.ClaimFacts"/> record's payload is ciphertext sealed once, before the freeze;
+/// every retry within the attempt writes those frozen bytes, and resealing requires a new attempt. In addition to every
+/// condition of the general adoption rule above, the payload adopts only when
+/// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored payload must equal the candidate (the same
+/// key version and byte-identical ciphertext) and the stored ciphertext's SHA-256 (lowercase hex) must equal the
+/// expected hash. Otherwise the conflict is refused; differing ciphertexts never adopt, whatever they decrypt to, and
+/// adoption decrypts nothing. The writer receives only the record, so it takes the expected hash from the candidate it
+/// is appending, <c>record.Payload.ComputeCiphertextHash()</c>. The candidate is the frozen
+/// <see cref="EvidenceTransitions.ClaimFacts"/> draft, so that hash equals the frozen
+/// <see cref="EvidenceTransitions.Claimed"/> draft's <c>claimFactsHash</c>, which the unit checked before the first
+/// append. It is never computed from the stored blob and never read from a stored <c>Claimed</c> record, which a crash
+/// between the two appends may leave unwritten. A resealed candidate therefore never adopts a frozen blob, and a stored
+/// blob from a resealed draft never adopts. A resealed candidate that is created would break the binding to
+/// <c>Claimed</c>, which is why resealing within an attempt is forbidden; replay refuses that mismatch. The writer
+/// keeps the stored bytes and receipt and never re-encrypts.
 /// </para>
 /// </remarks>
 public interface IEvidenceWriter

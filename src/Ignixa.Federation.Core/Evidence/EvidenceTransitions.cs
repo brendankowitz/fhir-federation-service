@@ -37,6 +37,13 @@ public static class EvidenceTransitions
     /// <summary>Ledger: the key was claimed (sequence 1).</summary>
     public const string Claimed = "Claimed";
 
+    /// <summary>
+    /// Ledger: the claim-facts envelope record, sequence 1 on its own chain. It is the only record that carries a
+    /// body, the sealed <see cref="EvidenceDraft.Payload"/>; the <see cref="Claimed"/> record binds it by the SHA-256
+    /// of its ciphertext.
+    /// </summary>
+    public const string ClaimFacts = "ClaimFacts";
+
     /// <summary>Ledger: the single send was durably authorised (sequence 2).</summary>
     public const string Dispatched = "Dispatched";
 
@@ -60,7 +67,7 @@ public static class EvidenceTransitions
     public static bool IsKnown(EvidenceStream stream, string? transition) => stream switch
     {
         EvidenceStream.Placement => transition is Assigned or Reserved or Committed or Retired or Quarantined or QuarantineCleared,
-        EvidenceStream.Ledger => transition is Claimed or Dispatched or Completed or Unknown or Resolved,
+        EvidenceStream.Ledger => transition is ClaimFacts or Claimed or Dispatched or Completed or Unknown or Resolved,
         _ => false,
     };
 }

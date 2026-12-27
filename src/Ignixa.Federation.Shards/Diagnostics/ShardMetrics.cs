@@ -37,6 +37,19 @@ public static class ShardMetrics
     /// <summary>The breaker-transition counter, tagged <c>shard</c> and <c>to</c> (<c>open</c>, <c>half_open</c> or <c>closed</c>).</summary>
     public const string BreakerTransitionsName = "federation.shard.breaker.transitions";
 
+    /// <summary>
+    /// Gets, for each instrument tagged with <c>shard</c>, the most series one shard can have: every stage with every
+    /// outcome, reason, result or target state. An exporter sizes each instrument's series limit from it.
+    /// </summary>
+    public static IReadOnlyDictionary<string, int> SeriesPerShard => new Dictionary<string, int>(StringComparer.Ordinal)
+    {
+        [CallsName] = Stages.Length * OutcomeNames.Length,
+        [UnsentCallsName] = Stages.Length * OutcomeNames.Length,
+        [CallDurationName] = Stages.Length * 2,
+        [BreakerTransitionsName] = 3,
+        [BreakerStateName] = 1,
+    };
+
     private static readonly Counter<long> Calls = FederationTelemetry.Meter.CreateCounter<long>(
         CallsName, "{attempt}", "Call attempts sent to a shard over the network, by shard alias, stage and outcome.");
 
@@ -52,11 +65,22 @@ public static class ShardMetrics
     private static readonly Counter<long> BreakerTransitions = FederationTelemetry.Meter.CreateCounter<long>(
         BreakerTransitionsName, "{transition}", "Circuit-breaker transitions, by shard alias and target state.");
 
-    private static readonly ConditionalWeakTable<ShardResilience, object?> Breakers = new();
+    // Each live breaker with the sequence number it was tracked under, so a host can tell its own breakers from those of
+    // hosts composed before it in the same process.
+    private static readonly ConditionalWeakTable<ShardResilience, StrongBox<long>> Breakers = new();
+
+    private static long _tracked;
 
     private static readonly string[] Stages = ["metadata", "search", "read"];
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Baselined = new(StringComparer.Ordinal);
+    // Every outcome the shipped error-ratio and auth alerts count, failures and their denominator alike: all but
+    // cancelled, which neither side counts.
+    private static readonly string[] AlertedOutcomes =
+        ["ok", "client_error", "not_found", "timeout", "throttled", "server_error", "transport", "malformed", "auth_failure", "rejected", "error"];
+
+    // Every name Outcome can return, which bounds the outcome and reason tags of the call counters.
+    private static readonly string[] OutcomeNames =
+        ["ok", "timeout", "auth_failure", "credential_unavailable", "throttled", "server_error", "client_error", "malformed", "transport", "not_found", "circuit_open", "rejected", "error", "cancelled"];
 
     static ShardMetrics() => FederationTelemetry.Meter.CreateObservableGauge(
         BreakerStateName, ObserveBreakers, "{state}", "Circuit-breaker state by shard alias: 0 closed, 1 open, 2 half-open.");
@@ -82,7 +106,11 @@ public static class ShardMetrics
     /// <param name="stage">The stage: <c>metadata</c>, <c>search</c> or <c>read</c>.</param>
     /// <param name="failure">What the call threw.</param>
     internal static void RecordUnsent(string shard, string stage, Exception? failure) =>
-        UnsentCalls.Add(1, new("shard", shard), new("stage", stage), new("reason", Outcome(failure)));
+        UnsentCalls.Add(1, new("shard", shard), new("stage", stage), new("reason", UnsentReason(failure)));
+
+    // An unsent call has no answer that could be malformed: the only failure that maps to malformed here is an oversized
+    // backend continuation, refused before any send exactly like an oversized search, so it is rejected too.
+    private static string UnsentReason(Exception? failure) => Outcome(failure) is var reason && reason == "malformed" ? "rejected" : reason;
 
     /// <summary>
     /// Raised after a shard's zero series are created, so an exporter can send them before any traffic does: a counter
@@ -91,13 +119,18 @@ public static class ShardMetrics
     /// </summary>
     public static event EventHandler? BaselinesAdded;
 
+    /// <summary>Gets the sequence number of the last breaker tracked; a host composed now owns only breakers after it.</summary>
+    public static long BreakersTracked => Interlocked.Read(ref _tracked);
+
     /// <summary>
-    /// Records the zero series again for every shard baselined so far, for a meter listener that started after they were
-    /// first recorded. Adding zero changes no count.
+    /// Records the zero series again, for a meter listener that started after they were first recorded, for the shard of
+    /// every breaker still alive that was tracked after <paramref name="trackedAfter"/>: a host's own, not those of a host
+    /// composed earlier in the same process. Adding zero changes no count.
     /// </summary>
-    public static void RepeatBaselines()
+    /// <param name="trackedAfter">The <see cref="BreakersTracked"/> value when the host was composed.</param>
+    public static void RepeatBaselines(long trackedAfter)
     {
-        foreach (string shard in Baselined.Keys)
+        foreach (string shard in Breakers.Where(b => b.Value.Value > trackedAfter).Select(b => b.Key.Observe().Alias).Distinct(StringComparer.Ordinal))
         {
             Record(shard);
         }
@@ -110,7 +143,6 @@ public static class ShardMetrics
     /// <param name="shard">The configured alias.</param>
     internal static void Baseline(string shard)
     {
-        Baselined.TryAdd(shard, 0);
         Record(shard);
         BaselinesAdded?.Invoke(null, EventArgs.Empty);
     }
@@ -120,7 +152,11 @@ public static class ShardMetrics
         BreakerTransitions.Add(0, new("shard", shard), new("to", "open"));
         foreach (string stage in Stages)
         {
-            Calls.Add(0, new("shard", shard), new("stage", stage), new("outcome", "auth_failure"));
+            foreach (string outcome in AlertedOutcomes)
+            {
+                Calls.Add(0, new("shard", shard), new("stage", stage), new("outcome", outcome));
+            }
+
             UnsentCalls.Add(0, new("shard", shard), new("stage", stage), new("reason", "credential_unavailable"));
         }
     }
@@ -132,7 +168,7 @@ public static class ShardMetrics
     /// <summary>Includes a breaker in the state gauge for as long as it is alive, and baselines its shard's alerted series.</summary>
     internal static void Track(ShardResilience breaker)
     {
-        Breakers.AddOrUpdate(breaker, null);
+        Breakers.AddOrUpdate(breaker, new StrongBox<long>(Interlocked.Increment(ref _tracked)));
         Baseline(breaker.Observe().Alias);
     }
 
@@ -183,7 +219,7 @@ public static class ShardMetrics
     {
         // Several breakers for one alias can be alive across a registry change; the worst state is reported.
         var states = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (KeyValuePair<ShardResilience, object?> entry in Breakers)
+        foreach (KeyValuePair<ShardResilience, StrongBox<long>> entry in Breakers)
         {
             (string alias, int state) = entry.Key.Observe();
             if (!states.TryGetValue(alias, out int seen) || Severity(state) > Severity(seen))

@@ -9,6 +9,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
+- **Alerts per deployment, and first bursts in the ratio alerts (#98).** `OTEL_RESOURCE_ATTRIBUTES` may set a validated
+  `service.namespace`, which Prometheus's OTLP receiver puts in `job`, and every shipped alert rule is evaluated per
+  `job`: deployments sharing one Prometheus no longer hide or dilute each other. A new bounded counter,
+  `federation.requests.results` {`route`, `result`: `ok`, `server_error`, `client_caused`}, drives `FederationErrorRatio`.
+  It starts at zero, as do every shard call outcome and continuation outcome the ratio alerts count, so a first burst
+  after startup is counted.
 - **Shared continuation key ring (#96).** `Federation:KeyRing:Path` puts the Data Protection keys in a directory every
   replica mounts, encrypted with `Certificate` (or, explicitly, `AllowUnencryptedKeys`). Every key is created under an
   OS lock in that directory, so replicas starting together, or after restoring a ring with no usable key, share one key
@@ -185,6 +191,52 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   payload-free, no `Retry-After`); the catalog's conflicts are unchanged. `MutationSuspension` names the shard-scoped
   suspension (`ExternalDelete`, `LineageMismatch`, `LineageUnavailable`). Managed DELETE needs a certified `Delete`
   capability, which neither declared profile has. No census, operator procedure or suspension store exists yet.
+
+- **Core evidence: `ProtectedPayload` and the ledger `ClaimFacts` transition (vNext #118 codec; no write path).** The
+  claim-facts envelope record, sequence 1 on its own ledger chain, is the one evidence record with a body:
+  `EvidenceDraft.Payload`, ciphertext and key version, required on and allowed only on that record, which must be at
+  sequence 1. The only public construction is `ProtectedPayload.Seal`, through `IReplayFactProtector`; reading a
+  stored record goes through an internal decoder of the canonical `protectedPayload` member, which checks the canonical
+  text itself, down to the bytes between tokens (the content hash proves the bytes are the ones hashed, not that they
+  are canonical), and whose every failure is one
+  fixed `InvalidDataException`; the key version's token is bounded to ten digits before it is parsed. `WriteTo` writes
+  the member value's exact canonical bytes whatever the writer's encoder, and refuses an indented writer before writing
+  anything. Plaintext is at most 1,048,576 bytes, checked before sealing; the protector may add at
+  most 256 bytes of seal overhead, checked on write, and ciphertext is at most their sum, checked on read before
+  decoding. `Ciphertext` is a read-only span, never a memory over the payload's own array; it is a view, not
+  isolation (`MemoryMarshal.GetReference`, unsafe by convention but callable without an `unsafe` context, can still
+  reach and mutate the bytes), so a caller that needs isolation copies with
+  `ToArray()`. `ToString`, the debugger display and exceptions are redacted; a protector failure in `Seal` or `Open`
+  surfaces as a `CryptographicException` with a fixed message and no inner exception, and only cancellation passes
+  unchanged. The record's content hash covers the
+  ciphertext and key version. The payload is sealed once, before the freeze, and every retry within the attempt
+  writes those frozen bytes; resealing requires a new attempt. The `Claimed` record's `claimFactsHash` is the SHA-256
+  of the frozen `ClaimFacts` draft's ciphertext, and the unit checks that equality before the first append. The SQL unit carries the payload the
+  provider registered on its `UnitChange` through `Bind` to the appended record, refusing a draft whose payload differs
+  byte for byte, and its read-back of each durable record compares the payload bytes too, never decrypting. In
+  addition to every condition of the general adoption rule, `ProtectedPayload.CanAdoptClaimFacts` lets the payload of
+  an existing blob adopt after a create-only conflict only when it equals the candidate (the same key version and
+  byte-identical ciphertext) and its ciphertext's SHA-256 matches the expected hash; differing ciphertexts never adopt,
+  adoption decrypts nothing, and the stored bytes and receipt are kept. The writer takes the expected hash
+  from the candidate it is appending (`record.Payload.ComputeCiphertextHash()`), which equals the frozen `Claimed`
+  draft's `claimFactsHash`, so
+  a resealed candidate never adopts a frozen blob. A resealed candidate that is created would break the binding to
+  `Claimed`, which is why resealing within an attempt is forbidden; replay refuses that mismatch. Evidence format v1
+  is now marked NOT FROZEN pending the owner's erasure decision; no production evidence
+  is written until then, freezing v1 before any shard is write-activated or any `IEvidenceWriter` ships is listed as a
+  provider obligation, and after the freeze a shape change ships as v2. See
+  [Protected claim-facts payload](docs/vnext/write-placement.md#protected-claim-facts-payload).
+
+- **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
+  disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled
+  and its seal verified, and a resolution records that sealed attempt as an evidence dependency. Besides its own
+  evidence work, a dispatch authorization unit may do one bounded lineage-register read under the control stages
+  (`CurrentAsync`, or `FindRecoveryAsync` while a recovery is open); a lineage read taken before the stages or outside
+  the unit is not acceptable, because a recovery can advance between that read and the commit. The unit-body contracts
+  (spec "Lock sets and restart" item 10 and the `PlacementUnitRunner` remarks) and the stage-contract XML
+  (`IPlacementCatalog`, `PlacementControlStages`) state the same exception in the same
+  words: the read is authorization-only, and if it times out the unit's transaction aborts and the unit rolls back. See
+  [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
 ### Upgrade notes
 
