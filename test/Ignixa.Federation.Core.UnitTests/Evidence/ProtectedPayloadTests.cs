@@ -357,80 +357,70 @@ public sealed class ProtectedPayloadTests
         byte[] storedBytes = candidate.Ciphertext.ToArray();
         ProtectedPayload stored = Read(Document(1, Convert.ToBase64String(storedBytes)));
 
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, candidate, Aad, claimFactsHash, aes).ShouldBeTrue();
+        ProtectedPayload.CanAdoptClaimFacts(stored, candidate, claimFactsHash).ShouldBeTrue();
 
         stored.Ciphertext.ToArray().ShouldBe(storedBytes);
         stored.ComputeCiphertextHash().ShouldBe(claimFactsHash);
     }
 
     [Fact]
-    public void Adoption_RefusesAResealedCandidateUnderTheCandidateHashWithoutOpening()
+    public void Adoption_RefusesIdenticalCiphertextUnderAnotherKeyVersion()
     {
-        // The writer's call: a candidate resealed over the same plaintext, or under a rotated key version, never
-        // adopts the frozen blob, because its own hash cannot match the stored ciphertext.
+        // The ciphertext hash does not cover the key version, so this pair passes the hash check; equality refuses it.
+        byte[] ciphertext = [.. Facts, .. new byte[StubProtector.DefaultOverhead]];
+        ProtectedPayload underV1 = Fixed(1, ciphertext);
+        ProtectedPayload underV2 = Read(Document(2, Convert.ToBase64String(ciphertext)));
+        string claimFactsHash = underV1.ComputeCiphertextHash();
+        underV2.ComputeCiphertextHash().ShouldBe(claimFactsHash);
+
+        ProtectedPayload.CanAdoptClaimFacts(underV2, underV1, claimFactsHash).ShouldBeFalse();
+        ProtectedPayload.CanAdoptClaimFacts(underV1, underV2, claimFactsHash).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Adoption_RefusesADifferentCiphertextWhateverItDecryptsTo()
+    {
+        // A reseal of the same plaintext under the same key version, or under a rotated one, never adopts the frozen
+        // blob: not under the writer's candidate-derived hash, and not under the stored blob's own hash either.
         var aes = new TestReplayFactProtector(2, 1);
-        var counting = new StubProtector(inner: aes);
         ProtectedPayload stored = ProtectedPayload.Seal(aes, 1, Facts, Aad);
         ProtectedPayload resealed = ProtectedPayload.Seal(aes, 1, Facts, Aad);
         ProtectedPayload rotated = ProtectedPayload.Seal(aes, 2, Facts, "aad-v2"u8);
+        resealed.KeyVersion.ShouldBe(stored.KeyVersion);
         resealed.ShouldNotBe(stored);
 
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, resealed, Aad, resealed.ComputeCiphertextHash(), counting)
-            .ShouldBeFalse();
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, rotated, "aad-v2"u8, rotated.ComputeCiphertextHash(), counting)
-            .ShouldBeFalse();
-        counting.Opens.ShouldBe(0);
+        foreach (ProtectedPayload candidate in new[] { resealed, rotated })
+        {
+            ProtectedPayload.CanAdoptClaimFacts(stored, candidate, candidate.ComputeCiphertextHash()).ShouldBeFalse();
+            ProtectedPayload.CanAdoptClaimFacts(stored, candidate, stored.ComputeCiphertextHash()).ShouldBeFalse();
+        }
     }
 
     [Fact]
-    public void Adoption_PlaintextComparisonIsDefenceInDepthWhenTheHashMatchesTheStoredBlob()
-    {
-        // Not a writer call: the stored blob's own hash is passed directly, so only the plaintext comparison decides.
-        var aes = new TestReplayFactProtector();
-        ProtectedPayload stored = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        ProtectedPayload candidate = ProtectedPayload.Seal(aes, 1, [.. Facts, 0], Aad);
-        byte[] sameLength = [.. Facts];
-        sameLength[^1] ^= 1;
-        ProtectedPayload sameLengthCandidate = ProtectedPayload.Seal(aes, 1, sameLength, Aad);
-
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, candidate, Aad, stored.ComputeCiphertextHash(), aes).ShouldBeFalse();
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, sameLengthCandidate, Aad, stored.ComputeCiphertextHash(), aes)
-            .ShouldBeFalse();
-    }
-
-    [Fact]
-    public void Adoption_RefusesAStoredCiphertextThatDoesNotMatchClaimFactsHashWithoutOpeningIt()
-    {
-        var aes = new TestReplayFactProtector();
-        var counting = new StubProtector(inner: aes);
-        ProtectedPayload stored = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        ProtectedPayload candidate = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, candidate, Aad, candidate.ComputeCiphertextHash(), counting)
-            .ShouldBeFalse();
-        ProtectedPayload.CanAdoptClaimFacts(stored, Aad, candidate, Aad, new string('0', 64), counting).ShouldBeFalse();
-        counting.Opens.ShouldBe(0);
-    }
-
-    [Fact]
-    public void Adoption_TreatsAPayloadThatDoesNotOpenAsUnavailable()
+    public void Adoption_RefusesAnEqualPayloadWhoseCiphertextDoesNotMatchClaimFactsHash()
     {
         var aes = new TestReplayFactProtector();
         ProtectedPayload candidate = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        byte[] tampered = ProtectedPayload.Seal(aes, 1, Facts, Aad).Ciphertext.ToArray();
-        tampered[^1] ^= 1;
-        ProtectedPayload stored = Read(Document(1, Convert.ToBase64String(tampered)));
+        ProtectedPayload stored = Read(Document(1, Convert.ToBase64String(candidate.Ciphertext)));
+        stored.ShouldBe(candidate);
 
-        Should.Throw<CryptographicException>(
-            () => ProtectedPayload.CanAdoptClaimFacts(stored, Aad, candidate, Aad, stored.ComputeCiphertextHash(), aes));
-        Should.Throw<CryptographicException>(
-            () => ProtectedPayload.CanAdoptClaimFacts(candidate, "other"u8, candidate, Aad, candidate.ComputeCiphertextHash(), aes));
-        Should.Throw<ArgumentException>(
-            () => ProtectedPayload.CanAdoptClaimFacts(candidate, Aad, candidate, Aad, new string('A', 64), aes));
-        Should.Throw<ArgumentNullException>(
-            () => ProtectedPayload.CanAdoptClaimFacts(candidate, Aad, candidate, Aad, null!, aes));
+        ProtectedPayload.CanAdoptClaimFacts(stored, candidate, new string('0', 64)).ShouldBeFalse();
+        ProtectedPayload.CanAdoptClaimFacts(
+            stored, candidate, ProtectedPayload.Seal(aes, 1, Facts, Aad).ComputeCiphertextHash()).ShouldBeFalse();
     }
 
+    [Fact]
+    public void Adoption_RefusesBadArguments()
+    {
+        var aes = new TestReplayFactProtector();
+        ProtectedPayload payload = ProtectedPayload.Seal(aes, 1, Facts, Aad);
+        string hash = payload.ComputeCiphertextHash();
+
+        Should.Throw<ArgumentException>(() => ProtectedPayload.CanAdoptClaimFacts(payload, payload, new string('A', 64)));
+        Should.Throw<ArgumentNullException>(() => ProtectedPayload.CanAdoptClaimFacts(payload, payload, null!));
+        Should.Throw<ArgumentNullException>(() => ProtectedPayload.CanAdoptClaimFacts(null!, payload, hash));
+        Should.Throw<ArgumentNullException>(() => ProtectedPayload.CanAdoptClaimFacts(payload, null!, hash));
+    }
     [Fact]
     public void ProtectorFailures_SurfaceWithAFixedMessageAndNoInnerException()
     {
@@ -448,14 +438,11 @@ public sealed class ProtectedPayloadTests
             CryptographicException seal = Should.Throw<CryptographicException>(
                 () => ProtectedPayload.Seal(throwing, 1, Facts, Aad));
             CryptographicException open = Should.Throw<CryptographicException>(() => sealedPayload.Open(throwing, Aad));
-            CryptographicException adopt = Should.Throw<CryptographicException>(() => ProtectedPayload.CanAdoptClaimFacts(
-                sealedPayload, Aad, sealedPayload, Aad, sealedPayload.ComputeCiphertextHash(), throwing));
 
             seal.Message.ShouldBe("The replay fact protector could not seal the protected payload.");
             open.Message.ShouldBe(
                 "The protected payload could not be opened: its key version has no key, or it does not authenticate.");
-            adopt.Message.ShouldBe(open.Message);
-            foreach (CryptographicException error in new[] { seal, open, adopt })
+            foreach (CryptographicException error in new[] { seal, open })
             {
                 error.ShouldNotBeSameAs(failure);
                 error.InnerException.ShouldBeNull();
@@ -476,9 +463,6 @@ public sealed class ProtectedPayloadTests
             Should.Throw<OperationCanceledException>(() => ProtectedPayload.Seal(throwing, 1, Facts, Aad))
                 .ShouldBeSameAs(cancelled);
             Should.Throw<OperationCanceledException>(() => sealedPayload.Open(throwing, Aad)).ShouldBeSameAs(cancelled);
-            Should.Throw<OperationCanceledException>(() => ProtectedPayload.CanAdoptClaimFacts(
-                sealedPayload, Aad, sealedPayload, Aad, sealedPayload.ComputeCiphertextHash(), throwing))
-                .ShouldBeSameAs(cancelled);
         }
     }
 
@@ -537,20 +521,16 @@ public sealed class ProtectedPayloadTests
     }
 
     /// <summary>
-    /// TEST ONLY. Records seal calls and returns the plaintext followed by a fixed overhead, or a chosen output; or
-    /// counts calls to another protector.
+    /// TEST ONLY. Records seal calls and returns the plaintext followed by a fixed overhead, or a chosen output.
     /// </summary>
     private sealed class StubProtector(
         int overhead = StubProtector.DefaultOverhead,
         byte fill = 0,
-        Func<byte[], byte[]>? output = null,
-        IReplayFactProtector? inner = null) : IReplayFactProtector
+        Func<byte[], byte[]>? output = null) : IReplayFactProtector
     {
         public const int DefaultOverhead = 28;
 
         public List<(int KeyVersion, int PlaintextLength, int AadLength)> Seals { get; } = [];
-
-        public int Opens { get; private set; }
 
         public byte[]? LastOutput { get; private set; }
 
@@ -559,11 +539,6 @@ public sealed class ProtectedPayloadTests
         public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData)
         {
             Seals.Add((keyVersion, plaintext.Length, associatedData.Length));
-            if (inner is not null)
-            {
-                return inner.Seal(keyVersion, plaintext, associatedData);
-            }
-
             byte[] sealedBytes = output is not null
                 ? output(plaintext.ToArray())
                 : [.. plaintext, .. Enumerable.Repeat(fill, overhead)];
@@ -571,11 +546,8 @@ public sealed class ProtectedPayloadTests
             return sealedBytes;
         }
 
-        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
-        {
-            Opens++;
-            return inner is not null ? inner.Open(keyVersion, sealedFacts, associatedData) : sealedFacts[..^overhead].ToArray();
-        }
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) =>
+            sealedFacts[..^overhead].ToArray();
     }
 
     /// <summary>TEST ONLY. Throws the given exception from every seal and open.</summary>

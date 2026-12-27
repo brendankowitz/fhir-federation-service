@@ -56,19 +56,18 @@ namespace Ignixa.Federation.Core.Evidence;
 /// A ledger <see cref="EvidenceTransitions.ClaimFacts"/> record's payload is ciphertext sealed once, before the freeze;
 /// every retry within the attempt writes those frozen bytes, and resealing requires a new attempt. In addition to every
 /// condition of the general adoption rule above, the payload adopts only when
-/// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored ciphertext's SHA-256 (lowercase hex) must
-/// equal the expected hash, and the stored and candidate payloads must open, each under its own key version and
-/// associated data, to identical plaintext. Otherwise the conflict is refused. The writer receives only the record, so
-/// it takes the expected hash from the candidate it is appending, <c>record.Payload.ComputeCiphertextHash()</c>. The
-/// candidate is the frozen <see cref="EvidenceTransitions.ClaimFacts"/> draft, so that hash equals the frozen
+/// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored payload must equal the candidate (the same
+/// key version and byte-identical ciphertext) and the stored ciphertext's SHA-256 (lowercase hex) must equal the
+/// expected hash. Otherwise the conflict is refused; differing ciphertexts never adopt, whatever they decrypt to, and
+/// adoption decrypts nothing. The writer receives only the record, so it takes the expected hash from the candidate it
+/// is appending, <c>record.Payload.ComputeCiphertextHash()</c>. The candidate is the frozen
+/// <see cref="EvidenceTransitions.ClaimFacts"/> draft, so that hash equals the frozen
 /// <see cref="EvidenceTransitions.Claimed"/> draft's <c>claimFactsHash</c>, which the unit checked before the first
 /// append. It is never computed from the stored blob and never read from a stored <c>Claimed</c> record, which a crash
-/// between the two appends may leave unwritten. A stored blob therefore adopts only if its ciphertext is
-/// byte-identical to the frozen payload's: a resealed candidate never adopts a frozen blob, and a stored blob from a
-/// resealed draft never adopts. A resealed candidate that is created would break the binding to
-/// <c>Claimed</c>, which is why resealing within an attempt is forbidden; replay refuses that mismatch. The plaintext
-/// comparison is defence in depth. The writer keeps the stored bytes and receipt and never re-encrypts; a payload that
-/// does not open is unavailable, never adoptable.
+/// between the two appends may leave unwritten. A resealed candidate therefore never adopts a frozen blob, and a stored
+/// blob from a resealed draft never adopts. A resealed candidate that is created would break the binding to
+/// <c>Claimed</c>, which is why resealing within an attempt is forbidden; replay refuses that mismatch. The writer
+/// keeps the stored bytes and receipt and never re-encrypts.
 /// </para>
 /// </remarks>
 public interface IEvidenceWriter

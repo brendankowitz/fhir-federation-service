@@ -191,10 +191,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   provider registered on its `UnitChange` through `Bind` to the appended record, refusing a draft whose payload differs
   byte for byte, and its read-back of each durable record compares the payload bytes too, never decrypting. In
   addition to every condition of the general adoption rule, `ProtectedPayload.CanAdoptClaimFacts` lets the payload of
-  an existing blob adopt after a create-only conflict only when its ciphertext's SHA-256 matches the expected hash and
-  both payloads open to the same plaintext; the stored bytes and receipt are kept. The writer takes the expected hash
+  an existing blob adopt after a create-only conflict only when it equals the candidate (the same key version and
+  byte-identical ciphertext) and its ciphertext's SHA-256 matches the expected hash; differing ciphertexts never adopt,
+  adoption decrypts nothing, and the stored bytes and receipt are kept. The writer takes the expected hash
   from the candidate it is appending (`record.Payload.ComputeCiphertextHash()`), which equals the frozen `Claimed`
-  draft's `claimFactsHash`, so a stored blob adopts only if its ciphertext is byte-identical to the frozen payload's:
+  draft's `claimFactsHash`, so
   a resealed candidate never adopts a frozen blob. A resealed candidate that is created would break the binding to
   `Claimed`, which is why resealing within an attempt is forbidden; replay refuses that mismatch. Evidence format v1
   is now marked NOT FROZEN pending the owner's erasure decision; no production evidence

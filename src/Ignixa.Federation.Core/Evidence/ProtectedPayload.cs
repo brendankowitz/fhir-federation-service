@@ -146,14 +146,15 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
 
     /// <summary>
     /// Decides whether the payload of an existing <see cref="EvidenceTransitions.ClaimFacts"/> blob permits adoption
-    /// after a create-only conflict; the caller still checks every other field.
+    /// after a create-only conflict; the caller still checks every other field. Nothing is decrypted.
     /// </summary>
     /// <remarks>
     /// <para>
     /// In addition to every condition of the general adoption rule (see <see cref="IEvidenceWriter"/>), the payload
-    /// adopts only when the stored ciphertext's SHA-256 (lowercase hex, see <see cref="ComputeCiphertextHash"/>) equals
-    /// <paramref name="claimFactsHash"/>, and both payloads open, each under its own key version and associated data,
-    /// to identical plaintext.
+    /// adopts only when the stored payload equals the candidate (<see cref="Equals(ProtectedPayload)"/>: the same key
+    /// version and byte-identical ciphertext) and the stored ciphertext's SHA-256 (lowercase hex, see
+    /// <see cref="ComputeCiphertextHash"/>) equals <paramref name="claimFactsHash"/>. Differing ciphertexts never adopt,
+    /// whatever they decrypt to. The key version is compared because the hash covers only the ciphertext.
     /// </para>
     /// <para>
     /// <paramref name="claimFactsHash"/> is the expected hash. The writer passes the candidate's frozen payload's
@@ -165,69 +166,41 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// <c>Claimed</c> draft's <c>claimFactsHash</c>.
     /// </para>
     /// <para>
-    /// A stored blob therefore adopts only if its ciphertext is byte-identical to the frozen payload's: a resealed
-    /// candidate never adopts a frozen blob, and a stored blob from a resealed draft never adopts. A resealed candidate
-    /// that is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which is why resealing
-    /// within an attempt is forbidden; replay refuses that mismatch. The plaintext comparison is defence in depth. A
-    /// payload that does not open is unavailable, never adoptable.
+    /// A resealed candidate therefore never adopts a frozen blob, and a stored blob from a resealed draft never adopts.
+    /// A resealed candidate that is created would break the binding to <see cref="EvidenceTransitions.Claimed"/>, which
+    /// is why resealing within an attempt is forbidden; replay refuses that mismatch.
     /// </para>
     /// <para>
-    /// On adoption the caller keeps the stored blob's bytes and its receipt; it never re-encrypts or rewrites them, and
-    /// the candidate is discarded. Both plaintexts are cleared before returning.
+    /// Adoption opens neither payload. Once the two are byte-identical under one key version, opening them would only
+    /// show whether that key version still opens, and the candidate was sealed under it in this attempt. Whether a
+    /// durable payload opens is decided at replay, where a payload that does not open is unavailable, never absent. On
+    /// adoption the caller keeps the stored blob's bytes and its receipt; it never re-encrypts or rewrites them, and the
+    /// candidate is discarded.
     /// </para>
     /// </remarks>
     /// <param name="stored">The payload read back from the existing blob.</param>
-    /// <param name="storedAssociatedData">The associated data <paramref name="stored"/> was sealed with.</param>
     /// <param name="candidate">
     /// The payload of the record this attempt failed to create: normally the frozen payload, sealed once before the
     /// freeze.
     /// </param>
-    /// <param name="candidateAssociatedData">The associated data <paramref name="candidate"/> was sealed with.</param>
     /// <param name="claimFactsHash">
     /// The expected hash: the writer passes the candidate's frozen payload's <see cref="ComputeCiphertextHash"/>, which
     /// equals the frozen <c>Claimed</c> draft's <c>claimFactsHash</c>.
     /// </param>
-    /// <param name="protector">The replay fact protector that can open both key versions.</param>
     /// <returns>
     /// <see langword="true"/> when the payload permits adoption; <see langword="false"/> to refuse the conflict,
-    /// because the stored ciphertext does not match <paramref name="claimFactsHash"/> or the plaintexts differ.
+    /// because the stored payload is not byte-identical to the candidate or its ciphertext does not match
+    /// <paramref name="claimFactsHash"/>.
     /// </returns>
-    /// <exception cref="ArgumentNullException">A payload, the hash or the protector is null.</exception>
+    /// <exception cref="ArgumentNullException">A payload or the hash is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="claimFactsHash"/> is not 64 lowercase hex characters.</exception>
-    /// <exception cref="CryptographicException">
-    /// A payload does not open. The evidence is unavailable, never absent and never adoptable.
-    /// </exception>
-    /// <exception cref="OperationCanceledException">The protector was cancelled; propagated unchanged.</exception>
-    public static bool CanAdoptClaimFacts(
-        ProtectedPayload stored,
-        ReadOnlySpan<byte> storedAssociatedData,
-        ProtectedPayload candidate,
-        ReadOnlySpan<byte> candidateAssociatedData,
-        string claimFactsHash,
-        IReplayFactProtector protector)
+    public static bool CanAdoptClaimFacts(ProtectedPayload stored, ProtectedPayload candidate, string claimFactsHash)
     {
         ArgumentNullException.ThrowIfNull(stored);
         ArgumentNullException.ThrowIfNull(candidate);
-        ArgumentNullException.ThrowIfNull(protector);
         EvidenceGuard.Sha256Hex(claimFactsHash, nameof(claimFactsHash));
-        if (!string.Equals(stored.ComputeCiphertextHash(), claimFactsHash, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        byte[]? storedPlaintext = null;
-        byte[]? candidatePlaintext = null;
-        try
-        {
-            storedPlaintext = stored.Open(protector, storedAssociatedData);
-            candidatePlaintext = candidate.Open(protector, candidateAssociatedData);
-            return CryptographicOperations.FixedTimeEquals(storedPlaintext, candidatePlaintext);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(storedPlaintext);
-            CryptographicOperations.ZeroMemory(candidatePlaintext);
-        }
+        return stored.Equals(candidate)
+            && string.Equals(stored.ComputeCiphertextHash(), claimFactsHash, StringComparison.Ordinal);
     }
 
     /// <summary>Authenticates and decrypts the payload.</summary>
@@ -344,7 +317,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
 
     /// <summary>
     /// Determines whether another payload has the same key version and byte-identical ciphertext. Two seals of the same
-    /// plaintext are not equal; see <see cref="CanAdoptClaimFacts"/>.
+    /// plaintext are not equal, and adoption requires equality; see <see cref="CanAdoptClaimFacts"/>.
     /// </summary>
     /// <param name="other">The payload to compare.</param>
     /// <returns><see langword="true"/> when the key version and ciphertext bytes are equal.</returns>
