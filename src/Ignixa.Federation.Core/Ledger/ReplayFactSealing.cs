@@ -151,8 +151,9 @@ public sealed class ReplayFactSealing
 
                 // Refused before any refill when the capacity last seen cannot cover the shortfall in whole blocks: the
                 // counter would grant blocks up to the limit and then refuse, spending capacity on a take that fails.
+                // Never while a refill is in flight: the taker joins it and re-evaluates once it has credited the pool.
                 long blocks = (count - pool.Available + _blockSize - 1) / _blockSize;
-                if (_reserved.TryGetValue(keyVersion, out long seen) && seen + (blocks * _blockSize) > Limit)
+                if (pool.Refill is null && _reserved.TryGetValue(keyVersion, out long seen) && seen + (blocks * _blockSize) > Limit)
                 {
                     Refuse(keyVersion, "limit");
                     throw new PlacementUnavailableException();
@@ -216,15 +217,20 @@ public sealed class ReplayFactSealing
             switch (reservation.Status)
             {
                 case EncryptionReservationStatus.Granted:
-                    Observe(keyVersion, reservation.Count);
+                    // The count seen and the pool move together, so no taker sees the new count without its block.
                     lock (pool)
                     {
+                        Observe(keyVersion, reservation.Count);
                         pool.Available += _blockSize;
                     }
 
                     return;
                 case EncryptionReservationStatus.LimitReached:
-                    Observe(keyVersion, reservation.Count);
+                    lock (pool)
+                    {
+                        Observe(keyVersion, reservation.Count);
+                    }
+
                     Refuse(keyVersion, "limit");
                     throw new PlacementUnavailableException();
                 case EncryptionReservationStatus.Missing:

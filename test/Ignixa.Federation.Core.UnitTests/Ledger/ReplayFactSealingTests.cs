@@ -148,6 +148,37 @@ public sealed class ReplayFactSealingTests
         taken.Remaining.ShouldBe(PerRequest);
     }
 
+    // #143 (Juniper, JYP4r): while a refill is in flight, a taker never refuses on the capacity last seen: it joins the
+    // refill and re-evaluates once it has credited the pool. Here the capacity last seen cannot cover a two-block take, but
+    // the in-flight refill's last block plus an allotment returned meanwhile do.
+    [Fact]
+    public async Task ATakerArrivingDuringARefill_JoinsIt_AndIsNotRefusedOnTheCapacityLastSeen()
+    {
+        const int Version = 7144;
+        var counter = new FakeEncryptionCounter();
+        counter.Provision(Version, ReplayFactSealing.Limit - (2 * PerRequest));
+        var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: PerRequest);
+        using var refusals = new RefusalListener();
+        EncryptionAllotment held = await sealing.TakeAsync(1, Ct);
+
+        // A small taker starts the last block's refill, held at the counter, then gives up; the refill goes on.
+        counter.Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gaveUp = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        Task<EncryptionAllotment> small = sealing.TakeAsync(1, gaveUp.Token);
+        await WaitUntilAsync(() => counter.Calls == 2);
+        await gaveUp.CancelAsync();
+        await Should.ThrowAsync<OperationCanceledException>(() => small);
+
+        // Seen: Limit - PerRequest, so two blocks cannot fit; the refill is in flight, so the taker joins it.
+        Task<EncryptionAllotment> large = sealing.TakeAsync(2, Ct);
+        held.Dispose();
+        counter.Hold.SetResult();
+
+        using EncryptionAllotment taken = await large;
+        taken.Remaining.ShouldBe(2 * PerRequest);
+        refusals.Of(Version, "limit").ShouldBe(0, "no false limit refusal");
+    }
+
     // #131: the first time a sealer uses a key version, every refusal reason is reported at 0, so the first refusal is an
     // increase the alert can see.
     [Fact]
