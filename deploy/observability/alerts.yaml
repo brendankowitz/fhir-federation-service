@@ -204,3 +204,44 @@ groups:
           severity: ticket
         annotations:
           summary: "A request deadline callback threw; inspect cancellation handling."
+
+      # The replay-fact encryption counter (vNext A3.3b; docs/vnext/write-placement.md): every encryption is reserved
+      # before it happens, and a key version refuses new encryptions at 2^28. At 2^27 (134217728) the version must be
+      # rotated: provision a new version's counter row, then make that version current. The gauge is each replica's
+      # last-seen reserved count for the version it currently seals under, so the highest replica decides, and once every
+      # replica has rotated the old version is no longer exported and the alert clears. A replica that has not rotated
+      # keeps reporting the old version. Key versions are numbered per deployment,
+      # so job is kept: two deployments' version 3 are different keys.
+      - alert: FederationLedgerEncryptionRotationDue
+        expr: |
+          max by (job, key_version) (federation_ledger_encryption_reserved) >= 134217728
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replay key version {{ $labels.key_version }}{{ if $labels.job }} of {{ $labels.job }}{{ end }} has reserved at least 2^27 encryptions; make a new key version current."
+
+      # A refill refused because the key version reached 2^28 (limit) or has no provisioned counter row (missing): every
+      # ledger write sealed under that version fails with 503 until a new, provisioned version is current. After a restore
+      # or any actual or suspected loss of counter commits, a lossy failover included, missing can mean a row provisioned
+      # after the last point the counter is known to be durable (the backup, or the new primary's last commit): retire
+      # every version that could have sealed anything between that point and the recovery, whether or not its row
+      # survived, and provision a missing row at 0 only for a version that has demonstrably never sealed anything. Each
+      # series is tested before aggregating: one that grew in 10 minutes, or one above 0 that did not exist 10 minutes ago. The
+      # counter is created by its first refusal, so its first exported sample is already 1 and increase() alone would
+      # never see that refusal. The same test makes a collection gap longer than about 10 minutes look new: the alert can
+      # fire again for an older refusal, and clears within 10 minutes. Before rotating, check collection continuity and
+      # the counter row.
+      - alert: FederationLedgerEncryptionRefused
+        expr: |
+          sum by (job, key_version, reason) (
+            (increase(federation_ledger_encryption_refusals_total{reason=~"limit|missing"}[10m]) > 0)
+            or
+            (
+              federation_ledger_encryption_refusals_total{reason=~"limit|missing"} > 0
+              unless federation_ledger_encryption_refusals_total{reason=~"limit|missing"} offset 10m
+            )
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Replay key version {{ $labels.key_version }}{{ if $labels.job }} of {{ $labels.job }}{{ end }} refuses encryptions ({{ $labels.reason }}); ledger writes under it fail."

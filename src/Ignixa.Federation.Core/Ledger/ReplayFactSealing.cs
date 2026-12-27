@@ -1,0 +1,244 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
+using Ignixa.Federation.Core.Diagnostics;
+using Ignixa.Federation.Core.Placement;
+
+namespace Ignixa.Federation.Core.Ledger;
+
+/// <summary>
+/// The only way to seal replay facts: it counts every encryption before it happens (key custody §2). It reserves blocks of
+/// counts from an <see cref="IEncryptionCounter"/>, keeps them in memory per key version, and hands each request an
+/// <see cref="EncryptionAllotment"/> whose counted protector seals only within it. One per process; thread-safe.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Before the unit, never inside it.</b> A caller takes its allotment with <see cref="TakeAsync"/> before it runs its
+/// unit, while it holds nothing: <c>encryptionsPerRun × (1 + <see cref="PlacementUnitRunner.MaxRestarts"/>)</c> counts,
+/// enough for every run the runner may make. The counter is touched only by a refill here, so never under F or K, and a
+/// counted protector never refills.
+/// </para>
+/// <para>
+/// <b>Refills.</b> One refill at a time per key version (single-flight); concurrent takers wait for it. A refill the counter
+/// refuses (at <see cref="Limit"/>, or with no provisioned counter) or cannot confirm (a timeout or a lost reply) adds
+/// nothing to memory and is the payload-free <see cref="PlacementUnavailableException"/>; an unconfirmed block stays counted
+/// and is never handed out. A crash loses what is in memory. So the durable count only grows, and covers every nonce.
+/// </para>
+/// <para>
+/// <b>Alerting.</b> <see cref="ReservedMetricName"/> gauges the reserved count of the key version this process currently
+/// seals under, as last seen by it, for the rotation alert at <see cref="AlertThreshold"/>; a version no longer current is
+/// not reported, so the alert clears once a new version is current. <see cref="RefusalsMetricName"/> counts refused refills
+/// by <c>reason</c> (<c>limit</c>, <c>missing</c>, <c>unavailable</c>). The host may also log; Core does not.
+/// </para>
+/// <para>
+/// <b>No uncounted path.</b> A store takes this type, never a raw <see cref="IReplayFactProtector"/>, and seals only through
+/// an allotment's protector; <see cref="Opener"/> opens sealed facts and refuses to seal.
+/// </para>
+/// </remarks>
+public sealed class ReplayFactSealing
+{
+    /// <summary>The hard limit of encryptions per key version: 2^28.</summary>
+    public const long Limit = 1L << 28;
+
+    /// <summary>The reserved count at which a key version must be rotated: 2^27.</summary>
+    public const long AlertThreshold = 1L << 27;
+
+    /// <summary>The smallest block size.</summary>
+    public const int MinBlockSize = 1;
+
+    /// <summary>The default block size.</summary>
+    public const int DefaultBlockSize = 1024;
+
+    /// <summary>The largest block size: a crash loses at most 2^16 of a key version's 2^28 counts.</summary>
+    public const int MaxBlockSize = 65536;
+
+    /// <summary>The gauge of reserved counts per key version, tagged <c>key_version</c>.</summary>
+    public const string ReservedMetricName = "federation.ledger.encryption.reserved";
+
+    /// <summary>The counter of refused refills, tagged <c>key_version</c> and <c>reason</c>.</summary>
+    public const string RefusalsMetricName = "federation.ledger.encryption.refusals";
+
+    // Every live sealer, for the reserved gauge; weak, so a sealer that is no longer used drops out of it.
+    private static readonly ConditionalWeakTable<ReplayFactSealing, object?> Live = new();
+
+    private static readonly Counter<long> Refusals = FederationTelemetry.Meter.CreateCounter<long>(
+        RefusalsMetricName, "{refill}", "Refused encryption-counter refills, by key version and reason (limit, missing, unavailable).");
+
+    private readonly IReplayFactProtector _protector;
+    private readonly IEncryptionCounter _counter;
+    private readonly int _blockSize;
+    private readonly ConcurrentDictionary<int, Pool> _pools = new();
+
+    // The reserved count this sealer last saw for each key version it refilled.
+    private readonly ConcurrentDictionary<int, long> _reserved = new();
+
+    static ReplayFactSealing() => FederationTelemetry.Meter.CreateObservableGauge(
+        ReservedMetricName,
+        ObserveCurrentVersions,
+        "{encryption}",
+        "Replay-fact encryptions reserved under the key version this process currently seals under, as last seen by it; rotate the key version at 2^27.");
+
+    /// <param name="protector">The raw replay fact protector; it is reachable only through allotments and <see cref="Opener"/>.</param>
+    /// <param name="counter">The durable encryption counter.</param>
+    /// <param name="blockSize">How many counts one refill reserves, <see cref="MinBlockSize"/> to <see cref="MaxBlockSize"/>.</param>
+    /// <exception cref="ArgumentNullException">A dependency is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="blockSize"/> is outside its bound.</exception>
+    public ReplayFactSealing(IReplayFactProtector protector, IEncryptionCounter counter, int blockSize = DefaultBlockSize)
+    {
+        ArgumentNullException.ThrowIfNull(protector);
+        ArgumentNullException.ThrowIfNull(counter);
+        ArgumentOutOfRangeException.ThrowIfLessThan(blockSize, MinBlockSize);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(blockSize, MaxBlockSize);
+        _protector = protector;
+        _counter = counter;
+        _blockSize = blockSize;
+        Opener = new OpenOnlyProtector(protector);
+        Live.AddOrUpdate(this, null);
+    }
+
+    /// <summary>Gets a protector that opens sealed facts and refuses to seal: decrypting draws no nonce.</summary>
+    public IReplayFactProtector Opener { get; }
+
+    /// <summary>
+    /// Takes one request's allotment under the current key version from memory, refilling first if short. Call it before
+    /// the request's unit runs, while nothing is held, and dispose it when the request ends.
+    /// </summary>
+    /// <param name="encryptionsPerRun">The encryptions one body run makes; the allotment covers every run the runner may make.</param>
+    /// <param name="cancellationToken">Cancels the wait; a refill already sent completes for other takers.</param>
+    /// <returns>The allotment.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="encryptionsPerRun"/> is not positive.</exception>
+    /// <exception cref="PlacementUnavailableException">A refill was refused, failed or is uncertain.</exception>
+    public async Task<EncryptionAllotment> TakeAsync(int encryptionsPerRun, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(encryptionsPerRun, 1);
+        long count = (long)encryptionsPerRun * (1 + PlacementUnitRunner.MaxRestarts);
+
+        // A budget no key version can hold is refused before the pool or the counter is touched: refilling toward it
+        // would reserve the whole version's budget and then fail anyway.
+        if (count > Limit)
+        {
+            throw new ArgumentOutOfRangeException(nameof(encryptionsPerRun), encryptionsPerRun, "The budget exceeds a key version's encryption limit.");
+        }
+
+        int keyVersion = _protector.CurrentKeyVersion;
+        Pool pool = _pools.GetOrAdd(keyVersion, _ => new Pool());
+        while (true)
+        {
+            Task refill;
+            lock (pool)
+            {
+                if (pool.Available >= count)
+                {
+                    pool.Available -= count;
+                    return new EncryptionAllotment(this, _protector, keyVersion, count);
+                }
+
+                // Single-flight: the first short taker starts the refill, the rest wait for the same one.
+                pool.Refill ??= RefillAsync(pool, keyVersion);
+                refill = pool.Refill;
+            }
+
+            await refill.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // Returns an allotment no encryption started from.
+    internal void Return(int keyVersion, long count)
+    {
+        Pool pool = _pools.GetOrAdd(keyVersion, _ => new Pool());
+        lock (pool)
+        {
+            pool.Available += count;
+        }
+    }
+
+    private async Task RefillAsync(Pool pool, int keyVersion)
+    {
+        // Leave the caller's lock before any work.
+        await Task.Yield();
+        try
+        {
+            EncryptionReservation reservation;
+            try
+            {
+                // Not the taker's token: one taker's cancellation must not fail the refill the others wait on.
+                reservation = await _counter.ReserveAsync(keyVersion, _blockSize, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException)
+            {
+                // Uncertain or failed: the block may be counted, so it is used. Nothing is added.
+                Refuse(keyVersion, "unavailable");
+                throw new PlacementUnavailableException();
+            }
+
+            switch (reservation.Status)
+            {
+                case EncryptionReservationStatus.Granted:
+                    Observe(keyVersion, reservation.Count);
+                    lock (pool)
+                    {
+                        pool.Available += _blockSize;
+                    }
+
+                    return;
+                case EncryptionReservationStatus.LimitReached:
+                    Observe(keyVersion, reservation.Count);
+                    Refuse(keyVersion, "limit");
+                    throw new PlacementUnavailableException();
+                default:
+                    Refuse(keyVersion, "missing");
+                    throw new PlacementUnavailableException();
+            }
+        }
+        finally
+        {
+            lock (pool)
+            {
+                pool.Refill = null;
+            }
+        }
+    }
+
+    // The gauge reports, per key version, the highest count any live sealer saw for the version it currently seals under,
+    // and nothing for versions no sealer seals under any more: once a new version is current, the old version's count
+    // stops being reported, so a rotation alert on it clears. A sealer that has not refilled its current version yet
+    // reports nothing for it.
+    private static IEnumerable<Measurement<long>> ObserveCurrentVersions()
+    {
+        var current = new Dictionary<int, long>();
+        foreach (KeyValuePair<ReplayFactSealing, object?> live in Live)
+        {
+            int keyVersion = live.Key._protector.CurrentKeyVersion;
+            if (live.Key._reserved.TryGetValue(keyVersion, out long reserved))
+            {
+                current[keyVersion] = Math.Max(current.GetValueOrDefault(keyVersion), reserved);
+            }
+        }
+
+        return current.Select(pair => new Measurement<long>(pair.Value, new KeyValuePair<string, object?>("key_version", pair.Key)));
+    }
+
+    private void Observe(int keyVersion, long reserved) =>
+        _reserved.AddOrUpdate(keyVersion, reserved, (_, seen) => Math.Max(seen, reserved));
+
+    private static void Refuse(int keyVersion, string reason) =>
+        Refusals.Add(1, new KeyValuePair<string, object?>("key_version", keyVersion), new KeyValuePair<string, object?>("reason", reason));
+
+    private sealed class Pool
+    {
+        public long Available { get; set; }
+
+        public Task? Refill { get; set; }
+    }
+
+    private sealed class OpenOnlyProtector(IReplayFactProtector inner) : IReplayFactProtector
+    {
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) =>
+            throw new InvalidOperationException("Replay facts are sealed only through an encryption allotment (ReplayFactSealing.TakeAsync).");
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) =>
+            inner.Open(keyVersion, sealedFacts, associatedData);
+    }
+}
