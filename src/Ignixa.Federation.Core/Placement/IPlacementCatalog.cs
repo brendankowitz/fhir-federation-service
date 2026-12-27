@@ -65,14 +65,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// declares none takes neither. M and E are control stages, never part of K, and are never held while awaiting
 /// egress acknowledgement, drain, shard I/O or any other process; the only I/O under them is the unit's own bounded
 /// SQL and Blob evidence work (freeze, append, commit and seal steps 1–4), which aborts the transaction on timeout, as
-/// under K. The one exception is a dispatch authorization unit's single bounded, authorization-only read of the shard's
-/// current lineage from the external lineage register (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or
-/// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after its
-/// stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken before
-/// the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and the commit.
-/// Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to exclusive E or
-/// exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder completion and resolution
-/// do not share this exception; how their units read current lineage is part of issue #139.
+/// under K. The one exception is dispatch authorization's single bounded read of the shard's current lineage from the
+/// external lineage register (<see cref="IBackendLineageAuthority.CurrentAsync"/>), taken inside the unit after its
+/// stages, as every backend-dependent decision unit takes it; if that read times out, the unit's transaction aborts
+/// and the unit rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable. The stages
+/// do not exclude a recovery advance between that read and COMMIT; the committed activation closure under exclusive F
+/// does (issue #139).
 /// Then take
 /// transaction-owned exclusive mutation locks K on the full declared <see cref="PlacementLockSet"/>, including absent
 /// keys: ledger, placement, exact identities, evidence heads, then ordinal <see cref="PlacementLockKey.Keyed"/> within
@@ -183,16 +181,14 @@ public interface IPlacementCatalog
     /// <paramref name="stages"/> and <see cref="IPlacementUnitOfWork.Locks"/> equals <paramref name="locks"/>. M and E
     /// are released with the transaction and never held while awaiting egress acknowledgement, drain, shard I/O or any
     /// other process; the only I/O under them is the unit's own bounded SQL and Blob evidence work (freeze, append,
-    /// commit and seal steps 1–4), which aborts the transaction on timeout, as under K. The one exception is a dispatch
-    /// authorization unit's single bounded, authorization-only read of the shard's current lineage from the external
-    /// lineage register (<see cref="IBackendLineageAuthority.CurrentAsync"/>, or
-    /// <see cref="IBackendLineageAuthority.FindRecoveryAsync"/> while a recovery is open), taken inside the unit after
-    /// its stages; if that read times out, the unit's transaction aborts and the unit rolls back. A lineage read taken
-    /// before the stages, or outside the unit, is not acceptable, because a recovery can advance between that read and
-    /// the commit. Even under the stages the exclusion is unproven: nothing yet ties lineage recovery's closure to
-    /// exclusive E or exclusive F, so authorization's exclusion of an advance is also open (issue #139). Holder
-    /// completion and resolution do not share this exception; how their units read current lineage is part of issue
-    /// #139. A caller that must wait for anything else ends the unit first. C, when taken at commit, is still last.
+    /// commit and seal steps 1–4), which aborts the transaction on timeout, as under K. The one exception is dispatch
+    /// authorization's single bounded read of the shard's current lineage from the external lineage register
+    /// (<see cref="IBackendLineageAuthority.CurrentAsync"/>), taken inside the unit after its stages, as every
+    /// backend-dependent decision unit takes it; if that read times out, the unit's transaction aborts and the unit
+    /// rolls back. A lineage read taken before the stages, or outside the unit, is not acceptable. The stages do not
+    /// exclude a recovery advance between that read and COMMIT; the committed activation closure under exclusive F
+    /// does (issue #139). A caller that must wait for anything else ends the unit first. C, when taken at commit, is
+    /// still last.
     /// </returns>
     /// <exception cref="ArgumentNullException"><paramref name="stages"/> or <paramref name="locks"/> is <see langword="null"/>.</exception>
     /// <exception cref="PlacementUnavailableException">

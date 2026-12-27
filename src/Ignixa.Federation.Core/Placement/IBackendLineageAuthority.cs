@@ -50,6 +50,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// through <see cref="FindRecoveryAsync"/>; a superseding recovery starts from that lineage.
 /// </para>
 /// <para>
+/// <see cref="FindRecoveryAsync"/> is for recovery only, never for ordinary authorization or any other ordinary unit.
+/// An ordinary backend-dependent decision (dispatch authorization, holder completion, and monotonic, physical and
+/// late-Applied resolution) takes one bounded <see cref="CurrentAsync"/> read inside its unit. Its shared activation
+/// fence F keeps the activation closure, and so any generation advance, out until its COMMIT (issue #139).
+/// </para>
+/// <para>
 /// The register keeps the shard's current marker, and any retired markers it keeps, durably outside the backend data.
 /// Its marker registration and lookup members are not defined yet (issue #111); no shard can be activated for writes
 /// until they exist and are implemented.
@@ -72,6 +78,7 @@ public interface IBackendLineageAuthority
     /// <param name="shard">The shard.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The open recovery, to be resumed; or <see langword="null"/> when none is open.</returns>
+    /// <remarks>Recovery only; never used for ordinary authorization.</remarks>
     /// <exception cref="PlacementUnavailableException">The register is unreadable.</exception>
     Task<LineageRecovery?> FindRecoveryAsync(ShardAlias shard, CancellationToken cancellationToken);
 
@@ -95,6 +102,19 @@ public interface IBackendLineageAuthority
     /// shape, and requires that evidence to name this shard, this <see cref="LineageRecovery.RecoveryId"/> and this
     /// step, so evidence sealed for another recovery or step is refused. It accepts witness evidence only from the
     /// authenticated observer.
+    /// </para>
+    /// <para>
+    /// Before recording <see cref="LineageRecoveryStep.Closed"/> it requires authenticated evidence of a committed
+    /// closure of this activation and database under exclusive F, bound to the recovery id, the shard, the shard's
+    /// current lineage and the predecessor; durable, not replayable, and interlocked against reopening. An intended
+    /// closure, a lock or an unconfirmed COMMIT is not enough. Before <see cref="LineageRecoveryStep.Excluded"/> it
+    /// requires that the closure still holds; that SQL fencing, evidence-writer revocation, egress exclusion on every
+    /// instance and backend drain (queued and deferred effects included) are authenticated; and that superseded
+    /// restores have completed or been stopped. Before <see cref="LineageRecoveryStep.GenerationAdvanced"/> it requires
+    /// the same unsuperseded recovery at <see cref="LineageRecoveryStep.Excluded"/>, a verified completed restore and no
+    /// restore authority that could land later. SQL opens only after the confirmed
+    /// <see cref="LineageRecoveryStep.Reopened"/>, the witness, sealed evidence, the census and reconciliation
+    /// approval (issue #139).
     /// </para>
     /// <para>
     /// It refuses <see cref="LineageRecoveryStep.WitnessVerified"/> unless both hold: the witness's

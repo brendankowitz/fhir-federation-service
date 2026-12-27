@@ -16,20 +16,26 @@ namespace Ignixa.Federation.Core.Placement;
 public enum LineageRecoveryStep
 {
     /// <summary>
-    /// The closure step; its evidence must show the shard's write activation closed, so that no new mutation is
-    /// authorized.
+    /// The closure step; its evidence must be authenticated evidence of a committed closure of this activation and
+    /// database under exclusive F, bound to the recovery id, the shard, its current lineage and the predecessor. An
+    /// intended closure, a lock or an unconfirmed COMMIT is not enough. From that committed closure until authorized
+    /// reactivation no ordinary transaction commits a new backend-dependent decision.
     /// </summary>
     Closed = 1,
 
     /// <summary>
     /// The exclusion step; its evidence must show a technical control (not a runbook step) that keeps every
-    /// pre-recovery writer from reaching the backend.
+    /// pre-recovery writer from reaching the backend: the closure still holds; SQL fencing, evidence-writer revocation,
+    /// egress exclusion on every instance and backend drain (queued and deferred effects included) are authenticated;
+    /// and superseded restores have completed or been stopped.
     /// </summary>
     Excluded = 2,
 
     /// <summary>
     /// The generation advance by one; its evidence is the advance request's sealed evidence. Only the register's
-    /// durable record of this step is the advance, a compare-and-set on the previous generation.
+    /// durable record of this step is the advance, a compare-and-set on the previous generation, and the register
+    /// records it only for the same unsuperseded recovery at <see cref="Excluded"/>, with a verified completed restore
+    /// and no restore authority that could land later.
     /// </summary>
     GenerationAdvanced = 3,
 

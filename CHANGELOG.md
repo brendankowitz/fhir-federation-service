@@ -255,6 +255,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139) specifies the exclusion. See
   [Dispatch fence and drain](docs/vnext/write-placement.md#dispatch-fence-and-drain).
 
+- **Core placement: a committed activation closure excludes lineage advances (vNext
+  [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML only, writes still
+  disabled).** This settles the question the #127 bullet above leaves open. The register records a recovery's
+  `Closed` step only on authenticated evidence of a closure of the activation committed under exclusive F, and every
+  ordinary unit holds shared F, so no lineage advance lands between a backend-dependent decision's register read and
+  its COMMIT. That read is one bounded `CurrentAsync` read inside the unit, for dispatch authorization, holder
+  completion and monotonic, physical and late-Applied resolution alike; `FindRecoveryAsync` is for recovery only,
+  never for ordinary authorization. The register also requires, before `Excluded`, that the closure still holds and
+  that SQL fencing, evidence-writer revocation, egress exclusion and backend drain are authenticated, and before
+  `GenerationAdvanced` a verified completed restore with no restore authority outstanding; SQL opens only after the
+  confirmed `Reopened`. Backend-dependent completion and resolution are now admissible by contract but stay
+  unreachable until a provider meets the new **Lineage exclusion** obligations, and writes stay disabled. See
+  [Lineage exclusion](docs/vnext/write-placement.md#lineage-exclusion).
+
 ### Upgrade notes
 
 Configuration hardening (#77). Each item below is a deliberate change: a configuration that used to start now fails
