@@ -241,8 +241,9 @@ internal sealed class SqlPlacementUnits
     /// <remarks>
     /// SQL errors from the body are payload-free here: a deadlock victim before commit started restarts, anything else
     /// is <see cref="PlacementUnavailableException"/>. A unit that opened over an unsettled attempt asks for its
-    /// settlement before the body runs; <see cref="SqlAttemptSettler.SettleAsync"/> settles it, and only a sealed (or,
-    /// from A3.4, proven rolled back) predecessor lets the runner restart.
+    /// settlement before the body runs; <see cref="SqlAttemptSettler.SettleAsync"/> settles it, and only a sealed
+    /// predecessor lets the runner restart (a proven rollback would too, but it is unreachable in v1, where absence
+    /// stays Uncertain).
     /// </remarks>
     /// <typeparam name="T">The body's result.</typeparam>
     /// <param name="initial">The lock set the first attempt declares.</param>

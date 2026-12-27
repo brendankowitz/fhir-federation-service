@@ -23,9 +23,11 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// <para>
 /// <b>Fail closed.</b> No manifest, a manifest of another activation, any SQL that disagrees with it, a seal that
 /// differs, or a seal row with another hash is <see cref="AttemptOutcome.Uncertain"/>. A missing attempt row is also
-/// <see cref="AttemptOutcome.Uncertain"/> in A3.3a: proving rollback needs the intact-primary signal that arrives in
-/// A3.4, so this settler never returns <see cref="AttemptOutcome.ProvenRolledBack"/>. A catalog range is not verified
-/// yet, so an attempt with one is <see cref="AttemptOutcome.Uncertain"/>.
+/// <see cref="AttemptOutcome.Uncertain"/>: in v1 absence stays uncertain, because nothing proves an intact primary,
+/// so this settler never returns <see cref="AttemptOutcome.ProvenRolledBack"/>. Only fenced recovery exclusion sets
+/// such an attempt aside, and that is not a rollback (see "Single-attempt settlement" in
+/// <c>docs/vnext/write-placement.md</c>). A catalog range is not verified yet, so an attempt with one is
+/// <see cref="AttemptOutcome.Uncertain"/>.
 /// </para>
 /// <para>
 /// Store failures are payload-free <see cref="PlacementUnavailableException"/>, and so is a deadlock: only
@@ -244,7 +246,7 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
             read.Parameters.Add(Id("@attempt", attemptId));
             await using SqlDataReader rows = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
-            // A3.3a has no intact-primary signal, so a missing attempt row proves nothing: Uncertain.
+            // In v1 nothing proves an intact primary, so a missing attempt row proves nothing: Uncertain.
             if (!await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 return (SqlAttempt.Uncertain, null);

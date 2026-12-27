@@ -124,8 +124,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// snapshot, persist v+n and map v+i to catalog member i in manifest order. Hold C through immediate COMMIT,
 /// never during Blob I/O. No shard I/O under SQL locks. Pending SQL is not publishable until seal verification
 /// and cleanup. Concurrent settlers serialize on the same full K; the second sees cleanup or adopts the same
-/// seal. Absence proves rollback only after the transaction ended on the intact primary, never on timeout,
-/// failover or restore.
+/// seal. In v1 absence stays Uncertain: nothing proves an intact primary, and timeout, failover and restore never
+/// prove rollback. Only fenced recovery exclusion sets such an attempt aside, and that is not a rollback.
 /// </para>
 /// <para>
 /// <b>Failures.</b> Invalid arguments throw <see cref="ArgumentException"/>. Expected occupancy and state conflicts throw

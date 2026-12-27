@@ -273,7 +273,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// and ordered catalog member map just before COMMIT. After confirmed commit release transaction locks and
     /// settle as in <see cref="IEvidenceRecovery.SettleAsync"/>. A seal or cleanup failure leaves recoverable
     /// committed work, not rollback. Unsealed bytes alone prove neither commit nor authorization. Even a durable
-    /// Resolved from a proven rollback remains noncanonical; retry with fresh attempt paths.
+    /// Resolved from an attempt whose commit is not confirmed, or that recovery excluded, remains noncanonical; retry
+    /// with fresh attempt paths.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="evidence"/> is <see langword="null"/>.</exception>
