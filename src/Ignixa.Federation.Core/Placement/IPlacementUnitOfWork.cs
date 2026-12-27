@@ -150,7 +150,8 @@ public interface IPlacementUnitOfWork : IAsyncDisposable
     /// </para>
     /// <para>
     /// <b>Caller-supplied facts.</b> The caller must reference certified, attributable proof for the exact qualified
-    /// identity: create proof for <c>Committed</c>, delete proof for <c>Retired</c>. For <c>Completed</c> the
+    /// identity: create proof for <c>Committed</c>, delete proof for <c>Retired</c>. The unit never accepts create or
+    /// delete proof for a <see cref="SentinelId"/>, which has no transition. For <c>Completed</c> the
     /// caller must supply the sanitized outcome, a reference to its proof and a sanitized ledger receipt attributing
     /// it to the same ledger key and operation, not the <see cref="EvidenceReceipt"/> returned by the writer. The
     /// unit itself verifies the <see cref="CompletionProof"/> facts: the exact original dispatch scope, durable
