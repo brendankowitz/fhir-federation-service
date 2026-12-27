@@ -317,9 +317,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   binding aborts the unit; a restore rebuilds pairs from the frozen sentinel map, never by grouping rows with equal
   owners, and create commits may not be enabled until this is implemented. A reservation owner names one create for
   this target. The pre-send check and the pair inventory count only admissions whose commit is confirmed, so durable
-  evidence from a proven rollback needs no pair. See
+  evidence of an attempt excluded from the recovery cut needs no pair; that exclusion is not a rollback. See
   [Placement catalog contract](docs/vnext/write-placement.md#placement-catalog-contract-proposed) and
   [Provider obligations not yet demonstrated](docs/vnext/write-placement.md#provider-obligations-not-yet-demonstrated).
+
+- **Core placement: addendum 10 rulings carried in the #139 PR, reconciliation under a Closed gate and absence that
+  stays uncertain (vNext [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139); docs and XML
+  only).** In v1 an absent attempt row stays `Uncertain`: nothing proves an intact primary, so `ProvenRolledBack`
+  stays unreachable, and being left out of the recovery cut is not a rollback and never authorises an ordinary
+  restart. `ReconcileAsync` runs under a durable Closed gate, holding exclusive F per SQL batch only, and every batch
+  validates the active recovery ID, activation, phase and `GateVersion`; no SQL lock spans the fence, the drain or
+  inventory I/O. Suspected placement loss requires a fresh activation and an isolated fresh database name, while
+  backend-only recovery with established placement continuity keeps the activation. See
+  [Watermarks and lossy restore](docs/vnext/write-placement.md#watermarks-and-lossy-restore).
 
 - **Core placement: the admission binding freezes the request's top-level interaction (vNext
   [#139](https://github.com/brendankowitz/fhir-federation-service/issues/139)).** `AdmissionBinding` takes a required
@@ -330,8 +340,10 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   passes as one; the restored state rechecks the frozen interaction. `LedgerRecord.Restore` takes the interaction from
   the stored kind by an ordinal match on `update` or `delete`, the only kinds a claim admits, and the SQL ledger's read
   reports any other stored kind as unavailable (`503`). `LedgerIntent.Create` refuses a binding whose interaction is
-  not the claimed kind, through the same mapping, so no claim can read back as another interaction. Writes stay
-  disabled. See [Capability status](docs/vnext/write-placement.md#capability-status).
+  not the claimed kind, through the same mapping, so no claim can read back as another interaction. Because the
+  restored binding must have that interaction's shape, a stored update or delete row carrying more than one identity
+  now reads as a payload-free `503`; this is intended, as no claim can write one. Writes stay disabled. See
+  [Capability status](docs/vnext/write-placement.md#capability-status).
 
 ### Changed
 
