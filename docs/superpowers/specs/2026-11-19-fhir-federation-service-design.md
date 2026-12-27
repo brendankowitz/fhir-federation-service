@@ -183,6 +183,50 @@ Goal: retry-safe and scale-out-safe without a page cache, distributed locks, or 
 - **Invalidation:** only if a shard in this token's streams changed, or a parameter definition this query resolved changed.
 - **Scale-out:** multi-instance deployments need a shared Data Protection key ring (fixed application name); chain tokens additionally need a shared `IDistributedCache`, which is then a readiness dependency.
 
+#### 7.4.1 Continuation key ring (#96)
+
+Every replica that can redeem a link must hold the key that protected it. Settings under `Federation:KeyRing` choose one of four ring sources; the host reports which one it found through the `continuation-keys` readiness check.
+
+| Source | Selected by | Check |
+| --- | --- | --- |
+| **Shared directory** | `Path` (absolute) | Healthy, Degraded or Unhealthy, as below |
+| **Ephemeral** | `Mode = Ephemeral` | Healthy. Keys live in memory: links die with the process and no other replica can redeem them. |
+| **Host-supplied** | No `Federation:KeyRing` settings, and the host configured its own Data Protection key repository or registered its own provider | Healthy. The host owns storage, protection and rotation. |
+| **Unconfigured** | None of the above | Degraded, with a startup warning. Data Protection's defaults apply: each replica keeps its own ring, so a link issued on one replica fails with 400 on another or after a restart. |
+
+- **Ambiguity:** `Path` or `Mode = Ephemeral` together with a host-supplied repository or provider fails startup, and so do `Path` with `Mode = Ephemeral` or a `Mode` other than `Ephemeral`.
+- **Not detectable:** the gateway can't tell that several replicas all run Ephemeral or Unconfigured; each one sees only itself. The deployment guide says so.
+
+Shared directory:
+
+- **At rest:** `Certificate:Path` (PKCS #12) and the optional `Certificate:PasswordEnvironmentVariable` encrypt keys with the certificate's RSA key. `PreviousCertificates` (each with `Path` and the optional `PasswordEnvironmentVariable`) only decrypt, for keys written before a certificate change. Without a certificate, startup fails unless `AllowUnencryptedKeys = true`, which logs a warning on every start. A certificate together with `AllowUnencryptedKeys` is refused as contradictory.
+- **Certificate checks at startup:**
+  - A certificate that can't be loaded, has no private key, isn't RSA, or fails an encrypt-and-decrypt round trip refuses startup. The same applies to each previous certificate.
+  - One that has expired, or expires within 30 days, starts with a warning and a Degraded check. A restart must not fail while the certificate still decrypts.
+- **Permissions (Linux):** with unencrypted keys, startup fails if any key file is readable by others, and warns if the directory is readable by others or key files by the group. The image runs as a non-root user, which must own the directory.
+- **Key creation is locked:**
+  - Data Protection's own key generation is off. Every key, first or successor, is created by the gateway while it holds an OS lock on `ignixa-keyring.lock` in the ring directory: a handle opened with `FileShare.None`, which Windows enforces as a share mode and .NET on Linux as `flock`.
+  - The lock ends with its holder's process, so a killed holder never blocks the others.
+  - After taking the lock, the gateway reads the ring again and creates a key only if one is still needed.
+  - The storage must enforce that lock across every replica that mounts it: local disks, SMB from Windows and NFS v4 do. A mount without cross-host locking isn't supported, and the gateway can't detect it. Examples are NFS with `nolock` or `local_lock=all`, or a Linux SMB client that keeps `flock` local.
+- **When a key is needed:**
+  - **First key:** needed when the ring has no usable default key, as Data Protection's resolver decides at the current time. That covers an empty ring and one holding only expired, revoked or undecryptable keys, for example after restoring an old backup.
+  - **Successor:** a ring whose default key expires within 3 days (Data Protection's 24-hour refresh plus its 2-day propagation window) and has no later key also needs one. The successor activates when the current key expires.
+  - **Clock skew:** if the ring holds an unrevoked key that activates more than 5 minutes (Data Protection's allowed clock skew) after this replica's clock, the replica creates nothing, reports Unhealthy and names the clock. Data Protection itself accepts smaller skew.
+- **Start and readiness:**
+  - Startup never waits for the ring.
+  - A background cycle runs at once, then every 60 seconds while the ring has a usable default key, and every 2 seconds while it doesn't.
+  - Data Protection loads and caches its ring at startup, possibly before the first key exists, and keeps a cached ring for up to a day. So whenever the cycle sees the set of keys change, it expires that cache, through the key manager's cache-expiration token.
+  - Once the ring has a usable default key, the cycle loads the ring with one protect-and-unprotect round trip. Until then the check is Unhealthy, so the replica isn't ready.
+  - Readiness probes read the cycle's cached result and never touch the share.
+  - A replica that can't create a key never falls back to an unlocked one: protecting a link fails instead (500), and the check stays Unhealthy while the cycle retries.
+- **Read-only ring:** a ring that can be read but not written (a probe file can't be created) is Degraded while it still has a usable default key, because the next successor can't be written. Without one it's Unhealthy.
+- **Rotation, backup and compromise:**
+  - Keys are never deleted, so outstanding links stay redeemable until they expire.
+  - Back up the directory and every certificate's private key together. Anyone who can read both can forge continuation links for this deployment.
+  - On compromise, replace the directory and the certificate, then restart every replica. Every outstanding link then fails with 400 and clients restart their searches.
+- **Blob or Key Vault storage** is out of scope for v1; a follow-up issue tracks it.
+
 ### 7.5 Chains and `_has` (depth 1)
 
 Each chain occurrence is an **independent existential test**; two occurrences of the same chain parameter may be satisfied by different targets.
