@@ -207,6 +207,87 @@ public sealed class SqlMutationLedgerTests
         late.SetException(new InvalidOperationException(marker));
     }
 
+    // #151 (Copilot JaJL1): before a read returns a record, the Claimed record's admission, fingerprint, caller scope, grant
+    // digest, interaction kind and target, and the ClaimFacts record's target, must equal the opened replay facts and the SQL
+    // row. Each differing field alone is 503; the agreeing pair passes.
+    public static TheoryData<string> ClaimRecordDisagreements =>
+        ["admission", "fingerprint", "caller scope", "grant digest", "interaction kind", "Claimed target", "ClaimFacts target"];
+
+    [Theory]
+    [MemberData(nameof(ClaimRecordDisagreements))]
+    public void AClaimRecordDisagreeingWithTheFactsOrTheRow_Is503(string field)
+    {
+        (SqlMutationLedger.StoredIntent stored, LedgerReplayFacts facts, EvidenceRecord claimed, EvidenceRecord envelope) = AgreeingClaim();
+        SqlMutationLedger.Agree(claimed, envelope, stored, facts, Target).ShouldBe(envelope.Payload);
+        var otherTarget = new Target(Target.ShardAlias, Target.Generation + 1, Target.PlacementEpoch);
+
+        (claimed, envelope) = field switch
+        {
+            "admission" => (WithClaimedFact(claimed, "admissionId", Guid.NewGuid().ToString("D")), envelope),
+            "fingerprint" => (WithClaimedFact(claimed, "fingerprint", new string('f', 64)), envelope),
+            "caller scope" => (WithClaimedFact(claimed, "callerScopeHash", new string('f', 64)), envelope),
+            "grant digest" => (WithClaimedFact(claimed, "grantDigest", new string('f', 64)), envelope),
+            "interaction kind" => (WithClaimedFact(claimed, "interactionKind", "delete"), envelope),
+            "Claimed target" => (OnTarget(claimed, otherTarget), envelope),
+            "ClaimFacts target" => (claimed, OnTarget(envelope, otherTarget)),
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
+        };
+
+        Should.Throw<PlacementUnavailableException>(() => SqlMutationLedger.Agree(claimed, envelope, stored, facts, Target));
+    }
+
+    // A Claimed record without one of the facts it must carry is 503, never read as agreeing.
+    [Theory]
+    [InlineData("admissionId")]
+    [InlineData("fingerprint")]
+    [InlineData("callerScopeHash")]
+    [InlineData("grantDigest")]
+    [InlineData("interactionKind")]
+    public void AClaimedRecordMissingAFact_Is503(string name)
+    {
+        (SqlMutationLedger.StoredIntent stored, LedgerReplayFacts facts, EvidenceRecord claimed, EvidenceRecord envelope) = AgreeingClaim();
+        var without = new Dictionary<string, string>(claimed.Facts, StringComparer.Ordinal);
+        without.Remove(name);
+        EvidenceRecord missing = Record(claimed.Transition, claimed.RecordKey, claimed.Target, without, claimed.Payload);
+
+        Should.Throw<PlacementUnavailableException>(() => SqlMutationLedger.Agree(missing, envelope, stored, facts, Target));
+    }
+
+    // An update claim's two records as a claim writes them, agreeing with its sealed replay facts and its SQL row.
+    private static (SqlMutationLedger.StoredIntent Stored, LedgerReplayFacts Facts, EvidenceRecord Claimed, EvidenceRecord ClaimFacts) AgreeingClaim()
+    {
+        ProtectedPayload payload = ProtectedPayload.Seal(PassThrough.Instance, 1, "claim facts"u8, "associated data"u8);
+        string claimFactsHash = payload.ComputeCiphertextHash();
+        var facts = new LedgerReplayFacts(
+            StableCaller, "update", Token, new string('b', 64), new string('c', 64), new string('d', 64), Admission, [Identity], claimFactsHash);
+        (SqlMutationLedger.StoredIntent stored, _) = Row("update");
+        var claimedFacts = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["admissionId"] = Admission.ToString("D"),
+            ["fingerprint"] = facts.Fingerprint,
+            ["callerScopeHash"] = facts.CallerScopeHash,
+            ["grantDigest"] = facts.GrantDigest,
+            ["interactionKind"] = facts.InteractionKind,
+            ["claimFactsHash"] = claimFactsHash,
+        };
+        return (
+            stored,
+            facts,
+            Record(EvidenceTransitions.Claimed, new string('1', 64), Target, claimedFacts, payload: null),
+            Record(EvidenceTransitions.ClaimFacts, new string('2', 64), Target, new Dictionary<string, string>(StringComparer.Ordinal), payload));
+    }
+
+    private static readonly Guid ClaimAttempt = Guid.NewGuid();
+
+    private static EvidenceRecord Record(string transition, string recordKey, Target target, IReadOnlyDictionary<string, string> facts, ProtectedPayload? payload) =>
+        new(new EvidenceDraft(EvidenceStream.Ledger, recordKey, transition, target, ClaimAttempt, 1, DateTimeOffset.UnixEpoch, facts, payload), ClaimAttempt, new string('0', 64));
+
+    private static EvidenceRecord WithClaimedFact(EvidenceRecord record, string name, string value) =>
+        Record(record.Transition, record.RecordKey, record.Target, new Dictionary<string, string>(record.Facts, StringComparer.Ordinal) { [name] = value }, record.Payload);
+
+    private static EvidenceRecord OnTarget(EvidenceRecord record, Target target) =>
+        Record(record.Transition, record.RecordKey, target, record.Facts, record.Payload);
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private static readonly TimeSpan Long = TimeSpan.FromSeconds(30);
