@@ -89,9 +89,11 @@ public sealed class ContinuationKeyRingRecoveryTests
         string issued = await FirstNextAsync(first);
         Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
 
-        // A replacement already on the share, so the revocation is the only change the replicas see afterwards.
-        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
-        await CycleReads.CompletedAfterAsync(cycles);
+        // A replacement already on the share and loaded by both replicas (each issues under it), so the revocation is the
+        // only change the replicas see afterwards.
+        Guid replacement = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(first, replacement);
+        await IssuedUnderAsync(second, replacement);
         (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
         using (ServiceProvider writer = ring.Writer())
@@ -147,7 +149,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             {
                 try
                 {
-                    redeemed = await notYet.FollowAsync(next);
+                    redeemed = await notYet.FollowAsync(next).WaitAsync(loaded.Token);
                     if (redeemed.StatusCode != HttpStatusCode.ServiceUnavailable)
                     {
                         break;

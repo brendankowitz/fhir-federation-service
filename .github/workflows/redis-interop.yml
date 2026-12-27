@@ -5,16 +5,10 @@ name: Redis interop
 # not a service container: stopping the process must really take the server down.
 
 on:
+  # Every push to main, unfiltered: the store depends on code outside Continuations/ too, which the pull request filter
+  # leaves out.
   push:
     branches: [main]
-    paths:
-      - 'src/Ignixa.Federation.Api/Continuations/**'
-      - 'test/Ignixa.Federation.Tests.Integration/Continuations/**'
-      - '.github/workflows/redis-interop.yml'
-      - 'Directory.Build.props'
-      - 'Directory.Packages.props'
-      - 'global.json'
-      - 'nuget.config'
   pull_request:
     branches: [main]
     paths:
