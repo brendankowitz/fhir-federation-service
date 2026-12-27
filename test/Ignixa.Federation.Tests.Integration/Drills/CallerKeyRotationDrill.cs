@@ -108,6 +108,11 @@ public sealed class CallerKeyRotationDrill
         }
 
         log.MeasureSimulated("discovery_down_to_not_ready", stale);
+
+        // The 1-hour bound runs from the last successful fetch, at most one 5-minute interval before the outage began; the
+        // clock moves a minute at a time. SigningReadinessTests pins the exact boundary (ready at 59:59, failing closed at 60:00).
+        stale.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromMinutes(55));
+        stale.ShouldBeLessThanOrEqualTo(TimeSpan.FromMinutes(61));
         using (log.Phase(DrillPhase.Impact, "no token is verified on stale keys: every search is 503 transient, before any shard call"))
         {
             int calls = replica.Shards.Calls.Count;

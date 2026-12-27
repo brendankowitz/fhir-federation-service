@@ -35,11 +35,12 @@ For the alert rules themselves, see [observability](observability.md#alerts-and-
 - A new search whose `next` link must be cached is 503 `transient`.
 - Another caller presenting someone else's link is still **403 `forbidden`**: the binding is checked from the reference, before the store is asked.
 - Searches whose link fits inline, and their `next` links, keep working **when a replica is called directly**. A load balancer that honours `/health/ready` takes every replica out of rotation, though, so behind it those searches fail too.
-- If the store fails part-way through a redemption (its read, the successor's write, or the predecessor's shortening), that attempt is 503 `transient`. This holds whether the store operation never happened or its response was lost. Retrying the same link serves the page: no entry is duplicated or skipped across the whole chain. Drilled for every step in both forms, with a second caller's chain interleaved.
+- If the store fails part-way through a redemption (its read, the successor's write, or the predecessor's shortening), that attempt is 503 `transient`. This holds whether the store operation never happened or its response was lost. Retry the same link promptly while it is still valid: in the drill, a retry served the page, with no entry duplicated or skipped across the whole chain, for every step in both forms, with a second caller's chain interleaved. A retry is not guaranteed to work later: if the shortening happened but its reply was lost, the link's entry has at most 60 s left, and no entry ever outlives its original deadline.
+- An **unreachable** store answers 503 `transient`: retry later. A **reachable** store without the entry (expired, shortened and lapsed, or lost with the store's data) answers **410 Gone** (`not-found`): retrying won't help, so restart the search.
 
 **Operator's steps.**
 1. Restore the store as a standalone, unreplicated Redis server: restart it, restore it from its own persistence, or fix the network path. Do not fail over to a replica: the stock adapter refuses a replicated server, including a promoted replica that keeps its replication history, so readiness and cached paging would stay failed ([Server paging](server-paging.md#configure-stock-redis-paging) excludes failover). Do not restart gateway replicas; they need nothing. Do not flush keys by hand.
-2. If the store came back **with its data** (from its persistence), outstanding links redeem as before.
+2. If the store came back **with its data** (from its persistence), outstanding links whose entries are still within their lifetimes redeem as before. An entry past its own deadline (15 minutes sliding, 1 hour absolute), or one shortened to 60 s by a redemption whose reply was lost, has lapsed: its link answers **410 Gone** (`not-found`), and the caller restarts the search.
 3. If it came back **empty**, outstanding cached links answer **410 Gone** (`not-found`). Callers restart their searches. Nothing else is needed.
 
 **Verification.**
@@ -61,7 +62,7 @@ For the alert rules themselves, see [observability](observability.md#alerts-and-
 
 ## A3a Caller signing keys: rotation, retirement, discovery outage
 
-The gateway fetches the authority's discovery document and JWKS at start and every 5 minutes. A token signed by a key it hasn't fetched triggers a refetch, at most once every 30 seconds. It trusts a fetched key set for 1 hour, however discovery fares after that fetch. See [authentication](authentication.md).
+The gateway attempts to fetch the authority's discovery document and JWKS at start and every 5 minutes, and a token signed by a key it hasn't fetched triggers an attempt, at most once every 30 seconds. That schedule governs **attempts** only. The key set it holds is trusted for 1 hour from its **last successful** fetch, however discovery fares after that. See [authentication](authentication.md).
 
 **Detection.**
 - Rotation and retirement raise no alert and need none.
@@ -71,8 +72,8 @@ The gateway fetches the authority's discovery document and JWKS at start and eve
 **Impact.**
 - **New key, published ahead.** The issuer publishes a second key in its JWKS, and the gateway picks it up at its next scheduled fetch. Tokens signed with the new key are then accepted at once, without a restart, and the old key's tokens keep working.
 - **New key, signed with before the gateway fetched it.** Its tokens are 401 until the triggered refetch, at most 30 s later. [SigningReadinessTests][signing] covers this.
-- **Old key retired.** Its tokens are **still accepted until the gateway's next scheduled fetch** (up to 5 minutes), then refused with 401 and a `Bearer` challenge. The 5-minute window is kept by design; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a maximum key age. A key the gateway already knows never triggers a refetch.
-- **Discovery unavailable for less than the hour.** Nothing changes for callers.
+- **Old key retired.** While fetches succeed, its tokens are **still accepted until the gateway's next scheduled fetch** (up to 5 minutes), then refused with 401 and a `Bearer` challenge. The 5-minute window is kept by design; [#133](https://github.com/brendankowitz/fhir-federation-service/issues/133) adds a maximum key age. A key the gateway already knows never triggers a refetch.
+- **Discovery unavailable for less than the hour.** Tokens under keys the gateway already holds keep working, but no key change reaches it: a newly published key's tokens stay **401**, and a retired key that is already loaded stays **accepted until the hour from the last successful fetch ends**. The "up to 5 minutes" above holds only while fetches succeed.
 - **Discovery unavailable past the hour.** Every authenticated request is **503 `transient`**, before any shard call. No token is verified on stale keys, including tokens that would have been valid.
 
 **Operator's steps.**
@@ -90,7 +91,7 @@ The gateway fetches the authority's discovery document and JWKS at start and eve
 | --- | --- |
 | New key published to the gateway holding it | 300 s simulated (the 5-minute scheduled fetch) |
 | Old key retired to its tokens refused | 300 s simulated (the next scheduled fetch) |
-| Discovery down to not ready | 3,600 s simulated (the 1-hour bound) |
+| Discovery down to not ready | 55–61 min simulated: 1 hour from the last successful fetch, which preceded the outage by up to 5 minutes; the drill steps 1 minute at a time. The exact boundary (ready at 59:59; at 60:00 not ready, and a search authenticated a second earlier is 503 before any shard call) is [SigningReadinessTests][signing]' `SnapshotThatExpiresDuringAuthentication_FailsClosedBeforeShardWork`. |
 | Discovery restored to ready | 30 s simulated (the retry cadence) |
 
 **RPO.** No gateway state; the keys come from the issuer.
@@ -176,8 +177,8 @@ Either way the caller restarts the search; no data is lost.
 3. Do not restart gateway replicas for a shard outage. Restarting only resets each replica's breaker and sends traffic to a shard that is still down. Once the shard answers, each replica's next attempt after its 15 s break closes its breaker.
 
 **Verification.**
-- `federation_shard_breaker_transitions_total{to="closed"}` increases on each replica.
-- `federation_shard_calls_total{outcome="ok"}` resumes.
+- On each replica whose breaker opened (`federation_shard_breaker_state` above zero during the outage), `federation_shard_breaker_transitions_total{to="closed"}` increases and the state returns to 0. A replica whose breaker never opened records no transition: a short outage, a replica that didn't call the shard, or credential failures, which leave the breaker closed.
+- `federation_shard_calls_total{outcome="ok"}` resumes on every replica that calls the shard. For a credential outage, `auth_failure` calls and `credential_unavailable` unsent calls also stop increasing.
 - A synthetic search that spans the shard returns every owner's matches.
 
 **Measured** (in-process replicas, one machine, not a production RTO; every run):
