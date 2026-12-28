@@ -661,6 +661,16 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Record).ShouldBe(5, "the orphan ClaimFacts, Claimed, Assigned and two Reserved records");
         store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest");
         store.Count(Boundary.Seal).ShouldBe(0, "nothing committed, so nothing is sealed");
+
+        // The range size n is derived from the manifest: its Placement-stream members, Assigned and both Reserved.
+        Guid orphan = store.ManifestAttempts().ShouldHaveSingleItem();
+        (EvidenceManifest manifest, _) = (await store.GetManifestAsync(orphan, Ct)).ShouldNotBeNull();
+        manifest.Members.Count(member => member.Receipt.Chain.StartsWith("ledger/", StringComparison.Ordinal))
+            .ShouldBe(2, "ClaimFacts and Claimed");
+        manifest.Members.Count(member => member.Receipt.Chain.StartsWith("placement/", StringComparison.Ordinal))
+            .ShouldBe(3, "Assigned and two Reserved");
+        manifest.CatalogMutations.Count.ShouldBe(3, "n = 3: Assigned, Reserved, Reserved");
+        manifest.CatalogMutations.ShouldAllBe(receipt => receipt.Chain.StartsWith("placement/", StringComparison.Ordinal));
     }
 
     // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.

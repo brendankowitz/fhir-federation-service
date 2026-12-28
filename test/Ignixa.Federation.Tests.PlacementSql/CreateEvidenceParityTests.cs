@@ -21,8 +21,9 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// derive asks to widen.
 /// </summary>
 /// <remarks>
-/// This file is written against the catalog's inline derivations and must stay byte-identical once the catalog calls
-/// <see cref="CreateEvidence"/> instead: a change here would mean the swap changed what is written.
+/// The file compares the values the catalog stores and records with what <see cref="CreateEvidence"/> derives. It was
+/// written against the catalog's former inline derivations and kept unchanged when the catalog began calling
+/// <see cref="CreateEvidence"/> (#164), so that swap changed nothing that is written.
 /// </remarks>
 public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
 {
@@ -161,10 +162,11 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
         ids.SentinelKeyId.ShouldBe(CreateEvidence.IdentityKeyId(Keys, pair.Sentinel.Identity));
     }
 
-    // No winning claim in the unit accounts for the pair, so its commit is refused and it rolls back.
+    // No winning claim in the unit accounts for the pair, so the freeze-time match refuses its commit and it rolls back.
     private static async Task RefusedAsync(SqlPlacementUnitOfWork unit)
     {
         await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+        unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch);
         unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
     }
 
