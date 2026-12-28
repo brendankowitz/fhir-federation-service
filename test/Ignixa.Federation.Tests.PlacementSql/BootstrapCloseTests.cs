@@ -26,6 +26,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     private const int WrongDatabase = 51024;
     private const int BootstrapTransitionMismatch = 51025;
     private const int InvalidKeyId = 51028;
+    private const int DurabilityForced = 51029;
     private const int CloseOutsideTransaction = 51031;
     private const int CloseArguments = 51032;
     private const int NoActivation = 51033;
@@ -33,6 +34,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     private const int CloseTransitionMismatch = 51035;
     private const int VersionMismatch = 51036;
     private const int RecoveryRecorded = 51037;
+    private const int CloseDurabilityForced = 51039;
     private const string Password = "Recovery-Pa55word-For-Tests";
 
     private static readonly Guid Activation = Guid.Parse("2c4e6a80-1b3d-4f5a-8c7e-9d0b1a2c3e4f");
@@ -181,6 +183,93 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         (await BootstrapAsync(db, Guid.NewGuid())).ShouldBe(1);
         (await db.ScalarAsync<int>("SELECT DATALENGTH([DatabaseName]) FROM [unit].[Activation];")).ShouldBe(256);
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
+    }
+
+    // #141: a forced delayed durability acknowledges a commit before its log is on disk, so a gate transition could be
+    // lost after its caller acted on it. Under exclusive F both procedures read the database's delayed_durability and
+    // refuse FORCED before any write; DISABLED and ALLOWED are accepted (the caller commits without opting in).
+    [Theory]
+    [InlineData("FORCED", false)]
+    [InlineData("ALLOWED", true)]
+    [InlineData("DISABLED", true)]
+    public async Task Bootstrap_UnderDelayedDurability_IsRefusedOnlyWhenForced(string durability, bool accepted)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await db.ExecuteAsync($"ALTER DATABASE CURRENT SET DELAYED_DURABILITY = {durability};");
+
+        if (accepted)
+        {
+            (await BootstrapAsync(db, Guid.NewGuid())).ShouldBe(1);
+        }
+        else
+        {
+            await RefusedAsync(DurabilityForced, () => BootstrapAsync(db, Guid.NewGuid()));
+            await NothingWrittenAsync(db);
+        }
+    }
+
+    [Theory]
+    [InlineData("FORCED", false)]
+    [InlineData("ALLOWED", true)]
+    [InlineData("DISABLED", true)]
+    public async Task Close_UnderDelayedDurability_IsRefusedOnlyWhenForced(string durability, bool accepted)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        string before = await ActivationAsync(db);
+        await db.ExecuteAsync($"ALTER DATABASE CURRENT SET DELAYED_DURABILITY = {durability};");
+
+        if (accepted)
+        {
+            (await CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1)).ShouldBe(2);
+        }
+        else
+        {
+            await RefusedAsync(CloseDurabilityForced, () => CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1));
+            (await ActivationAsync(db)).ShouldBe(before);
+            (await TransitionsAsync(db)).Count.ShouldBe(1);
+        }
+    }
+
+    // The durability check comes before a retry is resolved: a retry must not report success on a database that may
+    // lose it.
+    [Fact]
+    public async Task ARetry_UnderForcedDurability_IsRefused_NotResolved()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Guid bootstrap = Guid.NewGuid();
+        Guid close = Guid.NewGuid();
+        await BootstrapAsync(db, bootstrap);
+        await CloseAsync(db, close, RecoveryA, expected: 1);
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;");
+
+        await RefusedAsync(DurabilityForced, () => BootstrapAsync(db, bootstrap));
+        await RefusedAsync(CloseDurabilityForced, () => CloseAsync(db, close, RecoveryA, expected: 1));
+
+        await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = DISABLED;");
+        (await BootstrapAsync(db, bootstrap)).ShouldBe(1);
+        (await CloseAsync(db, close, RecoveryA, expected: 1)).ShouldBe(2);
+    }
+
+    // The recovery identity reads GateVersion from the activation row as a hint, closes with it, and on 51036 reads again
+    // and decides again: another recovery may have moved the version, so it never retries blindly on the new one.
+    [Fact]
+    public async Task Close_WithTheVersionReadAsAHint_Succeeds_AndAStaleCallIsRefused_UntilTheCallerReadsAgain()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        Guid recoveryC = Guid.NewGuid();
+
+        long hint = await db.ScalarAsync<long>("SELECT [GateVersion] FROM [unit].[Activation];");
+        (await CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: hint)).ShouldBe(hint + 1);
+
+        long stale = await db.ScalarAsync<long>("SELECT [GateVersion] FROM [unit].[Activation];");
+        await CloseAsync(db, Guid.NewGuid(), RecoveryB, expected: stale);
+        await RefusedAsync(VersionMismatch, () => CloseAsync(db, Guid.NewGuid(), recoveryC, expected: stale));
+
+        (await db.ColumnAsync("SELECT CONCAT([GateVersion], '/', LOWER(CONVERT(varchar(36), [ActiveRecoveryId]))) FROM [unit].[Activation];"))
+            .ShouldBe([$"{stale + 1}/{RecoveryB}"], "the fresh read shows another recovery moved the version");
+        (await CloseAsync(db, Guid.NewGuid(), recoveryC, expected: stale + 1)).ShouldBe(stale + 2);
     }
 
     [Fact]
@@ -482,9 +571,10 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     }
 
     /// <summary>
-    /// The recovery identity bootstraps and closes with EXECUTE alone, reaching both tables by ownership chaining, and is
-    /// refused a direct write; the runtime, under its documented grants, and the publisher, with none yet, cannot
-    /// EXECUTE either procedure.
+    /// The recovery identity bootstraps and closes with EXECUTE on the two procedures, reaching both tables by ownership
+    /// chaining, and reads [unit].[Activation] (SELECT, for the GateVersion hint) and nothing else: it cannot read the
+    /// transitions or the publication, or write any of the three. The runtime, under its documented grants, and the
+    /// publisher, with none yet, cannot EXECUTE either procedure.
     /// </summary>
     [Fact]
     public async Task OnlyTheRecoveryIdentity_CanExecuteBootstrapAndClose()
@@ -496,6 +586,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             CREATE USER [gate_recovery] WITH PASSWORD = '{Password}';
             GRANT EXECUTE ON OBJECT::[unit].[BootstrapActivation] TO [gate_recovery];
             GRANT EXECUTE ON OBJECT::[unit].[CloseActivation] TO [gate_recovery];
+            GRANT SELECT ON OBJECT::[unit].[Activation] TO [gate_recovery];
             CREATE USER [gate_publisher] WITH PASSWORD = '{Password}';
             CREATE USER [gate_runtime] WITH PASSWORD = '{Password}';
             GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [gate_runtime];
@@ -541,11 +632,20 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
 
         await using var direct = new SqlConnection(recovery);
         await direct.OpenAsync(Ct);
+        await Should.NotThrowAsync(() => TestDatabase.ExecuteAsync(direct, "SELECT [GateVersion] FROM [unit].[Activation];"));
         foreach (string write in new[]
         {
+            "SELECT COUNT(*) FROM [unit].[GateTransition];",
+            "SELECT COUNT(*) FROM [unit].[Publication];",
             "UPDATE [unit].[Activation] SET [GateVersion] = 9;",
+            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (NEWID(), N'x', 'Closed', 0, 'k');",
+            "DELETE FROM [unit].[Activation];",
             "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 9, 'Bootstrap', NULL, NEWID(), NULL);",
-            "SELECT COUNT(*) FROM [unit].[Activation];",
+            "UPDATE [unit].[GateTransition] SET [Kind] = 'Close';",
+            "DELETE FROM [unit].[GateTransition];",
+            "INSERT INTO [unit].[Publication] ([ActivationId], [Watermark]) VALUES (NEWID(), 0);",
+            "UPDATE [unit].[Publication] SET [Watermark] = 0;",
+            "DELETE FROM [unit].[Publication];",
         })
         {
             SqlException error = await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(direct, write), write);
