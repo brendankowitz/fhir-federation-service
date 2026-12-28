@@ -25,12 +25,16 @@ namespace Ignixa.Federation.Evidence.Blob;
 /// absent evidence.
 /// </para>
 /// <para>
-/// Every append is a single Put Blob with <c>If-None-Match: *</c>. On a create conflict (409 <c>BlobAlreadyExists</c> or
-/// 412) it reads the stored bytes and adopts them only as <see cref="IEvidenceWriter"/> allows: a record when
+/// Every append is a single Put Blob with <c>If-None-Match: *</c>. When something already holds the name (409
+/// <c>BlobAlreadyExists</c> or 412, or a 409 <c>BlobImmutableDueToPolicy</c> or <c>BlobImmutableDueToLegalHold</c>,
+/// which a container under an immutability policy or legal hold may return instead) it reads the stored bytes and adopts
+/// them only as <see cref="IEvidenceWriter"/> allows: a record when
 /// <see cref="EvidenceRecord.CanAdopt"/> permits it for the record those bytes decode to under its own canonical name, a
 /// manifest or a seal only when the bytes are identical. Anything else, including bytes that do not decode under the
-/// canonical name, is refused with <see cref="PlacementUnavailableException"/> and left exactly as stored. Adoption
-/// returns the stored document's receipt, so its original time and bytes are kept.
+/// canonical name, is refused with <see cref="PlacementUnavailableException"/> and left exactly as stored; so is a held
+/// name with nothing readable at it (404). Adoption returns the stored document's receipt, so its original time and
+/// bytes are kept. Which of these codes Azure returns for an occupied name under a policy or hold is unverified until
+/// there are Azure test resources; the writer accepts all of them.
 /// </para>
 /// <para>
 /// Only a 404 <c>BlobNotFound</c> on a read is absence, and only where the contract allows absence: a missing manifest
@@ -44,11 +48,19 @@ namespace Ignixa.Federation.Evidence.Blob;
 /// Every other failure, the store's own errors and timeouts included, leaves as the payload-free
 /// <see cref="PlacementUnavailableException"/>, which is what callers catch; the SDK's exceptions, which carry the blob
 /// URI, never cross this boundary. Only the caller's own cancellation propagates as
-/// <see cref="OperationCanceledException"/>, and it proves nothing about what was written.
+/// <see cref="OperationCanceledException"/>, and it proves nothing about what was written. A null argument is the
+/// caller's error, outside that boundary: it throws <see cref="ArgumentNullException"/> before any task is returned and
+/// is never translated.
+/// </para>
+/// <para>
+/// Every method returns its task before doing any work, as <see cref="IEvidenceWriter"/> requires of callers that bound
+/// the returned task while they hold locks: it yields first, so encoding, hashing and the SDK's synchronous part,
+/// including a transport that blocks, all run after the task is returned.
 /// </para>
 /// <para>
 /// Transport retries are the <see cref="BlobContainerClient"/>'s own retry policy (the SDK default, or one the caller
-/// bounds); this writer adds none. A retried create whose first attempt was stored finds its own bytes and adopts them.
+/// bounds); this writer adds none. A retried create whose first attempt was stored finds its own bytes and adopts them,
+/// whichever of the codes above the retry gets.
 /// Two writers racing on one name end with one stored blob: the loser adopts it when the rules above allow, and is
 /// refused otherwise.
 /// </para>
@@ -58,10 +70,19 @@ namespace Ignixa.Federation.Evidence.Blob;
 /// </remarks>
 internal sealed class BlobEvidenceWriter : IEvidenceWriter
 {
+    // BlobErrorCode has no member for it.
+    private static readonly BlobErrorCode BlobImmutableDueToLegalHold = new("BlobImmutableDueToLegalHold");
+
     private readonly BlobContainerClient _container;
 
     /// <summary>Initializes a writer over an existing, operator-provisioned container.</summary>
-    /// <param name="container">The evidence container. It is used as given: never created, configured or deleted.</param>
+    /// <param name="container">
+    /// The evidence container. It is used as given: never created, configured or deleted. Its client must read from the
+    /// primary only, built with no <see cref="BlobClientOptions.GeoRedundantSecondaryUri"/>: a client with a secondary
+    /// can answer a retried read from a lagging copy, whose 404 <c>BlobNotFound</c> this writer would take as absent
+    /// evidence. The SDK does not expose a client's options, so this writer cannot check it; the host wiring that builds
+    /// the client must (#113).
+    /// </param>
     public BlobEvidenceWriter(BlobContainerClient container)
     {
         ArgumentNullException.ThrowIfNull(container);
@@ -190,9 +211,11 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
     // The writer boundary, as the IEvidenceWriter contract and its callers (which catch only the payload-free 503) require:
     // the caller's own cancellation first, whatever failed; then an existing 503 passes through and anything else, the
     // SDK's RequestFailedException (which carries the blob URI), its exhausted-retry AggregateException, its own timeout
-    // or cancellation, or a stream read failure, becomes one.
+    // or cancellation, or a stream read failure, becomes one. It yields before any work, so the caller gets its task back
+    // at once: IEvidenceWriter's callers bound only the returned task, and hold locks while they wait on it.
     private static async Task<T> FailClosedAsync<T>(Func<Task<T>> call, CancellationToken cancellationToken)
     {
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
             return await call().ConfigureAwait(false);
@@ -226,8 +249,14 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
     private static bool IsBlobNotFound(RequestFailedException failure) =>
         failure.Status == 404 && failure.ErrorCode == BlobErrorCode.BlobNotFound;
 
-    private static bool IsCreateConflict(RequestFailedException failure) =>
-        failure.Status == 412 || (failure.Status == 409 && failure.ErrorCode == BlobErrorCode.BlobAlreadyExists);
+    // Something holds the name. Under an immutability policy or legal hold a create on an occupied name may get one of the
+    // immutability codes rather than BlobAlreadyExists; the read-back decides either way, and a 404 there is refused.
+    private static bool IsNameHeld(RequestFailedException failure) =>
+        failure.Status == 412
+        || (failure.Status == 409
+            && (failure.ErrorCode == BlobErrorCode.BlobAlreadyExists
+                || failure.ErrorCode == BlobErrorCode.BlobImmutableDueToPolicy
+                || failure.ErrorCode == BlobImmutableDueToLegalHold));
 
     /// <summary>
     /// Creates the blob with <paramref name="bytes"/> if nothing is at <paramref name="name"/>, in one conditional Put Blob.
@@ -247,7 +276,7 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
             await blob.UploadAsync(content, options, cancellationToken).ConfigureAwait(false);
             return null;
         }
-        catch (RequestFailedException failure) when (IsCreateConflict(failure))
+        catch (RequestFailedException failure) when (IsNameHeld(failure))
         {
             // Something holds the name: read it and let the caller adopt or refuse it. It is never overwritten.
         }

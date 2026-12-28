@@ -2,8 +2,9 @@ name: Evidence Blob
 
 # The internal Azure Blob evidence writer: the evidence writer contract suite and the writer's own race, survival,
 # oversized-blob and missing-container tests against Azurite (mcr.microsoft.com/azure-storage/azurite, pinned by digest
-# in the test fixture) through Testcontainers, with a fresh blob container per test and no Azure. Skips fail the job,
-# and the run must reach its test count.
+# in the test fixture) through Testcontainers, with a fresh blob container per test and no Azure; and its stub-transport
+# and built-assembly tests, which need no Azurite but share its assembly. Skips fail the job, and the run must reach its
+# test count.
 
 on:
   push:
@@ -57,9 +58,10 @@ jobs:
         run: dotnet build test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj -c Release -warnaserror
 
       # Raise this count when tests are added; it catches tests that silently stop being discovered. It is the contract
-      # suite's 54 (each theory row counts) plus the writer's own 12.
+      # suite's 54 (each theory row counts) plus the writer's own 22: 12 against Azurite, 8 on a stub transport and 2 on the
+      # built assembly.
       - name: Container tests
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 66
+          --minimum-expected-tests 76

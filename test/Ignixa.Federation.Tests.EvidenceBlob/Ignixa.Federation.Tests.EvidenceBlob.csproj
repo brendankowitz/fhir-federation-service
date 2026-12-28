@@ -3,7 +3,8 @@
   <!--
     The evidence writer contract suite, plus the Blob writer's own race, survival and missing-container tests, run against
     Azurite (mcr.microsoft.com/azure-storage/azurite, pinned by digest in AzuriteBlobStorage) through Testcontainers, with a
-    fresh container per test and no Azure.
+    fresh container per test and no Azure. Its stub-transport and built-assembly tests need no Azurite, but the assembly
+    fixture starts it for any run of this project.
     Not in Ignixa.Federation.slnx, like the other container projects: it needs Docker, and runs in
     .github/workflows/evidence-blob.yml.
   -->
