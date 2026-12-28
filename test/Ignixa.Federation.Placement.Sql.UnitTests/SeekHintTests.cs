@@ -113,12 +113,16 @@ public sealed partial class SeekHintTests
         SqlPlacementCatalog.TableHint(enlisted: false).ShouldBeEmpty("a standalone read reads a snapshot and waits on no other unit's row locks");
     }
 
-    // The reader itself: every schema, a table with no alias, with an alias, with and without a hint.
+    // The reader itself: every schema, a table with no alias, with an alias, with and without a hint, and an alias after AS.
     [Fact]
     public void TheTableReader_ReadsEachTablesHint()
     {
         Tables("SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) JOIN [placement].[Identity] i ON 1 = 1 WHERE EXISTS (SELECT 1 FROM [ledger].[Intent] WITH (READCOMMITTEDLOCK) WHERE 1 = 1)")
             .ShouldBe([$"Seal {Sought}", "Identity", "Intent READCOMMITTEDLOCK"]);
+
+        // An alias after an optional AS: a hint after "AS c" is that table's, and an AS alias with no hint reads as none.
+        Tables("SELECT 1 FROM [ledger].[EncryptionCounter] AS c WITH (READCOMMITTEDLOCK, FORCESEEK) LEFT JOIN [unit].[Seal] AS s ON 1 = 1")
+            .ShouldBe([$"EncryptionCounter {Sought}", "Seal"]);
     }
 
     // The IL reader itself: a literal in a method body is found, keyed by its type and first line.
