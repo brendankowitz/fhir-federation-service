@@ -611,7 +611,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   revocation record is still read and written every check, so a peer's recorded revocation is refused within a check and
   a revocation seen before the hang is recorded. No other ring call is made while one is outstanding; one replacement after
   10 minutes, never more than two outstanding. A ring read that hangs part-way still has every revocation it found refused
-  and recorded; nothing else of it is used. A revocation record read now reads every entry's name before any file, so one
+  and recorded; nothing else of it is used. Releasing the ring lock is bounded too, and after a stall or failure under the
+  lock it is released in the background without waiting; an exposure scan startup gave up on counts towards the two
+  outstanding calls. A revocation record read now reads every entry's name before any file, so one
   that hangs at a file still has every name's key refused within the check, and what else it found is taken in when it
   returns late (never as a clean read); entries written while it is stuck are seen once it returns or is replaced. A write that hangs under the ring lock keeps the lock until it returns. A ring
   read that revokes the key Data Protection serves makes the replica not ready before any write under the lock.
