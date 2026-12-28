@@ -2263,6 +2263,18 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
 
         public PlacementUnitOutcome Outcome { get; set; } = PlacementUnitOutcome.NotFinished;
 
+        public SqlUnitStage? RefusedAt { get; set; }
+
+        public long? AllocatedCatalogFirst { get; set; }
+
+        // A create's: the assignment its catalog claim returned (its own or the key's existing one), the pair it reserved,
+        // and whether its last body recorded the key's Assigned.
+        public Assignment? Assignment { get; set; }
+
+        public ReservedCreate? Pair { get; set; }
+
+        public bool Assigned { get; set; }
+
         public Exception? Failure { get; set; }
     }
 

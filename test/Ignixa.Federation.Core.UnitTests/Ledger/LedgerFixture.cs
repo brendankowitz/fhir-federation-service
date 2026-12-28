@@ -21,9 +21,10 @@ internal sealed class LedgerFixture
 
     // The identity's shard is the fixture's alias unless another is given, for a create placed on another shard. The
     // admission, the resource and the sentinel are fresh (the resource by the suffix) unless given, for two claims of one
-    // unit that share one.
+    // unit that share one. A create's placement key is its resource's unless given, for two creates under one key.
     public LedgerFixture(
-        string suffix = "1", string interactionKind = InteractionKind, string alias = Alias, Guid? admissionId = null, string? resource = null, SentinelId? sentinel = null)
+        string suffix = "1", string interactionKind = InteractionKind, string alias = Alias, Guid? admissionId = null, string? resource = null, SentinelId? sentinel = null,
+        PlacementKey? key = null)
     {
         Interaction = interactionKind;
         RawIdempotencyKey = $"raw-idempotency-key-5d0c-{suffix}";
@@ -37,7 +38,7 @@ internal sealed class LedgerFixture
         AdmissionId = admissionId ?? Guid.NewGuid();
         Target = new Target(ShardAlias.Parse(Alias), 3, 7);
         Sentinel = sentinel ?? SentinelId.New();
-        Key = PlacementKey.CreateResource(PlacementScope.Parse("fixture"), Identities[0].Type, Identities[0].Id);
+        Key = key ?? PlacementKey.CreateResource(PlacementScope.Parse("fixture"), Identities[0].Type, Identities[0].Id);
     }
 
     public static HmacPlacementKeyProtector Keys { get; } = new(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray(), KeyId);
