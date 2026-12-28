@@ -80,6 +80,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private readonly List<DateTimeOffset> _ringCutoffs = [];
     private RingRevocations? _ringRevocations;
 
+    // Whether this check's ring revocations failed to parse, so every revoked key counted as lasting; reported as a warning.
+    private bool _ringRevocationsUnparsed;
+
     // Record problems that stand until a complete, clean read of the record: an entry whose name can't be read (gate
     // closed), and damaged entries honoured from their names (Degraded). An outage clears neither.
     private string? _invalidProblem;
@@ -591,6 +594,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             warnings.Add("A key ring certificate has expired or expires within 30 days.");
         }
 
+        if (_ringRevocationsUnparsed)
+        {
+            warnings.Add("The ring's revocations can't be told apart; every revoked key counts as lasting.");
+        }
+
         warnings.AddRange(reconciliation);
         _serving = held.KeyId;
         Apply(new KeyRingState(held.ExpirationDate, behind, KeyRingOutcome.Checked, null, warnings, _recordState));
@@ -685,6 +693,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private void PublishRevoked(IReadOnlyCollection<IKey> all)
     {
         _onlyThisCheck.Clear();
+        _ringRevocationsUnparsed = false;
         _ringRevocations = RevocationsOfTheKeyRead();
         if (_record is null)
         {
@@ -744,6 +753,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
         catch (Exception)
         {
+            _ringRevocationsUnparsed = true;
             return null;
         }
     }

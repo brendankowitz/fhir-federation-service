@@ -313,7 +313,9 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         string underCurrent = await IssuedUnderAsync(replica, current);
         await CaughtUpAsync(replica);
 
-        // Named to sort first on a file system that lists in name order, so a read that gives up there reads nothing else.
+        // Named to sort first on a file system that lists in name order. Windows (NTFS) lists in name order, so there the bad
+        // file is always read first and a read that gives up there reads nothing else: the test is deterministic on Windows.
+        // Elsewhere the order may vary, and the test then passes either way.
         const string Bad = "revocation-0.xml";
         ring.WriteOwnerOnly(Bad, bad switch
         {

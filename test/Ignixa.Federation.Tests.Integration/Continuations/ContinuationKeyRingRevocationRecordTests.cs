@@ -1466,6 +1466,38 @@ public sealed class ContinuationKeyRingRevocationRecordTests
 
     }
 
+    // Round 5 (Juniper): independent of the order the file system lists entries in. Whichever file the read visits first fails
+    // its inspection, and every other file is still read; the failing one is honoured from its name.
+    [Fact]
+    public void FirstFileVisited_WhoseInspectionFails_DoesNotStopTheRead()
+    {
+        using var directory = new RecordDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        RevocationEntry[] entries = [.. Enumerable.Range(0, 4).Select(_ => RevocationEntry.ForKey(Guid.NewGuid(), now))];
+        foreach (RevocationEntry entry in entries)
+        {
+            WriteEntry(directory, entry);
+        }
+
+        string? first = null;
+        RevocationRecordReading reading = new ContinuationRevocationRecord(
+            new DirectoryInfo(directory.Path),
+            file =>
+            {
+                first ??= file.Name;
+                if (file.Name == first)
+                {
+                    throw new IOException("A stale file handle.");
+                }
+            }).Read();
+
+        first.ShouldNotBeNull();
+        reading.Status.ShouldBe(RevocationRecordStatus.Unavailable);
+        reading.Problem.ShouldNotBeNull().ShouldContain(first);
+        reading.Entries.Select(e => e.FileName).ShouldBe(entries.Select(e => e.FileName), ignoreOrder: true);
+        reading.Damaged.ShouldBe([first]);
+    }
+
     // r3 (coordinator): a reconciled replica learning a key a peer has just recorded, from an entry it can't inspect, refuses
     // it at once (the name is enough) and goes on refusing it once the file is removed and the record reads clean.
     [Fact]
