@@ -482,8 +482,10 @@ public sealed class LedgerTests(SqlServerContainer sql)
     }
 
     // A unit whose locks come from another key lineage than the store's is refused before any SQL; nothing is written.
+    // A unit of another key lineage is necessarily another opener's (a ledger's units are of its key lineage, and a unit
+    // carries its opener's): refused as such, before any encryption or SQL, and not doomed.
     [Fact]
-    public async Task AClaimInAUnitOfAnotherKeyLineage_IsRefused_AndWritesNothing()
+    public async Task AClaimInAUnitOfAnotherKeyLineage_IsRefused_NotDoomed_AndWritesNothing()
     {
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
@@ -498,12 +500,40 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
         await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(foreignLocks, Ct))
         {
-            await Should.ThrowAsync<PlacementUnavailableException>(() => ledger.TryClaimAsync(intent, unit, allotment, Ct));
-            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+            (await Should.ThrowAsync<ArgumentException>(() => ledger.TryClaimAsync(intent, unit, allotment, Ct))).ParamName.ShouldBe("unit");
+            await unit.CommitAsync([], Ct);
         }
 
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+    }
+
+    // #154 (Juniper): a ledger claims only in a unit its own units opened. A unit another opener opened, here over another
+    // database under the same activation and key lineage, would commit the claim where this ledger never reads it, and never
+    // contend with its reads on K. It is refused before any encryption or SQL and is not doomed (it is not this ledger's to
+    // doom): it can still commit, and nothing is written in either database.
+    [Fact]
+    public async Task AClaimInAUnitAnotherOpenerOpened_IsRefused_NotDoomed_AndWritesNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await using TestDatabase other = await MigratedAsync();
+        LedgerIntent intent = new LedgerFixture().Intent();
+        await UnitsAsync(db);
+        SqlPlacementUnits theirs = await UnitsAsync(other);
+        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await theirs.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            (await Should.ThrowAsync<ArgumentException>(() => ledger.TryClaimAsync(intent, unit, allotment, Ct))).ParamName.ShouldBe("unit");
+            await unit.CommitAsync([], Ct);
+        }
+
+        foreach (TestDatabase database in new[] { db, other })
+        {
+            (await database.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[Intent];")).ShouldBe(0);
+            (await database.ScalarAsync<int>("SELECT COUNT(*) FROM [ledger].[OperationIdentity];")).ShouldBe(0);
+        }
     }
 
     // A read whose identity rows are not exactly the ones the sealed facts recompute is refused, never returned as a smaller
@@ -756,7 +786,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await using TestDatabase db = await MigratedAsync();
         var fixture = new LedgerFixture();
         string unpooled = new SqlConnectionStringBuilder(db.ConnectionString) { Pooling = false }.ConnectionString;
-        (await ClaimSealedAsync(await UnitsAsync(db, connectionString: unpooled), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        SqlPlacementUnits claimUnits = await UnitsAsync(db, connectionString: unpooled);
+        (await ClaimSealedAsync(claimUnits, Ledger(db.ConnectionString, units: claimUnits), fixture.Intent())).ShouldBeTrue();
         var evidence = new SessionProbingEvidence(StoreFor(db.ConnectionString), db.ConnectionString, "Ignixa placement unit");
         var ledger = new SqlMutationLedger(ReaderUnits(unpooled), LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
 
@@ -1128,7 +1159,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
         await UnitsAsync(db);
         DurableEvidenceStore store = StoreFor(db.ConnectionString);
         var units = new SqlPlacementUnits(db.ConnectionString, db.Name, UnitActivation, LedgerFixture.KeyId, TimeSpan.FromSeconds(60), new EarlierClaimFactsWrite(store));
-        SqlMutationLedger ledger = Ledger(db.ConnectionString);
+        SqlMutationLedger ledger = Ledger(db.ConnectionString, units: units);
 
         (await ClaimSealedAsync(units, ledger, fixture.Intent())).ShouldBeTrue();
 
@@ -1407,8 +1438,18 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
             new SqlParameter("@activation", UnitActivation),
             new SqlParameter("@keyId", keyId));
-        return new SqlPlacementUnits(connectionString ?? db.ConnectionString, db.Name, UnitActivation, keyId, TimeSpan.FromSeconds(60), StoreFor(db.ConnectionString));
+        return OpenerFor(connectionString ?? db.ConnectionString, keyId);
     }
+
+    // One opener per connection string and key lineage, so a test's ledger and its units are the same opener: the ledger
+    // refuses a unit another opener opened. UnitsAsync's activation, and the database's evidence store.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string ConnectionString, string KeyId), SqlPlacementUnits> Openers = new();
+
+    private static SqlPlacementUnits OpenerFor(string connectionString, string keyId = LedgerFixture.KeyId) =>
+        Openers.GetOrAdd(
+            (connectionString, keyId),
+            key => new SqlPlacementUnits(
+                key.ConnectionString, new SqlConnectionStringBuilder(key.ConnectionString).InitialCatalog, UnitActivation, key.KeyId, TimeSpan.FromSeconds(60), StoreFor(key.ConnectionString)));
 
     // Claims as production does: one unit under the claim's locks, committed with the Claimed draft when the claim wins
     // and with no evidence when it loses. There is no other way to write a claim.
@@ -1479,7 +1520,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
     // The units a ledger reads through: UnitsAsync's activation and key lineage, whose activation row a read's fence F
     // requires, on the given connection string, with the given lock timeout (60 seconds by default).
     private static SqlPlacementUnits ReaderUnits(string connectionString, TimeSpan? lockTimeout = null) =>
-        new(connectionString, new SqlConnectionStringBuilder(connectionString).InitialCatalog, UnitActivation, LedgerFixture.KeyId, lockTimeout ?? TimeSpan.FromSeconds(60), StoreFor(connectionString));
+        lockTimeout is null
+            ? OpenerFor(connectionString)
+            : new(connectionString, new SqlConnectionStringBuilder(connectionString).InitialCatalog, UnitActivation, LedgerFixture.KeyId, lockTimeout.Value, StoreFor(connectionString));
 
     // One evidence store per test database, shared by its units (which write the claim's evidence) and its ledger (whose
     // read opens the claim facts from it).

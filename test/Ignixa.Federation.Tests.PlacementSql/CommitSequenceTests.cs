@@ -55,13 +55,13 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         LedgerIntent intent = new LedgerFixture().Intent();
         store.FailNext(Boundary.Record, Fault.FailBeforeWrite);
 
-        ClaimRun failed = await ClaimAsync(units, Ledger(db, store), intent);
+        ClaimRun failed = await ClaimAsync(units, Ledger(db, store, units: units), intent);
 
         failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
         failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
         (await RowsAsync(db)).ShouldBe(NoRows);
         store.Count(Boundary.Record).ShouldBe(0);
-        (await ClaimAsync(units, Ledger(db, store), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await ClaimAsync(units, Ledger(db, store, units: units), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
     }
 
     // 2
@@ -74,7 +74,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         LedgerIntent intent = new LedgerFixture().Intent();
         store.FailNext(Boundary.Record, Fault.LoseResponse);
 
-        ClaimRun failed = await ClaimAsync(units, Ledger(db, store), intent);
+        ClaimRun failed = await ClaimAsync(units, Ledger(db, store, units: units), intent);
 
         failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
         failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
@@ -82,7 +82,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Record).ShouldBe(1, "the ClaimFacts record is durable, but no attempt row refers to it");
         store.Count(Boundary.Manifest).ShouldBe(0);
 
-        (await ClaimAsync(units, Ledger(db, store), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await ClaimAsync(units, Ledger(db, store, units: units), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
         store.Count(Boundary.Record).ShouldBe(3, "the retry is a new attempt with its own two records");
         (await RowsAsync(db)).ShouldBe(SealedClaim);
     }
@@ -113,14 +113,14 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         LedgerIntent intent = new LedgerFixture().Intent();
         store.FailNext(Boundary.Manifest, Fault.LoseResponse);
 
-        ClaimRun failed = await ClaimAsync(units, Ledger(db, store), intent);
+        ClaimRun failed = await ClaimAsync(units, Ledger(db, store, units: units), intent);
 
         failed.Failure.ShouldBeOfType<PlacementUnavailableException>();
         failed.Commit.ShouldBe(SqlUnitCommit.RolledBack);
         (await RowsAsync(db)).ShouldBe(NoRows);
         store.Count(Boundary.Manifest).ShouldBe(1, "the manifest is durable, with no attempt row");
 
-        ClaimRun next = await ClaimAsync(units, Ledger(db, store), intent);
+        ClaimRun next = await ClaimAsync(units, Ledger(db, store, units: units), intent);
         next.Bodies.ShouldBe(1, "no pending membership was committed, so nothing needs settling");
         next.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
     }
@@ -213,7 +213,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, TdsCommitCutter.CutMode.AfterCommitReachesTheServer);
 
-        ClaimRun lost = await ClaimAsync(Units(db, store, cutter.Through(db.ConnectionString)), Ledger(db, store), fixture.Intent(), cutter.Arm);
+        ClaimRun lost = await ClaimAsync(Units(db, store, cutter.Through(db.ConnectionString)), Ledger(db, store, units: Units(db, store, cutter.Through(db.ConnectionString))), fixture.Intent(), cutter.Arm);
         await cutter.Cut.WaitAsync(Long, Ct);
 
         lost.Failure.ShouldBeOfType<PlacementUnavailableException>();
@@ -239,7 +239,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var fixture = new LedgerFixture();
         await using TdsCommitCutter cutter = TdsCommitCutter.Start(db.ConnectionString, TdsCommitCutter.CutMode.BeforeCommitReachesTheServer);
 
-        ClaimRun lost = await ClaimAsync(Units(db, store, cutter.Through(db.ConnectionString)), Ledger(db, store), fixture.Intent(), cutter.Arm);
+        ClaimRun lost = await ClaimAsync(Units(db, store, cutter.Through(db.ConnectionString)), Ledger(db, store, units: Units(db, store, cutter.Through(db.ConnectionString))), fixture.Intent(), cutter.Arm);
         await cutter.Cut.WaitAsync(Long, Ct);
 
         lost.Failure.ShouldBeOfType<PlacementUnavailableException>();
@@ -262,7 +262,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         SqlPlacementUnits units = Units(db, store);
         store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
 
-        ClaimRun unsealed = await ClaimAsync(units, Ledger(db, store), fixture.Intent());
+        ClaimRun unsealed = await ClaimAsync(units, Ledger(db, store, units: units), fixture.Intent());
 
         unsealed.Failure.ShouldBeOfType<PlacementUnavailableException>();
         unsealed.Commit.ShouldBe(SqlUnitCommit.Committed);
@@ -270,7 +270,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
         store.Count(Boundary.Seal).ShouldBe(0);
 
-        ClaimRun next = await ClaimAsync(units, Ledger(db, store), IntentFor(fixture, fixture.Identities));
+        ClaimRun next = await ClaimAsync(units, Ledger(db, store, units: units), IntentFor(fixture, fixture.Identities));
         next.Bodies.ShouldBe(1, "settlement ran before any body");
         next.Won.ShouldBe(false);
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
@@ -288,7 +288,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         SqlPlacementUnits units = Units(db, store);
         store.FailNext(Boundary.Seal, Fault.LoseResponse);
 
-        ClaimRun unsealed = await ClaimAsync(units, Ledger(db, store), fixture.Intent());
+        ClaimRun unsealed = await ClaimAsync(units, Ledger(db, store, units: units), fixture.Intent());
 
         unsealed.Failure.ShouldBeOfType<PlacementUnavailableException>();
         unsealed.Commit.ShouldBe(SqlUnitCommit.Committed);
@@ -298,7 +298,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         DateTimeOffset sealedAt = clock.Now;
         clock.Now = sealedAt.AddHours(1);
 
-        ClaimRun next = await ClaimAsync(units, Ledger(db, store), IntentFor(fixture, fixture.Identities));
+        ClaimRun next = await ClaimAsync(units, Ledger(db, store, units: units), IntentFor(fixture, fixture.Identities));
 
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
         store.Count(Boundary.Seal).ShouldBe(1);
@@ -374,7 +374,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var store = new DurableEvidenceStore();
         SqlPlacementUnits units = Units(db, store);
         store.FailNext(Boundary.Manifest, Fault.LoseResponse);
-        (await ClaimAsync(units, Ledger(db, store), new LedgerFixture().Intent())).Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        (await ClaimAsync(units, Ledger(db, store, units: units), new LedgerFixture().Intent())).Commit.ShouldBe(SqlUnitCommit.RolledBack);
         Guid attempt = store.ManifestAttempts().Single();
 
         (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
@@ -438,7 +438,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             }
 
             // Every claim has its own L but shares one identity, so every unit locks the shared identity key.
-            _ = await ClaimAsync(units, Ledger(db, store), IntentFor(new LedgerFixture($"mixed-{i}"), [Shared]));
+            _ = await ClaimAsync(units, Ledger(db, store, units: units), IntentFor(new LedgerFixture($"mixed-{i}"), [Shared]));
             (await KeysWithTwoUnsettledAsync(db)).ShouldBe(0, $"after run {i}");
         }
 
@@ -515,7 +515,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         LedgerIntent intent = new LedgerFixture().Intent();
         var elapsed = Stopwatch.StartNew();
 
-        ClaimRun hung = await ClaimAsync(units, Ledger(db, store), intent);
+        ClaimRun hung = await ClaimAsync(units, Ledger(db, store, units: units), intent);
 
         elapsed.Elapsed.ShouldBeLessThan(Long);
         hung.Failure.ShouldBeOfType<PlacementUnavailableException>();
@@ -528,7 +528,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
         store.BeforeAppend = null;
         hang.SetResult();
-        (await ClaimAsync(units, Ledger(db, store), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
+        (await ClaimAsync(units, Ledger(db, store, units: units), intent)).Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
     }
 
     // 22
@@ -624,7 +624,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
         (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
 
-        ClaimRun blocked = await ClaimAsync(units, Ledger(db, store), IntentFor(fixture, fixture.Identities));
+        ClaimRun blocked = await ClaimAsync(units, Ledger(db, store, units: units), IntentFor(fixture, fixture.Identities));
         blocked.Failure.ShouldBeOfType<PlacementUnavailableException>();
         blocked.Bodies.ShouldBe(0, "settlement ran before the body, was Uncertain, and the runner answered 503 without a restart");
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
@@ -641,7 +641,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var store = new DurableEvidenceStore();
         var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new MisreportingWriter(store, misreport));
 
-        ClaimRun refused = await ClaimAsync(units, Ledger(db, store), new LedgerFixture().Intent());
+        ClaimRun refused = await ClaimAsync(units, Ledger(db, store, units: units), new LedgerFixture().Intent());
 
         refused.Failure.ShouldBeOfType<PlacementUnavailableException>();
         refused.Commit.ShouldBe(SqlUnitCommit.RolledBack);
@@ -719,7 +719,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var store = new DurableEvidenceStore();
         var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, new AlteringWriter(store, alteration));
 
-        ClaimRun refused = await ClaimAsync(units, Ledger(db, store), new LedgerFixture().Intent());
+        ClaimRun refused = await ClaimAsync(units, Ledger(db, store, units: units), new LedgerFixture().Intent());
 
         refused.Failure.ShouldBeOfType<PlacementUnavailableException>();
         refused.Commit.ShouldBe(SqlUnitCommit.RolledBack);
@@ -849,7 +849,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         string onePool = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 5 }.ConnectionString;
 
         var store = new DurableEvidenceStore();
-        ClaimRun run = await ClaimAsync(Units(db, store, onePool), Ledger(db, store), new LedgerFixture().Intent());
+        ClaimRun run = await ClaimAsync(Units(db, store, onePool), Ledger(db, store, units: Units(db, store, onePool)), new LedgerFixture().Intent());
 
         run.Failure.ShouldBeNull();
         run.Outcome.ShouldBe(PlacementUnitOutcome.CommittedAndSealed);
@@ -860,7 +860,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     private static async Task<Guid> CommitUnsealedAsync(TestDatabase db, SqlPlacementUnits units, DurableEvidenceStore store, LedgerFixture fixture)
     {
         store.FailNext(Boundary.Seal, Fault.FailBeforeWrite);
-        ClaimRun run = await ClaimAsync(units, Ledger(db, store), fixture.Intent());
+        ClaimRun run = await ClaimAsync(units, Ledger(db, store, units: units), fixture.Intent());
         run.Commit.ShouldBe(SqlUnitCommit.Committed);
         run.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
         return (await AttemptsAsync(db)).Single();
@@ -957,11 +957,19 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             LedgerFixture.Keys);
     }
 
-    private static SqlPlacementUnits Units(TestDatabase db, DurableEvidenceStore store, string? connectionString = null, TimeSpan? evidenceTimeout = null) =>
-        new(connectionString ?? db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, store, evidenceTimeout);
+    // One opener per database, store, connection string and evidence timeout, so a test's ledger and its units are the same
+    // opener: the ledger refuses a unit another opener opened.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Database, DurableEvidenceStore Store, string? ConnectionString, TimeSpan? EvidenceTimeout), SqlPlacementUnits> Openers = new();
 
-    private static SqlMutationLedger Ledger(TestDatabase db, DurableEvidenceStore store, string? connectionString = null) =>
-        new(Units(db, store, connectionString), LedgerFixture.Federation, LedgerFixture.Keys,
+    private static SqlPlacementUnits Units(TestDatabase db, DurableEvidenceStore store, string? connectionString = null, TimeSpan? evidenceTimeout = null) =>
+        Openers.GetOrAdd(
+            (db.Name, store, connectionString, evidenceTimeout),
+            key => new SqlPlacementUnits(key.ConnectionString ?? db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, Long, key.Store, key.EvidenceTimeout));
+
+    // The ledger over the given units (the default opener when omitted); its encryption counter connects directly, or on
+    // connectionString when one is given.
+    private static SqlMutationLedger Ledger(TestDatabase db, DurableEvidenceStore store, string? connectionString = null, SqlPlacementUnits? units = null) =>
+        new(units ?? Units(db, store, connectionString), LedgerFixture.Federation, LedgerFixture.Keys,
             new ReplayFactSealing(Facts, new SqlEncryptionCounter(connectionString ?? db.ConnectionString)), store);
 
     private static SqlParameter Binary(string name, byte fill) => new(name, SqlDbType.Binary, 32) { Value = Enumerable.Repeat(fill, 32).ToArray() };
