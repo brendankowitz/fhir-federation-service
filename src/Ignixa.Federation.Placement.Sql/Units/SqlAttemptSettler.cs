@@ -28,7 +28,9 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// so this settler never returns <see cref="AttemptOutcome.ProvenRolledBack"/>. Only fenced recovery exclusion sets
 /// such an attempt aside, and that is not a rollback (see "Single-attempt settlement" in
 /// <c>docs/vnext/write-placement.md</c>). An attempt whose committed range does not cover exactly its manifest's catalog
-/// members is <see cref="AttemptOutcome.Uncertain"/>; one that does seals with that range.
+/// members is <see cref="AttemptOutcome.Uncertain"/>; one that does seals with that range, unless a catalog member is
+/// after its chain's genesis (sequence above 1), which no rebuild restores yet: that attempt is
+/// <see cref="AttemptOutcome.Uncertain"/> too.
 /// </para>
 /// <para>
 /// Store failures are payload-free <see cref="PlacementUnavailableException"/>, and so is a deadlock: only
@@ -141,6 +143,15 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
         // attempt row's, which must cover exactly the manifest's n catalog members (n derived from the verified manifest,
         // never from a caller); any other range writes no seal and leaves the attempt pending.
         if (CommitSeal.FromCommitted(manifest, manifestReceipt, catalogCount, catalogFirst) is not { } expected)
+        {
+            return AttemptOutcome.Uncertain;
+        }
+
+        // A3.3c-2c-1 (b): only placement geneses are sealed. A rebuild restores nothing after a chain's genesis, so an
+        // attempt with any placement member after sequence 1 stays unsealed, whatever its range, until #168 can rebuild
+        // it. From the verified manifest alone, no record read: it returns without verifying or adopting an evidence-store seal,
+        // without writing one, and without inserting a SQL seal row. (A SQL seal row already read above is left as it is.)
+        if (manifest.CatalogMutations.Any(member => member.Sequence != 1))
         {
             return AttemptOutcome.Uncertain;
         }

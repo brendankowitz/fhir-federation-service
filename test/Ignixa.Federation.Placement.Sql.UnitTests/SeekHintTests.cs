@@ -113,12 +113,16 @@ public sealed partial class SeekHintTests
         SqlPlacementCatalog.TableHint(enlisted: false).ShouldBeEmpty("a standalone read reads a snapshot and waits on no other unit's row locks");
     }
 
-    // The reader itself: every schema, a table with no alias, with an alias, with and without a hint.
+    // The reader itself: every schema, a table with no alias, with an alias, with and without a hint, and an alias after AS.
     [Fact]
     public void TheTableReader_ReadsEachTablesHint()
     {
         Tables("SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) JOIN [placement].[Identity] i ON 1 = 1 WHERE EXISTS (SELECT 1 FROM [ledger].[Intent] WITH (READCOMMITTEDLOCK) WHERE 1 = 1)")
             .ShouldBe([$"Seal {Sought}", "Identity", "Intent READCOMMITTEDLOCK"]);
+
+        // An alias after an optional AS: a hint after "AS c" is that table's, and an AS alias with no hint reads as none.
+        Tables("SELECT 1 FROM [ledger].[EncryptionCounter] AS c WITH (READCOMMITTEDLOCK, FORCESEEK) LEFT JOIN [unit].[Seal] AS s ON 1 = 1")
+            .ShouldBe([$"EncryptionCounter {Sought}", "Seal"]);
     }
 
     // The IL reader itself: a literal in a method body is found, keyed by its type and first line.
@@ -201,12 +205,13 @@ public sealed partial class SeekHintTests
         }
     }
 
-    // Every [unit], [placement] or [ledger] table the text names, in order, with its hint's contents if it has one.
+    // Every [unit], [placement] or [ledger] table the text names, in order, with its hint's contents if it has one. An alias,
+    // with or without AS, may stand between the table and its hint.
     private static string[] Tables(string text) =>
         [.. TableReference().Matches(text).Select(table =>
             table.Groups["hint"].Success ? $"{table.Groups["table"].Value} {table.Groups["hint"].Value.Trim()}" : table.Groups["table"].Value)];
 
-    [GeneratedRegex(@"\[(?:unit|placement|ledger)\]\.\[(?<table>\w+)\](?:\s+(?!(?:WITH|WHERE|ON|JOIN|LEFT|ORDER|CROSS|OUTPUT|SET|VALUES)\b)\w+)?(?:\s+WITH\s*\((?<hint>[^)]*)\))?", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\[(?:unit|placement|ledger)\]\.\[(?<table>\w+)\](?:\s+(?:AS\s+)?(?!(?:WITH|WHERE|ON|JOIN|LEFT|ORDER|CROSS|OUTPUT|SET|VALUES)\b)\w+)?(?:\s+WITH\s*\((?<hint>[^)]*)\))?", RegexOptions.CultureInvariant)]
     private static partial Regex TableReference();
 
     private sealed record Classification(string[] Tables, string? Reason);

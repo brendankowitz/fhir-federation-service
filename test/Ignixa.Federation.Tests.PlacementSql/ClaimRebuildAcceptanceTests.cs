@@ -41,7 +41,7 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
         await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
         var store = new DurableEvidenceStore();
         var units = new SqlPlacementUnits(
-            db.ConnectionString, new SqlConnectionStringBuilder(db.ConnectionString).InitialCatalog, Activation, LedgerFixture.KeyId, TimeSpan.FromSeconds(60), store);
+            db.ConnectionString, new SqlConnectionStringBuilder(db.ConnectionString).InitialCatalog, Activation, LedgerFixture.Keys, TimeSpan.FromSeconds(60), store);
         var ledger = new SqlMutationLedger(
             units, LedgerFixture.Federation, LedgerFixture.Keys, new ReplayFactSealing(Facts, new SqlEncryptionCounter(db.ConnectionString)), store);
         var fixture = new LedgerFixture(interactionKind: interactionKind);

@@ -80,7 +80,7 @@ public sealed class SqlMutationLedgerTests
     private static readonly IEvidenceWriter Evidence = new NoEvidence();
 
     // Units that never connect: construction and the static checks touch no database.
-    private static SqlPlacementUnits Units => new("Server=unused;Database=unused", "unused", Guid.NewGuid(), Keys.KeyId, TimeSpan.FromSeconds(5), Evidence);
+    private static SqlPlacementUnits Units => new("Server=unused;Database=unused", "unused", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), Evidence);
 
     // Construction never touches these.
     private sealed class NoEvidence : IEvidenceWriter

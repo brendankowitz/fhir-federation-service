@@ -180,14 +180,14 @@ public sealed class CatalogRulesTests
     [Fact]
     public void AFreshReservationTakesTheKeyAssignmentsEpoch()
     {
-        CatalogRules.DecideReserve(Target, new Assignment(Key, East, 4, 1), null, null, SentinelKeyId, Owner, Registry).ShouldBe(4);
+        CatalogRules.DecideReserve(Target, new Assignment(Key, East, 4, 1), null, null, SentinelKeyId, Owner, 4, Registry).ShouldBe(4);
     }
 
     [Fact]
     public void AReservationWithoutAKeyAssignmentIsUnavailable()
     {
         Should.Throw<PlacementUnavailableException>(
-            () => CatalogRules.DecideReserve(Target, null, null, null, SentinelKeyId, Owner, Registry));
+            () => CatalogRules.DecideReserve(Target, null, null, null, SentinelKeyId, Owner, 1, Registry));
     }
 
     [Fact]
@@ -195,16 +195,46 @@ public sealed class CatalogRulesTests
     {
         QualifiedIdentity unregistered = new(Unregistered, Target.Type, Target.Id);
         Should.Throw<PlacementUnavailableException>(
-            () => CatalogRules.DecideReserve(unregistered, new Assignment(Key, Unregistered, 1, 1), null, null, SentinelKeyId, Owner, Registry));
+            () => CatalogRules.DecideReserve(unregistered, new Assignment(Key, Unregistered, 1, 1), null, null, SentinelKeyId, Owner, 1, Registry));
         Should.Throw<PlacementUnavailableException>(
-            () => CatalogRules.DecideReserve(Target, new Assignment(Key, Unregistered, 1, 1), null, null, SentinelKeyId, Owner, Registry));
+            () => CatalogRules.DecideReserve(Target, new Assignment(Key, Unregistered, 1, 1), null, null, SentinelKeyId, Owner, 1, Registry));
     }
 
     [Fact]
     public void AKeyAssignedToAnotherShardIsAShardMismatch()
     {
-        Reject(() => CatalogRules.DecideReserve(Target, new Assignment(Key, West, 1, 1), null, null, SentinelKeyId, Owner, Registry))
+        Reject(() => CatalogRules.DecideReserve(Target, new Assignment(Key, West, 1, 1), null, null, SentinelKeyId, Owner, 1, Registry))
             .ShouldBe(PlacementRejectReason.ShardMismatch);
+    }
+
+    // A3.3c-2c-1: the reservation compares the epoch the claim pinned with the epoch of the key's assignment read under the
+    // unit's locks. A key reassigned since the claim pinned it is a stale admission: a payload-free 503, never a fresh
+    // reservation under the new epoch.
+    [Fact]
+    public void AReservationPinningAnotherEpoch_IsUnavailable()
+    {
+        Should.Throw<PlacementUnavailableException>(
+            () => CatalogRules.DecideReserve(Target, new Assignment(Key, East, 2, 1), null, null, SentinelKeyId, Owner, 1, Registry));
+        CatalogRules.DecideReserve(Target, new Assignment(Key, East, 2, 1), null, null, SentinelKeyId, Owner, 2, Registry).ShouldBe(2);
+    }
+
+    // The epoch check comes before ShardMismatch: a key that moved shards since the claim pinned it would otherwise answer
+    // a stale admission with a 409.
+    [Fact]
+    public void AStaleEpoch_IsUnavailable_AheadOfAShardMismatch()
+    {
+        Should.Throw<PlacementUnavailableException>(
+            () => CatalogRules.DecideReserve(Target, new Assignment(Key, West, 2, 1), null, null, SentinelKeyId, Owner, 1, Registry));
+    }
+
+    // And after the inconsistency checks: a half pair is inconsistent data whatever the epoch, and so 503 for either reason;
+    // a quarantined target stays the 503 it was. A target held by another admission at the pinned epoch is the conflict.
+    [Fact]
+    public void AnotherAdmissionsTarget_AtThePinnedEpoch_IsStillAConflict()
+    {
+        CatalogIdentity row = Trusted(Record(Target, IdentityState.Committed, owner: OtherOwner, epoch: 2), keyAssignment: new Assignment(Key, East, 2, 1));
+        Reject(() => CatalogRules.DecideReserve(Target, new Assignment(Key, East, 2, 1), row, null, SentinelKeyId, Owner, 2, Registry))
+            .ShouldBe(PlacementRejectReason.Occupied);
     }
 
     [Theory]
@@ -214,7 +244,7 @@ public sealed class CatalogRulesTests
     public void AnotherAdmissionsTargetRowIsAConflict(IdentityState state, PlacementRejectReason reason)
     {
         CatalogIdentity row = Trusted(Record(Target, state, owner: OtherOwner));
-        Reject(() => CatalogRules.DecideReserve(Target, new Assignment(Key, East, 1, 1), row, null, SentinelKeyId, Owner, Registry))
+        Reject(() => CatalogRules.DecideReserve(Target, new Assignment(Key, East, 1, 1), row, null, SentinelKeyId, Owner, 1, Registry))
             .ShouldBe(reason);
     }
 
@@ -223,7 +253,7 @@ public sealed class CatalogRulesTests
     {
         CatalogIdentity row = Trusted(Record(Target, IdentityState.Quarantined, owner: OtherOwner));
         Should.Throw<PlacementUnavailableException>(
-            () => CatalogRules.DecideReserve(Target, new Assignment(Key, West, 1, 1), row, null, SentinelKeyId, Owner, Registry));
+            () => CatalogRules.DecideReserve(Target, new Assignment(Key, West, 1, 1), row, null, SentinelKeyId, Owner, 1, Registry));
     }
 
     [Theory]
@@ -242,7 +272,7 @@ public sealed class CatalogRulesTests
 
         // The key's own assignment names another shard: a consistent row would be a ShardMismatch.
         Should.Throw<PlacementUnavailableException>(
-            () => CatalogRules.DecideReserve(Target, new Assignment(Key, West, 1, 1), row, null, SentinelKeyId, Owner, Registry));
+            () => CatalogRules.DecideReserve(Target, new Assignment(Key, West, 1, 1), row, null, SentinelKeyId, Owner, 1, Registry));
     }
 
     [Fact]
@@ -252,7 +282,7 @@ public sealed class CatalogRulesTests
         CatalogIdentity target = Trusted(Record(Target, IdentityState.Committed, ResourceKey()), new CatalogPair(SentinelKeyId, Owner), assignment);
         CatalogIdentity sentinel = Trusted(Record(Sentinel, IdentityState.Reserved, ResourceKey()), keyAssignment: assignment);
 
-        Reject(() => CatalogRules.DecideReserve(Target, assignment, target, sentinel, SentinelKeyId, Owner, Registry))
+        Reject(() => CatalogRules.DecideReserve(Target, assignment, target, sentinel, SentinelKeyId, Owner, 1, Registry))
             .ShouldBe(PlacementRejectReason.Occupied);
     }
 
@@ -269,7 +299,7 @@ public sealed class CatalogRulesTests
             Record(Target, state, ResourceKey(), owner: OtherOwner), new CatalogPair(SentinelKeyId, OtherOwner), assignment);
         CatalogIdentity sentinel = Trusted(Record(Sentinel, IdentityState.Reserved, ResourceKey(), owner: OtherOwner), keyAssignment: assignment);
 
-        Reject(() => CatalogRules.DecideReserve(Target, assignment, target, sentinel, SentinelKeyId, Owner, Registry))
+        Reject(() => CatalogRules.DecideReserve(Target, assignment, target, sentinel, SentinelKeyId, Owner, 1, Registry))
             .ShouldBe(reason);
     }
 
@@ -325,7 +355,7 @@ public sealed class CatalogRulesTests
 
         // The key is assigned elsewhere too, so a consistent read would be a ShardMismatch.
         Should.Throw<PlacementUnavailableException>(
-            () => CatalogRules.DecideReserve(Target, new Assignment(key, West, 1, 1), target, sentinel, SentinelKeyId, Owner, Registry));
+            () => CatalogRules.DecideReserve(Target, new Assignment(key, West, 1, 1), target, sentinel, SentinelKeyId, Owner, 1, Registry));
     }
 
     [Fact]

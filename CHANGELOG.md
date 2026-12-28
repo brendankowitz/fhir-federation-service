@@ -373,6 +373,23 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   caller's transaction, record a `GateTransition` keyed by a caller-chosen `TransitionId`, and resolve a lost reply only
   by an exact match of that transition. A recorded `RecoveryId` never closes again. Only the recovery identity holds
   `EXECUTE` on them; the runtime and the publisher get nothing. Neither opens the gate.
+- **Placement SQL: freeze-time placement coverage, genesis-only settlement and the reservation's epoch pin (vNext
+  A3.3c-2c-1; catalog commits still refused).**
+  - **Coverage at freeze.** A unit's placement geneses must be exactly what the pairs its winning claims owe derive,
+    by the rule `RebuildUnit` applies (`PlacementCoverage.Match`, now public). The check runs at freeze, after the pair
+    match and before any append or attempt insert. Otherwise the unit is a payload-free 503 with
+    `RefusedAt = PlacementCoverage`, so a standalone assignment claim is now refused there instead of at R2.
+  - **Settlement.** An attempt with a placement member after its chain's genesis is `Uncertain`: settlement neither verifies,
+    adopts nor writes an evidence-store seal for it, and inserts no SQL seal row.
+  - **Registering a later `Assigned`** dooms the unit and throws `ArgumentException`.
+  - **Epoch pin.** `IPlacementCatalog.ReserveCreateAsync` takes the placement epoch the create's claim pinned (a public
+    Core interface change). A reservation whose key's assignment is at another epoch is a 503 before anything is
+    recorded, ahead of `ShardMismatch`.
+  - **Plumbing.** `SqlPlacementUnits` takes the key protector in place of its key id.
+  - **Protector calls.** The coverage derives 2P + K + A record keys under F and K (P owed pairs, K distinct keys among
+    them, A `Assigned` geneses): 4 for a standalone create of a new key, none for a unit that owes no pair (#159).
+
+  No migration and no grant change; R2 stays.
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
   `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,

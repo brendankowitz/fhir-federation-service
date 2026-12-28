@@ -331,6 +331,10 @@ public interface IPlacementCatalog
     /// is always a canonical sentinel on the target's shard and type.
     /// </param>
     /// <param name="placementKey">The key the target is placed by.</param>
+    /// <param name="placementEpoch">
+    /// The placement epoch the create's claim pinned (its <see cref="Target.PlacementEpoch"/>), at least 1. The provider
+    /// compares it with the epoch of <paramref name="placementKey"/>'s assignment read under the unit's locks.
+    /// </param>
     /// <param name="reservationOwner">
     /// The ledger-derived owner of both rows; never a raw caller key. It is provisional until freeze verifies it (see
     /// the remarks).
@@ -455,6 +459,7 @@ public interface IPlacementCatalog
     /// <exception cref="ArgumentException">
     /// <paramref name="target"/> is in the reserved root; the provider refuses it before any read or insert.
     /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="placementEpoch"/> is less than 1.</exception>
     /// <exception cref="PlacementConflictException">
     /// Only once any row already held at <paramref name="target"/> agrees with its own stored key's assignment: the
     /// identity already has that row (<see cref="PlacementRejectReason.Retired"/> when it is retired,
@@ -481,7 +486,10 @@ public interface IPlacementCatalog
     /// <see cref="IdentityState.Quarantined"/> is reported here too, ahead of every reservation conflict including
     /// <see cref="PlacementRejectReason.ShardMismatch"/>: a payload-free 503, never
     /// <see cref="PlacementRejectReason.Occupied"/> or <see cref="PlacementRejectReason.Retired"/>, matching the router's
-    /// <see cref="PlacementRejectReason.Quarantined"/>.
+    /// <see cref="PlacementRejectReason.Quarantined"/>. So is an assignment whose epoch is not
+    /// <paramref name="placementEpoch"/>, after those checks and ahead of <see cref="PlacementRejectReason.ShardMismatch"/>:
+    /// the key was reassigned after the claim pinned it, so the admission is stale and nothing is recorded; the caller
+    /// retries with a fresh admission.
     /// <para>
     /// For the pair, a half pair (see the remarks) is inconsistent data too, payload-free, ahead of every conflict and
     /// never repaired: a row held at <c>sentinel.For(target)</c> with no row at <paramref name="target"/>, or not
@@ -494,6 +502,7 @@ public interface IPlacementCatalog
         QualifiedIdentity target,
         SentinelId sentinel,
         PlacementKey placementKey,
+        long placementEpoch,
         ReservationOwner reservationOwner,
         IPlacementUnitOfWork unit,
         CancellationToken cancellationToken = default);

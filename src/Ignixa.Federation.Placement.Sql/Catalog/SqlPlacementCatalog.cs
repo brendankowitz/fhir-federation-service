@@ -304,6 +304,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         QualifiedIdentity target,
         SentinelId sentinel,
         PlacementKey placementKey,
+        long placementEpoch,
         ReservationOwner reservationOwner,
         IPlacementUnitOfWork unit,
         CancellationToken cancellationToken = default)
@@ -320,8 +321,13 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
             throw Refuse(owned, new ArgumentException("A create target is never in the reserved root.", nameof(target)));
         }
 
+        if (placementEpoch < 1)
+        {
+            throw Refuse(owned, new ArgumentOutOfRangeException(nameof(placementEpoch)));
+        }
+
         return await EnlistedAsync(
-                owned, session => ReserveInAsync(session, owned, target, sentinel, placementKey, reservationOwner, cancellationToken), cancellationToken)
+                owned, session => ReserveInAsync(session, owned, target, sentinel, placementKey, placementEpoch, reservationOwner, cancellationToken), cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -473,6 +479,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         QualifiedIdentity target,
         SentinelId sentinelId,
         PlacementKey key,
+        long pinnedEpoch,
         ReservationOwner owner,
         CancellationToken cancellationToken)
     {
@@ -504,6 +511,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
             rows.SingleOrDefault(row => row.Record.Identity == sentinel),
             sentinelLock.Keyed,
             owner,
+            pinnedEpoch,
             _registry);
 
         // Built before anything is written, so a key that does not fit the target refuses with nothing written.
