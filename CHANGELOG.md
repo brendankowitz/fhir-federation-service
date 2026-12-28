@@ -450,12 +450,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   placement geneses must be exactly the ones its `CreatePair` entries explain, each once, and its affected keys must
   cover their locks. Unsupported operations fail closed with the payload-free `PlacementUnavailableException`: any
   `Registered` member, the census chain (any `Administered`, any `census` claim), any ledger or placement record after
-  genesis, an `Assigned` after sequence 1, and a transaction or batch claim. `ClaimEvidence.Rebuild` now refuses any
-  unit with a catalog member. write-placement.md and `EvidenceFormat` carry Astra Addendum 13: evidence format v1 has
-  two stabilization milestones (Part 1, the outer-format candidate; Part 2, the claim-facts plaintext layouts and their
-  recovery) and one final compatibility freeze, the structural sequence rules (`Assigned` structurally legal at any
-  positive sequence, accepted only at 1), and the open producer that must fit or be excluded before the final freeze
-  (#181); control evidence (#187) is mandatory for that freeze.
+  genesis, an `Assigned` after sequence 1, and a transaction or batch claim. So do a unit binding other than the one its
+  members compute in manifest order, and two claims sharing an admission id, which `[ledger].[Intent]` cannot hold.
+  `ClaimEvidence.Rebuild` now refuses any unit with a catalog member. write-placement.md and `EvidenceFormat` carry
+  Astra Addendum 13: evidence format v1 has two stabilization milestones (Part 1, the outer-format candidate; Part 2,
+  the claim-facts plaintext layouts and their recovery) and one final compatibility freeze, the structural sequence
+  rules (`Assigned` structurally legal at any positive sequence, accepted only at 1), and the open producer that must
+  fit or be excluded before the final freeze (#181); control evidence (#187) is mandatory for that freeze.
 
 - **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
   `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
