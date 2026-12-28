@@ -246,13 +246,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   lists are read-only. The identity map is capped at 1,000 elements in total, references included; dispatch must refuse
   a larger request with a client error. Replay-fact sealing and opening clear the final encoded buffer, the opened
   buffer and the canonical check's re-encoding; the per-field arrays and the decoded values are not cleared.
-  `PlacementTimeouts` (Core, public) is the one bound on the lock, evidence and refill timeouts (more than zero, at most ten minutes),
-  checked at construction: the units' lock and evidence timeouts, the ledger's evidence timeout and the refill timeout.
-  The refill's deadline runs from before the counter call, and a grant completing after it is refused with its block
-  counted. `PlacementSqlFailures.Translate` is the one failure mapping of the placement SQL paths (ledger claim and
-  read, encryption counter): the caller's cancellation propagates, any other cancellation and SqlClient's failures are
-  503, anything else passes through. A decoded claim-facts list count above 1,000 is refused before its items are
-  parsed.
+  `PlacementTimeouts` (Core, public) is the one bound on the lock, evidence and refill timeouts (more than zero, at most
+  ten minutes), checked at construction: the units' lock and evidence timeouts, the ledger's evidence timeout and the
+  refill timeout. The refill's deadline runs from before the counter call, and a grant completing after it is refused
+  with its block counted. The ledger's claim and read and the encryption counter map their failures alike: the caller's
+  cancellation propagates, any other cancellation and SqlClient's failures are 503 (SqlClient's at
+  `PlacementSqlBoundary`), anything else passes through. A decoded claim-facts list count above 1,000 is refused before
+  its items are parsed.
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
 - **Core placement: dispatches settle by holder NotSent and drained history (vNext; dispatch still disabled).**
@@ -395,10 +395,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 - **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
   caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
-  own configured federation and key protector, as a claim does. `SqlMutationLedger` takes F and then that lock shared,
-  in a short read transaction released before any evidence read, so a replay waits for a claim in flight instead of
-  reading it as absent; the wait is bounded by its new `lockTimeout` (30 s by default) and ends in 503. The standalone
-  read never decides an admission, which happens under F and K.
+  own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it
+  reads through (instead of a connection string): a read opens through their one open-and-fence path, so it holds F with
+  every check F makes (a wrong activation or database, a closed gate or a missing activation row is 503 with nothing
+  read), then takes that lock shared, in a short read transaction released before any evidence read, so a replay waits
+  for a claim in flight instead of reading it as absent. Each wait is bounded by the units' lock timeout and ends in
+  503. The standalone read never decides an admission, which happens under F and K.
 - **A continuation store outage keeps the replica ready (#132).** With stock Redis paging configured, a Redis outage now
   makes `continuation-redis` Degraded instead of Unhealthy, so `/health/ready` stays 200: reads and searches whose
   links fit inline keep working, and only creating or following a cached link answers 503 `transient`. There is no
