@@ -364,7 +364,6 @@ public sealed class ClaimFacts
             EvidenceGuard.Nonempty(activationId, nameof(activationId)).ToByteArray(bigEndian: true),
             EvidenceGuard.Nonempty(admissionId, nameof(admissionId)).ToByteArray(bigEndian: true));
 
-
     private static byte[] OpenPlaintext(IReplayFactProtector protector, ProtectedPayload payload, byte[] recordBinding)
     {
         try

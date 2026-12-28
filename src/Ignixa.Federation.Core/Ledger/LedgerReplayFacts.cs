@@ -135,7 +135,7 @@ public sealed class LedgerReplayFacts
     public string? ClaimFactsHash { get; }
 
     /// <summary>Returns these facts with the hash of the claim facts the store has just sealed.</summary>
-    /// <param name="claimFactsHash">The ciphertext hash, 64 lowercase hex characters.</param>
+    /// <param name="claimFactsHash">The SHA-256 of the claim-facts payload's canonical text, 64 lowercase hex characters.</param>
     /// <returns>The facts, ready to seal.</returns>
     /// <exception cref="ArgumentException"><paramref name="claimFactsHash"/> is not 64 lowercase hex characters.</exception>
     /// <exception cref="InvalidOperationException">The facts already carry a claim-facts hash.</exception>
