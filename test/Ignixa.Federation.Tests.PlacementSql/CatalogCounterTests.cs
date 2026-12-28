@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using Ignixa.Federation.Placement.Sql;
 using Microsoft.Data.SqlClient;
 using Shouldly;
@@ -186,6 +187,35 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
 
         (await CounterAsync(db)).ShouldBe(0);
         (await RangeAsync(db, attempt)).ShouldBe((0, (long?)null));
+    }
+
+    // What a result-producing trigger selects: never a first version, which is at least 1.
+    private const long TriggerSelected = -1;
+
+    public static TheoryData<string> ResultSetTriggers => ["counter", "attempt"];
+
+    // A trigger that returns a result set (a SELECT in an AFTER UPDATE trigger on the counter or the attempt) would be the
+    // first result a caller reads. The procedure returns the first version in its OUTPUT parameter, never as a result
+    // set, so the caller reads its allocation whatever a trigger returns: the first version the caller gets is the
+    // attempt row's CatalogFirst, not the trigger's value, and both rows are as allocated.
+    [Theory]
+    [MemberData(nameof(ResultSetTriggers))]
+    public async Task ATriggerThatReturnsAResultSet_DoesNotChangeTheAllocationTheCallerReads(string table)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Guid attempt = await InsertAttemptAsync(db);
+        string selected = TriggerSelected.ToString(CultureInfo.InvariantCulture);
+        await db.ExecuteAsync(table == "counter"
+            ? "CREATE TRIGGER [placement].[SelectOnCounterUpdate] ON [placement].[CatalogCounter] AFTER UPDATE AS BEGIN SELECT CAST(" + selected + " AS bigint); END;"
+            : "CREATE TRIGGER [unit].[SelectOnAttemptUpdate] ON [unit].[Attempt] AFTER UPDATE AS BEGIN SELECT CAST(" + selected + " AS bigint); END;");
+
+        long first = await AdvanceCommittedAsync(db, attempt, 3);
+
+        (int count, long? rowFirst) = await RangeAsync(db, attempt);
+        first.ShouldBe(rowFirst.ShouldNotBeNull());
+        first.ShouldNotBe(TriggerSelected);
+        (count, first).ShouldBe((3, 1L));
+        (await CounterAsync(db)).ShouldBe(3);
     }
 
     // A committed ledger-only attempt has the same range as a fresh one (0, NULL). A sealed one is refused as not one-shot
