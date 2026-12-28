@@ -400,6 +400,74 @@ public sealed class ContinuationKeyRingBoundTests
             seconds: 60);
     }
 
+    // #191, point 2 (Copilot, :1038). A problem a stuck record read finds only after a clean replacement read counts when it
+    // is first seen, although that check's own read was clean; it isn't dropped.
+    [Fact]
+    public async Task ProblemAStuckRecordReadFindsAfterACleanReplacementRead_StillCounts()
+    {
+        using var ring = new RingDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        WriteEntry(ring.Record, RevocationEntry.ForKey(Guid.NewGuid(), now));
+        WriteEntry(ring.Record, RevocationEntry.ForKey(Guid.NewGuid(), now));
+        using var log = new LogCapture();
+        using var hang = new HangOnFirstInspection(thenFailItsOwn: true);
+        using SearchHost replica = Replica(
+            ring,
+            waitForReadiness: false,
+            timing: Fast with { RecordStuckCeiling = TimeSpan.FromSeconds(3) },
+            configureServices: services =>
+            {
+                hang.Install(ring)(services);
+                services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(log);
+            });
+        ContinuationKeyGate gate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+        await UntilAsync(replica, () => Task.FromResult(hang.Hung), "a record read hangs at a file");
+        await UntilAsync(replica, () => Task.FromResult(gate.State.Record.Status == RevocationRecordStatus.Read), "a replacement reads the record clean");
+
+        // The stuck read goes on, and its next file can't be inspected: a problem only it sees, found after a clean read.
+        hang.Release();
+        await UntilAsync(
+            replica,
+            () => Task.FromResult(log.Messages.Any(m => m.Contains("can't be inspected", StringComparison.Ordinal))),
+            "the problem the stuck read found is reported once, when first seen");
+    }
+
+    // #191, point 2. An Invalid a stuck record read found, cleared since by a clean read that started after it was seen, is
+    // never replayed on a later outage: the gate isn't closed again for it.
+    [Fact]
+    public async Task InvalidAStuckRecordReadFound_IsNotReplayedOnALaterOutage_OnceACleanReadClearedIt()
+    {
+        using var ring = new RingDirectory();
+        string unreadable = Path.Combine(ring.Record.Path, "revoked-not-an-entry.jsn");
+        SharedFiles.WriteAllText(unreadable, "x");
+        using var hang = new HangOnFirstInspection();
+        using SearchHost replica = Replica(
+            ring, waitForReadiness: false, timing: Fast with { RecordStuckCeiling = TimeSpan.FromSeconds(3) }, configureServices: hang.Install(ring));
+        ContinuationKeyGate gate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+        await UntilAsync(replica, () => Task.FromResult(hang.Hung), "a record read hangs at the file");
+        await UntilAsync(replica, () => Task.FromResult(gate.State.Record.Status == RevocationRecordStatus.Invalid), "the unreadable name the stuck read judged closes the gate");
+
+        SharedFiles.Delete(unreadable);
+        await UntilAsync(replica, () => Task.FromResult(gate.State.Record.Status == RevocationRecordStatus.Read), "a replacement read clears it");
+
+        // An outage of the record: its marker is gone.
+        string hidden = ring.Record.MarkerPath + ".hidden";
+        SharedFiles.Move(ring.Record.MarkerPath, hidden);
+        try
+        {
+            await UntilAsync(replica, () => Task.FromResult(gate.State.Record.Status != RevocationRecordStatus.Read), "the record is unavailable");
+            for (int check = 0; check < 3; check++)
+            {
+                await HealthAfterACheckAsync(replica);
+                gate.State.Record.Status.ShouldBe(RevocationRecordStatus.Unavailable, Describe(replica));
+            }
+        }
+        finally
+        {
+            SharedFiles.Move(hidden, ring.Record.MarkerPath);
+        }
+    }
+
     // 7. A read of the ring that hangs after reading a peer's revocation: that revocation is refused within the check, and
     // recorded, while the read is still stuck.
     [Fact]
@@ -941,10 +1009,12 @@ public sealed class ContinuationKeyRingBoundTests
 
     // The replica's record, whose first read hangs at the first file it inspects (whichever that is) until released; with
     // thenFail, every later inspection of any file fails, so no other read ever reads a file's content.
-    private sealed class HangOnFirstInspection(bool thenFail = false) : IDisposable
+    private sealed class HangOnFirstInspection(bool thenFail = false, bool thenFailItsOwn = false) : IDisposable
     {
         private readonly ManualResetEventSlim _released = new(initialState: false);
         private int _hung;
+        private int _hungThread;
+        private int _failNextOfItsOwn = thenFailItsOwn ? 1 : 0;
 
         public bool Hung => Volatile.Read(ref _hung) == 1;
 
@@ -965,10 +1035,14 @@ public sealed class ContinuationKeyRingBoundTests
         {
             if (Interlocked.CompareExchange(ref _hung, 1, 0) == 0)
             {
+                Volatile.Write(ref _hungThread, Environment.CurrentManagedThreadId);
                 _released.Wait();
             }
-            else if (thenFail)
+            else if (thenFail
+                || (Environment.CurrentManagedThreadId == Volatile.Read(ref _hungThread) && Interlocked.Exchange(ref _failNextOfItsOwn, 0) == 1))
             {
+                // With thenFailItsOwn, the read that hung fails its very next inspection once released (it goes straight on, on
+                // its own thread): a problem no other read sees, whichever thread later reads run on.
                 throw new IOException("A stale file handle.");
             }
         }

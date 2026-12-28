@@ -104,7 +104,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     // Record reads given up on, each with what it has found so far (#176): each check takes in what they found, until the
     // check after one returned. At most two, as for every record call.
-    private readonly List<(Task Call, RevocationRecordSink Found)> _stuckRecordReads = [];
+    private readonly List<StuckRecordRead> _stuckRecordReads = [];
     private RevocationRecordState _recordState;
 
     // Lag a probe showed in the cycle under way, before it published: a failure later in that cycle must keep it.
@@ -1091,24 +1091,30 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// Takes in what each record read given up on has found so far, this check's included (#176): every name in its listing
     /// was judged before any file was touched, so a read hung at a file still has every entry its names give. Only refusals
     /// are added, as for a read that failed: such a read never counts as a clean one, so nothing is written back on its
-    /// strength and it never reconciles the record. Its worst problem counts only when this check's own read didn't read
-    /// clean (a clean read, by a replacement, saw the record as it is now). A read that has returned is taken in once more,
-    /// with everything it found, and then let go.
+    /// strength and it never reconciles the record. Its worst problem counts once, in the check that first sees it, even if
+    /// that check's own read was clean (that read started before the problem was seen); it is never counted again, so only
+    /// a clean read that started later clears it (an Invalid stands until then), and one cleared is never replayed. A read
+    /// that has returned is taken in once more, with everything it found, and then let go.
     /// </summary>
     private RevocationRecordReading TakeInStuckRecordReads(RevocationRecordReading reading)
     {
         for (int i = _stuckRecordReads.Count - 1; i >= 0; i--)
         {
-            (Task call, RevocationRecordSink found) = _stuckRecordReads[i];
+            StuckRecordRead stuck = _stuckRecordReads[i];
 
             // Before the snapshot: a call seen to have returned has put everything it found in the sink.
-            bool returned = call.IsCompleted;
-            RevocationRecordReading partial = found.Snapshot();
+            bool returned = stuck.Call.IsCompleted;
+            RevocationRecordReading partial = stuck.Found.Snapshot();
             TakeIn(partial);
-            if (reading.Status != RevocationRecordStatus.Read
-                && ContinuationRevocationRecord.Rank(partial.Status) > ContinuationRevocationRecord.Rank(reading.Status))
+
+            // A sink keeps the first message of its worst problem, so a new message is a problem not yet counted (or a worse one).
+            if (partial.Problem is { } problem && !string.Equals(problem, stuck.Counted, StringComparison.Ordinal))
             {
-                reading = reading with { Status = partial.Status, Problem = partial.Problem };
+                stuck.Counted = problem;
+                if (ContinuationRevocationRecord.Rank(partial.Status) > ContinuationRevocationRecord.Rank(reading.Status))
+                {
+                    reading = reading with { Status = partial.Status, Problem = problem };
+                }
             }
 
             if (returned)
@@ -1118,6 +1124,16 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         }
 
         return reading;
+    }
+
+    /// <summary>A record read given up on, what it has found so far, and the problem of it already counted. The cycle's only.</summary>
+    private sealed class StuckRecordRead(Task call, RevocationRecordSink found)
+    {
+        public Task Call { get; } = call;
+
+        public RevocationRecordSink Found { get; } = found;
+
+        public string? Counted { get; set; }
     }
 
     private static string? DamagedProblem(IReadOnlyList<string> damaged) => damaged switch
@@ -1164,7 +1180,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             // What the read finds goes into a sink of its own as it goes: one that hangs at a file is given up on but kept,
             // so this check and each later one take in what it found (every name, judged before any file is touched).
             var found = new RevocationRecordSink();
-            return CallRecord(() => record.Read(found), out RevocationRecordReading reading, overrun: call => _stuckRecordReads.Add((call, found))) is { } problem
+            return CallRecord(() => record.Read(found), out RevocationRecordReading reading, overrun: call => _stuckRecordReads.Add(new StuckRecordRead(call, found))) is { } problem
                 ? RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, problem)
                 : reading;
         }
