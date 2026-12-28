@@ -219,6 +219,20 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
     }
 
+    // A key id of 62 ASCII letters and one emoji is exactly 128 bytes, inside the length guard, so in an _SC database it
+    // reaches the code-unit loop, which must refuse it.
+    [Fact]
+    public async Task Bootstrap_WithAnEmojiInsideTheLengthGuard_IsRefusedByTheAlphabet_InAnScDatabase()
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync(collation: "Latin1_General_100_CI_AS_SC");
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        string keyId = new string('k', 62) + "\U0001F600";
+        System.Text.Encoding.Unicode.GetByteCount(keyId).ShouldBe(128);
+
+        await RefusedAsync(InvalidKeyId, () => BootstrapAsync(db, Guid.NewGuid(), keyId: keyId));
+        await NothingWrittenAsync(db);
+    }
+
     // #141: a forced delayed durability acknowledges a commit before its log is on disk, so a gate transition could be
     // lost after its caller acted on it. Under exclusive F both procedures read the database's delayed_durability and
     // refuse FORCED before any write; DISABLED and ALLOWED are accepted (the caller commits without opting in).
@@ -393,6 +407,28 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
 
         (await ActivationAsync(db)).ShouldBe(before);
         (await TransitionsAsync(db)).Count.ShouldBe(2);
+    }
+
+    // The same retry where the row's DatabaseName differs from this database's name only in case, at the same length:
+    // only the BIN2 comparison can refuse it, since the byte lengths agree (the "_origin" case above differs in length).
+    [Fact]
+    public async Task CloseRetry_WhenTheRowsDatabaseNameDiffersOnlyInCase_IsRefused_AndChangesNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        db.Name.ToUpperInvariant().ShouldNotBe(db.Name, "the test needs a database name with a lowercase letter");
+        await BootstrapAsync(db, Guid.NewGuid());
+        Guid transition = Guid.NewGuid();
+        await CloseAsync(db, transition, RecoveryA, expected: 1);
+
+        await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = UPPER([DatabaseName]);");
+        (await db.ScalarAsync<int>("SELECT DATALENGTH([DatabaseName]) FROM [unit].[Activation];")).ShouldBe(System.Text.Encoding.Unicode.GetByteCount(db.Name));
+        string before = await ActivationAsync(db);
+        IReadOnlyList<string> history = await TransitionsAsync(db);
+
+        await RefusedAsync(CloseNotTheRowsDatabase, () => CloseAsync(db, transition, RecoveryA, expected: 1));
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).ShouldBe(history);
     }
 
     [Fact]
