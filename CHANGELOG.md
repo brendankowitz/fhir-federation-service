@@ -288,13 +288,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
   no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
 - **Placement SQL: index seeks on the multi-key reads (#178; catalog commits still refused).** The settlement barrier,
-  the catalog's owner probe and identity read, the chain head read's `Receipt` join and the ledger's claim-receipt read
-  now read `WITH (READCOMMITTEDLOCK, FORCESEEK)` in a unit. Unhinted, CI showed the barrier, the `Receipt` join and the
+  the catalog's owner probe and identity read, the chain head read's `Receipt` join, the latest-attempt reads (a unit
+  opening, a ledger read), the ledger's claim-receipt read and settlement's membership, receipt and position reads now
+  read `WITH (READCOMMITTEDLOCK, FORCESEEK)` in a unit. Unhinted, CI showed the barrier, the `Receipt` join and the
   claim-receipt read scanning nearly empty tables and waiting on another unit's uncommitted, unrelated rows, which can
   block or deadlock two units with disjoint keys. A seek by key does not scan unrelated rows; SQL Server still chooses
   the lock granularity, so page or table locks, or lock escalation, can still make a read wait, up to the command
-  timeout, which is then a 503. The latest-attempt reads and settlement's reads sought unhinted and stay unhinted;
-  standalone catalog reads read a snapshot and stay unhinted. No migration and no grant change. See
+  timeout, which is then a 503. Reads of one row by primary key stay unhinted, and so do standalone catalog reads,
+  which read a snapshot. No migration and no grant change. See
   [write placement](docs/vnext/write-placement.md#178-implementation-index-seeks-on-the-multi-key-reads).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`

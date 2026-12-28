@@ -800,11 +800,11 @@ A catalog write is decided by the keys its `OUTPUT` returns. A trigger, or anyth
 
 ### #178 implementation (index seeks on the multi-key reads)
 
-#175 showed that a `VALUES` join under `READCOMMITTEDLOCK` against a nearly empty table can be planned as a scan. A scan asks for a shared lock on every row it passes, other units' uncommitted rows included, so a unit that holds its own rows exclusively while it waits can block, or deadlock with, a unit whose K is disjoint. #178 checks every other multi-key read the same way, and forces a seek where CI showed a scan or the issue requires one.
+#175 showed that a `VALUES` join under `READCOMMITTEDLOCK` against a nearly empty table can be planned as a scan. A scan asks for a shared lock on every row it passes, other units' uncommitted rows included, so a unit that holds its own rows exclusively while it waits can block, or deadlock with, a unit whose K is disjoint. #178 checks every other multi-key read the same way, and forces a seek on every read that joins or lists more than one row of a unit or placement table. A read of one row by its primary key stays unhinted.
 
 - **What it guarantees.** Each hinted read seeks by key, so it does not scan unrelated rows. SQL Server still chooses the lock granularity, so page or table locks, or lock escalation, can still make a read wait, up to the command timeout, which is then a 503.
-- **The harness.** Another transaction holds one uncommitted, unrelated row in every table the statement reads, against otherwise nearly empty tables. The unit's lock timeout is 3 seconds, so a scan waits and ends as a 503, and a seek finishes at once. The other transaction starts after the unit opens, unless opening the unit is the read under test, so a wait is the statement's own. Each hinted read's empty or no-match case also runs with the hint, so a hint the optimizer cannot satisfy (error 8622) fails a test: a chain with no head yet, a catalog read that finds nothing, a member with no seal, and a claim-receipt read that finds no receipt.
-- **Results.** CI run 52293629350, unhinted, on 28d1ffc5:
+- **The harness.** Another transaction holds one uncommitted, unrelated row in every table the statement reads, against otherwise nearly empty tables. The unit's lock timeout is 3 seconds, so a scan waits and ends as a 503, and a seek finishes at once. The other transaction starts after the unit opens, unless opening the unit is the read under test, so a wait is the statement's own. Each hinted read's empty or no-match case also runs with the hint, so a hint the optimizer cannot satisfy (error 8622) fails a test: a chain with no head yet, a catalog read that finds nothing, a unit opening on keys with no member, a member with no seal (the barrier, a unit opening, the ledger's read), a claim-receipt read that finds no receipt, settlement of an attempt with no rows, and settlement whose predecessor's receipt is gone.
+- **Results.** CI run 52293629350, unhinted, on 28d1ffc5. A pass there is weak evidence wherever the plan depends on the key count or the statistics, so a read with several rows is hinted whether or not it passed:
 
 | Read | Unhinted | Now |
 |---|---|---|
@@ -813,12 +813,14 @@ A catalog write is decided by the keys its `OUTPUT` returns. A trigger, or anyth
 | Identity read (`IdentityBranch`: `Identity`, `ia`, `p`), one name and two | Sought | `FORCESEEK`, as for the owner probe |
 | Chain head read (`SqlPlacementUnitOfWork.ReadHead`), its `Receipt` join | Scanned and waited | `FORCESEEK` on `Receipt`: a seek on `UQ_Receipt_Position` and a key lookup for `ContentHash` |
 | Claim receipts (`SqlMutationLedger.ReadClaimReceipts`) | Scanned and waited | `FORCESEEK`: two seeks on `UQ_Receipt_Position`, each with a key lookup |
-| Latest attempt on each locked key when a unit opens (`SqlPlacementUnits.LatestAttempt`), 64 keys | Sought | Unhinted |
-| Latest attempt on a ledger read's key (`SqlMutationLedger.LatestLedgerAttempt`) | Sought | Unhinted |
-| Settlement's reads (`SqlAttemptSettler`) | Sought | Unhinted |
+| Latest attempt on each locked key when a unit opens (`SqlPlacementUnits.LatestAttempt`, one statement per key, unbatched), 64 keys | Sought | `FORCESEEK` on `PendingMembership` (the `(KeyClass, Keyed)` prefix) and on the `Seal` probe. A unit can open with thousands of keys, and `PendingMembership` is where other units' uncommitted rows are |
+| Latest attempt on a ledger read's key (`SqlMutationLedger.LatestLedgerAttempt`) | Sought | `FORCESEEK`, as for a unit opening |
+| Settlement's membership and receipts of the attempt (`SqlAttemptSettler.ReadAttempt`: `PendingMembership` through `IX_PendingMembership_AttemptId`, `Receipt` through the prefix of `PK_Receipt`) | Sought | `FORCESEEK`: several rows each |
+| Settlement's predecessor receipt by position (`SqlAttemptSettler.ReadPosition`) | Not run (no external predecessor in that test) | `FORCESEEK`: one row, but by `UQ_Receipt_Position` and a key lookup, the shape the chain head read's join had when it scanned |
+| Settlement's attempt row, seal row and a dependency's manifest hash (`ReadAttempt`, `ReadManifestHash`) | Sought | Unhinted: one row each, by primary key |
 
 - **The catalog's hint.** Enlisted, the catalog's read and its barrier name every table `WITH (READCOMMITTEDLOCK, FORCESEEK)`: `Assignment`, `Identity`, `CreatePair`, `ChainHead`, `PendingMembership` and `Seal`. `CatalogCounter` stays unhinted. A standalone read stays unhinted: it reads a snapshot and waits on no lock.
-- **Indexes.** Every hinted table has a key or key prefix to seek on: `PK_Identity`, `PK_Assignment`, `PK_CreatePair` (`TargetKeyId`), `PK_ChainHead`, the `(KeyClass, Keyed)` prefix of `PK_PendingMembership`, `PK_Seal`, and `UQ_Receipt_Position`, the only `Receipt` index a position can seek. No migration. An unhinted plan can change with the statistics, so the same tests keep checking the unhinted reads on every run.
+- **Indexes.** Every hinted table has a key or key prefix to seek on: `PK_Identity`, `PK_Assignment`, `PK_CreatePair` (`TargetKeyId`), `PK_ChainHead`, the `(KeyClass, Keyed)` prefix of `PK_PendingMembership`, `PK_Seal`, and `IX_PendingMembership_AttemptId`, the prefix of `PK_Receipt`, and `UQ_Receipt_Position`, the only `Receipt` index a position can seek. No migration. The unhinted single-row reads are checked by the same harness on every run.
 - **Evidence.** The container tests (CI only) in `CommitSequenceTests`: one per statement under the harness, and the empty and no-match cases above.
 
 ## Credentials and failure modes

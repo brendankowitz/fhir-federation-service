@@ -67,11 +67,13 @@ internal sealed class SqlMutationLedger : IMutationLedger
         FROM [ledger].[OperationIdentity] WITH (READCOMMITTEDLOCK) WHERE [LedgerKey] = @ledgerKey;
         """;
 
-    // The latest attempt on the ledger key's lock and whether it is settled (has a seal row).
-    private const string LatestLedgerAttempt =
+    // The latest attempt on the ledger key's lock and whether it is settled (has a seal row). Sought by the primary keys'
+    // prefix and key (FORCESEEK, #178), as the units' own latest-attempt read. Internal for its plan test: a read that
+    // finds no member, or no seal, is a 503 by design, as a statement that cannot be planned would be.
+    internal const string LatestLedgerAttempt =
         """
-        SELECT TOP (1) CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
-        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK)
+        SELECT TOP (1) CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
+        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK, FORCESEEK)
         WHERE p.[KeyClass] = 1 AND p.[Keyed] = @keyed
         ORDER BY p.[AttemptSeq] DESC;
         """;

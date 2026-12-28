@@ -42,22 +42,26 @@ internal sealed class SqlAttemptSettler : IEvidenceRecovery
     // [placement].[AdvanceCatalogCounter] cannot give the attempt a range between this read of its range and the seal
     // built from it. An advance waits on the row, and once the seal commits it refuses the sealed attempt. UPDLOCK reads
     // the latest committed row, as READCOMMITTEDLOCK did; it is the row settlement already reads, after F and K, so no
-    // new lock order.
+    // new lock order. The attempt and its seal are single rows read by primary key. Its membership (through
+    // IX_PendingMembership_AttemptId) and its receipts (the prefix of PK_Receipt) are several rows each, sought
+    // (FORCESEEK, #178) so they never scan past other units' uncommitted rows.
     private const string ReadAttempt =
         """
         SELECT [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst]
         FROM [unit].[Attempt] WITH (UPDLOCK, ROWLOCK) WHERE [AttemptId] = @attempt;
         SELECT [KeyClass], [Keyed]
-        FROM [unit].[PendingMembership] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt ORDER BY [KeyClass], [Keyed];
+        FROM [unit].[PendingMembership] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [AttemptId] = @attempt ORDER BY [KeyClass], [Keyed];
         SELECT [Stream], [RecordKey], [Sequence], [ContentHash]
-        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt ORDER BY [Ordinal];
+        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [AttemptId] = @attempt ORDER BY [Ordinal];
         SELECT [ContentHash] FROM [unit].[Seal] WITH (READCOMMITTEDLOCK) WHERE [AttemptId] = @attempt;
         """;
 
+    // One row, but by UQ_Receipt_Position and a key lookup for ContentHash, not by the primary key: the shape the chain head
+    // read's receipt join had when it scanned unhinted (CI run 52293629350), so it is sought too (FORCESEEK, #178).
     private const string ReadPosition =
         """
         SELECT [AttemptId], [ContentHash]
-        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK) WHERE [Stream] = @stream AND [RecordKey] = @key AND [Sequence] = @sequence;
+        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE [Stream] = @stream AND [RecordKey] = @key AND [Sequence] = @sequence;
         """;
 
     private const string ReadManifestHash =

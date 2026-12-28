@@ -59,11 +59,14 @@ internal sealed class SqlPlacementUnits
         WHERE [Singleton] = 1;
         """;
 
+    // Run once per locked key when a unit opens. Sought by the (KeyClass, Keyed) prefix of PendingMembership's primary key
+    // and Seal's primary key (FORCESEEK, #178): PendingMembership is where other units' uncommitted rows are, and a unit can
+    // open with thousands of keys, so the plan must not depend on the key count or the statistics.
     private const string LatestAttempt =
         """
         SELECT TOP (1) p.[AttemptId],
-               CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
-        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK)
+               CASE WHEN EXISTS (SELECT 1 FROM [unit].[Seal] s WITH (READCOMMITTEDLOCK, FORCESEEK) WHERE s.[AttemptId] = p.[AttemptId]) THEN 1 ELSE 0 END
+        FROM [unit].[PendingMembership] p WITH (READCOMMITTEDLOCK, FORCESEEK)
         WHERE p.[KeyClass] = @class AND p.[Keyed] = @keyed
         ORDER BY p.[AttemptSeq] DESC;
         """;
