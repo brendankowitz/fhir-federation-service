@@ -578,7 +578,8 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     // each catalog table. A unit reading back a few hundred keys against those nearly empty tables (where an unhinted plan
     // favours a scan) must finish within a short command timeout: a scan would ask for a shared lock on the other
     // transaction's row and wait, which shows up as a timeout. Nothing is stored under the keys, so the comparison is
-    // false; this test measures the read's access path, not the comparison.
+    // false; this test measures the read's access path, not the comparison. Observed red in CI without FORCESEEK (run
+    // 52283724541: an execution timeout in the read-back after 8.8 s): the unhinted plan scans and blocks.
     [Fact]
     public async Task TheReadBack_OfManyKeys_SeeksPastAnotherTransactionsUncommittedRows()
     {
