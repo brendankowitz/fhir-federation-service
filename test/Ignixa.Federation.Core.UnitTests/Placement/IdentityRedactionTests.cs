@@ -29,6 +29,9 @@ public sealed class IdentityRedactionTests
     private static readonly IdentityRecord Row = new(Identity, Key, 1, IdentityState.Reserved, Owner);
     private static readonly SentinelId Sentinel = SentinelId.New();
     private static readonly ControlMarkerId Marker = ControlMarkerId.New();
+    private static readonly RegisteredMarker Registered = new(
+        Marker.For(Identity.ShardAlias, Patient), Sentinel, Guid.NewGuid(), new string('c', 64),
+        new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1));
 
     private static readonly IReadOnlyDictionary<Type, object> Samples = new Dictionary<Type, object>
     {
@@ -39,6 +42,8 @@ public sealed class IdentityRedactionTests
         [typeof(ControlMarkerId)] = Marker,
         [typeof(LineageWitness)] = new LineageWitness(
             Marker.For(Identity.ShardAlias, Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1)),
+        [typeof(RegisteredMarker)] = Registered,
+        [typeof(MarkerRegistration)] = new MarkerRegistration(Identity.ShardAlias, Registered, new RegisterPosition(2, new string('d', 64))),
         [typeof(PlacementFrame)] = PlacementFrame.Exact(Identity),
         [typeof(CreatePlacement)] = new CreatePlacement(Patient, Id, Key, RequestedShard: null),
         [typeof(ReplacePlacement)] = new ReplacePlacement(Identity, Key),
@@ -115,6 +120,11 @@ public sealed class IdentityRedactionTests
                 Marker.For(ShardAlias.Parse("other"), Patient), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
             Should.Throw<ArgumentException>(() => new LineageWitness(
                 Identity, new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
+            Should.Throw<ArgumentException>(() => new RegisteredMarker(
+                Identity, Sentinel, Guid.NewGuid(), new string('c', 64), new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
+            Should.Throw<ArgumentException>(() => new RegisteredMarker(
+                Marker.For(ShardAlias.Parse("other"), Patient), Sentinel, Guid.NewGuid(), new string('c', 64),
+                new BackendLineage(Identity.ShardAlias, Guid.NewGuid(), 1))),
             Should.Throw<ArgumentException>(() => new ReservedCreate(Row, SentinelRow(ReservationOwner.Parse(new string('f', 64))))),
             Should.Throw<ArgumentException>(() => new ReservedCreate(Row, Row)),
             Should.Throw<ArgumentException>(() => new IdentityRecord(
