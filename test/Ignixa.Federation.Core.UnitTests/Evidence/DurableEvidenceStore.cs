@@ -99,8 +99,9 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
     }
 
     /// <summary>
-    /// The number of times bytes were put at a path of a kind. An adoption is not a write, so a test can tell a retry
-    /// that kept the original from one that replaced it, which <see cref="Count"/> (names) cannot.
+    /// The number of physical writes of a kind: bytes put at a path. An adoption is not a write. It differs from
+    /// <see cref="Count"/> only after <see cref="Lose"/> or <see cref="LoseManifest"/> removed an object, which a later
+    /// append may write again. Seals are write-once and never removed, so for seals it equals <see cref="Count"/>.
     /// </summary>
     public int Writes(Boundary boundary)
     {
