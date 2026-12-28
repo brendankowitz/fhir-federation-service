@@ -20,6 +20,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// loss: its position lies beyond the head, so it does not occur on the history and recovery stays closed. So does one
 /// at a sequence the history holds with another hash or lineage, whatever the head's sequence.
 /// </para>
+/// <para>
+/// Each witness is checked with the overload matching what it records. A Live pin records a reading, lineage and
+/// position, so it uses <see cref="Contains(LineageReading)"/>. A <see cref="RestoreBinding.Position"/>, the position
+/// <see cref="IBackendLineageAuthority.RegisterMarkerAsync"/> returns, and a <see cref="RecoveryReceipt.Position"/>
+/// record a position only, so they use <see cref="Contains(RegisterPosition)"/>.
+/// </para>
 /// </remarks>
 public sealed class LineageHistory
 {
@@ -78,8 +84,8 @@ public sealed class LineageHistory
     public LineageReading Head => Entries[^1];
 
     /// <summary>
-    /// Returns whether <paramref name="witnessed"/>, an earlier pin or receipt, occurs on this history: the entry at its
-    /// sequence has exactly its hash and lineage. A greater head sequence alone never satisfies this.
+    /// Returns whether <paramref name="witnessed"/>, an earlier reading such as a Live pin, occurs on this history: the
+    /// entry at its sequence has exactly its hash and lineage. A greater head sequence alone never satisfies this.
     /// </summary>
     /// <param name="witnessed">The earlier witnessed reading.</param>
     /// <returns>
@@ -98,5 +104,30 @@ public sealed class LineageHistory
 
         long sequence = witnessed.Position.Sequence;
         return sequence <= Entries.Count && Entries[(int)(sequence - 1)] == witnessed;
+    }
+
+    /// <summary>
+    /// Returns whether <paramref name="witnessed"/>, an earlier receipt's register position, occurs on this history:
+    /// the entry at its sequence has exactly its hash. A greater head sequence alone never satisfies this.
+    /// </summary>
+    /// <param name="witnessed">
+    /// The earlier witnessed position, taken from a receipt the caller holds for this history's shard: a
+    /// <see cref="RestoreBinding.Position"/>, a marker registration's position or a <see cref="RecoveryReceipt.Position"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> only when the history holds an entry at <paramref name="witnessed"/>; a position beyond the
+    /// head, or at a held sequence with another hash, returns <see langword="false"/>.
+    /// </returns>
+    /// <remarks>
+    /// The sequence and the entry hash decide this, because the entry hash covers the entry's content and its
+    /// predecessor's hash. A position names no shard, so the caller checks that the receipt it came from names this
+    /// history's <see cref="Shard"/>; the receipts this overload serves all do.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="witnessed"/> is <see langword="null"/>.</exception>
+    public bool Contains(RegisterPosition witnessed)
+    {
+        ArgumentNullException.ThrowIfNull(witnessed);
+        long sequence = witnessed.Sequence;
+        return sequence <= Entries.Count && Entries[(int)(sequence - 1)].Position == witnessed;
     }
 }

@@ -32,11 +32,22 @@ namespace Ignixa.Federation.Core.Placement;
 /// The register's immutable records are the only authority: each shard's hash-chained, ordered log for its lineage,
 /// recoveries, bindings and markers, together with the federation's genesis and the uniqueness claims for aliases,
 /// tokens and markers. Any mutable state record a provider keeps is an optional projection of them, never independent
-/// authority. After a crash between appending an entry and updating such a projection, the log wins. A competing request first reconciles the entry already in the log, replaying it if
-/// identical, before it attempts a successor. Neither a replay nor a stale projection ever moves a shard's state
-/// backwards. A hash chain cannot detect a cleanly truncated suffix without a surviving witness, such as a sealed
-/// receipt or pin recording a later position, so continuity is checked by <see cref="LineageHistory.Contains"/> against
-/// those witnesses, which must themselves be independently trustworthy (Addendum 16 §4), never by the chain alone.
+/// authority. After a crash between appending an entry and updating such a projection, the log wins. A competing
+/// request first reconciles the entry already in the log, replaying it if identical, before it attempts a successor.
+/// Neither a replay nor a stale projection ever moves a shard's state backwards. A hash chain cannot detect a cleanly
+/// truncated suffix without a surviving witness, such as a sealed receipt or pin recording a later position, so
+/// continuity is checked by <c>LineageHistory.Contains</c> against those witnesses, which must themselves be
+/// independently trustworthy (Addendum 16 §4), never by the chain alone.
+/// </para>
+/// <para>
+/// Seal each authoritative mutation receipt before relying on it. A shard's Live pin and every sealed receipt record a
+/// <see cref="RegisterPosition"/>; the floor a recovery checks is derived from them, never kept as a separate counter.
+/// Recovery verifies the authenticated <see cref="HistoryAsync"/> against every applicable pin and sealed receipt; a
+/// greater sequence alone is insufficient. Each witness uses the <see cref="LineageHistory"/> overload matching what it
+/// records: a Live pin, a <see cref="LineageReading"/>, uses <see cref="LineageHistory.Contains(LineageReading)"/>; a
+/// <see cref="RestoreBinding.Position"/>, the position <see cref="RegisterMarkerAsync"/> returns, and a
+/// <see cref="RecoveryReceipt.Position"/> use <see cref="LineageHistory.Contains(RegisterPosition)"/>, so the caller
+/// never chooses between a recovery's <see cref="LineageRecovery.From"/> and <see cref="LineageRecovery.To"/>.
 /// </para>
 /// <para>
 /// One recovery runs in this order: <see cref="CloseAsync"/> records <see cref="LineageRecoveryStep.Closed"/>, only
@@ -72,12 +83,6 @@ namespace Ignixa.Federation.Core.Placement;
 /// rereads the register.
 /// </para>
 /// <para>
-/// Seal each authoritative mutation receipt before relying on it. A shard's Live pin and every sealed receipt record a
-/// <see cref="RegisterPosition"/>; the floor a recovery checks is derived from them, never kept as a separate counter.
-/// Recovery verifies the authenticated <see cref="HistoryAsync"/> against every applicable pin and sealed receipt with
-/// <see cref="LineageHistory.Contains"/>; a greater sequence alone is insufficient.
-/// </para>
-/// <para>
 /// The shard's current lineage is the one <see cref="CurrentAsync"/> returns while no recovery is open. During an open
 /// recovery it is that recovery's <see cref="LineageRecovery.From"/> before
 /// <see cref="LineageRecoveryStep.GenerationAdvanced"/> and its <see cref="LineageRecovery.To"/> from then on, read
@@ -111,8 +116,8 @@ public interface IBackendLineageAuthority
     /// shard's Live pin under F.
     /// </remarks>
     /// <exception cref="PlacementUnavailableException">
-    /// The register is unreadable or its answer is uncertain, or the shard has an open recovery (neither reopened nor
-    /// superseded).
+    /// The register is unreadable or its answer is uncertain, the shard has never been established, or the shard has an
+    /// open recovery (neither reopened nor superseded).
     /// </exception>
     Task<LineageReading> CurrentAsync(ShardAlias shard, CancellationToken cancellationToken);
 
@@ -206,9 +211,10 @@ public interface IBackendLineageAuthority
     /// does not name it (<see cref="LineageClosureAuthority.Names"/>).
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// The authority is consumed, revoked or unauthenticated; the closure evidence does not verify; the recovery starts
-    /// from a lineage other than the shard's current one; it names as superseded a recovery that is not the shard's
-    /// open one, or names none while one is open; or its id is recorded and the request is not identical.
+    /// The authority is consumed by another closure, revoked or unauthenticated; the closure evidence does not verify;
+    /// the recovery starts from a lineage other than the shard's current one; it names as superseded a recovery that is
+    /// not the shard's open one, or names none while one is open; or its id is recorded and the request is not
+    /// identical.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<RecoveryReceipt> CloseAsync(
@@ -293,21 +299,24 @@ public interface IBackendLineageAuthority
     /// Durably binds <paramref name="operation"/> to <paramref name="recovery"/>, before the operation executes (issue
     /// #115). The binding is separate from the six recovery steps.
     /// </summary>
-    /// <param name="recovery">The shard's unsuperseded recovery, at <see cref="LineageRecoveryStep.Excluded"/>.</param>
+    /// <param name="recovery">
+    /// The shard's unsuperseded recovery, at <see cref="LineageRecoveryStep.Excluded"/>; or, for an identical replay, the
+    /// recovery the binding was recorded for, whatever its standing now.
+    /// </param>
     /// <param name="operation">The selected backend-changing operation.</param>
     /// <param name="cancellationToken">Cancels the write; the outcome may then be unknown.</param>
     /// <returns>The binding as recorded, with its receipt.</returns>
     /// <remarks>
     /// A recovery binds at most one operation. The operation starts only after the binding is durable, and its executor
     /// authenticates the binding and rechecks current authorization first. An uncontrolled rollback or failover that
-    /// has already happened can never be bound. An identical re-binding returns the original receipt; any other binding
-    /// for the recovery is refused.
+    /// has already happened can never be bound. An identical re-binding returns the original receipt, for a recovery
+    /// since advanced or superseded too, and records nothing; any other binding for the recovery is refused.
     /// </remarks>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// <paramref name="recovery"/> is not the shard's unsuperseded recovery as recorded at
-    /// <see cref="LineageRecoveryStep.Excluded"/>, or it already binds a different operation, or the operation id is
-    /// already bound elsewhere.
+    /// The request is not an identical replay of a recorded binding, and <paramref name="recovery"/> is not the shard's
+    /// unsuperseded recovery as recorded at <see cref="LineageRecoveryStep.Excluded"/>, or it already binds a different
+    /// operation, or the operation id is already bound elsewhere.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<RestoreBinding> BindRestoreAsync(
@@ -392,13 +401,15 @@ public interface IBackendLineageAuthority
     /// <remarks>
     /// One marker per generation, registered only for the shard's established lineage at generation 1, or for
     /// <see cref="LineageRecovery.To"/> after <see cref="LineageRecoveryStep.GenerationAdvanced"/> in the shard's open
-    /// recovery. Retired markers are kept forever. An identical re-registration returns the original position; a
-    /// different marker for the same lineage is refused, never a repair.
+    /// recovery. Retired markers are kept forever. An identical re-registration returns the original position and
+    /// records nothing, even after the marker is retired or its recovery has reopened or been superseded; a different
+    /// marker for the same lineage is refused, never a repair.
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="marker"/> is <see langword="null"/>.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The marker's lineage is neither the just-established lineage nor the open recovery's advanced
-    /// <see cref="LineageRecovery.To"/>, a different marker is registered for it, or its id is already used.
+    /// The request is not an identical replay of a recorded registration, and the marker's lineage is neither the
+    /// just-established lineage nor the open recovery's advanced <see cref="LineageRecovery.To"/>, a different marker is
+    /// registered for it, or its id is already used.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
     Task<RegisterPosition> RegisterMarkerAsync(RegisteredMarker marker, CancellationToken cancellationToken);

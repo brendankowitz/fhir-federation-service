@@ -8,9 +8,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// </summary>
 /// <remarks>
 /// Positions are compared only by equality. A greater sequence alone proves nothing: an earlier witnessed position
-/// counts only if it occurs, with its exact hash, on the authenticated history (<see cref="LineageHistory.Contains"/>),
-/// so this type deliberately has no ordering. Constructing a position proves nothing; only
-/// <see cref="IBackendLineageAuthority"/> authenticates the chain.
+/// counts only if it occurs, with its exact hash, on the authenticated history
+/// (<see cref="LineageHistory.Contains(RegisterPosition)"/>), so this type deliberately has no ordering. Constructing a
+/// position proves nothing; only <see cref="IBackendLineageAuthority"/> authenticates the chain.
 /// </remarks>
 public sealed record RegisterPosition
 {
