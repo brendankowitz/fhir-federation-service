@@ -845,6 +845,54 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         manifest.CatalogMutations.ShouldAllBe(receipt => receipt.Chain.StartsWith("placement/", StringComparison.Ordinal));
     }
 
+    // A3.3c-2c-1: the freeze's placement coverage derives record keys with the units' protector, under F and K (#159). A
+    // protector that fails there (disposed, or a remote one) is a store failure like any other at freeze: the unit rolls
+    // back with the payload-free 503 at the PlacementCoverage stage, before any append, and nothing of the protector's
+    // failure reaches the caller. The protector here fails only once freeze starts, so the claim and the catalog writes
+    // (which derive with their own protector) run as usual first.
+    [Fact]
+    public async Task AProtectorThatFailsAtFreeze_IsAPayloadFree503AtThePlacementCoverage_AndLeavesNothing()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        var failing = new FailingProtector(LedgerFixture.Keys);
+        var units = new SqlPlacementUnits(db.ConnectionString, db.Name, Activation, failing, Long, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var fixture = new LedgerFixture(interactionKind: "create");
+        QualifiedIdentity target = fixture.Identities[0];
+        LedgerIntent intent = CreateIntentFor(fixture, new Target(CatalogShard, 1, 1));
+        PlacementLockSet locks = CatalogLocks(fixture.Key, target, fixture.Sentinel).Union(ClaimLocks(intent));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        IReadOnlyList<string> before = await RowCountsAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+            await catalog.ClaimAsync(fixture.Key, CatalogShard, 0, unit, Ct);
+            await catalog.ReserveCreateAsync(target, fixture.Sentinel, fixture.Key, 1, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, Ct);
+            EvidenceDraft[] drafts =
+            [
+                .. ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow),
+                .. UnitDrafts.Of(unit).Where(draft => draft.Stream != EvidenceStream.Ledger),
+            ];
+            failing.Fail = true;
+
+            PlacementUnavailableException refusal = await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(drafts, Ct));
+            refusal.InnerException.ShouldBeNull("nothing of the protector's failure reaches the caller");
+            refusal.Message.ShouldNotContain(FailingProtector.Detail);
+            refusal.ToString().ShouldNotContain(FailingProtector.Detail);
+            unit.CreatePairsMatched.ShouldBe(true, "the match runs first and passes");
+            unit.RefusedAt.ShouldBe(SqlUnitStage.PlacementCoverage);
+            unit.AllocatedCatalogFirst.ShouldBeNull("refused before the attempt insert");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowCountsAsync(db)).ShouldBe(before, "every SQL write rolled back");
+        store.Count(Boundary.Record).ShouldBe(0, "refused before any append");
+        store.Count(Boundary.Manifest).ShouldBe(0);
+    }
+
     // A3.3c-2c-1: a standalone create under an existing assignment, at epoch 2. Its claim pins epoch 2, the reservation pins
     // the same and reads epoch 2 under the unit's locks, and the unit writes no Assigned. It passes the pair match and the
     // placement coverage (a key with no Assigned, one common shard and epoch), appends its evidence, allocates n = 2 and is
@@ -1915,6 +1963,29 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         }
 
         return attempt;
+    }
+
+    // A key protector that delegates to another until Fail is set, then fails every call with a detail the caller must
+    // never see.
+    private sealed class FailingProtector(IPlacementKeyProtector inner) : IPlacementKeyProtector
+    {
+        public const string Detail = "protector-detail-7f3e";
+
+        public bool Fail { get; set; }
+
+        public string KeyId => inner.KeyId;
+
+        public PlacementLockKey ProtectLock(PlacementLockClass lockClass, PlacementFrame frame) => Fail ? throw Failure() : inner.ProtectLock(lockClass, frame);
+
+        public string ProtectRecordKey(PlacementFrame chainFrame) => Fail ? throw Failure() : inner.ProtectRecordKey(chainFrame);
+
+        public string ProtectFingerprint(ReadOnlySpan<byte> canonicalRequest) => Fail ? throw Failure() : inner.ProtectFingerprint(canonicalRequest);
+
+        public string ProtectLedgerLookup(PlacementFrame ledgerFrame) => Fail ? throw Failure() : inner.ProtectLedgerLookup(ledgerFrame);
+
+        public string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey) => Fail ? throw Failure() : inner.ProtectIdempotencyKey(idempotencyKey);
+
+        private static InvalidOperationException Failure() => new(Detail);
     }
 
     // The record key of a synthetic attempt's i-th placement genesis chain: one no provider writes.
