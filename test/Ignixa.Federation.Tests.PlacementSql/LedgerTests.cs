@@ -936,6 +936,30 @@ public sealed class LedgerTests(SqlServerContainer sql)
         EarlierClaimFactsWrite.Adopted.ShouldBeGreaterThan(0, "the unit's ClaimFacts append adopted the earlier write");
     }
 
+    // #118 follow-up (Copilot Ja9qM): the ClaimFacts record carries the common ledger facts (fingerprint, caller scope,
+    // grant digest, interaction kind), equal to its Claimed record's, so a writer that requires them on every ledger
+    // record (IEvidenceWriter's adoption rule) can adopt it on 412.
+    [Fact]
+    public async Task TheClaimFactsRecord_CarriesTheCommonLedgerFacts_OfItsClaimedRecord()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        (await ClaimSealedAsync(await UnitsAsync(db), Ledger(db.ConnectionString), fixture.Intent())).ShouldBeTrue();
+        var read = new System.Collections.Concurrent.ConcurrentDictionary<string, EvidenceRecord>(StringComparer.Ordinal);
+        var evidence = new ReplacingEvidence(StoreFor(db.ConnectionString), record => read[record.Transition] = record);
+        var ledger = new SqlMutationLedger(db.ConnectionString, LedgerFixture.Federation, LedgerFixture.Keys, Sealing(db.ConnectionString), evidence);
+
+        (await ledger.ReadAsync(fixture.LedgerKey, Ct)).ShouldNotBeNull();
+
+        EvidenceRecord claimFacts = read[EvidenceTransitions.ClaimFacts];
+        EvidenceRecord claimed = read[EvidenceTransitions.Claimed];
+        foreach (string fact in new[] { "fingerprint", "callerScopeHash", "grantDigest", "interactionKind" })
+        {
+            claimFacts.Facts.TryGetValue(fact, out string? value).ShouldBeTrue(fact);
+            value.ShouldBe(claimed.Facts[fact], fact);
+        }
+    }
+
     public static TheoryData<string> ClaimFactsDisagreements => ["a ClaimFacts receipt naming other bytes", "an unreadable ClaimFacts record", "another ciphertext than Claimed names", "a pair the replay facts do not name"];
 
     // #118: replay requires two agreements, each 503: SHA-256(stored ciphertext) == Claimed.claimFactsHash, and that equals
