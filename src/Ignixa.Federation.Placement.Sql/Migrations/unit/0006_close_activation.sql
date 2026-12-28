@@ -14,7 +14,16 @@
 --     disk, so a close, or a retry's report of one, could be lost after the caller acted on it (#141). Under ALLOWED a
 --     transaction can still opt in at its COMMIT; the caller must commit without DELAYED_DURABILITY = ON, which the C#
 --     entry points (A3.4a-4, A3.4a-6) enforce, since the procedure cannot see how its transaction will commit;
---   * a NULL or all-zero id, or a NULL expected version, is refused (51032);
+--   * a NULL or all-zero id, a NULL expected version or a NULL database name is refused (51032);
+--   * @databaseName, the database the caller means to close, must equal DB_NAME() exactly, by byte length first and
+--     then under Latin1_General_100_BIN2 (51040), and, when the activation row exists, the row's DatabaseName the same
+--     way (51041). Both come before a retry is resolved and before any write. A restored copy keeps the activation id,
+--     the version and the transitions, so without this a close, or a retry of one, sent to a copy would succeed; the
+--     design never closes a restored copy before it is re-keyed under a fresh name (F refuses it on the name). It is
+--     nvarchar(max), so no argument is narrowed at the boundary. The limit: a copy with the same database name on
+--     another server is not detected here. The incarnation cannot decide that, because a close must still work after a
+--     failover; reaching the right server is the caller's configuration, and F compares the incarnation for ordinary
+--     units (A3.4a-6);
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Close', RecoveryId @recoveryId, ActivationId
 --     @activationId and EvidenceDigest NULL. Any other recorded row under that id is refused (51035). It is never
@@ -55,6 +64,7 @@ CREATE PROCEDURE [unit].[CloseActivation]
     @activationId uniqueidentifier,
     @recoveryId uniqueidentifier,
     @expectedGateVersion bigint,
+    @databaseName nvarchar(max),
     @gateVersion bigint OUTPUT
 AS
 BEGIN
@@ -67,11 +77,11 @@ BEGIN
     IF @@TRANCOUNT = 0
         THROW 51031, N''The activation is closed only inside a transaction.'', 1;
 
-    DECLARE @storedActivation uniqueidentifier = NULL, @storedVersion bigint = NULL, @databaseName nvarchar(128) = NULL,
+    DECLARE @storedActivation uniqueidentifier = NULL, @storedVersion bigint = NULL, @storedDatabase nvarchar(128) = NULL,
         @keyId varchar(64) = NULL, @watermark bigint = NULL, @server nvarchar(128) = NULL, @created datetime = NULL,
         @registry binary(32) = NULL, @policy int = NULL, @topology bigint = NULL, @floor int = NULL,
         @predecessor uniqueidentifier = NULL;
-    SELECT @storedActivation = [ActivationId], @storedVersion = [GateVersion], @databaseName = [DatabaseName],
+    SELECT @storedActivation = [ActivationId], @storedVersion = [GateVersion], @storedDatabase = [DatabaseName],
         @keyId = [KeyId], @watermark = [PublishedWatermark], @server = [IncarnationServer], @created = [IncarnationCreated],
         @registry = [RegistryVersion], @policy = [PolicyVersion], @topology = [TopologyGeneration], @floor = [SealKeyFloor],
         @predecessor = [PredecessorActivationId]
@@ -81,11 +91,23 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM [sys].[databases] WHERE [database_id] = DB_ID() AND [delayed_durability] IN (0, 1))
         THROW 51039, N''The database forces delayed durability, or its setting cannot be read.'', 1;
 
-    IF @transitionId IS NULL OR @activationId IS NULL OR @recoveryId IS NULL OR @expectedGateVersion IS NULL
+    IF @transitionId IS NULL OR @activationId IS NULL OR @recoveryId IS NULL OR @expectedGateVersion IS NULL OR @databaseName IS NULL
        OR @transitionId = ''00000000-0000-0000-0000-000000000000''
        OR @activationId = ''00000000-0000-0000-0000-000000000000''
        OR @recoveryId = ''00000000-0000-0000-0000-000000000000''
-        THROW 51032, N''A close needs a transition id, an activation id and a recovery id that are not all zero, and the expected gate version.'', 1;
+        THROW 51032, N''A close needs a transition id, an activation id and a recovery id that are not all zero, the expected gate version and a database name.'', 1;
+
+    IF DATALENGTH(@databaseName) <> DATALENGTH(DB_NAME())
+        THROW 51040, N''The database name is not the name of this database.'', 1;
+
+    IF @databaseName <> DB_NAME() COLLATE Latin1_General_100_BIN2
+        THROW 51040, N''The database name is not the name of this database.'', 1;
+
+    IF @storedActivation IS NOT NULL AND DATALENGTH(@databaseName) <> DATALENGTH(@storedDatabase)
+        THROW 51041, N''The activation row names another database: this database is a copy, closed only after a re-key.'', 1;
+
+    IF @storedActivation IS NOT NULL AND @databaseName <> @storedDatabase COLLATE Latin1_General_100_BIN2
+        THROW 51041, N''The activation row names another database: this database is a copy, closed only after a re-key.'', 1;
 
     IF EXISTS (SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK) WHERE [TransitionId] = @transitionId)
     BEGIN
@@ -132,7 +154,7 @@ BEGIN
           AND DATALENGTH([GateState]) = 6 AND [GateState] = ''Closed'' AND [GateVersion] = @next
           AND [ActiveRecoveryId] IS NOT NULL AND [ActiveRecoveryId] = @recoveryId
           AND [RecoveryPhase] IS NOT NULL AND [RecoveryPhase] = 1 AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL
-          AND DATALENGTH([DatabaseName]) = DATALENGTH(@databaseName) AND [DatabaseName] = @databaseName
+          AND DATALENGTH([DatabaseName]) = DATALENGTH(@storedDatabase) AND [DatabaseName] = @storedDatabase
           AND DATALENGTH([KeyId]) = DATALENGTH(@keyId) AND [KeyId] = @keyId
           AND [PublishedWatermark] = @watermark
           AND (([IncarnationServer] IS NULL AND @server IS NULL)
