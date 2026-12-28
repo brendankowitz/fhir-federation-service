@@ -217,6 +217,27 @@ All three share bootstrap's and close's discipline: they run only inside the cal
 - **Re-pin** sets `RegistryVersion` (any 32-byte digest but all zeros), `PolicyVersion` and `TopologyGeneration` (each at least 1, as `RoutingSnapshot` and `PlacementPolicy` require) for the active recovery. The policy version and the generation never fall; a new re-pin that changes none of the three is refused. Its refusals are 51060 (outside a transaction), 51061 (forced delayed durability), 51062 (a missing or invalid argument: any `NULL`, a registry other than 32 bytes or all zeros, a pin below 1, an all-zero id, a negative version), 51063 (the database name is not `DB_NAME()`), 51064 (the activation row names another database: a copy is re-keyed first), 51065 (a transition id recorded for another transition, a changed pin included), 51066 (no activation row), 51067 (another activation), 51068 (the `GateVersion` is not the expected one), 51069 (not the active recovery at phase 1), 51070 (a lowered policy version or generation), 51071 (the pins are already these values) and 51072 (no read-back).
 - **Seal key floor** raises `SealKeyFloor` (at least 1) for the active recovery, strictly: an equal or lower floor is refused for a new transition. The S4.4 operator order is documented, not enforced: custody issues the new key version, the migrator provisions its counter at 0, recovery raises the floor, and only then does custody make the version current. Its refusals are 51080 (outside a transaction), 51081 (forced delayed durability), 51082 (a missing or invalid argument: any `NULL`, a floor below 1, an all-zero id, a negative version), 51083 (the database name is not `DB_NAME()`), 51084 (the activation row names another database), 51085 (a transition id recorded for another transition, another floor included), 51086 (no activation row), 51087 (another activation), 51088 (the `GateVersion` is not the expected one), 51089 (not the active recovery at phase 1), 51090 (not a raise) and 51091 (no read-back).
 
+**How a retry treats each argument (A3.4a-3).** As for bootstrap and close, each argument is bound by the recorded transition, checked before the retry is resolved, or deliberately not compared; the `…WithOneArgumentChanged…` theories in `RekeyRepinFloorTests` change one argument at a time against a successful call followed by another transition and assert this table. After a successful re-key the row is in state (b), this re-key's result, and the pair check (51048) runs before the retry.
+
+| Procedure | Argument | A retry |
+|---|---|---|
+| Re-key | `@transitionId` | selects the recorded transition; another one is a new call, refused in state (b) (51048) |
+| Re-key | `@recoveryId` | bound: the transition's `RecoveryId` (51049) |
+| Re-key | `@predecessorActivationId` | checked: the row's `PredecessorActivationId` in state (b) (51048) |
+| Re-key | `@activationId` | checked: the row's `ActivationId` in state (b) (51048); also bound by the transition's `ActivationId` (51049) |
+| Re-key | `@expectedGateVersion` | deliberately not compared: the recorded `GateVersion` already fixes the outcome (S4.3) |
+| Re-key | `@expectedOldDatabaseName` | checked for freshness against `@databaseName` (51046), otherwise deliberately not compared: in state (b) the row names this database, and only `@authorizationDigest` binds the old name, which the authorization document names |
+| Re-key | `@databaseName` | checked: `DB_NAME()` (51045) and, in state (b), the row's `DatabaseName` (51048) |
+| Re-key | `@authorizationDigest` | bound: the transition's `EvidenceDigest` (51049) |
+| Re-pin, floor | `@transitionId` | selects the recorded transition; another one is a new call (refused by the compare-and-set once the version has moved: 51068, 51088) |
+| Re-pin, floor | `@activationId`, `@recoveryId` | bound: the transition's `ActivationId` and `RecoveryId` (51065, 51085) |
+| Re-pin, floor | `@expectedGateVersion` | deliberately not compared: the recorded `GateVersion` already fixes the outcome (S4.3) |
+| Re-pin, floor | `@databaseName` | checked: `DB_NAME()` (51063, 51083) and the row's `DatabaseName` (51064, 51084), first |
+| Re-pin | `@registryVersion`, `@policyVersion`, `@topologyGeneration` | bound through the transition's `EvidenceDigest`, computed over them (51065) |
+| Floor | `@sealKeyFloor` | bound through the transition's `EvidenceDigest`, computed over it (51085) |
+
+Each procedure fixes its own `Kind`, bound the same way.
+
 **A3.4a-3 evidence digests (Addendum 17).** `GateTransition.EvidenceDigest` binds the transition's authorization or canonical request, and a retry must match it, so a changed value under an existing `TransitionId` is refused rather than resolved. Re-key records the caller's `@authorizationDigest`, the SHA-256 of the external authorization document, which binds the old database, the predecessor activation, the fresh database, the new activation, the recovery id, the transition id and the stable federation identity; recording it proves no authorization, and A3.4c authenticates the document and checks those bindings. Re-pin and the floor raise compute theirs as SHA-256 (`HASHBYTES('SHA2_256', …)`) over a versioned domain tag and their fixed-width value arguments, integers big-endian by explicit `CONVERT(binary(n), …)`:
 
 | Procedure | Bytes hashed, in order |

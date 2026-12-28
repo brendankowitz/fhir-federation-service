@@ -59,6 +59,22 @@
 --     every column kept, text compared byte for byte, a NULL matching only a NULL (51055 when anything differs).
 -- Limits: the incarnation decides nothing here, and a same-name database on another server is not this procedure's to
 -- detect: reaching the right server is the caller's configuration.
+-- How a retry (a call whose @transitionId is already recorded) treats each argument; after a successful re-key the row
+-- is in state (b), and the pair check (51048) runs first:
+--   @transitionId             selects the recorded transition; another one is a new call, refused in state (b)
+--                             (51048), whose result is reachable only through its own transition;
+--   @recoveryId               bound by the recorded transition (RecoveryId), else 51049;
+--   @predecessorActivationId  checked against the row's PredecessorActivationId in state (b) (51048);
+--   @activationId             checked against the row's ActivationId in state (b) (51048), and bound by the recorded
+--                             transition (ActivationId, 51049);
+--   @expectedGateVersion      deliberately not compared: the recorded GateVersion already fixes the outcome, and a retry
+--                             after later transitions moved the version must still resolve (S4.3);
+--   @expectedOldDatabaseName  checked for freshness against @databaseName (51046), otherwise deliberately not compared:
+--                             in state (b) the row names this database, and only @authorizationDigest binds the old name
+--                             (the document names it);
+--   @databaseName             checked against DB_NAME() (51045) and, in state (b), the row's DatabaseName (51048);
+--   @authorizationDigest      bound by the recorded transition (EvidenceDigest), else 51049.
+-- Kind ('Rekey') is fixed by the procedure and bound the same way.
 -- The outcome is the OUTPUT parameter @gateVersion, the new GateVersion on success or the recorded one on a matching
 -- retry, NULL until every check has passed; never a result set (a trigger can return one). A caller uses
 -- ExecuteNonQuery and ignores any result set. Supported boundary, as for unit/0005: the verified schema has no DML

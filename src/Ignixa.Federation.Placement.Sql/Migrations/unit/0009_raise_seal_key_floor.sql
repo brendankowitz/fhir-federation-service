@@ -42,6 +42,16 @@
 --                layout);
 --   bytes 41-44  @sealKeyFloor as CONVERT(binary(4), ...): the int's 4 bytes, big-endian two's complement.
 -- Every field has a fixed width, so the concatenation is unambiguous. A later layout takes a new tag.
+-- How a retry (a call whose @transitionId is already recorded) treats each argument:
+--   @transitionId         selects the recorded transition; another one is a new call (refused by the compare-and-set
+--                         when the version has moved, 51088);
+--   @activationId         bound by the recorded transition (ActivationId), else 51085;
+--   @recoveryId           bound by the recorded transition (RecoveryId), else 51085;
+--   @expectedGateVersion  deliberately not compared: the recorded GateVersion already fixes the outcome, and a retry
+--                         after later transitions moved the version must still resolve (S4.3);
+--   @databaseName         checked against DB_NAME() (51083) and the row's DatabaseName (51084), before the retry;
+--   @sealKeyFloor         bound by the recorded transition through EvidenceDigest, the digest above, else 51085.
+-- Kind ('RaiseSealKeyFloor') is fixed by the procedure and bound the same way.
 -- The outcome is the OUTPUT parameter @gateVersion, the new GateVersion on success or the recorded one on a matching
 -- retry, NULL until every check has passed; never a result set (a trigger can return one). A caller uses
 -- ExecuteNonQuery and ignores any result set. Supported boundary, as for unit/0005: the verified schema has no DML
