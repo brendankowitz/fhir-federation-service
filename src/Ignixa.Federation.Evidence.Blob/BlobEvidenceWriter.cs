@@ -48,9 +48,10 @@ namespace Ignixa.Federation.Evidence.Blob;
 /// Every other failure, the store's own errors and timeouts included, leaves as the payload-free
 /// <see cref="PlacementUnavailableException"/>, which is what callers catch; the SDK's exceptions, which carry the blob
 /// URI, never cross this boundary. Only the caller's own cancellation propagates as
-/// <see cref="OperationCanceledException"/>, and it proves nothing about what was written. A null argument is the
-/// caller's error, outside that boundary: it throws <see cref="ArgumentNullException"/> before any task is returned and
-/// is never translated.
+/// <see cref="OperationCanceledException"/>, and once a call has started it proves nothing about what was written. A
+/// token already cancelled when the call starts sends nothing: the SDK's pipeline would still hand the request to its
+/// transport, so the writer checks the token itself first. A null argument is the caller's error, outside that boundary:
+/// it throws <see cref="ArgumentNullException"/> before any task is returned and is never translated.
 /// </para>
 /// <para>
 /// Every method returns its task before doing any work, as <see cref="IEvidenceWriter"/> requires of callers that bound
@@ -212,10 +213,12 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
     // the caller's own cancellation first, whatever failed; then an existing 503 passes through and anything else, the
     // SDK's RequestFailedException (which carries the blob URI), its exhausted-retry AggregateException, its own timeout
     // or cancellation, or a stream read failure, becomes one. It yields before any work, so the caller gets its task back
-    // at once: IEvidenceWriter's callers bound only the returned task, and hold locks while they wait on it.
+    // at once: IEvidenceWriter's callers bound only the returned task, and hold locks while they wait on it. A token
+    // already cancelled stops it before the SDK, whose pipeline sends a request whatever the token's state.
     private static async Task<T> FailClosedAsync<T>(Func<Task<T>> call, CancellationToken cancellationToken)
     {
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             return await call().ConfigureAwait(false);

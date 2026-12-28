@@ -11,7 +11,8 @@ namespace Ignixa.Federation.Tests.EvidenceBlob;
 /// <summary>
 /// What the store's replies alone decide, scripted on <see cref="StubBlobService"/> with no store behind it: a create
 /// refused for immutability is resolved by reading the name back, the writer returns its task before the transport
-/// answers, and an oversized blob is refused without its body being read.
+/// answers, an oversized blob is refused without its body being read, a truncated body fails closed, and the caller's own
+/// cancellation, before or during a call, leaves as cancellation.
 /// </summary>
 /// <remarks>These need no Azurite, but run in its assembly, whose fixture starts it for the whole run.</remarks>
 public sealed class BlobEvidenceWriterTransportTests
@@ -105,6 +106,77 @@ public sealed class BlobEvidenceWriterTransportTests
 
         body.Reads.ShouldBe(0);
         store.Requests.ShouldBe([$"GET {receipt.BlobName}"]);
+    }
+
+    // A body that ends before its stated length is a failed read, never a shorter document, and the 503 it becomes carries
+    // nothing that was read.
+    [Fact]
+    public async Task ATruncatedBody_IsRefused_WithoutItsContent()
+    {
+        EvidenceRecord record = Record(DateTimeOffset.UnixEpoch);
+        EvidenceReceipt receipt = ReceiptFor(record);
+        byte[] encoded = record.Encode();
+        using var store = new StubBlobService(
+            (_, _) => StubBlobService.Blob(new MemoryStream(encoded[..(encoded.Length / 2)], writable: false), encoded.Length));
+
+        PlacementUnavailableException failure = await Should.ThrowAsync<PlacementUnavailableException>(
+            () => new BlobEvidenceWriter(store.Container).ReadRecordAsync(receipt, Ct));
+
+        failure.Message.ShouldBe(new PlacementUnavailableException().Message);
+        failure.Data.Count.ShouldBe(0);
+        failure.InnerException.ShouldBeNull();
+        store.Requests.ShouldBe([$"GET {receipt.BlobName}"]);
+    }
+
+    // The caller's own cancellation leaves as cancellation, never as the 503 every other failure becomes. An append
+    // cancelled before it starts sends nothing, so it creates nothing.
+    [Fact]
+    public async Task AnAppend_WithACancelledToken_IsCancelled_AndSendsNothing()
+    {
+        using var caller = new CancellationTokenSource();
+        await caller.CancelAsync();
+        using var store = new StubBlobService((_, _) => StubBlobService.Created());
+
+        OperationCanceledException failure = await Should.ThrowAsync<OperationCanceledException>(
+            () => new BlobEvidenceWriter(store.Container).AppendAsync(Record(DateTimeOffset.UnixEpoch), caller.Token));
+
+        failure.CancellationToken.ShouldBe(caller.Token);
+        store.Requests.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task ARead_WithACancelledToken_IsCancelled()
+    {
+        EvidenceRecord record = Record(DateTimeOffset.UnixEpoch);
+        using var caller = new CancellationTokenSource();
+        await caller.CancelAsync();
+        using var store = new StubBlobService((_, _) => StubBlobService.Blob(record.Encode()));
+
+        OperationCanceledException failure = await Should.ThrowAsync<OperationCanceledException>(
+            () => new BlobEvidenceWriter(store.Container).ReadRecordAsync(ReceiptFor(record), caller.Token));
+
+        failure.CancellationToken.ShouldBe(caller.Token);
+    }
+
+    // Cancelled while the transport holds the request: the transport gives up on the token the caller's cancels, and the
+    // append leaves as the caller's cancellation, not as the transport's failure.
+    [Fact]
+    public async Task AnAppend_CancelledInFlight_IsCancelled()
+    {
+        EvidenceRecord record = Record(DateTimeOffset.UnixEpoch);
+        using var caller = new CancellationTokenSource();
+        using var store = new StubBlobService((_, _, token) =>
+        {
+            caller.Cancel();
+            token.ThrowIfCancellationRequested();
+            return StubBlobService.Created();
+        });
+
+        OperationCanceledException failure = await Should.ThrowAsync<OperationCanceledException>(
+            () => new BlobEvidenceWriter(store.Container).AppendAsync(record, caller.Token));
+
+        failure.CancellationToken.ShouldBe(caller.Token);
+        store.Requests.ShouldBe([$"PUT {ReceiptFor(record).BlobName}"]);
     }
 
     // Every append is refused with errorCode, and every read of the name answers with stored.

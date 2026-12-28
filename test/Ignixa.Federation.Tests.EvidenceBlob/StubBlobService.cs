@@ -22,6 +22,16 @@ internal sealed class StubBlobService : IDisposable
     /// <summary>Initializes a service that answers each request with <paramref name="respond"/>.</summary>
     /// <param name="respond">Answers a request from its method and blob name; it may block, as a transport can.</param>
     public StubBlobService(Func<HttpMethod, string, HttpResponseMessage> respond)
+        : this((method, blobName, _) => respond(method, blobName))
+    {
+    }
+
+    /// <summary>Initializes a service that answers each request with <paramref name="respond"/>, which sees its token.</summary>
+    /// <param name="respond">
+    /// Answers a request from its method, blob name and the token the pipeline sent it with, which the caller's token
+    /// cancels; it may block or throw, as a transport can.
+    /// </param>
+    public StubBlobService(Func<HttpMethod, string, CancellationToken, HttpResponseMessage> respond)
     {
         _handler = new ScriptedHandler(respond);
         _client = new HttpClient(_handler, disposeHandler: false);
@@ -73,7 +83,7 @@ internal sealed class StubBlobService : IDisposable
         _handler.Dispose();
     }
 
-    private sealed class ScriptedHandler(Func<HttpMethod, string, HttpResponseMessage> respond) : HttpMessageHandler
+    private sealed class ScriptedHandler(Func<HttpMethod, string, CancellationToken, HttpResponseMessage> respond) : HttpMessageHandler
     {
         private readonly List<string> _requests = [];
 
@@ -97,7 +107,7 @@ internal sealed class StubBlobService : IDisposable
                 _requests.Add($"{request.Method} {blobName}");
             }
 
-            return Task.FromResult(respond(request.Method, blobName));
+            return Task.FromResult(respond(request.Method, blobName, cancellationToken));
         }
     }
 }

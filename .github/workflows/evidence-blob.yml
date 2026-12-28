@@ -58,10 +58,10 @@ jobs:
         run: dotnet build test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj -c Release -warnaserror
 
       # Raise this count when tests are added; it catches tests that silently stop being discovered. It is the contract
-      # suite's 54 (each theory row counts) plus the writer's own 22: 12 against Azurite, 8 on a stub transport and 2 on the
+      # suite's 54 (each theory row counts) plus the writer's own 26: 12 against Azurite, 12 on a stub transport and 2 on the
       # built assembly.
       - name: Container tests
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 76
+          --minimum-expected-tests 80
