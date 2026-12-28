@@ -107,7 +107,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         (await BootstrapAsync(db, Guid.NewGuid(), keyId: keyId)).ShouldBe(1);
 
         (await db.ScalarAsync<string>("SELECT [KeyId] FROM [unit].[Activation];")).ShouldBe(keyId);
-        (await db.ScalarAsync<long>("SELECT DATALENGTH([KeyId]) FROM [unit].[Activation];")).ShouldBe(64);
+        (await db.ScalarAsync<int>("SELECT DATALENGTH([KeyId]) FROM [unit].[Activation];")).ShouldBe(64);
     }
 
     // A caller session with ANSI_WARNINGS OFF does not let an overlong argument through truncated: the procedure turns the
@@ -159,6 +159,28 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, transition, databaseName: db.Name + " "));
         await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, transition, databaseName: db.Name.ToUpperInvariant()));
         (await BootstrapAsync(db, transition)).ShouldBe(1);
+    }
+
+    // Under a supplementary-character (_SC) collation SQL Server narrows a too-long nvarchar argument before a surrogate
+    // pair, which could drop a trailing emoji and leave a valid value; the procedure takes both strings as nvarchar(max)
+    // and checks their byte length first. The migrator checks only that every column declares a _BIN2 collation, so it
+    // accepts an _SC database default, as does verification.
+    [Theory]
+    [InlineData("SQL_Latin1_General_CP1_CI_AS")]
+    [InlineData("Latin1_General_100_CI_AS_SC")]
+    public async Task Bootstrap_WithAnEmojiAfterValidText_IsRefused_NotNarrowed(string collation)
+    {
+        await using TestDatabase db = await sql.CreateDatabaseAsync(collation: collation, nameLength: 128);
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        const string Emoji = "\U0001F600";
+
+        await RefusedAsync(InvalidKeyId, () => BootstrapAsync(db, Guid.NewGuid(), keyId: new string('k', 64) + Emoji));
+        await RefusedAsync(WrongDatabase, () => BootstrapAsync(db, Guid.NewGuid(), databaseName: db.Name + Emoji));
+        await NothingWrittenAsync(db);
+
+        (await BootstrapAsync(db, Guid.NewGuid())).ShouldBe(1);
+        (await db.ScalarAsync<int>("SELECT DATALENGTH([DatabaseName]) FROM [unit].[Activation];")).ShouldBe(256);
+        await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
     }
 
     [Fact]
@@ -362,8 +384,8 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(2)]
+    [InlineData(0L)]
+    [InlineData(2L)]
     public async Task Close_WithAnotherExpectedGateVersion_IsRefused_AndChangesNothing(long expected)
     {
         await using TestDatabase db = await MigratedAsync();
