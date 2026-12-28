@@ -283,7 +283,8 @@ internal sealed class SqlMutationLedger : IMutationLedger
     }
 
     // The claim facts as a sealable change: genesis of the claim-facts chain over the claim's ledger frame, carrying the
-    // payload sealed once before any SQL. Its only fact is the unit binding, which the unit derives.
+    // payload sealed once before any SQL, and the common ledger facts every ledger record carries (the same values as its
+    // Claimed record), which the writer's adoption rule requires on a 412. The unit derives the unit binding.
     private UnitChange ClaimFactsChange(LedgerIntent intent, ProtectedPayload payload) =>
         new(
             EvidenceStream.Ledger,
@@ -291,9 +292,18 @@ internal sealed class SqlMutationLedger : IMutationLedger
             1,
             EvidenceTransitions.ClaimFacts,
             intent.Binding.Target,
-            new Dictionary<string, string>(StringComparer.Ordinal),
+            CommonLedgerFacts(intent),
             _keys.ProtectLock(PlacementLockClass.EvidenceHead, ClaimFactsChain(intent.Facts)),
             payload);
+
+    // The facts every ledger record carries: the keyed fingerprint, caller scope and grant digest, and the interaction kind.
+    private static Dictionary<string, string> CommonLedgerFacts(LedgerIntent intent) => new(StringComparer.Ordinal)
+    {
+        [ClaimedFactNames.Fingerprint] = intent.Binding.Fingerprint,
+        [ClaimedFactNames.CallerScopeHash] = intent.Facts.CallerScopeHash,
+        [ClaimedFactNames.GrantDigest] = intent.Facts.GrantDigest,
+        [ClaimedFactNames.InteractionKind] = intent.Facts.InteractionKind,
+    };
 
     // The claim as a sealable change: genesis of the ledger chain for the claim's ledger frame, from this store's
     // federation and protector, with the semantic facts adoption compares (IEvidenceWriter), and the hash of the claim
@@ -308,13 +318,9 @@ internal sealed class SqlMutationLedger : IMutationLedger
             1,
             EvidenceTransitions.Claimed,
             intent.Binding.Target,
-            new Dictionary<string, string>(StringComparer.Ordinal)
+            new Dictionary<string, string>(CommonLedgerFacts(intent), StringComparer.Ordinal)
             {
                 [ClaimedFactNames.AdmissionId] = intent.Binding.AdmissionId.ToString("D"),
-                [ClaimedFactNames.Fingerprint] = intent.Binding.Fingerprint,
-                [ClaimedFactNames.CallerScopeHash] = facts.CallerScopeHash,
-                [ClaimedFactNames.GrantDigest] = facts.GrantDigest,
-                [ClaimedFactNames.InteractionKind] = facts.InteractionKind,
                 [ClaimedFactNames.ClaimFactsHash] = claimFactsHash,
             },
             _keys.ProtectLock(PlacementLockClass.EvidenceHead, LedgerChain(facts)));
