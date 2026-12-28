@@ -219,7 +219,7 @@ public abstract class EvidenceWriterContract
 
     // A seal holds no time, so a retry after a lost response writes the same bytes and adopts the original receipt.
     [Fact]
-    public async Task ASealWhoseBytesAlreadyExist_IsAdopted_NotDuplicated()
+    public async Task ASealWhoseBytesAlreadyExist_IsAdopted()
     {
         IEvidenceWriter writer = CreateWriter();
         (CommitSeal seal, _) = await SealedManifestAsync(writer);
@@ -233,6 +233,25 @@ public abstract class EvidenceWriterContract
         original.ContentHash.ShouldBe(HashOf(bytes));
         (await writer.VerifySealAsync(Attempt, Ct)).ShouldBe(original);
         (await writer.VerifySealAsync(Guid.NewGuid(), Ct)).ShouldBeNull();
+    }
+
+    // Every seal of one manifest encodes to the same bytes, so a different valid seal at the path is one for another
+    // manifest of the same attempt. It is a well-formed seal, yet not this one: the append refuses it rather than adopting
+    // it, and leaves it in place.
+    [Fact]
+    public async Task ADifferentValidSealAtTheSealPath_IsRefused()
+    {
+        IEvidenceWriter writer = CreateWriter();
+        (CommitSeal seal, _) = await SealedManifestAsync(writer);
+        EvidenceManifest manifest = await ManifestAsync(writer, Ct);
+        string binding = (manifest.UnitBinding[0] == '0' ? "1" : "0") + manifest.UnitBinding[1..];
+        var other = new EvidenceManifest(Attempt, Activation, binding, manifest.Members, manifest.AffectedKeys.Keys, manifest.Dependencies);
+        var otherSeal = new CommitSeal(other, new ManifestReceipt(Attempt, HashOf(other.Encode())), VersionRange.Empty(Activation));
+        byte[] otherBytes = otherSeal.Encode();
+        otherBytes.ShouldNotBe(seal.Encode());
+        await OverwriteAsync(new SealReceipt(otherSeal, HashOf(otherBytes)).BlobName, otherBytes);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => writer.AppendSealAsync(seal, Ct));
     }
 
     // Bytes that are not a valid seal are unavailable evidence: verification throws rather than reporting absence, and an

@@ -1,7 +1,6 @@
 using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
-using Ignixa.Federation.Core.Shards;
 using Shouldly;
 using static Ignixa.Federation.Core.UnitTests.Evidence.EvidenceWriterFixtures;
 
@@ -92,7 +91,8 @@ public sealed class DurableEvidenceStoreTests
     }
 
     // A seal verifies against the manifest it names; once that manifest is gone or holds other bytes, the seal is
-    // invalid evidence, which fails closed and is never absence.
+    // invalid evidence, which fails closed and is never absence. This fake-only copy deliberately covers the
+    // LoseManifest/AlterManifestHash hooks that CommitSequenceTests rely on; the contract has its own OverwriteAsync copy.
     [Theory]
     [InlineData("lost")]
     [InlineData("altered")]

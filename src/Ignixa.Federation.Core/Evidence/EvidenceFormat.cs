@@ -41,9 +41,9 @@ namespace Ignixa.Federation.Core.Evidence;
 /// <para>
 /// Version 1 is NOT FROZEN. The owner's pending decision on erasure of protected claim facts (crypto-shredding of key
 /// segments only; evidence blobs are WORM, so deleting them is not an erasure mechanism) may change this envelope's
-/// shape before version 1 is frozen. Until then no
-/// production evidence is written (dispatch is disabled and no shard is write-activated), so a change to version 1's
-/// shape breaks no stored document. After the freeze, any shape change ships as version 2.
+/// shape before version 1 is frozen. Until then no production evidence is written (dispatch is disabled and no shard is
+/// write-activated), so a change to version 1's shape breaks no stored document. After the freeze, any shape change
+/// ships as version 2.
 /// </para>
 /// </remarks>
 public static class EvidenceFormat
