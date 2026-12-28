@@ -2,6 +2,7 @@ using System.Data;
 using System.Globalization;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Placement.Sql.Units;
@@ -315,7 +316,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         }
 
         return await EnlistedAsync(
-                owned, session => ReserveInAsync(session, owned, target, sentinel.For(target), placementKey, reservationOwner, cancellationToken), cancellationToken)
+                owned, session => ReserveInAsync(session, owned, target, sentinel, placementKey, reservationOwner, cancellationToken), cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -430,10 +431,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
     private async Task<Assignment> ClaimInAsync(
         Session session, SqlPlacementUnitOfWork unit, PlacementKey key, ShardAlias proposedShard, long expectedVersion, CancellationToken cancellationToken)
     {
-        PlacementFrame frame = PlacementFrame.Placement(key);
-        PlacementFrame chain = PlacementFrame.Chain(EvidenceChainKind.Assignment, frame);
-        PlacementLockKey placementLock = _keys.ProtectLock(PlacementLockClass.Placement, frame);
-        PlacementLockKey headLock = _keys.ProtectLock(PlacementLockClass.EvidenceHead, chain);
+        (PlacementLockKey placementLock, PlacementLockKey headLock) = CreateEvidence.AssignmentLocks(_keys, key);
         unit.RequireLocks([placementLock, headLock]);
 
         CatalogRead read = await ReadRowsAsync(session, counter: false, placementLock.Keyed, ownerProbe: null, [], head: null, cancellationToken).ConfigureAwait(false);
@@ -451,8 +449,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
         // Decided to write: record first, so no row this claim writes can reach a commit unrecorded.
         unit.RecordEffectiveChange();
-        unit.RecordChange(new UnitChange(
-            EvidenceStream.Placement, _keys.ProtectRecordKey(chain), 1, EvidenceTransitions.Assigned, new Target(proposedShard, 1, 1), NoFacts, headLock));
+        unit.RecordChange(Genesis(CreateEvidence.Assigned(_keys, key, proposedShard), headLock));
         await WriteAsync(
                 session,
                 InsertAssignment,
@@ -467,18 +464,16 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         Session session,
         SqlPlacementUnitOfWork unit,
         QualifiedIdentity target,
-        QualifiedIdentity sentinel,
+        SentinelId sentinelId,
         PlacementKey key,
         ReservationOwner owner,
         CancellationToken cancellationToken)
     {
-        PlacementLockKey targetLock = _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(target));
-        PlacementLockKey sentinelLock = _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(sentinel));
-        PlacementFrame targetChain = PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(target));
-        PlacementFrame sentinelChain = PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(sentinel));
-        PlacementLockKey targetHead = _keys.ProtectLock(PlacementLockClass.EvidenceHead, targetChain);
-        PlacementLockKey sentinelHead = _keys.ProtectLock(PlacementLockClass.EvidenceHead, sentinelChain);
-        unit.RequireLocks([targetLock, sentinelLock, targetHead, sentinelHead]);
+        QualifiedIdentity sentinel = sentinelId.For(target);
+        ReserveLocks locks = CreateEvidence.ReserveLocks(_keys, target, sentinel);
+        PlacementLockKey targetLock = locks.Target;
+        PlacementLockKey sentinelLock = locks.Sentinel;
+        unit.RequireLocks([targetLock, sentinelLock, locks.TargetHead, locks.SentinelHead]);
 
         string keyed = PlacementKeyed(key);
         CatalogRead read = await ReadRowsAsync(session, counter: false, keyed, ownerProbe: null, [targetLock.Keyed, sentinelLock.Keyed], head: null, cancellationToken)
@@ -505,17 +500,15 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
             _registry);
 
         // Built before anything is written, so a key that does not fit the target refuses with nothing written.
-        var reserved = new ReservedCreate(
-            new IdentityRecord(target, key, epoch, IdentityState.Reserved, owner),
-            new IdentityRecord(sentinel, key, epoch, IdentityState.Reserved, owner));
+        ReservedCreate reserved = CreateEvidence.Pair(target, sentinelId, key, epoch, owner);
 
         // Decided to write: record first, so no row this reservation writes can reach a commit unrecorded. The pair is
         // recorded with the change, so the unit's freeze-time match (Addendum 9 R3) sees every pair the unit reserved.
         unit.RecordEffectiveChange();
         unit.RecordReservedCreate(reserved);
-        var reservedTarget = new Target(target.ShardAlias, 1, epoch);
-        unit.RecordChange(new UnitChange(EvidenceStream.Placement, _keys.ProtectRecordKey(targetChain), 1, EvidenceTransitions.Reserved, reservedTarget, NoFacts, targetHead));
-        unit.RecordChange(new UnitChange(EvidenceStream.Placement, _keys.ProtectRecordKey(sentinelChain), 1, EvidenceTransitions.Reserved, reservedTarget, NoFacts, sentinelHead));
+        (GenesisChange targetGenesis, GenesisChange sentinelGenesis) = CreateEvidence.Reserved(_keys, reserved);
+        unit.RecordChange(Genesis(targetGenesis, locks.TargetHead));
+        unit.RecordChange(Genesis(sentinelGenesis, locks.SentinelHead));
         await WriteAsync(
                 session,
                 InsertPair,
@@ -858,10 +851,14 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         return command;
     }
 
-    private string PlacementKeyed(PlacementKey key) => _keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(key)).Keyed;
+    // A placement chain's genesis change as the unit records it: sequence 1, no facts, under the chain's head lock.
+    private static UnitChange Genesis(GenesisChange change, PlacementLockKey headLock) =>
+        new(EvidenceStream.Placement, change.RecordKey, 1, change.Transition, change.Target, NoFacts, headLock);
+
+    private string PlacementKeyed(PlacementKey key) => CreateEvidence.PlacementKeyId(_keys, key);
 
     // An identity row's [IdentityKeyId] is its exact identity's lock keyed id, so a name is a PK_Identity seek.
-    private string IdentityKeyed(QualifiedIdentity identity) => _keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(identity)).Keyed;
+    private string IdentityKeyed(QualifiedIdentity identity) => CreateEvidence.IdentityKeyId(_keys, identity);
 
     private static StoredAssignment AssignmentAt(SqlDataReader reader, int at) => new(
         reader.GetFieldValue<byte[]>(at),

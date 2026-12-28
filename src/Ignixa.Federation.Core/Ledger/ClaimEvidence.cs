@@ -175,6 +175,14 @@ public static class ClaimEvidence
             }
 
             (ClaimFacts claim, LedgerReplayFacts image) = ClaimFacts.Open(opener, payload, envelope.RecordKey, envelope.ActivationId, admissionId);
+
+            // A create claim's evidence is rebuilt only with the reserved pair its catalog records hold; that rebuild is
+            // #164 PR2, so until then a create claim does not rebuild from its ledger records alone.
+            if (claim.Placements.Count != 0)
+            {
+                throw new PlacementUnavailableException();
+            }
+
             PlacementFrame frame = LedgerFrame(federation, image);
             if (!string.Equals(LedgerRecordKey(keys, frame), claimed.RecordKey, StringComparison.Ordinal)
                 || !string.Equals(ClaimFactsRecordKey(keys, frame), envelope.RecordKey, StringComparison.Ordinal)

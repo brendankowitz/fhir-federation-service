@@ -91,9 +91,9 @@ public sealed class ClaimFactsTests
         Should.Throw<ArgumentException>(() => Facts(map: [second, first]));
         Should.Throw<ArgumentException>(() => Facts(map: [first, first]));
         Should.Throw<ArgumentException>(() => new ClaimFacts(
-            Guid.NewGuid(), "update", [first], [new ClaimTarget(0, Target), new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]));
+            Guid.NewGuid(), "update", [first], [new ClaimTarget(0, Target), new ClaimTarget(0, Target)], [ClaimExpectation.None(0)], []));
         Should.Throw<ArgumentException>(() => new ClaimFacts(
-            Guid.NewGuid(), "update", [first], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0), ClaimExpectation.None(0)]));
+            Guid.NewGuid(), "update", [first], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0), ClaimExpectation.None(0)], []));
     }
 
     [Fact]
@@ -112,8 +112,8 @@ public sealed class ClaimFactsTests
     {
         IdentityMapEntry[] map = [.. Enumerable.Range(0, ClaimFacts.MaxEntries + 1).Select(position => Map(0, position, "p" + position))];
 
-        Should.Throw<ArgumentException>(() => new ClaimFacts(Guid.NewGuid(), "update", map, [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]));
-        _ = new ClaimFacts(Guid.NewGuid(), "update", map[..ClaimFacts.MaxEntries], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
+        Should.Throw<ArgumentException>(() => new ClaimFacts(Guid.NewGuid(), "update", map, [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)], []));
+        _ = new ClaimFacts(Guid.NewGuid(), "update", map[..ClaimFacts.MaxEntries], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)], []);
     }
 
     // #151: a decoded list count above MaxEntries is refused when it is read, before any of its items is
@@ -297,7 +297,7 @@ public sealed class ClaimFactsTests
     {
         const string Raw = "Patient?identifier=http://example.org/mrn|12345";
         var facts = new ClaimFacts(
-            Guid.NewGuid(), "update", [Map(0, 0, "p0"), Map(0, 1, "resolved-patient")], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
+            Guid.NewGuid(), "update", [Map(0, 0, "p0"), Map(0, 1, "resolved-patient")], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)], []);
 
         string plaintext = Encoding.UTF8.GetString(facts.Encode(Image(facts)));
 
@@ -323,6 +323,138 @@ public sealed class ClaimFactsTests
         Should.Throw<ArgumentException>(() => ClaimExpectation.IfMatch(0, "not a version id"));
     }
 
+    // #164 and Amendment 1: a create's CreatePair placement is the counted list after the expectations, tag 1 and then the
+    // entry, the sentinel's canonical ASCII and the placement key's canonical bytes, and it round trips exactly.
+    [Fact]
+    public void ACreate_EncodesItsCreatePairPlacement_AsTheHandBuiltLayout_AndRoundTrips()
+    {
+        ClaimFacts facts = CreateFacts();
+        LedgerReplayFacts image = Image(facts);
+
+        facts.Encode(image).ShouldBe(HandBuiltCreate(image));
+        (ClaimFacts decoded, _) = ClaimFacts.Decode(HandBuiltCreate(image));
+        decoded.Placements.ShouldBe([new CreateFact(0, Sentinel, P0Key)]);
+        decoded.Expectations.ShouldBe([ClaimExpectation.Absent(0)]);
+    }
+
+    // Only CreatePair (1) is a placement tag today. 2 (Register) and 3 (ReserveExplicit) are reserved for #169 and refused
+    // until their codecs exist; they, and every other tag, are malformed like any other damaged field.
+    [Theory]
+    [InlineData((byte)0)]
+    [InlineData((byte)2)]
+    [InlineData((byte)3)]
+    [InlineData((byte)255)]
+    public void Decode_RefusesAPlacementTagOtherThanCreatePair(byte tag)
+    {
+        LedgerReplayFacts image = Image(CreateFacts());
+
+        Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(HandBuiltCreate(image, tag: tag)));
+    }
+
+    // The placements count is the interaction kind's: one for a create, none otherwise, refused when it is read.
+    [Theory]
+    [InlineData("create", 0u)]
+    [InlineData("create", 2u)]
+    [InlineData("update", 1u)]
+    [InlineData("delete", 1u)]
+    public void Decode_RefusesAPlacementsCountTheKindDoesNotHave(string kind, uint count)
+    {
+        LedgerReplayFacts image = Image(CreateFacts(), kind: kind);
+
+        Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(HandBuiltCreate(image, kind, count)));
+    }
+
+    // A sentinel or placement key that is not in its canonical form is malformed: it never decodes to another value.
+    [Theory]
+    [InlineData("uppercase sentinel")]
+    [InlineData("not a sentinel")]
+    [InlineData("key bytes")]
+    public void Decode_RefusesANonCanonicalSentinelOrKey(string defect)
+    {
+        LedgerReplayFacts image = Image(CreateFacts());
+        byte[] bytes = defect switch
+        {
+            "uppercase sentinel" => HandBuiltCreate(image, sentinel: SentinelText.ToUpperInvariant()),
+            "not a sentinel" => HandBuiltCreate(image, sentinel: "p0"),
+            _ => HandBuiltCreate(image, key: [.. Convert.FromHexString(P0Key.Value), 0]),
+        };
+
+        Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(bytes));
+    }
+
+    // Construction holds a placement to its claim: one CreatePair for a create and none otherwise, on an entry that exists
+    // and expects absence, under a key that places the entry's own identity (a partition key places any).
+    [Fact]
+    public void APlacement_MustBelongToItsCreateEntry()
+    {
+        PlacementKey otherResource = PlacementKey.CreateResource(PlacementScope.Parse("east"), ResourceType.Parse("Patient"), ResourceId.Parse("p1"));
+
+        Should.Throw<ArgumentException>(() => CreateFacts(placements: [])).ParamName.ShouldBe("placements");
+        Should.Throw<ArgumentException>(() => CreateFacts(kind: "update")).ParamName.ShouldBe("placements");
+        Should.Throw<ArgumentException>(() => CreateFacts(placements: [new CreateFact(1, Sentinel, P0Key)])).ParamName.ShouldBe("placements");
+        Should.Throw<ArgumentException>(() => CreateFacts(expectation: ClaimExpectation.None(0))).ParamName.ShouldBe("placements");
+        Should.Throw<ArgumentException>(() => CreateFacts(placements: [new CreateFact(0, Sentinel, otherResource)])).ParamName.ShouldBe("placements");
+        CreateFacts(placements: [new CreateFact(0, Sentinel, PlacementKey.CreatePartition(PlacementScope.Parse("east")))]).Placements.Count.ShouldBe(1);
+    }
+
+    // A standalone create is one entry, as its admission binding is one identity: a second own identity is another entry,
+    // which construction refuses even with its own target and expectation.
+    [Fact]
+    public void ACreate_NamesExactlyOneEntry()
+    {
+        Should.Throw<ArgumentException>(() => CreateFacts(map: [Map(0, 0, "p0"), Map(1, 0, "p1")])).ParamName.ShouldBe("identityMap");
+    }
+
+    // Juniper's vector: a create of two entries that is otherwise complete (each entry's own identity, target and absent
+    // expectation, replay identities that match, one valid CreatePair for entry 0) does not decode. The same entries
+    // under an update or delete, with no placement, still decode: only a create's entry count is refused.
+    [Theory]
+    [InlineData("create", 1u, false)]
+    [InlineData("update", 0u, true)]
+    [InlineData("delete", 0u, true)]
+    public void Decode_RefusesACreateOfTwoEntries_ThatIsOtherwiseComplete(string kind, uint placements, bool decodes)
+    {
+        (int, int, string)[] twoEntries = [(0, 0, "p0"), (1, 0, "p1")];
+        LedgerReplayFacts image = Image(CreateFacts(), kind: kind, identities: [Map(0, 0, "p0").Resolved, Map(1, 0, "p1").Resolved]);
+        byte[] bytes = HandBuiltCreate(image, kind, placements, map: twoEntries);
+
+        if (decodes)
+        {
+            ClaimFacts.Decode(bytes).Claim.Targets.Count.ShouldBe(2);
+        }
+        else
+        {
+            Should.Throw<InvalidDataException>(() => ClaimFacts.Decode(bytes));
+        }
+    }
+
+    // A reference is a later position of the create's one entry, not another entry: the create decodes and re-encodes to
+    // the same bytes.
+    [Fact]
+    public void ACreateWithAReferenceInItsEntry_DecodesAndRoundTripsCanonically()
+    {
+        ClaimFacts facts = CreateFacts(map: [Map(0, 0, "p0"), Map(0, 1, "r1")]);
+        LedgerReplayFacts image = Image(facts);
+        byte[] bytes = HandBuiltCreate(image, map: [(0, 0, "p0"), (0, 1, "r1")]);
+
+        facts.Encode(image).ShouldBe(bytes);
+        (ClaimFacts decoded, LedgerReplayFacts decodedImage) = ClaimFacts.Decode(bytes);
+        decoded.IdentityMap.ShouldBe(facts.IdentityMap);
+        decoded.Placements.ShouldBe([new CreateFact(0, Sentinel, P0Key)]);
+        decoded.Encode(decodedImage).ShouldBe(bytes);
+    }
+
+    // The placement key can name a patient's resource and the sentinel is the create's reserved id: neither prints.
+    [Fact]
+    public void ACreatePair_NeverPrintsItsSentinelOrKey()
+    {
+        string printed = new CreateFact(0, Sentinel, P0Key).ToString() + CreateFacts().ToString();
+
+        printed.ShouldNotContain(SentinelText);
+        printed.ShouldNotContain(P0Key.Value);
+        printed.ShouldNotContain("p0");
+    }
+
     [Fact]
     public void ToString_RevealsNoFact()
     {
@@ -343,7 +475,87 @@ public sealed class ClaimFactsTests
             "update",
             identities,
             [.. Enumerable.Range(0, count).Select(i => new ClaimTarget(i, Target))],
-            [.. Enumerable.Range(0, count).Select(i => i % 2 == 0 ? ClaimExpectation.IfMatch(i, "4") : ClaimExpectation.None(i))]);
+            [.. Enumerable.Range(0, count).Select(i => i % 2 == 0 ? ClaimExpectation.IfMatch(i, "4") : ClaimExpectation.None(i))],
+            []);
+    }
+
+    private const string SentinelText = "ixfed-s-00112233445566778899aabbccddeeff";
+
+    private static SentinelId Sentinel { get; } = SentinelId.TryParse(SentinelText, out SentinelId? sentinel) ? sentinel : throw new InvalidOperationException();
+
+    private static PlacementKey P0Key { get; } = PlacementKey.CreateResource(PlacementScope.Parse("east"), ResourceType.Parse("Patient"), ResourceId.Parse("p0"));
+
+    // A standalone create of p0: one entry expecting absence, and its CreatePair placement. A map with more entries gives
+    // each a target and an absent expectation, so only the entry count is wrong.
+    private static ClaimFacts CreateFacts(
+        string kind = "create", ClaimExpectation? expectation = null, IReadOnlyList<CreateFact>? placements = null, IdentityMapEntry[]? map = null)
+    {
+        int[] entries = [.. (map ?? [Map(0, 0, "p0")]).Select(e => e.EntryIndex).Distinct()];
+        return new(
+            Guid.Parse("8d0b9e54-2f6c-4c6f-9f34-5e0f1b5d6a01"),
+            kind,
+            map ?? [Map(0, 0, "p0")],
+            [.. entries.Select(i => new ClaimTarget(i, Target))],
+            [.. entries.Select(i => i == 0 ? expectation ?? ClaimExpectation.Absent(0) : ClaimExpectation.Absent(i))],
+            placements ?? [new CreateFact(0, Sentinel, P0Key)]);
+    }
+
+    // The plaintext of a create of p0, built field by field from the layout rather than by Encode: the placements list
+    // follows the expectations, each placement a one-byte tag and then, for a CreatePair, its entry, the sentinel's
+    // canonical ASCII and the key's canonical bytes. The tag and text are parameters so a test can damage one field; the
+    // map (entry, position, id) is one so a test can add a reference or another entry, each entry with its target and an
+    // absent expectation. The placement is always entry 0's.
+    private static byte[] HandBuiltCreate(
+        LedgerReplayFacts image,
+        string kind = "create",
+        uint placementCount = 1,
+        byte tag = 1,
+        string sentinel = SentinelText,
+        byte[]? key = null,
+        (int Entry, int Position, string Id)[]? map = null)
+    {
+        static byte[] BigEndian(ulong value, int size)
+        {
+            byte[] bytes = new byte[size];
+            for (int i = 0; i < size; i++)
+            {
+                bytes[size - 1 - i] = (byte)(value >> (8 * i));
+            }
+
+            return bytes;
+        }
+
+        map ??= [(0, 0, "p0")];
+        int[] entries = [.. map.Select(e => e.Entry).Distinct()];
+        var fields = new List<byte[]>
+        {
+            "ICFP"u8.ToArray(), new byte[] { 1 }, Guid.Parse("8d0b9e54-2f6c-4c6f-9f34-5e0f1b5d6a01").ToByteArray(bigEndian: true), Encoding.UTF8.GetBytes(kind),
+            BigEndian((ulong)map.Length, 4),
+        };
+        foreach ((int entry, int position, string id) in map)
+        {
+            fields.AddRange([BigEndian((ulong)entry, 4), BigEndian((ulong)position, 4), "k7q2"u8.ToArray(), "Patient"u8.ToArray(), Encoding.ASCII.GetBytes(id)]);
+        }
+
+        fields.Add(BigEndian((ulong)entries.Length, 4));
+        foreach (int entry in entries)
+        {
+            fields.AddRange([BigEndian((ulong)entry, 4), "k7q2"u8.ToArray(), BigEndian(3, 8), BigEndian(7, 8)]);
+        }
+
+        fields.Add(BigEndian((ulong)entries.Length, 4));
+        foreach (int entry in entries)
+        {
+            fields.AddRange([BigEndian((ulong)entry, 4), new byte[] { 1 }, Array.Empty<byte>()]);
+        }
+
+        fields.Add(BigEndian(placementCount, 4));
+        for (uint i = 0; i < placementCount; i++)
+        {
+            fields.AddRange([[tag], BigEndian(0, 4), Encoding.ASCII.GetBytes(sentinel), key ?? Convert.FromHexString(P0Key.Value)]);
+        }
+
+        return PlacementFraming.Frame([.. fields, image.EncodeImage()]);
     }
 
     // The replay facts of the claim's admission, as an admission builds them: no claim-facts hash yet.

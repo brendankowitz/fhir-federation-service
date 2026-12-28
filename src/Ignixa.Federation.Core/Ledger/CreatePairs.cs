@@ -10,49 +10,44 @@ namespace Ignixa.Federation.Core.Ledger;
 public static class CreatePairs
 {
     /// <summary>
-    /// Returns whether the pairs match the claims' create entries bijectively, irrespective of order: each create entry (an
-    /// identity in a winning binding's frozen sentinel map) has exactly one reserved pair, whose target is that identity,
-    /// whose sentinel is <see cref="SentinelId.For"/> of it with the frozen sentinel, and whose rows are both owned by the
-    /// owner derived from that binding's ledger key (<see cref="ReservationOwners.OfLedgerEntry"/>); and each pair belongs
-    /// to exactly one entry. A missing, ambiguous or differing binding is a mismatch, and the unit must abort.
+    /// Returns whether the pairs match the claims' creates bijectively, irrespective of order: each pair a winning claim
+    /// must have reserved (<see cref="CreateEvidence.PairsOf"/>: one per <c>CreatePair</c> placement of its claim facts)
+    /// has exactly one reserved pair equal to it in full, so with the same target identity and shard alias, sentinel,
+    /// placement key, placement epoch and reservation owner on both rows; and each reserved pair is one of them. A
+    /// missing, ambiguous or differing pair, or a target two claims name, is a mismatch, and the unit must abort.
     /// </summary>
-    /// <param name="winningClaims">The bindings of the claims the unit won; an existing admission reuses its frozen reservations and is not one.</param>
+    /// <remarks>
+    /// The epoch compared is the one the claim pinned in its target. A reservation under another epoch, because the key
+    /// was reassigned between admission and the reservation, is a mismatch: the unit is refused as a 503 rather than
+    /// committing a create its claim did not place.
+    /// </remarks>
+    /// <param name="winningClaims">The claims the unit won; an existing admission reuses its frozen reservations and is not one.</param>
     /// <param name="reserved">The create pairs the unit reserved.</param>
     /// <returns><see langword="true"/> when they match; <see langword="false"/> otherwise.</returns>
-    public static bool MatchAtFreeze(IReadOnlyCollection<AdmissionBinding> winningClaims, IReadOnlyCollection<ReservedCreate> reserved)
+    public static bool MatchAtFreeze(IReadOnlyCollection<LedgerIntent> winningClaims, IReadOnlyCollection<ReservedCreate> reserved)
     {
         ArgumentNullException.ThrowIfNull(winningClaims);
         ArgumentNullException.ThrowIfNull(reserved);
 
-        // Each create entry once, with its frozen sentinel and the owner derived from its claim. A target two claims
-        // name is ambiguous.
-        var entries = new Dictionary<QualifiedIdentity, (SentinelId Sentinel, ReservationOwner Owner)>();
-        foreach (AdmissionBinding claim in winningClaims)
+        // Each expected pair once, by its target. A target two claims name is ambiguous.
+        var expected = new Dictionary<QualifiedIdentity, ReservedCreate>();
+        foreach (ReservedCreate pair in winningClaims.SelectMany(CreateEvidence.PairsOf))
         {
-            ReservationOwner owner = ReservationOwners.OfLedgerEntry(claim.LedgerKey);
-            foreach ((QualifiedIdentity target, SentinelId sentinel) in claim.Sentinels)
+            if (!expected.TryAdd(pair.Target.Identity, pair))
             {
-                if (!entries.TryAdd(target, (sentinel, owner)))
-                {
-                    return false;
-                }
+                return false;
             }
         }
 
         var matched = new HashSet<QualifiedIdentity>();
         foreach (ReservedCreate pair in reserved)
         {
-            QualifiedIdentity target = pair.Target.Identity;
-            if (!entries.TryGetValue(target, out (SentinelId Sentinel, ReservationOwner Owner) entry)
-                || !matched.Add(target)
-                || pair.Sentinel.Identity != entry.Sentinel.For(target)
-                || pair.Target.ReservationOwner != entry.Owner
-                || pair.Sentinel.ReservationOwner != entry.Owner)
+            if (!expected.TryGetValue(pair.Target.Identity, out ReservedCreate? owed) || !matched.Add(pair.Target.Identity) || pair != owed)
             {
                 return false;
             }
         }
 
-        return matched.Count == entries.Count;
+        return matched.Count == expected.Count;
     }
 }
