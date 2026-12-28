@@ -296,6 +296,40 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         }
     }
 
+    // r3 audit: the ring read is all-or-nothing for Data Protection (a file that can't be read, or a revocation it can't
+    // parse, fails the whole read), but a revocation that read did find is refused at once, and recorded, even though the
+    // check fails: a peer's revocation must not wait behind another file in the ring.
+    [Theory]
+    [InlineData("file-not-xml")]
+    [InlineData("malformed-revocation")]
+    public async Task RevocationFoundByARingReadThatFails_IsRefusedAtOnce_AndRecorded(string bad)
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        Guid old = KeyOf(ring.KeyFiles.Single());
+        string underOld = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
+
+        // Named to sort first on a file system that lists in name order, so a read that gives up there reads nothing else.
+        const string Bad = "revocation-0.xml";
+        ring.WriteOwnerOnly(Bad, bad == "file-not-xml"
+            ? "not xml"u8
+            : "<revocation version=\"1\"><revocationDate>not a date</revocationDate></revocation>"u8);
+        await WaitForHealthAsync(replica, h => h.Description?.Contains("can't be read", StringComparison.Ordinal) == true);
+
+        ring.Revoke(old);
+        await Until(async () => await Refused(replica, underOld), "the peer's revocation is refused while the ring's read fails");
+        await Until(() => Task.FromResult(File.Exists(ring.Record.EntryFor(old))), "the revocation is recorded");
+        (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        SharedFiles.Delete(Path.Combine(ring.Path, Bad));
+        await HealthyAfterACheckAsync(replica);
+        await NeverAcceptedAsync(replica, underOld, "once the ring reads whole again");
+        (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
     // C3: a revoke-all a peer records is applied at once, from the creation dates the last ring read showed, even while
     // the ring can't be read.
     [Fact]

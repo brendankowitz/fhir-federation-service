@@ -632,7 +632,16 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     {
         clock = null;
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        all = keys.GetAllKeys();
+        try
+        {
+            all = keys.GetAllKeys();
+        }
+        catch
+        {
+            // The check fails, as before; what the failed read did find is refused first.
+            TakeInRevocationsOfAFailedRingRead();
+            throw;
+        }
 
         // At once after each successful read, so a revocation is refused before anything else this cycle does, whatever
         // ring the framework still holds. A key the ring holds unrevoked but the record revokes is no candidate either.
@@ -812,12 +821,48 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// ready until a ring read gives it another (the check goes on to the ring, which may create a successor), even if that
     /// read fails.
     /// </summary>
-    private void RefuseServingKeyIfRevoked()
+    private void RefuseServingKeyIfRevoked(string source = $"the revocation record ({RevocationsSetting})")
     {
         if (_serving is { } serving && IsRevokedHere(serving) && _state.Outcome != KeyRingOutcome.NoUsableKey)
         {
-            NoUsableKey($"Data Protection serves key {serving}, which the revocation record ({RevocationsSetting}) revokes; this replica isn't ready until the ring gives it another.");
+            NoUsableKey($"Data Protection serves key {serving}, which {source} revokes; this replica isn't ready until the ring gives it another.");
         }
+    }
+
+    /// <summary>
+    /// The ring's read failed (a file that can't be read, a revocation Data Protection can't parse), and so does the check;
+    /// but every revocation the read found is refused now, and is recorded by the capture that ends the check, rather than
+    /// wait behind another file. A revoke-all dated beyond the clock skew window is refused for this check only, as when the
+    /// read succeeds. Without a record, nothing outlives a check's read, so nothing is taken here.
+    /// </summary>
+    private void TakeInRevocationsOfAFailedRingRead()
+    {
+        if (_record is null || _repository!.RevocationsFoundByLastRead() is not { } found)
+        {
+            return;
+        }
+
+        DateTimeOffset latest = DateTimeOffset.UtcNow + MaxClockSkew;
+        _revoked.UnionWith(found.Keys);
+        foreach (DateTimeOffset cutoff in found.RevokeAll)
+        {
+            Guid[] covered = [.. _created.Where(k => k.Value < cutoff).Select(k => k.Key)];
+            if (cutoff > latest)
+            {
+                _onlyThisCheck.UnionWith(covered);
+                continue;
+            }
+
+            if (!_ringCutoffs.Contains(cutoff))
+            {
+                _ringCutoffs.Add(cutoff);
+            }
+
+            _revoked.UnionWith(covered);
+        }
+
+        PublishToGate();
+        RefuseServingKeyIfRevoked("the continuation key ring");
     }
 
     /// <summary>

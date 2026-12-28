@@ -32,23 +32,42 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
         t_lastRead = null;
         RequireProvisioned();
 
-        // Any file that can't be read fails the whole read, as in the framework: it may hold a revocation.
+        // Any file that can't be read fails the whole read, as in the framework: it may hold a revocation. Every other file
+        // is still read first, and what was read is kept for the key ring cycle, which refuses every revocation it finds
+        // even though the read fails.
         var elements = new List<XElement>();
-        foreach (FileInfo file in Directory.EnumerateFiles("*.xml", SearchOption.TopDirectoryOnly))
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failed = null;
+        try
         {
-            using FileStream stream = file.OpenRead();
-            elements.Add(XElement.Load(stream));
+            foreach (FileInfo file in Directory.EnumerateFiles("*.xml", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    using FileStream stream = file.OpenRead();
+                    elements.Add(XElement.Load(stream));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+                {
+                    failed ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The listing itself: nothing more can be read.
+            failed ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
         }
 
         IReadOnlyCollection<XElement> read = elements.AsReadOnly();
-        t_lastRead = (this, read);
+        t_lastRead = (this, read, failed is null);
+        failed?.Throw();
         return read;
     }
 
     // The elements the last read on this thread returned, so the key ring cycle can tell its keys' revocations apart from
     // the very read Data Protection made its keys from (GetAllKeys reads synchronously, on the caller's thread).
     [ThreadStatic]
-    private static (ContinuationKeyRingRepository Ring, IReadOnlyCollection<XElement> Elements)? t_lastRead;
+    private static (ContinuationKeyRingRepository Ring, IReadOnlyCollection<XElement> Elements, bool Whole)? t_lastRead;
 
     /// <inheritdoc />
     public override void StoreElement(XElement element, string friendlyName)
@@ -128,29 +147,66 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     /// </summary>
     /// <returns><see langword="null"/> when this thread's last read of the ring failed, or there was none.</returns>
     /// <exception cref="FormatException">A revocation is malformed.</exception>
-    public RingRevocations? RevocationsOfLastRead() =>
-        t_lastRead is { } last && ReferenceEquals(last.Ring, this) ? RevocationsIn(last.Elements) : null;
-
-    private static RingRevocations RevocationsIn(IEnumerable<XElement> elements)
+    public RingRevocations? RevocationsOfLastRead()
     {
+        if (t_lastRead is not { Whole: true } last || !ReferenceEquals(last.Ring, this))
+        {
+            return null;
+        }
+
         var all = new List<DateTimeOffset>();
         var keys = new HashSet<Guid>();
-        foreach (XElement revocation in elements.Where(e => e.Name.LocalName == "revocation"))
+        foreach (XElement revocation in last.Elements.Where(e => e.Name.LocalName == "revocation"))
         {
-            string id = (string?)revocation.Elements().FirstOrDefault(k => k.Name.LocalName == "key")?.Attribute("id")
-                ?? throw new FormatException("A revocation names no key.");
-            if (id == "*")
+            Parse(revocation, all, keys);
+        }
+
+        return new RingRevocations(all, keys);
+    }
+
+    /// <summary>
+    /// Every revocation the last read of this ring on the calling thread found, whether or not that read failed (a file
+    /// that couldn't be read, a revocation Data Protection couldn't parse): each one that can be parsed, skipping those
+    /// that can't. For refusing what the read found when the check it was for fails.
+    /// </summary>
+    /// <returns><see langword="null"/> when this thread has no read of this ring.</returns>
+    public RingRevocations? RevocationsFoundByLastRead()
+    {
+        if (t_lastRead is not { } last || !ReferenceEquals(last.Ring, this))
+        {
+            return null;
+        }
+
+        var all = new List<DateTimeOffset>();
+        var keys = new HashSet<Guid>();
+        foreach (XElement revocation in last.Elements.Where(e => e.Name.LocalName == "revocation"))
+        {
+            try
             {
-                all.Add(System.Xml.XmlConvert.ToDateTimeOffset(
-                    (string?)revocation.Elements().FirstOrDefault(d => d.Name.LocalName == "revocationDate") ?? throw new FormatException("A revoke-all has no date.")));
+                Parse(revocation, all, keys);
             }
-            else
+            catch (FormatException)
             {
-                keys.Add(Guid.Parse(id));
+                // That one can't be parsed; the others still count.
             }
         }
 
         return new RingRevocations(all, keys);
+    }
+
+    private static void Parse(XElement revocation, List<DateTimeOffset> all, HashSet<Guid> keys)
+    {
+        string id = (string?)revocation.Elements().FirstOrDefault(k => k.Name.LocalName == "key")?.Attribute("id")
+            ?? throw new FormatException("A revocation names no key.");
+        if (id == "*")
+        {
+            all.Add(System.Xml.XmlConvert.ToDateTimeOffset(
+                (string?)revocation.Elements().FirstOrDefault(d => d.Name.LocalName == "revocationDate") ?? throw new FormatException("A revoke-all has no date.")));
+        }
+        else
+        {
+            keys.Add(Guid.Parse(id));
+        }
     }
 }
 
