@@ -606,16 +606,35 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         // Each probe is one bounded ring call (Data Protection may read the share for it): the call only protects and
         // unprotects and returns the key id. Lag it shows is kept, unpublished, by the cycle, so a healthy rotation doesn't
-        // drop readiness during the wait below; if the cycle fails or a probe hangs from here on, the lag it saw stands.
+        // drop readiness during the wait below; if the cycle fails or a probe hangs from here on, the lag it saw stands. The
+        // key id reaches the cycle as soon as Protect returns, through the call's own sink, so an Unprotect that hangs or
+        // fails still shows the lag its Protect did.
         Guid Probe()
         {
-            Guid key = CallRing("probing Data Protection", probe, static protector => ProbeKeyId(protector), _timing.RingCallTimeout);
+            var seen = new ProbeSink();
+            try
+            {
+                Guid key = CallRing("probing Data Protection", (Probe: probe, Seen: seen), static call => ProbeKeyId(call.Probe, call.Seen), _timing.RingCallTimeout);
+                NoteLag(key);
+                return key;
+            }
+            catch
+            {
+                if (seen.ProtectedWith is { } shown)
+                {
+                    NoteLag(shown);
+                }
+
+                throw;
+            }
+        }
+
+        void NoteLag(Guid key)
+        {
             if (Behind(key))
             {
                 _observedLag = $"Data Protection still protects with key {key}; it hasn't loaded the current key {head.KeyId} yet.";
             }
-
-            return key;
         }
 
         Guid loaded = Probe();
@@ -704,13 +723,28 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// Protection writes a 4-byte magic header, big-endian <c>0x09F0C9F0</c>, then the key id, ahead of the ciphertext.
     /// </summary>
     /// <param name="probe">The serving provider's probe protector.</param>
+    /// <param name="seen">Told the key id as soon as the payload is protected, before the round trip completes.</param>
     /// <exception cref="InvalidOperationException">The payload doesn't start with that header.</exception>
-    private static Guid ProbeKeyId(IDataProtector probe)
+    private static Guid ProbeKeyId(IDataProtector probe, ProbeSink seen)
     {
         byte[] protectedProbe = probe.Protect([1]);
         Guid key = ContinuationKeyGate.KeyId(protectedProbe) ?? throw new InvalidOperationException("The Data Protection payload has no key id header.");
+        seen.Protected(key);
         _ = probe.Unprotect(protectedProbe);
         return key;
+    }
+
+    /// <summary>
+    /// What one probe call has shown so far: the key id its payload carries, once Protect has returned. Written by the call's
+    /// thread, read by the cycle when the call overruns or fails, so the lag a Protect showed isn't lost to its Unprotect.
+    /// </summary>
+    private sealed class ProbeSink
+    {
+        private object? _protectedWith;
+
+        public Guid? ProtectedWith => Volatile.Read(ref _protectedWith) is Guid key ? key : null;
+
+        public void Protected(Guid key) => Volatile.Write(ref _protectedWith, key);
     }
 
     /// <summary>Decides whether the ring needs its first usable key or a successor, as Data Protection would.</summary>

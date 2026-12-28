@@ -304,6 +304,43 @@ public sealed class ContinuationKeyRingBoundTests
         _ = current;
     }
 
+    // #191, point 4 (Copilot, :713). A probe whose Unprotect hangs after its Protect showed the old key: the key id it showed
+    // still reaches the cycle, so the lag is published (not ready), as before #176, not lost to a Degraded stall.
+    [Fact]
+    public async Task ProbeWhoseUnprotectHangs_StillPublishesTheLagItsProtectShowed()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var probes = new StuckProbes();
+        using SearchHost replica = Replica(
+            ring,
+            timing: Bound with { Settle = TimeSpan.FromMilliseconds(300) },
+            configureServices: services =>
+            {
+                // Armed by the first of the cycle's reads that shows the new key: that check's first probe hangs in Unprotect.
+                GateKeyReads(open, afterCycleKeys: keys =>
+                {
+                    if (keys.Count > 1)
+                    {
+                        probes.StickUnprotect();
+                    }
+                })(services);
+                ServiceDescriptor framework = services.Last(d => d.ServiceType == typeof(IKeyRingProvider));
+                services.AddSingleton<IKeyRingProvider>(sp => new StuckProbeRing(
+                    (IKeyRingProvider)(framework.ImplementationInstance ?? framework.ImplementationFactory?.Invoke(sp)
+                        ?? ActivatorUtilities.CreateInstance(sp, framework.ImplementationType!)),
+                    probes));
+            });
+        await FirstNextAsync(replica);
+        await CaughtUpAsync(replica);
+
+        probes.ServeTheRingServedNow();
+        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+        HealthCheckResult stalled = await WaitForHealthAsync(replica, h => h.Description?.Contains("probing Data Protection", StringComparison.Ordinal) == true);
+        stalled.Description.ShouldNotBeNull().ShouldContain("still protects with key", customMessage: Describe(replica, stalled));
+        stalled.Status.ShouldBe(HealthStatus.Unhealthy, Describe(replica, stalled));
+    }
+
     // 7. A read of the ring that hangs after reading a peer's revocation: that revocation is refused within the check, and
     // recorded, while the read is still stuck.
     [Fact]
@@ -689,16 +726,25 @@ public sealed class ContinuationKeyRingBoundTests
         private IKeyRingProvider? _inner;
         private IKeyRing? _old;
         private int _stuck;
+        private int _stuckUnprotect;
 
         public void Attach(IKeyRingProvider inner) => _inner = inner;
+
+        // Arms a hang in the next probe's Unprotect only (its Protect still completes), once.
+        public void StickUnprotect() => Interlocked.CompareExchange(ref _stuckUnprotect, 1, 0);
 
         public void ServeTheRingServedNow() => _old = _inner!.GetCurrentKeyRing();
 
         public void Stick() => Volatile.Write(ref _stuck, 1);
 
-        public IKeyRing ForCycle(IKeyRing real)
+        public IKeyRing ForCycle(IKeyRing real, string stack)
         {
             if (Volatile.Read(ref _stuck) == 1)
+            {
+                _released.Wait();
+            }
+
+            if (stack.Contains("Unprotect", StringComparison.Ordinal) && Interlocked.CompareExchange(ref _stuckUnprotect, 2, 1) == 1)
             {
                 _released.Wait();
             }
@@ -728,7 +774,8 @@ public sealed class ContinuationKeyRingBoundTests
         public IKeyRing GetCurrentKeyRing()
         {
             IKeyRing ring = _inner.GetCurrentKeyRing();
-            return Environment.StackTrace.Contains("CheckRing", StringComparison.Ordinal) ? _probes.ForCycle(ring) : ring;
+            string stack = Environment.StackTrace;
+            return stack.Contains("CheckRing", StringComparison.Ordinal) ? _probes.ForCycle(ring, stack) : ring;
         }
     }
 }
