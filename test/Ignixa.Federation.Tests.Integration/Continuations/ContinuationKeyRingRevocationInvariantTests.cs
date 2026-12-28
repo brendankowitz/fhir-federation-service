@@ -86,7 +86,9 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
                 () => Task.FromResult(revocation == "revoke-all" ? ring.Record.Entries.Any(e => Path.GetFileName(e).StartsWith("revoked-before-", StringComparison.Ordinal)) : File.Exists(ring.Record.EntryFor(old))),
                 "the replica records the revocation");
 
-            // The outage, and a restore of the ring's files to before the revocation during it.
+            // The outage, and a restore of the ring's files to before the revocation during it. A check that started after
+            // the revocation was recorded reports Healthy first, so the outage's not-Healthy below is the outage's.
+            await HealthyAfterACheckAsync(first);
             endRing = Fail(ring, ringState);
             endRecord = Fail(ring.Record, recordState);
             if (endRing is not null || endRecord is not null)

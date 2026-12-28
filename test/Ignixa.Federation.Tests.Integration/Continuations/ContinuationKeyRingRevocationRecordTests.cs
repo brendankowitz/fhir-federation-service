@@ -59,8 +59,8 @@ public sealed class ContinuationKeyRingRevocationRecordTests
 
         // Astra's third criterion: keys that weren't revoked still redeem after reconciliation.
         await ShouldRedeemEachOthersLinksAsync([first, second]);
-        (await WaitForHealthAsync(first, h => h.Status == HealthStatus.Healthy)).Status.ShouldBe(HealthStatus.Healthy);
-        (await WaitForHealthAsync(second, h => h.Status == HealthStatus.Healthy)).Status.ShouldBe(HealthStatus.Healthy);
+        await HealthyAfterACheckAsync(first);
+        await HealthyAfterACheckAsync(second);
     }
 
     // Restart and restore are one path: a replica that starts on a ring restored from before a recorded revocation refuses

@@ -25,14 +25,50 @@ internal static class KeyRingRig
     public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100)) { RecordTimeout = TimeSpan.FromSeconds(2) };
 
     /// <summary>
-    /// Waits until a check has probed the provider and found it serving the current key, so no lag it published stands.
-    /// <see cref="IssuedUnderAsync"/> can return as soon as Data Protection's own refresh loads a new key, before any check
-    /// has probed again: a check that published the lag meanwhile (its wait for the load ran out) leaves it standing, and
-    /// only a probe clears it. A ring outage started then stops the probes, and the lag is reported ahead of the outage
-    /// for as long as it lasts. Call this before starting an outage after a new key.
+    /// Waits until a check that started after this call has completed and left the replica serving the current key: the
+    /// ring checked, no lag. <see cref="IssuedUnderAsync"/> can return as soon as Data Protection's own refresh loads a new
+    /// key, while a check that probed before the load is still under way: the state then is the one published before the
+    /// key existed (Healthy, say), and that check may yet publish a lag. Only a probe clears a lag, and a ring outage stops
+    /// the probes, so an outage started then would report the lag ahead of the outage for as long as it lasts. A status
+    /// alone proves nothing: it may predate the key. Call this before starting an outage after a new key.
     /// </summary>
-    public static Task<HealthCheckResult> CaughtUpAsync(SearchHost replica) =>
-        WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+    public static Task CaughtUpAsync(SearchHost replica) =>
+        AfterACheckStartedLaterAsync(
+            replica, state => state is { Outcome: KeyRingOutcome.Checked, Behind: null }, "leave the replica caught up (the ring checked, no lag)");
+
+    /// <summary>
+    /// The replica's health once a check that started after this call has completed. A status read at once may be one
+    /// published before the event a test has just caused; this one is from a check that saw it.
+    /// </summary>
+    public static async Task<HealthCheckResult> HealthAfterACheckAsync(SearchHost replica)
+    {
+        await AfterACheckStartedLaterAsync(replica, _ => true, "complete");
+        return await KeyRingHealthAsync(replica);
+    }
+
+    /// <summary>Waits until a check that started after this call reports the replica Healthy.</summary>
+    public static Task HealthyAfterACheckAsync(SearchHost replica) =>
+        AfterACheckStartedLaterAsync(
+            replica, state => ContinuationKeyRingReadiness.Decide(state, DateTimeOffset.UtcNow).Readiness.Status == HealthStatus.Healthy, "report Healthy");
+
+    private static async Task AfterACheckStartedLaterAsync(SearchHost replica, Func<KeyRingState, bool> until, string what)
+    {
+        CheckCounter checks = replica.Services.GetRequiredService<CheckCounter>();
+        ContinuationKeyGate gate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+
+        // Check entered + 1 is the first to start after this call; it has completed once check entered + 2 has started, and
+        // every state seen from then on was published by it or a later check. Published states aren't counted: one check
+        // can publish more than once.
+        int entered = checks.Started;
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        guard.CancelAfter(TimeSpan.FromSeconds(30));
+        while (!(checks.Started >= entered + 2 && until(gate.State)))
+        {
+            guard.IsCancellationRequested.ShouldBeFalse(
+                $"timed out waiting for a check started after the call to {what}; checks started {checks.Started - entered} since, state {gate.State.Outcome}, behind: {gate.State.Behind ?? "no"}");
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+    }
 
     /// <summary>Takes away this process's right to read a file's content (its name stays listed); returns how to give it back.</summary>
     public static Action DenyReading(string file)
@@ -92,8 +128,40 @@ internal static class KeyRingRig
                 }
 
                 configureServices?.Invoke(services);
+
+                // Outermost, so it counts each check as it starts, before anything a test put around the record holds it.
+                var checks = new CheckCounter();
+                services.AddSingleton(checks);
+                if (services.LastOrDefault(d => d.ServiceType == typeof(IContinuationRevocationRecord)) is { ImplementationInstance: IContinuationRevocationRecord record })
+                {
+                    services.AddSingleton<IContinuationRevocationRecord>(new CountedRecord(record, checks));
+                }
             };
         });
+
+    /// <summary>
+    /// Counts the key ring cycle's checks as they start: every check begins with exactly one read of the revocation record,
+    /// and the cycle runs one check at a time, so a check has completed once the next one has started.
+    /// </summary>
+    internal sealed class CheckCounter
+    {
+        private int _started;
+
+        public int Started => Volatile.Read(ref _started);
+
+        public void Start() => Interlocked.Increment(ref _started);
+    }
+
+    private sealed class CountedRecord(IContinuationRevocationRecord inner, CheckCounter checks) : IContinuationRevocationRecord
+    {
+        public RevocationRecordReading Read()
+        {
+            checks.Start();
+            return inner.Read();
+        }
+
+        public void Write(RevocationEntry entry) => inner.Write(entry);
+    }
 
     /// <summary>
     /// Configures the shared ring, with its revocation record: the ring's own unless another is given (a restored ring
