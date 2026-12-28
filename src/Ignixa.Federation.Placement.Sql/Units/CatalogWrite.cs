@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 
 namespace Ignixa.Federation.Placement.Sql.Units;
@@ -72,21 +73,23 @@ internal sealed class CatalogWrite
     }
 
     /// <summary>A reservation that inserted <paramref name="pair"/>'s two identity rows and its create pair row.</summary>
-    /// <param name="pair">The reserved pair.</param>
-    /// <param name="placementKeyId">The keyed id the reservation derived for the pair's key.</param>
-    /// <param name="targetKeyId">The keyed id it derived for the target.</param>
-    /// <param name="sentinelKeyId">The keyed id it derived for the sentinel.</param>
+    /// <param name="pair">The reserved pair, as recorded with the unit.</param>
+    /// <param name="ids">
+    /// The keyed ids the reservation already holds from its locks: equal to <see cref="CreateEvidence.KeyIds"/> of
+    /// <paramref name="pair"/>, which is never called here.
+    /// </param>
     /// <returns>The write: two identity rows, one pair row and two <see cref="EvidenceTransitions.Reserved"/> changes.</returns>
-    public static CatalogWrite Reserve(ReservedCreate pair, string placementKeyId, string targetKeyId, string sentinelKeyId)
+    public static CatalogWrite Reserve(ReservedCreate pair, CreateKeyIds ids)
     {
         ArgumentNullException.ThrowIfNull(pair);
+        ArgumentNullException.ThrowIfNull(ids);
         var reserved = new CatalogEvidence(
             CatalogWriteKind.Reservation, new Target(pair.Target.Identity.ShardAlias, PinnedGeneration, pair.Target.PlacementEpoch));
         return new(
             new CatalogRowSet(
                 [],
-                [IdentityRow.Of(pair.Target, targetKeyId, placementKeyId), IdentityRow.Of(pair.Sentinel, sentinelKeyId, placementKeyId)],
-                [new PairRow(targetKeyId, sentinelKeyId, pair.Target.ReservationOwner.Value)]),
+                [IdentityRow.Of(pair.Target, ids.TargetKeyId, ids.PlacementKeyId), IdentityRow.Of(pair.Sentinel, ids.SentinelKeyId, ids.PlacementKeyId)],
+                [new PairRow(ids.TargetKeyId, ids.SentinelKeyId, pair.Target.ReservationOwner.Value)]),
             [reserved, reserved]);
     }
 

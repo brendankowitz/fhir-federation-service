@@ -1,5 +1,6 @@
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Identity;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Placement.Sql.Units;
@@ -35,7 +36,7 @@ public sealed class CatalogReadBackTests
     private static readonly CatalogWrite[] Writes =
     [
         CatalogWrite.Claim(new Assignment(Key, East, 1, 1), PlacementKeyId),
-        CatalogWrite.Reserve(Pair, PlacementKeyId, CreatedKeyId, SentinelKeyId),
+        CatalogWrite.Reserve(Pair, new CreateKeyIds(PlacementKeyId, CreatedKeyId, SentinelKeyId)),
         CatalogWrite.Transition(new IdentityRecord(Existing, Key, 1, IdentityState.Retired, Owner), ExistingKeyId, PlacementKeyId),
     ];
 
@@ -151,7 +152,7 @@ public sealed class CatalogReadBackTests
         [
             .. Writes,
             CatalogWrite.Claim(new Assignment(Key, East, 1, 1), Other),
-            CatalogWrite.Reserve(Pair, PlacementKeyId, new string('7', 64), new string('8', 64)),
+            CatalogWrite.Reserve(Pair, new CreateKeyIds(PlacementKeyId, new string('7', 64), new string('8', 64))),
         ];
         UnitChange[] changes = [.. Changes, Changes[1], Changes[2], Changes[3]];
         CatalogRowSet s = CatalogRowSet.Concat(writes.Select(w => w.Rows));
