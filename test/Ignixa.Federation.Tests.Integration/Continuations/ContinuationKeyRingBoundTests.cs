@@ -56,7 +56,10 @@ public sealed class ContinuationKeyRingBoundTests
             await UntilAsync(replica, () => Task.FromResult(Refuses(replica, seen)), "the ring's revocation is refused");
             File.Exists(ring.Record.EntryFor(seen)).ShouldBeFalse();
 
+            // A read that started after the reads were held, and its overrun: not just any overrun a loaded machine shows.
+            int readsAtTheReset = Volatile.Read(ref reads);
             open.Reset();
+            await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref reads) > readsAtTheReset), "a read starts and is held");
             HealthCheckResult stalled = await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
             int readsAtTheHang = Volatile.Read(ref reads);
             stalled.Status.ShouldBe(HealthStatus.Degraded);
@@ -142,6 +145,7 @@ public sealed class ContinuationKeyRingBoundTests
         try
         {
             Volatile.Write(ref armed, 1);
+            await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref held) >= 1), "the cycle's read is held");
             await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
 
             // After the overrun: a peer revokes the current key and adds another. Only the held read can see either.
@@ -594,6 +598,7 @@ public sealed class ContinuationKeyRingBoundTests
     {
         using var ring = new RingDirectory();
         using var hung = new ManualResetEventSlim(initialState: false);
+        int hangs = 0;
         using SearchHost replica = Replica(ring, timing: Bound);
         await FirstNextAsync(replica);
         await CaughtUpAsync(replica);
@@ -602,6 +607,7 @@ public sealed class ContinuationKeyRingBoundTests
         {
             if (file is not null && !before.Contains(file.Name) && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
             {
+                Interlocked.Increment(ref hangs);
                 hung.Wait();
             }
         };
@@ -611,7 +617,7 @@ public sealed class ContinuationKeyRingBoundTests
             DateTimeOffset cutoff = DateTimeOffset.UtcNow + ContinuationKeyRing.MaxClockSkew + TimeSpan.FromSeconds(9);
             ring.WriteOwnerOnly("revocation-future.xml", System.Text.Encoding.UTF8.GetBytes(
                 $"<revocation version=\"1\"><revocationDate>{System.Xml.XmlConvert.ToString(cutoff)}</revocationDate><key id=\"*\" /><reason>test</reason></revocation>"));
-            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+            await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref hangs) > 0), "the read hangs after reading the revoke-all");
 
             // Several checks replay the stuck read's sink after the date has come within the window.
             await Task.Delay(cutoff - ContinuationKeyRing.MaxClockSkew - DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
@@ -635,6 +641,7 @@ public sealed class ContinuationKeyRingBoundTests
         using var ring = new RingDirectory();
         using var hung = new ManualResetEventSlim(initialState: false);
         int armed = 0;
+        int hangs = 0;
         using SearchHost replica = Replica(ring, timing: Bound with { RingStuckCeiling = TimeSpan.FromSeconds(2) });
         await FirstNextAsync(replica);
         await CaughtUpAsync(replica);
@@ -642,13 +649,15 @@ public sealed class ContinuationKeyRingBoundTests
         {
             if (file is null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
             {
+                Volatile.Write(ref hangs, 1);
                 hung.Wait();
             }
         };
         try
         {
+            // Waited for by the hook's flag, not a health text: under load another read can overrun and name the same call.
             Volatile.Write(ref armed, 1);
-            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+            await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref hangs) == 1), "our read hangs");
 
             // A key that expires within the lead: a successor is due, but our own read is still outstanding.
             ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
@@ -679,6 +688,7 @@ public sealed class ContinuationKeyRingBoundTests
         using var ring = new RingDirectory();
         using var hung = new ManualResetEventSlim(initialState: false);
         int armed = 0;
+        int hangs = 0;
         using SearchHost replica = Replica(ring, timing: Bound with { RingStuckCeiling = TimeSpan.FromSeconds(2) });
         Guid old = KeyOf(ring.KeyFiles.Single());
         await FirstNextAsync(replica);
@@ -689,13 +699,15 @@ public sealed class ContinuationKeyRingBoundTests
         {
             if (file is null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
             {
+                Volatile.Write(ref hangs, 1);
                 hung.Wait();
             }
         };
         try
         {
+            // Waited for by the hook's flag, not a health text: under load another read can overrun and name the same call.
             Volatile.Write(ref armed, 1);
-            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+            await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref hangs) == 1), "our read hangs");
 
             // The record revokes a key the ring holds unrevoked (as after a ring restore), while our own read is outstanding.
             WriteEntry(ring.Record, RevocationEntry.ForKey(old, DateTimeOffset.UtcNow));
@@ -1107,24 +1119,34 @@ public sealed class ContinuationKeyRingBoundTests
         private IKeyRing? _old;
         private int _stuck;
         private int _stuckUnprotect;
+        private int _callsSinceArmed;
 
         public void Attach(IKeyRingProvider inner) => _inner = inner;
 
-        // Arms a hang in the next probe's Unprotect only (its Protect still completes), once.
-        public void StickUnprotect() => Interlocked.CompareExchange(ref _stuckUnprotect, 1, 0);
+        // Arms a hang in the next probe's Unprotect only (its Protect still completes), once. Told by order, not by a frame
+        // name (optimized code may drop one): a probe asks for the ring twice, Protect then Unprotect, and it is armed from
+        // the cycle's read, before that check's probes.
+        public void StickUnprotect()
+        {
+            if (Interlocked.CompareExchange(ref _stuckUnprotect, 1, 0) == 0)
+            {
+                Volatile.Write(ref _callsSinceArmed, 0);
+            }
+        }
 
         public void ServeTheRingServedNow() => _old = _inner!.GetCurrentKeyRing();
 
         public void Stick() => Volatile.Write(ref _stuck, 1);
 
-        public IKeyRing ForCycle(IKeyRing real, string stack)
+        public IKeyRing ForCycle(IKeyRing real)
         {
             if (Volatile.Read(ref _stuck) == 1)
             {
                 _released.Wait();
             }
 
-            if (stack.Contains("Unprotect", StringComparison.Ordinal) && Interlocked.CompareExchange(ref _stuckUnprotect, 2, 1) == 1)
+            if (Volatile.Read(ref _stuckUnprotect) == 1 && Interlocked.Increment(ref _callsSinceArmed) == 2
+                && Interlocked.CompareExchange(ref _stuckUnprotect, 2, 1) == 1)
             {
                 _released.Wait();
             }
@@ -1155,7 +1177,7 @@ public sealed class ContinuationKeyRingBoundTests
         {
             IKeyRing ring = _inner.GetCurrentKeyRing();
             string stack = Environment.StackTrace;
-            return stack.Contains("ProbeKeyId", StringComparison.Ordinal) ? _probes.ForCycle(ring, stack) : ring;
+            return stack.Contains("ProbeKeyId", StringComparison.Ordinal) ? _probes.ForCycle(ring) : ring;
         }
     }
 }
