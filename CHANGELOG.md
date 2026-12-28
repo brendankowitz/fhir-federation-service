@@ -366,6 +366,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
       kinds, even when the offered row exactly matches the stored sentinel and its chain head.
 
     No product code changes.
+- **Placement.Sql: bootstrap and close the activation gate (vNext A3.4a-2).** `unit/0005_bootstrap_activation` and
+  `unit/0006_close_activation` add `[unit].[BootstrapActivation]`, which creates the activation row `Closed` at
+  `GateVersion` 1 with the platform incarnation, and `[unit].[CloseActivation]`, which closes the gate under a new
+  recovery by compare-and-set on `GateVersion` and clears the approval. Both take exclusive F first, run only inside the
+  caller's transaction, record a `GateTransition` keyed by a caller-chosen `TransitionId`, and resolve a lost reply only
+  by an exact match of that transition. A recorded `RecoveryId` never closes again. Only the recovery identity holds
+  `EXECUTE` on them; the runtime and the publisher get nothing. Neither opens the gate.
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
   `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,
