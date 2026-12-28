@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Ignixa.Federation.Core.Evidence;
 using Ignixa.Federation.Core.Placement;
 
@@ -5,7 +6,8 @@ namespace Ignixa.Federation.Core.Ledger;
 
 /// <summary>
 /// The evidence a ledger claim writes, derived once for both the ledger that writes it and the recovery that rebuilds the
-/// claim from it without SQL: the claim's ledger frame, the record keys of its two chains and the locks it writes under.
+/// claim from it without SQL (<see cref="Rebuild"/>): the claim's ledger frame, the record keys of its two chains and the
+/// locks it writes under.
 /// </summary>
 /// <remarks>
 /// Every derivation takes the federation and the key protector from trusted configuration, never from the intent or a
@@ -75,4 +77,149 @@ public static class ClaimEvidence
             keys.ProtectLock(PlacementLockClass.EvidenceHead, ClaimFactsChain(frame)),
         ];
     }
+
+    /// <summary>
+    /// Rebuilds a <c>Claimed</c> claim from its sealed evidence alone, with no SQL: the unit that committed it and the
+    /// claim's <c>Claimed</c> and <c>ClaimFacts</c> records. It opens the claim facts once and seals nothing, and returns
+    /// the claim the ledger wrote, restored at version 0 (not yet persisted).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The caller verifies the manifest's bytes and the seal (<see cref="IEvidenceWriter.GetManifestAsync"/>,
+    /// <see cref="IEvidenceWriter.VerifySealAsync"/>) and passes what they decode to. The evidence must then agree, in
+    /// this order:
+    /// </para>
+    /// <list type="number">
+    /// <item>the seal is the one the manifest, its receipt and the seal's range derive, so the receipt is the manifest's
+    /// attempt and the hash of its canonical bytes; and both record receipts are members of the manifest, so of its
+    /// attempt;</item>
+    /// <item>each record decodes against its receipt (its hash, path and position) as genesis of its ledger chain with its
+    /// transition, under the manifest's activation; both name the same target; and the ClaimFacts record carries a
+    /// payload;</item>
+    /// <item>the SHA-256 of that payload's canonical bytes is the Claimed record's <c>claimFactsHash</c>;</item>
+    /// <item>the payload opens for the ClaimFacts record's record key and activation and the Claimed record's canonical
+    /// <c>admissionId</c>, and the claim facts and their replay-fact image decode strictly and agree;</item>
+    /// <item>the ledger frame rebuilt from the image, under <paramref name="federation"/>, derives both record keys, so it
+    /// is the claim's frame and gives its ledger key L;</item>
+    /// <item>the Claimed record's fingerprint, caller scope hash, grant digest and interaction kind are the image's;</item>
+    /// <item>the manifest's affected keys cover every lock the claim writes under (<see cref="ClaimLocks"/>);</item>
+    /// <item><see cref="LedgerRecord.Restore"/> accepts the result, which rechecks L, the admission, the identity keys
+    /// and that the claim facts belong to the admission and the target.</item>
+    /// </list>
+    /// <para>
+    /// The replay facts are the image with the claim-facts hash, so they encode to the same bytes the ledger sealed into
+    /// SQL. Format v1 rebuilds <c>Claimed</c> only: no later ledger transition has a producer yet.
+    /// </para>
+    /// </remarks>
+    /// <param name="federation">The federation, from trusted configuration.</param>
+    /// <param name="keys">The store's key protector.</param>
+    /// <param name="opener">
+    /// The replay fact protector to open with; pass <see cref="ReplayFactSealing.Opener"/>, which refuses to seal.
+    /// </param>
+    /// <param name="manifest">The verified manifest of the unit that committed the claim.</param>
+    /// <param name="manifestReceipt">The manifest's receipt.</param>
+    /// <param name="seal">The unit's verified seal.</param>
+    /// <param name="claimedBytes">The Claimed record's stored bytes.</param>
+    /// <param name="claimedReceipt">The Claimed record's receipt.</param>
+    /// <param name="claimFactsBytes">The ClaimFacts record's stored bytes.</param>
+    /// <param name="claimFactsReceipt">The ClaimFacts record's receipt.</param>
+    /// <returns>The claim, at version 0.</returns>
+    /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="federation"/> is empty.</exception>
+    /// <exception cref="PlacementUnavailableException">
+    /// The evidence disagrees in any way, or does not open. It carries no detail, so nothing about the evidence leaks.
+    /// </exception>
+    public static LedgerRecord Rebuild(
+        string federation,
+        IPlacementKeyProtector keys,
+        IReplayFactProtector opener,
+        EvidenceManifest manifest,
+        ManifestReceipt manifestReceipt,
+        CommitSeal seal,
+        ReadOnlySpan<byte> claimedBytes,
+        EvidenceReceipt claimedReceipt,
+        ReadOnlySpan<byte> claimFactsBytes,
+        EvidenceReceipt claimFactsReceipt)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(federation);
+        ArgumentNullException.ThrowIfNull(keys);
+        ArgumentNullException.ThrowIfNull(opener);
+        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentNullException.ThrowIfNull(manifestReceipt);
+        ArgumentNullException.ThrowIfNull(seal);
+        ArgumentNullException.ThrowIfNull(claimedReceipt);
+        ArgumentNullException.ThrowIfNull(claimFactsReceipt);
+        try
+        {
+            // The seal derived again from the manifest equals the one given only if the receipt is the manifest's and the
+            // seal names it. A member receipt is of the manifest's attempt (EvidenceManifest).
+            if (!new CommitSeal(manifest, manifestReceipt, seal.Range).Equals(seal)
+                || !IsMember(manifest, claimedReceipt) || !IsMember(manifest, claimFactsReceipt))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            EvidenceRecord claimed = Genesis(claimedBytes, claimedReceipt, EvidenceTransitions.Claimed, manifest);
+            EvidenceRecord envelope = Genesis(claimFactsBytes, claimFactsReceipt, EvidenceTransitions.ClaimFacts, manifest);
+            if (claimed.Target != envelope.Target
+                || envelope.Payload is not { } payload
+                || !Names(claimed, ClaimedFactNames.ClaimFactsHash, payload.ComputeCiphertextHash())
+                || !claimed.Facts.TryGetValue(ClaimedFactNames.AdmissionId, out string? admission)
+                || !Guid.TryParseExact(admission, "D", out Guid admissionId)
+                || !string.Equals(admissionId.ToString("D"), admission, StringComparison.Ordinal))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            (ClaimFacts claim, LedgerReplayFacts image) = ClaimFacts.Open(opener, payload, envelope.RecordKey, envelope.ActivationId, admissionId);
+            PlacementFrame frame = LedgerFrame(federation, image);
+            if (!string.Equals(LedgerRecordKey(keys, frame), claimed.RecordKey, StringComparison.Ordinal)
+                || !string.Equals(ClaimFactsRecordKey(keys, frame), envelope.RecordKey, StringComparison.Ordinal)
+                || !Names(claimed, ClaimedFactNames.Fingerprint, image.Fingerprint)
+                || !Names(claimed, ClaimedFactNames.CallerScopeHash, image.CallerScopeHash)
+                || !Names(claimed, ClaimedFactNames.GrantDigest, image.GrantDigest)
+                || !Names(claimed, ClaimedFactNames.InteractionKind, image.InteractionKind)
+                || !ClaimLocks(federation, keys, image).All(manifest.AffectedKeys.Covers))
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            LedgerReplayFacts facts = image.WithClaimFactsHash(payload.ComputeCiphertextHash());
+            return LedgerRecord.Restore(
+                federation,
+                keys.ProtectLedgerLookup(frame),
+                EvidenceTransitions.Claimed,
+                claimed.Target,
+                admissionId,
+                facts,
+                claim,
+                LedgerIntent.IdentityKeysOf(facts, keys),
+                version: 0,
+                keys);
+        }
+        catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException)
+        {
+            throw new PlacementUnavailableException();
+        }
+    }
+
+    private static bool IsMember(EvidenceManifest manifest, EvidenceReceipt receipt) =>
+        manifest.Members.Any(member => member.Receipt == receipt);
+
+    // One of the claim's records: decoded against its receipt, and genesis of its ledger chain (whose PrevHash is the zero
+    // hash) with the expected transition, under the unit's activation.
+    private static EvidenceRecord Genesis(ReadOnlySpan<byte> bytes, EvidenceReceipt receipt, string transition, EvidenceManifest manifest)
+    {
+        EvidenceRecord record = EvidenceRecord.Decode(bytes, receipt);
+        return record.Stream == EvidenceStream.Ledger
+            && string.Equals(record.Transition, transition, StringComparison.Ordinal)
+            && record.Sequence == 1
+            && record.ActivationId == manifest.ActivationId
+            ? record
+            : throw new PlacementUnavailableException();
+    }
+
+    // A missing fact never agrees.
+    private static bool Names(EvidenceRecord record, string name, string expected) =>
+        record.Facts.TryGetValue(name, out string? value) && string.Equals(value, expected, StringComparison.Ordinal);
 }
