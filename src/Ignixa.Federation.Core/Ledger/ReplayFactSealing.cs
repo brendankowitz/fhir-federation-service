@@ -249,9 +249,11 @@ public sealed class ReplayFactSealing
             switch (reservation.Status)
             {
                 case EncryptionReservationStatus.Granted when late:
-                    // A grant completed after the deadline (from a counter that blocked before returning its task): the
-                    // block stays counted, as every grant is, and nothing is credited. Crediting it would be safe, since it
-                    // is durably counted; refusing it bounds how long one refill can affect its takers to the deadline.
+                    // A grant completed after the deadline fired (from a counter that blocked before returning its task):
+                    // the block stays counted, as every grant is, and nothing is credited. The deadline is a timer, so under
+                    // load it can fire later than its nominal time, and a grant completing before it fires is credited;
+                    // that is safe, since every grant is durably counted. Refusing a grant once the deadline has fired
+                    // bounds how long one refill can affect its takers.
                     lock (pool)
                     {
                         Observe(keyVersion, reservation.Count);
