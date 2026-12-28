@@ -41,7 +41,7 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         MigrationCatalog.Default.Sets.Single(set => set.Name == "unit").Scripts.Select(script => script.Id).SkipWhile(id => id != GateScript);
 
     // Every production script but the gate's: the database an upgrade to A3.4a starts from.
-    private static MigrationCatalog BeforeTheGate => new(
+    internal static MigrationCatalog BeforeTheGate => new(
         [
             .. MigrationCatalog.Default.Sets.Select(set => set.Name == "unit"
                 ? new MigrationSet(set.Name, [.. set.Scripts.TakeWhile(script => script.Id != GateScript)])
