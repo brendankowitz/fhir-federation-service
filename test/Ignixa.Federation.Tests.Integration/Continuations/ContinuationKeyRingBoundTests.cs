@@ -440,6 +440,46 @@ public sealed class ContinuationKeyRingBoundTests
         }
     }
 
+    // #191, point 1 (Copilot, :949). Without a revocation record, a read of the ring that hangs after reading a peer's
+    // revocation still has it refused, until the next whole read replaces the set; nothing is recorded or kept.
+    [Fact]
+    public async Task WithoutARecord_RingReadHungAfterAPeersRevocation_StillRefusesIt()
+    {
+        using var ring = new RingDirectory();
+        using var hung = new ManualResetEventSlim(initialState: false);
+        using SearchHost replica = SearchHost.Start(setup =>
+        {
+            Shared(setup, ring);
+            setup.Settings.Remove($"{ContinuationKeyRingSettings.SectionName}:RevocationsPath");
+            setup.ConfigureServices = services => services.AddSingleton(Bound);
+        });
+        await FirstNextAsync(replica);
+        ContinuationKeyGate keyGate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+        await UntilAsync(replica, () => Task.FromResult(keyGate.State.Outcome == KeyRingOutcome.Checked), "the ring is checked");
+        string[] before = Directory.GetFiles(ring.Path, "*.xml").Select(Path.GetFileName).ToArray()!;
+
+        RingRepositoryOf(replica).Reading = file =>
+        {
+            if (file is not null && !before.Contains(file.Name) && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                hung.Wait();
+            }
+        };
+        try
+        {
+            Guid revoked = Guid.NewGuid();
+            ring.Revoke(revoked);
+            await UntilAsync(replica, () => Task.FromResult(Refuses(replica, revoked)), "the revocation the stuck read found is refused");
+            hung.IsSet.ShouldBeFalse("the read is still stuck");
+            (await KeyRingHealthAsync(replica)).Description.ShouldNotBeNull().ShouldContain("reading its keys");
+        }
+        finally
+        {
+            hung.Set();
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
     // 9. A read of the ring's keys slower than one call's limit but within the check's ring budget succeeds: a slow but
     // working share is still read.
     [Fact]

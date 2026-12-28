@@ -829,17 +829,17 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         _onlyThisCheck.Clear();
         _ringRevocationsUnparsed = false;
         _ringRevocations = RevocationsOfTheKeyRead(sink);
+        foreach (IKey key in all)
+        {
+            _created[key.KeyId] = key.CreationDate;
+        }
+
         if (_record is null)
         {
             _revoked.Clear();
             _revoked.UnionWith(all.Where(k => k.IsRevoked).Select(k => k.KeyId));
             PublishToGate();
             return;
-        }
-
-        foreach (IKey key in all)
-        {
-            _created[key.KeyId] = key.CreationDate;
         }
 
         DateTimeOffset latest = DateTimeOffset.UtcNow + MaxClockSkew;
@@ -983,16 +983,26 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// ring's (<c>_ringCutoffs</c>): it is applied now to every key whose creation date an earlier whole read showed, to
     /// every key a later whole read shows, and recorded; a key no whole read has shown yet can't be judged until one does
     /// (the gate refuses by key id, not by creation date). One dated beyond the window is refused for this check only, as
-    /// when the read succeeds. Without a record, nothing outlives a check's read, so nothing is taken here.
+    /// when the read succeeds. Without a record, nothing outlives the next whole read: every key the read found revoked
+    /// (one by one, or by a revoke-all, among keys whose creation date a whole read showed) is refused until a whole read
+    /// replaces the set; no cutoff is kept and nothing is recorded.
     /// </summary>
     private void TakeInRevocationsFound(RingReadSink sink)
     {
+        RingRevocations found = sink.Found();
         if (_record is null)
         {
+            _onlyThisCheck.UnionWith(found.Keys);
+            foreach (DateTimeOffset cutoff in found.RevokeAll)
+            {
+                _onlyThisCheck.UnionWith(_created.Where(k => k.Value < cutoff).Select(k => k.Key));
+            }
+
+            PublishToGate();
+            RefuseServingKeyIfRevoked("the continuation key ring");
             return;
         }
 
-        RingRevocations found = sink.Found();
         DateTimeOffset latest = DateTimeOffset.UtcNow + MaxClockSkew;
         _revoked.UnionWith(found.Keys);
         foreach (DateTimeOffset cutoff in found.RevokeAll)
