@@ -276,7 +276,10 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// recording dooms the unit.
     /// </remarks>
     /// <param name="change">The change, with the facts and head lock the provider derived.</param>
-    /// <exception cref="ArgumentException">The change's head lock is not an evidence head lock.</exception>
+    /// <exception cref="ArgumentException">
+    /// The change's head lock is not an evidence head lock, or the change is a placement <c>Assigned</c> after its chain's
+    /// genesis (A3.3c-2c-1: no rebuild restores one); the unit is doomed.
+    /// </exception>
     /// <exception cref="PlacementLockWideningRequiredException">The unit does not hold the head lock; the unit is doomed.</exception>
     /// <exception cref="InvalidOperationException">The unit is no longer usable.</exception>
     internal void RecordChange(UnitChange change)
@@ -286,6 +289,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         {
             Doom();
             throw new ArgumentException("A change needs its chain's evidence head lock.", nameof(change));
+        }
+
+        // Every provider registers here, so this is the one place a later Assigned (a reassignment) is refused until a
+        // rebuild can restore one.
+        if (change.Stream == EvidenceStream.Placement && change.Transition == EvidenceTransitions.Assigned && change.Sequence != 1)
+        {
+            Doom();
+            throw new ArgumentException("A placement Assigned is only its chain's genesis.", nameof(change));
         }
 
         RequireLocks([change.HeadLock]);
