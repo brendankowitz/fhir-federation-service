@@ -771,6 +771,29 @@ A catalog write is decided by the keys its `OUTPUT` returns. A trigger, or anyth
   - `CreateEvidenceParityTests` checks that the recorded rows are those of `CreateEvidence.KeyIds` for the recorded pair.
   - The chunk boundary is covered by the unit tests only. A container case would need more than 2,000 rows in one unit.
 
+### #178 implementation (index seeks on the multi-key reads)
+
+#175 showed that a `VALUES` join under `READCOMMITTEDLOCK` against a nearly empty table can be planned as a scan. A scan asks for a shared lock on every row it passes, other units' uncommitted rows included, so a unit that holds its own rows exclusively while it waits can block, or deadlock with, a unit whose K is disjoint. #178 checks every other multi-key read the same way, and forces a seek where CI showed a scan or the issue requires one.
+
+- **What it guarantees.** Each hinted read seeks by key, so it does not scan unrelated rows. SQL Server still chooses the lock granularity, so page or table locks, or lock escalation, can still make a read wait, up to the command timeout, which is then a 503.
+- **The harness.** Another transaction holds one uncommitted, unrelated row in every table the statement reads, against otherwise nearly empty tables. The unit's lock timeout is 3 seconds, so a scan waits and ends as a 503, and a seek finishes at once. The other transaction starts after the unit opens, unless opening the unit is the read under test, so a wait is the statement's own. Each hinted read's empty or no-match case also runs with the hint, so a hint the optimizer cannot satisfy (error 8622) fails a test: a chain with no head yet, a catalog read that finds nothing, a member with no seal, and a claim-receipt read that finds no receipt.
+- **Results.** CI run 52293629350, unhinted, on 28d1ffc5:
+
+| Read | Unhinted | Now |
+|---|---|---|
+| Settlement barrier (`SqlPlacementCatalog.Barrier`: `PendingMembership` through `CROSS APPLY TOP (1)`, `Seal` through `NOT EXISTS`) | Scanned and waited | `FORCESEEK` on both |
+| Owner probe (`OwnerProbeBranch`: `Identity`, and the `ia` and `p` joins to `Assignment` and `CreatePair`), 64 registered shards | Sought | `FORCESEEK`, as #178 requires. The public paths bind few keys, so the unhinted pass is weak evidence |
+| Identity read (`IdentityBranch`: `Identity`, `ia`, `p`), one name and two | Sought | `FORCESEEK`, as for the owner probe |
+| Chain head read (`SqlPlacementUnitOfWork.ReadHead`), its `Receipt` join | Scanned and waited | `FORCESEEK` on `Receipt`: a seek on `UQ_Receipt_Position` and a key lookup for `ContentHash` |
+| Claim receipts (`SqlMutationLedger.ReadClaimReceipts`) | Scanned and waited | `FORCESEEK`: two seeks on `UQ_Receipt_Position`, each with a key lookup |
+| Latest attempt on each locked key when a unit opens (`SqlPlacementUnits.LatestAttempt`), 64 keys | Sought | Unhinted |
+| Latest attempt on a ledger read's key (`SqlMutationLedger.LatestLedgerAttempt`) | Sought | Unhinted |
+| Settlement's reads (`SqlAttemptSettler`) | Sought | Unhinted |
+
+- **The catalog's hint.** Enlisted, the catalog's read and its barrier name every table `WITH (READCOMMITTEDLOCK, FORCESEEK)`: `Assignment`, `Identity`, `CreatePair`, `ChainHead`, `PendingMembership` and `Seal`. `CatalogCounter` stays unhinted. A standalone read stays unhinted: it reads a snapshot and waits on no lock.
+- **Indexes.** Every hinted table has a key or key prefix to seek on: `PK_Identity`, `PK_Assignment`, `PK_CreatePair` (`TargetKeyId`), `PK_ChainHead`, the `(KeyClass, Keyed)` prefix of `PK_PendingMembership`, `PK_Seal`, and `UQ_Receipt_Position`, the only `Receipt` index a position can seek. No migration. An unhinted plan can change with the statistics, so the same tests keep checking the unhinted reads on every run.
+- **Evidence.** The container tests (CI only) in `CommitSequenceTests`: one per statement under the harness, and the empty and no-match cases above.
+
 ## Credentials and failure modes
 
 Keep v1 read-only per-shard credentials unchanged. Use separate per-shard identities for mutations. Give each identity only the required operations and use a separate administrative identity for moves. Role policies authorize interaction, type, and placement before dispatch. Do not enable a grant that the backend cannot enforce independently. Reject SMART tokens as in v1. Use the same exact HTTPS origin and base-path policy for every backend hop. Never forward caller tokens or follow redirects. Block other writers to managed resources through backend authorization, including direct writes at URLs published by D1. Audit caller, operation, placement, epoch, correlation ID, and outcome to a protected sink. Exclude payloads, credential material, and raw idempotency keys.

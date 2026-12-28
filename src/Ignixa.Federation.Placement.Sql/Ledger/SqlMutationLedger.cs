@@ -76,11 +76,14 @@ internal sealed class SqlMutationLedger : IMutationLedger
         ORDER BY p.[AttemptSeq] DESC;
         """;
 
-    // The receipts of the claim's two genesis records, ClaimFacts and Claimed, by their positions.
-    private const string ReadClaimReceipts =
+    // The receipts of the claim's two genesis records, ClaimFacts and Claimed, by their positions: two seeks on
+    // UQ_Receipt_Position, each with a key lookup for ContentHash (FORCESEEK, #178). Unhinted, a nearly empty Receipt was
+    // scanned and waited on another unit's uncommitted receipts (CI run 52293629350). Internal for its plan test: a read
+    // that finds no receipt is a 503 by design, as a statement that cannot be planned would be.
+    internal const string ReadClaimReceipts =
         """
         SELECT [RecordKey], [AttemptId], [ContentHash]
-        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK)
+        FROM [unit].[Receipt] WITH (READCOMMITTEDLOCK, FORCESEEK)
         WHERE [Stream] = @stream AND [Sequence] = 1 AND [RecordKey] IN (@claimed, @claimFacts);
         """;
 

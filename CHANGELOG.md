@@ -287,6 +287,15 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition
   is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
   no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
+- **Placement SQL: index seeks on the multi-key reads (#178; catalog commits still refused).** The settlement barrier,
+  the catalog's owner probe and identity read, the chain head read's `Receipt` join and the ledger's claim-receipt read
+  now read `WITH (READCOMMITTEDLOCK, FORCESEEK)` in a unit. Unhinted, CI showed the barrier, the `Receipt` join and the
+  claim-receipt read scanning nearly empty tables and waiting on another unit's uncommitted, unrelated rows, which can
+  block or deadlock two units with disjoint keys. A seek by key does not scan unrelated rows; SQL Server still chooses
+  the lock granularity, so page or table locks, or lock escalation, can still make a read wait, up to the command
+  timeout, which is then a 503. The latest-attempt reads and settlement's reads sought unhinted and stay unhinted;
+  standalone catalog reads read a snapshot and stay unhinted. No migration and no grant change. See
+  [write placement](docs/vnext/write-placement.md#178-implementation-index-seeks-on-the-multi-key-reads).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
   row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same

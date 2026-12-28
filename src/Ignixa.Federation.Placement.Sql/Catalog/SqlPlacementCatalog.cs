@@ -76,7 +76,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         "i.[IdentityKeyId], i.[ShardAlias], i.[ResourceType], i.[ResourceId], i.[PlacementKeyId], i.[PlacementEpoch], i.[State], i.[ReservationOwner], "
         + "ia.[PlacementKeyId], ia.[PlacementKey], ia.[ShardAlias], ia.[PlacementEpoch], ia.[Version], p.[SentinelKeyId], p.[ExpectedOwner]";
 
-    // i's own key's assignment and the pair i is the target of. {hint} is the read's lock hint.
+    // i's own key's assignment and the pair i is the target of. {hint} is the read's table hint.
     private const string IdentityJoins =
         "LEFT JOIN [placement].[Assignment] ia{hint} ON ia.[PlacementKeyId] = i.[PlacementKeyId] "
         + "LEFT JOIN [placement].[CreatePair] p{hint} ON p.[TargetKeyId] = i.[IdentityKeyId]";
@@ -117,7 +117,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         + " FROM [unit].[ChainHead] h{hint} WHERE h.[Stream] = 0 AND h.[RecordKey] = @head";
 
     // The latest attempt on any consumed key that has no seal. {keys} is a VALUES list of (class, keyed) parameters;
-    // {hint} is the read's lock hint, as for the data read.
+    // {hint} is the read's table hint, as for the data read.
     private const string Barrier =
         """
         SELECT TOP (1) p.[AttemptId]
@@ -630,7 +630,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         // pin ROWCOUNT inside the batch, so a nonzero session SET ROWCOUNT cannot silently drop a row it decides from.
         // Every read binds a parameter, so SqlClient runs it through sp_executesql, and a SET there reverts when the batch
         // returns: the session's own setting is left as it was.
-        string text = "SET ROWCOUNT 0; " + string.Join(" UNION ALL ", branches).Replace("{hint}", session.LockHint, StringComparison.Ordinal) + ";";
+        string text = "SET ROWCOUNT 0; " + string.Join(" UNION ALL ", branches).Replace("{hint}", session.TableHint, StringComparison.Ordinal) + ";";
 
         return await PlacementSqlBoundary.RunAsync(
                 async () =>
@@ -698,7 +698,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         }
 
         string values = string.Join(", ", keys.Select((_, n) => string.Create(CultureInfo.InvariantCulture, $"(@c{n}, @k{n})")));
-        string text = Barrier.Replace("{keys}", values, StringComparison.Ordinal).Replace("{hint}", session.LockHint, StringComparison.Ordinal);
+        string text = Barrier.Replace("{keys}", values, StringComparison.Ordinal).Replace("{hint}", session.TableHint, StringComparison.Ordinal);
         object? latest = await PlacementSqlBoundary.RunAsync(
                 async () =>
                 {
@@ -891,9 +891,12 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     private readonly record struct Session(SqlConnection Connection, SqlTransaction Transaction, bool Enlisted)
     {
-        // Enlisted, every row is latest-committed, so the rows under the unit's K cannot change under it. Standalone, no
-        // hint: each statement reads one READ_COMMITTED_SNAPSHOT snapshot and waits on no other transaction's locks.
-        public string LockHint => Enlisted ? " WITH (READCOMMITTEDLOCK)" : string.Empty;
+        // Enlisted, every row is latest-committed, so the rows under the unit's K cannot change under it, and every table
+        // is sought by key (FORCESEEK, #178): a scan would ask for a shared lock on other units' uncommitted, unrelated
+        // rows and wait for them (the barrier did, unhinted, in CI run 52293629350). Each table here has a key or key
+        // prefix to seek on. Standalone, no hint: each statement reads one READ_COMMITTED_SNAPSHOT snapshot and waits on
+        // no other transaction's locks, whatever its access path.
+        public string TableHint => Enlisted ? " WITH (READCOMMITTEDLOCK, FORCESEEK)" : string.Empty;
     }
 
     private sealed record CatalogRead(long? Counter, StoredAssignment? KeyAssignment, IReadOnlyList<StoredIdentity> Identities, long? HeadSequence);
