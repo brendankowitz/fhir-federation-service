@@ -29,14 +29,14 @@ namespace Ignixa.Federation.Core.Placement;
 /// generation, so they are additional defence only and never replace exclusion.
 /// </para>
 /// <para>
-/// The log is the authority: each shard's immutable, hash-chained, ordered log of register entries is the only
-/// authority for everything this contract reads or records. Any mutable state record a provider keeps is an optional
-/// projection of that log, never independent authority. After a crash between appending an entry and updating such a
-/// projection, the log wins. A competing request first reconciles the entry already in the log, replaying it if
+/// The register's immutable records are the only authority: each shard's hash-chained, ordered log for its lineage,
+/// recoveries, bindings and markers, together with the federation's genesis and the uniqueness claims for aliases,
+/// tokens and markers. Any mutable state record a provider keeps is an optional projection of them, never independent
+/// authority. After a crash between appending an entry and updating such a projection, the log wins. A competing request first reconciles the entry already in the log, replaying it if
 /// identical, before it attempts a successor. Neither a replay nor a stale projection ever moves a shard's state
 /// backwards. A hash chain cannot detect a cleanly truncated suffix without a surviving witness, such as a sealed
-/// receipt or pin recording a later position, so continuity is proved by <see cref="LineageHistory.Contains"/> against
-/// those witnesses, never by the chain alone.
+/// receipt or pin recording a later position, so continuity is checked by <see cref="LineageHistory.Contains"/> against
+/// those witnesses, which must themselves be independently trustworthy (Addendum 16 §4), never by the chain alone.
 /// </para>
 /// <para>
 /// One recovery runs in this order: <see cref="CloseAsync"/> records <see cref="LineageRecoveryStep.Closed"/>, only
@@ -137,7 +137,10 @@ public interface IBackendLineageAuthority
     /// The receipt of the recovery's latest recorded step and its standing at the time of the read; or
     /// <see langword="null"/> when the register has never recorded that recovery for the shard.
     /// </returns>
-    /// <remarks>Recovery only. The result is a receipt, never permission.</remarks>
+    /// <remarks>
+    /// Recovery only. The result is a read; its <see cref="RecordedRecovery.Receipt"/> is the recorded receipt. Neither
+    /// is permission.
+    /// </remarks>
     /// <exception cref="PlacementUnavailableException">The register is unreadable.</exception>
     Task<RecordedRecovery?> GetRecoveryAsync(ShardAlias shard, Guid recoveryId, CancellationToken cancellationToken);
 
