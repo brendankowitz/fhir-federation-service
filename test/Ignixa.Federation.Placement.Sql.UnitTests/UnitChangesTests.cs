@@ -1,4 +1,5 @@
 using Ignixa.Federation.Core.Evidence;
+using Ignixa.Federation.Core.Ledger;
 using Ignixa.Federation.Core.Placement;
 using Ignixa.Federation.Core.Shards;
 using Ignixa.Federation.Placement.Sql.Units;
@@ -187,6 +188,21 @@ public sealed class UnitChangesTests
         };
 
         UnitChanges.ClaimFactsAgree(drafts).ShouldBeFalse();
+    }
+
+    // #169: the order of CommitAsync's freeze rules, held as pure calls. An Administered with no census Claimed on its chain
+    // binds and has no claim to pair, so the census binding is the first rule to refuse it (the AdministeredAgreement
+    // stage); the container test drives this unit through the real freeze.
+    [Fact]
+    public void AnAdministeredWithoutACensusClaim_PassesBindAndClaimFacts_AndOnlyTheCensusBindingRefusesIt()
+    {
+        UnitChange[] changes = [Change(KeyA, 1, EvidenceTransitions.Dispatched), Change(KeyA, 2, EvidenceTransitions.Administered)];
+        EvidenceDraft[] drafts = [Draft(KeyA, 1, EvidenceTransitions.Dispatched), Draft(KeyA, 2, EvidenceTransitions.Administered)];
+
+        EvidenceDraft[] bound = UnitChanges.Bind(changes, drafts, Activation);
+
+        UnitChanges.ClaimFactsAgree(bound).ShouldBeTrue();
+        AdministeredClaims.AgreeAtFreeze(bound).ShouldBeFalse();
     }
 
     private static EvidenceDraft ClaimFactsDraft(ProtectedPayload payload) => Draft(KeyA, 1, EvidenceTransitions.ClaimFacts, payload: payload);

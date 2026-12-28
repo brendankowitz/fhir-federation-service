@@ -629,6 +629,24 @@ public sealed class DispatchStateTests
             DispatchState.Restore(Claim(X).Binding, transition, deadline, commitment, authority));
     }
 
+    // A census claim's terminal (#169, Addendum 12) is not a dispatch state: Restore refuses it however it is presented,
+    // so no restored state exists to authorize and a census claim can never reach Dispatched. The Claimed control
+    // proves the refusal is the transition's, not the inputs'.
+    [Fact]
+    public void Restore_RefusesAdministered_SoACensusTerminalCanNeverBeAuthorized()
+    {
+        Should.Throw<ArgumentException>(() =>
+                DispatchState.Restore(Claim(X).Binding, EvidenceTransitions.Administered, null, null, null))
+            .Message.ShouldStartWith("Not a dispatch ledger transition.");
+        Should.Throw<ArgumentException>(() => DispatchState.Restore(
+                Claim(X).Binding, EvidenceTransitions.Administered, Deadline, PermitCommitment.Parse(2, new string('e', 64)), Authority))
+            .Message.ShouldStartWith("Not a dispatch ledger transition.");
+
+        DispatchState claimed = DispatchState.Restore(Claim(X).Binding, EvidenceTransitions.Claimed, null, null, null);
+        claimed.Authorize(new ClaimAuthorization(claimed, Authority, Fingerprint), Deadline)
+            .Transition.ShouldBe(EvidenceTransitions.Dispatched);
+    }
+
     [Fact]
     public void Restore_ClaimedNeedsItsOwnUnitIssuedAuthorizationAndReturnsOnlyState()
     {
