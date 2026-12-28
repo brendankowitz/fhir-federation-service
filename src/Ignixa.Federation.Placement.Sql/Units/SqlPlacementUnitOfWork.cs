@@ -94,9 +94,12 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private readonly Guid? _unsettled;
     private readonly List<UnitChange> _changes = [];
 
-    // A3.3c-1 (Addendum 9 R3): the bindings of the claims this unit won, and the create pairs it reserved, matched at freeze.
-    private readonly List<AdmissionBinding> _winningClaims = [];
+    // A3.3c-1 (Addendum 9 R3): the claims this unit won, and the create pairs it reserved, matched at freeze.
+    private readonly List<LedgerIntent> _winningClaims = [];
     private readonly List<ReservedCreate> _reservedCreates = [];
+
+    // A3.3c-2b: every catalog write the unit made, as the catalog recorded it, read back at freeze.
+    private readonly List<CatalogWrite> _catalogWrites = [];
     private State _state = State.Open;
     private bool _hasEffectiveChange;
     private bool _deadlockVictim;
@@ -159,10 +162,20 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
 
     /// <summary>
     /// Gets the freeze-time create pair match's result (Addendum 9 R3): <see langword="null"/> until <see cref="CommitAsync"/>
-    /// reaches it, then whether every reserved pair matched a create entry of the unit's winning claims. Both a mismatch and
-    /// the later catalog commit refusal are the same payload-free 503, so this tells which one refused the unit.
+    /// reaches it, then whether the newly reserved pairs equal, as whole pairs (target and epoch, sentinel, key, owner), exactly
+    /// the pairs <see cref="CreateEvidence.PairsOf"/> derives from the unit's winning claims. Both a mismatch and the later catalog
+    /// commit refusal are the same payload-free 503, so this tells which one refused the unit.
     /// </summary>
     internal bool? CreatePairsMatched { get; private set; }
+
+    /// <summary>
+    /// Gets the freeze-time catalog read-back's result (A3.3c-2b): <see langword="null"/> until <see cref="CommitAsync"/>
+    /// reaches it, or when the read itself failed; then whether every catalog row the unit wrote read back exactly as the
+    /// catalog recorded it, and the recorded writes are exactly the unit's Placement-stream changes
+    /// (<see cref="CatalogReadBack"/>). A unit refused there has <see cref="RefusedAt"/>
+    /// <see cref="SqlUnitStage.CatalogReadBack"/> and never reaches the pair match.
+    /// </summary>
+    internal bool? CatalogRowsVerified { get; private set; }
 
     /// <summary>
     /// Gets the first catalog version <c>[placement].[InsertAttempt]</c> allocated to this unit's attempt: <see langword="null"/>
@@ -210,21 +223,42 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// <summary>Gets the changes registered so far, in order; a provider builds its drafts from its own.</summary>
     internal IReadOnlyList<UnitChange> Changes => _changes;
 
-    /// <summary>Registers the binding of a claim the unit won, for the freeze-time create pair match.</summary>
-    /// <param name="binding">The winning claim's admission binding.</param>
-    internal void RecordWinningClaim(AdmissionBinding binding)
+    /// <summary>Registers a claim the unit won, for the freeze-time create pair match.</summary>
+    /// <param name="claim">The winning claim; its claim facts name the pairs it must have reserved.</param>
+    internal void RecordWinningClaim(LedgerIntent claim)
     {
-        ArgumentNullException.ThrowIfNull(binding);
-        _winningClaims.Add(binding);
+        ArgumentNullException.ThrowIfNull(claim);
+        _winningClaims.Add(claim);
     }
 
-    /// <summary>Registers a create pair the unit reserved, for the freeze-time match against its winning claims.</summary>
+    /// <summary>
+    /// Registers a create pair the unit reserved: for the freeze-time match against its winning claims, and its two
+    /// identity rows and pair row for the freeze-time read-back, so the read-back checks exactly the pair the match sees.
+    /// </summary>
     /// <param name="pair">The reserved pair, as the catalog returned it.</param>
-    internal void RecordReservedCreate(ReservedCreate pair)
+    /// <param name="ids">The keyed ids the reservation wrote its rows under, from the locks it already holds.</param>
+    internal void RecordReservedCreate(ReservedCreate pair, CreateKeyIds ids)
     {
         ArgumentNullException.ThrowIfNull(pair);
+        _catalogWrites.Add(CatalogWrite.Reserve(pair, ids));
         _reservedCreates.Add(pair);
     }
+
+    /// <summary>Registers an assignment a claim inserts, for the freeze-time read-back.</summary>
+    /// <param name="assignment">The assignment inserted.</param>
+    /// <param name="placementKeyId">The keyed id it is inserted under, from the lock the claim already holds.</param>
+    internal void RecordClaimedAssignment(Assignment assignment, string placementKeyId) =>
+        _catalogWrites.Add(CatalogWrite.Claim(assignment, placementKeyId));
+
+    /// <summary>Registers an identity row a transition leaves, for the freeze-time read-back.</summary>
+    /// <param name="written">The row after the transition.</param>
+    /// <param name="identityKeyId">The row's keyed id, from the lock the transition already holds.</param>
+    /// <param name="placementKeyId">The keyed id of the row's key, as the transition's update names it.</param>
+    internal void RecordIdentityTransition(IdentityRecord written, string identityKeyId, string placementKeyId) =>
+        _catalogWrites.Add(CatalogWrite.Transition(written, identityKeyId, placementKeyId));
+
+    /// <summary>Gets the catalog writes registered so far, in order.</summary>
+    internal IReadOnlyList<CatalogWrite> CatalogWrites => _catalogWrites;
 
     /// <summary>
     /// Registers a sealable effective change a provider makes through the unit. <see cref="CommitAsync"/> matches the
@@ -334,9 +368,34 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _commitStarted = true;
         EvidenceDraft[] frozen = [.. evidence];
 
-        // At freeze, before any evidence append (Addendum 9 R3): every newly reserved create pair matches exactly one create
-        // entry of the claims this unit won, with the owner derived from that claim's ledger key. Anything missing,
-        // ambiguous or differing aborts the unit.
+        // At freeze, before the pair match and any evidence append (A3.3c-2b): every catalog row the unit wrote reads back,
+        // under F and K and before C, exactly as the catalog recorded it, and the recorded writes are exactly what the
+        // unit's Placement-stream changes say it wrote. A write is decided by the keys its OUTPUT returns, which a trigger
+        // that alters the stored row does not change; this is where such a row is refused.
+        try
+        {
+            CatalogRowsVerified = await CatalogReadBack.VerifyAsync(
+                    _connection, _transaction, _units.CommandTimeoutSeconds, _catalogWrites, _changes, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            // A store failure or the caller's cancellation, before COMMIT: payload-free, as every staging failure is.
+            RefusedAt = SqlUnitStage.CatalogReadBack;
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        if (!CatalogRowsVerified.Value)
+        {
+            RefusedAt = SqlUnitStage.CatalogReadBack;
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        // At freeze, before any evidence append (Addendum 9 R3): the newly reserved pairs equal, as whole pairs (target and
+        // epoch, sentinel, key, owner), exactly the pairs CreateEvidence.PairsOf derives from the claims this unit won. A
+        // missing, extra, duplicate or differing pair aborts the unit.
         CreatePairsMatched = CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates);
         if (!CreatePairsMatched.Value)
         {
@@ -579,12 +638,13 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
         _stage = SqlUnitStage.CatalogCommitRefusal;
 
-        // The catalog commit refusal (Addendum 9 R2), last before COMMIT: nothing runs between it and COMMIT, and its
-        // failure rolls everything back, the attempt, its allocated range and the counter included. A catalog unit has
-        // appended its evidence by now, which stays in the store as orphans, noncanonical because no attempt row refers to
-        // them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can rebuild commits (Assigned
-        // and Reserved members explained by a winning single create), and transitions and standalone assignments stay
-        // refused individually (Addendum 9 R2).
+        // The catalog commit refusal (Addendum 9 R2), the last staging rule: only CommitTransactionAsync's preflight (the
+        // caller's cancellation and the liveness probe, RefusedAt = CommitPreflight), which writes nothing, runs between
+        // it and COMMIT. Its failure rolls everything back, the attempt, its allocated range and the counter included. A
+        // catalog unit has appended its evidence by now, which stays in the store as orphans, noncanonical because no
+        // attempt row refers to them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can
+        // rebuild commits (Assigned and Reserved members explained by a winning single create), and transitions and
+        // standalone assignments stay refused individually (Addendum 9 R2).
         if (manifest.CatalogMutations.Count != 0 || _hasEffectiveChange)
         {
             throw new PlacementUnavailableException();

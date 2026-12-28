@@ -30,10 +30,12 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
             }
         }
 
-        // A link is never followed, so its content is never read: one row per name.
+        // A link, a directory or a link to a directory is never followed, so its content is never read: one row per name.
         foreach (string name in names)
         {
             data.Add("link", name, "not-read");
+            data.Add("directory", name, "not-read");
+            data.Add("directory-link", name, "not-read");
         }
 
         return data;
@@ -87,7 +89,7 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
         };
         RevocationRecordStatus status = name is "beyond-skew" or "unreadable" || (contentRead && content == "beyond-skew")
             ? RevocationRecordStatus.Invalid
-            : kind == "link" ? RevocationRecordStatus.Unavailable : RevocationRecordStatus.Read;
+            : kind != "file" ? RevocationRecordStatus.Unavailable : RevocationRecordStatus.Read;
         bool damaged = kind == "file" && status == RevocationRecordStatus.Read && content != "matches";
         HashSet<Guid> refused = [t.G, .. fromName, .. fromContent];
 
@@ -105,26 +107,42 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
         string path = Path.Combine(ring.Record.Path, fileName);
         using var elsewhere = new RecordDirectory(provisioned: false);
         Action? giveBack = null;
-        if (kind == "link")
+        if (kind is "link" or "directory-link")
         {
             string target = Path.Combine(elsewhere.Path, fileName);
-            SharedFiles.WriteAllBytes(target, bytes);
+            if (kind == "link")
+            {
+                SharedFiles.WriteAllBytes(target, bytes);
+            }
+            else
+            {
+                Directory.CreateDirectory(target);
+                SharedFiles.WriteAllBytes(Path.Combine(target, RevocationEntry.ForKey(t.Kc, now).FileName), bytes);
+            }
+
             try
             {
-                File.CreateSymbolicLink(path, target);
+                _ = kind == "link" ? File.CreateSymbolicLink(path, target) : Directory.CreateSymbolicLink(path, target);
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
                 Assert.Skip($"Creating a symbolic link needs a privilege this host lacks ({ex.GetType().Name}).");
             }
         }
+        else if (kind == "directory")
+        {
+            Directory.CreateDirectory(path);
+            SharedFiles.WriteAllBytes(Path.Combine(path, RevocationEntry.ForKey(t.Kc, now).FileName), bytes);
+        }
+        else if (content == "unreadable")
+        {
+            // Unreadable from the moment it has its name: a check landing in between would read it and rightly refuse Kc for
+            // good, which this row says it never learns.
+            giveBack = WriteUnreadable(path, bytes);
+        }
         else
         {
             SharedFiles.WriteAllBytes(path, bytes);
-            if (content == "unreadable")
-            {
-                giveBack = DenyReading(path);
-            }
         }
 
         try
@@ -151,7 +169,15 @@ public sealed class ContinuationRevocationRecordReadTableTests(RecordReadTemplat
         finally
         {
             giveBack?.Invoke();
-            SharedFiles.Delete(path);
+            if (kind is "directory" or "directory-link")
+            {
+                // A link to a directory is removed as a link; its target is left alone.
+                Directory.Delete(path, recursive: kind == "directory");
+            }
+            else
+            {
+                SharedFiles.Delete(path);
+            }
         }
 
         // A clean check: every subject still refused, a name's written back, a doubtful one never recorded nor revoked on the

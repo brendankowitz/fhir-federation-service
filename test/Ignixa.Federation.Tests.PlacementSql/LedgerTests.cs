@@ -280,9 +280,9 @@ public sealed class LedgerTests(SqlServerContainer sql)
     /// sees the wrong rows, which is what the check reads; a fresh connection finds neither the intent nor any identity.
     /// </summary>
     /// <remarks>
-    /// Every claimable intent binds exactly one identity until the catalog slice admits a multi-identity claim, so SET
-    /// ROWCOUNT cannot truncate a claim's identity insert yet; the multi-identity SET ROWCOUNT versions of this test and of
-    /// the read below return in the catalog slice.
+    /// Every claimable intent binds exactly one identity until #170 admits a multi-identity claim, so SET ROWCOUNT cannot
+    /// truncate a claim's identity insert yet; the multi-identity SET ROWCOUNT versions of this test and of the read below
+    /// return with #170.
     /// </remarks>
     [Theory]
     [InlineData(
@@ -538,8 +538,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
 
     // A read whose identity rows are not exactly the ones the sealed facts recompute is refused, never returned as a smaller
     // or larger identity set: one row too few (as a truncated read would see) or one too many. The rows are changed after
-    // a committed one-identity claim; the SET ROWCOUNT version of this test returns with multi-identity claims in the
-    // catalog slice.
+    // a committed one-identity claim; the SET ROWCOUNT version of this test returns with #170's multi-identity claims.
     [Theory]
     [InlineData("DELETE FROM [ledger].[OperationIdentity];", 0)]
     [InlineData(
@@ -1467,6 +1466,12 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (NEWID(), N'x', 'Closed', 0, 'k');",
             "UPDATE [unit].[Activation] SET [PublishedWatermark] = 1;",
             "DELETE FROM [unit].[Activation];",
+            "SELECT COUNT(*) FROM [unit].[GateTransition];",
+            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 99, 'Close', NEWID(), NEWID(), NULL);",
+            "DELETE FROM [unit].[GateTransition];",
+            "SELECT COUNT(*) FROM [unit].[Publication];",
+            "INSERT INTO [unit].[Publication] ([ActivationId], [Watermark]) VALUES (NEWID(), 0);",
+            "DELETE FROM [unit].[Publication];",
             "UPDATE [unit].[Attempt] SET [CatalogCount] = 0;",
             "DELETE FROM [unit].[Attempt];",
             "UPDATE [unit].[Receipt] SET [ContentHash] = [ContentHash];",
@@ -1486,6 +1491,21 @@ public sealed class LedgerTests(SqlServerContainer sql)
         {
             SqlException error = await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, statement), statement);
             error.Number.ShouldBeOneOf([PermissionDenied, ColumnPermissionDenied], statement);
+        }
+
+        // The gate's columns and tables take no UPDATE from the runtime. Each probe assigns constants and filters on no
+        // column, so it reads nothing: a missing SELECT cannot be what refuses it, and the refusal names UPDATE.
+        foreach (string update in new[]
+        {
+            "UPDATE [unit].[Activation] SET [GateVersion] = 1;",
+            "UPDATE [unit].[Activation] SET [ApprovalId] = NULL;",
+            "UPDATE [unit].[GateTransition] SET [Kind] = 'Close';",
+            "UPDATE [unit].[Publication] SET [Watermark] = 0;",
+        })
+        {
+            SqlException error = await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, update), update);
+            error.Number.ShouldBe(PermissionDenied, update);
+            error.Message.ShouldContain("UPDATE permission", Case.Sensitive, update);
         }
 
         await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, "CREATE TABLE [ledger].[Extra] ([Id] int NOT NULL);"));
@@ -1527,10 +1547,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
     // work's fence F requires, then the unit opener.
     private static async Task<SqlPlacementUnits> UnitsAsync(TestDatabase db, string keyId = LedgerFixture.KeyId, string? connectionString = null)
     {
-        await db.ExecuteAsync(
-            "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
-            new SqlParameter("@activation", UnitActivation),
-            new SqlParameter("@keyId", keyId));
+        if (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];") == 0)
+        {
+            await OpenActivation.InsertAsync(db, UnitActivation, keyId);
+        }
+
         return OpenerFor(connectionString ?? db.ConnectionString, keyId);
     }
 
@@ -1761,8 +1782,8 @@ public sealed class LedgerTests(SqlServerContainer sql)
         Guid admission = Guid.NewGuid();
         QualifiedIdentity[] frozen = identities ?? fixture.Identities;
 
-        // The fixture's kind is "update", a standalone update that binds one identity. A claim of more is a transaction's,
-        // which no claim admits until the catalog slice.
+        // The fixture's kind is "update", a standalone update that binds one identity. A standalone create is now claimable
+        // too, but it also binds one identity. A claim of more is a transaction's, which no claim admits until #170.
         return LedgerIntent.Create(
             LedgerFixture.Federation,
             new AdmissionBinding(fixture.LedgerKey, admission, fixture.Fingerprint, fixture.Target, DispatchInteraction.Update, frozen),

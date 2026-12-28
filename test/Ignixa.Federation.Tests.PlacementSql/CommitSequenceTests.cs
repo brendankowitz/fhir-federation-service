@@ -423,11 +423,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     public static TheoryData<string> ReservedPairOwners => ["no claim", "the winning claim's owner", "another claim's owner"];
 
     // A3.3c-1 (Addendum 9 R3), through the real catalog: a reservation records its pair in the unit before it writes, so
-    // the freeze-time match sees it. The ledger admits only update and delete claims, which bind no sentinel, so no
-    // winning claim in this slice has a create entry for a pair to match: a reserved pair is unmatched whatever its owner,
-    // with no claim, beside a winning update claim whose owner it carries, or beside one with another claim's owner. The
-    // unit is refused at the match (CreatePairsMatched false), before the catalog refusal (R2) is reached. A pair that
-    // matches becomes reachable only once creates can be claimed (#118's catalog slice).
+    // the freeze-time match sees it. An update claim binds no sentinel and owes no pair, so a reserved pair is unmatched
+    // whatever its owner: with no claim, beside a winning update claim whose owner it carries, or beside one with another
+    // claim's owner. The unit is refused at the match (CreatePairsMatched false), before the catalog refusal (R2) is
+    // reached. A create claim's own pair, which does match, is below.
     [Theory]
     [MemberData(nameof(ReservedPairOwners))]
     public async Task AReservationThroughTheCatalog_WithNoCreateClaimToMatch_IsRefusedAtFreeze(string owner)
@@ -455,6 +454,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, reservationOwner, unit, Ct);
 
             await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], Ct));
+            unit.CatalogRowsVerified.ShouldBe(true, "A3.3c-2b: the untampered rows read back as recorded, before the match");
             unit.CreatePairsMatched.ShouldBe(false, "the reserved pair has no create entry to match");
             unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
             unit.AllocatedCatalogFirst.ShouldBeNull("refused before the attempt insert");
@@ -467,6 +467,175 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Record).ShouldBe(0);
         store.Count(Boundary.Manifest).ShouldBe(0);
         (await CounterAsync(db)).ShouldBe(0, "as before the unit");
+    }
+
+    // A test-owned AFTER trigger alters a stored catalog row after its write, while the write's OUTPUT still reports the
+    // keys it expects, so the catalog's own write check passes. Each is a value only the stored row can show.
+    private const string OtherOwner = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    public static TheoryData<string> CatalogTampers =>
+        ["assignment version", "identity owner", "identity epoch", "pair index", "pair owner", "identity state"];
+
+    // A3.3c-2b: at freeze, before the pair match and before any append, the unit reads back every catalog row it wrote and
+    // requires each to be exactly as the catalog recorded it. A row a trigger altered under the unit's K is refused there:
+    // 503, rolled back, CatalogRowsVerified false, the match never reached, and nothing appended.
+    [Theory]
+    [MemberData(nameof(CatalogTampers))]
+    public async Task ACatalogRowATriggerAlters_WhileItsOutputReportsTheKeys_IsRefusedAtTheReadBack(string tamper)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var committed = new IdentityRecord(CatalogTarget, CatalogKey, 1, IdentityState.Committed, ReservationOwner.Parse(new string('a', 64)));
+        if (tamper == "identity state")
+        {
+            await SeedCommittedIdentityAsync(db, committed);
+        }
+
+        string quarantined = ((byte)IdentityState.Quarantined).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        await db.ExecuteAsync(tamper switch
+        {
+            "assignment version" =>
+                "CREATE TRIGGER [placement].[TamperAssignment] ON [placement].[Assignment] AFTER INSERT AS BEGIN SET NOCOUNT ON; "
+                + "UPDATE a SET [Version] = a.[Version] + 1 FROM [placement].[Assignment] a JOIN inserted n ON n.[PlacementKeyId] = a.[PlacementKeyId]; END;",
+            "identity owner" =>
+                "CREATE TRIGGER [placement].[TamperIdentity] ON [placement].[Identity] AFTER INSERT AS BEGIN SET NOCOUNT ON; "
+                + $"UPDATE i SET [ReservationOwner] = {OtherOwner} FROM [placement].[Identity] i JOIN inserted n ON n.[IdentityKeyId] = i.[IdentityKeyId]; END;",
+            "identity epoch" =>
+                "CREATE TRIGGER [placement].[TamperIdentity] ON [placement].[Identity] AFTER INSERT AS BEGIN SET NOCOUNT ON; "
+                + "UPDATE i SET [PlacementEpoch] = i.[PlacementEpoch] + 1 FROM [placement].[Identity] i JOIN inserted n ON n.[IdentityKeyId] = i.[IdentityKeyId]; END;",
+            "pair index" =>
+                "CREATE TRIGGER [placement].[TamperPair] ON [placement].[CreatePair] AFTER INSERT AS BEGIN SET NOCOUNT ON; "
+                + "UPDATE p SET [TargetKeyId] = p.[SentinelKeyId], [SentinelKeyId] = p.[TargetKeyId] FROM [placement].[CreatePair] p JOIN inserted n ON n.[TargetKeyId] = p.[TargetKeyId]; END;",
+            "pair owner" =>
+                "CREATE TRIGGER [placement].[TamperPair] ON [placement].[CreatePair] AFTER INSERT AS BEGIN SET NOCOUNT ON; "
+                + $"UPDATE p SET [ExpectedOwner] = {OtherOwner} FROM [placement].[CreatePair] p JOIN inserted n ON n.[TargetKeyId] = p.[TargetKeyId]; END;",
+            _ =>
+                "CREATE TRIGGER [placement].[TamperState] ON [placement].[Identity] AFTER UPDATE AS BEGIN SET NOCOUNT ON; "
+                + $"UPDATE i SET [State] = {quarantined} FROM [placement].[Identity] i JOIN inserted n ON n.[IdentityKeyId] = i.[IdentityKeyId]; END;",
+        });
+        (int Attempts, int Assignments, string States) before = await CatalogRowsAsync(db);
+        long counterBefore = await CounterAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
+        {
+            if (tamper == "identity state")
+            {
+                await catalog.TransitionAsync(committed, IdentityState.Retired, unit, Ct);
+            }
+            else
+            {
+                await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
+                await catalog.ReserveCreateAsync(CatalogTarget, CatalogSentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
+            }
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+            unit.CatalogRowsVerified.ShouldBe(false, tamper);
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogReadBack, "the read-back, before the match and R2");
+            unit.CreatePairsMatched.ShouldBeNull("the match is never reached");
+            unit.AllocatedCatalogFirst.ShouldBeNull("refused before the attempt insert");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        store.Count(Boundary.Record).ShouldBe(0, "the read-back runs before any append");
+        store.Count(Boundary.Manifest).ShouldBe(0);
+        (await CatalogRowsAsync(db)).ShouldBe(before, "every catalog write rolled back");
+        (await CounterAsync(db)).ShouldBe(counterBefore);
+    }
+
+    // A3.3c-2b, Q6: a unit that reserves an identity and then transitions the same identity is refused. The read-back
+    // checks each row against the one write that produced it, so a row written twice in one unit cannot be verified and is
+    // refused at freeze; but the catalog refuses first, at the transition: the reserved identity's chain has no committed
+    // head until its unit commits, and a transition must follow one. The transition is a 503 that dooms the unit, whose
+    // commit is then refused as unusable; nothing is appended or kept.
+    [Fact]
+    public async Task ReservingAnIdentity_ThenTransitioningIt_InOneUnit_IsRefused()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlPlacementCatalog catalog = Catalog(units);
+        (int Attempts, int Assignments, string States) before = await CatalogRowsAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
+        {
+            await catalog.ClaimAsync(CatalogKey, CatalogShard, 0, unit, Ct);
+            ReservedCreate reserved = await catalog.ReserveCreateAsync(
+                CatalogTarget, CatalogSentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct);
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => catalog.TransitionAsync(reserved.Target, IdentityState.Committed, unit, Ct));
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync(UnitDrafts.Of(unit), Ct));
+            unit.CommitStarted.ShouldBeFalse("the doomed unit never freezes");
+        }
+
+        store.Count(Boundary.Record).ShouldBe(0);
+        store.Count(Boundary.Manifest).ShouldBe(0);
+        (await CatalogRowsAsync(db)).ShouldBe(before, "the doomed unit rolled back");
+    }
+
+    // A3.3c-2b: the read-back must seek each key, never scan. A second connection holds an uncommitted, unrelated row in
+    // each catalog table. A unit reading back 400 keys (100 assignments, 200 identities, 100 pairs) against those nearly
+    // empty tables (where an unhinted plan favours a scan) must finish within a short command timeout: a scan would ask for
+    // a shared lock on the other transaction's row and wait, which shows up as a timeout. Nothing is stored under the keys,
+    // so the comparison is false; this test measures the read's access path, not the comparison. Observed red in CI
+    // without FORCESEEK (run 52283724541: an execution timeout in the read-back after 8.8 s): the unhinted plan scans and
+    // blocks. (The commit that added this test said 500 keys; it binds 400.)
+    [Fact]
+    public async Task TheReadBack_OfManyKeys_SeeksPastAnotherTransactionsUncommittedRows()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        ReservationOwner owner = ReservationOwner.Parse(new string('a', 64));
+        static string Id(int n) => n.ToString("x64", System.Globalization.CultureInfo.InvariantCulture);
+        CatalogWrite[] writes =
+        [
+            .. Enumerable.Range(1, 100).Select(i => CatalogWrite.Claim(
+                new Assignment(PlacementKey.CreatePartition(PlacementScope.Parse("seek" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))), CatalogShard, 1, 1),
+                Id(i))),
+            .. Enumerable.Range(1, 100).Select(i => CatalogWrite.Reserve(
+                CreateEvidence.Pair(
+                    new QualifiedIdentity(CatalogShard, ResourceType.Parse("Patient"), ResourceId.Parse("seek-" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                    SentinelId.New(),
+                    CatalogKey,
+                    1,
+                    owner),
+                new CreateKeyIds(Id(1000 + i), Id(2000 + i), Id(3000 + i)))),
+        ];
+
+        await using var blocker = new SqlConnection(db.ConnectionString);
+        await blocker.OpenAsync(Ct);
+        await using SqlTransaction holding = (SqlTransaction)await blocker.BeginTransactionAsync(Ct);
+        await using (var hold = new SqlCommand(
+            """
+            INSERT INTO [placement].[Assignment] ([PlacementKeyId], [PlacementKey], [ShardAlias], [PlacementEpoch], [Version]) VALUES (@a, 0x01, 'k7q2', 1, 1);
+            INSERT INTO [placement].[Identity] ([IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner])
+            VALUES (@t, 'k7q2', 'Patient', 'blocker-target', @a, 1, 1, @o), (@s, 'k7q2', 'Patient', 'blocker-other', @a, 1, 1, @o);
+            INSERT INTO [placement].[CreatePair] ([TargetKeyId], [SentinelKeyId], [ExpectedOwner]) VALUES (@t, @s, @o);
+            """,
+            blocker,
+            holding))
+        {
+            hold.Parameters.Add(new SqlParameter("@a", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xf1, 32).ToArray() });
+            hold.Parameters.Add(new SqlParameter("@t", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xf2, 32).ToArray() });
+            hold.Parameters.Add(new SqlParameter("@s", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xf3, 32).ToArray() });
+            hold.Parameters.Add(new SqlParameter("@o", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xbb, 32).ToArray() });
+            await hold.ExecuteNonQueryAsync(Ct);
+        }
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
+        {
+            ISqlUnitContext context = unit;
+            var timer = Stopwatch.StartNew();
+            bool matched = await CatalogReadBack.VerifyAsync(context.Connection, context.Transaction, commandTimeoutSeconds: 5, writes, [], Ct);
+            timer.Stop();
+
+            matched.ShouldBeFalse("nothing is stored under the keys; the read itself is what is tested");
+            timer.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(5), "a seek does not scan the other transaction's unrelated rows");
+        }
+
+        await holding.RollbackAsync(Ct);
     }
 
     // #171 (Copilot): R2 refuses a unit that registered an effective change, not only one with a catalog member. A valid
@@ -511,9 +680,10 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     // left and no catalog version consumed. An assignment claim and an identity transition pass the freeze-time match,
     // append their evidence, insert their attempt with its range allocated (version 1) and are refused by R2 just before
     // COMMIT: the rollback undoes the attempt, the catalog row and the counter, and the appended records and manifest stay
-    // in the store as orphans, noncanonical because no attempt row refers to them. A create reservation is refused earlier,
-    // at the match (no create claim can be won yet), and an effective change registered with no evidence by the freeze
-    // guard; neither appends anything.
+    // in the store as orphans, noncanonical because no attempt row refers to them. A create reservation with no create
+    // claim beside it is refused earlier, at the match (no claim in the unit names its pair; a create claim with its
+    // reservation reaches R2, below), and an effective change registered with no evidence by the freeze guard; neither
+    // appends anything.
     [Theory]
     [MemberData(nameof(CatalogChangeKinds))]
     public async Task ACatalogChange_IsRefused_LeavesNoRow_AndConsumesNoVersion(string kind)
@@ -559,13 +729,118 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
                 "an effective change with no evidence" => SqlUnitStage.EffectiveChangeWithoutEvidence,
                 _ => SqlUnitStage.CatalogCommitRefusal,
             });
-            unit.CreatePairsMatched.ShouldBe(kind != "a create reservation");
+            unit.CatalogRowsVerified.ShouldBe(true, "every row the unit wrote reads back as recorded");
             unit.AllocatedCatalogFirst.ShouldBe(reachesR2 ? 1L : null, "a unit that reaches R2 allocated version 1 first");
             store.Count(Boundary.Record).ShouldBe(reachesR2 ? unit.Changes.Count : 0, "the orphan records R2 leaves behind");
         }
 
         (await CatalogRowsAsync(db)).ShouldBe(before);
         (await CounterAsync(db)).ShouldBe(counterBefore);
+    }
+
+    // #164: the ledger claims a single standalone create, whose claim facts name the pair its unit must reserve. With no
+    // reservation the unit has no catalog change, so R2 has nothing to refuse: the freeze-time match is what refuses it,
+    // before any evidence is appended, and the rollback leaves no row in any table.
+    [Fact]
+    public async Task ASingleCreateClaim_WithNoReservation_IsRefusedAtFreeze_AndLeavesNoRows()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        LedgerIntent intent = CreateIntentFor(new LedgerFixture(interactionKind: "create"), new Target(CatalogShard, 1, 1));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        IReadOnlyList<string> before = await RowCountsAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), Ct));
+            unit.CatalogRowsVerified.ShouldBe(true, "no catalog row was written");
+            unit.RefusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, at freeze");
+            unit.AllocatedCatalogFirst.ShouldBeNull("refused before the attempt insert");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+        }
+
+        (await RowsAsync(db)).ShouldBe(NoRows);
+        (await RowCountsAsync(db)).ShouldBe(before, "the rollback leaves no row in any table");
+        store.Count(Boundary.Record).ShouldBe(0, "the match runs before any append");
+        store.Count(Boundary.Manifest).ShouldBe(0);
+    }
+
+    // #164: a complete standalone create reaches R2. The claim beside the reservation of exactly its pair (its target,
+    // sentinel, key, the key's epoch and its ledger key's owner) passes the freeze-time match; with the ledger's drafts and
+    // the catalog's, in the order the unit registered its changes, it passes the draft match, appends every record and the
+    // manifest, and inserts its attempt with its catalog range allocated (version 1). The catalog commit refusal
+    // (Addendum 9 R2), which stays until the catalog's commit is wired, then refuses it just before COMMIT: the rollback
+    // undoes the attempt, every catalog and ledger row and the counter, and the appended records and manifest stay in
+    // the store as orphans, noncanonical because no attempt row refers to them.
+    [Fact]
+    public async Task ASingleCreateClaim_WithItsMatchingReservation_PassesTheMatch_AndIsRefusedByR2()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        SqlPlacementCatalog catalog = Catalog(units);
+        var fixture = new LedgerFixture(interactionKind: "create");
+        QualifiedIdentity target = fixture.Identities[0];
+
+        // The key's first assignment is at epoch 1, so the claim pins epoch 1.
+        LedgerIntent intent = CreateIntentFor(fixture, new Target(CatalogShard, 1, 1));
+        PlacementLockSet locks = CatalogLocks(fixture.Key, target, fixture.Sentinel).Union(ClaimLocks(intent));
+        using EncryptionAllotment allotment = await ledger.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+        IReadOnlyList<string> before = await RowCountsAsync(db);
+        (int Attempts, int Assignments, string States) catalogBefore = await CatalogRowsAsync(db);
+        long counterBefore = await CounterAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(locks, Ct))
+        {
+            (await ledger.TryClaimAsync(intent, unit, allotment, Ct)).ShouldBeTrue();
+            await catalog.ClaimAsync(fixture.Key, CatalogShard, 0, unit, Ct);
+            await catalog.ReserveCreateAsync(target, fixture.Sentinel, fixture.Key, ReservationOwners.OfLedgerEntry(fixture.LedgerKey), unit, Ct);
+            unit.Changes.Select(change => (change.Stream, change.Transition)).ShouldBe(
+            [
+                (EvidenceStream.Ledger, EvidenceTransitions.ClaimFacts),
+                (EvidenceStream.Ledger, EvidenceTransitions.Claimed),
+                (EvidenceStream.Placement, EvidenceTransitions.Assigned),
+                (EvidenceStream.Placement, EvidenceTransitions.Reserved),
+                (EvidenceStream.Placement, EvidenceTransitions.Reserved),
+            ]);
+
+            // The ledger's drafts for its claim, then the catalog's for its changes, as a provider builds each from its own.
+            EvidenceDraft[] drafts =
+            [
+                .. ledger.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow),
+                .. UnitDrafts.Of(unit).Where(draft => draft.Stream != EvidenceStream.Ledger),
+            ];
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync(drafts, Ct));
+            unit.CatalogRowsVerified.ShouldBe(true, "the assignment and the pair's rows read back as recorded");
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, after the match, the appends and the attempt insert");
+            unit.AllocatedCatalogFirst.ShouldBe(1L, "the attempt insert allocated the unit's range from version 1");
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+            unit.Outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        }
+
+        (await RowsAsync(db)).ShouldBe(NoRows, "every SQL write rolled back");
+        (await RowCountsAsync(db)).ShouldBe(before, "the rollback leaves no row in any table");
+        (await CatalogRowsAsync(db)).ShouldBe(catalogBefore, "no attempt, assignment or identity row");
+        (await CounterAsync(db)).ShouldBe(counterBefore, "the allocated version is not consumed");
+        store.Count(Boundary.Record).ShouldBe(5, "the orphan ClaimFacts, Claimed, Assigned and two Reserved records");
+        store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest");
+        store.Count(Boundary.Seal).ShouldBe(0, "nothing committed, so nothing is sealed");
+
+        // The range size n is derived from the manifest: its Placement-stream members, Assigned and both Reserved.
+        Guid orphan = store.ManifestAttempts().ShouldHaveSingleItem();
+        (EvidenceManifest manifest, _) = (await store.GetManifestAsync(orphan, Ct)).ShouldNotBeNull();
+        manifest.Members.Count(member => member.Receipt.Chain.StartsWith("ledger/", StringComparison.Ordinal))
+            .ShouldBe(2, "ClaimFacts and Claimed");
+        manifest.Members.Count(member => member.Receipt.Chain.StartsWith("placement/", StringComparison.Ordinal))
+            .ShouldBe(3, "Assigned and two Reserved");
+        manifest.CatalogMutations.Count.ShouldBe(3, "n = 3: Assigned, Reserved, Reserved");
+        manifest.CatalogMutations.ShouldAllBe(receipt => receipt.Chain.StartsWith("placement/", StringComparison.Ordinal));
     }
 
     // #161 (Copilot): settlement reads a ledger-only attempt's empty range and later inserts its seal, in one transaction.
@@ -1304,12 +1579,13 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }
     }
 
-    // A3.3c-1: the unit derives n from its frozen manifest, so a unit with a Placement member must allocate exactly n
-    // versions. Since A3.3c-2a it does, at its attempt insert (version 1 here), and is then refused by R2 just before COMMIT:
-    // the rollback leaves no SQL row and the counter unchanged. R2 now runs after the appends, so the unit's record and
-    // manifest stay in the store as orphans, noncanonical because no attempt row refers to them.
+    // A3.3c-2b: a Placement-stream change registered with no catalog write recorded beside it, as a catalog write that
+    // forgot to record its rows would leave, is refused at the freeze-time read-back: the recorded writes must be exactly
+    // what the unit's Placement-stream changes say it wrote. Nothing is appended, no range is allocated, and the rollback
+    // leaves no SQL row and the counter unchanged. (Before A3.3c-2b this unit reached R2 after allocating version 1; a real
+    // catalog write still does, in ACatalogChange_IsRefused_LeavesNoRow_AndConsumesNoVersion.)
     [Fact]
-    public async Task AUnitWithACatalogMember_IsRefusedBeforeCommit()
+    public async Task APlacementChangeWithNoRecordedCatalogWrite_IsRefusedAtTheReadBack()
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -1338,20 +1614,23 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             return 0;
         }, Ct));
 
-        allocated.ShouldBe(1L, "the attempt insert allocated the range before R2 refused it");
-        refusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, after every earlier step passed");
+        allocated.ShouldBeNull("refused before the attempt insert");
+        refusedAt.ShouldBe(SqlUnitStage.CatalogReadBack, "the change names a write no catalog call recorded");
         (await RowsAsync(db)).ShouldBe(NoRows, "as before the unit");
         (await CounterAsync(db)).ShouldBe(counterBefore);
-        store.Count(Boundary.Record).ShouldBe(1, "the orphan record R2 leaves behind");
-        store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest R2 leaves behind");
+        store.Count(Boundary.Record).ShouldBe(0, "the read-back runs before any append");
+        store.Count(Boundary.Manifest).ShouldBe(0);
     }
 
-    // A3.3c-1 (Addendum 9 R3): at freeze, before any evidence append, a reserved create pair that no create entry of the
-    // unit's winning claims accounts for aborts the unit: rolled back, 503. Without the pair the same unit commits.
+    // At freeze, before any evidence append, a reserved create pair recorded with the unit aborts it: rolled back, 503.
+    // Without the pair the same unit commits. The pair is recorded with its two Reserved Placement-stream changes, exactly
+    // as the catalog registers them, so the recorded writes and the changes agree; only its rows were never written. The
+    // read-back (A3.3c-2b) refuses it for the missing rows alone, before the pair match (A3.3c-1, Addendum 9 R3), which a
+    // real reservation reaches.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AReservedPairNoWinningClaimAccountsFor_AbortsTheUnitAtFreeze(bool withPair)
+    public async Task AReservedPairRecordedWithoutItsRows_AbortsTheUnitAtFreeze(bool withPair)
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -1362,15 +1641,27 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         var pair = new ReservedCreate(
             new IdentityRecord(targetIdentity, key, 1, IdentityState.Reserved, owner),
             new IdentityRecord(SentinelId.New().For(targetIdentity), key, 1, IdentityState.Reserved, owner));
+        ReserveLocks heads = CreateEvidence.ReserveLocks(LedgerFixture.Keys, pair.Target.Identity, pair.Sentinel.Identity);
+        (GenesisChange targetGenesis, GenesisChange sentinelGenesis) = CreateEvidence.Reserved(LedgerFixture.Keys, pair);
+        PlacementLockSet locks = SyntheticChain().Locks.Union(PlacementLockSet.Create([heads.TargetHead, heads.SentinelHead]));
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         bool? matched = null;
+        bool? verified = null;
+        bool? matchesIfStored = null;
         SqlUnitStage? refusedAt = null;
 
-        Task<int> run = Units(db, store).RunAsync(SyntheticChain().Locks, async (unit, token) =>
+        Task<int> run = Units(db, store).RunAsync(locks, async (unit, token) =>
         {
             if (withPair)
             {
-                unit.RecordReservedCreate(pair);
+                unit.RecordReservedCreate(pair, CreateEvidence.KeyIds(LedgerFixture.Keys, pair));
+                unit.RecordChange(new UnitChange(
+                    EvidenceStream.Placement, targetGenesis.RecordKey, 1, targetGenesis.Transition, targetGenesis.Target, NoFacts, heads.TargetHead));
+                unit.RecordChange(new UnitChange(
+                    EvidenceStream.Placement, sentinelGenesis.RecordKey, 1, sentinelGenesis.Transition, sentinelGenesis.Target, NoFacts, heads.SentinelHead));
+
+                // Had the rows been stored as recorded, the read-back would pass: the only gap is the rows.
+                matchesIfStored = CatalogReadBack.Matches(unit.CatalogWrites, unit.Changes, CatalogRowSet.Concat(unit.CatalogWrites.Select(write => write.Rows)));
             }
 
             try
@@ -1381,6 +1672,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             {
                 commit = unit.Commit;
                 matched = unit.CreatePairsMatched;
+                verified = unit.CatalogRowsVerified;
                 refusedAt = unit.RefusedAt;
             }
 
@@ -1391,18 +1683,21 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         {
             await Should.ThrowAsync<PlacementUnavailableException>(() => run);
             commit.ShouldBe(SqlUnitCommit.RolledBack);
-            matched.ShouldBe(false, "refused at the freeze-time match");
-            refusedAt.ShouldBe(SqlUnitStage.PairMatch, "the match, not R2");
+            matchesIfStored.ShouldBe(true, "the recorded writes and the Placement-stream changes agree");
+            verified.ShouldBe(false, "the recorded rows were never written");
+            matched.ShouldBeNull("the read-back refuses before the match");
+            refusedAt.ShouldBe(SqlUnitStage.CatalogReadBack, "the read-back, not the match or R2");
         }
         else
         {
             await run;
             commit.ShouldBe(SqlUnitCommit.Committed);
+            verified.ShouldBe(true, "no catalog write, so nothing to read");
             refusedAt.ShouldBeNull();
         }
 
-        // A3.3c-2a: the match runs at freeze, before any append, so the refused unit still appends nothing (R2, which now
-        // runs after the appends, is never reached); the unit without the pair has no change to append.
+        // The read-back runs at freeze, before any append, so the refused unit still appends nothing (R2, which runs after
+        // the appends, is never reached); the unit without the pair has no change to append.
         store.Count(Boundary.Record).ShouldBe(0);
         store.Count(Boundary.Manifest).ShouldBe(0);
     }
@@ -1511,17 +1806,19 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
 
     // The catalog claim's and the reservation's locks: CatalogKey's placement lock and assignment chain head, and the
     // target's and its sentinel's identity locks and chain heads.
-    private static PlacementLockSet CatalogLocks()
+    private static PlacementLockSet CatalogLocks() => CatalogLocks(CatalogKey, CatalogTarget, CatalogSentinel);
+
+    private static PlacementLockSet CatalogLocks(PlacementKey key, QualifiedIdentity target, SentinelId sentinelId)
     {
-        QualifiedIdentity sentinel = CatalogSentinel.For(CatalogTarget);
-        PlacementFrame placement = PlacementFrame.Placement(CatalogKey);
+        QualifiedIdentity sentinel = sentinelId.For(target);
+        PlacementFrame placement = PlacementFrame.Placement(key);
         return PlacementLockSet.Create(
         [
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.Placement, placement),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Assignment, placement)),
-            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(CatalogTarget)),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(target)),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.Identity, PlacementFrame.Exact(sentinel)),
-            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(CatalogTarget))),
+            LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(target))),
             LedgerFixture.Keys.ProtectLock(PlacementLockClass.EvidenceHead, PlacementFrame.Chain(EvidenceChainKind.Identity, PlacementFrame.Exact(sentinel))),
         ]);
     }
@@ -1596,6 +1893,21 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             LedgerFixture.Keys);
     }
 
+    // A "create" fixture's standalone create under a new admission, pinned to the given target: its one CreatePair names
+    // the fixture's identity, sentinel and placement key, at the target's placement epoch.
+    private static LedgerIntent CreateIntentFor(LedgerFixture fixture, Target target)
+    {
+        Guid admission = Guid.NewGuid();
+        return LedgerIntent.Create(
+            LedgerFixture.Federation,
+            new AdmissionBinding(
+                fixture.LedgerKey, admission, fixture.Fingerprint, target, DispatchInteraction.Create, fixture.Identities,
+                new Dictionary<QualifiedIdentity, SentinelId> { [fixture.Identities[0]] = fixture.Sentinel }),
+            fixture.Facts(admissionId: admission),
+            fixture.ClaimFactsFor(admission, target: target),
+            LedgerFixture.Keys);
+    }
+
     // One opener per database, store, connection string and evidence timeout, so a test's ledger and its units are the same
     // opener: the ledger refuses a unit another opener opened.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Database, DurableEvidenceStore Store, string? ConnectionString, TimeSpan? EvidenceTimeout), SqlPlacementUnits> Openers = new();
@@ -1624,6 +1936,17 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
                 ' membership=', (SELECT COUNT(*) FROM [unit].[PendingMembership]),
                 ' seal=', (SELECT COUNT(*) FROM [unit].[Seal]));
             """);
+
+    // Every user table's row count, as "schema.table=count" in ordinal order.
+    private static async Task<IReadOnlyList<string>> RowCountsAsync(TestDatabase db) =>
+        [.. (await db.ColumnAsync(
+            """
+            DECLARE @counts nvarchar(max) = (
+                SELECT STRING_AGG(CAST(CONCAT('SELECT N''', s.[name], '.', t.[name], '='' + CAST(COUNT_BIG(*) AS nvarchar(20)) FROM ', QUOTENAME(s.[name]), '.', QUOTENAME(t.[name])) AS nvarchar(max)), N' UNION ALL ')
+                FROM sys.tables t JOIN sys.schemas s ON s.[schema_id] = t.[schema_id]
+                WHERE t.[is_ms_shipped] = 0);
+            EXEC sp_executesql @counts;
+            """)).Order(StringComparer.Ordinal)];
 
     private static async Task<IReadOnlyList<Guid>> AttemptsAsync(TestDatabase db) =>
         [.. (await db.ColumnAsync("SELECT CONVERT(varchar(36), [AttemptId]) FROM [unit].[Attempt] ORDER BY [AttemptSeq];")).Select(Guid.Parse)];
@@ -1657,10 +1980,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     {
         TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
         await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await db.ExecuteAsync(
-            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
-            new SqlParameter("@activation", Activation),
-            new SqlParameter("@keyId", LedgerFixture.KeyId));
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
         await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0);");
         return db;
     }

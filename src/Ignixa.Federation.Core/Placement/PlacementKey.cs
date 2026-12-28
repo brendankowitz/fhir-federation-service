@@ -19,7 +19,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <see cref="IPlacementKeyProtector.ProtectLock"/> for the <see cref="PlacementLockClass.Placement"/> class. They are
 /// reversible and guessable, so a store indexes a placement only by the keyed
 /// <see cref="PlacementLockKey.Keyed"/> and never persists <see cref="Value"/> as an index or in evidence; recovery
-/// carries the reversible key only inside the authenticated-encryption replay envelope.
+/// carries the reversible key only inside authenticated encryption: the replay envelope, or a create claim's sealed
+/// claim facts (#164).
 /// </para>
 /// <para>
 /// A key can name a patient's resource, so <see cref="ToString"/> reveals only the kind.
