@@ -1,0 +1,238 @@
+using Ignixa.Federation.Core.UnitTests.Ledger;
+using Ignixa.Federation.Placement.Sql;
+using Microsoft.Data.SqlClient;
+using Shouldly;
+
+namespace Ignixa.Federation.Tests.PlacementSql;
+
+/// <summary>
+/// The activation gate's schema (<c>unit/0004_activation_gate</c>, vNext A3.4a) against a real SQL Server. The migration
+/// closes an <c>Open</c> activation with one <c>MigrationClose</c> transition, leaves a <c>Closed</c> one and an empty
+/// table unchanged, and from then on <c>CK_Activation_Open</c> refuses an <c>Open</c> row unless every pin, the seal key
+/// floor, the incarnation and a live approval are present and no recovery is active. A migrated database stays
+/// <c>Closed</c> until A3.4c's reopen.
+/// </summary>
+/// <remarks>
+/// This proves SQL Server behaviour on one container (SQL Server 2025, READ_COMMITTED_SNAPSHOT ON, a CI_AS database), not
+/// Azure SQL; see docs/vnext/placement-sql.md, "What only Azure can prove".
+/// </remarks>
+public sealed class ActivationGateTests(SqlServerContainer sql)
+{
+    private const int ConstraintViolation = 547;
+    private const string GateScript = "unit/0004_activation_gate";
+
+    private static readonly Guid Activation = Guid.Parse("8d2e4f61-3a5b-4c7d-9e0f-1a2b3c4d5e6f");
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    // Every production script but the gate's: the database an upgrade to A3.4a starts from.
+    private static MigrationCatalog BeforeTheGate => new(
+        [
+            .. MigrationCatalog.Default.Sets.Select(set => set.Name == "unit"
+                ? new MigrationSet(set.Name, [.. set.Scripts.TakeWhile(script => script.Id != GateScript)])
+                : set),
+        ],
+        manifest: null);
+
+    [Fact]
+    public async Task Migrating_AnOpenActivation_ClosesIt_WithOneMigrationCloseTransition()
+    {
+        await using TestDatabase db = await BeforeTheGateAsync();
+        await OpenActivation.InsertBeforeTheGateAsync(db, Activation, LedgerFixture.KeyId);
+
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+
+        (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|1|7|{LedgerFixture.KeyId}|True");
+        (await TransitionsAsync(db)).ShouldBe([$"1|MigrationClose|{Activation}|NULL|NULL"]);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Publication];")).ShouldBe(0);
+        await PlacementSchema.VerifyAsync(db.ConnectionString, Ct);
+
+        // Closed until A3.4c: the migrated row has no pins, floor, incarnation or approval, so it cannot be reopened.
+        await RefusedByTheGateCheckAsync(() => OpenActivation.ReopenAsync(db));
+    }
+
+    [Fact]
+    public async Task Migrating_AClosedActivation_ChangesItNot_AndRecordsNoTransition()
+    {
+        await using TestDatabase db = await BeforeTheGateAsync();
+        await db.ExecuteAsync(
+            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Closed', 7, @keyId);",
+            new SqlParameter("@activation", Activation),
+            new SqlParameter("@keyId", LedgerFixture.KeyId));
+
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+
+        (await ActivationAsync(db)).ShouldBe($"{Activation}|Closed|0|7|{LedgerFixture.KeyId}|True");
+        (await TransitionsAsync(db)).ShouldBeEmpty();
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Publication];")).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Migrating_WithNoActivation_WritesNoRow()
+    {
+        await using TestDatabase db = await BeforeTheGateAsync();
+
+        (await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct)).ShouldBe([GateScript]);
+
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(0);
+        (await TransitionsAsync(db)).ShouldBeEmpty();
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Publication];")).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task AFullyFilledOpenRow_IsAccepted()
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
+
+        (await db.ScalarAsync<string>("SELECT [GateState] FROM [unit].[Activation];")).ShouldBe("Open");
+    }
+
+    /// <summary>Gets each column <c>CK_Activation_Open</c> requires on an <c>Open</c> row.</summary>
+    public static TheoryData<string> RequiredColumns => [.. OpenActivation.RequiredColumns];
+
+    [Theory]
+    [MemberData(nameof(RequiredColumns))]
+    public async Task AnOpenRow_WithARequiredColumnNull_IsRefused_OnInsertAndOnUpdate(string column)
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        await RefusedByTheGateCheckAsync(() => OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId, withNull: column));
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(0);
+
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
+        await RefusedByTheGateCheckAsync(() => db.ExecuteAsync($"UPDATE [unit].[Activation] SET [{column}] = NULL;"));
+        (await db.ScalarAsync<int>($"SELECT COUNT(*) FROM [unit].[Activation] WHERE [{column}] IS NOT NULL;")).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task AnOpenRow_WithAnActiveRecovery_IsRefused_OnInsertAndOnUpdate()
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        await RefusedByTheGateCheckAsync(() => OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId, activeRecoveryId: Guid.NewGuid()));
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];")).ShouldBe(0);
+
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
+        await RefusedByTheGateCheckAsync(() => db.ExecuteAsync("UPDATE [unit].[Activation] SET [ActiveRecoveryId] = NEWID(), [RecoveryPhase] = 1;"));
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation] WHERE [ActiveRecoveryId] IS NULL;")).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task AClosedRow_NeedsNoneOfTheOpenColumns_ButCannotBeReopenedWithoutThem()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await db.ExecuteAsync(
+            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId], [ActiveRecoveryId], [RecoveryPhase]) VALUES (@activation, DB_NAME(), 'Closed', 0, @keyId, NEWID(), 1);",
+            new SqlParameter("@activation", Activation),
+            new SqlParameter("@keyId", LedgerFixture.KeyId));
+
+        await RefusedByTheGateCheckAsync(() => OpenActivation.ReopenAsync(db));
+        (await db.ScalarAsync<string>("SELECT [GateState] FROM [unit].[Activation];")).ShouldBe("Closed");
+    }
+
+    // The enumerating CHECKs hold A3.4a's values only; A3.4c widens them in its own script.
+    [Theory]
+    [InlineData("MigrationClose", true)]
+    [InlineData("Bootstrap", true)]
+    [InlineData("Close", true)]
+    [InlineData("Rekey", true)]
+    [InlineData("Repin", true)]
+    [InlineData("RaiseSealKeyFloor", true)]
+    [InlineData("RaiseCatalogCounter", true)]
+    [InlineData("Approve", false)]
+    [InlineData("Reopen", false)]
+    [InlineData("close", false)]
+    public async Task ATransitionKind_IsOneOfA34a(string kind, bool accepted)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Task Insert() => db.ExecuteAsync(
+            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 1, @kind, NULL, NEWID(), NULL);",
+            new SqlParameter("@kind", kind));
+
+        if (accepted)
+        {
+            await Insert();
+        }
+        else
+        {
+            SqlException error = await Should.ThrowAsync<SqlException>(Insert);
+            error.Number.ShouldBe(ConstraintViolation);
+            error.Message.ShouldContain("CK_GateTransition_Kind");
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task ARecoveryPhase_OtherThanA34asOne_IsRefused(int phase)
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        SqlException error = await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(
+            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId], [ActiveRecoveryId], [RecoveryPhase]) VALUES (NEWID(), DB_NAME(), 'Closed', 0, @keyId, NEWID(), @phase);",
+            new SqlParameter("@keyId", LedgerFixture.KeyId),
+            new SqlParameter("@phase", phase)));
+        error.Number.ShouldBe(ConstraintViolation);
+        error.Message.ShouldContain("CK_Activation_RecoveryPhase");
+    }
+
+    [Fact]
+    public async Task EachGateVersion_HasAtMostOneTransition_AndPublicationIsASingleton()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        const string Transition = "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 1, 'Close', NEWID(), NEWID(), NULL);";
+        const string Publication = "INSERT INTO [unit].[Publication] ([ActivationId], [Watermark]) VALUES (NEWID(), 0);";
+
+        await db.ExecuteAsync(Transition);
+        await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(Transition));
+        await db.ExecuteAsync(Publication);
+        await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(Publication));
+        await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync("UPDATE [unit].[Publication] SET [Watermark] = -1;"));
+    }
+
+    private static async Task RefusedByTheGateCheckAsync(Func<Task> write)
+    {
+        SqlException error = await Should.ThrowAsync<SqlException>(write);
+        error.Number.ShouldBe(ConstraintViolation);
+        error.Message.ShouldContain("CK_Activation_Open");
+    }
+
+    // ActivationId|GateState|GateVersion|PublishedWatermark|KeyId|whether the gate's other columns are all NULL.
+    private static async Task<string> ActivationAsync(TestDatabase db) =>
+        (await db.ColumnAsync(
+            """
+            SELECT CONCAT(LOWER(CONVERT(varchar(36), [ActivationId])), '|', [GateState], '|', [GateVersion], '|', [PublishedWatermark], '|', [KeyId], '|',
+                CASE WHEN [RegistryVersion] IS NULL AND [PolicyVersion] IS NULL AND [TopologyGeneration] IS NULL AND [SealKeyFloor] IS NULL
+                    AND [ActiveRecoveryId] IS NULL AND [RecoveryPhase] IS NULL AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL
+                    AND [PredecessorActivationId] IS NULL AND [IncarnationServer] IS NULL AND [IncarnationCreated] IS NULL
+                THEN 'True' ELSE 'False' END)
+            FROM [unit].[Activation];
+            """)).ShouldHaveSingleItem();
+
+    // GateVersion|Kind|ActivationId|RecoveryId|EvidenceDigest, in GateVersion order.
+    private static Task<IReadOnlyList<string>> TransitionsAsync(TestDatabase db) =>
+        db.ColumnAsync(
+            """
+            SELECT CONCAT([GateVersion], '|', [Kind], '|', LOWER(CONVERT(varchar(36), [ActivationId])), '|',
+                COALESCE(LOWER(CONVERT(varchar(36), [RecoveryId])), 'NULL'), '|', COALESCE(CONVERT(varchar(64), [EvidenceDigest], 2), 'NULL'))
+            FROM [unit].[GateTransition]
+            ORDER BY [GateVersion];
+            """);
+
+    private async Task<TestDatabase> BeforeTheGateAsync()
+    {
+        TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(BeforeTheGate, db.ConnectionString, new PlacementMigrationOptions(), Ct);
+        (await db.ExistsAsync("[unit].[GateTransition]")).ShouldBeFalse();
+        return db;
+    }
+
+    private async Task<TestDatabase> MigratedAsync()
+    {
+        TestDatabase db = await sql.CreateDatabaseAsync();
+        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        return db;
+    }
+}

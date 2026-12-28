@@ -1527,10 +1527,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
     // work's fence F requires, then the unit opener.
     private static async Task<SqlPlacementUnits> UnitsAsync(TestDatabase db, string keyId = LedgerFixture.KeyId, string? connectionString = null)
     {
-        await db.ExecuteAsync(
-            "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
-            new SqlParameter("@activation", UnitActivation),
-            new SqlParameter("@keyId", keyId));
+        if (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];") == 0)
+        {
+            await OpenActivation.InsertAsync(db, UnitActivation, keyId);
+        }
+
         return OpenerFor(connectionString ?? db.ConnectionString, keyId);
     }
 

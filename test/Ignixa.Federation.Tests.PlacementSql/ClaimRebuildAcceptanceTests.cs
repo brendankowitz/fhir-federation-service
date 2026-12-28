@@ -37,10 +37,7 @@ public sealed class ClaimRebuildAcceptanceTests(SqlServerContainer sql)
         await using TestDatabase db = await sql.CreateDatabaseAsync();
         await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
         await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0), (2, 0);");
-        await db.ExecuteAsync(
-            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
-            new SqlParameter("@activation", Activation),
-            new SqlParameter("@keyId", LedgerFixture.KeyId));
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
         var store = new DurableEvidenceStore();
         var units = new SqlPlacementUnits(
             db.ConnectionString, new SqlConnectionStringBuilder(db.ConnectionString).InitialCatalog, Activation, LedgerFixture.KeyId, TimeSpan.FromSeconds(60), store);
