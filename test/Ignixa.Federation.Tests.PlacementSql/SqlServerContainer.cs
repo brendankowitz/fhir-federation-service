@@ -64,6 +64,38 @@ public sealed class SqlServerContainer : IAsyncLifetime
         return new TestDatabase(this, name);
     }
 
+    /// <summary>
+    /// Creates a fresh database, as <see cref="CreateDatabaseAsync"/> does, and runs <paramref name="prepare"/> on it; if
+    /// preparing throws, drops the database before rethrowing. Every helper that returns a prepared database must use
+    /// this: a database created but never returned is never dropped, and with a stale schema manifest every migration
+    /// throws, so one run leaked hundreds of databases until the container's server stopped answering (run 52342936403).
+    /// </summary>
+    /// <param name="prepare">The preparation, typically the migration and any seed rows.</param>
+    /// <param name="readCommittedSnapshot">Whether READ_COMMITTED_SNAPSHOT is ON, the Azure SQL Database default.</param>
+    /// <param name="contained">Whether the database is partially contained, so it can hold users with passwords.</param>
+    /// <param name="collation">The database's default collation; case-insensitive unless a test is about another.</param>
+    /// <param name="nameLength">The name's length, padded with <c>x</c> up to 128; 0 keeps the short generated name.</param>
+    public async Task<TestDatabase> PreparedDatabaseAsync(
+        Func<TestDatabase, Task> prepare,
+        bool readCommittedSnapshot = true,
+        bool contained = false,
+        string collation = "SQL_Latin1_General_CP1_CI_AS",
+        int nameLength = 0)
+    {
+        ArgumentNullException.ThrowIfNull(prepare);
+        TestDatabase db = await CreateDatabaseAsync(readCommittedSnapshot, contained, collation, nameLength);
+        try
+        {
+            await prepare(db);
+            return db;
+        }
+        catch
+        {
+            await db.DisposeAsync();
+            throw;
+        }
+    }
+
     /// <summary>Builds an <c>sa</c> connection string for <paramref name="database"/>.</summary>
     internal string ConnectionString(string database) => ConnectionString(database, "sa", _password);
 

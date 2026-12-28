@@ -1683,13 +1683,14 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
 
     private static SqlParameter Bytes(string name, string hex) => new(name, Convert.FromHexString(hex));
 
-    private async Task<TestDatabase> ActivatedAsync(bool contained = false)
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await OpenActivation.InsertAsync(db, Activation, KeyId);
-        return db;
-    }
+    private Task<TestDatabase> ActivatedAsync(bool contained = false) =>
+        sql.PreparedDatabaseAsync(
+            async db =>
+            {
+                await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+                await OpenActivation.InsertAsync(db, Activation, KeyId);
+            },
+            contained: contained);
 
     private static Task SeedAssignmentAsync(TestDatabase db, PlacementKey key, ShardAlias alias, long epoch = 1, long version = 1) =>
         db.ExecuteAsync(

@@ -879,28 +879,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             GRANT SELECT ON OBJECT::[unit].[Activation] TO [gate_recovery];
             CREATE USER [gate_publisher] WITH PASSWORD = '{Password}';
             CREATE USER [gate_runtime] WITH PASSWORD = '{Password}';
-            GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [gate_runtime];
-            GRANT VIEW DEFINITION ON SCHEMA::[control] TO [gate_runtime];
-            GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [gate_runtime];
-            GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [gate_runtime];
-            GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [gate_runtime];
-            GRANT SELECT ON OBJECT::[unit].[Activation] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [gate_runtime];
-            GRANT SELECT ON OBJECT::[unit].[Attempt] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [gate_runtime];
-            GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Seal] TO [gate_runtime];
-            GRANT SELECT ON OBJECT::[ledger].[EncryptionCounter] TO [gate_runtime];
-            GRANT UPDATE ([Reserved]) ON OBJECT::[ledger].[EncryptionCounter] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[placement].[Assignment] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[placement].[Identity] TO [gate_runtime];
-            GRANT UPDATE ([State]) ON OBJECT::[placement].[Identity] TO [gate_runtime];
-            GRANT SELECT, INSERT ON OBJECT::[placement].[CreatePair] TO [gate_runtime];
-            GRANT SELECT ON OBJECT::[placement].[CatalogCounter] TO [gate_runtime];
-            GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [gate_runtime];
+            {RuntimeGrants("gate_runtime")}
             """);
 
         foreach (string denied in new[] { "gate_runtime", "gate_publisher" })
@@ -942,6 +921,33 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             error.Number.ShouldBe(PermissionDenied, write);
         }
     }
+
+    // The runtime identity's documented grants (docs/vnext/placement-sql.md, "Permission sets"), for a grants test.
+    internal static string RuntimeGrants(string user) =>
+        $"""
+        GRANT SELECT ON OBJECT::[control].[SchemaMigration] TO [{user}];
+        GRANT VIEW DEFINITION ON SCHEMA::[control] TO [{user}];
+        GRANT VIEW DEFINITION ON SCHEMA::[unit] TO [{user}];
+        GRANT VIEW DEFINITION ON SCHEMA::[ledger] TO [{user}];
+        GRANT VIEW DEFINITION ON SCHEMA::[placement] TO [{user}];
+        GRANT SELECT ON OBJECT::[unit].[Activation] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[ledger].[Intent] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[ledger].[OperationIdentity] TO [{user}];
+        GRANT SELECT ON OBJECT::[unit].[Attempt] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{user}];
+        GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[unit].[PendingMembership] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[unit].[Seal] TO [{user}];
+        GRANT SELECT ON OBJECT::[ledger].[EncryptionCounter] TO [{user}];
+        GRANT UPDATE ([Reserved]) ON OBJECT::[ledger].[EncryptionCounter] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[placement].[Assignment] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[placement].[Identity] TO [{user}];
+        GRANT UPDATE ([State]) ON OBJECT::[placement].[Identity] TO [{user}];
+        GRANT SELECT, INSERT ON OBJECT::[placement].[CreatePair] TO [{user}];
+        GRANT SELECT ON OBJECT::[placement].[CatalogCounter] TO [{user}];
+        GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [{user}];
+        """;
 
     private static async Task RefusedAsync(int number, Func<Task> call, string? because = null)
     {
@@ -1069,10 +1075,6 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await command.ExecuteNonQueryAsync(Ct);
     }
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(db => PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct));
 }
