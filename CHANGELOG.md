@@ -404,6 +404,14 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Fixed
 
+- **Background loops end quietly when the host stops (#106).** Since .NET 10 a background service's loop runs on the
+  thread pool, so a failure can reach it after shutdown has begun. Once stopping is requested, any failure now ends the
+  capability publication worker, the shard capability refresher, the shard startup probes, the caller-signing worker and
+  the continuation key ring successfully; before, a failure the loop did not expect then (or, for the key ring and the
+  startup probes, the cancellation itself) faulted or cancelled the service, and the host's stop reported it. A failure
+  while running is unchanged. The caller-signing worker also treats a backchannel the container has already disposed as
+  a failed refresh rather than a fault, and the key ring records a failed cycle even once the container is disposed.
+
 - **The caller-signing worker never touches a disposed container.** Its refresh loop runs on the thread pool and read
   its backchannel settings, and since #133 its meter, from the service container, so a loop that first ran after the host
   had been disposed failed with "Cannot access a disposed object" and was logged as a failed background service. It now

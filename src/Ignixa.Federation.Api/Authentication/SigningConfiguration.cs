@@ -98,6 +98,8 @@ internal sealed partial class SigningConfiguration(
     }
 
     /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Only while stopping: any failure then ends the loop quietly. Before that, refresh failures are classified.")]
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         string baseAddress = authority.AbsoluteUri;
@@ -119,9 +121,10 @@ internal sealed partial class SigningConfiguration(
                 await WaitForNextAttemptAsync(started, succeeded, stoppingToken);
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
         {
-            // Stopping, including a host disposed after a refused startup: the loop ends quietly.
+            // Stopping, including a host disposed after a refused startup: whatever ended the loop then (the cancellation, or
+            // a refresh failure raised as the host stops) no longer matters, and the loop ends quietly.
         }
     }
 
@@ -179,7 +182,11 @@ internal sealed partial class SigningConfiguration(
             Volatile.Write(ref _snapshot, new Snapshot(completed, keys));
             return true;
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException
+        // ObjectDisposedException: a supplied backchannel belongs to the container. A host disposed without being stopped (as
+        // after a refused startup) can dispose it before it disposes this service, which is what cancels this loop. While
+        // stopping, that ends the loop quietly below; otherwise it is a failed refresh like any unreachable authority,
+        // counted and retried, so the snapshot ages out and readiness falls rather than the service faulting the host.
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or ObjectDisposedException
             or ArgumentException or FormatException or JsonException or CryptographicException or TimeoutException)
         {
             stoppingToken.ThrowIfCancellationRequested();

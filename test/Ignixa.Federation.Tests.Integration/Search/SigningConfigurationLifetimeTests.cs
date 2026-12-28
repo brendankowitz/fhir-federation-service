@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using System.Net;
 using Ignixa.Federation.Api.Authentication;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shouldly;
 
@@ -63,6 +64,124 @@ public sealed class SigningConfigurationLifetimeTests
         startReturnedFirst.ShouldBeFalse("the container must be read before the host considers the service started");
         loop.IsCompletedSuccessfully.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
         signing.Dispose();
+    }
+
+    // The container disposes the backchannel it owns while a refresh is in flight, and the host then stops the loop; the
+    // refresh fails with the disposed handler only after stopping was requested, and the loop ends quietly. The refresh
+    // ignores its token, so the order is the test's: dispose, stop, then fail.
+    [Fact]
+    public async Task ABackchannelDisposedByTheContainer_FailingAsTheHostStops_EndsTheLoopQuietly()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var backchannel = new HeldBackchannel();
+        await using ServiceProvider container = new ServiceCollection().AddMetrics().AddSingleton<HttpMessageHandler>(_ => backchannel).BuildServiceProvider();
+        using SigningConfiguration signing = Start(container, NullLogger<SigningConfiguration>.Instance);
+        await signing.StartAsync(token);
+        Task loop = signing.ExecuteTask.ShouldNotBeNull();
+
+        await backchannel.Entered.WaitAsync(Guard, token);
+        await container.DisposeAsync();
+        backchannel.IsDisposed.ShouldBeTrue();
+        Task stop = signing.StopAsync(token);
+        loop.IsCompleted.ShouldBeFalse(loop.Exception?.ToString() ?? loop.Status.ToString());
+        backchannel.Release();
+
+        (await backchannel.Failed.WaitAsync(Guard, token)).ShouldBeTrue("the disposed backchannel must fail with stopping already requested");
+        await stop.WaitAsync(Guard, token);
+        await loop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        loop.IsCompletedSuccessfully.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
+    }
+
+    // Disposed by the container while the loop is not stopping, the backchannel fails a refresh like an unreachable
+    // authority: counted and logged, and the loop waits to retry instead of faulting the service. Stopping then ends it.
+    [Fact]
+    public async Task ABackchannelDisposedByTheContainer_BeforeStopping_IsAFailedRefresh_NotAFault()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var backchannel = new HeldBackchannel();
+        var log = new FirstWarning();
+        await using ServiceProvider container = new ServiceCollection().AddMetrics().AddSingleton<HttpMessageHandler>(_ => backchannel).BuildServiceProvider();
+        using SigningConfiguration signing = Start(container, log);
+        await signing.StartAsync(token);
+        Task loop = signing.ExecuteTask.ShouldNotBeNull();
+
+        await backchannel.Entered.WaitAsync(Guard, token);
+        await container.DisposeAsync();
+        backchannel.IsDisposed.ShouldBeTrue();
+        backchannel.Release();
+
+        (await backchannel.Failed.WaitAsync(Guard, token)).ShouldBeFalse("the disposed backchannel must fail before stopping is requested");
+        await Task.WhenAny(log.Logged, loop).WaitAsync(Guard, token);
+        log.Logged.IsCompleted.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
+        loop.IsCompleted.ShouldBeFalse(loop.Exception?.ToString() ?? loop.Status.ToString());
+
+        await signing.StopAsync(token);
+        await loop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        loop.IsCompletedSuccessfully.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
+    }
+
+    private static SigningConfiguration Start(ServiceProvider container, ILogger<SigningConfiguration> logger) =>
+        new(
+            new Uri("https://login.example.test/tenant/"), "https://login.example.test/tenant/", TimeProvider.System,
+            container.GetRequiredService<HttpMessageHandler>, container.GetRequiredService<IMeterFactory>(), logger);
+
+    // A backchannel the container owns. Its first request is held, ignoring cancellation, until the test releases it; it
+    // then fails as a disposed SocketsHttpHandler does when the container has disposed it meanwhile.
+    private sealed class HeldBackchannel : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _disposed;
+
+        public Task Entered => _entered.Task;
+
+        /// <summary>Gets whether stopping was requested when the held request failed with the disposed handler.</summary>
+        public Task<bool> Failed => _failed.Task;
+
+        public bool IsDisposed => Volatile.Read(ref _disposed) == 1;
+
+        public void Release() => _released.TrySetResult();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            _entered.TrySetResult();
+            await _released.Task.ConfigureAwait(false);
+            if (IsDisposed)
+            {
+                _failed.TrySetResult(cancellationToken.IsCancellationRequested);
+                throw new ObjectDisposedException(nameof(HeldBackchannel));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Volatile.Write(ref _disposed, 1);
+            base.Dispose(disposing);
+        }
+    }
+
+    // Records that the worker logged a warning: a failed refresh.
+    private sealed class FirstWarning : ILogger<SigningConfiguration>
+    {
+        private readonly TaskCompletionSource _logged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Logged => _logged.Task;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                _logged.TrySetResult();
+            }
+        }
     }
 
     // Every fetch fails, as an authority the test never reaches would.
