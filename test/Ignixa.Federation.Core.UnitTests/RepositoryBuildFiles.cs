@@ -13,13 +13,21 @@ internal static class RepositoryBuildFiles
     // Build and test output, and source-control and editor state: never a build file a project declares.
     private static readonly string[] ExcludedDirectories = ["bin", "obj", "TestResults", ".git", ".vs", ".vscode", ".idea"];
 
+    // Each file's repository path: relative to the root, '/'-separated, compared ordinally, since two paths that differ
+    // only in case are two files on a case-sensitive file system. The patterns cannot overlap (a name ends in "proj",
+    // ".props" or ".targets", never two of them), so no file is listed twice and none needs removing as a duplicate.
     internal static IEnumerable<string> Production(string root) =>
         Patterns.SelectMany(pattern => Directory.EnumerateFiles(root, pattern, SearchOption.AllDirectories))
-            .Where(path => !IsExcluded(root, path))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
+            .Select(path => RepositoryPath(root, path))
+            .Where(path => !IsExcluded(path));
 
-    // The repository path of a project file, for exempting exactly that one file.
-    internal static string ProjectPath(string root, string project) => Path.Combine(root, "src", project, project + ".csproj");
+    // The repository path of a project file under src/, for exempting exactly that one file by ordinal comparison.
+    internal static string ProjectPath(string project) => $"src/{project}/{project}.csproj";
+
+    internal static string FullPath(string root, string repositoryPath) => Path.GetFullPath(Path.Combine(root, repositoryPath));
+
+    private static string RepositoryPath(string root, string path) =>
+        Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/');
 
     internal static string RepositoryRoot()
     {
@@ -38,9 +46,9 @@ internal static class RepositoryBuildFiles
     // .props and .targets, not files a project declares; .git, .vs, .vscode and .idea are source-control and editor state.
     // Each is excluded by its exact name only: any other directory, a dot-prefixed one such as .build/ or .github/
     // included, is read, since a build file there could be imported.
-    private static bool IsExcluded(string root, string path)
+    private static bool IsExcluded(string repositoryPath)
     {
-        string[] segments = Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string[] segments = repositoryPath.Split('/');
         string[] directories = segments[..^1];
         return (directories.Length > 0 && directories[0] == "test")
             || directories.Any(segment => ExcludedDirectories.Contains(segment, StringComparer.Ordinal));

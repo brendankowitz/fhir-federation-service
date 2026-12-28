@@ -23,9 +23,8 @@ public sealed class PlacementSqlIsolationTests
     {
         string root = RepositoryBuildFiles.RepositoryRoot();
         string[] referencing = RepositoryBuildFiles.Production(root)
-            .Where(path => !string.Equals(Path.GetFullPath(path), RepositoryBuildFiles.ProjectPath(root, ProviderProject), StringComparison.OrdinalIgnoreCase))
-            .Where(path => File.ReadAllText(path).Contains(ProviderProject, StringComparison.OrdinalIgnoreCase))
-            .Select(path => Path.GetRelativePath(root, path))
+            .Where(path => !string.Equals(path, RepositoryBuildFiles.ProjectPath(ProviderProject), StringComparison.Ordinal))
+            .Where(path => File.ReadAllText(RepositoryBuildFiles.FullPath(root, path)).Contains(ProviderProject, StringComparison.OrdinalIgnoreCase))
             .ToArray();
 
         referencing.ShouldBeEmpty("the SQL placement provider must stay out of every host until its write gate opens");
@@ -37,12 +36,12 @@ public sealed class PlacementSqlIsolationTests
     {
         string root = RepositoryBuildFiles.RepositoryRoot();
         string[] wildcards = RepositoryBuildFiles.Production(root)
-            .Where(path => !string.Equals(Path.GetFullPath(path), RepositoryBuildFiles.ProjectPath(root, ProviderProject), StringComparison.OrdinalIgnoreCase))
-            .SelectMany(path => XDocument.Load(path).Descendants()
+            .Where(path => !string.Equals(path, RepositoryBuildFiles.ProjectPath(ProviderProject), StringComparison.Ordinal))
+            .SelectMany(path => XDocument.Load(RepositoryBuildFiles.FullPath(root, path)).Descendants()
                 .Where(element => ReferenceElements.Contains(element.Name.LocalName, StringComparer.Ordinal))
                 .Select(reference => (string?)reference.Attribute("Include") ?? string.Empty)
                 .Where(include => include.AsSpan().IndexOfAny('*', '?') >= 0)
-                .Select(include => $"{Path.GetRelativePath(root, path)}: {include}"))
+                .Select(include => $"{path}: {include}"))
             .ToArray();
 
         wildcards.ShouldBeEmpty("a wildcard reference could reach the SQL placement provider");
