@@ -101,6 +101,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private bool _hasEffectiveChange;
     private bool _deadlockVictim;
     private bool _commitStarted;
+
+    // The step StageAsync is in, so a failure there records which step refused the unit (RefusedAt).
+    private SqlUnitStage _stage;
     private PlacementUnitOutcome _outcome;
 
     internal SqlPlacementUnitOfWork(
@@ -337,6 +340,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         CreatePairsMatched = CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates);
         if (!CreatePairsMatched.Value)
         {
+            RefusedAt = SqlUnitStage.PairMatch;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -345,6 +349,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         {
             // A permanent guard, not the catalog commit refusal: an effective change registered without its evidence
             // would otherwise take the no-change commit path below and commit unsealed.
+            RefusedAt = SqlUnitStage.EffectiveChangeWithoutEvidence;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -353,6 +358,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         {
             if (frozen.Length > 0)
             {
+                RefusedAt = SqlUnitStage.DraftMatch;
                 await RollBackAsync().ConfigureAwait(false);
                 throw new ArgumentException("A unit with no effective change takes an empty evidence list.", nameof(evidence));
             }
@@ -370,11 +376,13 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         catch (ArgumentException)
         {
             // The caller's drafts do not match what the unit changed: invalid evidence, nothing appended.
+            RefusedAt = SqlUnitStage.DraftMatch;
             await RollBackAsync().ConfigureAwait(false);
             throw;
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
         {
+            RefusedAt = SqlUnitStage.DraftMatch;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -383,6 +391,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // disagreement is the unit's fault: 503, nothing appended.
         if (!UnitChanges.ClaimFactsAgree(bound))
         {
+            RefusedAt = SqlUnitStage.ClaimFactsAgreement;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -397,6 +406,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             // Before COMMIT every failure rolls back: a failed or uncertain append, a stale head, a store error or the
             // caller's cancellation. Payload-free: a SQL error can quote key values. Durable evidence of the attempt
             // stays noncanonical: no SQL attempt row refers to it.
+            RefusedAt = _stage;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -497,6 +507,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private async Task StageAsync(Guid attemptId, EvidenceDraft[] bound, CancellationToken cancellationToken)
     {
         IEvidenceWriter writer = _units.Writer;
+        _stage = SqlUnitStage.ChainHeadRead;
         var heads = new Dictionary<(EvidenceStream Stream, string RecordKey), StoredHead>();
         foreach ((EvidenceStream Stream, string RecordKey) chain in bound.Select(d => (d.Stream, d.RecordKey)).Distinct())
         {
@@ -507,6 +518,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
 
         HeadStep[] steps = UnitChanges.PlanHeads(bound, heads.ToDictionary(h => h.Key, h => h.Value.Sequence));
+        _stage = SqlUnitStage.EvidenceAppend;
         var members = new ManifestMember[bound.Length];
         var dependencies = new Dictionary<Guid, ManifestReceipt>();
         var inUnit = new Dictionary<(EvidenceStream, string), EvidenceReceipt>();
@@ -560,6 +572,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
 
         await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
+        _stage = SqlUnitStage.CatalogCommitRefusal;
 
         // The catalog commit refusal (Addendum 9 R2), last before COMMIT: nothing runs between it and COMMIT, and its
         // failure rolls everything back, the attempt, its allocated range and the counter included. A catalog unit has
@@ -618,6 +631,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // inside the call for n >= 1, is held until COMMIT or rollback; after it the unit takes only row locks on its own
         // new rows and on chain heads its own K guards. ExecuteNonQuery reads past any result set a trigger returns; a
         // NULL sequence is a failure.
+        _stage = SqlUnitStage.AttemptInsert;
         int catalogCount = manifest.CatalogMutations.Count;
         long attemptSeq;
         long? catalogFirst;
@@ -637,6 +651,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
 
         AllocatedCatalogFirst = catalogFirst;
+        _stage = SqlUnitStage.CommittedRange;
 
         // The persisted range must give the seal settlement expects: exactly n versions for the manifest's n catalog
         // members (none for a ledger-only unit), and the manifest's own receipt (checked first, before the range).
@@ -645,6 +660,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
+        _stage = SqlUnitStage.Bookkeeping;
         for (int i = 0; i < manifest.Members.Count; i++)
         {
             ManifestMember member = manifest.Members[i];
