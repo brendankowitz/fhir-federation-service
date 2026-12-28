@@ -230,6 +230,20 @@ public sealed class PlacementKeyProtectorTests
         Should.Throw<ArgumentOutOfRangeException>(() => protector.ProtectLock((PlacementLockClass)5, ExactFrame));
     }
 
+    // Classes 5 (membership control) and 6 (dispatch-epoch control) are reserved for control keys, which are never lock
+    // keys: a placement lock key can be neither made nor read back in either class (#180, Addendum 14).
+    [Theory]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void TheReservedControlClasses_CanNeitherBeProtectedNorParsedAsLockKeys(int reserved)
+    {
+        var protector = new HmacPlacementKeyProtector(Key, KeyId);
+
+        Should.Throw<ArgumentOutOfRangeException>(() => protector.ProtectLock((PlacementLockClass)reserved, ExactFrame));
+        Should.Throw<ArgumentOutOfRangeException>(() =>
+            PlacementLockKey.Parse(PlacementLockKey.FormatVersion, (PlacementLockClass)reserved, new string('a', 64), KeyId));
+    }
+
     [Fact]
     public void Protect_RefusesAFrameOfTheWrongKind()
     {

@@ -59,6 +59,44 @@ Record the accepted defaults and where each is implemented. PR names describe sl
   - A3.3b (in progress) counts every replay-fact encryption before it happens: blocks reserved from `[ledger].[EncryptionCounter]` (2^28 hard limit, rotation alert at 2^27), per-request allotments taken before the unit runs, and no uncounted sealing path.
   - Catalog changes, the counter C and complete `Claimed` evidence (#118) follow, then recovery and dispatch in A3.4 to A3.7.
 
+### V4 ruling: control evidence and the final v1 freeze (Addendum 14, [#180](https://github.com/brendankowitz/fhir-federation-service/issues/180))
+
+**Accepted** (Astra, delegate ruling, 2026-12-29). Control-bearing units are excluded from the Part 1 candidate, not "from v1". Control evidence is mandatory for the final v1 freeze, and is designed with the A3.5 and A3.6 slices. The earlier option to defer control-bearing manifests to a later format is withdrawn. The follow-up is [#187](https://github.com/brendankowitz/fhir-federation-service/issues/187).
+
+- **Default:** Part 1 refuses control evidence. The final v1 freeze needs three completion areas: census registration and administrative completion; explicit import reservation and reconstruction; and membership and dispatch-fence control evidence (stream, chain identity, transitions, manifest representation, pending-seal membership, settlement and evidence-only reconstruction).
+- **Rationale:** A `controlKeys` member alone cannot represent a control unit: v1 has no stream, chain kind or transition for a join, a removal, a fence initiation or a reopen. Freezing half a representation before its producers exist would freeze a shape no code has exercised. Joined membership is essential even with one replica. Replica A is authorized and pauses; the platform replaces it with B under the same activation; B fences and believes it covers every sender; A resumes and sends. An activation-scoped issuer cannot tell A and B apart.
+- **Alternatives rejected:** Adding `controlKeys` to the candidate with an unfinished entry grammar; deriving control keys from member records, which makes settlement open protected records; deferring control-bearing manifests to v2.
+- **Consequences:** No production backend dispatch before #187. A synthetic sender or a non-dispatching harness may proceed without Joined membership.
+- **Part 1 exclusion:**
+
+  > The Part 1 outer-format candidate excludes control-bearing units. Its manifest encoder emits no `controlKeys` member, and its decoder refuses that member wherever it occurs, including an empty array. Membership and dispatch-epoch control keys are not placement lock keys and never appear in `affectedKeys`. Until control evidence is implemented, the SQL pending-membership constraint accepts classes 1–4 only, control-stage operations remain unavailable, and settlement and recovery fail closed on unsupported control evidence or unexplained membership.
+
+- **Reserved extension:**
+
+  > The v1 candidate reserves the optional manifest member `controlKeys`, immediately after `affectedKeys` and before `dependencies`. It is omitted when empty. Its future entries use class 5 for membership control and class 6 for dispatch-epoch control, in ascending class order and then ordinal keyed-identifier order, without duplicates and within one identity-key lineage. An existing manifest without that member denotes no control changes. Introducing the member shall not change the canonical bytes, hashes or interpretation of existing non-control documents. The entry grammar and numeric bound are completed with the control producers.
+
+- **Final v1 freeze obligation:**
+
+  > Control evidence is a mandatory v1 producer and must be implemented before the final compatibility freeze. Membership join, membership removal, dispatch-fence initiation and dispatch-fence reopen require defined evidence streams, chain identities, transitions, replay facts and manifest control keys. Their SQL changes and pending membership commit atomically. Settlement verifies that the recorded control keys correspond exactly to the control changes and that pending membership is exactly the union of the manifest's affected keys and control keys. Control-only units consume no catalog versions and require a verified seal.
+  >
+  > Recovery from zero surviving SQL must reconstruct membership history, removals, dispatch epochs, fence procedures and their open or closed state from verified evidence. Reconstructing historical membership never grants a process fresh execution authority. The supported bounds must accommodate the largest declared atomic control operation without splitting its safety boundary.
+
+- **Dispatch prerequisite:**
+
+  > Every backend write dispatch, including a single-replica preview, requires a sealed Joined membership for the issuing process incarnation and the authenticated current dispatch epoch of the target shard. An activation identifier, configured replica count, lease or heartbeat is not a substitute for membership or verified exclusion. No production backend dispatch is enabled before the control evidence and fencing obligations are demonstrated.
+
+- **Scope clarification:**
+
+  > Activation, activation-gate transitions, incarnation-wide recovery and restoration of the catalog counter do not acquire manifest control keys merely because they exercise administrative authority. Their existing fencing and evidence obligations remain unchanged.
+
+- **Impact:**
+  - No golden vector changes: the manifest and seal known-answer bytes and hashes are as before. A manifest without `controlKeys` never explains a control change, and one may not invent control keys unrelated to its members.
+  - The `[unit].[PendingMembership]` CHECK stays at classes 1–4 until #187. A later migration widens it, now before the final freeze.
+  - Production dispatch waits for #187. The numeric bound for `controlKeys` stays open.
+  - Rowan's A3.4 is unchanged. A3.4c treats a class 5 or 6 row, or a manifest it cannot decode, as unproved and keeps the gate closed.
+  - Control-only units consume no catalog versions but still need a manifest, pending membership and a verified seal.
+- **Implementing PRs:** [#180](https://github.com/brendankowitz/fhir-federation-service/issues/180) records the exclusion and pins it with refusal tests; [#187](https://github.com/brendankowitz/fhir-federation-service/issues/187) implements control evidence. See [Control pending-seal keys](write-placement.md#commit).
+
 ## V5
 
 **Accepted** (accepted by Astra as owner proxy, 2026-12-17). What constitutes a successful export?
