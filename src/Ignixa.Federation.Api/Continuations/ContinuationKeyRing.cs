@@ -259,7 +259,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// Observes the fault of work a caller may stop waiting for (at shutdown or a time limit). What it meets after that,
     /// such as the host's disposed container, is moot, and must never surface as an unobserved task exception.
     /// </summary>
-    private static T ObserveIfAbandoned<T>(T work)
+    internal static T ObserveIfAbandoned<T>(T work)
         where T : Task
     {
         _ = work.ContinueWith(

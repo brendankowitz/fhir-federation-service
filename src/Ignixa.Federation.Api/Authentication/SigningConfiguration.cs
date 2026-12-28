@@ -102,17 +102,22 @@ internal sealed partial class SigningConfiguration(
         Justification = "Only while stopping: any failure then ends the loop quietly. Before that, refresh failures are classified.")]
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        string baseAddress = authority.AbsoluteUri;
-        Uri metadata = new(baseAddress + (baseAddress[^1] == '/' ? "" : "/") + ".well-known/openid-configuration");
-        using HttpMessageHandler handler = CreateBackchannelHandler(_suppliedHandler);
-        using var client = new HttpClient(handler, disposeHandler: false)
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-        };
-
-        _failures?.Add(0);
+        // Everything, setup and teardown included, is inside the stop filter: a failure once stopping is requested ends the
+        // loop quietly wherever it is raised.
         try
         {
+            string baseAddress = authority.AbsoluteUri;
+            Uri metadata = new(baseAddress + (baseAddress[^1] == '/' ? "" : "/") + ".well-known/openid-configuration");
+
+            // A supplied backchannel belongs to the container, which disposes it; only a handler created here is this
+            // service's to dispose.
+            using SocketsHttpHandler? owned = _suppliedHandler is null ? CreateBackchannelHandler() : null;
+            using var client = new HttpClient(_suppliedHandler ?? owned!, disposeHandler: false)
+            {
+                Timeout = Timeout.InfiniteTimeSpan,
+            };
+
+            _failures?.Add(0);
             while (!stoppingToken.IsCancellationRequested)
             {
                 _hints.Reader.TryRead(out _);
@@ -124,7 +129,7 @@ internal sealed partial class SigningConfiguration(
         catch (Exception) when (stoppingToken.IsCancellationRequested)
         {
             // Stopping, including a host disposed after a refused startup: whatever ended the loop then (the cancellation, or
-            // a refresh failure raised as the host stops) no longer matters, and the loop ends quietly.
+            // a failure raised as the host stops) no longer matters, and the loop ends quietly.
         }
     }
 
@@ -140,7 +145,7 @@ internal sealed partial class SigningConfiguration(
     private Snapshot? GetFreshSnapshot() =>
         Volatile.Read(ref _snapshot) is { } snapshot && IsFresh(snapshot.PublishedAt) ? snapshot : null;
 
-    private static HttpMessageHandler CreateBackchannelHandler(HttpMessageHandler? supplied) => supplied ?? new SocketsHttpHandler
+    private static SocketsHttpHandler CreateBackchannelHandler() => new()
     {
         AllowAutoRedirect = false,
         UseCookies = false,

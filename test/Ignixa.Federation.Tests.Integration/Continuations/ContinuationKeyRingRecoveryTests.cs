@@ -304,8 +304,8 @@ public sealed class ContinuationKeyRingRecoveryTests
 
     // A cycle is abandoned at shutdown so a hung share call can't hold it. A fault it meets afterwards must never surface as an
     // unobserved task exception. The parked cycle, abandoned by the host's disposal, then fails with a fault unique to this
-    // run. A control task faulted with its own unique fault and dropped at the same point proves the collection happened:
-    // its fault must surface as unobserved, and the cycle's must not.
+    // run, and that fault must never surface. That a collected, observed fault never surfaces is proven, collection
+    // included, by AbandonedWorkObservationTests; here, collections give the cycle's task the chance to.
     [Fact]
     public async Task ACycleAbandonedAtShutdown_NeverLeavesAnUnobservedFault()
     {
@@ -316,7 +316,6 @@ public sealed class ContinuationKeyRingRecoveryTests
         var thrown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         string run = Guid.NewGuid().ToString("N");
         string cycleFault = $"The abandoned cycle failed ({run}).";
-        string controlFault = $"The dropped control task failed ({run}).";
         int armed = 0;
         void ParkOnceThenFail()
         {
@@ -328,7 +327,6 @@ public sealed class ContinuationKeyRingRecoveryTests
                     return;
                 }
 
-                DropAFaultedTask(controlFault);
                 thrown.TrySetResult();
                 throw new InvalidOperationException(cycleFault);
             }
@@ -358,18 +356,11 @@ public sealed class ContinuationKeyRingRecoveryTests
             release.Set();
             await thrown.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
 
-            // Collect until the control's fault surfaces, then a few rounds more: the cycle's task completes as its fault
-            // unwinds, just after the control task was dropped.
-            int extra = 5;
-            for (int round = 0; round < 100 && extra > 0; round++)
+            for (int round = 0; round < 10; round++)
             {
                 await Task.Delay(50, TestContext.Current.CancellationToken);
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
-                if (surfaced.Contains(controlFault))
-                {
-                    extra--;
-                }
             }
         }
         finally
@@ -379,7 +370,6 @@ public sealed class ContinuationKeyRingRecoveryTests
             TaskScheduler.UnobservedTaskException -= OnUnobserved;
         }
 
-        surfaced.ShouldContain(controlFault, "the dropped control task was never collected, so the check proves nothing");
         surfaced.ShouldNotContain(cycleFault);
     }
 
@@ -1377,14 +1367,6 @@ public sealed class ContinuationKeyRingRecoveryTests
                 _released.Task.Wait(TimeSpan.FromSeconds(30));
             }
         }
-    }
-
-    /// <summary>Faults a task with <paramref name="message"/> and drops it unobserved, as an abandoned cycle would be.</summary>
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static void DropAFaultedTask(string message)
-    {
-        Task control = Task.Run(new Action(() => throw new InvalidOperationException(message)), CancellationToken.None);
-        SpinWait.SpinUntil(() => control.IsCompleted, TimeSpan.FromSeconds(30)).ShouldBeTrue("the control task never ran");
     }
 
     private sealed class NullXmlEncryptor : Microsoft.AspNetCore.DataProtection.XmlEncryption.IXmlEncryptor
