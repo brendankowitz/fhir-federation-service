@@ -224,10 +224,7 @@ public sealed class CreateEvidenceParityTests(SqlServerContainer sql)
     {
         TestDatabase db = await sql.CreateDatabaseAsync();
         await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await db.ExecuteAsync(
-            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
-            new SqlParameter("@activation", Activation),
-            new SqlParameter("@keyId", KeyId));
+        await OpenActivation.InsertAsync(db, Activation, KeyId);
         return db;
     }
 }

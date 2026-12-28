@@ -1980,10 +1980,7 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
     {
         TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
         await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await db.ExecuteAsync(
-            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
-            new SqlParameter("@activation", Activation),
-            new SqlParameter("@keyId", LedgerFixture.KeyId));
+        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
         await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0);");
         return db;
     }
