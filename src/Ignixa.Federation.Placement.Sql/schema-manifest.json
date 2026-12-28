@@ -39,7 +39,7 @@
     {
       "name": "unit",
       "lastScript": "unit/0006_close_activation",
-      "scriptsSha256": "8f5577737d3b9c93dc561b8fb7c5327965663b5be0f9d316c5db59a6e819289a",
+      "scriptsSha256": "f1cb5066a4435a5a2614fa24724baed1ce4a44f1b5e3af6465525c52cd9bad45",
       "objects": [
         {
           "name": "Activation",
