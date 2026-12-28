@@ -294,12 +294,16 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Seal).ShouldBe(1, "the seal is durable; only its response was lost");
         (await RowsAsync(db)).ShouldBe(UnsealedClaim);
         Guid attempt = (await AttemptsAsync(db)).Single();
+        SealReceipt original = (await store.VerifySealAsync(attempt, Ct)).ShouldNotBeNull();
+        byte[] originalBytes = store.SealBytes(attempt).ShouldNotBeNull();
 
         ClaimRun next = await ClaimAsync(units, Ledger(db, store, units: units), IntentFor(fixture, fixture.Identities));
 
         next.Outcome.ShouldBe(PlacementUnitOutcome.NoEffectiveChange);
-        store.Count(Boundary.Seal).ShouldBe(1);
-        (await SealRowAsync(db, attempt)).ShouldBe((await store.VerifySealAsync(attempt, Ct))!.ContentHash);
+        store.Writes(Boundary.Seal).ShouldBe(1, "settlement adopted the durable seal; it wrote no seal");
+        store.SealBytes(attempt).ShouldBe(originalBytes);
+        (await store.VerifySealAsync(attempt, Ct)).ShouldBe(original);
+        (await SealRowAsync(db, attempt)).ShouldBe(original.ContentHash);
     }
 
     // 12

@@ -36,6 +36,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
     private readonly Dictionary<string, Stored<EvidenceReceipt>> _records = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, Stored<ManifestReceipt>> _manifests = [];
     private readonly Dictionary<Guid, byte[]> _seals = [];
+    private readonly Dictionary<Boundary, int> _writes = [];
     private readonly Dictionary<Boundary, Fault> _faults = [];
     private readonly HashSet<Guid> _unreadableManifests = [];
 
@@ -94,6 +95,27 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
                 Boundary.Manifest => _manifests.Count,
                 _ => _seals.Count,
             };
+        }
+    }
+
+    /// <summary>
+    /// The number of times bytes were put at a path of a kind. An adoption is not a write, so a test can tell a retry
+    /// that kept the original from one that replaced it, which <see cref="Count"/> (names) cannot.
+    /// </summary>
+    public int Writes(Boundary boundary)
+    {
+        lock (_gate)
+        {
+            return _writes.GetValueOrDefault(boundary);
+        }
+    }
+
+    /// <summary>A copy of one attempt's stored seal bytes, or <see langword="null"/> when it has none.</summary>
+    public byte[]? SealBytes(Guid attemptId)
+    {
+        lock (_gate)
+        {
+            return _seals.TryGetValue(attemptId, out byte[]? bytes) ? [.. bytes] : null;
         }
     }
 
@@ -293,6 +315,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
             }
 
             _records[candidate.BlobName] = new Stored<EvidenceReceipt>(bytes, candidate);
+            Wrote(Boundary.Record);
             return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
         }
     }
@@ -316,6 +339,7 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
             }
 
             _manifests[manifest.AttemptId] = new Stored<ManifestReceipt>(bytes, candidate);
+            Wrote(Boundary.Manifest);
             return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(candidate);
         }
     }
@@ -342,9 +366,12 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
             }
 
             _seals[attempt] = bytes;
+            Wrote(Boundary.Seal);
             return fault == Fault.LoseResponse ? throw new PlacementUnavailableException() : Task.FromResult(new SealReceipt(seal, Hash(bytes)));
         }
     }
+
+    private void Wrote(Boundary boundary) => _writes[boundary] = _writes.GetValueOrDefault(boundary) + 1;
 
     private Fault? TakeAppendFault(Boundary boundary) =>
         _faults.TryGetValue(boundary, out Fault fault) && fault is Fault.FailBeforeWrite or Fault.LoseResponse && _faults.Remove(boundary)
