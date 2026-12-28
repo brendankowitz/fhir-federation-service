@@ -231,6 +231,11 @@ public sealed class ReplayFactSealing
                 // IEncryptionCounter's contract) spends the deadline rather than restarting it.
                 reserve = _counter.ReserveAsync(keyVersion, _blockSize, deadline.Token);
                 reservation = await reserve.WaitAsync(deadline.Token).ConfigureAwait(false);
+
+                // Sampled after the await resumes, not when the grant completed: a grant that completed just before the
+                // deadline can still read as late if its continuation is delayed, and one that completed after it as on
+                // time if the deadline's timer is delayed. Both are safe: every grant is durably counted, so crediting it
+                // or refusing it (counted, nothing credited) never reuses a count.
                 late = deadline.IsCancellationRequested;
             }
             catch (Exception failure) when (failure is not OutOfMemoryException)

@@ -138,12 +138,14 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
 
     /// <summary>
     /// The handshake a client calls right after reading the row of <see cref="CutMode.AfterTheFirstRowOfTheNextReply"/>
-    /// (as <c>SqlEncryptionCounter.AfterOutputRowRead</c>): once armed, it lets the relay drop the connection and completes
-    /// with <see cref="Cut"/>, so the client reads on only after the cut. Before arming, it does nothing.
+    /// (as <c>SqlEncryptionCounter.AfterOutputRowRead</c>): once a watched request has been selected, it lets the relay
+    /// drop the connection and completes with <see cref="Cut"/>, so the client reads on only after the cut. Before that
+    /// (not armed, or the row came on a connection opened after arming, which is never watched) it does nothing, so a
+    /// round whose pool replaced the warmed connection runs through uncut instead of waiting for a cut that never comes.
     /// </summary>
     public Task OutputRowReadAsync()
     {
-        if (!_armed)
+        if (!_armed || _cutRequest is null)
         {
             return Task.CompletedTask;
         }
@@ -332,6 +334,13 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
         catch (Exception failure) when (failure is SocketException or OperationCanceledException or ObjectDisposedException)
         {
             // The cut, or the end of the test.
+        }
+        catch (Exception failure) when (failure is InvalidOperationException or ArgumentException or IndexOutOfRangeException)
+        {
+            // A reply the relay cannot parse (UpToTheFirstRow): fault Cut, so the test sees the failure rather than a
+            // round that never cut, and close the sockets, so the client fails instead of waiting.
+            _cut.TrySetException(failure);
+            CloseAll();
         }
     }
 

@@ -45,6 +45,22 @@ public sealed class DurableEvidenceStoreTests
         (await store.ReadRecordAsync(adopted, Ct)).Utc.ShouldBe(DateTimeOffset.UnixEpoch);
     }
 
+    // #118 follow-up: as production's writer does, a ledger record adopts only when it and the stored one
+    // both carry the common ledger facts (fingerprint, caller scope, grant digest, interaction kind): an identical
+    // retry missing any of them is refused, never adopted.
+    [Theory]
+    [InlineData("fingerprint")]
+    [InlineData("callerScopeHash")]
+    [InlineData("grantDigest")]
+    [InlineData("interactionKind")]
+    public async Task ALedgerRecordMissingACommonFact_IsNeverAdopted(string missing)
+    {
+        var store = new DurableEvidenceStore();
+        await store.AppendAsync(Record(DateTimeOffset.UnixEpoch, without: missing), Ct);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendAsync(Record(DateTimeOffset.UnixEpoch.AddMinutes(5), without: missing), Ct));
+    }
+
     [Fact]
     public async Task ADifferentDecisionAtTheSamePath_IsRefused()
     {
@@ -181,9 +197,29 @@ public sealed class DurableEvidenceStoreTests
         new(
             new EvidenceDraft(
                 EvidenceStream.Ledger, RecordKey, EvidenceTransitions.ClaimFacts, new Target(ShardAlias.Parse("k7q2"), 3, 7), Activation, 1, utc,
-                new Dictionary<string, string>(), payload),
+                LedgerFacts(), payload),
             Attempt,
             new string('0', 64));
+
+    // The common facts every ledger record carries (IEvidenceWriter: a missing or different one never adopts), plus the
+    // unit binding.
+    private static Dictionary<string, string> LedgerFacts(string? without = null)
+    {
+        var facts = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["unitBinding"] = new string('a', 64),
+            ["fingerprint"] = new string('b', 64),
+            ["callerScopeHash"] = new string('c', 64),
+            ["grantDigest"] = new string('d', 64),
+            ["interactionKind"] = "update",
+        };
+        if (without is not null)
+        {
+            facts.Remove(without);
+        }
+
+        return facts;
+    }
 
     // A payload over fixed ciphertext bytes, under key version 1.
     private static ProtectedPayload Payload(params byte[] ciphertext) => ProtectedPayload.Seal(new FixedCiphertext(ciphertext), 1, new byte[ciphertext.Length], []);
@@ -197,7 +233,7 @@ public sealed class DurableEvidenceStoreTests
         public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw new NotSupportedException();
     }
 
-    private static EvidenceRecord Record(DateTimeOffset utc, long epoch = 7) =>
+    private static EvidenceRecord Record(DateTimeOffset utc, long epoch = 7, string? without = null) =>
         new EvidenceDraft(
             EvidenceStream.Ledger,
             RecordKey,
@@ -206,7 +242,7 @@ public sealed class DurableEvidenceStoreTests
             Activation,
             1,
             utc,
-            new Dictionary<string, string> { ["unitBinding"] = new string('a', 64) }).Bind(Attempt, predecessor: null);
+            LedgerFacts(without)).Bind(Attempt, predecessor: null);
 
     private static async Task<EvidenceManifest> ManifestAsync(DurableEvidenceStore store)
     {

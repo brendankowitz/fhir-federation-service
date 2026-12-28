@@ -171,7 +171,9 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         }
         catch (PlacementUnavailableException) when (cutter.Cut.IsCompleted)
         {
-            // The cut: a 503 with no cut is a failure, so it is not caught.
+            // The cut: a 503 with no cut is a failure, so it is not caught. Cut is awaited, so a relay that faulted it
+            // (a reply it could not parse) fails the test with that cause.
+            await cutter.Cut;
         }
 
         if (uncut is not null)
@@ -210,7 +212,7 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         await using TestDatabase db = await ProvisionedAsync(keyVersion: 1);
         await RepeatCutsAsync(db, TdsCommitCutter.CutMode.AfterTheFirstRowOfTheNextReply, (round, before, cut) =>
         {
-            // #151 (Copilot Jagk0): the relay drops the connection only after the counter reports reading the OUTPUT row,
+            // #151: the relay drops the connection only after the counter reports reading the OUTPUT row,
             // so the round tests row-only handling, never an earlier connection failure.
             cut.RowConsumed.ShouldBeTrue($"round {round}: the counter consumed the OUTPUT row before the cut");
             cut.AfterCut.ShouldBe(before + 16, $"round {round}: the warm-up block and the block whose OUTPUT row alone arrived are both counted");

@@ -34,7 +34,7 @@ public sealed class ClaimFactsTests
         decoded.Encode().ShouldBe(facts.Encode());
     }
 
-    // #151 (Copilot JaJLM): the lists are read-only views over private copies, so a caller cannot cast one back to its array
+    // #151: the lists are read-only views over private copies, so a caller cannot cast one back to its array
     // and replace a validated entry after construction (and after a claim was built or a record verified from them).
     [Fact]
     public void TheLists_CannotBeChangedThroughTheirInterfaces()
@@ -49,6 +49,18 @@ public sealed class ClaimFactsTests
         Should.Throw<NotSupportedException>(() => ((IList<ClaimTarget>)facts.Targets)[0] = facts.Targets[1]);
         Should.Throw<NotSupportedException>(() => ((IList<ClaimExpectation>)facts.Expectations)[0] = facts.Expectations[1]);
         facts.IdentityMap[0].ShouldBe(first);
+    }
+
+    // #118 follow-up: no record of the claim facts prints a value it protects. An expectation's version id
+    // is redacted; an identity map entry prints its identity through QualifiedIdentity's redacted form.
+    [Fact]
+    public void TheClaimFactsRecords_NeverPrintAProtectedValue()
+    {
+        ClaimExpectation.IfMatch(3, "secret-version.7").ToString().ShouldNotContain("secret-version.7");
+        ClaimExpectation.IfMatch(3, "secret-version.7").ToString().ShouldContain("<redacted>");
+        ClaimExpectation.None(3).ToString().ShouldContain("Kind = None");
+        Map(0, 1, "secret-patient-id").ToString().ShouldNotContain("secret-patient-id");
+        Facts(entries: 2).ToString().ShouldNotContain("p0");
     }
 
     [Fact]
@@ -87,7 +99,7 @@ public sealed class ClaimFactsTests
         Should.Throw<ArgumentException>(() => Facts(entries: ClaimFacts.MaxEntries + 1));
     }
 
-    // #151 (Copilot Jagkp): the cap is on the identity map's elements in total, references included. Every element here is
+    // #151: the cap is on the identity map's elements in total, references included. Every element here is
     // valid on its own (entry 0, positions 0 to 1,000), so only the total of 1,001 elements can refuse it.
     [Fact]
     public void AMapOfMoreThanAThousandElements_WithValidEntriesAndPositions_IsRefused()
@@ -98,7 +110,7 @@ public sealed class ClaimFactsTests
         _ = new ClaimFacts(Guid.NewGuid(), "update", map[..ClaimFacts.MaxEntries], [new ClaimTarget(0, Target)], [ClaimExpectation.None(0)]);
     }
 
-    // #151 (Copilot Jagjc): a decoded list count above MaxEntries is refused when it is read, before any of its items is
+    // #151: a decoded list count above MaxEntries is refused when it is read, before any of its items is
     // parsed, so an oversized payload costs nothing to refuse. Here 1,001 well-formed identities follow the count.
     [Fact]
     public void ADecodedListCountOverTheCap_IsRefusedBeforeItsItemsAreParsed()
