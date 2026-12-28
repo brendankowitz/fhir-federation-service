@@ -627,7 +627,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         // returns: the session's own setting is left as it was.
         string text = "SET ROWCOUNT 0; " + string.Join(" UNION ALL ", branches).Replace("{hint}", session.LockHint, StringComparison.Ordinal) + ";";
 
-        return await StoreAsync(
+        return await PlacementSqlBoundary.RunAsync(
                 async () =>
                 {
                     long? counterValue = null;
@@ -694,7 +694,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
         string values = string.Join(", ", keys.Select((_, n) => string.Create(CultureInfo.InvariantCulture, $"(@c{n}, @k{n})")));
         string text = Barrier.Replace("{keys}", values, StringComparison.Ordinal).Replace("{hint}", session.LockHint, StringComparison.Ordinal);
-        object? latest = await StoreAsync(
+        object? latest = await PlacementSqlBoundary.RunAsync(
                 async () =>
                 {
                     await using SqlCommand command = Command(session, text, parameters);
@@ -752,7 +752,7 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     // A short read transaction under shared F; disposing rolls it back and releases F. Not a unit, so never restarted: a
     // deadlock is a 503 like any other store failure. Only a SqlException is mapped here: SqlClient's other failures are
-    // mapped where they arise (StoreAsync), and nothing else in the body is a store failure.
+    // mapped where they arise (PlacementSqlBoundary), and nothing else in the body is a store failure.
     private async Task<T> StandaloneAsync<T>(Func<Session, Task<T>> body, CancellationToken cancellationToken)
     {
         (SqlConnection connection, SqlTransaction transaction) = await _units.BeginReadAsync(cancellationToken).ConfigureAwait(false);
@@ -774,8 +774,8 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
 
     // Borrows the unit's connection and transaction. A body that returns normally (a read, or a decided loss) leaves the
     // unit as it was; every failure dooms it, and a deadlock also marks it the victim so the runner restarts it. Every
-    // store failure reaches the caller as a 503 (a SqlException here, any other SqlClient failure from StoreAsync), the
-    // caller's own cancellation as itself, and the unit's own refusals (its "no longer usable"
+    // store failure reaches the caller as a 503 (a SqlException here, any other SqlClient failure from
+    // PlacementSqlBoundary), the caller's own cancellation as itself, and the unit's own refusals (its "no longer usable"
     // InvalidOperationException among them) and the catalog's decisions pass through unchanged.
     private async Task<T> EnlistedAsync<T>(SqlPlacementUnitOfWork unit, Func<Session, Task<T>> body, CancellationToken cancellationToken)
     {
@@ -808,42 +808,12 @@ internal sealed class SqlPlacementCatalog : IPlacementCatalog
         }
     }
 
-    /// <summary>
-    /// Runs one statement's SqlClient I/O and maps SqlClient's non-SQL failures to a store failure: an
-    /// <see cref="InvalidOperationException"/> (a broken or closed connection, a reader already open, a disposed object)
-    /// or a cancellation the caller did not ask for is a payload-free <see cref="PlacementUnavailableException"/>.
-    /// </summary>
-    /// <remarks>
-    /// The rule is by origin, not by message: <paramref name="io"/> holds only SqlClient calls, so every
-    /// <see cref="InvalidOperationException"/> inside it is SqlClient's. The unit's own refusals come from its synchronous
-    /// members, which the catalog calls outside this boundary, so they are never mapped. A <see cref="SqlException"/>
-    /// passes through: its path maps it, and a unit decides a deadlock victim from it.
-    /// </remarks>
-    /// <typeparam name="T">What the statement returns.</typeparam>
-    /// <param name="io">The statement's I/O.</param>
-    /// <param name="cancellationToken">The caller's token: its own cancellation stays an <see cref="OperationCanceledException"/>.</param>
-    /// <returns>What <paramref name="io"/> returned.</returns>
-    /// <exception cref="PlacementUnavailableException">SqlClient failed other than by a SQL error, or was cancelled by something other than the caller.</exception>
-    /// <exception cref="OperationCanceledException">The caller cancelled.</exception>
-    internal static async Task<T> StoreAsync<T>(Func<Task<T>> io, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await io().ConfigureAwait(false);
-        }
-        catch (Exception failure) when (failure is InvalidOperationException or OperationCanceledException)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new PlacementUnavailableException();
-        }
-    }
-
     // Runs a write and requires its OUTPUT to name exactly the expected keys, in any order. A write that did not produce
     // exactly its rows is inconsistent, never a loss: every loss was decided before it.
     private async Task WriteAsync(
         Session session, string text, IReadOnlyList<SqlParameter> parameters, IReadOnlyList<string> expected, CancellationToken cancellationToken)
     {
-        List<string> written = await StoreAsync(
+        List<string> written = await PlacementSqlBoundary.RunAsync(
                 async () =>
                 {
                     List<string> keys = [];
