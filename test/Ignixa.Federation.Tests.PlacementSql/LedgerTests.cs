@@ -1466,6 +1466,12 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (NEWID(), N'x', 'Closed', 0, 'k');",
             "UPDATE [unit].[Activation] SET [PublishedWatermark] = 1;",
             "DELETE FROM [unit].[Activation];",
+            "SELECT COUNT(*) FROM [unit].[GateTransition];",
+            "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 99, 'Close', NEWID(), NEWID(), NULL);",
+            "DELETE FROM [unit].[GateTransition];",
+            "SELECT COUNT(*) FROM [unit].[Publication];",
+            "INSERT INTO [unit].[Publication] ([ActivationId], [Watermark]) VALUES (NEWID(), 0);",
+            "DELETE FROM [unit].[Publication];",
             "UPDATE [unit].[Attempt] SET [CatalogCount] = 0;",
             "DELETE FROM [unit].[Attempt];",
             "UPDATE [unit].[Receipt] SET [ContentHash] = [ContentHash];",
@@ -1485,6 +1491,21 @@ public sealed class LedgerTests(SqlServerContainer sql)
         {
             SqlException error = await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, statement), statement);
             error.Number.ShouldBeOneOf([PermissionDenied, ColumnPermissionDenied], statement);
+        }
+
+        // The gate's columns and tables take no UPDATE from the runtime. Each probe assigns constants and filters on no
+        // column, so it reads nothing: a missing SELECT cannot be what refuses it, and the refusal names UPDATE.
+        foreach (string update in new[]
+        {
+            "UPDATE [unit].[Activation] SET [GateVersion] = 1;",
+            "UPDATE [unit].[Activation] SET [ApprovalId] = NULL;",
+            "UPDATE [unit].[GateTransition] SET [Kind] = 'Close';",
+            "UPDATE [unit].[Publication] SET [Watermark] = 0;",
+        })
+        {
+            SqlException error = await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, update), update);
+            error.Number.ShouldBe(PermissionDenied, update);
+            error.Message.ShouldContain("UPDATE permission", Case.Sensitive, update);
         }
 
         await Should.ThrowAsync<SqlException>(() => TestDatabase.ExecuteAsync(connection, "CREATE TABLE [ledger].[Extra] ([Id] int NOT NULL);"));
@@ -1526,10 +1547,11 @@ public sealed class LedgerTests(SqlServerContainer sql)
     // work's fence F requires, then the unit opener.
     private static async Task<SqlPlacementUnits> UnitsAsync(TestDatabase db, string keyId = LedgerFixture.KeyId, string? connectionString = null)
     {
-        await db.ExecuteAsync(
-            "IF NOT EXISTS (SELECT 1 FROM [unit].[Activation]) INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), 'Open', 0, @keyId);",
-            new SqlParameter("@activation", UnitActivation),
-            new SqlParameter("@keyId", keyId));
+        if (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Activation];") == 0)
+        {
+            await OpenActivation.InsertAsync(db, UnitActivation, keyId);
+        }
+
         return OpenerFor(connectionString ?? db.ConnectionString, keyId);
     }
 

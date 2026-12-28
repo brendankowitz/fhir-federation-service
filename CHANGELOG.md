@@ -9,18 +9,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
-- **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
-  `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
-  (`If-None-Match: *`), a conflict (including an immutability-policy or legal-hold 409) adopts only what the evidence
-  writer contract allows and refuses everything else with the stored bytes untouched, nothing is deleted or
-  overwritten, and the container is never created. A stored blob over its document's size cap is refused without its
-  content being read, and every store failure leaves the writer as the payload-free
-  `PlacementUnavailableException`, a truncated body included; only the caller's own cancellation propagates, and a
-  token already cancelled sends nothing. Every call returns its task before doing any work. The container client must
-  read from the primary only. Every type is internal and no host references it, so nothing can register it; a Core
-  unit test and the writer's test project guard that. The production erasure profile (#157) still blocks production
-  evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
-  missing-container tests against Azurite, and its stub-transport tests.
+- **Placement.Sql: the activation gate's schema, closed on upgrade (vNext A3.4a-1).** `unit/0004_activation_gate` adds
+  the gate version, the global pins, the seal key floor, the active recovery and phase, the approval and the incarnation
+  to `[unit].[Activation]`, and creates the insert-only `[unit].[GateTransition]` history and an empty
+  `[unit].[Publication]`. It closes an `Open` activation (`GateVersion` + 1, one `MigrationClose` transition), leaves a
+  `Closed` one and an empty table unchanged, and adds `CK_Activation_Open`, which refuses `Open` without every pin, the
+  floor, the incarnation and a live approval, or with a recovery active; three more CHECKs keep the recovery and its
+  phase, the approval's id and digest, and the incarnation's two columns present or absent together. **A migrated database stays `Closed` until
+  A3.4c**; upgrade offline, with writers drained (see placement-sql.md, "Upgrading to the activation gate"). No runtime
+  grant changes. A new build gate refuses any migration script, procedure bodies included, that writes `GateState`
+  anything but the literal `'Closed'`.
+
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
@@ -277,6 +276,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   so any other range leaves the attempt pending. `ReservationOwners.OfLedgerEntry` derives a ledger entry's reservation
   owner, and `CreatePairs.MatchAtFreeze` matches a unit's reserved create pairs to its winning claims at freeze (Addendum 9
   R3); a SQL unit aborts with 503 on a mismatch.
+- **Placement SQL: the freeze-time catalog read-back (vNext A3.3c-2b; catalog commits still refused).** At freeze,
+  before the create pair match and before any evidence append, a unit reads back every catalog row it wrote. That covers
+  assignment inserts, identity rows from reservations and transitions, and create pair rows. It reads on its own
+  transaction under F and K, seeking each row by primary key (`READCOMMITTEDLOCK, FORCESEEK`), in batches of at most
+  2,000 keys. The seek avoids scanning unrelated rows; SQL Server chooses the lock granularity, so page or table locks,
+  or lock escalation, can still make it wait, up to the command timeout, which is then a 503. Each row must be exactly what
+  the catalog recorded when it wrote, under the keyed ids it already held, so no protector call is added. The recorded
+  writes must also be exactly the unit's Placement-stream changes. A trigger that alters a stored row while `OUTPUT`
+  still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition
+  is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
+  no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
   row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
@@ -397,6 +407,19 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   is written until then, freezing v1 before any shard is write-activated or any `IEvidenceWriter` ships is listed as a
   provider obligation, and after the freeze a shape change ships as v2. See
   [Protected claim-facts payload](docs/vnext/write-placement.md#protected-claim-facts-payload).
+
+- **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
+  `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
+  (`If-None-Match: *`), a conflict (including an immutability-policy or legal-hold 409) adopts only what the evidence
+  writer contract allows and refuses everything else with the stored bytes untouched, nothing is deleted or
+  overwritten, and the container is never created. A stored blob over its document's size cap is refused without its
+  content being read, and every store failure leaves the writer as the payload-free
+  `PlacementUnavailableException`, a truncated body included; only the caller's own cancellation propagates, and a
+  token already cancelled sends nothing. Every call returns its task before doing any work. The container client must
+  read from the primary only. Every type is internal and no host references it, so nothing can register it; a Core
+  unit test and the writer's test project guard that. The production erasure profile (#157) still blocks production
+  evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
+  missing-container tests against Azurite, and its stub-transport tests.
 
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled

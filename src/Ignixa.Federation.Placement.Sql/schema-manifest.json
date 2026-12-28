@@ -38,20 +38,32 @@
     },
     {
       "name": "unit",
-      "lastScript": "unit/0003_attempt_tables",
-      "scriptsSha256": "0ccd241c959454de8a95821aba7a0f9ca7625dae8e447697d79b3eb38bfce9c7",
+      "lastScript": "unit/0004_activation_gate",
+      "scriptsSha256": "5d2c2a94f8ac826d7dea671f2c7a175a1dea842359c092ca58e47d0be4d38815",
       "objects": [
         {
           "name": "Activation",
           "type": "USER_TABLE",
           "parts": {
             "column [ActivationId]": "uniqueidentifier NOT NULL",
+            "column [ActiveRecoveryId]": "uniqueidentifier NULL",
+            "column [ApprovalDigest]": "binary(32) NULL",
+            "column [ApprovalId]": "uniqueidentifier NULL",
             "column [DatabaseName]": "nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL",
             "column [GateState]": "varchar(16) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [GateVersion]": "bigint NOT NULL",
+            "column [IncarnationCreated]": "datetime NULL",
+            "column [IncarnationServer]": "nvarchar(128) COLLATE Latin1_General_100_BIN2 NULL",
             "column [KeyId]": "varchar(64) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [PolicyVersion]": "int NULL",
+            "column [PredecessorActivationId]": "uniqueidentifier NULL",
             "column [PublishedWatermark]": "bigint NOT NULL",
+            "column [RecoveryPhase]": "tinyint NULL",
+            "column [RegistryVersion]": "binary(32) NULL",
+            "column [SealKeyFloor]": "int NULL",
             "column [Singleton]": "tinyint NOT NULL",
-            "column order": "[Singleton], [ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]",
+            "column [TopologyGeneration]": "bigint NULL",
+            "column order": "[Singleton], [ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId], [GateVersion], [RegistryVersion], [PolicyVersion], [TopologyGeneration], [SealKeyFloor], [ActiveRecoveryId], [RecoveryPhase], [ApprovalId], [ApprovalDigest], [PredecessorActivationId], [IncarnationServer], [IncarnationCreated]",
             "index [PK_Activation]": "PRIMARY KEY CLUSTERED ([Singleton] ASC)"
           }
         },
@@ -74,10 +86,34 @@
           }
         },
         {
+          "name": "CK_Activation_Approval",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([ApprovalId] IS NULL AND [ApprovalDigest] IS NULL OR [ApprovalId] IS NOT NULL AND [ApprovalDigest] IS NOT NULL)",
+            "table": "[Activation]"
+          }
+        },
+        {
           "name": "CK_Activation_GateState",
           "type": "CHECK_CONSTRAINT",
           "parts": {
             "definition": "CHECK ([GateState]='Open' OR [GateState]='Closed')",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_GateVersion",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([GateVersion]>=(0))",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_Incarnation",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([IncarnationServer] IS NULL AND [IncarnationCreated] IS NULL OR [IncarnationServer] IS NOT NULL AND [IncarnationCreated] IS NOT NULL)",
             "table": "[Activation]"
           }
         },
@@ -90,10 +126,42 @@
           }
         },
         {
+          "name": "CK_Activation_Open",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([GateState]='Closed' OR [RegistryVersion] IS NOT NULL AND [PolicyVersion] IS NOT NULL AND [TopologyGeneration] IS NOT NULL AND [SealKeyFloor] IS NOT NULL AND [IncarnationServer] IS NOT NULL AND [IncarnationCreated] IS NOT NULL AND [ApprovalId] IS NOT NULL AND [ApprovalDigest] IS NOT NULL AND [ActiveRecoveryId] IS NULL)",
+            "table": "[Activation]"
+          }
+        },
+        {
           "name": "CK_Activation_PublishedWatermark",
           "type": "CHECK_CONSTRAINT",
           "parts": {
             "definition": "CHECK ([PublishedWatermark]>=(0))",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_Recovery",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([ActiveRecoveryId] IS NULL AND [RecoveryPhase] IS NULL OR [ActiveRecoveryId] IS NOT NULL AND [RecoveryPhase] IS NOT NULL)",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_RecoveryPhase",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([RecoveryPhase]=(1))",
+            "table": "[Activation]"
+          }
+        },
+        {
+          "name": "CK_Activation_SealKeyFloor",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([SealKeyFloor]>=(1))",
             "table": "[Activation]"
           }
         },
@@ -130,11 +198,59 @@
           }
         },
         {
+          "name": "CK_GateTransition_GateVersion",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([GateVersion]>=(1))",
+            "table": "[GateTransition]"
+          }
+        },
+        {
+          "name": "CK_GateTransition_Kind",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Kind]='RaiseCatalogCounter' OR [Kind]='RaiseSealKeyFloor' OR [Kind]='Repin' OR [Kind]='Rekey' OR [Kind]='Close' OR [Kind]='Bootstrap' OR [Kind]='MigrationClose')",
+            "table": "[GateTransition]"
+          }
+        },
+        {
+          "name": "CK_GateTransition_KindCanonical",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (datalength([Kind])=len([Kind]))",
+            "table": "[GateTransition]"
+          }
+        },
+        {
+          "name": "CK_GateTransition_Recovery",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (([Kind]='Bootstrap' OR [Kind]='MigrationClose') AND [RecoveryId] IS NULL OR NOT ([Kind]='Bootstrap' OR [Kind]='MigrationClose') AND [RecoveryId] IS NOT NULL)",
+            "table": "[GateTransition]"
+          }
+        },
+        {
           "name": "CK_PendingMembership_KeyClass",
           "type": "CHECK_CONSTRAINT",
           "parts": {
             "definition": "CHECK ([KeyClass]>=(1) AND [KeyClass]<=(4))",
             "table": "[PendingMembership]"
+          }
+        },
+        {
+          "name": "CK_Publication_Singleton",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Singleton]=(1))",
+            "table": "[Publication]"
+          }
+        },
+        {
+          "name": "CK_Publication_Watermark",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Watermark]>=(0))",
+            "table": "[Publication]"
           }
         },
         {
@@ -175,11 +291,27 @@
           }
         },
         {
+          "name": "DF_Activation_GateVersion",
+          "type": "DEFAULT_CONSTRAINT",
+          "parts": {
+            "definition": "DEFAULT ((0)) FOR [GateVersion]",
+            "table": "[Activation]"
+          }
+        },
+        {
           "name": "DF_Activation_Singleton",
           "type": "DEFAULT_CONSTRAINT",
           "parts": {
             "definition": "DEFAULT ((1)) FOR [Singleton]",
             "table": "[Activation]"
+          }
+        },
+        {
+          "name": "DF_Publication_Singleton",
+          "type": "DEFAULT_CONSTRAINT",
+          "parts": {
+            "definition": "DEFAULT ((1)) FOR [Singleton]",
+            "table": "[Publication]"
           }
         },
         {
@@ -215,6 +347,21 @@
           }
         },
         {
+          "name": "GateTransition",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [ActivationId]": "uniqueidentifier NOT NULL",
+            "column [EvidenceDigest]": "binary(32) NULL",
+            "column [GateVersion]": "bigint NOT NULL",
+            "column [Kind]": "varchar(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [RecoveryId]": "uniqueidentifier NULL",
+            "column [TransitionId]": "uniqueidentifier NOT NULL",
+            "column order": "[TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]",
+            "index [PK_GateTransition]": "PRIMARY KEY CLUSTERED ([TransitionId] ASC)",
+            "index [UQ_GateTransition_GateVersion]": "UNIQUE CONSTRAINT NONCLUSTERED ([GateVersion] ASC)"
+          }
+        },
+        {
           "name": "PK_Activation",
           "type": "PRIMARY_KEY_CONSTRAINT",
           "parts": {
@@ -236,10 +383,24 @@
           }
         },
         {
+          "name": "PK_GateTransition",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[GateTransition]"
+          }
+        },
+        {
           "name": "PK_PendingMembership",
           "type": "PRIMARY_KEY_CONSTRAINT",
           "parts": {
             "table": "[PendingMembership]"
+          }
+        },
+        {
+          "name": "PK_Publication",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Publication]"
           }
         },
         {
@@ -267,6 +428,17 @@
             "column order": "[KeyClass], [Keyed], [AttemptSeq], [AttemptId]",
             "index [IX_PendingMembership_AttemptId]": "NONCLUSTERED ([AttemptId] ASC)",
             "index [PK_PendingMembership]": "PRIMARY KEY CLUSTERED ([KeyClass] ASC, [Keyed] ASC, [AttemptSeq] ASC)"
+          }
+        },
+        {
+          "name": "Publication",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [ActivationId]": "uniqueidentifier NOT NULL",
+            "column [Singleton]": "tinyint NOT NULL",
+            "column [Watermark]": "bigint NOT NULL",
+            "column order": "[Singleton], [ActivationId], [Watermark]",
+            "index [PK_Publication]": "PRIMARY KEY CLUSTERED ([Singleton] ASC)"
           }
         },
         {
@@ -314,6 +486,13 @@
           "type": "UNIQUE_CONSTRAINT",
           "parts": {
             "table": "[Attempt]"
+          }
+        },
+        {
+          "name": "UQ_GateTransition_GateVersion",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[GateTransition]"
           }
         },
         {
