@@ -420,7 +420,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await holder.OpenAsync(Ct);
         await using SqlTransaction holding = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
         await RunAsync(holder, holding, "SELECT COUNT(*) FROM [unit].[Activation] WITH (HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;");
-        (await LocksAsync(db, await SessionAsync(holder, holding), "GRANT")).ShouldContain("RangeS-S");
+        (await LocksAsync(db, await SessionAsync(holder, holding), "GRANT")).ShouldNotBeEmpty("the holder holds a lock on the activation table");
 
         await using var caller = new SqlConnection(db.ConnectionString);
         await caller.OpenAsync(Ct);
@@ -432,7 +432,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
 #pragma warning restore CA2025
         try
         {
-            (await WaitForLockRequestAsync(db, session)).ShouldBe("RangeX-X");
+            await ShouldWaitAtExclusiveFBehindAHolderAsync(db, session);
             (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is inserted before exclusive F is granted");
             bootstrap.IsCompleted.ShouldBeFalse();
 
@@ -449,8 +449,8 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         }
     }
 
-    // Exclusive F on the row: with another session holding shared F (S on the row), a close waits at its first
-    // statement, requesting an exclusive lock, before it has changed anything.
+    // Exclusive F on the row: with another session holding shared F on the row's key (its mode is recorded), a close waits
+    // at its first statement, requesting RangeX-X on that key, before it has changed anything.
     [Fact]
     public async Task Close_WaitsAtExclusiveF_BehindSharedF_BeforeAnyWrite()
     {
@@ -461,7 +461,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await holder.OpenAsync(Ct);
         await using SqlTransaction holding = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
         await RunAsync(holder, holding, "SELECT [GateState] FROM [unit].[Activation] WITH (HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;");
-        (await LocksAsync(db, await SessionAsync(holder, holding), "GRANT")).ShouldContain("S");
+        (await LocksAsync(db, await SessionAsync(holder, holding), "GRANT")).ShouldNotBeEmpty("the holder holds shared F on the row");
 
         await using var caller = new SqlConnection(db.ConnectionString);
         await caller.OpenAsync(Ct);
@@ -473,7 +473,7 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
 #pragma warning restore CA2025
         try
         {
-            (await WaitForLockRequestAsync(db, session)).ShouldBe("X");
+            await ShouldWaitAtExclusiveFBehindAHolderAsync(db, session);
             (await LocksAsync(db, session, "GRANT")).ShouldBeEmpty("nothing is written before exclusive F is granted");
             close.IsCompleted.ShouldBeFalse();
             (await ActivationAsync(db)).ShouldBe(before);
@@ -820,8 +820,10 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
     private static async Task<string> ActivationAsync(TestDatabase db) =>
         (await db.ColumnAsync(
             """
-            SELECT CONCAT(LOWER(CONVERT(varchar(36), [ActivationId])), '|', [DatabaseName], '|', [GateState], '|', [GateVersion], '|',
-                [PublishedWatermark], '|', [KeyId], '|',
+            SELECT CONCAT(LOWER(CONVERT(varchar(36), [ActivationId])), '|',
+                [DatabaseName] COLLATE Latin1_General_100_BIN2, '|',
+                CONVERT(nvarchar(16), [GateState]) COLLATE Latin1_General_100_BIN2, '|', [GateVersion], '|',
+                [PublishedWatermark], '|', CONVERT(nvarchar(64), [KeyId]) COLLATE Latin1_General_100_BIN2, '|',
                 'pins:', CASE WHEN [RegistryVersion] IS NULL AND [PolicyVersion] IS NULL AND [TopologyGeneration] IS NULL AND [SealKeyFloor] IS NULL THEN 'NULL' ELSE 'set' END, '|',
                 'recovery:', COALESCE(LOWER(CONVERT(varchar(36), [ActiveRecoveryId])) + '/' + CONVERT(varchar(3), [RecoveryPhase]), 'NULL'), '|',
                 'approval:', CASE WHEN [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL THEN 'NULL' ELSE 'set' END, '|',
@@ -855,6 +857,34 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
             """,
             new SqlParameter("@session", session),
             new SqlParameter("@status", status));
+
+    // The modes other sessions hold, granted, on the very KEY resource the session waits for: who blocks it, and how.
+    internal static Task<IReadOnlyList<string>> BlockingModesAsync(TestDatabase db, short session) =>
+        db.ColumnAsync(
+            """
+            SELECT g.[request_mode] FROM sys.dm_tran_locks w
+            JOIN sys.dm_tran_locks g
+              ON g.[resource_type] = w.[resource_type] AND g.[resource_database_id] = w.[resource_database_id]
+             AND g.[resource_associated_entity_id] = w.[resource_associated_entity_id] AND g.[resource_description] = w.[resource_description]
+             AND g.[request_status] = 'GRANT' AND g.[request_session_id] <> w.[request_session_id]
+            WHERE w.[resource_type] = 'KEY' AND w.[resource_database_id] = DB_ID()
+              AND w.[request_session_id] = @session AND w.[request_status] = 'WAIT';
+            """,
+            new SqlParameter("@session", session));
+
+    // Exclusive F behind a shared lock, as SQL Server records it: the first read's (XLOCK, HOLDLOCK, ROWLOCK) is
+    // serializable, so even its equality seek requests RangeX-X, an exclusive lock on the key plus its gap, which costs
+    // nothing in a one-row table. The call must be WAITING for it behind a lock another session holds, granted, on that
+    // same key. The holder's mode is recorded, not assumed (S, RangeS-S or another shared mode all conflict with
+    // RangeX-X), and it is reported in every assertion message.
+    internal static async Task ShouldWaitAtExclusiveFBehindAHolderAsync(TestDatabase db, short session)
+    {
+        string requested = await WaitForLockRequestAsync(db, session);
+        IReadOnlyList<string> holders = await BlockingModesAsync(db, session);
+        string recorded = $"requested {requested} (WAIT); held by other sessions on the same key: [{string.Join(", ", holders)}]";
+        requested.ShouldBe("RangeX-X", recorded);
+        holders.ShouldNotBeEmpty(recorded);
+    }
 
     // Waits until the session is blocked on a KEY lock on the activation table and returns the mode it requests: the
     // observed state, not elapsed time.

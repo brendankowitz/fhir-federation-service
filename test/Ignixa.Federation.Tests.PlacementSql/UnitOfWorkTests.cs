@@ -596,8 +596,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
 
     /// <summary>
     /// <c>[unit].[CloseActivation]</c> takes exclusive F with its first statement: under an open unit's shared F it waits
-    /// there, requesting X on the activation row, with nothing changed; once the unit ends it closes the gate, and a unit
-    /// that arrives while the close is uncommitted stays blocked behind it and then gets 503, as does any later unit.
+    /// there, requesting RangeX-X on the activation row's key behind the unit's shared lock, with nothing changed;
+    /// once the unit ends it closes the gate, and a unit that arrives while the close is uncommitted stays blocked behind
+    /// it and then gets 503, as does any later unit.
     /// </summary>
     [Fact]
     public async Task CloseActivation_WaitsForAnOpenUnitAtItsFirstRead_AndLaterUnitsWaitUntilItCommits()
@@ -618,7 +619,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
 #pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
                 close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 0, db.Name, cancel.Token);
 #pragma warning restore CA2025
-                (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
+                await BootstrapCloseTests.ShouldWaitAtExclusiveFBehindAHolderAsync(db, session);
                 close.IsCompleted.ShouldBeFalse("the close's first read waits for the open unit's shared F");
                 (await db.ScalarAsync<string>("SELECT CONCAT([GateState], '/', [GateVersion]) FROM [unit].[Activation];")).ShouldBe("Open/0");
 
@@ -671,7 +672,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
 #pragma warning disable CA2025 // Drained in the finally below, before the connection and the transaction are disposed.
                 close = ActivationProcedures.CloseAsync(closer, closing, Guid.NewGuid(), Activation, Guid.NewGuid(), 5, db.Name, cancel.Token);
 #pragma warning restore CA2025
-                (await BootstrapCloseTests.WaitForLockRequestAsync(db, session)).ShouldBe("X");
+                await BootstrapCloseTests.ShouldWaitAtExclusiveFBehindAHolderAsync(db, session);
                 close.IsCompleted.ShouldBeFalse("the stale close still waits at its first read");
 
                 await open.CommitAsync([], Ct);
