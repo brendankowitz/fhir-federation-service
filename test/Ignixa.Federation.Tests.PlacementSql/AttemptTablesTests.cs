@@ -157,10 +157,6 @@ public sealed class AttemptTablesTests(SqlServerContainer sql)
         return await db.ScalarAsync<long>("SELECT [AttemptSeq] FROM [unit].[Attempt] WHERE [AttemptId] = @a;", new SqlParameter("@a", attempt));
     }
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(db => PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct));
 }

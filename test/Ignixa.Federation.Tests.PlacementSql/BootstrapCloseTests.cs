@@ -1075,10 +1075,6 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         await command.ExecuteNonQueryAsync(Ct);
     }
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(db => PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct));
 }

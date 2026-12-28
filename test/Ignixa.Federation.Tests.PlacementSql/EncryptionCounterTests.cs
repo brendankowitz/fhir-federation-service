@@ -307,13 +307,12 @@ public sealed class EncryptionCounterTests(SqlServerContainer sql)
         db.ScalarAsync<long>("SELECT [Reserved] FROM [ledger].[EncryptionCounter] WHERE [KeyVersion] = @v;", new SqlParameter("@v", keyVersion));
 
     // A migrated database whose operator provisioned one key version's counter.
-    private async Task<TestDatabase> ProvisionedAsync(int keyVersion, long reserved = 0)
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await db.ExecuteAsync(
-            "INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (@v, @reserved);",
-            new SqlParameter("@v", keyVersion), new SqlParameter("@reserved", reserved));
-        return db;
-    }
+    private Task<TestDatabase> ProvisionedAsync(int keyVersion, long reserved = 0) =>
+        sql.PreparedDatabaseAsync(async db =>
+        {
+            await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+            await db.ExecuteAsync(
+                "INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (@v, @reserved);",
+                new SqlParameter("@v", keyVersion), new SqlParameter("@reserved", reserved));
+        });
 }

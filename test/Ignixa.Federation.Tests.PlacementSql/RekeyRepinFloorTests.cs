@@ -1231,14 +1231,16 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
     // pre-gate Open row the migration closed at 1 with its MigrationClose. Watermark 7, no incarnation, pins or floor.
     private async Task<(TestDatabase Db, long Version, IReadOnlyList<string> History)> UpgradedAsync(bool wasOpen)
     {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(ActivationGateTests.BeforeTheGate, db.ConnectionString, new PlacementMigrationOptions(), Ct);
-        await db.ExecuteAsync(
-            "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), @state, 7, @keyId);",
-            new SqlParameter("@activation", Source),
-            new SqlParameter("@state", wasOpen ? "Open" : "Closed"),
-            new SqlParameter("@keyId", LedgerFixture.KeyId));
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+        TestDatabase db = await sql.PreparedDatabaseAsync(async prepared =>
+        {
+            await PlacementSchema.MigrateAsync(ActivationGateTests.BeforeTheGate, prepared.ConnectionString, new PlacementMigrationOptions(), Ct);
+            await prepared.ExecuteAsync(
+                "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId]) VALUES (@activation, DB_NAME(), @state, 7, @keyId);",
+                new SqlParameter("@activation", Source),
+                new SqlParameter("@state", wasOpen ? "Open" : "Closed"),
+                new SqlParameter("@keyId", LedgerFixture.KeyId));
+            await PlacementSchema.MigrateAsync(prepared.ConnectionString, cancellationToken: Ct);
+        });
         return (db, wasOpen ? 1 : 0, await TransitionsAsync(db));
     }
 
@@ -1287,10 +1289,6 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
         error.Number.ShouldBe(number, because);
     }
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(db => PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct));
 }

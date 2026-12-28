@@ -2026,14 +2026,15 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     private static async Task<bool> IsHeldAsync(TestDatabase db, string name) =>
         await db.ScalarAsync<int>("SELECT APPLOCK_TEST('public', @name, 'Exclusive', 'Session');", new SqlParameter("@name", name)) == 0;
 
-    private async Task<TestDatabase> ActivatedAsync(bool contained = false)
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync(contained: contained);
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
-        await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0);");
-        return db;
-    }
+    private Task<TestDatabase> ActivatedAsync(bool contained = false) =>
+        sql.PreparedDatabaseAsync(
+            async db =>
+            {
+                await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+                await OpenActivation.InsertAsync(db, Activation, LedgerFixture.KeyId);
+                await db.ExecuteAsync("INSERT INTO [ledger].[EncryptionCounter] ([KeyVersion], [Reserved]) VALUES (1, 0);");
+            },
+            contained: contained);
 
     /// <summary>What one claim run reported.</summary>
     private sealed class ClaimRun

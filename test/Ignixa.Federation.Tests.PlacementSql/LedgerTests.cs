@@ -1616,13 +1616,12 @@ public sealed class LedgerTests(SqlServerContainer sql)
         return (row.GetInt32(0), row.GetInt32(1), row.GetInt32(2));
     }
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        await ProvisionCountersAsync(db);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(async db =>
+        {
+            await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
+            await ProvisionCountersAsync(db);
+        });
 
     // The operator's step for each replay key version the tests seal under: its encryption counter row, at 0.
     private static Task ProvisionCountersAsync(TestDatabase db) =>

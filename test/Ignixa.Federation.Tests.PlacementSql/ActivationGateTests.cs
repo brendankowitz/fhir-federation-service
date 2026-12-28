@@ -405,18 +405,13 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
             ORDER BY [GateVersion];
             """);
 
-    private async Task<TestDatabase> BeforeTheGateAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(BeforeTheGate, db.ConnectionString, new PlacementMigrationOptions(), Ct);
-        (await db.ExistsAsync("[unit].[GateTransition]")).ShouldBeFalse();
-        return db;
-    }
+    private Task<TestDatabase> BeforeTheGateAsync() =>
+        sql.PreparedDatabaseAsync(async db =>
+        {
+            await PlacementSchema.MigrateAsync(BeforeTheGate, db.ConnectionString, new PlacementMigrationOptions(), Ct);
+            (await db.ExistsAsync("[unit].[GateTransition]")).ShouldBeFalse();
+        });
 
-    private async Task<TestDatabase> MigratedAsync()
-    {
-        TestDatabase db = await sql.CreateDatabaseAsync();
-        await PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct);
-        return db;
-    }
+    private Task<TestDatabase> MigratedAsync() =>
+        sql.PreparedDatabaseAsync(db => PlacementSchema.MigrateAsync(db.ConnectionString, cancellationToken: Ct));
 }
