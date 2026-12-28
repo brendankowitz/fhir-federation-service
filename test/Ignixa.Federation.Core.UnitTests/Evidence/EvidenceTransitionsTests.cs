@@ -26,9 +26,49 @@ public sealed class EvidenceTransitionsTests
     [InlineData("QUARANTINECLEARED")]
     [InlineData("Quarantine")]
     [InlineData("Cleared")]
+    [InlineData("registered")]
+    [InlineData("REGISTERED")]
+    [InlineData("Register")]
+    [InlineData("Registered ")]
     [InlineData(null)]
     public void PlacementStream_RefusesAnyOtherSpelling(string? transition)
     {
         EvidenceTransitions.IsKnown(EvidenceStream.Placement, transition).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void CensusTransitionNames_ArePinned_BecauseTheyAreWrittenToTheCanonicalBody()
+    {
+        EvidenceTransitions.Registered.ShouldBe("Registered");
+    }
+
+    [Fact]
+    public void Registered_BelongsToThePlacementStreamOnly()
+    {
+        EvidenceTransitions.IsKnown(EvidenceStream.Placement, EvidenceTransitions.Registered).ShouldBeTrue();
+        EvidenceTransitions.IsKnown(EvidenceStream.Ledger, EvidenceTransitions.Registered).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void TheClosedSets_AreExactlyTheNamedTransitions()
+    {
+        // The whole accepted set of each stream, so a name added to one set without a decision here fails.
+        string[] all =
+        [
+            EvidenceTransitions.Assigned, EvidenceTransitions.Reserved, EvidenceTransitions.Registered,
+            EvidenceTransitions.Committed, EvidenceTransitions.Retired, EvidenceTransitions.Quarantined,
+            EvidenceTransitions.QuarantineCleared, EvidenceTransitions.Claimed, EvidenceTransitions.ClaimFacts,
+            EvidenceTransitions.Dispatched, EvidenceTransitions.Completed, EvidenceTransitions.Unknown,
+            EvidenceTransitions.Resolved,
+        ];
+
+        all.Where(t => EvidenceTransitions.IsKnown(EvidenceStream.Placement, t)).ShouldBe(
+        [
+            "Assigned", "Reserved", "Registered", "Committed", "Retired", "Quarantined", "QuarantineCleared",
+        ]);
+        all.Where(t => EvidenceTransitions.IsKnown(EvidenceStream.Ledger, t)).ShouldBe(
+        [
+            "Claimed", "ClaimFacts", "Dispatched", "Completed", "Unknown", "Resolved",
+        ]);
     }
 }

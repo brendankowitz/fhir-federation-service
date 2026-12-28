@@ -1521,10 +1521,12 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         Target target = new LedgerFixture().Target;
         Guid attempt = Guid.NewGuid();
         DateTimeOffset utc = DateTimeOffset.UtcNow;
+        // Reserved is genesis only (#169), so the chain is a Reserved, then Committed records: legal at every position.
         EvidenceDraft[] drafts =
         [
             new(EvidenceStream.Ledger, recordKey, EvidenceTransitions.Dispatched, target, Activation, 1, utc, NoFacts),
-            .. Enumerable.Range(1, n).Select(i => new EvidenceDraft(EvidenceStream.Placement, recordKey, EvidenceTransitions.Reserved, target, Activation, i, utc, NoFacts)),
+            .. Enumerable.Range(1, n).Select(i => new EvidenceDraft(
+                EvidenceStream.Placement, recordKey, i == 1 ? EvidenceTransitions.Reserved : EvidenceTransitions.Committed, target, Activation, i, utc, NoFacts)),
         ];
         string binding = EvidenceManifest.ComputeUnitBinding(drafts);
         var members = new List<ManifestMember>();

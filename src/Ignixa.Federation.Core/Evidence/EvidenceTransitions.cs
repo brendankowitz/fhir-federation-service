@@ -9,28 +9,41 @@ namespace Ignixa.Federation.Core.Evidence;
 /// </remarks>
 public static class EvidenceTransitions
 {
-    /// <summary>Placement: an assignment was made, at sequence 1 in A2.</summary>
+    /// <summary>Placement: an assignment was made. Exempt from the genesis rule: an assignment may move to a new epoch.</summary>
     public const string Assigned = "Assigned";
 
-    /// <summary>Placement: an identity was reserved (sequence 1).</summary>
+    /// <summary>
+    /// Placement: an identity was reserved. Genesis only: <see cref="EvidenceDraft"/> refuses it at any sequence but 1.
+    /// </summary>
     public const string Reserved = "Reserved";
 
-    /// <summary>Placement: a reserved identity was committed (sequence 2).</summary>
+    /// <summary>
+    /// Placement: census onboarding registered an existing, already-stored identity (#169, Addendum 12). Genesis only:
+    /// <see cref="EvidenceDraft"/> refuses it at any sequence but 1. The identity enters the catalog as Committed,
+    /// without a sentinel, owned by the reservation owner derived from its census ledger chunk, and never establishes a
+    /// create pair. Its facts (the census evidence blob, its hash and origin activation) are contract only until the
+    /// census codec writes them.
+    /// </summary>
+    public const string Registered = "Registered";
+
+    /// <summary>
+    /// Placement: a reserved identity was committed. Never at genesis: <see cref="EvidenceDraft"/> refuses it at sequence 1.
+    /// </summary>
     public const string Committed = "Committed";
 
-    /// <summary>Placement: an identity was retired (next sequence).</summary>
+    /// <summary>Placement: an identity was retired (next sequence; never at genesis).</summary>
     public const string Retired = "Retired";
 
     /// <summary>
-    /// Placement: census evidence showed a committed identity deleted outside the federation (next sequence). The
-    /// identity keeps its original reservation owner; the caller supplies a reference to the census evidence.
+    /// Placement: census evidence showed a committed identity deleted outside the federation (next sequence; never at
+    /// genesis). The identity keeps its original reservation owner; the caller supplies a reference to the census evidence.
     /// </summary>
     public const string Quarantined = "Quarantined";
 
     /// <summary>
-    /// Placement: the fenced, audited operator procedure cleared a quarantine (next sequence). It requires operator
-    /// attribution, an audited attestation reference and facts naming the state the identity returns to, Committed or
-    /// Retired. It carries no create or delete proof.
+    /// Placement: the fenced, audited operator procedure cleared a quarantine (next sequence; never at genesis). It
+    /// requires operator attribution, an audited attestation reference and facts naming the state the identity returns
+    /// to, Committed or Retired. It carries no create or delete proof.
     /// </summary>
     public const string QuarantineCleared = "QuarantineCleared";
 
@@ -66,7 +79,7 @@ public static class EvidenceTransitions
     /// <returns><see langword="true"/> when the transition belongs to the stream.</returns>
     public static bool IsKnown(EvidenceStream stream, string? transition) => stream switch
     {
-        EvidenceStream.Placement => transition is Assigned or Reserved or Committed or Retired or Quarantined or QuarantineCleared,
+        EvidenceStream.Placement => transition is Assigned or Reserved or Registered or Committed or Retired or Quarantined or QuarantineCleared,
         EvidenceStream.Ledger => transition is ClaimFacts or Claimed or Dispatched or Completed or Unknown or Resolved,
         _ => false,
     };

@@ -25,7 +25,10 @@ namespace Ignixa.Federation.Core.Evidence;
 /// reference and attributed ledger receipt in <paramref name="Facts"/> carries its own origin activation, which
 /// <see cref="IPlacementUnitOfWork.CommitAsync"/> checks against the current activation and its verified lineage.
 /// </param>
-/// <param name="Sequence">The positive position of the record in its chain.</param>
+/// <param name="Sequence">
+/// The positive position of the record in its chain, legal for its transition: a placement Reserved or Registered at 1
+/// only, a placement Committed, Retired, Quarantined or QuarantineCleared never at 1 (see <see cref="Sequence"/>).
+/// </param>
 /// <param name="Utc">The time of the decision; its offset is zero.</param>
 /// <param name="Facts">
 /// The sanitized replay facts. Copied on construction into an immutable map with ordinal key comparison. At most 64
@@ -79,9 +82,17 @@ public sealed record EvidenceDraft(
         : throw new ArgumentException("Must not be empty.", nameof(ActivationId));
 
     /// <summary>Gets the position of the record in its chain.</summary>
-    public long Sequence { get; } = Sequence >= 1
-        ? Sequence
-        : throw new ArgumentOutOfRangeException(nameof(Sequence), Sequence, "Must be positive.");
+    /// <remarks>
+    /// Positive, and legal for the transition (#169), so a stored image the rule forbids never decodes either: a
+    /// placement genesis (<see cref="EvidenceTransitions.Reserved"/>, <see cref="EvidenceTransitions.Registered"/>) is
+    /// sequence 1 only; <see cref="EvidenceTransitions.Committed"/>, <see cref="EvidenceTransitions.Retired"/>,
+    /// <see cref="EvidenceTransitions.Quarantined"/> and <see cref="EvidenceTransitions.QuarantineCleared"/> are never
+    /// sequence 1; <see cref="EvidenceTransitions.Assigned"/> is exempt, since an assignment may move to a new epoch.
+    /// The rule does not prove the predecessor's transition: the unit binds a record to its actual predecessor.
+    /// </remarks>
+    public long Sequence { get; } = PositionRefusal(Stream, Transition, Sequence) is { } refusal
+        ? throw new ArgumentOutOfRangeException(nameof(Sequence), Sequence, refusal)
+        : Sequence;
 
     /// <summary>Gets the time of the decision, at a zero offset.</summary>
     public DateTimeOffset Utc { get; } = Utc.Offset == TimeSpan.Zero
@@ -169,6 +180,19 @@ public sealed record EvidenceDraft(
             ? transition
             : throw new ArgumentException("Unknown transition for the stream.", nameof(transition));
     }
+
+    // Why the position is illegal for the transition, or null when it is legal. Runs after KnownTransition, so the
+    // transition is one of the stream's.
+    private static string? PositionRefusal(EvidenceStream stream, string transition, long sequence) => (stream, transition) switch
+    {
+        _ when sequence < 1 => "Must be positive.",
+        (EvidenceStream.Placement, EvidenceTransitions.Reserved or EvidenceTransitions.Registered) when sequence != 1 =>
+            "A placement genesis is sequence 1 only.",
+        (EvidenceStream.Placement, EvidenceTransitions.Committed or EvidenceTransitions.Retired
+            or EvidenceTransitions.Quarantined or EvidenceTransitions.QuarantineCleared) when sequence == 1 =>
+            "This placement transition is never a chain's genesis.",
+        _ => null,
+    };
 
     private static ProtectedPayload? GatePayload(
         EvidenceStream stream,

@@ -69,14 +69,72 @@ public sealed class EvidenceRecordTests
     [Fact]
     public void Constructor_AcceptsEveryKnownTransitionOfItsStream()
     {
-        foreach (string t in new[] { "Assigned", "Reserved", "Committed", "Retired" })
+        // Each at a sequence the placement sequence rule allows (#169).
+        foreach ((string t, long sequence) in new[]
         {
-            Make(EvidenceStream.Placement, transition: t).Transition.ShouldBe(t);
+            ("Assigned", 1L), ("Reserved", 1L), ("Registered", 1L), ("Committed", 2L), ("Retired", 3L),
+            ("Quarantined", 3L), ("QuarantineCleared", 4L),
+        })
+        {
+            Make(EvidenceStream.Placement, transition: t, sequence: sequence).Transition.ShouldBe(t);
         }
 
         foreach (string t in new[] { "Claimed", "Dispatched", "Completed", "Unknown", "Resolved" })
         {
             Make(EvidenceStream.Ledger, transition: t).Transition.ShouldBe(t);
+        }
+    }
+
+    [Theory]
+    [InlineData(EvidenceTransitions.Reserved)]
+    [InlineData(EvidenceTransitions.Registered)]
+    public void SequenceRule_AGenesisOnlyPlacementTransition_IsRefusedAfterSequenceOne(string transition)
+    {
+        Make(EvidenceStream.Placement, transition: transition, sequence: 1).Sequence.ShouldBe(1);
+        foreach (long sequence in new[] { 2L, 3L, long.MaxValue })
+        {
+            Should.Throw<ArgumentOutOfRangeException>(() => Make(EvidenceStream.Placement, transition: transition, sequence: sequence))
+                .ParamName.ShouldBe("Sequence");
+        }
+    }
+
+    [Theory]
+    [InlineData(EvidenceTransitions.Committed)]
+    [InlineData(EvidenceTransitions.Retired)]
+    [InlineData(EvidenceTransitions.Quarantined)]
+    [InlineData(EvidenceTransitions.QuarantineCleared)]
+    public void SequenceRule_ALaterPlacementTransition_IsRefusedAtGenesis(string transition)
+    {
+        Should.Throw<ArgumentOutOfRangeException>(() => Make(EvidenceStream.Placement, transition: transition, sequence: 1))
+            .ParamName.ShouldBe("Sequence");
+        foreach (long sequence in new[] { 2L, 3L, long.MaxValue })
+        {
+            Make(EvidenceStream.Placement, transition: transition, sequence: sequence).Sequence.ShouldBe(sequence);
+        }
+    }
+
+    [Fact]
+    public void SequenceRule_ExemptsAssigned_SoAnAssignmentMayMoveToANewEpoch()
+    {
+        // shard-rebalancing.md moves an assignment to a new epoch on its chain; a decode rule would force format v2. The
+        // catalog and the unit rebuild refuse Assigned after genesis instead.
+        foreach (long sequence in new[] { 1L, 2L, 9L })
+        {
+            Make(EvidenceStream.Placement, transition: EvidenceTransitions.Assigned, sequence: sequence).Sequence.ShouldBe(sequence);
+        }
+    }
+
+    [Theory]
+    [InlineData(EvidenceTransitions.Claimed)]
+    [InlineData(EvidenceTransitions.Dispatched)]
+    [InlineData(EvidenceTransitions.Completed)]
+    [InlineData(EvidenceTransitions.Unknown)]
+    [InlineData(EvidenceTransitions.Resolved)]
+    public void SequenceRule_LeavesTheOtherLedgerTransitionsAsTheyWere(string transition)
+    {
+        foreach (long sequence in new[] { 1L, 2L, 3L, 9L })
+        {
+            Make(EvidenceStream.Ledger, transition: transition, sequence: sequence).Sequence.ShouldBe(sequence);
         }
     }
 
@@ -87,6 +145,8 @@ public sealed class EvidenceRecordTests
     [InlineData(EvidenceStream.Ledger, "Reserved")]
     [InlineData(EvidenceStream.Ledger, "Committed")]
     [InlineData(EvidenceStream.Ledger, "Retired")]
+    [InlineData(EvidenceStream.Ledger, "Registered")]
+    [InlineData(EvidenceStream.Placement, "Administered")]
     [InlineData(EvidenceStream.Placement, "assigned")]
     [InlineData(EvidenceStream.Placement, "")]
     [InlineData(EvidenceStream.Ledger, "Nope")]
