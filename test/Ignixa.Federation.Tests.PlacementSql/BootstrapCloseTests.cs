@@ -592,6 +592,93 @@ public sealed class BootstrapCloseTests(SqlServerContainer sql)
         (await TransitionsAsync(db)).Count.ShouldBe(2);
     }
 
+    // The header's retry table, one argument changed at a time against a successful bootstrap that later transitions
+    // followed: bound arguments and checked ones are refused, and the unchanged retry returns the original outcome. A new
+    // transition id is a new call, refused because the activation exists. The key id is compared with the row's, which
+    // bootstrap installed and nothing changes, so a retry with another valid key id, case-only included, is refused.
+    [Theory]
+    [InlineData("nothing", 0)]
+    [InlineData("transitionId", AlreadyBootstrapped)]
+    [InlineData("activationId", BootstrapTransitionMismatch)]
+    [InlineData("databaseName", WrongDatabase)]
+    [InlineData("keyId", BootstrapTransitionMismatch)]
+    [InlineData("keyId case only", BootstrapTransitionMismatch)]
+    public async Task ABootstrapRetry_WithOneArgumentChanged_IsTreatedAsTheHeaderDocuments(string changed, int refusal)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Guid transition = Guid.NewGuid();
+        (await BootstrapAsync(db, transition)).ShouldBe(1);
+        await CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1);
+        string before = await ActivationAsync(db);
+        IReadOnlyList<string> history = await TransitionsAsync(db);
+
+        Task<long?> Retry() => changed switch
+        {
+            "transitionId" => BootstrapAsync(db, Guid.NewGuid()),
+            "activationId" => BootstrapAsync(db, transition, activationId: Guid.NewGuid()),
+            "databaseName" => BootstrapAsync(db, transition, databaseName: db.Name + " "),
+            "keyId" => BootstrapAsync(db, transition, keyId: "federation-identity.2"),
+            "keyId case only" => BootstrapAsync(db, transition, keyId: LedgerFixture.KeyId.ToUpperInvariant()),
+            _ => BootstrapAsync(db, transition),
+        };
+
+        if (refusal == 0)
+        {
+            (await Retry()).ShouldBe(1);
+        }
+        else
+        {
+            await RefusedAsync(refusal, Retry, changed);
+        }
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).ShouldBe(history);
+    }
+
+    // The header's retry table for close, one argument changed at a time against a successful close that another close
+    // followed: the activation and the recovery are bound by the recorded transition, the database name is checked first,
+    // and the expected version is deliberately not compared, because the recorded GateVersion already fixes the outcome.
+    // A new transition id is a new call, refused by the compare-and-set.
+    [Theory]
+    [InlineData("nothing", 0)]
+    [InlineData("transitionId", VersionMismatch)]
+    [InlineData("activationId", CloseTransitionMismatch)]
+    [InlineData("recoveryId", CloseTransitionMismatch)]
+    [InlineData("expectedGateVersion", 0)]
+    [InlineData("databaseName", CloseNotThisDatabase)]
+    public async Task ACloseRetry_WithOneArgumentChanged_IsTreatedAsTheHeaderDocuments(string changed, int refusal)
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await BootstrapAsync(db, Guid.NewGuid());
+        Guid transition = Guid.NewGuid();
+        (await CloseAsync(db, transition, RecoveryA, expected: 1)).ShouldBe(2);
+        await CloseAsync(db, Guid.NewGuid(), RecoveryB, expected: 2);
+        string before = await ActivationAsync(db);
+        IReadOnlyList<string> history = await TransitionsAsync(db);
+
+        Task<long?> Retry() => changed switch
+        {
+            "transitionId" => CloseAsync(db, Guid.NewGuid(), RecoveryA, expected: 1),
+            "activationId" => CloseAsync(db, transition, RecoveryA, expected: 1, activationId: Guid.NewGuid()),
+            "recoveryId" => CloseAsync(db, transition, Guid.NewGuid(), expected: 1),
+            "expectedGateVersion" => CloseAsync(db, transition, RecoveryA, expected: 3),
+            "databaseName" => CloseAsync(db, transition, RecoveryA, expected: 1, databaseName: db.Name.ToUpperInvariant()),
+            _ => CloseAsync(db, transition, RecoveryA, expected: 1),
+        };
+
+        if (refusal == 0)
+        {
+            (await Retry()).ShouldBe(2);
+        }
+        else
+        {
+            await RefusedAsync(refusal, Retry, changed);
+        }
+
+        (await ActivationAsync(db)).ShouldBe(before);
+        (await TransitionsAsync(db)).ShouldBe(history);
+    }
+
     [Fact]
     public async Task ABootstrapRetry_ThatDoesNotMatchTheRecordedTransitionExactly_IsRefused()
     {

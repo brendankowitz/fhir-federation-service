@@ -190,6 +190,7 @@ public sealed class EvidenceManifestCodecTests
     [InlineData("unsorted", "dependencies")]
     [InlineData("SQL Server uniqueidentifier order", "dependencies")]
     [InlineData("a duplicate", "dependencies")]
+    [InlineData("a self-reference", "dependencies")]
     [InlineData("a missing predecessor", "members")]
     [InlineData("a missing predecessor, replaced by a relied-on attempt", "members")]
     public void Dependencies_AreOneCanonicalSet_ThroughTheConstructorAndDecode(string dependencyCase, string? refusedParam)
@@ -213,6 +214,44 @@ public sealed class EvidenceManifestCodecTests
                 .ParamName.ShouldBe(refusedParam);
             ShouldBeMalformed(() => EvidenceManifest.Decode(bytes, receipt), dependencyCase);
         }
+    }
+
+    [Theory]
+    [InlineData(3, 4, 64, true)]
+    [InlineData(3, 4, 65, false)]
+    [InlineData(70, 1, 64, true)]
+    [InlineData(70, 1, 65, false)]
+    public void ReliedOnDependencies_CountEachAttemptOnce_AndPredecessorAttemptsConsumeNoAllowance(
+        int predecessorAttempts, int referencesPerAttempt, int reliedOn, bool accepted)
+    {
+        // Every chain's first member continues a chain a predecessor attempt wrote, and each predecessor attempt is
+        // reached by several chains, so references outnumber attempts. The bound counts distinct attempts, and only
+        // those that no member's predecessor names: 70 predecessor attempts plus 64 others is within it.
+        ManifestMember[] members = [.. Enumerable.Range(0, predecessorAttempts * referencesPerAttempt).Select(chain => new ManifestMember(
+            Receipt(Attempt, "placement", chain, 2), Receipt(AttemptOf((chain / referencesPerAttempt) + 1), "placement", chain, 1)))];
+        ManifestReceipt[] dependencies = EvidenceManifest.CanonicalDependencyOrder([
+            .. Enumerable.Range(1, predecessorAttempts).Select(i => Dependency(AttemptOf(i))),
+            .. Enumerable.Range(1, reliedOn).Select(i => Dependency(ReliedOn(i))),
+        ]);
+        PlacementLockKey[] keys = [Key(PlacementLockClass.EvidenceHead, 0)];
+
+        if (accepted)
+        {
+            var manifest = new EvidenceManifest(Attempt, Activation, Binding, members, keys, dependencies);
+            byte[] bytes = manifest.Encode();
+            EvidenceManifest.Decode(bytes, new ManifestReceipt(Attempt, Hash(bytes))).Dependencies.ShouldBe(dependencies);
+            return;
+        }
+
+        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Binding, members, keys, dependencies))
+            .ParamName.ShouldBe("dependencies");
+
+        // The same set as stored bytes: the accepted manifest with its sixty-fifth relied-on attempt appended in order.
+        byte[] valid = new EvidenceManifest(Attempt, Activation, Binding, members, keys, dependencies[..^1]).Encode();
+        byte[] stored = Encoding.UTF8.GetBytes(
+            Encoding.UTF8.GetString(valid)[..^2]
+            + FormattableString.Invariant($",{{\"attemptId\":\"{dependencies[^1].AttemptId:D}\",\"contentHash\":\"{dependencies[^1].ContentHash}\"}}]}}"));
+        ShouldBeMalformed(() => EvidenceManifest.Decode(stored, new ManifestReceipt(Attempt, Hash(stored))), "65 relied-on");
     }
 
     [Fact]
@@ -393,6 +432,7 @@ public sealed class EvidenceManifestCodecTests
             "unsorted" => [first, .. reliedOn(1), second],
             "SQL Server uniqueidentifier order" => [.. new[] { first, second }.OrderBy(d => new SqlGuid(d.AttemptId))],
             "a duplicate" => [first, second, second],
+            "a self-reference" => [first, second, Dependency(Attempt)],
             "a missing predecessor" => [first],
             "a missing predecessor, replaced by a relied-on attempt" => [first, .. reliedOn(1)],
             _ => throw new ArgumentOutOfRangeException(nameof(dependencyCase), dependencyCase, null),
