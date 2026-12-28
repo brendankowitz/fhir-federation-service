@@ -126,7 +126,7 @@ public sealed class CommitProtocolTests
         SealReceipt twelve = SealedRange(Activation, 12, 1);
         Should.Throw<InvalidOperationException>(() => ten.Advance(twelve));
         Should.Throw<InvalidOperationException>(() => ten.Advance(SealedRange(Activation, 10, 2)));
-        ten.Advance(new SealReceipt(new CommitSeal(Unit, Receipt, VersionRange.Empty(Activation)), Hash)).ShouldBe(ten);
+        ten.Advance(new SealReceipt(new CommitSeal(Unit, ReceiptOf(Unit), VersionRange.Empty(Activation)), Hash)).ShouldBe(ten);
         ten.Advance(SealedRange(Activation, 11, 1)).Advance(twelve).Position.Version.ShouldBe(12);
         ten.Advance(SealedRange(Activation, 11, 3)).Position.Version.ShouldBe(13);
     }
@@ -143,7 +143,7 @@ public sealed class CommitProtocolTests
         Should.Throw<InvalidOperationException>(() => restored.CompareWithinActivation(old));
         Should.Throw<InvalidOperationException>(() => original.Restore(Activation));
         Should.Throw<InvalidOperationException>(() => prefix.Advance(SealedRange(Activation, 11, 1)));
-        Should.Throw<InvalidOperationException>(() => prefix.Advance(new SealReceipt(new CommitSeal(Unit, Receipt, VersionRange.Empty(Activation)), Hash)));
+        Should.Throw<InvalidOperationException>(() => prefix.Advance(new SealReceipt(new CommitSeal(Unit, ReceiptOf(Unit), VersionRange.Empty(Activation)), Hash)));
         ActivationVersion next = prefix.Advance(SealedRange(restored.ActivationId, 11, 1)).Position;
         next.Version.ShouldBe(11);
         restored.CompareWithinActivation(next).ShouldBeLessThan(0);
@@ -160,14 +160,15 @@ public sealed class CommitProtocolTests
         ManifestMember[] members = [new(first, null), new(Member("ledger", 1), null), new(second, first)];
         EvidenceManifest manifest = Manifest(members);
         members[0] = members[1];
-        var seal = new CommitSeal(manifest, Receipt, new VersionRange(Activation, 11, 2));
+        ManifestReceipt receipt = ReceiptOf(manifest);
+        var seal = new CommitSeal(manifest, receipt, new VersionRange(Activation, 11, 2));
         seal.Manifest.BlobName.ShouldBe($"attempts/{Attempt:D}/manifest.json");
-        seal.Manifest.ContentHash.ShouldBe(Hash);
+        seal.Manifest.ContentHash.ShouldBe(receipt.ContentHash);
         seal.Mutations.ToArray().ShouldBe(new[] { first, second });
         seal.Range.First.ShouldBe(11);
         Should.Throw<ArgumentException>(() => new CommitSeal(manifest, new ManifestReceipt(Guid.NewGuid(), Hash), seal.Range));
-        Should.Throw<ArgumentException>(() => new CommitSeal(manifest, Receipt, new VersionRange(Guid.NewGuid(), 11, 2)));
-        Should.Throw<ArgumentException>(() => new CommitSeal(manifest, Receipt, new VersionRange(Activation, 11, 1)));
+        Should.Throw<ArgumentException>(() => new CommitSeal(manifest, receipt, new VersionRange(Guid.NewGuid(), 11, 2)));
+        Should.Throw<ArgumentException>(() => new CommitSeal(manifest, receipt, new VersionRange(Activation, 11, 1)));
     }
 
     // A3.3c-1: the catalog members a committed range maps are the manifest's Placement-stream members, in manifest order.
@@ -199,7 +200,7 @@ public sealed class CommitProtocolTests
     {
         EvidenceManifest manifest = ManifestWithCatalogMembers(n);
 
-        CommitSeal seal = CommitSeal.FromCommitted(manifest, Receipt, count, first).ShouldNotBeNull();
+        CommitSeal seal = CommitSeal.FromCommitted(manifest, ReceiptOf(manifest), count, first).ShouldNotBeNull();
 
         seal.Range.Count.ShouldBe(n);
         seal.Range.First.ShouldBe(sealFirst);
@@ -223,8 +224,19 @@ public sealed class CommitProtocolTests
 
     [Theory]
     [MemberData(nameof(UncoveredRanges))]
-    public void FromCommitted_IsNull_WhenTheRangeDoesNotCoverExactlyTheCatalogMembers(int n, int count, long? first) =>
-        CommitSeal.FromCommitted(ManifestWithCatalogMembers(n), Receipt, count, first).ShouldBeNull();
+    public void FromCommitted_IsNull_WhenTheRangeDoesNotCoverExactlyTheCatalogMembers(int n, int count, long? first)
+    {
+        EvidenceManifest manifest = ManifestWithCatalogMembers(n);
+        CommitSeal.FromCommitted(manifest, ReceiptOf(manifest), count, first).ShouldBeNull();
+    }
+
+    // #160: the receipt must be the manifest's (its attempt, and the hash of its canonical bytes), checked before the range,
+    // so a receipt of other bytes is an argument error even where the range alone would give no seal.
+    [Theory]
+    [InlineData(2, 2, 11L)]
+    [InlineData(2, 0, null)]
+    public void FromCommitted_RefusesAReceiptOfOtherBytes_BeforeTheRange(int n, int count, long? first) =>
+        Should.Throw<ArgumentException>(() => CommitSeal.FromCommitted(ManifestWithCatalogMembers(n), Receipt, count, first)).ParamName.ShouldBe("receipt");
 
     // One ledger member, then n Placement members on one chain, each after the one before.
     private static EvidenceManifest ManifestWithCatalogMembers(int n) =>
@@ -237,10 +249,10 @@ public sealed class CommitProtocolTests
     public void LedgerOnly_RequiresAnExplicitEmptyRange()
     {
         EvidenceManifest manifest = Manifest(new ManifestMember(Member("ledger", 1), null));
-        var seal = new CommitSeal(manifest, Receipt, VersionRange.Empty(Activation));
+        var seal = new CommitSeal(manifest, ReceiptOf(manifest), VersionRange.Empty(Activation));
         seal.Range.First.ShouldBeNull();
         seal.Mutations.ShouldBeEmpty();
-        Should.Throw<ArgumentException>(() => new CommitSeal(manifest, Receipt, new VersionRange(Activation, 1, 1)));
+        Should.Throw<ArgumentException>(() => new CommitSeal(manifest, ReceiptOf(manifest), new VersionRange(Activation, 1, 1)));
     }
 
     [Fact]
@@ -253,7 +265,7 @@ public sealed class CommitProtocolTests
         var manifest = new EvidenceManifest(Attempt, Activation, Hash, [member], Locks, dependencies);
         dependencies[0] = Receipt;
         manifest.Dependencies.Single().AttemptId.ShouldBe(previous);
-        var seal = new CommitSeal(manifest, Receipt, VersionRange.Empty(Activation));
+        var seal = new CommitSeal(manifest, ReceiptOf(manifest), VersionRange.Empty(Activation));
         new SealReceipt(seal, Hash).BlobName.ShouldBe($"attempts/{Attempt:D}/seal.json");
     }
 
@@ -305,9 +317,13 @@ public sealed class CommitProtocolTests
         }
 
         var manifest = new EvidenceManifest(attempt, activation, Hash, members, Locks, []);
-        var seal = new CommitSeal(manifest, new ManifestReceipt(attempt, Hash), new VersionRange(activation, first, count));
+        var seal = new CommitSeal(manifest, ReceiptOf(manifest), new VersionRange(activation, first, count));
         return new SealReceipt(seal, Hash);
     }
+
+    // The manifest's own receipt: a seal is built only over the manifest its receipt hashes.
+    private static ManifestReceipt ReceiptOf(EvidenceManifest manifest) =>
+        new(manifest.AttemptId, EvidenceRecordCodecTests.Hash(manifest.Encode()));
 
     private static EvidenceManifest Manifest(params ManifestMember[] members) =>
         new(Attempt, Activation, Hash, members, Locks, []);
