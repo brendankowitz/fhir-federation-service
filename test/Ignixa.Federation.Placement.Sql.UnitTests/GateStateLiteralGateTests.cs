@@ -91,7 +91,7 @@ public sealed class GateStateLiteralGateTests
     [InlineData("CREATE PROCEDURE [unit].[P] @s nvarchar(max) AS EXEC (@s);", "dynamic SQL")]
     [InlineData("CREATE PROCEDURE [unit].[P] @s nvarchar(max) AS EXEC sp_executesql @s;", "dynamic SQL")]
     [InlineData("CREATE PROCEDURE [unit].[P] AS EXEC (N'SELECT ' + N'1');", "dynamic SQL")]
-    [InlineData("CREATE PROCEDURE [unit].[P] @s nvarchar(max) AS EXEC sp_sqlexec @s;", "dynamic SQL")]
+    [InlineData("CREATE PROCEDURE [unit].[P] @s nvarchar(max) AS EXEC sp_sqlexec @s;", "EXEC of procedure sp_sqlexec")]
     [InlineData("CREATE TABLE x (a int;", "parse error")]
     [InlineData("EXEC(N'UPDATE SET WHERE');", "parse error")]
     // A wildcard in a projection feeding GateState: physical positions are not expanded column ordinals.
@@ -114,6 +114,11 @@ public sealed class GateStateLiteralGateTests
     [InlineData("CREATE PROCEDURE [unit].[Outer] AS EXEC [Inner];", "EXEC of procedure Inner")]
     [InlineData("EXEC [db].[unit].[P];", "EXEC of procedure db.unit.P")]
     [InlineData("EXEC [srv].[db].[unit].[P];", "EXEC of procedure srv.db.unit.P")]
+    // The allow-list: a procedure outside our sets, a method-call assignment, and a write to a rowset function.
+    [InlineData("EXEC [demo].[P];", "EXEC of procedure demo.P")]
+    [InlineData("CREATE PROCEDURE [unit].[P] AS EXEC [dbo].[Helper];", "EXEC of procedure dbo.Helper")]
+    [InlineData("UPDATE [unit].[Activation] SET [KeyId].WRITE('x', 0, 1);", "method call")]
+    [InlineData("INSERT INTO OPENQUERY([srv], 'SELECT [Id] FROM [demo].[X]') ([Id]) VALUES (1);", "write to a")]
     // Prepared-execution and string runners, under any schema and inside procedure bodies.
     [InlineData("EXEC sp_execute 1;", "sp_execute")]
     [InlineData("EXEC [sys].[sp_execute] 1;", "sp_execute")]
@@ -156,7 +161,7 @@ public sealed class GateStateLiteralGateTests
     [InlineData("INSERT INTO [unit].[Activation] ([Singleton], [GateState]) SELECT 1, 'Closed';")]
     [InlineData("INSERT INTO [unit].[Attempt] ([AttemptId]) VALUES (NEWID());")]
     [InlineData("INSERT INTO [demo].[X] DEFAULT VALUES;")]
-    [InlineData("INSERT INTO [unit].[Attempt] ([AttemptId]) EXEC [demo].[P];")]
+    [InlineData("INSERT INTO [unit].[Attempt] ([AttemptId]) EXEC [unit].[P];")]
     [InlineData(
         "MERGE [unit].[Activation] AS t USING (SELECT 1 AS s) AS src ON t.[Singleton] = src.s WHEN MATCHED THEN UPDATE SET t.[GateState] = 'Closed' WHEN NOT MATCHED THEN INSERT ([Singleton], [GateState]) VALUES (1, 'Closed');")]
     [InlineData("CREATE TABLE [demo].[X] ([GateState] varchar(16) NOT NULL CONSTRAINT [DF_X] DEFAULT ('Closed'));")]
@@ -168,7 +173,8 @@ public sealed class GateStateLiteralGateTests
     [InlineData("DECLARE @t TABLE ([Id] uniqueidentifier); UPDATE [unit].[Activation] SET [GateState] = 'Closed' OUTPUT [inserted].[ActivationId] INTO @t ([Id]);")]
     [InlineData("EXEC(N'CREATE PROCEDURE [unit].[Close] AS UPDATE [unit].[Activation] SET [GateState] = ''Closed'';')")]
     [InlineData("EXEC sp_executesql N'UPDATE [unit].[Activation] SET [GateState] = ''Closed'';'")]
-    [InlineData("EXEC [demo].[P];")]
+    [InlineData("EXEC [unit].[P];")]
+    [InlineData("EXEC [Placement].[InsertAttempt] @attemptId = NULL;")]
     [InlineData("EXEC sys.sp_executesql N'SELECT 1;'")]
     [InlineData("EXEC [sys].[sp_executesql] @stmt = N'UPDATE [unit].[Activation] SET [GateState] = ''Closed'';'")]
     [InlineData("INSERT INTO [demo].[X] ([Id]) SELECT [Id] FROM [demo].[S];")]
