@@ -48,7 +48,7 @@ BEGIN
     IF (SELECT COUNT(*) FROM @inserted WHERE [AttemptSeq] IS NOT NULL) <> 1
         THROW 51013, N''The attempt was not inserted.'', 1;
 
-    DECLARE @seq bigint = (SELECT [AttemptSeq] FROM @inserted);
+    DECLARE @seq bigint = (SELECT [AttemptSeq] FROM @inserted WHERE [AttemptSeq] IS NOT NULL);
     DECLARE @first bigint = NULL;
     IF @catalogCount > 0
     BEGIN
