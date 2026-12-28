@@ -393,6 +393,12 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Changed
 
+- **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
+  caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
+  own configured federation and key protector, as a claim does. `SqlMutationLedger` takes F and then that lock shared,
+  in a short read transaction released before any evidence read, so a replay waits for a claim in flight instead of
+  reading it as absent; the wait is bounded by its new `lockTimeout` (30 s by default) and ends in 503. The standalone
+  read never decides an admission, which happens under F and K.
 - **A continuation store outage keeps the replica ready (#132).** With stock Redis paging configured, a Redis outage now
   makes `continuation-redis` Degraded instead of Unhealthy, so `/health/ready` stays 200: reads and searches whose
   links fit inline keep working, and only creating or following a cached link answers 503 `transient`. There is no
@@ -404,6 +410,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Fixed
 
+- **Ledger claim-facts follow-ups (#118).** The ClaimFacts record carries the common ledger facts (fingerprint,
+  caller-scope hash, grant digest, interaction kind), so a writer can adopt it on 412. `ClaimExpectation` no longer
+  prints its version id. A unit's K lock refuses a missing `sp_getapplock` result instead of reading it as acquired. A
+  claim derives its locks inside the scope that dooms the unit and maps failures, so a key provider cancelling itself is
+  503. `PlacementTimeouts` is described as bounding the lock, evidence and refill timeouts.
 - **The caller-signing worker never touches a disposed container.** Its refresh loop runs on the thread pool and read
   its backchannel settings, and since #133 its meter, from the service container, so a loop that first ran after the host
   had been disposed failed with "Cannot access a disposed object" and was logged as a failed background service. It now
