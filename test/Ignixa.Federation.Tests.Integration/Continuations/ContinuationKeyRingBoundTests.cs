@@ -480,6 +480,48 @@ public sealed class ContinuationKeyRingBoundTests
         }
     }
 
+    // #191, point 6 (Copilot, :1287). A revoke-all a stuck read found dated beyond the clock skew window is refused for the
+    // check only, as when a read returns it. Replaying the stuck read's sink once the date has come within the window never
+    // makes it lasting, nor records it: the classification is the one from when it was first seen; only a fresh read may
+    // promote it.
+    [Fact]
+    public async Task FutureRevokeAllFoundByAStuckRead_IsNotMadeLastingByReplayingIt()
+    {
+        using var ring = new RingDirectory();
+        using var hung = new ManualResetEventSlim(initialState: false);
+        using SearchHost replica = Replica(ring, timing: Bound);
+        await FirstNextAsync(replica);
+        await CaughtUpAsync(replica);
+        string[] before = Directory.GetFiles(ring.Path, "*.xml").Select(Path.GetFileName).ToArray()!;
+        RingRepositoryOf(replica).Reading = file =>
+        {
+            if (file is not null && !before.Contains(file.Name) && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                hung.Wait();
+            }
+        };
+        try
+        {
+            // Beyond the window by more than the read's whole budget (4 s), so the read is given up on before the date comes within it.
+            DateTimeOffset cutoff = DateTimeOffset.UtcNow + ContinuationKeyRing.MaxClockSkew + TimeSpan.FromSeconds(9);
+            ring.WriteOwnerOnly("revocation-future.xml", System.Text.Encoding.UTF8.GetBytes(
+                $"<revocation version=\"1\"><revocationDate>{System.Xml.XmlConvert.ToString(cutoff)}</revocationDate><key id=\"*\" /><reason>test</reason></revocation>"));
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+
+            // Several checks replay the stuck read's sink after the date has come within the window.
+            await Task.Delay(cutoff - ContinuationKeyRing.MaxClockSkew - DateTimeOffset.UtcNow + TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+            await HealthAfterACheckAsync(replica);
+            RingCutoffs(replica).ShouldNotContain(cutoff, Describe(replica));
+            File.Exists(Path.Combine(ring.Record.Path, RevocationEntry.ForBefore(cutoff, DateTimeOffset.UtcNow).FileName))
+                .ShouldBeFalse("a revoke-all first seen beyond the clock is never recorded on the strength of a replayed read");
+        }
+        finally
+        {
+            hung.Set();
+            RingRepositoryOf(replica).Reading = null;
+        }
+    }
+
     // 9. A read of the ring's keys slower than one call's limit but within the check's ring budget succeeds: a slow but
     // working share is still read.
     [Fact]
@@ -744,6 +786,26 @@ public sealed class ContinuationKeyRingBoundTests
         catch (IOException)
         {
             return false;
+        }
+    }
+
+    // The revoke-alls the cycle keeps as lasting, read from the test's thread while the cycle may write them, so a read that
+    // meets a write is retried.
+    private static DateTimeOffset[] RingCutoffs(SearchHost replica)
+    {
+        ContinuationKeyRing keyRing = replica.Services.GetRequiredService<ContinuationKeyRing>();
+        var cutoffs = (IEnumerable<DateTimeOffset>)typeof(ContinuationKeyRing)
+            .GetField("_ringCutoffs", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(keyRing)!;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return [.. cutoffs];
+            }
+            catch (InvalidOperationException) when (attempt < 20)
+            {
+                Thread.Sleep(10);
+            }
         }
     }
 

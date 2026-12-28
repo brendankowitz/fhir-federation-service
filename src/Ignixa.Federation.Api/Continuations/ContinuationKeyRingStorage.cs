@@ -221,6 +221,12 @@ internal sealed class RingReadSink
     private List<XElement> _pass = [];
     private XElement[]? _whole;
 
+    /// <summary>
+    /// Gets the revoke-alls this read showed dated beyond the clock skew window when the cycle first took them in: kept
+    /// transient each time the read is taken in again. The cycle's thread only.
+    /// </summary>
+    public HashSet<DateTimeOffset> BeyondTheClockWhenFirstSeen { get; } = [];
+
     /// <summary>Starts one pass over the ring's files (the read's thread).</summary>
     public void Begin() => _pass = [];
 

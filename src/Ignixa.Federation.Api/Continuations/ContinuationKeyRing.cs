@@ -1008,7 +1008,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         foreach (DateTimeOffset cutoff in found.RevokeAll)
         {
             Guid[] covered = [.. _created.Where(k => k.Value < cutoff).Select(k => k.Key)];
-            if (cutoff > latest)
+
+            // Classified when this read first showed it: one dated beyond the clock then stays transient however often the
+            // read is taken in again, after the date has come within the window too. Only a fresh read may make it lasting
+            // (an operator may have removed it meanwhile).
+            if (sink.BeyondTheClockWhenFirstSeen.Contains(cutoff) || (cutoff > latest && sink.BeyondTheClockWhenFirstSeen.Add(cutoff)))
             {
                 _onlyThisCheck.UnionWith(covered);
                 continue;
