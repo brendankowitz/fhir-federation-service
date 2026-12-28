@@ -153,17 +153,32 @@ internal sealed class DurableEvidenceStore : IEvidenceWriter
 
     /// <summary>
     /// Replaces one attempt's stored manifest with a different, valid manifest under the same name (another unit
-    /// binding), so a later read returns a receipt whose hash differs from the one the attempt recorded.
+    /// binding), so a later read returns a receipt whose hash differs from the one the attempt recorded. The new manifest
+    /// is built outside the lock and swapped in only if the stored one is unchanged meanwhile.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The attempt's manifest changed while the replacement was built.</exception>
     public void AlterManifestHash(Guid attemptId)
     {
+        Stored<ManifestReceipt> original;
         lock (_gate)
         {
-            EvidenceManifest stored = DecodeManifest(_manifests[attemptId]);
-            string binding = (stored.UnitBinding[0] == '0' ? "1" : "0") + stored.UnitBinding[1..];
-            byte[] bytes = new EvidenceManifest(
-                attemptId, stored.ActivationId, binding, stored.Members, stored.AffectedKeys.Keys, stored.Dependencies).Encode();
-            _manifests[attemptId] = new Stored<ManifestReceipt>(bytes, new ManifestReceipt(attemptId, Hash(bytes)));
+            original = _manifests[attemptId];
+        }
+
+        EvidenceManifest stored = DecodeManifest(original);
+        string binding = (stored.UnitBinding[0] == '0' ? "1" : "0") + stored.UnitBinding[1..];
+        byte[] bytes = new EvidenceManifest(
+            attemptId, stored.ActivationId, binding, stored.Members, stored.AffectedKeys.Keys, stored.Dependencies).Encode();
+        Stored<ManifestReceipt> altered = new(bytes, new ManifestReceipt(attemptId, Hash(bytes)));
+
+        lock (_gate)
+        {
+            if (!_manifests.TryGetValue(attemptId, out Stored<ManifestReceipt>? current) || !ReferenceEquals(current, original))
+            {
+                throw new InvalidOperationException($"Attempt {attemptId}'s manifest changed while it was being altered.");
+            }
+
+            _manifests[attemptId] = altered;
         }
     }
 
