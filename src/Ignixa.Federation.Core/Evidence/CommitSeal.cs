@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using Ignixa.Federation.Core.Placement;
 
@@ -32,16 +33,23 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
     public const int MaxSealBytes = 2 * 1024 * 1024;
 
     /// <summary>Derives the only legal mapping from the verified manifest and committed SQL range.</summary>
+    /// <param name="manifest">The verified manifest.</param>
+    /// <param name="receipt">The manifest's receipt: its attempt, and the SHA-256 of the manifest's canonical bytes.</param>
+    /// <param name="range">The committed SQL range.</param>
+    /// <exception cref="ArgumentNullException">An argument is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="receipt"/> is not the manifest's (another attempt, or not the hash of its canonical bytes), or
+    /// <paramref name="range"/> does not cover exactly the manifest's activation and catalog members.
+    /// </exception>
     public CommitSeal(EvidenceManifest manifest, ManifestReceipt receipt, VersionRange range)
+        : this(ReceiptOf(manifest, receipt), manifest, range)
     {
-        ArgumentNullException.ThrowIfNull(manifest);
-        ArgumentNullException.ThrowIfNull(receipt);
-        ArgumentNullException.ThrowIfNull(range);
-        if (manifest.AttemptId != receipt.AttemptId)
-        {
-            throw new ArgumentException("Receipt belongs to another attempt.", nameof(receipt));
-        }
+    }
 
+    // The receipt is already the manifest's (ReceiptOf), so a seal never names a manifest it was not derived from.
+    private CommitSeal(ManifestReceipt receipt, EvidenceManifest manifest, VersionRange range)
+    {
+        ArgumentNullException.ThrowIfNull(range);
         EvidenceReceipt[] mutations = manifest.Members.Select(m => m.Receipt)
             .Where(r => r.Chain.StartsWith("placement/", StringComparison.Ordinal)).ToArray();
         if (range.ActivationId != manifest.ActivationId || range.Count != mutations.Length)
@@ -68,9 +76,10 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
     /// the canonical bytes of the one seal that manifest and the stored range derive.
     /// </summary>
     /// <remarks>
-    /// The checks, in order: the length is at most <see cref="MaxSealBytes"/>; every byte is printable ASCII,
-    /// 0x20 to 0x7E (<see cref="EvidenceFormat"/>); each member is read by its expected name
-    /// at its expected position, unescaped, with at most <see cref="EvidenceManifest.MaxMembers"/> mutations; the format
+    /// First, outside the byte checks, the receipt must be the manifest's: its attempt and the SHA-256 of its canonical
+    /// bytes; a mismatched pair is an argument error. Then, in order: the length is at most
+    /// <see cref="MaxSealBytes"/>; every byte is printable ASCII, 0x20 to 0x7E (<see cref="EvidenceFormat"/>); each
+    /// member is read by its expected name at its expected position, unescaped, with at most <see cref="EvidenceManifest.MaxMembers"/> mutations; the format
     /// version is one this build reads; the seal is rebuilt through the constructor from the manifest, the receipt and
     /// the stored range, so the range must belong to the manifest's activation and count its catalog members; and the
     /// rebuilt seal's encoding equals the stored bytes. Every other stored member (the attempt, the activation, the
@@ -82,20 +91,17 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
     /// <param name="receipt">The manifest's receipt.</param>
     /// <returns>The seal.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="manifest"/> or <paramref name="receipt"/> is null.</exception>
-    /// <exception cref="ArgumentException"><paramref name="receipt"/> belongs to another attempt than the manifest.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="receipt"/> is not the manifest's: another attempt, or not the hash of its canonical bytes. The
+    /// two arguments disagree, which says nothing about the stored bytes.
+    /// </exception>
     /// <exception cref="InvalidDataException">
     /// The bytes are not the canonical, in-bounds seal of that manifest. The message is fixed and there is no inner
     /// exception.
     /// </exception>
     public static CommitSeal Decode(ReadOnlySpan<byte> utf8, EvidenceManifest manifest, ManifestReceipt receipt)
     {
-        ArgumentNullException.ThrowIfNull(manifest);
-        ArgumentNullException.ThrowIfNull(receipt);
-        if (manifest.AttemptId != receipt.AttemptId)
-        {
-            throw new ArgumentException("Receipt belongs to another attempt.", nameof(receipt));
-        }
-
+        ManifestReceipt verified = ReceiptOf(manifest, receipt);
         try
         {
             CanonicalJson.Expect(utf8.Length <= MaxSealBytes);
@@ -139,7 +145,7 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
             CanonicalJson.EndObject(ref reader);
             CanonicalJson.End(ref reader);
 
-            var seal = new CommitSeal(manifest, receipt, range);
+            var seal = new CommitSeal(verified, manifest, range);
             CanonicalJson.Expect(seal.Encode().AsSpan().SequenceEqual(utf8));
             return seal;
         }
@@ -209,6 +215,24 @@ public sealed class CommitSeal : IEquatable<CommitSeal>
 
     /// <inheritdoc/>
     public override bool Equals(object? obj) => Equals(obj as CommitSeal);
+
+    // The receipt of exactly this manifest: its attempt, and the SHA-256 of its canonical bytes. Costs one encode.
+    private static ManifestReceipt ReceiptOf(EvidenceManifest manifest, ManifestReceipt receipt)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentNullException.ThrowIfNull(receipt);
+        if (manifest.AttemptId != receipt.AttemptId)
+        {
+            throw new ArgumentException("Receipt belongs to another attempt.", nameof(receipt));
+        }
+
+        if (!string.Equals(Convert.ToHexStringLower(SHA256.HashData(manifest.Encode())), receipt.ContentHash, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Receipt is not the hash of this manifest's canonical bytes.", nameof(receipt));
+        }
+
+        return receipt;
+    }
 
     /// <summary>Returns a hash code consistent with <see cref="Equals(CommitSeal)"/>.</summary>
     /// <returns>The hash code.</returns>

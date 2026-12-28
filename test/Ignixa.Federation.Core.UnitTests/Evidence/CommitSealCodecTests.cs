@@ -147,6 +147,25 @@ public sealed class CommitSealCodecTests
             .ParamName.ShouldBe("receipt");
     }
 
+    [Fact]
+    public void ASealOverOneManifest_WithAnotherManifestsReceipt_OfTheSameAttempt_IsRefusedAsAnArgumentError()
+    {
+        (EvidenceManifest manifest, _) = KatManifest();
+        EvidenceManifest other = new(
+            manifest.AttemptId,
+            manifest.ActivationId,
+            manifest.UnitBinding,
+            [new ManifestMember(new EvidenceReceipt(manifest.Members[0].Receipt.BlobName, new string('9', 64)), null), .. manifest.Members.Skip(1)],
+            manifest.AffectedKeys.Keys,
+            manifest.Dependencies);
+        var otherReceipt = new ManifestReceipt(Attempt, Hash(other.Encode()));
+        byte[] bytes = Encoding.UTF8.GetBytes(Kat);
+
+        Should.Throw<ArgumentException>(() => new CommitSeal(manifest, otherReceipt, new VersionRange(Activation, 7, 2)))
+            .ParamName.ShouldBe("receipt");
+        Should.Throw<ArgumentException>(() => CommitSeal.Decode(bytes, manifest, otherReceipt)).ParamName.ShouldBe("receipt");
+    }
+
     private static (EvidenceManifest Manifest, ManifestReceipt Receipt) KatManifest()
     {
         EvidenceManifest manifest = EvidenceManifestCodecTests.KatManifest();
