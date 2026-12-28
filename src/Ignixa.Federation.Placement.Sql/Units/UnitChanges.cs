@@ -94,13 +94,15 @@ internal static class UnitChanges
     /// <summary>
     /// Checks, before the first append, that the bound drafts pair every ledger <see cref="EvidenceTransitions.ClaimFacts"/>
     /// record with the <see cref="EvidenceTransitions.Claimed"/> record that follows it, the k-th with the k-th, and that
-    /// each <c>Claimed</c>'s <see cref="ClaimFactsHashFact"/> is its <c>ClaimFacts</c> payload's hash. A unit
-    /// with neither passes. The facts come from the provider, so a disagreement is the unit's fault, not the caller's.
+    /// each <c>Claimed</c>'s <see cref="ClaimFactsHashFact"/> is its <c>ClaimFacts</c> payload's hash, no two naming the same
+    /// hash (a rebuild indexes each claim by it and refuses a repeat; the hash is of the protector's output, which nothing
+    /// else keeps distinct). A unit with neither passes. The facts come from the provider, so a disagreement is the unit's fault, not the caller's.
     /// </summary>
     public static bool ClaimFactsAgree(IReadOnlyList<EvidenceDraft> drafts)
     {
         ArgumentNullException.ThrowIfNull(drafts);
         var pending = new Queue<string>();
+        var named = new HashSet<string>(StringComparer.Ordinal);
         foreach (EvidenceDraft draft in drafts)
         {
             if (draft.Stream != EvidenceStream.Ledger)
@@ -120,8 +122,9 @@ internal static class UnitChanges
             else if (draft.Transition == EvidenceTransitions.Claimed)
             {
                 if (!pending.TryDequeue(out string? expected)
-                    || !draft.Facts.TryGetValue(ClaimFactsHashFact, out string? named)
-                    || !string.Equals(expected, named, StringComparison.Ordinal))
+                    || !draft.Facts.TryGetValue(ClaimFactsHashFact, out string? hash)
+                    || !string.Equals(expected, hash, StringComparison.Ordinal)
+                    || !named.Add(hash))
                 {
                     return false;
                 }
