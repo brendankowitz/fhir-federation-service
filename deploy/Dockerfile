@@ -28,7 +28,7 @@ RUN if [ -n "$RELEASE_VERSION" ] \
       exit 1; \
     fi
 
-FROM mcr.microsoft.com/dotnet/aspnet:11.0@sha256:ec42ae2b180bd5ac1bb71d9aa746edacde13428a75ebc4d859917742a63edc30 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:11.0@sha256:5cc5fe85eb117efd296c76547c44d24ff2aea1e90000a881f0a1c15748efda60 AS final
 LABEL org.opencontainers.image.title="ignixa-federation" \
       org.opencontainers.image.description="Read-only FHIR R4 search federation gateway over multiple FHIR servers" \
       org.opencontainers.image.licenses="MIT" \
