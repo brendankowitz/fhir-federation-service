@@ -580,12 +580,13 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
         _stage = SqlUnitStage.CatalogCommitRefusal;
 
-        // The catalog commit refusal (Addendum 9 R2), last before COMMIT: nothing runs between it and COMMIT, and its
-        // failure rolls everything back, the attempt, its allocated range and the counter included. A catalog unit has
-        // appended its evidence by now, which stays in the store as orphans, noncanonical because no attempt row refers to
-        // them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can rebuild commits (Assigned
-        // and Reserved members explained by a winning single create), and transitions and standalone assignments stay
-        // refused individually (Addendum 9 R2).
+        // The catalog commit refusal (Addendum 9 R2), the last staging rule: only CommitTransactionAsync's preflight (the
+        // caller's cancellation and the liveness probe, RefusedAt = CommitPreflight), which writes nothing, runs between
+        // it and COMMIT. Its failure rolls everything back, the attempt, its allocated range and the counter included. A
+        // catalog unit has appended its evidence by now, which stays in the store as orphans, noncanonical because no
+        // attempt row refers to them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can
+        // rebuild commits (Assigned and Reserved members explained by a winning single create), and transitions and
+        // standalone assignments stay refused individually (Addendum 9 R2).
         if (manifest.CatalogMutations.Count != 0 || _hasEffectiveChange)
         {
             throw new PlacementUnavailableException();

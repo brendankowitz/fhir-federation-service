@@ -38,7 +38,9 @@ internal enum SqlUnitStage
     /// <summary>The receipts, chain heads, pending membership or the written-count check.</summary>
     Bookkeeping,
 
-    /// <summary>The catalog commit refusal (Addendum 9 R2), the last step before COMMIT.</summary>
+    /// <summary>
+    /// The catalog commit refusal (Addendum 9 R2), the last staging rule; only the commit preflight runs after it.
+    /// </summary>
     CatalogCommitRefusal,
 
     /// <summary>
