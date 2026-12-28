@@ -239,9 +239,12 @@ internal sealed class SqlPlacementUnits
 
     // The one open-and-fence path, for units and standalone reads alike, so every check made at F reaches both: opens a
     // connection, applies the session settings, begins the transaction, takes F with its checks, then runs underFence.
-    // On any failure it abandons the transaction and the connection, so nothing is held; SqlClient's own failures (a
-    // SqlException can quote key values; an InvalidOperationException reports, say, an exhausted pool) never leave as they
-    // are: cancellation first, then the payload-free signals, a deadlock victim or 503. On success the result owns both.
+    // Each SqlClient call on this path runs inside PlacementSqlBoundary, so SqlClient's own InvalidOperationException, or
+    // a cancellation the caller did not ask for, is already a 503 here; the checks made on what those calls return (the
+    // fence's, an app lock's result) are decided outside it. On any failure it abandons the transaction and the
+    // connection, so nothing is held; a SqlException (it can quote key values), or an InvalidOperationException (nothing
+    // on this path raises one deliberately), never leaves as it is: cancellation first, then the payload-free signals, a
+    // deadlock victim or 503. On success the result owns both.
     [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "underFence's result owns the connection on success; every failure disposes it.")]
     private async Task<T> OpenFencedAsync<T>(Func<SqlConnection, SqlTransaction, CancellationToken, Task<T>> underFence, CancellationToken cancellationToken)
     {
@@ -249,16 +252,22 @@ internal sealed class SqlPlacementUnits
         SqlTransaction? transaction = null;
         try
         {
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-            // Only the configured lock timeout, an integer, is composed into the text.
+            await PlacementSqlBoundary.RunAsync(() => connection.OpenAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+            await PlacementSqlBoundary.RunAsync(
+                    async () =>
+                    {
+                        // Only the configured lock timeout, an integer, is composed into the text.
 #pragma warning disable CA2100
-            await using (var session = new SqlCommand(_sessionSettings, connection))
+                        await using var session = new SqlCommand(_sessionSettings, connection);
 #pragma warning restore CA2100
-            {
-                await session.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
+                        return await session.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
 
-            transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+            transaction = (SqlTransaction)await PlacementSqlBoundary.RunAsync(
+                    () => connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken).AsTask(), cancellationToken)
+                .ConfigureAwait(false);
             await TakeFenceAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             return await underFence(connection, transaction, cancellationToken).ConfigureAwait(false);
         }
@@ -336,13 +345,20 @@ internal sealed class SqlPlacementUnits
     {
         foreach (PlacementLockKey key in locks.Keys)
         {
-            await using var latest = new SqlCommand(LatestAttempt, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
-            latest.Parameters.Add(new SqlParameter("@class", SqlDbType.TinyInt) { Value = (byte)key.Class });
-            latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(key.Keyed) });
-            await using SqlDataReader row = await latest.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await row.ReadAsync(cancellationToken).ConfigureAwait(false) && row[1] is 0 && row[0] is Guid attempt)
+            Guid? unsettled = await PlacementSqlBoundary.RunAsync<Guid?>(
+                    async () =>
+                    {
+                        await using var latest = new SqlCommand(LatestAttempt, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
+                        latest.Parameters.Add(new SqlParameter("@class", SqlDbType.TinyInt) { Value = (byte)key.Class });
+                        latest.Parameters.Add(new SqlParameter("@keyed", SqlDbType.Binary, 32) { Value = Convert.FromHexString(key.Keyed) });
+                        await using SqlDataReader row = await latest.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                        return await row.ReadAsync(cancellationToken).ConfigureAwait(false) && row[1] is 0 && row[0] is Guid attempt ? attempt : null;
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (unsettled is not null)
             {
-                return attempt;
+                return unsettled;
             }
         }
 
@@ -372,10 +388,27 @@ internal sealed class SqlPlacementUnits
 
     private async Task TakeFenceAsync(SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
-        await using var read = new SqlCommand(Fence, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
-        await using SqlDataReader row = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        // A missing row or any null (DBNull) value fails the type patterns, so it fails closed like a mismatch.
-        if (!await row.ReadAsync(cancellationToken).ConfigureAwait(false)
+        // The row's values, read under the boundary; the checks on them are deliberate refusals, decided outside it.
+        object[]? row = await PlacementSqlBoundary.RunAsync<object[]?>(
+                async () =>
+                {
+                    await using var read = new SqlCommand(Fence, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
+                    await using SqlDataReader reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        return null;
+                    }
+
+                    object[] values = new object[6];
+                    reader.GetValues(values);
+                    return values;
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        // A missing row, a missing column or any null (DBNull) value fails the type patterns, so it fails closed like a
+        // mismatch.
+        if (row is null
             || row[0] is not Guid activation || activation != _expectedActivation
             || row[1] is not string stored || !string.Equals(stored, _expectedDatabase, StringComparison.Ordinal)
             || row[4] is not string actual || !string.Equals(actual, _expectedDatabase, StringComparison.Ordinal)
@@ -392,12 +425,19 @@ internal sealed class SqlPlacementUnits
 
     private async Task TakeAsync(SqlConnection connection, SqlTransaction transaction, PlacementLockKey key, CancellationToken cancellationToken)
     {
-        await using var take = new SqlCommand(GetAppLock, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
-        take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = key.LockName });
-        take.Parameters.Add(new SqlParameter("@timeout", SqlDbType.Int) { Value = _lockTimeoutMilliseconds });
+        object? result = await PlacementSqlBoundary.RunAsync(
+                async () =>
+                {
+                    await using var take = new SqlCommand(GetAppLock, connection, transaction) { CommandTimeout = _commandTimeoutSeconds };
+                    take.Parameters.Add(new SqlParameter("@resource", SqlDbType.NVarChar, 255) { Value = key.LockName });
+                    take.Parameters.Add(new SqlParameter("@timeout", SqlDbType.Int) { Value = _lockTimeoutMilliseconds });
+                    return await take.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
 
         // A negative result is never treated as acquired.
-        switch (Convert.ToInt32(await take.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture))
+        switch (Convert.ToInt32(result, CultureInfo.InvariantCulture))
         {
             case 0 or 1:
                 return;

@@ -261,6 +261,70 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         await held.RollbackAsync(Ct);
     }
 
+    // B3': the open-and-fence path standalone reads and units share. Killed while its fence read waits behind an exclusive
+    // F, or refused a pooled connection (SqlClient's own InvalidOperationException), opening is a payload-free 503;
+    // cancelled by its caller while it waits, it is the caller's cancellation. Nothing is held either way.
+    [Theory]
+    [InlineData("killed", false)]
+    [InlineData("killed", true)]
+    [InlineData("pool-exhausted", false)]
+    [InlineData("pool-exhausted", true)]
+    [InlineData("cancelled", false)]
+    [InlineData("cancelled", true)]
+    public async Task Opening_InterruptedAtItsFence_IsA503_UnlessItsCallerCancelled(string interruption, bool unit)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        string pooled = new SqlConnectionStringBuilder(db.ConnectionString) { MaxPoolSize = 1, ConnectTimeout = 2 }.ConnectionString;
+        SqlPlacementUnits units = Units(db, interruption == "pool-exhausted" ? pooled : null);
+        SqlPlacementCatalog catalog = Catalog(units);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        // Holds the only pooled connection, or exclusive F, so the opening cannot complete.
+        await using var holder = new SqlConnection(interruption == "pool-exhausted" ? pooled : db.ConnectionString);
+        await holder.OpenAsync(Ct);
+        await using var held = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
+        if (interruption != "pool-exhausted")
+        {
+            await using var fence = new SqlCommand(
+                "SELECT [GateState] FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;", holder, held);
+            await fence.ExecuteScalarAsync(Ct);
+        }
+
+        Task opening = unit
+            ? OpenAndDisposeAsync(units, TransitionLocks(Target), cancel.Token)
+            : catalog.FindIdentityAsync(Target, cancellationToken: cancel.Token);
+        switch (interruption)
+        {
+            case "killed":
+                await WaitForRowLockWaitAsync(db, "[unit].[Activation]");
+                int session = await db.ScalarAsync<int>(
+                    """
+                    SELECT TOP (1) l.[request_session_id] FROM sys.dm_tran_locks l
+                    JOIN sys.partitions p ON p.hobt_id = l.resource_associated_entity_id
+                    WHERE l.[resource_type] = 'KEY' AND l.[request_status] = 'WAIT' AND l.[resource_database_id] = DB_ID()
+                      AND p.[object_id] = OBJECT_ID(N'[unit].[Activation]');
+                    """);
+                await db.ExecuteAsync($"KILL {session};");
+                (await Should.ThrowAsync<PlacementUnavailableException>(() => opening.WaitAsync(Long, Ct))).InnerException.ShouldBeNull();
+                break;
+            case "pool-exhausted":
+                (await Should.ThrowAsync<PlacementUnavailableException>(() => opening.WaitAsync(Long, Ct))).InnerException.ShouldBeNull();
+                break;
+            default:
+                await WaitForRowLockWaitAsync(db, "[unit].[Activation]");
+                await cancel.CancelAsync();
+                (await Record.ExceptionAsync(() => opening.WaitAsync(Long, Ct))).ShouldBeAssignableTo<OperationCanceledException>();
+                break;
+        }
+
+        await held.RollbackAsync(Ct);
+
+        static async Task OpenAndDisposeAsync(SqlPlacementUnits opener, PlacementLockSet lockSet, CancellationToken token)
+        {
+            await using SqlPlacementUnitOfWork opened = await opener.BeginAsync(lockSet, token);
+        }
+    }
+
     // J2: a lookup trusts a row only if it agrees with its own key's assignment, as every locked read does: another shard
     // or another epoch is a payload-free 503, standalone and in a unit (which it dooms).
     [Theory]
