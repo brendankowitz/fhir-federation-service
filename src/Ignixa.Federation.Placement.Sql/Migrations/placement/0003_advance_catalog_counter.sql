@@ -2,7 +2,10 @@
 -- an attempt's catalog range. A unit calls it once, inside its transaction, in its final batch after the manifest is read
 -- back: it takes C (the counter row's update lock, held until COMMIT), advances the counter by the unit's catalog count n
 -- and sets the attempt's one-shot range (CatalogCount = n, CatalogFirst = the counter's old value + 1), returning that
--- first version as its only result. Each step must change exactly one row, decided by OUTPUT into a table variable, never
+-- first version in the OUTPUT parameter @catalogFirst, set only after both read-backs pass, and never as a result set: a
+-- trigger on either table can return a result set, which a caller reading the first result would take for the
+-- allocation. A caller uses ExecuteNonQuery, reads @catalogFirst, treats NULL as a failure, and ignores any result set.
+-- Each step must change exactly one row, decided by OUTPUT into a table variable, never
 -- by a row count, so neither NOCOUNT nor ROWCOUNT can mislead it. OUTPUT is not proof of a write (an INSTEAD OF trigger
 -- that swallows the update still lets it report the row), and a trigger on the attempt could move the counter after the
 -- counter's own step, so both postconditions are read back after both writes, with locking reads in the same batch: the
@@ -26,7 +29,8 @@
 EXEC (N'
 CREATE PROCEDURE [placement].[AdvanceCatalogCounter]
     @attemptId uniqueidentifier,
-    @catalogCount int
+    @catalogCount int,
+    @catalogFirst bigint OUTPUT
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -73,6 +77,6 @@ BEGIN
         WHERE [AttemptId] = @attemptId AND [CatalogCount] = @catalogCount AND [CatalogFirst] = @first)
         THROW 51006, N''The catalog range of the attempt was not set.'', 1;
 
-    SELECT @first AS [CatalogFirst];
+    SET @catalogFirst = @first;
 END;
 ');

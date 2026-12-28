@@ -262,7 +262,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   R3); a SQL unit aborts with 503 on a mismatch.
 - **Placement SQL: the catalog advance procedure (vNext A3.3c-1; catalog commits still refused).** Migration
   `placement/0003_advance_catalog_counter` adds `[placement].[AdvanceCatalogCounter]`, the runtime's only way to advance
-  `[placement].[CatalogCounter]` or change an attempt's catalog range, inside a unit's transaction, in one round trip
+  `[placement].[CatalogCounter]` or change an attempt's catalog range, inside a unit's transaction, in one round trip,
+  returning the first version in its `@catalogFirst` OUTPUT parameter, never as a result set (a caller uses
+  `ExecuteNonQuery`, treats `NULL` as a failure and ignores any result set a trigger returns)
   (the runtime's `INSERT` on `[unit].[Attempt]` can still set a range; an insert procedure that fixes 0 and `NULL`,
   A3.3c-2, must replace it before the catalog commit refusal lifts). It refuses a call outside a transaction, a count
   below 1, a missing counter row and an attempt that is missing, sealed or already has a range, and reads back the

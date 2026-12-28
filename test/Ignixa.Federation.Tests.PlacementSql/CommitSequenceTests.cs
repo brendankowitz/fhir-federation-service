@@ -512,9 +512,11 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         await using var connection = new SqlConnection(db.ConnectionString);
         await connection.OpenAsync(Ct);
         await using SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct);
-        await using var advance = new SqlCommand("EXEC [placement].[AdvanceCatalogCounter] @attemptId = @a, @catalogCount = 1;", connection, transaction);
-        advance.Parameters.Add(new SqlParameter("@a", SqlDbType.UniqueIdentifier) { Value = attempt });
-        Task<object?> advancing = advance.ExecuteScalarAsync(Ct);
+        await using var advance = new SqlCommand("[placement].[AdvanceCatalogCounter]", connection, transaction) { CommandType = CommandType.StoredProcedure };
+        advance.Parameters.Add(new SqlParameter("@attemptId", SqlDbType.UniqueIdentifier) { Value = attempt });
+        advance.Parameters.Add(new SqlParameter("@catalogCount", SqlDbType.Int) { Value = 1 });
+        advance.Parameters.Add(new SqlParameter("@catalogFirst", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+        Task<int> advancing = advance.ExecuteNonQueryAsync(Ct);
         await WaitForAttemptRowLockWaitAsync(db);
         advancing.IsCompleted.ShouldBeFalse("the advance waits on the attempt row settlement holds");
 

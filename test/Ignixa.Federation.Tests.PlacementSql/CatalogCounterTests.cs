@@ -30,7 +30,6 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
     private const int ArithmeticOverflow = 8115;
     private const string Runtime = "counter_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
-    private const string Advance = "EXEC [placement].[AdvanceCatalogCounter] @attemptId = @a, @catalogCount = @n;";
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -341,13 +340,16 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
         return attempt;
     }
 
-    // One round trip: the procedure's single result row is the range's first version.
+    // One round trip, as a caller must make it: ExecuteNonQuery reads past any result set a trigger returns, and the first
+    // version is the OUTPUT parameter, NULL being a failure.
     private static async Task<long> AdvanceAsync(SqlConnection connection, SqlTransaction? transaction, Guid attempt, int count)
     {
-        await using var advance = new SqlCommand(Advance, connection, transaction);
-        advance.Parameters.Add(new SqlParameter("@a", SqlDbType.UniqueIdentifier) { Value = attempt });
-        advance.Parameters.Add(new SqlParameter("@n", SqlDbType.Int) { Value = count });
-        return await advance.ExecuteScalarAsync(Ct) is long first ? first : throw new InvalidOperationException("No first version was returned.");
+        await using var advance = new SqlCommand("[placement].[AdvanceCatalogCounter]", connection, transaction) { CommandType = CommandType.StoredProcedure };
+        advance.Parameters.Add(new SqlParameter("@attemptId", SqlDbType.UniqueIdentifier) { Value = attempt });
+        advance.Parameters.Add(new SqlParameter("@catalogCount", SqlDbType.Int) { Value = count });
+        SqlParameter first = advance.Parameters.Add(new SqlParameter("@catalogFirst", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+        await advance.ExecuteNonQueryAsync(Ct);
+        return first.Value is long allocated ? allocated : throw new InvalidOperationException("No first version was returned.");
     }
 
     private static async Task<long> AdvanceCommittedAsync(TestDatabase db, Guid attempt, int count)
