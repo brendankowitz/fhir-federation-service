@@ -109,6 +109,18 @@ public interface IEvidenceWriter
     /// After confirmed COMMIT only, creates seal.json or adopts an identical activation, attempt, manifest
     /// name/hash, range and ordered mutation map. Returns the verified durable seal receipt.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Precondition: the caller has already read <paramref name="seal"/>'s manifest back from the store and verified it.
+    /// Commit reads the manifest back before sending COMMIT, and settlement reads and verifies it before it seals.
+    /// </para>
+    /// <para>
+    /// The writer does not re-read the manifest, so a seal for a manifest that is missing or different is the caller's
+    /// fault, not something this method detects. The precondition is enough because a <see cref="CommitSeal"/> cannot
+    /// exist unless its manifest receipt is the hash of its manifest, and the store's WORM immutability keeps the manifest
+    /// from changing afterwards.
+    /// </para>
+    /// </remarks>
     Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default);
 
     /// <summary>
