@@ -155,15 +155,17 @@ public sealed class ContinuationKeyRingTests
     public async Task MalformedElementInTheRing_LeavesTheHostRunningAndNotReady_UntilItIsRemoved()
     {
         using var ring = new RingDirectory();
-        string malformed = Path.Combine(ring.Path, "revocation-malformed.xml");
-        await File.WriteAllTextAsync(
-            malformed, "<revocation version=\"1\"><revocationDate>not a date</revocationDate></revocation>", TestContext.Current.CancellationToken);
+        const string Malformed = "revocation-malformed.xml";
+        string malformed = Path.Combine(ring.Path, Malformed);
+
+        // Owner-only, so on Linux it is refused for being malformed, not for being exposed.
+        ring.WriteOwnerOnly(Malformed, "<revocation version=\"1\"><revocationDate>not a date</revocationDate></revocation>"u8);
 
         using SearchHost replica = Replica(ring, waitForReadiness: false);
         await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
         (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
 
-        File.Delete(malformed);
+        SharedFiles.Delete(malformed);
         await replica.WaitForReadinessAsync();
         (await replica.GetAsync(PagedQuery)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }

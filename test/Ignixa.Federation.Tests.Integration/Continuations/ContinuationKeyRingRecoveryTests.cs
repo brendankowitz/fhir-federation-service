@@ -38,7 +38,7 @@ public sealed class ContinuationKeyRingRecoveryTests
         Directory.GetFileSystemEntries(ring.Path).ShouldBeEmpty();
 
         // Mounting the share (here, provisioning it) is all the replica needs.
-        await File.WriteAllTextAsync(ring.MarkerPath, "provisioned", TestContext.Current.CancellationToken);
+        SharedFiles.WriteAllText(ring.MarkerPath, "provisioned");
         await replica.WaitForReadinessAsync();
         ring.KeyFiles.Length.ShouldBe(1);
     }
@@ -67,7 +67,7 @@ public sealed class ContinuationKeyRingRecoveryTests
         using SearchHost replica = Replica(ring, timing: Fast);
         (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
 
-        File.Delete(ring.MarkerPath);
+        SharedFiles.Delete(ring.MarkerPath);
 
         // A cycle that was reading the marker as it was deleted can first report a read error; wait for the report that
         // names the missing marker.
@@ -81,13 +81,47 @@ public sealed class ContinuationKeyRingRecoveryTests
     [Fact]
     public async Task KeyRevokedOnTheShare_StopsWorkingOnEveryReplica_WithinACycle()
     {
+        CheckGate[] checks = await RevokeWithBothReplicasParkedAsync(throwOnRead: null);
+
+        // Every check after the revocation succeeded here; a failed one is retried by the cycle, and covered below.
+        foreach (CheckGate check in checks)
+        {
+            check.Outcomes.ShouldNotContain(KeyRingOutcome.Failed);
+        }
+    }
+
+    // The coordinator's suspect for this test's flake: the first read after the revocation throws (a scanner holding the new
+    // file). The cycle logs the failure, keeps the revoked set it had and retries; the key is refused from the next check
+    // that succeeds, and the failed check is reported.
+    [Fact]
+    public async Task KeyRevokedOnTheShare_IsRefusedFromTheNextSuccessfulCheck_WhenTheFirstReadAfterItFails()
+    {
+        CheckGate[] checks = await RevokeWithBothReplicasParkedAsync(throwOnRead: read => read == 1);
+        foreach (CheckGate check in checks)
+        {
+            check.Outcomes[0].ShouldBe(KeyRingOutcome.Failed, "the check whose read threw is reported failed");
+            check.Outcomes[^1].ShouldNotBe(KeyRingOutcome.Failed);
+        }
+    }
+
+    // Revokes a key on the share while both replicas are parked at the start of a ring read, so the read each is then let
+    // through is the first to see it, and asserts each refuses the key's link right after its first successful check.
+    private static async Task<CheckGate[]> RevokeWithBothReplicasParkedAsync(Func<int, bool>? throwOnRead)
+    {
         using var ring = new RingDirectory();
         using var open = new ManualResetEventSlim(initialState: true);
-        using var firstChecks = new CheckGate();
-        using var secondChecks = new CheckGate();
+        using var firstChecks = new CheckGate { ThrowOnRead = throwOnRead };
+        using var secondChecks = new CheckGate { ThrowOnRead = throwOnRead };
         CheckGate[] checks = [firstChecks, secondChecks];
         using SearchHost first = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: checks[0].OnRead));
         using SearchHost second = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: checks[1].OnRead));
+        SearchHost[] replicas = [first, second];
+        for (int replica = 0; replica < replicas.Length; replica++)
+        {
+            ContinuationKeyGate gate = replicas[replica].Services.GetRequiredService<ContinuationKeyGate>();
+            checks[replica].State = () => gate.State;
+        }
+
         string issued = await FirstNextAsync(first);
         Guid revoked = Guid.Parse(Path.GetFileNameWithoutExtension(ring.KeyFiles.Single())["key-".Length..]);
 
@@ -102,9 +136,9 @@ public sealed class ContinuationKeyRingRecoveryTests
         (await second.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
         // Within one check: both replicas are parked at the start of a ring read before the revocation, so the read each
-        // is then let through is the first to see it. That check completes when the next read starts, which is held, and
-        // the very next request there must be refused. The time limit is on the test's own steps; the gates hold until
-        // the explicit release below.
+        // is then let through is the first to see it. A check counts as completed once the next read starts after it
+        // succeeded (that read is held), and the very next request there must be refused. The time limit is on the test's
+        // own steps; the gates hold until the explicit release below.
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         bound.CancelAfter(TimeSpan.FromSeconds(60));
         try
@@ -125,11 +159,14 @@ public sealed class ContinuationKeyRingRecoveryTests
                 check.LetTheParkedReadThrough();
             }
 
-            SearchHost[] replicas = [first, second];
             for (int replica = 0; replica < checks.Length; replica++)
             {
                 await checks[replica].OneCheckCompleted.WaitAsync(bound.Token);
-                (await replicas[replica].FollowAsync(issued).WaitAsync(bound.Token)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+                HttpStatusCode status = (await replicas[replica].FollowAsync(issued).WaitAsync(bound.Token)).StatusCode;
+                status.ShouldBe(
+                    HttpStatusCode.BadRequest,
+                    $"replica {replica}: checks since the revocation {string.Join(", ", checks[replica].Outcomes)}; the link answered {(int)status}; "
+                    + $"the gate {(GateRefuses(replicas[replica], revoked) ? "holds" : "does NOT hold")} the revoked key {revoked}.");
             }
         }
         finally
@@ -142,11 +179,32 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         await ShouldRedeemEachOthersLinksAsync([first, second]);
         ring.KeyFiles.Length.ShouldBe(2);
+        return checks;
+    }
+
+    // Whether the replica's gate holds the key as revoked: a payload naming it is refused as revoked before anything else.
+    private static bool GateRefuses(SearchHost replica, Guid key)
+    {
+        byte[] header = new byte[20];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(header, 0x09F0C9F0);
+        key.TryWriteBytes(header.AsSpan(4)).ShouldBeTrue();
+        try
+        {
+            _ = replica.Services.GetRequiredService<ContinuationKeyGate>().CreateProtector("probe").Unprotect(header);
+            return false;
+        }
+        catch (System.Security.Cryptography.CryptographicException ex)
+        {
+            return ex is not ContinuationKeysUnavailableException && ex.Message == "The continuation key has been revoked.";
+        }
     }
 
     [Theory]
     [InlineData(true, HttpStatusCode.OK)]
-    [InlineData(false, HttpStatusCode.BadRequest)]
+
+    // The replica that can't decrypt the successor has no usable key, so its gate is closed: the link isn't revoked and
+    // an upgraded replica redeems it, so it is told to retry (503 transient), not that the link is bad.
+    [InlineData(false, HttpStatusCode.ServiceUnavailable)]
     public async Task CertificateRollout_SuccessorWrittenWithTheNewCertificate_NeedsItOnEveryReplicaFirst(
         bool everyReplicaCanDecryptFirst, HttpStatusCode expected)
     {
@@ -184,7 +242,8 @@ public sealed class ContinuationKeyRingRecoveryTests
                 try
                 {
                     redeemed = await notYet.FollowAsync(next).WaitAsync(loaded.Token);
-                    if (redeemed.StatusCode != HttpStatusCode.ServiceUnavailable)
+                    if (redeemed.StatusCode != HttpStatusCode.ServiceUnavailable
+                        || redeemed.Body.Contains("continuation keys are unavailable", StringComparison.Ordinal))
                     {
                         break;
                     }
@@ -756,8 +815,8 @@ public sealed class ContinuationKeyRingRecoveryTests
                 string decoy = Directory.CreateDirectory(Path.Combine(root.FullName, "private", "ring"), Private).FullName;
                 File.SetUnixFileMode(Path.Combine(root.FullName, "private"), Private);
                 File.SetUnixFileMode(root.FullName, Public);
-                File.WriteAllText(Path.Combine(publicRing, ContinuationKeyRingRepository.MarkerFileName), "ring");
-                File.WriteAllText(Path.Combine(decoy, ContinuationKeyRingRepository.MarkerFileName), "decoy");
+                SharedFiles.WriteAllText(Path.Combine(publicRing, ContinuationKeyRingRepository.MarkerFileName), "ring");
+                SharedFiles.WriteAllText(Path.Combine(decoy, ContinuationKeyRingRepository.MarkerFileName), "decoy");
 
                 var services = new ServiceCollection();
                 services.AddLogging();
@@ -928,7 +987,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             string issued = await IssuedUnderAsync(warm, successor);
             await WaitForHealthAsync(stalled, h => h.Status == HealthStatus.Unhealthy);
 
-            File.Move(ring.MarkerPath, hidden);
+            SharedFiles.Move(ring.MarkerPath, hidden);
             using (var outage = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
             {
                 outage.CancelAfter(TimeSpan.FromSeconds(3));
@@ -940,7 +999,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             }
 
             DateTimeOffset.UtcNow.ShouldBeLessThan(handover, "the outage was observed before the old key expired");
-            File.Move(hidden, ring.MarkerPath);
+            SharedFiles.Move(hidden, ring.MarkerPath);
             refreshes.Set();
             await WaitForHealthAsync(stalled, h => h.Status != HealthStatus.Unhealthy);
             (await stalled.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -950,7 +1009,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             refreshes.Set();
             if (File.Exists(hidden))
             {
-                File.Move(hidden, ring.MarkerPath);
+                SharedFiles.Move(hidden, ring.MarkerPath);
             }
         }
     }
@@ -1164,7 +1223,7 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         await WaitForHealthAsync(
             replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("readable by other users", StringComparison.Ordinal) == true);
-        File.Delete(ring.MarkerPath);
+        SharedFiles.Delete(ring.MarkerPath);
         await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
 
         (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
@@ -1397,25 +1456,39 @@ public sealed class ContinuationKeyRingRecoveryTests
             throw new NotSupportedException();
     }
 
-    // Parks a replica's own ring check at the start of its next read, lets exactly that read through, then holds the next
-    // read, which starts the following check. Reads by Data Protection's refreshes don't count. Each check must read the
-    // ring once (no check can take the lock while a peer holds it). Every hold lasts until Release.
+    // Parks a replica's own ring check at the start of its next read, lets exactly that read through, then holds the read
+    // that starts the first check after a successful one. Each read records the outcome the previous check published, so
+    // "completed" means a check that succeeded: a failed check (its read threw, or a later step did) is followed by another,
+    // as the cycle itself retries, up to MaxFailedChecks. Reads by Data Protection's refreshes don't count. Each check must
+    // read the ring once (no check can take the lock while a peer holds it). Every hold lasts until Release.
     private sealed class CheckGate : IDisposable
     {
+        private const int MaxFailedChecks = 3;
         private readonly ManualResetEventSlim _parkedReadGoes = new(initialState: true);
         private readonly ManualResetEventSlim _nextReadGoes = new(initialState: true);
         private readonly TaskCompletionSource _parked = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly System.Collections.Concurrent.ConcurrentQueue<KeyRingOutcome> _outcomes = new();
         private int _armed;
         private int _reads;
 
         public Task Parked => _parked.Task;
 
+        /// <summary>Gets a task that completes when a check after the parked read has succeeded, or fails after too many failed checks.</summary>
         public Task OneCheckCompleted => _completed.Task;
+
+        /// <summary>Gets or sets the replica's published key ring state, read at each read to learn the previous check's outcome.</summary>
+        public Func<KeyRingState>? State { get; set; }
+
+        /// <summary>Gets or sets which reads, counted from the parked one (1), throw as a share would (a scanner holding a file).</summary>
+        public Func<int, bool>? ThrowOnRead { get; set; }
+
+        /// <summary>Gets the outcome of each check since the parked read, in order.</summary>
+        public IReadOnlyList<KeyRingOutcome> Outcomes => [.. _outcomes];
 
         public void OnRead()
         {
-            if (Volatile.Read(ref _armed) == 0 || Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            if (Volatile.Read(ref _armed) == 0 || _completed.Task.IsCompleted || Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
             {
                 return;
             }
@@ -1426,10 +1499,28 @@ public sealed class ContinuationKeyRingRecoveryTests
                 _parked.TrySetResult();
                 _parkedReadGoes.Wait();
             }
-            else if (read == 2)
+            else
             {
-                _completed.TrySetResult();
-                _nextReadGoes.Wait();
+                KeyRingOutcome previous = State!().Outcome;
+                _outcomes.Enqueue(previous);
+                if (previous != KeyRingOutcome.Failed)
+                {
+                    _completed.TrySetResult();
+                    _nextReadGoes.Wait();
+                    return;
+                }
+
+                if (read - 1 >= MaxFailedChecks)
+                {
+                    _completed.TrySetException(new InvalidOperationException($"{read - 1} checks in a row failed after the revocation: {string.Join(", ", Outcomes)}."));
+                    _nextReadGoes.Wait();
+                    return;
+                }
+            }
+
+            if (ThrowOnRead?.Invoke(read) == true)
+            {
+                throw new IOException("The share is busy: a scanner holds the new file.");
             }
         }
 

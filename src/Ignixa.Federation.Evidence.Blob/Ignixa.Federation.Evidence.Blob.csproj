@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The Azure Blob implementation of Core's IEvidenceWriter. Every type is internal and the only friend assembly is its
+    test project: no registration extension, no configuration section, and no reference from Api, Shards or Placement.Sql,
+    so no production host can register or invoke it (Addendum 11 T2). The operator provisions the container and its WORM
+    policy; this writer never creates a container or sets a policy.
+  -->
+  <PropertyGroup>
+    <Description>The Azure Blob evidence writer for Ignixa Federation vNext: create-only, adopt-or-refuse, never deletes.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Ignixa.Federation.Tests.EvidenceBlob" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Azure.Storage.Blobs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Ignixa.Federation.Core\Ignixa.Federation.Core.csproj" />
+  </ItemGroup>
+
+</Project>

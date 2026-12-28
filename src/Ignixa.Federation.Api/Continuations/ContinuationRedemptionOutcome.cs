@@ -29,4 +29,10 @@ internal enum ContinuationRedemptionOutcome
     /// unavailable or did not answer in time (503); the same token may succeed later.
     /// </summary>
     StoreUnavailable,
+
+    /// <summary>
+    /// The continuation key ring can't be used right now (503), and the token's key isn't known to be revoked: the same
+    /// token may succeed later. A token under a revoked key is <see cref="Invalid"/>.
+    /// </summary>
+    KeysUnavailable,
 }

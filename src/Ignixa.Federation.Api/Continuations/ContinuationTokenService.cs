@@ -37,7 +37,8 @@ namespace Ignixa.Federation.Api.Continuations;
 /// </para>
 /// <para>
 /// <b>Failures.</b> Only <see cref="ContinuationCacheUnavailableException"/> and the expiry of
-/// <see cref="StoreTimeout"/> are translated, to <c>StoreUnavailable</c>; on the cached write alone,
+/// <see cref="StoreTimeout"/> are translated, to <c>StoreUnavailable</c>; <see cref="ContinuationKeysUnavailableException"/>,
+/// the key ring having no usable key right now, is translated to <c>KeysUnavailable</c>; on the cached write alone,
 /// <see cref="ContinuationCacheEntryExpiredException"/> is translated to <c>Gone</c>; caller cancellation propagates;
 /// any other store exception is a provider defect and propagates. The timeout signals cancellation through the
 /// operation's token and is never assumed to abandon the operation; it bounds a store call's duration only for a
@@ -159,7 +160,16 @@ internal sealed class ContinuationTokenService
         CancellationToken cancellationToken,
         Func<string, bool>? admitToken = null)
     {
-        ContinuationIssue inline = _inline.Issue(caller, dependencies, snapshot.Span);
+        ContinuationIssue inline;
+        try
+        {
+            inline = _inline.Issue(caller, dependencies, snapshot.Span);
+        }
+        catch (ContinuationKeysUnavailableException)
+        {
+            return ContinuationIssuance.KeysUnavailable;
+        }
+
         if (!inline.NeedsCachedReference)
         {
             return AdmitInline(inline.InlineToken, inline.DeadlineTicks, admitToken);
@@ -202,7 +212,16 @@ internal sealed class ContinuationTokenService
             return ContinuationIssuance.Gone;
         }
 
-        ContinuationIssue inline = _inline.IssueSuccessor(predecessor, snapshot.Span);
+        ContinuationIssue inline;
+        try
+        {
+            inline = _inline.IssueSuccessor(predecessor, snapshot.Span);
+        }
+        catch (ContinuationKeysUnavailableException)
+        {
+            return ContinuationIssuance.KeysUnavailable;
+        }
+
         ContinuationIssuance successor;
         if (inline.NeedsCachedReference)
         {
@@ -314,7 +333,17 @@ internal sealed class ContinuationTokenService
         Func<string, bool>? admitToken,
         CancellationToken cancellationToken)
     {
-        ContinuationIssuance? refusal = Prepare(chainIssuedTicks, issuedTicks, chainDeadlineTicks, binding, dependencies, snapshot.Span, out Entry? entry);
+        ContinuationIssuance? refusal;
+        Entry? entry;
+        try
+        {
+            refusal = Prepare(chainIssuedTicks, issuedTicks, chainDeadlineTicks, binding, dependencies, snapshot.Span, out entry);
+        }
+        catch (ContinuationKeysUnavailableException)
+        {
+            return ContinuationIssuance.KeysUnavailable;
+        }
+
         if (refusal is not null)
         {
             return refusal;
@@ -404,6 +433,10 @@ internal sealed class ContinuationTokenService
         {
             contents = _referenceProtector.Unprotect(protectedBytes);
         }
+        catch (ContinuationKeysUnavailableException)
+        {
+            return ContinuationRedemption.KeysUnavailable;
+        }
         catch (CryptographicException)
         {
             // Wrong key ring, discriminator, or purpose, or tampered bytes. Deliberately not logged or surfaced.
@@ -447,6 +480,10 @@ internal sealed class ContinuationTokenService
         try
         {
             contents = _valueProtector.CreateProtector(Base64Url.EncodeToString(handle.Id)).Unprotect(stored);
+        }
+        catch (ContinuationKeysUnavailableException)
+        {
+            return ContinuationRedemption.KeysUnavailable;
         }
         catch (CryptographicException)
         {
