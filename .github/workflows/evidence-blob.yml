@@ -1,9 +1,9 @@
 name: Evidence Blob
 
-# The internal Azure Blob evidence writer: the evidence writer contract suite and the writer's own race, survival and
-# missing-container tests against Azurite (mcr.microsoft.com/azure-storage/azurite, pinned by digest in the test fixture)
-# through Testcontainers, with a fresh blob container per test and no Azure. Skips fail the job, and the run must reach
-# its test count.
+# The internal Azure Blob evidence writer: the evidence writer contract suite and the writer's own race, survival,
+# oversized-blob and missing-container tests against Azurite (mcr.microsoft.com/azure-storage/azurite, pinned by digest
+# in the test fixture) through Testcontainers, with a fresh blob container per test and no Azure. Skips fail the job,
+# and the run must reach its test count.
 
 on:
   push:
@@ -15,9 +15,7 @@ on:
       - test/Ignixa.Federation.Tests.EvidenceBlob/**
       - test/Ignixa.Federation.Core.UnitTests/Evidence/EvidenceWriterContract.cs
       - test/Ignixa.Federation.Core.UnitTests/Evidence/EvidenceWriterFixtures.cs
-      - src/Ignixa.Federation.Core/Evidence/**
-      - src/Ignixa.Federation.Core/Placement/**
-      - src/Ignixa.Federation.Core/*.csproj
+      - src/Ignixa.Federation.Core/**
       - .github/workflows/evidence-blob.yml
       - Directory.Packages.props
       - Directory.Build.props
@@ -59,9 +57,9 @@ jobs:
         run: dotnet build test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj -c Release -warnaserror
 
       # Raise this count when tests are added; it catches tests that silently stop being discovered. It is the contract
-      # suite's 54 (each theory row counts) plus the writer's own 11.
+      # suite's 54 (each theory row counts) plus the writer's own 12.
       - name: Container tests
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.EvidenceBlob/Ignixa.Federation.Tests.EvidenceBlob.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 65
+          --minimum-expected-tests 66

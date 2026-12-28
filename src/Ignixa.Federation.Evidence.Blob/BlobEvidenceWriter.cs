@@ -21,8 +21,8 @@ namespace Ignixa.Federation.Evidence.Blob;
 /// </para>
 /// <para>
 /// The operator provisions the container and its WORM (immutability) policy. This writer never creates a container and
-/// never sets a policy: against a missing container every call fails with the store's own error, and a read never
-/// reports a missing container as absent evidence.
+/// never sets a policy: against a missing container every call fails, and a read never reports a missing container as
+/// absent evidence.
 /// </para>
 /// <para>
 /// Every append is a single Put Blob with <c>If-None-Match: *</c>. On a create conflict (409 <c>BlobAlreadyExists</c> or
@@ -36,8 +36,15 @@ namespace Ignixa.Federation.Evidence.Blob;
 /// Only a 404 <c>BlobNotFound</c> on a read is absence, and only where the contract allows absence: a missing manifest
 /// or seal reads as <see langword="null"/>; a missing record, or a seal whose manifest is missing, throws
 /// <see cref="PlacementUnavailableException"/>. Stored bytes that do not verify against their canonical name and hash
-/// throw the same way. Every other storage error propagates as the SDK raised it, as does cancellation, which proves
-/// nothing about what was written.
+/// throw the same way, and so does a stored blob larger than its document's cap
+/// (<see cref="EvidenceRecord.MaxRecordBytes"/>, <see cref="EvidenceManifest.MaxManifestBytes"/>,
+/// <see cref="CommitSeal.MaxSealBytes"/>), which is refused from its stated length without its content being read.
+/// </para>
+/// <para>
+/// Every other failure, the store's own errors and timeouts included, leaves as the payload-free
+/// <see cref="PlacementUnavailableException"/>, which is what callers catch; the SDK's exceptions, which carry the blob
+/// URI, never cross this boundary. Only the caller's own cancellation propagates as
+/// <see cref="OperationCanceledException"/>, and it proves nothing about what was written.
 /// </para>
 /// <para>
 /// Transport retries are the <see cref="BlobContainerClient"/>'s own retry policy (the SDK default, or one the caller
@@ -62,89 +69,115 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
     }
 
     /// <inheritdoc/>
-    public async Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default)
+    public Task<EvidenceReceipt> AppendAsync(EvidenceRecord record, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(record);
-        byte[] bytes = record.Encode();
-        EvidenceReceipt candidate = EvidenceReceipt.ForRecord(
-            record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, Hash(bytes));
-        byte[]? existing = await CreateAsync(candidate.BlobName, bytes, cancellationToken).ConfigureAwait(false);
-        if (existing is null)
-        {
-            return candidate;
-        }
+        return FailClosedAsync(
+            async () =>
+            {
+                byte[] bytes = record.Encode();
+                EvidenceReceipt candidate = EvidenceReceipt.ForRecord(
+                    record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, Hash(bytes));
+                byte[]? existing = await CreateAsync(candidate.BlobName, bytes, EvidenceRecord.MaxRecordBytes, cancellationToken).ConfigureAwait(false);
+                if (existing is null)
+                {
+                    return candidate;
+                }
 
-        // The stored bytes verify under the canonical name and their own hash, or they are not this path's record.
-        var stored = new EvidenceReceipt(candidate.BlobName, Hash(existing));
-        EvidenceRecord storedRecord = Decoded(() => EvidenceRecord.Decode(existing, stored));
-        return EvidenceRecord.CanAdopt(storedRecord, record) ? stored : throw new PlacementUnavailableException();
+                // The stored bytes verify under the canonical name and their own hash, or they are not this path's record.
+                var stored = new EvidenceReceipt(candidate.BlobName, Hash(existing));
+                EvidenceRecord storedRecord = Decoded(() => EvidenceRecord.Decode(existing, stored));
+                return EvidenceRecord.CanAdopt(storedRecord, record) ? stored : throw new PlacementUnavailableException();
+            },
+            cancellationToken);
     }
 
     /// <inheritdoc/>
-    public async Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
+    public Task<ManifestReceipt> AppendManifestAsync(EvidenceManifest manifest, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(manifest);
-        byte[] bytes = manifest.Encode();
-        var candidate = new ManifestReceipt(manifest.AttemptId, Hash(bytes));
-        byte[]? existing = await CreateAsync(candidate.BlobName, bytes, cancellationToken).ConfigureAwait(false);
-        return existing is null || existing.AsSpan().SequenceEqual(bytes) ? candidate : throw new PlacementUnavailableException();
+        return FailClosedAsync(
+            async () =>
+            {
+                byte[] bytes = manifest.Encode();
+                var candidate = new ManifestReceipt(manifest.AttemptId, Hash(bytes));
+                byte[]? existing = await CreateAsync(candidate.BlobName, bytes, EvidenceManifest.MaxManifestBytes, cancellationToken).ConfigureAwait(false);
+                return existing is null || existing.AsSpan().SequenceEqual(bytes) ? candidate : throw new PlacementUnavailableException();
+            },
+            cancellationToken);
     }
 
     /// <inheritdoc/>
-    public async Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default)
-    {
-        byte[]? bytes = await ReadAsync(ManifestName(attemptId), cancellationToken).ConfigureAwait(false);
-        if (bytes is null)
-        {
-            return null;
-        }
+    public Task<(EvidenceManifest Manifest, ManifestReceipt Receipt)?> GetManifestAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+        FailClosedAsync<(EvidenceManifest, ManifestReceipt)?>(
+            async () =>
+            {
+                byte[]? bytes = await ReadAsync(ManifestName(attemptId), EvidenceManifest.MaxManifestBytes, cancellationToken).ConfigureAwait(false);
+                if (bytes is null)
+                {
+                    return null;
+                }
 
-        var receipt = new ManifestReceipt(attemptId, Hash(bytes));
-        return (Decoded(() => EvidenceManifest.Decode(bytes, receipt)), receipt);
-    }
+                var receipt = new ManifestReceipt(attemptId, Hash(bytes));
+                return (Decoded(() => EvidenceManifest.Decode(bytes, receipt)), receipt);
+            },
+            cancellationToken);
 
     /// <inheritdoc/>
-    public async Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default)
+    public Task<EvidenceRecord> ReadRecordAsync(EvidenceReceipt receipt, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(receipt);
-        byte[] bytes = await ReadAsync(receipt.BlobName, cancellationToken).ConfigureAwait(false)
-            ?? throw new PlacementUnavailableException();
+        return FailClosedAsync(
+            async () =>
+            {
+                byte[] bytes = await ReadAsync(receipt.BlobName, EvidenceRecord.MaxRecordBytes, cancellationToken).ConfigureAwait(false)
+                    ?? throw new PlacementUnavailableException();
 
-        // The decoder checks the bytes against the receipt: their hash, and the attempt and position its name holds.
-        return Decoded(() => EvidenceRecord.Decode(bytes, receipt));
+                // The decoder checks the bytes against the receipt: their hash, and the attempt and position its name holds.
+                return Decoded(() => EvidenceRecord.Decode(bytes, receipt));
+            },
+            cancellationToken);
     }
 
     /// <inheritdoc/>
     /// <remarks>The caller has already read the seal's manifest back and verified it; this writer does not re-read it.</remarks>
-    public async Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default)
+    public Task<SealReceipt> AppendSealAsync(CommitSeal seal, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(seal);
-        byte[] bytes = seal.Encode();
-        var receipt = new SealReceipt(seal, Hash(bytes));
-        byte[]? existing = await CreateAsync(receipt.BlobName, bytes, cancellationToken).ConfigureAwait(false);
+        return FailClosedAsync(
+            async () =>
+            {
+                byte[] bytes = seal.Encode();
+                var receipt = new SealReceipt(seal, Hash(bytes));
+                byte[]? existing = await CreateAsync(receipt.BlobName, bytes, CommitSeal.MaxSealBytes, cancellationToken).ConfigureAwait(false);
 
-        // A seal holds no time: the same decision encodes to the same bytes, whose hash is the stored seal's.
-        return existing is null || existing.AsSpan().SequenceEqual(bytes) ? receipt : throw new PlacementUnavailableException();
+                // A seal holds no time: the same decision encodes to the same bytes, whose hash is the stored seal's.
+                return existing is null || existing.AsSpan().SequenceEqual(bytes) ? receipt : throw new PlacementUnavailableException();
+            },
+            cancellationToken);
     }
 
     /// <inheritdoc/>
-    public async Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default)
-    {
-        byte[]? sealBytes = await ReadAsync(SealName(attemptId), cancellationToken).ConfigureAwait(false);
-        if (sealBytes is null)
-        {
-            return null;
-        }
+    public Task<SealReceipt?> VerifySealAsync(Guid attemptId, CancellationToken cancellationToken = default) =>
+        FailClosedAsync<SealReceipt?>(
+            async () =>
+            {
+                byte[]? sealBytes = await ReadAsync(SealName(attemptId), CommitSeal.MaxSealBytes, cancellationToken).ConfigureAwait(false);
+                if (sealBytes is null)
+                {
+                    return null;
+                }
 
-        // A seal without its manifest is invalid evidence, never absence. The manifest verifies under the hash of its own
-        // stored bytes, and the seal decodes only when it is the one seal that manifest derives.
-        byte[] manifestBytes = await ReadAsync(ManifestName(attemptId), cancellationToken).ConfigureAwait(false)
-            ?? throw new PlacementUnavailableException();
-        var named = new ManifestReceipt(attemptId, Hash(manifestBytes));
-        EvidenceManifest manifest = Decoded(() => EvidenceManifest.Decode(manifestBytes, named));
-        CommitSeal seal = Decoded(() => CommitSeal.Decode(sealBytes, manifest, named));
-        return new SealReceipt(seal, Hash(sealBytes));
-    }
+                // A seal without its manifest is invalid evidence, never absence. The manifest verifies under the hash of
+                // its own stored bytes, and the seal decodes only when it is the one seal that manifest derives.
+                byte[] manifestBytes = await ReadAsync(ManifestName(attemptId), EvidenceManifest.MaxManifestBytes, cancellationToken).ConfigureAwait(false)
+                    ?? throw new PlacementUnavailableException();
+                var named = new ManifestReceipt(attemptId, Hash(manifestBytes));
+                EvidenceManifest manifest = Decoded(() => EvidenceManifest.Decode(manifestBytes, named));
+                CommitSeal seal = Decoded(() => CommitSeal.Decode(sealBytes, manifest, named));
+                return new SealReceipt(seal, Hash(sealBytes));
+            },
+            cancellationToken);
 
     // Core names manifests and seals only through receipts, which need a content hash; a read by attempt has none yet. The
     // contract suite's append-then-read tests pin these to ManifestReceipt.BlobName and SealReceipt.BlobName.
@@ -153,6 +186,28 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
     private static string SealName(Guid attemptId) => $"attempts/{attemptId:D}/seal.json";
 
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    // The writer boundary, as the IEvidenceWriter contract and its callers (which catch only the payload-free 503) require:
+    // the caller's own cancellation first, whatever failed; then an existing 503 passes through and anything else, the
+    // SDK's RequestFailedException (which carries the blob URI), its exhausted-retry AggregateException, its own timeout
+    // or cancellation, or a stream read failure, becomes one.
+    private static async Task<T> FailClosedAsync<T>(Func<Task<T>> call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await call().ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (failure is PlacementUnavailableException)
+            {
+                throw;
+            }
+
+            throw new PlacementUnavailableException();
+        }
+    }
 
     // Stored bytes that do not decode under their canonical name are invalid evidence, which fails closed, never as absence.
     private static T Decoded<T>(Func<T> decode)
@@ -178,8 +233,11 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
     /// Creates the blob with <paramref name="bytes"/> if nothing is at <paramref name="name"/>, in one conditional Put Blob.
     /// </summary>
     /// <returns><see langword="null"/> when this call created it, otherwise the bytes already stored there.</returns>
-    /// <exception cref="PlacementUnavailableException">The create conflicted, yet nothing could be read at the name.</exception>
-    private async Task<byte[]?> CreateAsync(string name, byte[] bytes, CancellationToken cancellationToken)
+    /// <exception cref="PlacementUnavailableException">
+    /// The create conflicted, yet nothing could be read at the name, or what is stored there is over
+    /// <paramref name="maxBytes"/>.
+    /// </exception>
+    private async Task<byte[]?> CreateAsync(string name, byte[] bytes, int maxBytes, CancellationToken cancellationToken)
     {
         BlockBlobClient blob = _container.GetBlockBlobClient(name);
         var options = new BlobUploadOptions { Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All } };
@@ -194,20 +252,41 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
             // Something holds the name: read it and let the caller adopt or refuse it. It is never overwritten.
         }
 
-        return await ReadAsync(name, cancellationToken).ConfigureAwait(false) ?? throw new PlacementUnavailableException();
+        return await ReadAsync(name, maxBytes, cancellationToken).ConfigureAwait(false) ?? throw new PlacementUnavailableException();
     }
 
     /// <summary>The bytes stored at <paramref name="name"/>, or <see langword="null"/> when the store definitively has no such blob.</summary>
-    private async Task<byte[]?> ReadAsync(string name, CancellationToken cancellationToken)
+    /// <param name="name">The blob name.</param>
+    /// <param name="maxBytes">The document's encoded-size cap, which its decoder enforces too.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <exception cref="PlacementUnavailableException">The stored blob is longer than <paramref name="maxBytes"/>.</exception>
+    /// <remarks>
+    /// A blob over the cap is refused from its stated length and its body abandoned unread, and a read never takes more than
+    /// the stated length, so a stored blob of any size costs at most <paramref name="maxBytes"/> bytes read and buffered.
+    /// </remarks>
+    private async Task<byte[]?> ReadAsync(string name, int maxBytes, CancellationToken cancellationToken)
     {
+        BlobDownloadStreamingResult download;
         try
         {
-            Response<BlobDownloadResult> download = await _container.GetBlobClient(name).DownloadContentAsync(cancellationToken).ConfigureAwait(false);
-            return download.Value.Content.ToArray();
+            download = (await _container.GetBlobClient(name).DownloadStreamingAsync(cancellationToken: cancellationToken).ConfigureAwait(false)).Value;
         }
         catch (RequestFailedException failure) when (IsBlobNotFound(failure))
         {
             return null;
+        }
+
+        using (download)
+        {
+            long length = download.Details.ContentLength;
+            if (length > maxBytes)
+            {
+                throw new PlacementUnavailableException();
+            }
+
+            byte[] bytes = new byte[length];
+            await download.Content.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+            return bytes;
         }
     }
 }

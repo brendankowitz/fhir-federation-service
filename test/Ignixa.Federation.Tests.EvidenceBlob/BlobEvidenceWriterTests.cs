@@ -12,7 +12,8 @@ namespace Ignixa.Federation.Tests.EvidenceBlob;
 
 /// <summary>
 /// What only real Blob storage can show beyond the writer contract: two writers racing on one name end with one blob, a
-/// refused append writes nothing (the blob's ETag is unchanged), and the writer never creates its container.
+/// refused append writes nothing (the blob's ETag is unchanged), an oversized blob is refused, and the writer never
+/// creates its container and lets no store error through except as <see cref="PlacementUnavailableException"/>.
 /// </summary>
 /// <remarks>
 /// Each race starts both appends before awaiting either, on two writers over two container clients, so both reach the
@@ -77,13 +78,14 @@ public sealed class BlobEvidenceWriterTests(AzuriteBlobStorage azurite) : IAsync
     public async Task TwoWritersRacingTheSameManifest_StoreOneBlob_AndBothGetItsReceipt()
     {
         EvidenceManifest manifest = await ManifestAsync(Writer(), Ct);
+        List<string> members = await RawBlobs.NamesAsync(Container);
 
         ManifestReceipt[] receipts = await Task.WhenAll(
             Writer().AppendManifestAsync(manifest, Ct), OtherWriter().AppendManifestAsync(manifest, Ct));
 
         receipts[1].ShouldBe(receipts[0]);
+        (await RawBlobs.NamesAsync(Container)).ShouldBe([.. members, receipts[0].BlobName], ignoreOrder: true);
         (await RawBlobs.ReadAsync(Container, receipts[0].BlobName)).ShouldBe(manifest.Encode());
-        (await RawBlobs.NamesAsync(Container)).Count(name => name == receipts[0].BlobName).ShouldBe(1);
     }
 
     [Fact]
@@ -157,8 +159,28 @@ public sealed class BlobEvidenceWriterTests(AzuriteBlobStorage azurite) : IAsync
         (await RawBlobs.ReadAsync(Container, blobName)).ShouldBe(corrupt);
     }
 
-    // The operator provisions the container; a writer over a missing one fails every append with the store's error and
-    // never creates it.
+    // Each document's decoder caps its size; the writer refuses a larger stored blob from its length, whether it meets it
+    // on a conflict or a read, and leaves it as stored. Through the interface the refusal looks like any undecodable
+    // blob; what the cap adds, that its content is never read, is not observable here.
+    [Fact]
+    public async Task AnOversizedBlobAtTheCanonicalName_IsRefused_AndLeftUnchanged()
+    {
+        EvidenceRecord record = Record(DateTimeOffset.UnixEpoch);
+        EvidenceReceipt receipt = ReceiptFor(record);
+        byte[] oversized = new byte[EvidenceRecord.MaxRecordBytes + 1];
+        oversized.AsSpan().Fill((byte)' ');
+        await Container.GetBlobClient(receipt.BlobName).UploadAsync(BinaryData.FromBytes(oversized), Ct);
+        ETag etag = await RawBlobs.ETagAsync(Container, receipt.BlobName);
+
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Writer().AppendAsync(record, Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => Writer().ReadRecordAsync(receipt, Ct));
+
+        (await RawBlobs.ETagAsync(Container, receipt.BlobName)).ShouldBe(etag);
+        (await RawBlobs.ReadAsync(Container, receipt.BlobName)).ShouldBe(oversized);
+    }
+
+    // The operator provisions the container; a writer over a missing one fails every append, as the payload-free 503 its
+    // callers catch rather than the SDK's error, and never creates it.
     [Fact]
     public async Task OverAMissingContainer_EveryAppendFails_AndTheContainerIsNeverCreated()
     {
@@ -175,7 +197,7 @@ public sealed class BlobEvidenceWriterTests(AzuriteBlobStorage azurite) : IAsync
         (await missing.ExistsAsync(Ct)).Value.ShouldBeFalse();
     }
 
-    // A missing container is the operator's fault, never absent evidence: no read returns null for it.
+    // A missing container is the operator's fault, never absent evidence: every read fails, and none returns null for it.
     [Fact]
     public async Task OverAMissingContainer_EveryReadFails_AndNeverReadsAsAbsent()
     {
@@ -189,11 +211,12 @@ public sealed class BlobEvidenceWriterTests(AzuriteBlobStorage azurite) : IAsync
         (await missing.ExistsAsync(Ct)).Value.ShouldBeFalse();
     }
 
+    // The writer translates the store's 404 ContainerNotFound to the payload-free 503: no inner exception, so neither the
+    // SDK's error nor the blob URI it carries reaches the caller.
     private static async Task ShouldFailForTheMissingContainerAsync(Func<Task> call)
     {
-        RequestFailedException failure = await Should.ThrowAsync<RequestFailedException>(call);
-        failure.Status.ShouldBe(404);
-        failure.ErrorCode.ShouldBe(BlobErrorCode.ContainerNotFound.ToString());
+        PlacementUnavailableException failure = await Should.ThrowAsync<PlacementUnavailableException>(call);
+        failure.InnerException.ShouldBeNull();
     }
 
     // Exactly one of two racing appends succeeds and the other is refused; returns the winner's receipt and document.
