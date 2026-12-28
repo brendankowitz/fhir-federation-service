@@ -8,7 +8,17 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// </summary>
 internal enum SqlUnitStage
 {
-    /// <summary>Freeze: a reserved create pair matched no create entry of the unit's winning claims (Addendum 9 R3).</summary>
+    /// <summary>
+    /// Freeze: a catalog row the unit wrote did not read back exactly as the catalog recorded it (a differing field, or a
+    /// missing, extra or duplicate row), a row was written twice in the unit, or the recorded writes are not exactly what
+    /// the unit's Placement-stream changes say it wrote (A3.3c-2b). Also a failure of the read itself.
+    /// </summary>
+    CatalogReadBack,
+
+    /// <summary>
+    /// Freeze: the newly reserved create pairs did not equal, as whole pairs, the pairs the unit's winning claims owe: a
+    /// reserved pair no claim names, or a create claim whose pair was not reserved (Addendum 9 R3).
+    /// </summary>
     PairMatch,
 
     /// <summary>Freeze: an effective change was registered with no evidence (the permanent freeze guard).</summary>
@@ -35,7 +45,9 @@ internal enum SqlUnitStage
     /// <summary>The receipts, chain heads, pending membership or the written-count check.</summary>
     Bookkeeping,
 
-    /// <summary>The catalog commit refusal (Addendum 9 R2), the last step before COMMIT.</summary>
+    /// <summary>
+    /// The catalog commit refusal (Addendum 9 R2), the last staging rule; only the commit preflight runs after it.
+    /// </summary>
     CatalogCommitRefusal,
 
     /// <summary>

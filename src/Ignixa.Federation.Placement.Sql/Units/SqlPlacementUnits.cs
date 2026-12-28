@@ -31,8 +31,10 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// <para>
 /// <b>Lock results.</b> Every <c>sp_getapplock</c> return value is read: <c>0</c> and <c>1</c> are acquired; <c>-1</c>
 /// (timeout) and every other negative value are <see cref="PlacementUnavailableException"/>; <c>-3</c> (deadlock
-/// victim), like SQL error 1205 at any point before COMMIT is sent, is <see cref="PlacementDeadlockVictimException"/>,
-/// which the runner restarts within its shared budget. A wait for F is bounded by the same lock timeout.
+/// victim), like SQL error 1205 before the unit's commit starts (<see cref="SqlPlacementUnitOfWork.CommitStarted"/>), is
+/// <see cref="PlacementDeadlockVictimException"/>, which the runner restarts within its shared budget. Once commit has
+/// started, a 1205 (in the freeze-time read-back, staging or the commit preflight) rolls the unit back as the payload-free
+/// <see cref="PlacementUnavailableException"/>, never a restart. A wait for F is bounded by the same lock timeout.
 /// </para>
 /// <para>
 /// Every failure is payload-free: SQL errors can quote key values. Cancellation surfaces as

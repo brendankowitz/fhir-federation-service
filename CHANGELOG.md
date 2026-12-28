@@ -9,24 +9,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
-- **Continuation key ring revocation record (#134).** `Federation:KeyRing:RevocationsPath` names a provisioned directory
-  (marker `ignixa-revocations.id`) outside the ring and its backups. Each ring check reads it first, refuses every key the
-  ring or the record revokes, records the ring's new revocations (one owner-only file per key, or per revoke-all), writes
-  back an entry that disappears, and revokes a recorded key on the share again, so restoring the ring from a backup taken
-  before a revocation no longer brings the key back. A replica is not ready until it has read the record since start;
-  later, an unreadable or hung record is Degraded (every record call is bounded) and a corrupt, misnamed or future-dated
-  entry is Unhealthy. The record's marker holds a random id: startup refuses a record whose marker is found in the ring,
-  and warns when it shares the ring's storage; a shared ring without one is Degraded with a startup warning. Recording
-  needs no ring lock; only re-revoking on the share does. While the ring has no usable key, searches and `next` GETs
-  answer 503 `transient` instead of 500 or 400, except a link under a revoked key (400). An entry is known by its name:
-  damaged content is honoured from the name (Degraded, naming the file, never repaired); only a `revoked-*` file whose
-  name can't be read closes the gate, until a clean read. Once a replica has seen a revocation, in the ring (including a
-  key revoked while its key file is absent, and a revoke-all covering no current key) or the record, no later read,
-  outage or restore makes the key acceptable there, and it is recorded for restarts. Record writes come after the ring's
-  own work under one per-check budget, entries are flushed to disk before their rename, and at most two record calls are
-  ever outstanding. One bad file never makes a replica forget a revocation: every record file is read, a name is judged
-  before its file is touched (a file that can't be inspected is honoured from its name), and a ring read that fails
-  still refuses and records every revocation it found.
+- **Placement.Sql: the activation gate's schema, closed on upgrade (vNext A3.4a-1).** `unit/0004_activation_gate` adds
+  the gate version, the global pins, the seal key floor, the active recovery and phase, the approval and the incarnation
+  to `[unit].[Activation]`, and creates the insert-only `[unit].[GateTransition]` history and an empty
+  `[unit].[Publication]`. It closes an `Open` activation (`GateVersion` + 1, one `MigrationClose` transition), leaves a
+  `Closed` one and an empty table unchanged, and adds `CK_Activation_Open`, which refuses `Open` without every pin, the
+  floor, the incarnation and a live approval, or with a recovery active; three more CHECKs keep the recovery and its
+  phase, the approval's id and digest, and the incarnation's two columns present or absent together. **A migrated database stays `Closed` until
+  A3.4c**; upgrade offline, with writers drained (see placement-sql.md, "Upgrading to the activation gate"). No runtime
+  grant changes. A new build gate refuses any migration script, procedure bodies included, that writes `GateState`
+  anything but the literal `'Closed'`.
+
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
@@ -61,6 +54,25 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   A new `continuation-keys` readiness check is Degraded, with a startup warning, when no ring is configured, and
   Unhealthy while a shared ring has no usable key. A link under a key revoked on the share is refused within one check
   on every replica, from the key id in the link, whatever ring Data Protection still has cached.
+- **Continuation key ring revocation record (#134).** `Federation:KeyRing:RevocationsPath` names a provisioned directory
+  (marker `ignixa-revocations.id`) outside the ring and its backups. Each ring check reads it first, refuses every key the
+  ring or the record revokes, records the ring's new revocations (one owner-only file per key, or per revoke-all), writes
+  back an entry that disappears, and revokes a recorded key on the share again, so restoring the ring from a backup taken
+  before a revocation no longer brings the key back. A replica is not ready until it has read the record since start;
+  later, an unreadable or hung record is Degraded (every record call is bounded) and a corrupt, misnamed or future-dated
+  entry is Unhealthy. The record's marker holds a random id: startup refuses a record whose marker is found in the ring,
+  and warns when it shares the ring's storage; a shared ring without one is Degraded with a startup warning. Recording
+  needs no ring lock; only re-revoking on the share does. While the ring has no usable key, searches and `next` GETs
+  answer 503 `transient` instead of 500 or 400, except a link under a revoked key (400). An entry is known by its name:
+  damaged content is honoured from the name (Degraded, naming the file, never repaired); only a `revoked-*` file whose
+  name can't be read closes the gate, until a clean read. Once a replica has seen a revocation, in the ring (including a
+  key revoked while its key file is absent, and a revoke-all covering no current key) or the record, no later read,
+  outage or restore makes the key acceptable there, and it is recorded for restarts. Record writes come after the ring's
+  own work under one per-check budget, entries are flushed to disk before their rename, and at most two record calls are
+  ever outstanding. One bad file never makes a replica forget a revocation: every record file is read, a name is judged
+  before its file is touched (a file that can't be inspected is honoured from its name), and a ring read that fails
+  still refuses and records every revocation it found. A directory, or a link of any kind, with an entry's name is
+  honoured from its name and never followed (the record is unavailable, naming it).
 - **vNext write admission ([V1](docs/vnext/decisions.md#v1), A1), off by default.** `Federation:Writes:Enabled`,
   independent `Federation:Host:WriteRoles` grants and a per-shard `WriteAuth` that must name a different principal from
   `Auth`; while writes are disabled both are ignored, so stale write settings cannot affect a read-only host. Enabled,
@@ -283,6 +295,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   so any other range leaves the attempt pending. `ReservationOwners.OfLedgerEntry` derives a ledger entry's reservation
   owner, and `CreatePairs.MatchAtFreeze` matches a unit's reserved create pairs to its winning claims at freeze (Addendum 9
   R3); a SQL unit aborts with 503 on a mismatch.
+- **Placement SQL: the freeze-time catalog read-back (vNext A3.3c-2b; catalog commits still refused).** At freeze,
+  before the create pair match and before any evidence append, a unit reads back every catalog row it wrote. That covers
+  assignment inserts, identity rows from reservations and transitions, and create pair rows. It reads on its own
+  transaction under F and K, seeking each row by primary key (`READCOMMITTEDLOCK, FORCESEEK`), in batches of at most
+  2,000 keys. The seek avoids scanning unrelated rows; SQL Server chooses the lock granularity, so page or table locks,
+  or lock escalation, can still make it wait, up to the command timeout, which is then a 503. Each row must be exactly what
+  the catalog recorded when it wrote, under the keyed ids it already held, so no protector call is added. The recorded
+  writes must also be exactly the unit's Placement-stream changes. A trigger that alters a stored row while `OUTPUT`
+  still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition
+  is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
+  no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
   row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
@@ -317,7 +340,8 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   The embedded schema manifest is regenerated for it. A unit's evidence call abandoned at its bound is now observed, so
   a late fault never surfaces as an unobserved task exception; the unit and the ledger's evidence reads share one
   bounded evidence-call helper. The catalog now records each create pair it reserves, so the unit's freeze-time match sees
-  it; no create claim can be won yet, so a unit with a reservation is refused at that match. A ledger claim in a unit of another key lineage is documented as what it is since #154,
+  it; no create claim could be won then, so a unit with a reservation was refused at that match (since #164 a single
+  standalone create can be claimed, and its own pair passes the match). A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
@@ -488,6 +512,48 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Changed
 
+- **Core ledger: claim facts gain a `placements` list, in place in format v1 (#164).** `ClaimFacts` now holds, after the
+  expectations and before the replay-fact image, a counted list of placement facts. Each fact starts with a one-byte
+  tag. The only tag defined is `CreatePair` (1): the entry (u32, big-endian), the reservation sentinel (canonical ASCII)
+  and the placement key (its canonical bytes), each one framed field. A create claims exactly one `CreatePair`, for an
+  entry whose expectation is absent and whose identity the key names. A create names exactly one entry; references are
+  later positions of that entry. An update or delete claims none. The decoder
+  refuses any other tag, count or entry as malformed. Tag 2 is reserved for `Register` (an identity already on the
+  shard, census) and tag 3 for `ReserveExplicit` (an import chunk's explicit id); both are refused until their codecs
+  exist (#169).
+  `ClaimFacts.FormatVersion` stays 1 and the associated-data label `Ignixa.Federation/claimFacts/v1` is unchanged: the
+  layout changed in place because evidence format v1 is not frozen: no create claim was ever sealed (the ledger
+  refused creates), but an update or delete claim's payload sealed before this change no longer decodes, so reading or
+  rebuilding that claim is `503`. Discard pre-release ledger evidence and SQL rather than carry it across. The
+  constructor takes the list as a new last parameter (breaking; only tests call it). The placement key can name a
+  resource such as a patient (`Patient/123`). It is held only inside the sealed, encrypted claim facts payload, which
+  links that patient to the created resource in evidence we keep, so the erasure profile covers it (#157).
+  `LedgerIntent.Create` now admits the interaction kind `create` and requires the binding's sentinel to be the
+  placement's, and `ClaimEvidence.Rebuild` refuses a claim with placements (`503`): rebuilding a create from evidence
+  alone is #164's next part. See [Claim facts](docs/vnext/write-placement.md#claim-facts).
+- **Placement: the freeze-time create match compares the whole pair (#164).** `CreatePairs.MatchAtFreeze` takes the
+  unit's winning `LedgerIntent`s instead of their admission bindings, and each reserved pair must equal, in target,
+  shard alias, sentinel, placement key, placement epoch and owner, the pair its claim facts' `CreatePair` names
+  (`CreateEvidence.PairsOf`). It matched sentinel and owner only before. A reservation under another epoch, or for
+  another key, is now refused at freeze (`503`). `SqlPlacementCatalog` derives a create's lock keys, keyed ids and
+  genesis records through Core's `CreateEvidence` instead of inline copies; the rows and records it writes are
+  unchanged.
+- **Placement ledger: a single standalone create can be claimed (#164).** `SqlMutationLedger` now admits a claim whose
+  binding's frozen interaction is create, as well as update and delete. The create's claim facts carry its one
+  `CreatePair` in the `placements` list added in place to claim facts format v1 (above), so evidence sealed before
+  that change does not decode. A transaction, which may create more than one resource, is still refused before any SQL
+  (#170). Nothing with a create commits yet. A unit that does not reserve exactly the pair its claim names is refused
+  at the freeze-time match, before anything is appended. One that does has a catalog change: it appends its evidence
+  and inserts its attempt, allocating its catalog range, and the catalog commit refusal then refuses it just before
+  COMMIT, leaving its appended records and manifest as noncanonical orphans. Both roll back with `503`, leave no SQL row
+  and consume no catalog version.
+- **Placement: the facts of transitions after genesis are pinned, contract only (#168).**
+  [Write placement](docs/vnext/write-placement.md#replay-facts) pins, as a contract only (not implemented), the
+  plaintext facts each placement transition after genesis must carry: `Committed` names its create proof's ledger
+  receipt and origin activation, `Retired` its delete proof, `Quarantined` its census evidence, and
+  `QuarantineCleared` its operator, attestation and a required `resultingState`. Identity, key, epoch and owner are
+  bound through the chain back to the genesis rather than sealed again. Today every such transition still seals no
+  facts, and the catalog commit refusal refuses any unit that makes one.
 - **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
   caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
   own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it
