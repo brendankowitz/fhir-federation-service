@@ -26,7 +26,9 @@ namespace Ignixa.Federation.Tests.PlacementSql;
 /// timeout is <see cref="ShortLockWait"/>: a scan asks for a shared lock on the other transaction's row and waits, and
 /// the wait ends as the payload-free 503 once the lock timeout expires. A seek touches only the keys it asks for and
 /// finishes at once. The other transaction starts after the unit opens, except where opening the unit is the read under
-/// test, so a wait is attributed to the statement under test.
+/// test, so a wait is attributed to the statement under test. Each hinted read's empty or no-match case also runs with
+/// its hint: a FORCESEEK the optimizer cannot satisfy fails to plan (error 8622). The unhinted results are from CI run
+/// 52293629350 on 28d1ffc5, the experiment before any hint.
 /// </remarks>
 public sealed partial class CommitSequenceTests
 {
@@ -37,7 +39,8 @@ public sealed partial class CommitSequenceTests
     // and Seal through NOT EXISTS, for every key a catalog read decided on. A create read with a requested shard decides on
     // the most keys a catalog read can (the key, its assignment and the destination identity). Each key has a committed,
     // sealed member, so the barrier probes the seal; the other transaction holds an unrelated membership row in every key
-    // class and an unrelated seal.
+    // class and an unrelated seal. Observed red in CI without FORCESEEK (run 52293629350: the read failed after about 7 s,
+    // waiting on the other transaction's rows): the unhinted barrier scans.
     [Fact]
     public async Task TheSettlementBarrier_SeeksPastAnotherTransactionsUncommittedMembershipAndSeals()
     {
@@ -68,7 +71,9 @@ public sealed partial class CommitSequenceTests
     // #178, item 2: the owner probe (SqlPlacementCatalog.OwnerProbeBranch) joins a VALUES list of one (alias, keyed id) per
     // registered shard, 64 here, to Identity, and each identity to its key's Assignment (ia) and the CreatePair it is the
     // target of (p). The key's owner is the last shard registered, and the destination identity is there, so every join
-    // runs; the other transaction holds an unrelated assignment, two identities and their pair.
+    // runs; the other transaction holds an unrelated assignment, two identities and their pair. Passed in CI without a hint
+    // (run 52293629350), but the public paths bind only one key and one owner row past the VALUES list, so that is weak
+    // evidence; FORCESEEK is there because #178 requires it.
     [Fact]
     public async Task TheOwnerProbe_OfManyShards_SeeksPastAnotherTransactionsUncommittedCatalogRows()
     {
@@ -96,6 +101,8 @@ public sealed partial class CommitSequenceTests
     // the same ia and p joins. A lookup reads one name; a reservation reads two (the target and its sentinel), the most any
     // read binds, beside the key's assignment. The other transaction holds an unrelated assignment, two identities and
     // their pair. A reservation then inserts its two identities and their pair, which take only their own new keys.
+    // Passed in CI without a hint (run 52293629350), but the public paths bind at most two names, so that is weak evidence;
+    // FORCESEEK is there because #178 requires it.
     [Theory]
     [MemberData(nameof(IdentityReads))]
     public async Task TheIdentityRead_SeeksPastAnotherTransactionsUncommittedCatalogRows(string read)
@@ -132,6 +139,7 @@ public sealed partial class CommitSequenceTests
     // #178, to check: opening a unit reads the latest attempt on every locked key (SqlPlacementUnits.LatestAttempt), one
     // key per statement, its seal through EXISTS. Sixty-four keys, each with a committed, sealed member; the other
     // transaction, started before the unit opens, holds an unrelated membership row in every key class and an unrelated seal.
+    // Passed in CI without a hint (run 52293629350): it seeks, and stays unhinted.
     [Fact]
     public async Task OpeningAUnit_OfManyKeys_SeeksPastAnotherTransactionsUncommittedMembershipAndSeals()
     {
@@ -161,7 +169,9 @@ public sealed partial class CommitSequenceTests
     // #178, to check: a ledger read reads the latest attempt on its ledger key (SqlMutationLedger.LatestLedgerAttempt:
     // PendingMembership, and Seal through EXISTS), then its claim's two receipts by position
     // (SqlMutationLedger.ReadClaimReceipts: Receipt, IN two record keys, through UQ_Receipt_Position). One case per
-    // statement: the other transaction holds unrelated rows only in the tables that statement reads.
+    // statement: the other transaction holds unrelated rows only in the tables that statement reads. In CI without a hint
+    // (run 52293629350) the latest-attempt case passed (it seeks, and stays unhinted) and the receipts case failed after
+    // about 7 s, waiting on the other transaction's receipt: the unhinted claim-receipt read scans.
     [Theory]
     [MemberData(nameof(LedgerReadNeighbours))]
     public async Task ALedgerRead_SeeksPastAnotherTransactionsUncommittedRows(string neighbours)
@@ -190,7 +200,8 @@ public sealed partial class CommitSequenceTests
     // sequence 2 on a chain whose head is there, so both joins run. The transition's own reads run before the other
     // transaction starts; it then holds an unrelated attempt, receipt and head while the unit commits. R2 refuses the
     // commit after every staging statement, so a refusal at R2 is the expected outcome, and any earlier stage names the
-    // statement that waited.
+    // statement that waited. Observed red in CI without FORCESEEK (run 52293629350: refused at the chain head read after
+    // about 7 s): the unhinted Receipt join scans.
     [Fact]
     public async Task TheChainHeadRead_SeeksPastAnotherTransactionsUncommittedRows()
     {
@@ -220,7 +231,8 @@ public sealed partial class CommitSequenceTests
 
     // #178, to check: settlement (SqlAttemptSettler) reads the attempt row, its membership (IX_PendingMembership_AttemptId),
     // its receipts and its seal by attempt id, then each member's receipt by position and the manifest hash. The other
-    // transaction holds an unrelated attempt, membership in every key class, receipt and seal.
+    // transaction holds an unrelated attempt, membership in every key class, receipt and seal. Passed in CI without a hint
+    // (run 52293629350): settlement's reads seek, and stay unhinted.
     [Fact]
     public async Task Settlement_SeeksPastAnotherTransactionsUncommittedRows()
     {
@@ -236,6 +248,106 @@ public sealed partial class CommitSequenceTests
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"settlement failed after {elapsed}: it waited on the other transaction's rows"));
         elapsed.ShouldBeLessThan(ShortLockWait);
         outcome.ShouldBe(AttemptOutcome.CommittedSealed);
+    }
+
+    public static TheoryData<string> EmptyOrHeld => ["empty tables", "another transaction's uncommitted rows"];
+
+    // #178, parent: every unit reads each chain's head, and a claim's two chains have none yet. The hinted Receipt join
+    // must still plan (no 8622) and the read must find no head, or the claim's genesis records could not commit. Run on
+    // empty tables, and with another transaction holding an unrelated head and receipt. A wait or a plan failure is a 503.
+    [Theory]
+    [MemberData(nameof(EmptyOrHeld))]
+    public async Task TheChainHeadRead_OfAChainWithNoHeadYet_PlansAndFindsNone(string tables)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        SqlMutationLedger ledger = Ledger(db, store, units: units);
+        ClaimRun run;
+        await using (UncommittedNeighbours? held = tables == "empty tables" ? null : await UncommittedNeighbours.HoldAsync(db, Neighbours.ChainHeads | Neighbours.Receipts))
+        {
+            run = await ClaimAsync(units, ledger, new LedgerFixture().Intent());
+        }
+
+        run.Failure.ShouldBeNull();
+        run.Won.ShouldBe(true);
+        run.Commit.ShouldBe(SqlUnitCommit.Committed, "both chains had no head, so their genesis records committed");
+        (await RowsAsync(db)).ShouldBe(SealedClaim);
+    }
+
+    // #178, parent: the hinted catalog statements on keys with nothing stored. A create read with a requested shard runs
+    // the owner probe over 64 owners (no assignment at the key), the identity read (no row) and the barrier (no
+    // membership); a lookup runs the identity read alone. Each must plan and find nothing. Run on empty tables, and with
+    // another transaction holding unrelated catalog rows, memberships and a seal.
+    [Theory]
+    [MemberData(nameof(EmptyOrHeld))]
+    public async Task ACatalogReadOfKeysWithNothingStored_PlansAndFindsNothing(string tables)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        var catalog = new SqlPlacementCatalog(units, LedgerFixture.Keys, ManyShards(63), 1);
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct);
+        await using UncommittedNeighbours? held = tables == "empty tables"
+            ? null
+            : await UncommittedNeighbours.HoldAsync(db, Neighbours.Catalog | Neighbours.Memberships | Neighbours.Seals);
+
+        RoutingSnapshot snapshot = await catalog.ReadAsync(new CreatePlacement(CatalogTarget.Type, CatalogTarget.Id, CatalogKey, CatalogShard), unit, Ct);
+        IdentityRecord? found = await catalog.FindIdentityAsync(CatalogTarget, unit, Ct);
+
+        snapshot.Assignments.ShouldBeEmpty();
+        snapshot.Identities.ShouldBeEmpty();
+        found.ShouldBeNull();
+    }
+
+    // #178, parent: the barrier's Seal probe with no match. The key's latest attempt has no seal, so the hinted NOT EXISTS
+    // finds none and the barrier asks for that attempt's settlement, which a plan failure or a wait (both 503) cannot
+    // pass for. The unit locks other keys, so it opens without the signal; the other transaction holds an unrelated
+    // membership in every key class and an unrelated seal.
+    [Fact]
+    public async Task TheBarrier_OnAMemberWithNoSeal_PlansAndAsksForItsSettlement()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = SeekUnits(db, store);
+        SqlPlacementCatalog catalog = Catalog(units);
+        Guid unsealed = await SeedMembershipAsync(
+            db, [LedgerFixture.Keys.ProtectLock(PlacementLockClass.Placement, PlacementFrame.Placement(CatalogKey))], withSeal: false);
+
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(SyntheticChain().Locks, Ct);
+        await using UncommittedNeighbours neighbours = await UncommittedNeighbours.HoldAsync(db, Neighbours.Memberships | Neighbours.Seals);
+
+        PlacementSettlementRequiredException settle = await Should.ThrowAsync<PlacementSettlementRequiredException>(
+            () => catalog.ReadAsync(new ReplacePlacement(CatalogTarget, CatalogKey), unit, Ct));
+        settle.PredecessorAttemptId.ShouldBe(unsealed);
+    }
+
+    // #178, parent: the claim-receipt read when no receipt is there. Through the ledger a read that finds no receipt is a
+    // 503 by design, which a plan failure would also be, so the statement runs here as the ledger runs it, on a
+    // read-committed transaction with a 3-second lock timeout: it must plan and return no row. Run on empty tables, and
+    // with another transaction holding an unrelated receipt.
+    [Theory]
+    [MemberData(nameof(EmptyOrHeld))]
+    public async Task TheClaimReceiptRead_OfNoReceipts_PlansAndFindsNone(string tables)
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        await using UncommittedNeighbours? held = tables == "empty tables" ? null : await UncommittedNeighbours.HoldAsync(db, Neighbours.Receipts);
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+        await using (var wait = new SqlCommand("SET LOCK_TIMEOUT 3000;", connection))
+        {
+            await wait.ExecuteNonQueryAsync(Ct);
+        }
+
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, Ct);
+        await using var read = new SqlCommand(SqlMutationLedger.ReadClaimReceipts, connection, transaction);
+        read.Parameters.Add(new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)1 });
+        read.Parameters.Add(Binary("@claimed", 0x21));
+        read.Parameters.Add(Binary("@claimFacts", 0x22));
+
+        await using SqlDataReader rows = await read.ExecuteReaderAsync(Ct);
+        (await rows.ReadAsync(Ct)).ShouldBeFalse();
     }
 
     // Units whose lock waits end after ShortLockWait. Not the shared opener: its waits are long.
@@ -277,7 +389,10 @@ public sealed partial class CommitSequenceTests
 
     // One committed, sealed attempt that is a member on every given key, so a read of the latest attempt on any of them
     // finds a settled one and probes its seal.
-    private static async Task SeedSealedMembershipAsync(TestDatabase db, IEnumerable<PlacementLockKey> keys)
+    private static Task<Guid> SeedSealedMembershipAsync(TestDatabase db, IEnumerable<PlacementLockKey> keys) => SeedMembershipAsync(db, keys, withSeal: true);
+
+    // One committed attempt that is a member on every given key, sealed or not.
+    private static async Task<Guid> SeedMembershipAsync(TestDatabase db, IEnumerable<PlacementLockKey> keys, bool withSeal)
     {
         Guid attempt = Guid.NewGuid();
         long sequence = await db.ScalarAsync<long>(
@@ -295,10 +410,15 @@ public sealed partial class CommitSequenceTests
                 new SqlParameter("@a", attempt));
         }
 
-        await db.ExecuteAsync(
-            "INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) VALUES (@a, @hash, @hash);",
-            new SqlParameter("@a", attempt),
-            Binary("@hash", 0x5c));
+        if (withSeal)
+        {
+            await db.ExecuteAsync(
+                "INSERT INTO [unit].[Seal] ([AttemptId], [ManifestContentHash], [ContentHash]) VALUES (@a, @hash, @hash);",
+                new SqlParameter("@a", attempt),
+                Binary("@hash", 0x5c));
+        }
+
+        return attempt;
     }
 
     /// <summary>The tables in which <see cref="UncommittedNeighbours"/> holds an unrelated row.</summary>
