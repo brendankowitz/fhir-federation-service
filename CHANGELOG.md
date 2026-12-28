@@ -474,6 +474,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   another key, is now refused at freeze (`503`). `SqlPlacementCatalog` derives a create's lock keys, keyed ids and
   genesis records through Core's `CreateEvidence` instead of inline copies; the rows and records it writes are
   unchanged.
+- **Placement: the facts of transitions after genesis are pinned, contract only (#168).**
+  [Write placement](docs/vnext/write-placement.md#replay-facts) pins, as a contract only (not implemented), the
+  plaintext facts each placement transition after genesis must carry: `Committed` names its create proof's ledger
+  receipt and origin activation, `Retired` its delete proof, `Quarantined` its census evidence, and
+  `QuarantineCleared` its operator, attestation and a required `resultingState`. Identity, key, epoch and owner are
+  bound through the chain back to the genesis rather than sealed again. Today every such transition still seals no
+  facts, and the catalog commit refusal refuses any unit that makes one.
 - **Core ledger: `IMutationLedger.ReadAsync` reads by frame (breaking; only tests call it).** It takes the stable
   caller, interaction kind and idempotency token instead of L; the store derives L and the frame's ledger lock with its
   own configured federation and key protector, as a claim does. `SqlMutationLedger` now takes the `SqlPlacementUnits` it
