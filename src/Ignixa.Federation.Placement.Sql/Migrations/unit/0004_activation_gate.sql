@@ -28,6 +28,9 @@
 -- transitions only; A3.4c widens it in its own script. RecoveryId is NULL exactly for MigrationClose and Bootstrap,
 -- which no recovery performs; every other kind is a recovery act and carries its RecoveryId (CK_GateTransition_Recovery,
 -- written over those two kinds only, so widening Kind leaves it unchanged; Kind is NOT NULL, so NOT IN is never UNKNOWN).
+-- SQL Server pads varchar operands for IN and =, even under a BIN2 collation, so 'Close ' passes both CHECKs above.
+-- CK_GateTransition_KindCanonical refuses trailing spaces: LEN ignores them and DATALENGTH counts them, and every kind
+-- is single-byte. It names no kind, so A3.4c widens Kind without touching it.
 -- EvidenceDigest is the digest of evidence the transition commits with, so it is NULL wherever the evidence is written
 -- after COMMIT or not at all. In A3.4a every kind may be NULL, so no CHECK constrains it: MigrationClose and Bootstrap
 -- have no evidence; Close's closure record is written after its COMMIT; RaiseSealKeyFloor's and RaiseCatalogCounter's
@@ -69,6 +72,7 @@ CREATE TABLE [unit].[GateTransition]
     CONSTRAINT [UQ_GateTransition_GateVersion] UNIQUE ([GateVersion]),
     CONSTRAINT [CK_GateTransition_GateVersion] CHECK ([GateVersion] >= 1),
     CONSTRAINT [CK_GateTransition_Kind] CHECK ([Kind] IN ('MigrationClose', 'Bootstrap', 'Close', 'Rekey', 'Repin', 'RaiseSealKeyFloor', 'RaiseCatalogCounter')),
+    CONSTRAINT [CK_GateTransition_KindCanonical] CHECK (DATALENGTH([Kind]) = LEN([Kind])),
     CONSTRAINT [CK_GateTransition_Recovery] CHECK (([Kind] IN ('MigrationClose', 'Bootstrap') AND [RecoveryId] IS NULL) OR ([Kind] NOT IN ('MigrationClose', 'Bootstrap') AND [RecoveryId] IS NOT NULL))
 );
 
