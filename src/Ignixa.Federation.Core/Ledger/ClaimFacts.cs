@@ -120,8 +120,9 @@ public sealed partial record ClaimExpectation
 /// <c>CreatePair</c> (<see cref="CreateFact"/>), and every other kind none: the count is a rule of the interaction kind,
 /// not of the list, so a bundle that may create (#170) needs no layout change. A <c>CreatePair</c>'s entry expects
 /// <see cref="ClaimExpectationKind.Absent"/>, and its placement key places the entry's own identity. Each placement
-/// leads with a one-byte tag: <c>CreatePair</c> is 1; the tags of a standalone assignment and registration are reserved
-/// for #169, and the decoder refuses every tag but 1.
+/// leads with a one-byte tag: <c>CreatePair</c> is 1. Tag 2 is reserved for <c>Register</c> (an identity already on the
+/// shard, census) and tag 3 for <c>ReserveExplicit</c> (an import chunk's explicit id); both are refused until their
+/// codecs exist (#169), so the decoder refuses every tag but 1.
 /// </para>
 /// <para>
 /// The encoding is the placement framing: the magic <c>ICFP</c>, the format version byte, the admission ID (16 bytes,
@@ -156,7 +157,8 @@ public sealed class ClaimFacts
     private static readonly byte[] Magic = "ICFP"u8.ToArray();
     private static readonly byte[] Label = "Ignixa.Federation/claimFacts/v1"u8.ToArray();
 
-    // The placement tag of a CreatePair; 2 and 3 are reserved for #169's standalone assignment and registration.
+    // The placement tag of a CreatePair. 2 is reserved for Register (an identity already on the shard, census) and 3 for
+    // ReserveExplicit (an import chunk's explicit id); both are refused until their codecs exist (#169).
     private const byte CreatePairTag = 1;
 
     /// <param name="admissionId">The admission the facts belong to.</param>

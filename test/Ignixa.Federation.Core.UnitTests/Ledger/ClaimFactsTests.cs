@@ -337,8 +337,8 @@ public sealed class ClaimFactsTests
         decoded.Expectations.ShouldBe([ClaimExpectation.Absent(0)]);
     }
 
-    // Only CreatePair (1) is a placement tag today; the tags reserved for #169's assignment and registration, and every
-    // other, are malformed like any other damaged field.
+    // Only CreatePair (1) is a placement tag today. 2 (Register) and 3 (ReserveExplicit) are reserved for #169 and refused
+    // until their codecs exist; they, and every other tag, are malformed like any other damaged field.
     [Theory]
     [InlineData((byte)0)]
     [InlineData((byte)2)]

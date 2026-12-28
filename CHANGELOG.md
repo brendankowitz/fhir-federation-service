@@ -458,7 +458,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   tag. The only tag defined is `CreatePair` (1): the entry (u32, big-endian), the reservation sentinel (canonical ASCII)
   and the placement key (its canonical bytes), each one framed field. A create claims exactly one `CreatePair`, for an
   entry whose expectation is absent and whose identity the key names. An update or delete claims none. The decoder
-  refuses any other tag, count or entry as malformed. Tags 2 and 3 are reserved for #169 and are not decoded.
+  refuses any other tag, count or entry as malformed. Tag 2 is reserved for `Register` (an identity already on the
+  shard, census) and tag 3 for `ReserveExplicit` (an import chunk's explicit id); both are refused until their codecs
+  exist (#169).
   `ClaimFacts.FormatVersion` stays 1 and the associated-data label `Ignixa.Federation/claimFacts/v1` is unchanged: the
   layout changed in place because evidence format v1 is not frozen: no create claim was ever sealed (the ledger
   refused creates), but an update or delete claim's payload sealed before this change no longer decodes, so reading or
