@@ -217,6 +217,7 @@ public sealed class ReplayFactSealing
         try
         {
             EncryptionReservation reservation;
+            bool late;
             Task<EncryptionReservation>? reserve = null;
 
             // Not a taker's token: one taker's cancellation must not fail the refill the others wait on. The refill has its
@@ -226,8 +227,11 @@ public sealed class ReplayFactSealing
 #pragma warning restore CA2000
             try
             {
+                // The deadline runs from before the call, so a counter that blocks before returning its task (breaking
+                // IEncryptionCounter's contract) spends the deadline rather than restarting it.
                 reserve = _counter.ReserveAsync(keyVersion, _blockSize, deadline.Token);
-                reservation = await reserve.WaitAsync(_refillTimeout).ConfigureAwait(false);
+                reservation = await reserve.WaitAsync(deadline.Token).ConfigureAwait(false);
+                late = deadline.IsCancellationRequested;
             }
             catch (Exception failure) when (failure is not OutOfMemoryException)
             {
@@ -244,6 +248,17 @@ public sealed class ReplayFactSealing
 
             switch (reservation.Status)
             {
+                case EncryptionReservationStatus.Granted when late:
+                    // A grant completed after the deadline (from a counter that blocked before returning its task): the
+                    // block stays counted, as every grant is, and nothing is credited. Crediting it would be safe, since it
+                    // is durably counted; refusing it bounds how long one refill can affect its takers to the deadline.
+                    lock (pool)
+                    {
+                        Observe(keyVersion, reservation.Count);
+                    }
+
+                    Refuse(keyVersion, "unavailable");
+                    throw new PlacementUnavailableException();
                 case EncryptionReservationStatus.Granted:
                     // The count seen and the pool move together, so no taker sees the new count without its block.
                     lock (pool)
