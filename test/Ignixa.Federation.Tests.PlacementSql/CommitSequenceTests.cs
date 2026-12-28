@@ -574,6 +574,68 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         (await CatalogRowsAsync(db)).ShouldBe(before, "the doomed unit rolled back");
     }
 
+    // A3.3c-2b: the read-back must seek each key, never scan. A second connection holds an uncommitted, unrelated row in
+    // each catalog table. A unit reading back a few hundred keys against those nearly empty tables (where an unhinted plan
+    // favours a scan) must finish within a short command timeout: a scan would ask for a shared lock on the other
+    // transaction's row and wait, which shows up as a timeout. Nothing is stored under the keys, so the comparison is
+    // false; this test measures the read's access path, not the comparison.
+    [Fact]
+    public async Task TheReadBack_OfManyKeys_SeeksPastAnotherTransactionsUncommittedRows()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        ReservationOwner owner = ReservationOwner.Parse(new string('a', 64));
+        static string Id(int n) => n.ToString("x64", System.Globalization.CultureInfo.InvariantCulture);
+        CatalogWrite[] writes =
+        [
+            .. Enumerable.Range(1, 100).Select(i => CatalogWrite.Claim(
+                new Assignment(PlacementKey.CreatePartition(PlacementScope.Parse("seek" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))), CatalogShard, 1, 1),
+                Id(i))),
+            .. Enumerable.Range(1, 100).Select(i => CatalogWrite.Reserve(
+                CreateEvidence.Pair(
+                    new QualifiedIdentity(CatalogShard, ResourceType.Parse("Patient"), ResourceId.Parse("seek-" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                    SentinelId.New(),
+                    CatalogKey,
+                    1,
+                    owner),
+                new CreateKeyIds(Id(1000 + i), Id(2000 + i), Id(3000 + i)))),
+        ];
+
+        await using var blocker = new SqlConnection(db.ConnectionString);
+        await blocker.OpenAsync(Ct);
+        await using SqlTransaction holding = (SqlTransaction)await blocker.BeginTransactionAsync(Ct);
+        await using (var hold = new SqlCommand(
+            """
+            INSERT INTO [placement].[Assignment] ([PlacementKeyId], [PlacementKey], [ShardAlias], [PlacementEpoch], [Version]) VALUES (@a, 0x01, 'k7q2', 1, 1);
+            INSERT INTO [placement].[Identity] ([IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner])
+            VALUES (@t, 'k7q2', 'Patient', 'blocker-target', @a, 1, 1, @o), (@s, 'k7q2', 'Patient', 'blocker-other', @a, 1, 1, @o);
+            INSERT INTO [placement].[CreatePair] ([TargetKeyId], [SentinelKeyId], [ExpectedOwner]) VALUES (@t, @s, @o);
+            """,
+            blocker,
+            holding))
+        {
+            hold.Parameters.Add(new SqlParameter("@a", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xf1, 32).ToArray() });
+            hold.Parameters.Add(new SqlParameter("@t", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xf2, 32).ToArray() });
+            hold.Parameters.Add(new SqlParameter("@s", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xf3, 32).ToArray() });
+            hold.Parameters.Add(new SqlParameter("@o", SqlDbType.Binary, 32) { Value = Enumerable.Repeat((byte)0xbb, 32).ToArray() });
+            await hold.ExecuteNonQueryAsync(Ct);
+        }
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(CatalogLocks(), Ct))
+        {
+            ISqlUnitContext context = unit;
+            var timer = Stopwatch.StartNew();
+            bool matched = await CatalogReadBack.VerifyAsync(context.Connection, context.Transaction, commandTimeoutSeconds: 5, writes, [], Ct);
+            timer.Stop();
+
+            matched.ShouldBeFalse("nothing is stored under the keys; the read itself is what is tested");
+            timer.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(5), "a seek never waits on another transaction's rows");
+        }
+
+        await holding.RollbackAsync(Ct);
+    }
+
     // #171 (Copilot): R2 refuses a unit that registered an effective change, not only one with a catalog member. A valid
     // ledger-only claim (no Placement member, n = 0, so no range is allocated) plus an effective change registered through
     // the unit passes every earlier step, the freeze guard included (it has evidence), and is refused by R2 alone: every
