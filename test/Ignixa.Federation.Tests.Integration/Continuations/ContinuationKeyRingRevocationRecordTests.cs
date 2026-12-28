@@ -1409,6 +1409,113 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
     }
 
+    // r3 (coordinator): the name is judged before the file is touched; a file whose inspection fails (its link or mode
+    // can't be read: a stale handle, an I/O error, a file removed meanwhile) is honoured from its name, reported, and the
+    // read goes on to the next file. An unreadable name is still Invalid; a revoke-all beyond the clock is never taken in.
+    [Theory]
+    [InlineData("key")]
+    [InlineData("unreadable")]
+    [InlineData("beyond-skew")]
+    public void EntryWhoseInspectionFails_IsHonouredFromItsName_AndEveryOtherFileIsRead(string name)
+    {
+        using var directory = new RecordDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        // Named to sort first on a file system that lists in name order, so a read that gives up there reads nothing else.
+        Guid failingKey = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        string failing = name switch
+        {
+            "key" => RevocationEntry.ForKey(failingKey, now).FileName,
+            "unreadable" => $"revoked-{failingKey:N}.jsn",
+            _ => RevocationEntry.ForBefore(now + TimeSpan.FromDays(1), now).FileName,
+        };
+        SharedFiles.WriteAllBytes(Path.Combine(directory.Path, failing), RevocationEntry.ForKey(failingKey, now).Content.ToArray());
+        RevocationEntry[] others =
+        [
+            RevocationEntry.ForKey(Guid.NewGuid(), now),
+            RevocationEntry.ForKey(Guid.NewGuid(), now),
+            RevocationEntry.ForKey(Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff"), now),
+            RevocationEntry.ForBefore(now - TimeSpan.FromDays(1), now),
+        ];
+        foreach (RevocationEntry entry in others)
+        {
+            WriteEntry(directory, entry);
+        }
+
+        RevocationRecordReading reading = new ContinuationRevocationRecord(
+            new DirectoryInfo(directory.Path),
+            file =>
+            {
+                if (file.Name == failing)
+                {
+                    throw new IOException("A stale file handle.");
+                }
+            }).Read();
+
+        reading.Status.ShouldBe(name == "key" ? RevocationRecordStatus.Unavailable : RevocationRecordStatus.Invalid);
+        reading.Problem.ShouldNotBeNull().ShouldContain(failing);
+        reading.Problem.ShouldNotContain(directory.Path);
+        reading.Entries.Select(e => e.FileName).ShouldBe(
+            [.. others.Select(e => e.FileName), .. name == "key" ? [failing] : Array.Empty<string>()], ignoreOrder: true);
+        reading.Entries.ShouldAllBe(e => e.Before == null || e.Before <= DateTimeOffset.UtcNow + ContinuationKeyRing.MaxClockSkew);
+        reading.Doubtful.ShouldBeEmpty("a file that can't be inspected has its content never read");
+        if (name == "key")
+        {
+            reading.Damaged.ShouldBe([failing]);
+        }
+
+    }
+
+    // r3 (coordinator): a reconciled replica learning a key a peer has just recorded, from an entry it can't inspect, refuses
+    // it at once (the name is enough) and goes on refusing it once the file is removed and the record reads clean.
+    [Fact]
+    public async Task EntryAPeerRecords_WhoseInspectionFails_IsRefusedAtOnce_AndStaysRefusedOnceRemoved()
+    {
+        using var ring = new RingDirectory();
+        int failing = 0;
+        string? failingName = null;
+        void Inspecting(FileInfo file)
+        {
+            if (Volatile.Read(ref failing) == 1 && file.Name == failingName)
+            {
+                throw new IOException("A stale file handle.");
+            }
+        }
+
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: services =>
+            services.AddSingleton<IContinuationRevocationRecord>(new ContinuationRevocationRecord(new DirectoryInfo(ring.Record.Path), Inspecting)));
+        ContinuationKeyGate gate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+        Guid old = KeyOf(ring.KeyFiles.Single());
+        string underOld = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+        await CaughtUpAsync(replica);
+
+        RevocationEntry recorded = RevocationEntry.ForKey(old, DateTimeOffset.UtcNow);
+        string path = Path.Combine(ring.Record.Path, recorded.FileName);
+        failingName = recorded.FileName;
+        Volatile.Write(ref failing, 1);
+        WriteEntry(ring.Record, recorded);
+
+        await UntilAsync(async () => await RefusedAsync(replica, underOld), "the key the entry's name gives is refused at once");
+        HealthCheckResult health = await HealthAfterACheckAsync(replica);
+        health.Status.ShouldBe(HealthStatus.Degraded);
+        health.Description.ShouldNotBeNull().ShouldContain(recorded.FileName);
+        (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        // The file goes, and the failure with it; the record reads clean: still refused, and the entry is written back.
+        SharedFiles.Delete(path);
+        Volatile.Write(ref failing, 0);
+        await UntilAsync(
+            () => Task.FromResult(gate.State.Record.Status == RevocationRecordStatus.Read && File.Exists(path)),
+            "the record reads clean and the entry is written back");
+        for (int sample = 0; sample < 5; sample++)
+        {
+            (await replica.FollowAsync(underOld)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            await Task.Delay(100, TestContext.Current.CancellationToken);
+        }
+    }
+
     // Round 4, 1: a power loss can't be simulated here; what can be checked is that an entry is complete under its final
     // name, no temporary file is left, and an existing file (even a damaged one) is never overwritten.
     [Fact]
