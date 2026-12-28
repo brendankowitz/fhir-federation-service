@@ -46,6 +46,8 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
     private readonly List<Socket> _sockets = [];
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource _cut = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _rowConsumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _rowConsumedBeforeTheCut;
     private volatile bool _armed;
     private volatile TdsRequest? _cutRequest;
     private Task? _accepting;
@@ -85,7 +87,9 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
         /// Forward the next whole request, withhold its reply until its last packet (so an autocommitted statement in it
         /// committed), then deliver only the reply up to the end of its first <c>ROW</c> token, as one packet without the
         /// end-of-message bit, and drop both sides: the client reads that row (an <c>OUTPUT</c> row) and loses the rest.
-        /// The reply's first packet must hold that row. Arm only while the connection is idle.
+        /// The reply's first packet must hold that row. The drop waits for the client to report, through
+        /// <see cref="OutputRowReadAsync"/>, that it read the row (at most ten seconds; <see cref="RowConsumedBeforeTheCut"/>
+        /// says whether it did), so the cut always falls after the row was consumed. Arm only while the connection is idle.
         /// </summary>
         AfterTheFirstRowOfTheNextReply,
     }
@@ -125,6 +129,28 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
 
     /// <summary>Starts watching the connections already open, and only those. Call only while the relayed connection is idle.</summary>
     public void Arm() => _armed = true;
+
+    /// <summary>
+    /// Whether, in <see cref="CutMode.AfterTheFirstRowOfTheNextReply"/>, the client reported reading the row before the
+    /// relay dropped the connection. False when it never did within ten seconds: the cut then tested nothing about the row.
+    /// </summary>
+    public bool RowConsumedBeforeTheCut => _rowConsumedBeforeTheCut;
+
+    /// <summary>
+    /// The handshake a client calls right after reading the row of <see cref="CutMode.AfterTheFirstRowOfTheNextReply"/>
+    /// (as <c>SqlEncryptionCounter.AfterOutputRowRead</c>): once armed, it lets the relay drop the connection and completes
+    /// with <see cref="Cut"/>, so the client reads on only after the cut. Before arming, it does nothing.
+    /// </summary>
+    public Task OutputRowReadAsync()
+    {
+        if (!_armed)
+        {
+            return Task.CompletedTask;
+        }
+
+        _rowConsumed.TrySetResult();
+        return Cut;
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -284,6 +310,19 @@ internal sealed class TdsCommitCutter : IAsyncDisposable
                 if (_mode == CutMode.AfterTheFirstRowOfTheNextReply && EndsAReply(withheld, buffer.AsSpan(0, read)))
                 {
                     await SendAllAsync(client, UpToTheFirstRow([.. withheld]));
+
+                    // The handshake: drop only once the client has read the row. A client that never reads it leaves
+                    // RowConsumedBeforeTheCut false, and the test fails on that rather than pass on an earlier failure.
+                    try
+                    {
+                        await _rowConsumed.Task.WaitAsync(TimeSpan.FromSeconds(10), _stop.Token);
+                        _rowConsumedBeforeTheCut = true;
+                    }
+                    catch (TimeoutException)
+                    {
+                        _rowConsumedBeforeTheCut = false;
+                    }
+
                     _cut.TrySetResult();
                     CloseAll();
                     return;
