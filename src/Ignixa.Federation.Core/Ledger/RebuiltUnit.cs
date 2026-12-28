@@ -29,7 +29,10 @@ public sealed class RebuiltUnit
         MinimumCatalogCounter = minimumCatalogCounter;
     }
 
-    /// <summary>Gets every claim the unit committed, each <c>Claimed</c> at version 0, in the manifest's order.</summary>
+    /// <summary>
+    /// Gets every claim the unit committed, each <c>Claimed</c> at version 0, in the manifest's order of their
+    /// <c>ClaimFacts</c> records (a <c>Claimed</c> record's own position does not order its claim).
+    /// </summary>
     public IReadOnlyList<LedgerRecord> Claims { get; }
 
     /// <summary>
@@ -39,7 +42,10 @@ public sealed class RebuiltUnit
     /// </summary>
     public IReadOnlyList<Assignment> Assignments { get; }
 
-    /// <summary>Gets the pair each create reserved, in claim order and, within a claim, entry order.</summary>
+    /// <summary>
+    /// Gets the pair each create reserved, in the manifest's order of their claims' <c>ClaimFacts</c> records and, within a
+    /// claim, entry order.
+    /// </summary>
     public IReadOnlyList<ReservedCreate> Pairs { get; }
 
     /// <summary>
