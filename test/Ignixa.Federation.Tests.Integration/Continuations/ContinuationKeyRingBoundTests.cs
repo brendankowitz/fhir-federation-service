@@ -203,6 +203,65 @@ public sealed class ContinuationKeyRingBoundTests
         await UntilAsync(() => Task.FromResult(ring.IsRevokedOnTheShare(old)), "the key is revoked on the share");
     }
 
+    // 5 (:728). A ring read revokes the key Data Protection serves while another usable key remains, and a revocation the
+    // record asks for then hangs under the lock: the replica is not ready at once, before that write is even given up on.
+    [Fact]
+    public async Task ServingKeyRevokedByARingRead_IsNotReadyBeforeARevocationUnderTheLockHangs()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var revokes = new ManualResetEventSlim(initialState: true);
+        FileStream? peer = null;
+        int armed = 0;
+        Guid serving = Guid.Empty;
+
+        // As the cycle's read starts: the share revokes the key it serves, and the peer lets the lock go.
+        void RevokeTheServingKeyAndFreeTheLock()
+        {
+            if (Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                ring.Revoke(serving);
+                peer!.Dispose();
+            }
+        }
+
+        using SearchHost replica = Replica(
+            ring,
+            timing: Bound with { RingCallTimeout = TimeSpan.FromSeconds(60), RingBudget = TimeSpan.FromSeconds(120) },
+            configureServices: GateKeyReads(open, revokesOpen: revokes, cycleReadStarting: RevokeTheServingKeyAndFreeTheLock));
+        Guid first = KeyOf(ring.KeyFiles.Single());
+        await FirstNextAsync(replica);
+        Guid usable = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(replica, usable);
+        serving = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(replica, serving);
+        await CaughtUpAsync(replica);
+
+        // The record asks for the first key to be revoked on the share; the lock is busy until the cycle reads the ring.
+        peer = ring.HoldLock();
+        try
+        {
+            WriteEntry(ring.Record, RevocationEntry.ForKey(first, DateTimeOffset.UtcNow));
+            await UntilAsync(() => Task.FromResult(Refuses(replica, first)), "the recorded key is refused");
+            revokes.Reset();
+            Volatile.Write(ref armed, 1);
+
+            HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy, seconds: 20);
+            health.Description.ShouldNotBeNull().ShouldContain($"Data Protection serves key {serving}");
+            health.Description.ShouldContain("the continuation key ring revokes");
+            ring.IsRevokedOnTheShare(first).ShouldBeFalse("the revocation under the lock is still hanging");
+        }
+        finally
+        {
+            Volatile.Write(ref armed, 0);
+            revokes.Set();
+            if (peer is not null)
+            {
+                await peer.DisposeAsync();
+            }
+        }
+    }
+
     // 6. A probe that never returns: the check ends with the lag it already knew kept, and no other ring call starts while
     // the probe is outstanding.
     [Fact]

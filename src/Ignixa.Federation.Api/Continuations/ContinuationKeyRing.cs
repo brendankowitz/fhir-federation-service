@@ -736,7 +736,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
         // At once after each successful read, so a revocation is refused before anything else this cycle does, whatever
         // ring the framework still holds. A key the ring holds unrevoked but the record revokes is no candidate either.
+        // If that revokes the key Data Protection serves, the replica isn't ready from now: a revocation on the share or a
+        // key written under the lock may hang next.
         PublishRevoked(all, sink);
+        RefuseServingKeyIfRevoked("the continuation key ring");
         IKey[] candidates = [.. all.Where(k => !IsRevokedHere(k.KeyId))];
         current = resolver.ResolveDefaultKeyPolicy(now, candidates).DefaultKey;
         if (current is null)
