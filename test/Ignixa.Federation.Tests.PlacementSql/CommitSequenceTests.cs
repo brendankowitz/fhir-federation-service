@@ -1591,7 +1591,8 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
     // A3.3c-1: settlement takes the attempt row's catalog range and seals it only when it covers exactly the verified
     // manifest's n Placement members (n derived from the manifest): CatalogCount = n with CatalogFirst >= 1, or 0 and NULL
     // for a ledger-only unit. Any other range writes no seal and leaves the attempt pending (Uncertain). The attempts here
-    // are synthetic (records, manifest and rows written directly): no unit can commit a catalog member yet.
+    // are synthetic (records, manifest and rows written directly): no unit can commit a catalog member yet. Each placement
+    // member is its chain's genesis, since a later one is never sealed (A3.3c-2c-1, below).
     public static TheoryData<int, int, long?, bool> CommittedRanges => new()
     {
         { 1, 1, 7, true },
@@ -1610,7 +1611,7 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
         SqlPlacementUnits units = Units(db, store);
-        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n, catalogCount, catalogFirst);
+        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n, catalogCount, catalogFirst, geneses: true);
 
         AttemptOutcome outcome = await units.Settler.SettleAsync(attempt, Ct);
 
@@ -1628,6 +1629,51 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
             store.Count(Boundary.Seal).ShouldBe(0, "no seal for a range that does not cover the catalog members");
             (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(0);
         }
+    }
+
+    // A3.3c-2c-1 (b): settlement never seals an attempt with a placement member after its chain's genesis, whatever its
+    // range: a rebuild restores only geneses, so until #168 such a member stays unsealed. Here the manifest's two placement
+    // members are one chain at sequences 1 and 2 (Reserved, then Committed), and the committed range covers both exactly,
+    // which alone would seal. Settlement is Uncertain, writes no seal, and the attempt's keys stay blocked.
+    [Fact]
+    public async Task Settlement_LeavesAnAttemptWithAPlacementMemberAfterGenesisUnsealed()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        SqlPlacementUnits units = Units(db, store);
+        Guid attempt = await CommitSyntheticAttemptAsync(db, store, n: 2, catalogCount: 2, catalogFirst: 9);
+
+        (await units.Settler.SettleAsync(attempt, Ct)).ShouldBe(AttemptOutcome.Uncertain);
+
+        store.Count(Boundary.Seal).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Seal];")).ShouldBe(0);
+        await using SqlPlacementUnitOfWork unit = await units.BeginAsync(SyntheticChain().Locks, Ct);
+        (await Should.ThrowAsync<PlacementSettlementRequiredException>(() => unit.CommitAsync([], Ct)))
+            .PredecessorAttemptId.ShouldBe(attempt, "its keys stay blocked by the unsealed attempt");
+    }
+
+    // A3.3c-2c-1 (c): a later Assigned (a placement Assigned after its chain's genesis) is refused where every provider
+    // registers its changes, even with its head lock held: an ArgumentException that dooms the unit, whose commit is then
+    // refused as unusable. Nothing is recorded, appended or left in SQL.
+    [Fact]
+    public async Task RegisteringALaterAssigned_IsRefused_AndDoomsTheUnit()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        var store = new DurableEvidenceStore();
+        (PlacementLockSet locks, string recordKey, PlacementLockKey headLock) = SyntheticChain();
+        string rowsBefore = await RowsAsync(db);
+
+        await using (SqlPlacementUnitOfWork unit = await Units(db, store).BeginAsync(locks, Ct))
+        {
+            Should.Throw<ArgumentException>(() => unit.RecordChange(
+                new UnitChange(EvidenceStream.Placement, recordKey, 2, EvidenceTransitions.Assigned, new LedgerFixture().Target, NoFacts, headLock)));
+            unit.Changes.ShouldBeEmpty();
+            await Should.ThrowAsync<InvalidOperationException>(() => unit.CommitAsync([], Ct));
+        }
+
+        (await RowsAsync(db)).ShouldBe(rowsBefore);
+        store.Count(Boundary.Record).ShouldBe(0);
+        store.Count(Boundary.Manifest).ShouldBe(0);
     }
 
     // A3.3c-2b: a Placement-stream change registered with no catalog write recorded beside it, as a catalog write that
@@ -1753,10 +1799,12 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         store.Count(Boundary.Manifest).ShouldBe(0);
     }
 
-    // Writes one committed attempt directly: a ledger member, then n Placement members on one chain, appended to the store
-    // with the unit binding, its manifest, and its SQL rows (attempt with the given catalog range, pending membership and
-    // receipts), as a committed unit would have left them.
-    private static async Task<Guid> CommitSyntheticAttemptAsync(TestDatabase db, DurableEvidenceStore store, int n, int catalogCount, long? catalogFirst)
+    // Writes one committed attempt directly: a ledger member, then n Placement members, appended to the store with the unit
+    // binding, its manifest, and its SQL rows (attempt with the given catalog range, pending membership and receipts), as a
+    // committed unit would have left them. The Placement members are one chain at sequences 1 to n (a Reserved, then
+    // Committed records), or, with geneses, n chains each at its genesis (Reserved at sequence 1).
+    private static async Task<Guid> CommitSyntheticAttemptAsync(
+        TestDatabase db, DurableEvidenceStore store, int n, int catalogCount, long? catalogFirst, bool geneses = false)
     {
         (PlacementLockSet locks, string recordKey, _) = SyntheticChain();
         Target target = new LedgerFixture().Target;
@@ -1766,23 +1814,25 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
         EvidenceDraft[] drafts =
         [
             new(EvidenceStream.Ledger, recordKey, EvidenceTransitions.Dispatched, target, Activation, 1, utc, NoFacts),
-            .. Enumerable.Range(1, n).Select(i => new EvidenceDraft(
-                EvidenceStream.Placement, recordKey, i == 1 ? EvidenceTransitions.Reserved : EvidenceTransitions.Committed, target, Activation, i, utc, NoFacts)),
+            .. Enumerable.Range(1, n).Select(i => geneses
+                ? new EvidenceDraft(EvidenceStream.Placement, GenesisKey(i), EvidenceTransitions.Reserved, target, Activation, 1, utc, NoFacts)
+                : new EvidenceDraft(
+                    EvidenceStream.Placement, recordKey, i == 1 ? EvidenceTransitions.Reserved : EvidenceTransitions.Committed, target, Activation, i, utc, NoFacts)),
         ];
         string binding = EvidenceManifest.ComputeUnitBinding(drafts);
         var members = new List<ManifestMember>();
-        var heads = new Dictionary<EvidenceStream, EvidenceReceipt>();
+        var heads = new Dictionary<(EvidenceStream, string), EvidenceReceipt>();
         foreach (EvidenceDraft draft in drafts)
         {
             var facts = new Dictionary<string, string>(StringComparer.Ordinal) { ["unitBinding"] = binding };
-            EvidenceReceipt? predecessor = heads.GetValueOrDefault(draft.Stream);
+            EvidenceReceipt? predecessor = heads.GetValueOrDefault((draft.Stream, draft.RecordKey));
             var record = new EvidenceRecord(
                 new EvidenceDraft(draft.Stream, draft.RecordKey, draft.Transition, draft.Target, draft.ActivationId, draft.Sequence, draft.Utc, facts),
                 attempt,
                 predecessor?.ContentHash ?? new string('0', 64));
             EvidenceReceipt receipt = await store.AppendAsync(record, Ct);
             members.Add(new ManifestMember(receipt, predecessor));
-            heads[draft.Stream] = receipt;
+            heads[(draft.Stream, draft.RecordKey)] = receipt;
         }
 
         var manifest = new EvidenceManifest(attempt, Activation, binding, members, locks.Keys, []);
@@ -1813,13 +1863,16 @@ public sealed partial class CommitSequenceTests(SqlServerContainer sql)
                 new SqlParameter("@a", attempt),
                 new SqlParameter("@ordinal", SqlDbType.Int) { Value = i },
                 new SqlParameter("@stream", SqlDbType.TinyInt) { Value = (byte)drafts[i].Stream },
-                new SqlParameter("@key", SqlDbType.Binary, 32) { Value = Convert.FromHexString(recordKey) },
+                new SqlParameter("@key", SqlDbType.Binary, 32) { Value = Convert.FromHexString(drafts[i].RecordKey) },
                 new SqlParameter("@sequence", SqlDbType.BigInt) { Value = drafts[i].Sequence },
                 new SqlParameter("@hash", SqlDbType.Binary, 32) { Value = Convert.FromHexString(members[i].Receipt.ContentHash) });
         }
 
         return attempt;
     }
+
+    // The record key of a synthetic attempt's i-th placement genesis chain: one no provider writes.
+    private static string GenesisKey(int i) => i.ToString("x64", System.Globalization.CultureInfo.InvariantCulture);
 
     // A ledger chain no provider writes: its ledger lock and evidence head lock (two keys), its record key and head lock.
     private static (PlacementLockSet Locks, string RecordKey, PlacementLockKey HeadLock) SyntheticChain(string name = "synthetic")
