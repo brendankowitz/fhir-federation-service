@@ -241,6 +241,109 @@ public sealed class ContinuationKeyRingRecoveryTests
         }
     }
 
+    // A cycle that fails just as the host stops must end the loop quietly, not fault the service (StopAsync would then throw
+    // the cycle's error). The ordering is forced: a callback on the stopping token registered after the loop began waiting
+    // runs first when the host stops, with stopping already requested, and makes the parked cycle fail then; the loop sees
+    // that failure before its own wait sees the cancellation.
+    [Fact]
+    public async Task ACycleThatFailsAsTheHostStops_EndsTheLoopQuietly()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var failNow = new ManualResetEventSlim(initialState: false);
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int armed = 0;
+        void FailOnceWhenTold()
+        {
+            if (!Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                parked.TrySetResult();
+                failNow.Wait(TimeSpan.FromSeconds(30));
+                throw new IOException("The share is unreachable.");
+            }
+        }
+
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: FailOnceWhenTold));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        ContinuationKeyRing keyRing = replica.Services.GetRequiredService<ContinuationKeyRing>();
+
+        // The loop's stopping token is private to the service; the test needs it only to order its own callback.
+        var stopping = (CancellationToken)typeof(ContinuationKeyRing)
+            .GetField("_stopping", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(keyRing)!;
+        Volatile.Write(ref armed, 1);
+        await parked.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Task loop = keyRing.ExecuteTask.ShouldNotBeNull();
+        using (stopping.Register(() =>
+        {
+            failNow.Set();
+            SpinWait.SpinUntil(() => loop.IsCompleted, TimeSpan.FromSeconds(10));
+        }))
+        {
+            await keyRing.StopAsync(TestContext.Current.CancellationToken);
+        }
+
+        await loop.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        loop.IsCompletedSuccessfully.ShouldBeTrue(loop.Exception?.ToString() ?? loop.Status.ToString());
+    }
+
+    // A cycle is abandoned at shutdown so a hung share call can't hold it. Whatever it meets afterwards (here, the host's
+    // disposed container) must never surface as an unobserved task exception.
+    [Fact]
+    public async Task ACycleAbandonedAtShutdown_NeverLeavesAnUnobservedFault()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var release = new ManualResetEventSlim(initialState: false);
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int armed = 0;
+        void ParkOnce()
+        {
+            if (!Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                parked.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        }
+
+        var faults = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            if (e.Exception.ToString().Contains(nameof(ContinuationKeyRing), StringComparison.Ordinal))
+            {
+                faults.Enqueue(e.Exception);
+            }
+        }
+
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        SearchHost? replica = null;
+        try
+        {
+            replica = Replica(ring, timing: Fast, configureServices: GateKeyReads(open, onRead: ParkOnce));
+            (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+            Volatile.Write(ref armed, 1);
+            await parked.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+            // Shutdown abandons the parked cycle; then it runs on into the disposed container.
+            replica.Dispose();
+            replica = null;
+            release.Set();
+            for (int round = 0; round < 30 && faults.IsEmpty; round++)
+            {
+                await Task.Delay(100, TestContext.Current.CancellationToken);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+        finally
+        {
+            release.Set();
+            replica?.Dispose();
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+
+        faults.Select(f => f.ToString()).ShouldBeEmpty();
+    }
+
     [Fact]
     public async Task SuccessorThatCantTakeTheLockForSeveralChecks_IsDegraded()
     {
