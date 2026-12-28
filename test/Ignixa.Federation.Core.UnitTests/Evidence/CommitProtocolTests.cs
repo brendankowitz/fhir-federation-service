@@ -92,6 +92,25 @@ public sealed class CommitProtocolTests
     }
 
     [Fact]
+    public void Exclusion_IsRefusedForAnAttemptASealedUnitNamesAsAReliedOnDependency()
+    {
+        // Not a duplicate of the [dependent] cut in Exclusion_NeedsEveryCutConditionAndIsNotRollback: there the dependent's
+        // member continues a chain the attempt wrote, so the attempt is its predecessor. Here the member has no predecessor,
+        // so the attempt is purely a relied-on dependency and only `!_dependencies.Contains` (AttemptSettlement.cs, CanExclude)
+        // can block exclusion; a RecoveryCut that considered only predecessors would fail this test.
+        Guid next = Guid.NewGuid();
+        string otherKey = new('b', 64);
+        var entry = new EvidenceReceipt($"attempts/{next:D}/ledger/{otherKey}/0000000001.json", Hash);
+        var dependent = new EvidenceManifest(next, Activation, Hash,
+            [new ManifestMember(entry, null)], [PlacementKeyProtectorTests.Parse(PlacementLockClass.Ledger, 'b')], [Receipt]);
+        dependent.Dependencies.Single().AttemptId.ShouldBe(Attempt);
+
+        var cut = new RecoveryCut(Fence, Hash, [Attempt], [], [dependent], Prefix, Prefix.Position);
+
+        AttemptSettlement.Classify(Attempt, Unit, SqlAttempt.MissingAfterRestore, SealStatus.Absent, cut).ShouldBe(AttemptOutcome.Uncertain);
+    }
+
+    [Fact]
     public void Exclusion_AfterRepairOfAnIndependentSurvivingObligation_IsNotRollback()
     {
         Guid repaired = Guid.NewGuid();
