@@ -226,6 +226,12 @@ internal sealed class SqlMutationLedger : IMutationLedger
             throw new PlacementUnavailableException();
         }
 
+        // Before the dooming scope, with nothing encrypted or written yet: the unit's own settle-before-any-write signal is
+        // the runner's control signal, not a failure, so it propagates and leaves the unit undoomed; the unit keeps
+        // repeating it, its commit included. Past this check the unit has no unsettled predecessor, so nothing in the
+        // scope below can raise it.
+        unit.ThrowIfSettlementRequired();
+
         ISqlUnitContext context = unit;
         bool won;
         try
@@ -252,17 +258,13 @@ internal sealed class SqlMutationLedger : IMutationLedger
             unit.MarkDeadlockVictim();
             throw new PlacementDeadlockVictimException();
         }
-        catch (Exception failure) when (failure is not PlacementSettlementRequiredException)
+        catch (Exception failure)
         {
-            // The unit's own settle-before-any-write signal (its only source here: the unit refuses its locks or its
-            // connection with it before any write) is the runner's control signal, not a failure: it propagates without
-            // dooming the unit, which keeps repeating it, its commit included. A widening request has already doomed the
-            // unit itself (RequireLocks); the runner disposes it and restarts under the wider set either way.
-            //
-            // Every other failure dooms the unit. A SQL error (it can quote key values) and a cancellation that is not the
-            // caller's own (a seal or key provider cancelling itself, #151) are the payload-free 503, or the caller's
-            // cancellation; SqlClient's other failures are already 503 at the boundary. Anything else, a doomed unit's
-            // error or a widening request included, propagates as it is.
+            // Every failure dooms the unit (a widening request has already doomed it itself, RequireLocks; the runner
+            // disposes it and restarts under the wider set either way). A SQL error (it can quote key values) and a
+            // cancellation that is not the caller's own (a seal or key provider cancelling itself, #151) are the
+            // payload-free 503, or the caller's cancellation; SqlClient's other failures are already 503 at the boundary.
+            // Anything else, a doomed unit's error or a widening request included, propagates as it is.
             unit.Doom();
             if (failure is SqlException || (failure is OperationCanceledException && !cancellationToken.IsCancellationRequested))
             {
