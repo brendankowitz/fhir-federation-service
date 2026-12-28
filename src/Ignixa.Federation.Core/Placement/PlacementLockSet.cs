@@ -2,7 +2,8 @@ namespace Ignixa.Federation.Core.Placement;
 
 /// <summary>
 /// The complete declared mutation lock set K of one placement unit: keyed lock identifiers only, distinct, in
-/// canonical lock order and from one identity-key lineage. It is never empty.
+/// canonical lock order and from one identity-key lineage. It is never empty and never holds more than
+/// <see cref="MaxKeys"/> keys.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,6 +23,14 @@ namespace Ignixa.Federation.Core.Placement;
 /// </remarks>
 public sealed class PlacementLockSet : IEquatable<PlacementLockSet>
 {
+    /// <summary>
+    /// The most distinct keys a set may hold: 8,192, the affected-key cap of an evidence manifest
+    /// (<see cref="Evidence.EvidenceManifest.MaxAffectedKeys"/>). A set is a unit's K, which its manifest persists, so
+    /// bounding it here refuses an oversized unit before it takes a lock or appends any evidence. The largest supported
+    /// unit, a bundle of 1,000 creates, needs at most 6,003.
+    /// </summary>
+    public const int MaxKeys = 8192;
+
     private readonly PlacementLockKey[] _keys;
 
     private PlacementLockSet(PlacementLockKey[] canonical)
@@ -41,7 +50,8 @@ public sealed class PlacementLockSet : IEquatable<PlacementLockSet>
     /// <returns>The normalized set.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="keys"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="keys"/> is empty, holds a <see langword="null"/> key, or mixes identity-key lineages.
+    /// <paramref name="keys"/> is empty, holds a <see langword="null"/> key, mixes identity-key lineages or has more than
+    /// <see cref="MaxKeys"/> distinct keys.
     /// </exception>
     public static PlacementLockSet Create(IEnumerable<PlacementLockKey> keys)
     {
@@ -58,8 +68,9 @@ public sealed class PlacementLockSet : IEquatable<PlacementLockSet>
     }
 
     /// <summary>
-    /// Accepts <paramref name="keys"/> only if it is already canonical: nonempty, no <see langword="null"/>, strictly
-    /// ascending (so distinct) and from one lineage. Persisted sets are checked, never repaired.
+    /// Accepts <paramref name="keys"/> only if it is already canonical: nonempty, at most <see cref="MaxKeys"/>, no
+    /// <see langword="null"/>, strictly ascending (so distinct) and from one lineage. Persisted sets are checked, never
+    /// repaired.
     /// </summary>
     internal static PlacementLockSet FromCanonical(IReadOnlyList<PlacementLockKey> keys, string paramName)
     {
@@ -95,7 +106,9 @@ public sealed class PlacementLockSet : IEquatable<PlacementLockSet>
     /// <param name="other">The set to add.</param>
     /// <returns>The union.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="other"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">The sets come from different identity-key lineages.</exception>
+    /// <exception cref="ArgumentException">
+    /// The sets come from different identity-key lineages, or the union has more than <see cref="MaxKeys"/> keys.
+    /// </exception>
     public PlacementLockSet Union(PlacementLockSet other)
     {
         ArgumentNullException.ThrowIfNull(other);
@@ -132,6 +145,11 @@ public sealed class PlacementLockSet : IEquatable<PlacementLockSet>
         if (canonical.Length == 0)
         {
             throw new ArgumentException("An empty lock set cannot authorize mutation.", paramName);
+        }
+
+        if (canonical.Length > MaxKeys)
+        {
+            throw new ArgumentException($"A lock set holds at most {MaxKeys} keys.", paramName);
         }
 
         string keyId = canonical[0].KeyId;

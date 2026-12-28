@@ -296,12 +296,21 @@ public sealed class EvidenceRecordCodecTests
         Should.Throw<ArgumentNullException>(() => EvidenceRecord.CanAdopt(PlacementRecord(), null!));
     }
 
-    private static void ShouldBeMalformed(Action decode, string reason)
+    internal static void ShouldBeMalformed(Action decode, string reason)
     {
         InvalidDataException failure = Should.Throw<InvalidDataException>(decode, reason);
         failure.Message.ShouldBe(CanonicalJson.MalformedMessage, reason);
         failure.InnerException.ShouldBeNull(reason);
     }
+
+    internal static string Swap(string text, string first, string second)
+    {
+        string pair = first + "," + second;
+        text.ShouldContain(pair);
+        return text.Replace(pair, second + "," + first, StringComparison.Ordinal);
+    }
+
+    internal static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     private static EvidenceRecord Decoded(EvidenceRecord record)
     {
@@ -311,17 +320,8 @@ public sealed class EvidenceRecordCodecTests
             EvidenceReceipt.ForRecord(record.AttemptId, record.Stream, Convert.FromHexString(record.RecordKey), record.Sequence, Hash(bytes)));
     }
 
-    private static string Swap(string text, string first, string second)
-    {
-        string pair = first + "," + second;
-        text.ShouldContain(pair);
-        return text.Replace(pair, second + "," + first, StringComparison.Ordinal);
-    }
-
     private static Dictionary<string, string> With(Dictionary<string, string> facts, string key, string value) =>
         new(facts, StringComparer.Ordinal) { [key] = value };
-
-    private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     private static EvidenceReceipt PlacementReceipt(string hash) =>
         EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Placement, Convert.FromHexString(PlacementKey), 2, hash);
