@@ -4,10 +4,11 @@
 -- GateTransition(Close) carrying @recoveryId, keyed by the caller's @transitionId, chosen before the call is sent. Its
 -- EvidenceDigest is NULL: the closure record is written after COMMIT (A8), so its digest cannot be part of the row.
 -- It runs inside the caller's transaction and refuses one outside any (51031), with XACT_ABORT, so any refusal or error
--- rolls the whole transaction back. Its first statement after that check takes exclusive F, a locking read of the
--- singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK): it waits for every open unit's shared F, every later unit waits behind
--- it, and it holds the row until COMMIT. It takes no K and no C. Then, in order:
---   * a NULL argument is refused (51032);
+-- rolls the whole transaction back, and with ANSI_WARNINGS ON whatever the caller's session set. Its first statement
+-- after that check takes exclusive F, a locking read of the singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK): it requests an
+-- exclusive lock on the row, so it waits for every open unit's shared F, every later unit waits behind it, and it holds
+-- the row until COMMIT. It takes no K and no C. The same read keeps every column the close does not set. Then, in order:
+--   * a NULL or all-zero id, or a NULL expected version, is refused (51032);
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Close', RecoveryId @recoveryId, ActivationId
 --     @activationId and EvidenceDigest NULL. Any other recorded row under that id is refused (51035). It is never
@@ -21,11 +22,13 @@
 --     superseded recovery from closing again to make itself active. S4.2's fencing and draining of the replaced
 --     recovery's external authority (evidence-writer credentials, accepted Blob requests, the register) is A3.4c's,
 --     before the replacement fixes its cut; until then nothing can reopen the gate;
---   * the row is updated, decided by its OUTPUT row, never a row count (51038 when it is not exactly one), the
---     transition is inserted, and both are read back with locking reads (51038 when either differs).
+--   * the row is updated, decided by its OUTPUT row, never a row count (51038 when it is not exactly one), and the
+--     transition is inserted. Both are read back whole with locking reads (51038 when anything differs): the columns
+--     the close sets, and every column it leaves unchanged (the database name, the key id, the published watermark,
+--     the incarnation, the pins, the seal key floor and the predecessor) equal to what exclusive F read, character
+--     columns byte for byte.
 -- Closing an Open gate needs nothing more: an Open row has no active recovery, and the CHECKs hold on the Closed result
--- (CK_Activation_Recovery: recovery and phase together; CK_Activation_Approval: both approval columns NULL). The pins,
--- the seal key floor and the incarnation are left as they are.
+-- (CK_Activation_Recovery: recovery and phase together; CK_Activation_Approval: both approval columns NULL).
 -- Every predicate on a nullable column uses IS NULL, or pairs IS NOT NULL with its equality, so a NULL never matches.
 -- The outcome is the OUTPUT parameter @gateVersion, the new GateVersion on success or the recorded one on a matching
 -- retry, NULL until every check has passed; never a result set (a trigger can return one). A caller uses ExecuteNonQuery
@@ -34,7 +37,8 @@
 -- reports one as drift; #167 is to refuse an enabled one at write activation). The OUTPUT check and read-backs are
 -- defense in depth, not a guarantee against a trigger.
 -- The recovery identity holds EXECUTE on this procedure only, never UPDATE on [unit].[Activation] or INSERT on
--- [unit].[GateTransition]: it reaches both by ownership chaining, which holds while [unit] keeps its one owner (dbo).
+-- [unit].[GateTransition]: it reaches both tables by ownership chaining, which holds while [unit] keeps its one owner
+-- (dbo).
 -- The lookup of @recoveryId scans [unit].[GateTransition], which holds one row per gate transition; no index is needed.
 EXEC (N'
 CREATE PROCEDURE [unit].[CloseActivation]
@@ -47,20 +51,29 @@ AS
 BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
+    SET ANSI_WARNINGS ON;
     SET ROWCOUNT 0;
     SET @gateVersion = NULL;
 
     IF @@TRANCOUNT = 0
         THROW 51031, N''The activation is closed only inside a transaction.'', 1;
 
-    DECLARE @storedActivation uniqueidentifier = NULL;
-    DECLARE @storedVersion bigint = NULL;
-    SELECT @storedActivation = [ActivationId], @storedVersion = [GateVersion]
+    DECLARE @storedActivation uniqueidentifier = NULL, @storedVersion bigint = NULL, @databaseName nvarchar(128) = NULL,
+        @keyId varchar(64) = NULL, @watermark bigint = NULL, @server nvarchar(128) = NULL, @created datetime = NULL,
+        @registry binary(32) = NULL, @policy int = NULL, @topology bigint = NULL, @floor int = NULL,
+        @predecessor uniqueidentifier = NULL;
+    SELECT @storedActivation = [ActivationId], @storedVersion = [GateVersion], @databaseName = [DatabaseName],
+        @keyId = [KeyId], @watermark = [PublishedWatermark], @server = [IncarnationServer], @created = [IncarnationCreated],
+        @registry = [RegistryVersion], @policy = [PolicyVersion], @topology = [TopologyGeneration], @floor = [SealKeyFloor],
+        @predecessor = [PredecessorActivationId]
     FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK)
     WHERE [Singleton] = 1;
 
     IF @transitionId IS NULL OR @activationId IS NULL OR @recoveryId IS NULL OR @expectedGateVersion IS NULL
-        THROW 51032, N''A close needs a transition id, an activation id, a recovery id and the expected gate version.'', 1;
+       OR @transitionId = ''00000000-0000-0000-0000-000000000000''
+       OR @activationId = ''00000000-0000-0000-0000-000000000000''
+       OR @recoveryId = ''00000000-0000-0000-0000-000000000000''
+        THROW 51032, N''A close needs a transition id, an activation id and a recovery id that are not all zero, and the expected gate version.'', 1;
 
     IF EXISTS (SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK) WHERE [TransitionId] = @transitionId)
     BEGIN
@@ -103,9 +116,28 @@ BEGIN
 
     IF NOT EXISTS (
         SELECT 1 FROM [unit].[Activation] WITH (READCOMMITTEDLOCK)
-        WHERE [Singleton] = 1 AND [ActivationId] = @activationId AND [GateState] = ''Closed'' AND [GateVersion] = @next
+        WHERE [Singleton] = 1 AND [ActivationId] = @activationId
+          AND DATALENGTH([GateState]) = 6 AND [GateState] = ''Closed'' AND [GateVersion] = @next
           AND [ActiveRecoveryId] IS NOT NULL AND [ActiveRecoveryId] = @recoveryId
-          AND [RecoveryPhase] IS NOT NULL AND [RecoveryPhase] = 1 AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL)
+          AND [RecoveryPhase] IS NOT NULL AND [RecoveryPhase] = 1 AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL
+          AND DATALENGTH([DatabaseName]) = DATALENGTH(@databaseName) AND [DatabaseName] = @databaseName
+          AND DATALENGTH([KeyId]) = DATALENGTH(@keyId) AND [KeyId] = @keyId
+          AND [PublishedWatermark] = @watermark
+          AND (([IncarnationServer] IS NULL AND @server IS NULL)
+               OR ([IncarnationServer] IS NOT NULL AND @server IS NOT NULL
+                   AND DATALENGTH([IncarnationServer]) = DATALENGTH(@server) AND [IncarnationServer] = @server))
+          AND (([IncarnationCreated] IS NULL AND @created IS NULL)
+               OR ([IncarnationCreated] IS NOT NULL AND @created IS NOT NULL AND [IncarnationCreated] = @created))
+          AND (([RegistryVersion] IS NULL AND @registry IS NULL)
+               OR ([RegistryVersion] IS NOT NULL AND @registry IS NOT NULL AND [RegistryVersion] = @registry))
+          AND (([PolicyVersion] IS NULL AND @policy IS NULL)
+               OR ([PolicyVersion] IS NOT NULL AND @policy IS NOT NULL AND [PolicyVersion] = @policy))
+          AND (([TopologyGeneration] IS NULL AND @topology IS NULL)
+               OR ([TopologyGeneration] IS NOT NULL AND @topology IS NOT NULL AND [TopologyGeneration] = @topology))
+          AND (([SealKeyFloor] IS NULL AND @floor IS NULL)
+               OR ([SealKeyFloor] IS NOT NULL AND @floor IS NOT NULL AND [SealKeyFloor] = @floor))
+          AND (([PredecessorActivationId] IS NULL AND @predecessor IS NULL)
+               OR ([PredecessorActivationId] IS NOT NULL AND @predecessor IS NOT NULL AND [PredecessorActivationId] = @predecessor)))
        OR NOT EXISTS (
         SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK)
         WHERE [TransitionId] = @transitionId AND [GateVersion] = @next AND [Kind] = ''Close''

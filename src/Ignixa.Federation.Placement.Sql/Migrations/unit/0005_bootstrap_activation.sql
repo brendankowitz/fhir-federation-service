@@ -1,52 +1,61 @@
 -- The bootstrap procedure (vNext A3.4a-2): the recovery identity's only way to create the activation row. It inserts the
 -- first [unit].[Activation] row Closed, at GateVersion 1, with the activation id, this database's name, the identity-key
--- lineage, the platform incarnation and nothing else: the pins, the seal key floor, the recovery and the approval stay
--- NULL, so CK_Activation_Open keeps the row Closed and every unit's fence F refuses (503) until A3.4c. Bootstrap never
--- opens the gate (Addendum 10 Q10, S2): the first Open needs A3.4c's genesis record, census and approval. It records one
--- GateTransition(Bootstrap) with a NULL RecoveryId and a NULL EvidenceDigest (no recovery performs it, and it writes no
--- evidence, since it opens nothing), keyed by the caller's @transitionId, chosen before the call is sent.
+-- lineage, the platform incarnation and nothing else: the pins, the seal key floor, the recovery, the approval and the
+-- predecessor stay NULL, so CK_Activation_Open keeps the row Closed and every unit's fence F refuses (503) until A3.4c.
+-- Bootstrap never opens the gate (Addendum 10 Q10, S2): the first Open needs A3.4c's genesis record, census and approval.
+-- It records one GateTransition(Bootstrap) with a NULL RecoveryId and a NULL EvidenceDigest (no recovery performs it, and
+-- it writes no evidence, since it opens nothing), keyed by the caller's @transitionId, chosen before the call is sent.
 -- It runs inside the caller's transaction and refuses one outside any (51021), with XACT_ABORT, so any refusal or error
--- rolls the whole transaction back. Its first statement after that check takes exclusive F: a locking read of the
--- singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK). On an empty table that read takes an exclusive key-range lock on the
--- missing key, held until COMMIT, so a concurrent bootstrap waits at its own first read and then finds the row; two
--- bootstraps never both insert (the primary key would refuse the second anyway).
--- Then, in order:
---   * a NULL argument is refused (51022);
+-- rolls the whole transaction back, and with ANSI_WARNINGS ON whatever the caller's session set. Its first statement
+-- after that check takes exclusive F: a locking read of the singleton row WITH (XLOCK, HOLDLOCK, ROWLOCK). On an empty
+-- table that read requests an exclusive key-range lock (RangeX-X) on the missing key, held until COMMIT, so it waits for
+-- any shared lock on that range and a concurrent bootstrap waits at its own first read and then finds the row; two
+-- bootstraps never both insert (the primary key would refuse the second anyway). Then, in order:
+--   * a NULL or all-zero id, or any other NULL argument, is refused (51022);
+--   * @databaseName must equal DB_NAME() exactly, byte for byte (51024): the caller names the database it means to
+--     bootstrap, and a database reached by mistake is refused rather than recorded. It is a routing check, so it comes
+--     before a retry is resolved: a retry sent to the wrong database fails rather than reporting success;
+--   * @keyId must be 1 to 64 characters of the alphabet CK_Activation_KeyId allows (A-Z, a-z, 0-9, '.', '_', '-'),
+--     checked on the nvarchar argument with a binary collation and its byte length, so trailing spaces, look-alike
+--     letters and anything longer are refused (51028) before it is converted to the column's varchar;
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Bootstrap', RecoveryId NULL, the same ActivationId
 --     and EvidenceDigest NULL. Any other recorded row under that id is refused (51025). It is never resolved by
 --     GateVersion;
 --   * a row already present is refused (51023): bootstrap creates the activation once, and an existing one is closed,
 --     re-keyed or recovered, never bootstrapped again;
---   * @databaseName must equal DB_NAME() exactly, byte for byte (51024): the caller names the database it means to
---     bootstrap, and a database reached by mistake is refused rather than recorded;
 --   * the incarnation is read here, never passed in: IncarnationServer is SERVERPROPERTY('ServerName') and
 --     IncarnationCreated is this database's sys.databases.create_date. They are platform observations for refusal only
 --     (Addendum 10 C2), so the stored values must be what the platform reports, not what a caller claims; F compares the
 --     same two expressions (A3.4a-6). Either one unavailable is refused (51026). @@SERVERNAME is not used: it reads the
---     local sys.servers entry, which can be missing (NULL) or stale after a rename;
---   * the activation row and the transition are inserted, and both are read back with locking reads (51027 when either
---     differs); KeyId's format is CK_Activation_KeyId's to refuse (547).
--- @databaseName and @keyId are declared one character longer than any valid value, so SQL Server's silent truncation of a
--- longer argument cannot turn it into a valid one: it stays too long, and is refused.
+--     local sys.servers entry, which can be missing (NULL) or stale after a rename. Reading the current database's row
+--     in sys.databases relies on metadata visibility, which lets every user see that row, not on ownership chaining;
+--   * the activation row and the transition are inserted, and both are read back whole with locking reads: every
+--     column the row was meant to have, the database name, key id and server compared byte for byte, and every column
+--     it leaves NULL still NULL (51027 when anything differs).
+-- @databaseName and @keyId are nvarchar and declared one character longer than any valid value, so a longer argument,
+-- which SQL Server truncates to the parameter's length, still arrives too long and is refused; neither is converted
+-- before it is checked.
 -- The outcome is the OUTPUT parameter @gateVersion, 1 on success or a matching retry, NULL until every check has
 -- passed; never a result set (a trigger can return one). A caller uses ExecuteNonQuery and ignores any result set.
 -- Supported boundary, as for placement/0004: the verified schema has no DML trigger on any [unit] table (VerifyAsync
 -- reports one as drift; #167 is to refuse an enabled one at write activation). The read-backs are defense in depth,
 -- not a guarantee against a trigger.
 -- The recovery identity holds EXECUTE on this procedure only, never INSERT on [unit].[Activation] or
--- [unit].[GateTransition]: it reaches both by ownership chaining, which holds while [unit] keeps its one owner (dbo).
+-- [unit].[GateTransition]: it reaches both tables by ownership chaining, which holds while [unit] keeps its one owner
+-- (dbo).
 EXEC (N'
 CREATE PROCEDURE [unit].[BootstrapActivation]
     @transitionId uniqueidentifier,
     @activationId uniqueidentifier,
     @databaseName nvarchar(129),
-    @keyId varchar(65),
+    @keyId nvarchar(65),
     @gateVersion bigint OUTPUT
 AS
 BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
+    SET ANSI_WARNINGS ON;
     SET ROWCOUNT 0;
     SET @gateVersion = NULL;
 
@@ -59,7 +68,18 @@ BEGIN
     WHERE [Singleton] = 1;
 
     IF @transitionId IS NULL OR @activationId IS NULL OR @databaseName IS NULL OR @keyId IS NULL
-        THROW 51022, N''A bootstrap needs a transition id, an activation id, a database name and a key id.'', 1;
+       OR @transitionId = ''00000000-0000-0000-0000-000000000000''
+       OR @activationId = ''00000000-0000-0000-0000-000000000000''
+        THROW 51022, N''A bootstrap needs a transition id and an activation id that are not all zero, a database name and a key id.'', 1;
+
+    IF DATALENGTH(@databaseName) <> DATALENGTH(DB_NAME()) OR @databaseName <> DB_NAME() COLLATE Latin1_General_100_BIN2
+        THROW 51024, N''The database name is not the name of this database.'', 1;
+
+    IF DATALENGTH(@keyId) < 2 OR DATALENGTH(@keyId) > 128
+       OR @keyId COLLATE Latin1_General_100_BIN2 LIKE N''%[^A-Za-z0-9._-]%''
+        THROW 51028, N''The key id is not 1 to 64 characters of A-Z, a-z, 0-9, period, underscore or hyphen.'', 1;
+
+    DECLARE @key varchar(64) = CONVERT(varchar(64), @keyId);
 
     IF EXISTS (SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK) WHERE [TransitionId] = @transitionId)
     BEGIN
@@ -77,9 +97,6 @@ BEGIN
     IF @existing IS NOT NULL
         THROW 51023, N''The activation is already bootstrapped.'', 1;
 
-    IF DATALENGTH(@databaseName) <> DATALENGTH(DB_NAME()) OR @databaseName <> DB_NAME() COLLATE Latin1_General_100_BIN2
-        THROW 51024, N''The database name is not the name of this database.'', 1;
-
     DECLARE @server nvarchar(128) = CONVERT(nvarchar(128), SERVERPROPERTY(''ServerName''));
     DECLARE @created datetime = (SELECT [create_date] FROM [sys].[databases] WHERE [database_id] = DB_ID());
     IF @server IS NULL OR @created IS NULL
@@ -88,15 +105,24 @@ BEGIN
     INSERT INTO [unit].[Activation]
         ([Singleton], [ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId], [GateVersion],
          [IncarnationServer], [IncarnationCreated])
-    VALUES (1, @activationId, DB_NAME(), ''Closed'', 0, @keyId, 1, @server, @created);
+    VALUES (1, @activationId, DB_NAME(), ''Closed'', 0, @key, 1, @server, @created);
 
     INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest])
     VALUES (@transitionId, 1, ''Bootstrap'', NULL, @activationId, NULL);
 
     IF NOT EXISTS (
         SELECT 1 FROM [unit].[Activation] WITH (READCOMMITTEDLOCK)
-        WHERE [Singleton] = 1 AND [ActivationId] = @activationId AND [GateState] = ''Closed'' AND [GateVersion] = 1
-          AND [ActiveRecoveryId] IS NULL AND [ApprovalId] IS NULL)
+        WHERE [Singleton] = 1 AND [ActivationId] = @activationId
+          AND DATALENGTH([DatabaseName]) = DATALENGTH(DB_NAME()) AND [DatabaseName] = DB_NAME() COLLATE Latin1_General_100_BIN2
+          AND DATALENGTH([GateState]) = 6 AND [GateState] = ''Closed''
+          AND [PublishedWatermark] = 0
+          AND DATALENGTH([KeyId]) = DATALENGTH(@key) AND [KeyId] = @key
+          AND [GateVersion] = 1
+          AND [IncarnationServer] IS NOT NULL AND DATALENGTH([IncarnationServer]) = DATALENGTH(@server) AND [IncarnationServer] = @server
+          AND [IncarnationCreated] IS NOT NULL AND [IncarnationCreated] = @created
+          AND [RegistryVersion] IS NULL AND [PolicyVersion] IS NULL AND [TopologyGeneration] IS NULL AND [SealKeyFloor] IS NULL
+          AND [ActiveRecoveryId] IS NULL AND [RecoveryPhase] IS NULL AND [ApprovalId] IS NULL AND [ApprovalDigest] IS NULL
+          AND [PredecessorActivationId] IS NULL)
        OR NOT EXISTS (
         SELECT 1 FROM [unit].[GateTransition] WITH (READCOMMITTEDLOCK)
         WHERE [TransitionId] = @transitionId AND [GateVersion] = 1 AND [Kind] = ''Bootstrap'' AND [RecoveryId] IS NULL
