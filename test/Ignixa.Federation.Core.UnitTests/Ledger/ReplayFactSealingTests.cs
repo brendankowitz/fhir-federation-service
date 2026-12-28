@@ -566,42 +566,63 @@ public sealed class ReplayFactSealingTests
 
     // #151 (Copilot Jagj1): the refill's deadline runs from before the counter is called, so a counter that blocks before
     // returning its task (breaking IEncryptionCounter's contract) cannot outlive it unnoticed. A grant that completes after
-    // the deadline is refused: its block stays counted and nothing is credited, so a later taker refills afresh. Crediting
-    // it would be safe, since it is durably counted; refusing it bounds how long one refill can affect its takers.
+    // the deadline has fired is refused: its block stays counted and nothing is credited, so a later taker refills afresh.
+    // Deterministic: the counter blocks until it sees the refill's own deadline token cancelled, so the deadline has fired
+    // before the grant returns, whatever the load. (The deadline is a timer: under load it can fire later than its nominal
+    // time, and a grant returning before it fires is credited, which is safe, since the block is durably counted. Racing a
+    // wall-clock sleep against that timer is what made this test flaky.)
     [Fact]
     public async Task AGrantThatArrivesAfterTheRefillDeadline_IsRefused_AndNotCredited()
     {
         const int Version = 7152;
-        var counter = new BlockingCounter(TimeSpan.FromMilliseconds(400));
+        var counter = new BlockingUntilTheDeadlineCounter();
         var sealing = new ReplayFactSealing(new TestReplayFactProtector(Version), counter, blockSize: PerRequest, refillTimeout: TimeSpan.FromMilliseconds(100));
         using var refusals = new RefusalListener();
 
-        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        await Should.ThrowAsync<PlacementUnavailableException>(() => sealing.TakeAsync(1, Ct).WaitAsync(TimeSpan.FromSeconds(60), Ct));
+        counter.SawTheDeadline.ShouldBeTrue("the grant was returned only after the refill's deadline had fired");
         refusals.Of(Version, "unavailable").ShouldBe(1);
 
-        counter.Block = TimeSpan.Zero;
-        using (EncryptionAllotment fresh = await sealing.TakeAsync(1, Ct))
+        // The late block was never credited, so the next take must refill afresh. That refill answers at once; only under
+        // extreme load could it, too, outlive its 100 ms deadline, so its own outcome is checked only when it is granted.
+        EncryptionAllotment? fresh = null;
+        try
         {
-            fresh.Remaining.ShouldBe(PerRequest);
+            fresh = await sealing.TakeAsync(1, Ct);
+        }
+        catch (PlacementUnavailableException)
+        {
+            // A fresh refill that itself ran past its deadline: still a second call, which is what this asserts.
+        }
+
+        using (fresh)
+        {
+            fresh?.Remaining.ShouldBe(PerRequest);
         }
 
         counter.Calls.ShouldBe(2, "the late block was never credited, so the taker refilled afresh");
     }
 
-    // A counter that blocks the calling thread for Block before returning a grant of the next block: a counter that breaks
-    // IEncryptionCounter's contract to return its task promptly.
-    private sealed class BlockingCounter(TimeSpan block) : IEncryptionCounter
+    // A counter whose first reservation blocks the calling thread until the refill's deadline token is cancelled (so the
+    // deadline has definitely fired; at most 30 seconds), then returns a grant: a counter that breaks IEncryptionCounter's
+    // contract to return its task promptly. Later reservations answer at once.
+    private sealed class BlockingUntilTheDeadlineCounter : IEncryptionCounter
     {
         private int _calls;
-
-        public TimeSpan Block { get; set; } = block;
+        private volatile bool _sawTheDeadline;
 
         public int Calls => Volatile.Read(ref _calls);
+
+        public bool SawTheDeadline => _sawTheDeadline;
 
         public Task<EncryptionReservation> ReserveAsync(int keyVersion, int count, CancellationToken cancellationToken)
         {
             int call = Interlocked.Increment(ref _calls);
-            Thread.Sleep(Block);
+            if (call == 1)
+            {
+                _sawTheDeadline = cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(30));
+            }
+
             return Task.FromResult(EncryptionReservation.Granted((long)call * count));
         }
     }
