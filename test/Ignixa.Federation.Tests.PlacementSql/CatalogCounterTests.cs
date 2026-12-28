@@ -27,6 +27,7 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
     private const int NoOneShotRange = 51004;
     private const int CounterNotAdvanced = 51005;
     private const int RangeNotSet = 51006;
+    private const int ArithmeticOverflow = 8115;
     private const string Runtime = "counter_runtime";
     private const string Password = "Runtime-Pa55word-For-Tests";
     private const string Advance = "EXEC [placement].[AdvanceCatalogCounter] @attemptId = @a, @catalogCount = @n;";
@@ -216,6 +217,28 @@ public sealed class CatalogCounterTests(SqlServerContainer sql)
         first.ShouldNotBe(TriggerSelected);
         (count, first).ShouldBe((3, 1L));
         (await CounterAsync(db)).ShouldBe(3);
+    }
+
+    // An advance past the counter's bigint limit fails cleanly: SQL Server's arithmetic overflow (8115) under the procedure's
+    // XACT_ABORT rolls the whole transaction back, so the counter and the range are as before and nothing is consumed. No
+    // THROW of its own is needed for a limit 2^63 versions away.
+    [Fact]
+    public async Task AnAdvancePastTheCountersLimit_FailsAndConsumesNothing()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        Guid attempt = await InsertAttemptAsync(db);
+        await db.ExecuteAsync("UPDATE [placement].[CatalogCounter] SET [Value] = 9223372036854775806 WHERE [Singleton] = 1;");
+        await using var connection = new SqlConnection(db.ConnectionString);
+        await connection.OpenAsync(Ct);
+
+        await using (SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(Ct))
+        {
+            (await Should.ThrowAsync<SqlException>(() => AdvanceAsync(connection, transaction, attempt, 2))).Number.ShouldBe(ArithmeticOverflow);
+            (await TrancountAsync(connection)).ShouldBe(0, "the overflow rolled the transaction back");
+        }
+
+        (await CounterAsync(db)).ShouldBe(long.MaxValue - 1);
+        (await RangeAsync(db, attempt)).ShouldBe((0, (long?)null));
     }
 
     // A committed ledger-only attempt has the same range as a fresh one (0, NULL). A sealed one is refused as not one-shot
