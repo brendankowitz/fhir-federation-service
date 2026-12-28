@@ -40,12 +40,13 @@ namespace Ignixa.Federation.Core.Placement;
 /// independently trustworthy (Addendum 16 §4), never by the chain alone.
 /// </para>
 /// <para>
-/// Seal each authoritative mutation receipt before relying on it. A shard's Live pin and every sealed receipt record a
-/// <see cref="RegisterPosition"/>; the floor a recovery checks is derived from them, never kept as a separate counter.
-/// Recovery verifies the authenticated <see cref="HistoryAsync"/> against every applicable pin and sealed receipt; a
+/// Seal each authoritative mutation receipt before relying on it, including the federation's genesis, which has no
+/// shard position. A shard's Live pin and each receipt for a mutation of that shard record a <see cref="RegisterPosition"/>;
+/// the floor a recovery checks is derived from them, never kept as a separate counter.
+/// Recovery verifies the authenticated <see cref="HistoryAsync"/> against every applicable pin and sealed shard receipt; a
 /// greater sequence alone is insufficient. Each witness uses the <see cref="LineageHistory"/> overload matching what it
 /// records: a Live pin, a <see cref="LineageReading"/>, uses <see cref="LineageHistory.Contains(LineageReading)"/>; a
-/// <see cref="RestoreBinding.Position"/>, the position <see cref="RegisterMarkerAsync"/> returns, and a
+/// <see cref="RestoreBinding.Position"/>, a <see cref="MarkerRegistration.Position"/> and a
 /// <see cref="RecoveryReceipt.Position"/> use <see cref="LineageHistory.Contains(RegisterPosition)"/>, so the caller
 /// never chooses between a recovery's <see cref="LineageRecovery.From"/> and <see cref="LineageRecovery.To"/>.
 /// </para>
@@ -401,11 +402,11 @@ public interface IBackendLineageAuthority
     /// </summary>
     /// <param name="marker">The marker to register.</param>
     /// <param name="cancellationToken">Cancels the write; the outcome may then be unknown.</param>
-    /// <returns>The register position of the registration, its receipt.</returns>
+    /// <returns>The registration receipt, with the registered marker and its position in the shard's log.</returns>
     /// <remarks>
     /// One marker per generation, registered only for the shard's established lineage at generation 1, or for
     /// <see cref="LineageRecovery.To"/> after <see cref="LineageRecoveryStep.GenerationAdvanced"/> in the shard's open
-    /// recovery. Retired markers are kept forever. An identical re-registration returns the original position and
+    /// recovery. Retired markers are kept forever. An identical re-registration returns the original receipt and
     /// records nothing, even after the marker is retired or its recovery has reopened or been superseded; a different
     /// marker for the same lineage is refused, never a repair.
     /// </remarks>
@@ -416,7 +417,7 @@ public interface IBackendLineageAuthority
     /// <see cref="LineageRecovery.To"/>; a different marker is registered for it; or its id is already used.
     /// </exception>
     /// <exception cref="PlacementUnavailableException">The register is unreachable or the outcome is unknown.</exception>
-    Task<RegisterPosition> RegisterMarkerAsync(RegisteredMarker marker, CancellationToken cancellationToken);
+    Task<MarkerRegistration> RegisterMarkerAsync(RegisteredMarker marker, CancellationToken cancellationToken);
 
     /// <summary>Reads the shard's current and retired markers.</summary>
     /// <param name="shard">The shard.</param>

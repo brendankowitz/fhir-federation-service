@@ -11,10 +11,11 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// The register consumes the authority atomically with recording the closure. Single use is keyed by shard and
 /// <see cref="AuthorityId"/>: one recovery that covers several shards may close each of them with the same authority
-/// id, one authority value per shard, and <see cref="AuthorityId"/> may equal <see cref="RecoveryId"/>. An identical
-/// replay of a recorded closure with the same authority returns the original receipt and consumes nothing, even after
-/// revocation or supersession. Historical closure evidence alone, including the sealed evidence the closure step
-/// carries, never authorizes a new register mutation.
+/// id, one authority value per shard, and <see cref="AuthorityId"/> may equal <see cref="RecoveryId"/>. The register
+/// refuses a second use on the same shard for a new closure. An identical replay of a recorded closure with the
+/// same authority returns the original receipt and consumes nothing, even after revocation or supersession.
+/// Historical closure evidence alone, including the sealed evidence the closure step carries, never authorizes a
+/// new register mutation.
 /// </para>
 /// <para>
 /// The authority is interlocked against SQL reopening and supersession. Before SQL approval or a supersession

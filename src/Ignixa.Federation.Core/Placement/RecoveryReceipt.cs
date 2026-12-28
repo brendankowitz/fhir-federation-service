@@ -22,7 +22,7 @@ public sealed record RecoveryReceipt
     /// <param name="position">The position of the log entry that recorded that step.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
-    /// The position's sequence does not follow the shard's establishment, the recovery's earlier steps, its restore
+    /// The position's sequence does not follow establishment, all prior generation advances, the recovery's earlier steps, its restore
     /// binding (from <see cref="LineageRecoveryStep.GenerationAdvanced"/>) and its marker registration (from
     /// <see cref="LineageRecoveryStep.WitnessVerified"/>).
     /// </exception>
@@ -30,7 +30,7 @@ public sealed record RecoveryReceipt
     {
         ArgumentNullException.ThrowIfNull(recovery);
         ArgumentNullException.ThrowIfNull(position);
-        if (position.Sequence < MinimumSequence(recovery.Step))
+        if (!position.HasRoomFor(recovery.From.Generation, FirstGenerationMinimum(recovery.Step)))
         {
             throw new ArgumentException("The position leaves too few entries for this step's prerequisites.", nameof(position));
         }
@@ -45,7 +45,7 @@ public sealed record RecoveryReceipt
     /// <summary>Gets the position of the log entry that recorded <see cref="Recovery"/>'s step.</summary>
     public RegisterPosition Position { get; }
 
-    private static long MinimumSequence(LineageRecoveryStep step) => step switch
+    private static long FirstGenerationMinimum(LineageRecoveryStep step) => step switch
     {
         LineageRecoveryStep.Closed => 2,
         LineageRecoveryStep.Excluded => 3,

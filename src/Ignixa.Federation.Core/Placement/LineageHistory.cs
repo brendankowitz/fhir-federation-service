@@ -10,7 +10,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// <para>
 /// The value checks the history's shape only: sequences run 1, 2, … without a gap; every entry names the same shard and
 /// lineage token; the first entry, the establishment, is at generation 1; and each entry's generation equals its
-/// predecessor's or exceeds it by exactly one. Authenticating the chain (each entry's hash covers its predecessor's,
+/// predecessor's or exceeds it by exactly one. Consecutive generations start at least four entries apart.
+/// Authenticating the chain (each entry's hash covers its predecessor's,
 /// from the genesis-bound establishment) is <see cref="IBackendLineageAuthority"/>'s job; constructing a history proves
 /// nothing.
 /// </para>
@@ -22,9 +23,9 @@ namespace Ignixa.Federation.Core.Placement;
 /// </para>
 /// <para>
 /// Each witness is checked with the overload matching what it records. A Live pin records a reading, lineage and
-/// position, so it uses <see cref="Contains(LineageReading)"/>. A <see cref="RestoreBinding.Position"/>, the position
-/// <see cref="IBackendLineageAuthority.RegisterMarkerAsync"/> returns, and a <see cref="RecoveryReceipt.Position"/>
-/// record a position only, so they use <see cref="Contains(RegisterPosition)"/>.
+/// position, so it uses <see cref="Contains(LineageReading)"/>. For a <see cref="RestoreBinding"/>,
+/// <see cref="MarkerRegistration"/> or <see cref="RecoveryReceipt"/>, check the receipt's shard and use
+/// <see cref="Contains(RegisterPosition)"/> with its position.
 /// </para>
 /// </remarks>
 public sealed class LineageHistory
@@ -34,7 +35,7 @@ public sealed class LineageHistory
     /// <exception cref="ArgumentNullException"><paramref name="entries"/> or an entry is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="entries"/> is empty; a sequence is out of order or missing; an entry names another shard or
-    /// lineage token; the first entry is not at generation 1; or a generation decreases or skips.
+    /// lineage token; the first entry is not at generation 1; or a generation decreases, skips or advances too soon.
     /// </exception>
     public LineageHistory(IReadOnlyList<LineageReading> entries)
     {
@@ -46,11 +47,7 @@ public sealed class LineageHistory
 
         LineageReading[] copy = [.. entries];
         BackendLineage origin = (copy[0] ?? throw new ArgumentNullException(nameof(entries), "An entry is null.")).Lineage;
-        if (origin.Generation != 1)
-        {
-            throw new ArgumentException("The establishment is at generation 1.", nameof(entries));
-        }
-
+        int generationStart = 0;
         for (int index = 0; index < copy.Length; index++)
         {
             LineageReading entry = copy[index] ?? throw new ArgumentNullException(nameof(entries), "An entry is null.");
@@ -64,11 +61,23 @@ public sealed class LineageHistory
                 throw new ArgumentException("Every entry must name one shard and lineage token.", nameof(entries));
             }
 
-            long previous = index == 0 ? 1 : copy[index - 1].Lineage.Generation;
-            if (entry.Lineage.Generation != previous && entry.Lineage.Generation != previous + 1)
+            long generation = copy[generationStart].Lineage.Generation;
+            if (entry.Lineage.Generation == generation)
+            {
+                continue;
+            }
+
+            if (entry.Lineage.Generation != generation + 1)
             {
                 throw new ArgumentException("A generation never decreases or skips.", nameof(entries));
             }
+
+            if (index - generationStart < RegisterPosition.EntriesPerAdvance)
+            {
+                throw new ArgumentException("Each generation advance needs four entries of its own.", nameof(entries));
+            }
+
+            generationStart = index;
         }
 
         Entries = Array.AsReadOnly(copy);
@@ -112,7 +121,7 @@ public sealed class LineageHistory
     /// </summary>
     /// <param name="witnessed">
     /// The earlier witnessed position, taken from a receipt the caller holds for this history's shard: a
-    /// <see cref="RestoreBinding.Position"/>, a marker registration's position or a <see cref="RecoveryReceipt.Position"/>.
+    /// <see cref="RestoreBinding.Position"/>, a <see cref="MarkerRegistration.Position"/> or a <see cref="RecoveryReceipt.Position"/>.
     /// </param>
     /// <returns>
     /// <see langword="true"/> only when the history holds an entry at <paramref name="witnessed"/>; a position beyond the
@@ -121,7 +130,7 @@ public sealed class LineageHistory
     /// <remarks>
     /// The sequence and the entry hash decide this, because the entry hash covers the entry's content and its
     /// predecessor's hash. A position names no shard, so the caller checks that the receipt it came from names this
-    /// history's <see cref="Shard"/>; the receipts this overload serves all do.
+    /// history's <see cref="Shard"/> (for example, <see cref="MarkerRegistration.Shard"/>).
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="witnessed"/> is <see langword="null"/>.</exception>
     public bool Contains(RegisterPosition witnessed)

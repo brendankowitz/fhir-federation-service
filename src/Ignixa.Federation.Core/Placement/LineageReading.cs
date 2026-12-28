@@ -15,10 +15,18 @@ public sealed record LineageReading
     /// <param name="lineage">The shard's lineage as of the entry.</param>
     /// <param name="position">The entry's position in the shard's log.</param>
     /// <exception cref="ArgumentNullException">An argument is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// The position leaves fewer than four entries per generation advance after establishment.
+    /// </exception>
     public LineageReading(BackendLineage lineage, RegisterPosition position)
     {
         ArgumentNullException.ThrowIfNull(lineage);
         ArgumentNullException.ThrowIfNull(position);
+        if (!position.HasRoomFor(lineage.Generation, firstGenerationMinimum: 1))
+        {
+            throw new ArgumentException("The position leaves too few entries for the lineage's advances.", nameof(position));
+        }
+
         Lineage = lineage;
         Position = position;
     }

@@ -11,7 +11,7 @@ public sealed class LineageRegisterRecordTests
     private static readonly ShardAlias West = ShardAlias.Parse("west");
     private static readonly Guid Token = Guid.NewGuid();
     private static readonly Guid RecoveryId = Guid.NewGuid();
-    private static readonly BackendLineage From = new(East, Token, 4);
+    private static readonly BackendLineage From = new(East, Token, 1);
 
     public static TheoryData<LineageRecoveryStep> StepsBeforeReopening() =>
         [.. Enum.GetValues<LineageRecoveryStep>().Where(step => step != LineageRecoveryStep.Reopened)];
@@ -27,6 +27,13 @@ public sealed class LineageRegisterRecordTests
     }
 
     [Fact]
+    public void Position_StopsAtTheLargestHistoryCount()
+    {
+        new RegisterPosition(int.MaxValue, Hash(1)).Sequence.ShouldBe(int.MaxValue);
+        Should.Throw<ArgumentOutOfRangeException>(() => new RegisterPosition(int.MaxValue + 1L, Hash(1)));
+    }
+
+    [Fact]
     public void Position_IsEqualOnlyWithTheSameSequenceAndHash()
     {
         new RegisterPosition(2, Hash(1)).ShouldBe(new RegisterPosition(2, Hash(1)));
@@ -35,18 +42,51 @@ public sealed class LineageRegisterRecordTests
     }
 
     [Theory]
-    [InlineData(LineageRecoveryStep.Closed, 2L)]
-    [InlineData(LineageRecoveryStep.Excluded, 3L)]
-    [InlineData(LineageRecoveryStep.GenerationAdvanced, 5L)]
-    [InlineData(LineageRecoveryStep.WitnessVerified, 7L)]
-    [InlineData(LineageRecoveryStep.Sealed, 8L)]
-    [InlineData(LineageRecoveryStep.Reopened, 9L)]
-    public void Receipt_RequiresRoomForAllPriorRegisterEntries(LineageRecoveryStep step, long minimumSequence)
+    [InlineData(1, LineageRecoveryStep.Closed, 2)]
+    [InlineData(1, LineageRecoveryStep.Excluded, 3)]
+    [InlineData(1, LineageRecoveryStep.GenerationAdvanced, 5)]
+    [InlineData(1, LineageRecoveryStep.WitnessVerified, 7)]
+    [InlineData(1, LineageRecoveryStep.Sealed, 8)]
+    [InlineData(1, LineageRecoveryStep.Reopened, 9)]
+    [InlineData(2, LineageRecoveryStep.Closed, 6)]
+    [InlineData(2, LineageRecoveryStep.Excluded, 7)]
+    [InlineData(2, LineageRecoveryStep.GenerationAdvanced, 9)]
+    [InlineData(2, LineageRecoveryStep.WitnessVerified, 11)]
+    [InlineData(2, LineageRecoveryStep.Sealed, 12)]
+    [InlineData(2, LineageRecoveryStep.Reopened, 13)]
+    [InlineData(3, LineageRecoveryStep.Closed, 10)]
+    [InlineData(3, LineageRecoveryStep.Excluded, 11)]
+    [InlineData(3, LineageRecoveryStep.GenerationAdvanced, 13)]
+    [InlineData(3, LineageRecoveryStep.WitnessVerified, 15)]
+    [InlineData(3, LineageRecoveryStep.Sealed, 16)]
+    [InlineData(3, LineageRecoveryStep.Reopened, 17)]
+    [InlineData(536_870_912, LineageRecoveryStep.Excluded, int.MaxValue)]
+    public void Receipt_RequiresRoomForAllPriorRegisterEntries(long generation, LineageRecoveryStep step, long minimumSequence)
     {
-        LineageRecovery recovery = AtStep(step);
+        LineageRecovery recovery = AtStep(step, new BackendLineage(East, Token, generation));
 
         Should.Throw<ArgumentException>(() => new RecoveryReceipt(recovery, new RegisterPosition(minimumSequence - 1, Hash(1))));
         new RecoveryReceipt(recovery, new RegisterPosition(minimumSequence, Hash(1))).Position.Sequence.ShouldBe(minimumSequence);
+    }
+
+    [Fact]
+    public void Receipt_SupersedingClosureCanImmediatelyFollowTheAdvance()
+    {
+        RecoveryReceipt advance = new(AtStep(LineageRecoveryStep.GenerationAdvanced), new RegisterPosition(5, Hash(5)));
+        LineageRecovery closure = LineageRecovery.Close(Guid.NewGuid(), advance.Recovery.To!, Hash(6));
+
+        Should.Throw<ArgumentException>(() => new RecoveryReceipt(closure, advance.Position));
+        new RecoveryReceipt(closure, new RegisterPosition(6, Hash(6))).Recovery.From.Generation.ShouldBe(2);
+    }
+
+    [Theory]
+    [InlineData(int.MaxValue)]
+    [InlineData(long.MaxValue)]
+    public void Receipt_RefusesAnUnreachableGenerationWithoutOverflow(long generation)
+    {
+        LineageRecovery closure = LineageRecovery.Close(RecoveryId, new BackendLineage(East, Token, generation), Hash(1));
+
+        Should.Throw<ArgumentException>(() => new RecoveryReceipt(closure, new RegisterPosition(int.MaxValue, Hash(1))));
     }
 
     [Fact]
@@ -167,7 +207,7 @@ public sealed class LineageRegisterRecordTests
         authority.Names(AtStep(LineageRecoveryStep.Closed)).ShouldBeTrue();
         authority.Names(AtStep(LineageRecoveryStep.Excluded)).ShouldBeFalse();
         authority.Names(LineageRecovery.Close(Guid.NewGuid(), From, Hash(1))).ShouldBeFalse();
-        authority.Names(LineageRecovery.Close(RecoveryId, new BackendLineage(West, Token, 4), Hash(1))).ShouldBeFalse();
+        authority.Names(LineageRecovery.Close(RecoveryId, new BackendLineage(West, Token, From.Generation), Hash(1))).ShouldBeFalse();
         Should.Throw<ArgumentNullException>(() => authority.Names(null!));
     }
 
@@ -238,8 +278,8 @@ public sealed class LineageRegisterRecordTests
         new FederationGenesis(id, "fed", "register", "other-evidence").ShouldNotBe(genesis);
     }
 
-    private static LineageRecovery AtStep(LineageRecoveryStep step) =>
-        LineageRecovery.Restore(RecoveryId, From, step, [.. Enumerable.Range(1, (int)step).Select(Hash)]);
+    private static LineageRecovery AtStep(LineageRecoveryStep step, BackendLineage? from = null) =>
+        LineageRecovery.Restore(RecoveryId, from ?? From, step, [.. Enumerable.Range(1, (int)step).Select(Hash)]);
 
     private static string Hash(int n) => n.ToString("x64", CultureInfo.InvariantCulture);
 }
