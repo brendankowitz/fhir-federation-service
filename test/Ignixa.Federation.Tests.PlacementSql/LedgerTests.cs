@@ -840,6 +840,118 @@ public sealed class LedgerTests(SqlServerContainer sql)
         public string ProtectIdempotencyKey(ReadOnlySpan<byte> idempotencyKey) => inner.ProtectIdempotencyKey(idempotencyKey);
     }
 
+    // #118 follow-up (Copilot Ja9p3): a claim holds its ledger lock K exclusively while it seals, before any Intent row
+    // exists. A replay of the same frame takes F and then K shared before its SQL reads, so it waits for that claim, and
+    // then returns the record (or 503 while its attempt is unsettled), never null for the operation in flight.
+    [Fact]
+    public async Task AReplayDuringAClaimPausedInsideItsSeal_WaitsForIt_AndNeverSeesItAbsent()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        var fixture = new LedgerFixture();
+        LedgerIntent intent = fixture.Intent();
+        using var sealer = new PausingSealer(Facts);
+        SqlMutationLedger claimant = Ledger(db.ConnectionString, sealer);
+        SqlPlacementUnits units = await UnitsAsync(db);
+        using EncryptionAllotment allotment = await claimant.Sealing.TakeAsync(SqlMutationLedger.EncryptionsPerClaim, Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await units.BeginAsync(ClaimLocks(intent), Ct))
+        {
+#pragma warning disable CA2025 // The claim is awaited below, inside this scope, before the unit and the allotment are disposed.
+            Task<bool> claim = Task.Run(() => claimant.TryClaimAsync(intent, unit, allotment, Ct), Ct);
+#pragma warning restore CA2025
+            sealer.Entered.Wait(Long, Ct).ShouldBeTrue("the claim reached its seal");
+            Task<LedgerRecord?> replay = Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct);
+            await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+            replay.IsCompleted.ShouldBeFalse("the replay waits on the claim's ledger lock, with no Intent row written yet");
+
+            sealer.Release();
+            (await claim.WaitAsync(Long, Ct)).ShouldBeTrue();
+            await unit.CommitAsync(claimant.ClaimedDrafts(intent, unit, DateTimeOffset.UtcNow), Ct);
+            try
+            {
+                (await replay.WaitAsync(Long, Ct)).ShouldNotBeNull("an operation in flight is never absent");
+            }
+            catch (PlacementUnavailableException)
+            {
+                // The claim's attempt was not settled yet when the replay read it: 503, which is allowed; absence is not.
+            }
+        }
+    }
+
+    // #118 follow-up (Ja9p3): a read takes F shared before K shared, the order a unit takes them, so it cannot deadlock
+    // with a holder of F that then takes K. Here a session holds F exclusively (as reconciliation does) while the read
+    // waits at F holding nothing; the session then takes the same ledger lock K at once, commits, and the read completes.
+    // A read that took K before F would hold K while waiting at F, and the session's K request would deadlock with it.
+    [Fact]
+    public async Task AReadWaitsAtFBeforeTakingK_SoAnFHolderTakingKNeverDeadlocksWithIt()
+    {
+        await using TestDatabase db = await MigratedAsync();
+        await UnitsAsync(db);
+        var fixture = new LedgerFixture();
+        PlacementFrame frame = PlacementFrame.Ledger(LedgerFixture.Federation, fixture.StableCaller, fixture.Interaction, fixture.Token);
+        string ledgerLock = LedgerFixture.Keys.ProtectLock(PlacementLockClass.Ledger, frame).LockName;
+        await using var holder = new SqlConnection(db.ConnectionString);
+        await holder.OpenAsync(Ct);
+        await using SqlTransaction transaction = (SqlTransaction)await holder.BeginTransactionAsync(Ct);
+        await using (var f = new SqlCommand("SELECT COUNT(*) FROM [unit].[Activation] WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE [Singleton] = 1;", holder, transaction))
+        {
+            await f.ExecuteScalarAsync(Ct);
+        }
+
+        Task<LedgerRecord?> read = Ledger(db.ConnectionString).ReadAsync(fixture.StableCaller, fixture.Interaction, fixture.Token, Ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(500), Ct);
+        read.IsCompleted.ShouldBeFalse("the read waits at F");
+
+        await using (var k = new SqlCommand(
+            """
+            DECLARE @result int;
+            EXEC @result = sys.sp_getapplock @Resource = @resource, @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 5000;
+            SELECT @result;
+            """,
+            holder,
+            transaction))
+        {
+            k.Parameters.Add(new SqlParameter("@resource", System.Data.SqlDbType.NVarChar, 255) { Value = ledgerLock });
+            ((int)(await k.ExecuteScalarAsync(Ct))!).ShouldBeOneOf([0, 1], "the read holds no K while it waits at F");
+        }
+
+        await transaction.CommitAsync(Ct);
+        (await read.WaitAsync(Long, Ct)).ShouldBeNull("nothing was claimed");
+    }
+
+    // A protector whose first seal signals Entered and then blocks the sealing thread until Release; later seals do not.
+    private sealed class PausingSealer(IReplayFactProtector inner) : IReplayFactProtector, IDisposable
+    {
+        private readonly ManualResetEventSlim _released = new();
+        private int _seals;
+
+        public ManualResetEventSlim Entered { get; } = new();
+
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData)
+        {
+            if (Interlocked.Increment(ref _seals) == 1)
+            {
+                Entered.Set();
+                _released.Wait(TimeSpan.FromMinutes(1));
+            }
+
+            return inner.Seal(keyVersion, plaintext, associatedData);
+        }
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => inner.Open(keyVersion, sealedFacts, associatedData);
+
+        public void Release() => _released.Set();
+
+        public void Dispose()
+        {
+            _released.Set();
+            _released.Dispose();
+            Entered.Dispose();
+        }
+    }
+
     // A protector that cancels itself (its own token, never the caller's) whenever it seals.
     private sealed class SelfCancellingSealer(IReplayFactProtector inner) : IReplayFactProtector
     {
