@@ -16,6 +16,12 @@ internal sealed record ContinuationKeyRingTiming(TimeSpan Check, TimeSpan Retry)
     public TimeSpan RecordTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    /// Gets how long a record call may stay stuck before one replacement call is allowed. A call that never returns would
+    /// otherwise keep the record unavailable until a restart; each stuck call is replaced at most once.
+    /// </summary>
+    public TimeSpan RecordStuckCeiling { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>
     /// Gets how long one cycle waits for Data Protection to load the current key after its cache is expired. The framework
     /// refreshes in the background and serves its old ring meanwhile, so without this wait every replica would report not
     /// ready at once at each rotation.

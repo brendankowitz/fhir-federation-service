@@ -895,6 +895,107 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         await replica.WaitForReadinessAsync();
     }
 
+    // Second review, 1: a revoke-all dated beyond the clock is a mistake. Once it is removed, nothing of it remains: no entry
+    // recorded, no key revoked on the share, no new key, and links under the keys it covered redeem again.
+    [Fact]
+    public async Task FutureRevokeAllRemovedFromTheRing_LeavesNoTrace()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        Guid key = KeyOf(ring.KeyFiles.Single());
+        string issued = await FirstNextAsync(replica);
+        string[] before = Directory.GetFiles(ring.Path, "*.xml");
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeAllKeys(DateTimeOffset.UtcNow + TimeSpan.FromHours(1), "mistake");
+        }
+
+        string mistake = Directory.GetFiles(ring.Path, "*.xml").Except(before).Single();
+        await WaitForHealthAsync(replica, h => h.Description?.Contains("after this replica's clock", StringComparison.Ordinal) == true);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+
+        File.Delete(mistake);
+
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        ring.Record.Entries.ShouldBeEmpty();
+        ring.IsRevokedOnTheShare(key).ShouldBeFalse();
+        ring.KeyFiles.Length.ShouldBe(1);
+        (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+    }
+
+    // Second review, 2: a call that never returns is replaced once, after the ceiling; the replacement can then succeed.
+    [Fact]
+    public async Task RecordCallStuckPastTheCeiling_IsReplacedOnce_AndTheReplacementCanSucceed()
+    {
+        using var gate = new RecordGate();
+        using var ring = new RingDirectory();
+        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromMilliseconds(300), RecordStuckCeiling = TimeSpan.FromSeconds(3) };
+        using SearchHost replica = Replica(ring, timing: timing, configureServices: GateRecord(gate));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        int startedBefore = gate.Started;
+        gate.CloseFor(1);
+        await WaitForHealthAsync(replica, h => h.Description?.Contains("didn't answer", StringComparison.Ordinal) == true);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        (gate.Started - startedBefore).ShouldBe(1, "no call starts before the ceiling");
+
+        // The record answers new calls again; only the stuck one never returns.
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+        gate.MostAtOnce.ShouldBe(2, "the stuck call and its one replacement");
+    }
+
+    [Fact]
+    public async Task RecordThatNeverAnswers_GetsExactlyOneReplacementCallPerCeiling()
+    {
+        using var gate = new RecordGate();
+        using var ring = new RingDirectory();
+        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromMilliseconds(300), RecordStuckCeiling = TimeSpan.FromSeconds(3) };
+        using SearchHost replica = Replica(ring, timing: timing, configureServices: GateRecord(gate));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        int startedBefore = gate.Started;
+        gate.Close();
+        await UntilAsync(() => Task.FromResult(gate.Started - startedBefore >= 2), "the stuck call is replaced after the ceiling");
+        await Task.Delay(TimeSpan.FromSeconds(1.5), TestContext.Current.CancellationToken);
+
+        (gate.Started - startedBefore).ShouldBe(2, "one replacement, and no other until it too has been stuck past the ceiling");
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Degraded);
+    }
+
+    // Second review, 3: an entry a peer records reaches this replica's gate even while its ring can't be read.
+    [Fact]
+    public async Task EntryRecordedByAPeerDuringARingOutage_IsRefusedWithinACheck()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        Guid older = KeyOf(ring.KeyFiles.Single());
+        string underOlder = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+        (await replica.FollowAsync(underOlder)).StatusCode.ShouldBe(HttpStatusCode.OK, "before the outage");
+
+        string hidden = ring.MarkerPath + ".hidden";
+        File.Move(ring.MarkerPath, hidden);
+        try
+        {
+            await WaitForHealthAsync(
+                replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
+            (await replica.FollowAsync(underOlder)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+            WriteEntry(ring.Record, RevocationEntry.ForKey(older, DateTimeOffset.UtcNow));
+
+            await UntilAsync(async () => await RefusedAsync(replica, underOlder), "the peer's entry is refused while the ring can't be read");
+            (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            File.Move(hidden, ring.MarkerPath);
+        }
+    }
+
     private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);
 
     // A directory link any user can create: a junction on Windows, a symbolic link elsewhere.

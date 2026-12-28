@@ -271,6 +271,7 @@ internal static class KeyRingRig
 internal sealed class RecordGate : IDisposable
 {
     private readonly ManualResetEventSlim _open = new(initialState: true);
+    private int _toHold;
     private int _started;
     private int _running;
     private int _mostAtOnce;
@@ -280,7 +281,14 @@ internal sealed class RecordGate : IDisposable
     public int MostAtOnce => Volatile.Read(ref _mostAtOnce);
 
     /// <summary>Makes every record call from now on hang until <see cref="Open"/>.</summary>
-    public void Close() => _open.Reset();
+    public void Close() => CloseFor(int.MaxValue);
+
+    /// <summary>Makes only the next <paramref name="calls"/> record calls hang until <see cref="Open"/>; later ones pass.</summary>
+    public void CloseFor(int calls)
+    {
+        Volatile.Write(ref _toHold, calls);
+        _open.Reset();
+    }
 
     public void Open() => _open.Set();
 
@@ -293,7 +301,11 @@ internal sealed class RecordGate : IDisposable
         {
         }
 
-        _open.Wait();
+        if (Interlocked.Decrement(ref _toHold) >= 0)
+        {
+            _open.Wait();
+        }
+
         return new Exit(this);
     }
 
