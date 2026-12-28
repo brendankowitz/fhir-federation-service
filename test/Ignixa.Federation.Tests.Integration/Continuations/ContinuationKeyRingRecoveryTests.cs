@@ -38,7 +38,7 @@ public sealed class ContinuationKeyRingRecoveryTests
         Directory.GetFileSystemEntries(ring.Path).ShouldBeEmpty();
 
         // Mounting the share (here, provisioning it) is all the replica needs.
-        await File.WriteAllTextAsync(ring.MarkerPath, "provisioned", TestContext.Current.CancellationToken);
+        SharedFiles.WriteAllText(ring.MarkerPath, "provisioned");
         await replica.WaitForReadinessAsync();
         ring.KeyFiles.Length.ShouldBe(1);
     }
@@ -67,7 +67,7 @@ public sealed class ContinuationKeyRingRecoveryTests
         using SearchHost replica = Replica(ring, timing: Fast);
         (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
 
-        File.Delete(ring.MarkerPath);
+        SharedFiles.Delete(ring.MarkerPath);
 
         // A cycle that was reading the marker as it was deleted can first report a read error; wait for the report that
         // names the missing marker.
@@ -815,8 +815,8 @@ public sealed class ContinuationKeyRingRecoveryTests
                 string decoy = Directory.CreateDirectory(Path.Combine(root.FullName, "private", "ring"), Private).FullName;
                 File.SetUnixFileMode(Path.Combine(root.FullName, "private"), Private);
                 File.SetUnixFileMode(root.FullName, Public);
-                File.WriteAllText(Path.Combine(publicRing, ContinuationKeyRingRepository.MarkerFileName), "ring");
-                File.WriteAllText(Path.Combine(decoy, ContinuationKeyRingRepository.MarkerFileName), "decoy");
+                SharedFiles.WriteAllText(Path.Combine(publicRing, ContinuationKeyRingRepository.MarkerFileName), "ring");
+                SharedFiles.WriteAllText(Path.Combine(decoy, ContinuationKeyRingRepository.MarkerFileName), "decoy");
 
                 var services = new ServiceCollection();
                 services.AddLogging();
@@ -987,7 +987,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             string issued = await IssuedUnderAsync(warm, successor);
             await WaitForHealthAsync(stalled, h => h.Status == HealthStatus.Unhealthy);
 
-            File.Move(ring.MarkerPath, hidden);
+            SharedFiles.Move(ring.MarkerPath, hidden);
             using (var outage = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
             {
                 outage.CancelAfter(TimeSpan.FromSeconds(3));
@@ -999,7 +999,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             }
 
             DateTimeOffset.UtcNow.ShouldBeLessThan(handover, "the outage was observed before the old key expired");
-            File.Move(hidden, ring.MarkerPath);
+            SharedFiles.Move(hidden, ring.MarkerPath);
             refreshes.Set();
             await WaitForHealthAsync(stalled, h => h.Status != HealthStatus.Unhealthy);
             (await stalled.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -1009,7 +1009,7 @@ public sealed class ContinuationKeyRingRecoveryTests
             refreshes.Set();
             if (File.Exists(hidden))
             {
-                File.Move(hidden, ring.MarkerPath);
+                SharedFiles.Move(hidden, ring.MarkerPath);
             }
         }
     }
@@ -1223,7 +1223,7 @@ public sealed class ContinuationKeyRingRecoveryTests
 
         await WaitForHealthAsync(
             replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("readable by other users", StringComparison.Ordinal) == true);
-        File.Delete(ring.MarkerPath);
+        SharedFiles.Delete(ring.MarkerPath);
         await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
 
         (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);

@@ -539,13 +539,18 @@ internal sealed class RingDirectory : TemporaryDirectory
 
     /// <summary>
     /// Writes a file into the ring as the ring's own writes create one: owner-only, so on Linux a replica doesn't refuse
-    /// it as exposed (a plain write takes the umask, typically 0644). A file that already exists keeps its mode.
+    /// it as exposed (a plain write takes the umask, typically 0644). Written whole to a temporary name, then moved over
+    /// the file, so a replica reading the ring never sees it half-written; see <see cref="SharedFiles"/> for the retry.
     /// </summary>
     public void WriteOwnerOnly(string name, ReadOnlySpan<byte> content)
     {
-        using FileStream stream = ContinuationKeyRingRepository.CreateOwnerOnly(
-            System.IO.Path.Combine(Path, name), FileMode.Create, FileAccess.Write, FileShare.None);
-        stream.Write(content);
+        string temporary = System.IO.Path.Combine(Path, $"{Guid.NewGuid():N}.writing");
+        using (FileStream stream = ContinuationKeyRingRepository.CreateOwnerOnly(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            stream.Write(content);
+        }
+
+        SharedFiles.Move(temporary, System.IO.Path.Combine(Path, name), overwrite: true);
     }
 
     /// <summary>A separate Data Protection instance over the ring, standing in for another replica or an old backup.</summary>
@@ -596,7 +601,7 @@ internal sealed class RingDirectory : TemporaryDirectory
         string file = System.IO.Path.Combine(Path, $"key-{id:D}.xml");
         var key = System.Xml.Linq.XDocument.Load(file);
         key.Root!.Element("creationDate")!.Value = System.Xml.XmlConvert.ToString(then);
-        key.Save(file);
+        SharedFiles.Save(key, file);
     }
 
     /// <summary>
@@ -733,4 +738,66 @@ internal static class LockHolder
             throw;
         }
     }
+}
+
+/// <summary>
+/// File operations a test makes in a ring or record directory while a replica may be reading it. A replica opens every
+/// ring file, the record's marker and each entry for reading on every check (other readers only), so on Windows a write,
+/// move over, or delete of that file fails with a sharing violation meanwhile; on Linux .NET's advisory lock does the same
+/// to an exclusive open. Each operation is retried on exactly those errors, with a short backoff, for at most 5 seconds,
+/// then the error is thrown. Anything else is thrown at once.
+/// </summary>
+internal static class SharedFiles
+{
+    private const int SharingViolation = unchecked((int)0x80070020);
+    private const int LockViolation = unchecked((int)0x80070021);
+    private const int WouldBlock = 11;
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(5);
+
+    public static void WriteAllText(string path, string contents) => Retry(() => File.WriteAllText(path, contents));
+
+    public static void WriteAllBytes(string path, byte[] contents) => Retry(() => File.WriteAllBytes(path, contents));
+
+    public static void Delete(string path) => Retry(() => File.Delete(path));
+
+    public static void Move(string from, string to, bool overwrite = false) =>
+        Retry(() => File.Move(from, to, overwrite), movingOver: overwrite ? to : null);
+
+    public static void Copy(string from, string to, bool overwrite = false) => Retry(() => File.Copy(from, to, overwrite));
+
+    /// <summary>Saves a document over a file in place, as <see cref="System.Xml.Linq.XDocument.Save(string)"/> does.</summary>
+    public static void Save(System.Xml.Linq.XDocument document, string path) => Retry(() => document.Save(path));
+
+    /// <summary>Runs one file operation, retrying it while another process holds the file.</summary>
+    /// <param name="operation">The operation.</param>
+    /// <param name="movingOver">
+    /// The file a move replaces, if any: on Windows, replacing a file another process holds open (without delete sharing)
+    /// fails as access denied rather than a sharing violation, so that counts as held too, for this file only.
+    /// </param>
+    /// <returns>How many attempts it took.</returns>
+    public static int Retry(Action operation, string? movingOver = null)
+    {
+        long started = Stopwatch.GetTimestamp();
+        int pause = 10;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                operation();
+                return attempt;
+            }
+            catch (Exception ex) when (InUse(ex, movingOver) && Stopwatch.GetElapsedTime(started) < Limit)
+            {
+                Thread.Sleep(pause);
+                pause = Math.Min(pause * 2, 200);
+            }
+        }
+    }
+
+    private static bool InUse(Exception ex, string? movingOver) => ex switch
+    {
+        IOException io => io.HResult is SharingViolation or LockViolation || (!OperatingSystem.IsWindows() && io.HResult == WouldBlock),
+        UnauthorizedAccessException => OperatingSystem.IsWindows() && movingOver is not null && File.Exists(movingOver),
+        _ => false,
+    };
 }

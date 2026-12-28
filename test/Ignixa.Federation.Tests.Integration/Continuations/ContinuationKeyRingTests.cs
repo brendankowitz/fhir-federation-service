@@ -165,7 +165,7 @@ public sealed class ContinuationKeyRingTests
         await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
         (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
 
-        File.Delete(malformed);
+        SharedFiles.Delete(malformed);
         await replica.WaitForReadinessAsync();
         (await replica.GetAsync(PagedQuery)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }

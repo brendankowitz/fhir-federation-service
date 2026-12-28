@@ -122,8 +122,8 @@ public sealed class KeyRingRotationDrill
         log = new DrillLog(Drill, "restored ring missing a key");
         using (var restored = new RingDirectory(provisioned: false))
         {
-            File.Copy(ring.MarkerPath, restored.MarkerPath);
-            File.Copy(olderFile, Path.Combine(restored.Path, Path.GetFileName(olderFile)));
+            SharedFiles.Copy(ring.MarkerPath, restored.MarkerPath);
+            SharedFiles.Copy(olderFile, Path.Combine(restored.Path, Path.GetFileName(olderFile)));
             await NewRingServesAsync(log, restored, certificate, "a replica starts on a restore that holds the older key but not the newer", [newerLink], [olderLink]);
             restored.KeyFiles.Length.ShouldBe(1, "the older key is still within its lifetime, so the replica uses it and creates none");
         }
@@ -131,9 +131,9 @@ public sealed class KeyRingRotationDrill
         log = new DrillLog(Drill, "restored ring holding only an expired key");
         using (var restored = new RingDirectory(provisioned: false))
         {
-            File.Copy(ring.MarkerPath, restored.MarkerPath);
+            SharedFiles.Copy(ring.MarkerPath, restored.MarkerPath);
             string expired = Path.Combine(restored.Path, Path.GetFileName(olderFile));
-            File.Copy(olderFile, expired);
+            SharedFiles.Copy(olderFile, expired);
             Expire(expired);
             await NewRingServesAsync(log, restored, certificate, "a replica starts on a restore whose only key has since expired", [newerLink], [olderLink]);
             restored.KeyFiles.Length.ShouldBe(2, "the replica creates a usable key under the ring's lock");
@@ -262,10 +262,10 @@ public sealed class KeyRingRotationDrill
 
     private static void Backup(RingDirectory ring, RingDirectory backup)
     {
-        File.Copy(ring.MarkerPath, backup.MarkerPath);
+        SharedFiles.Copy(ring.MarkerPath, backup.MarkerPath);
         foreach (string key in ring.KeyFiles)
         {
-            File.Copy(key, Path.Combine(backup.Path, Path.GetFileName(key)));
+            SharedFiles.Copy(key, Path.Combine(backup.Path, Path.GetFileName(key)));
         }
     }
 
@@ -273,7 +273,7 @@ public sealed class KeyRingRotationDrill
     {
         foreach (string file in Directory.GetFiles(from))
         {
-            File.Copy(file, Path.Combine(to, Path.GetFileName(file)));
+            SharedFiles.Copy(file, Path.Combine(to, Path.GetFileName(file)));
         }
     }
 
@@ -285,6 +285,6 @@ public sealed class KeyRingRotationDrill
         key.Root!.Element("creationDate")!.Value = XmlConvert.ToString(now - TimeSpan.FromDays(100));
         key.Root.Element("activationDate")!.Value = XmlConvert.ToString(now - TimeSpan.FromDays(100));
         key.Root.Element("expirationDate")!.Value = XmlConvert.ToString(now - TimeSpan.FromDays(10));
-        key.Save(keyFile);
+        SharedFiles.Save(key, keyFile);
     }
 }

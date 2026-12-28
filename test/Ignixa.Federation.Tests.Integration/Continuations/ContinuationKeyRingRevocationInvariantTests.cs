@@ -72,7 +72,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
                 default:
                     // The key file is gone (lost, or moved aside) when its revocation is written; a later restore brings
                     // the key back without the revocation.
-                    File.Delete(Path.Combine(ring.Path, $"key-{old:D}.xml"));
+                    SharedFiles.Delete(Path.Combine(ring.Path, $"key-{old:D}.xml"));
                     ring.Revoke(old);
                     break;
             }
@@ -96,7 +96,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
 
             foreach (string file in eventFiles)
             {
-                File.Delete(file);
+                SharedFiles.Delete(file);
             }
 
             foreach ((string name, byte[] content) in backup)
@@ -144,7 +144,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         {
             if (Interlocked.Exchange(ref armed, 0) == 1)
             {
-                File.Delete(revocationFile!);
+                SharedFiles.Delete(revocationFile!);
             }
         }
 
@@ -185,7 +185,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
             {
                 foreach (string file in Directory.GetFiles(ring.Path, "*.xml").Except(before))
                 {
-                    File.Delete(file);
+                    SharedFiles.Delete(file);
                 }
 
                 ring.WriteOwnerOnly(Future, System.Text.Encoding.UTF8.GetBytes(
@@ -206,7 +206,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         await Until(() => Task.FromResult(Volatile.Read(ref armed) == 0), "a check reads the revoked key, then the ring changes");
         await Until(async () => await Refused(replica, underOld), "the key the check read as revoked is refused");
 
-        File.Delete(Path.Combine(ring.Path, Future));
+        SharedFiles.Delete(Path.Combine(ring.Path, Future));
         await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
         await NeverAcceptedAsync(replica, underOld, "after the mistaken revoke-all is removed");
         (await replica.FollowAsync(underOld)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
@@ -223,7 +223,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         using SearchHost replica = Replica(ring, timing: Fast);
         string issued = await FirstNextAsync(replica);
         string bad = Path.Combine(ring.Record.Path, "revoked-zz.json");
-        await File.WriteAllTextAsync(bad, "?", TestContext.Current.CancellationToken);
+        SharedFiles.WriteAllText(bad, "?");
         await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
 
         Action end = Fail(ring.Record, "down")!;
@@ -243,7 +243,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         }
 
         (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
-        File.Delete(bad);
+        SharedFiles.Delete(bad);
         await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
         (await replica.FollowAsync(issued)).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
@@ -270,10 +270,9 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         try
         {
             await WaitForHealthAsync(replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
-            await File.WriteAllBytesAsync(
+            SharedFiles.WriteAllBytes(
                 Path.Combine(ring.Record.Path, RevocationEntry.ForBefore(created.AddTicks(1), DateTimeOffset.UtcNow).FileName),
-                RevocationEntry.ForBefore(created.AddTicks(1), DateTimeOffset.UtcNow).Content.ToArray(),
-                TestContext.Current.CancellationToken);
+                RevocationEntry.ForBefore(created.AddTicks(1), DateTimeOffset.UtcNow).Content.ToArray());
 
             await Until(async () => await Refused(replica, underOld), "the peer's revoke-all is refused while the ring can't be read");
             (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -298,10 +297,9 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         try
         {
             await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
-            await File.WriteAllBytesAsync(
+            SharedFiles.WriteAllBytes(
                 Path.Combine(ring.Record.Path, RevocationEntry.ForKey(current, DateTimeOffset.UtcNow).FileName),
-                RevocationEntry.ForKey(current, DateTimeOffset.UtcNow).Content.ToArray(),
-                TestContext.Current.CancellationToken);
+                RevocationEntry.ForKey(current, DateTimeOffset.UtcNow).Content.ToArray());
 
             HealthCheckResult health = await WaitForHealthAsync(
                 replica, h => h.Status == HealthStatus.Unhealthy && h.Description?.Contains("Data Protection serves key", StringComparison.Ordinal) == true);
@@ -328,7 +326,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         try
         {
             string inside = Directory.CreateDirectory(Path.Combine(ring.Path, "revocations")).FullName;
-            await File.WriteAllTextAsync(Path.Combine(inside, ContinuationRevocationRecord.MarkerFileName), Guid.NewGuid().ToString(), TestContext.Current.CancellationToken);
+            SharedFiles.WriteAllText(Path.Combine(inside, ContinuationRevocationRecord.MarkerFileName), Guid.NewGuid().ToString());
             string empty = Directory.CreateDirectory(Path.Combine(parent.FullName, "empty")).FullName;
             string mountpoint = Path.Combine(parent.FullName, "ring");
             CreateDirectoryLink(mountpoint, empty);
@@ -363,7 +361,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
     {
         using var ring = new RingDirectory();
         string deep = Directory.CreateDirectory(Path.Combine([ring.Path, .. Enumerable.Range(0, 12).Select(i => $"d{i}")])).FullName;
-        File.WriteAllText(Path.Combine(deep, ContinuationRevocationRecord.MarkerFileName), Guid.NewGuid().ToString());
+        SharedFiles.WriteAllText(Path.Combine(deep, ContinuationRevocationRecord.MarkerFileName), Guid.NewGuid().ToString());
 
         Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
         {
@@ -380,13 +378,13 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         using SearchHost replica = Replica(ring, timing: Fast);
         string issued = await FirstNextAsync(replica);
         string name = $"revoked-{Guid.NewGuid():N}.jsn";
-        await File.WriteAllTextAsync(Path.Combine(ring.Record.Path, name), "{}", TestContext.Current.CancellationToken);
+        SharedFiles.WriteAllText(Path.Combine(ring.Record.Path, name), "{}");
 
         HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
         health.Description.ShouldNotBeNull().ShouldContain(name);
         ShouldBeOutcome(await replica.FollowAsync(issued), HttpStatusCode.ServiceUnavailable, "transient");
 
-        File.Delete(Path.Combine(ring.Record.Path, name));
+        SharedFiles.Delete(Path.Combine(ring.Record.Path, name));
         await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
     }
 
@@ -409,7 +407,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
             ? "{\"v\":1,\"key\":\"\\ud800\",\"seen\":\"2026-12-28T00:00:00.0000000Z\"}"u8.ToArray()
             : [.. "{\"v\":1,\"key\":\""u8, 0xC3, 0x28, .. "\",\"seen\":\"2026-12-28T00:00:00.0000000Z\"}"u8];
         string name = $"revoked-{first:N}.json";
-        await File.WriteAllBytesAsync(Path.Combine(ring.Record.Path, name), content, TestContext.Current.CancellationToken);
+        SharedFiles.WriteAllBytes(Path.Combine(ring.Record.Path, name), content);
 
         await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded && h.Description?.Contains(name, StringComparison.Ordinal) == true);
         await Until(async () => await Refused(replica, underFirst), "the key the name gives is refused");
@@ -431,7 +429,7 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
         string file = Path.Combine(ring.Path, $"key-{ahead:D}.xml");
         var key = System.Xml.Linq.XDocument.Load(file);
         key.Root!.Element("creationDate")!.Value = System.Xml.XmlConvert.ToString(now + TimeSpan.FromMinutes(3));
-        key.Save(file);
+        SharedFiles.Save(key, file);
         using (ServiceProvider writer = ring.Writer())
         {
             writer.GetRequiredService<IKeyManager>().RevokeAllKeys(now + TimeSpan.FromMinutes(2), "test");
@@ -522,12 +520,12 @@ public sealed class ContinuationKeyRingRevocationInvariantTests
                 return directory.Restore;
             case "unmounted":
                 string hidden = marker + ".hidden";
-                File.Move(marker, hidden);
-                return () => File.Move(hidden, marker);
+                SharedFiles.Move(marker, hidden);
+                return () => SharedFiles.Move(hidden, marker);
             case "corrupt":
                 string bad = Path.Combine(directory.Path, "revoked-zz.json");
-                File.WriteAllText(bad, "?");
-                return () => File.Delete(bad);
+                SharedFiles.WriteAllText(bad, "?");
+                return () => SharedFiles.Delete(bad);
             default:
                 return null;
         }
