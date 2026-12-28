@@ -205,12 +205,13 @@ public sealed partial class SeekHintTests
         }
     }
 
-    // Every [unit], [placement] or [ledger] table the text names, in order, with its hint's contents if it has one.
+    // Every [unit], [placement] or [ledger] table the text names, in order, with its hint's contents if it has one. An alias,
+    // with or without AS, may stand between the table and its hint.
     private static string[] Tables(string text) =>
         [.. TableReference().Matches(text).Select(table =>
             table.Groups["hint"].Success ? $"{table.Groups["table"].Value} {table.Groups["hint"].Value.Trim()}" : table.Groups["table"].Value)];
 
-    [GeneratedRegex(@"\[(?:unit|placement|ledger)\]\.\[(?<table>\w+)\](?:\s+(?!(?:WITH|WHERE|ON|JOIN|LEFT|ORDER|CROSS|OUTPUT|SET|VALUES)\b)\w+)?(?:\s+WITH\s*\((?<hint>[^)]*)\))?", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\[(?:unit|placement|ledger)\]\.\[(?<table>\w+)\](?:\s+(?:AS\s+)?(?!(?:WITH|WHERE|ON|JOIN|LEFT|ORDER|CROSS|OUTPUT|SET|VALUES)\b)\w+)?(?:\s+WITH\s*\((?<hint>[^)]*)\))?", RegexOptions.CultureInvariant)]
     private static partial Regex TableReference();
 
     private sealed record Classification(string[] Tables, string? Reason);
