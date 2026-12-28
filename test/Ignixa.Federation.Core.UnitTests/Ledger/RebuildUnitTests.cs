@@ -80,6 +80,23 @@ public sealed class RebuildUnitTests
     }
 
     [Fact]
+    public void RebuildUnit_InterleavedLedgerRecords_RestoreClaimsAndPairsInTheOrderOfTheirClaimFactsRecords()
+    {
+        // Facts(A), Facts(B), Claimed(B), Claimed(A): the order of the ClaimFacts records wins, not of the Claimed ones.
+        UnitClaim a = UnitClaim.Create("1", new Target(UnitClaim.Alias, 3, 7));
+        UnitClaim b = UnitClaim.Create("2", new Target(UnitClaim.Alias, 3, 7));
+        var unit = new SealedUnit(a, b)
+        {
+            LedgerOrder = [(0, EvidenceTransitions.ClaimFacts), (1, EvidenceTransitions.ClaimFacts), (1, EvidenceTransitions.Claimed), (0, EvidenceTransitions.Claimed)],
+        };
+
+        RebuiltUnit rebuilt = Rebuild(unit.Commit(), unit.Protector);
+
+        rebuilt.Claims.Select(claim => claim.Binding.LedgerKey).ShouldBe([a.Fixture.LedgerKey, b.Fixture.LedgerKey]);
+        rebuilt.Pairs.ShouldBe([a.Pair(), b.Pair()]);
+    }
+
+    [Fact]
     public void RebuildUnit_ThroughTheOpenOnlyProtector_MakesNoEncryption()
     {
         UnitClaim create = UnitClaim.Create("1");

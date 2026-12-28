@@ -113,6 +113,10 @@ internal sealed record SealedUnit(IReadOnlyList<UnitClaim> Claims)
     // Replaces the affected keys.
     public Func<IReadOnlyList<PlacementLockKey>, IEnumerable<PlacementLockKey>>? Locks { get; init; }
 
+    // The manifest order of the ledger records, each by its claim's index and transition, when not each claim's records
+    // in turn. It must name every ledger record once.
+    public IReadOnlyList<(int Claim, string Transition)>? LedgerOrder { get; init; }
+
     public IReadOnlyList<GenesisChange> Geneses()
     {
         var geneses = new List<GenesisChange>();
@@ -157,7 +161,7 @@ internal sealed record SealedUnit(IReadOnlyList<UnitClaim> Claims)
 
     public SealedInputs Commit()
     {
-        var specs = new List<Spec>();
+        var ledger = new List<(int Claim, string Transition, Spec Spec)>();
         foreach ((UnitClaim claim, int index) in Claims.Select((claim, index) => (claim, index)))
         {
             LedgerReplayFacts replay = claim.Fixture.Facts();
@@ -180,20 +184,28 @@ internal sealed record SealedUnit(IReadOnlyList<UnitClaim> Claims)
 
             if (OmitLedger != (index, EvidenceTransitions.ClaimFacts))
             {
-                specs.Add(new Spec(EvidenceStream.Ledger, claimFactsKey, EvidenceTransitions.ClaimFacts, claim.Target, 1, Activation, common, null, payload));
+                ledger.Add((index, EvidenceTransitions.ClaimFacts, new Spec(EvidenceStream.Ledger, claimFactsKey, EvidenceTransitions.ClaimFacts, claim.Target, 1, Activation, common, null, payload)));
             }
 
             if (OmitLedger != (index, EvidenceTransitions.Claimed))
             {
                 long claimedAt = ClaimedSequence is (int at, long sequence) && at == index ? sequence : 1;
-                specs.Add(new Spec(
-                    EvidenceStream.Ledger, ledgerKey, EvidenceTransitions.Claimed, claim.Target, claimedAt, Activation, claimed, facts => ClaimedFacts?.Invoke(index, facts), null));
+                ledger.Add((index, EvidenceTransitions.Claimed, new Spec(
+                    EvidenceStream.Ledger, ledgerKey, EvidenceTransitions.Claimed, claim.Target, claimedAt, Activation, claimed, facts => ClaimedFacts?.Invoke(index, facts), null)));
             }
 
             if ((Administer ? EvidenceTransitions.Administered : AfterClaimed) is { } after)
             {
-                specs.Add(new Spec(EvidenceStream.Ledger, ledgerKey, after, claim.Target, 2, Activation, common, null, null));
+                ledger.Add((index, after, new Spec(EvidenceStream.Ledger, ledgerKey, after, claim.Target, 2, Activation, common, null, null)));
             }
+        }
+
+        var specs = new List<Spec>(LedgerOrder is null
+            ? ledger.Select(record => record.Spec)
+            : LedgerOrder.Select(at => ledger.Single(record => (record.Claim, record.Transition) == at).Spec));
+        if (specs.Count != ledger.Count)
+        {
+            throw new InvalidOperationException("The ledger order must name every ledger record once.");
         }
 
         IReadOnlyList<PlacementChange> derived = [.. Geneses().Select(PlacementChange.Of)];
