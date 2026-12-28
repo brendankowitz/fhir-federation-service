@@ -172,8 +172,8 @@ public sealed record EvidenceRecord
     /// record at that path.
     /// </summary>
     /// <remarks>
-    /// The checks, in order: the length is at most <see cref="MaxRecordBytes"/>; every byte is printable ASCII
-    /// (<see cref="CanonicalJson.ExpectPrintableAscii"/>); the SHA-256 is the receipt's content
+    /// The checks, in order: the length is at most <see cref="MaxRecordBytes"/>; every byte is printable ASCII,
+    /// 0x20 to 0x7E (<see cref="EvidenceFormat"/>); the SHA-256 is the receipt's content
     /// hash; each member is read by its expected name at its expected position, unescaped; the format version is one
     /// this build reads (<see cref="EvidenceFormat.EnsureReadable"/>); the record is built through the public
     /// constructors, so every invariant re-runs; its re-encoding equals the stored bytes, which refuses whitespace,

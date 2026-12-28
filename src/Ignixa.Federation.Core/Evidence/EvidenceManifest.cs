@@ -192,8 +192,8 @@ public sealed class EvidenceManifest
     /// manifest of that attempt.
     /// </summary>
     /// <remarks>
-    /// The checks, in order: the length is at most <see cref="MaxManifestBytes"/>; every byte is printable ASCII
-    /// (<see cref="CanonicalJson.ExpectPrintableAscii"/>); the SHA-256 is the receipt's content
+    /// The checks, in order: the length is at most <see cref="MaxManifestBytes"/>; every byte is printable ASCII,
+    /// 0x20 to 0x7E (<see cref="EvidenceFormat"/>); the SHA-256 is the receipt's content
     /// hash; each member is read by its expected name at its expected position, unescaped, with no list longer than its
     /// cap; the format version is one this build reads; the manifest is built through the public constructors, so every
     /// invariant re-runs (each receipt's path, each predecessor's chain position, the canonical lock set and the
