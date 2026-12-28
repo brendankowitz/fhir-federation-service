@@ -9,6 +9,11 @@ internal enum RevocationRecordPlacement
     /// <summary>The record's marker has no id yet, so it can't be placed; the record isn't provisioned either.</summary>
     Unknown,
 
+    /// <summary>
+    /// The ring isn't provisioned (an empty mountpoint, say), so what it really holds can't be judged yet; placed once it is.
+    /// </summary>
+    RingNotProvisioned,
+
     /// <summary>On different storage from the ring, as far as this host can tell.</summary>
     Separate,
 
@@ -20,13 +25,15 @@ internal enum RevocationRecordPlacement
 }
 
 /// <summary>
-/// Judges the record's directory against the ring's. "Inside" is decided by identity, not by paths: the record's marker
-/// holds a random id, and the ring directory is searched for a marker with that id, so a record reached through a link, a
-/// junction or another spelling of the path is still found. "Same share" compares the storage each path really lives on.
+/// Judges the record's directory against the ring's. "Inside" is proved by comparing the two paths once every link in
+/// them is resolved, however deep the record sits; the record's marker id is also searched for in the ring, which catches
+/// what paths can't show, such as a bind mount of a directory inside the ring. "Same share" compares the storage each
+/// path really lives on. Nothing is judged while the ring isn't provisioned: an empty mountpoint holds nothing.
 /// </summary>
 internal static class ContinuationKeyRingPlacement
 {
-    // The ring is a flat directory of key files; a deeper search is bounded so a ring holding something large can't stall
+    // The marker search only looks for aliases (a bind mount); containment itself is proved on paths, without a bound.
+    // The ring is a flat directory of key files, so the search is bounded and a ring holding something large can't stall
     // startup. Links and junctions under the ring aren't followed: a backup normally stores a link, not what it leads to.
     private const int MaxSearchDepth = 8;
     private const int MaxMarkersExamined = 100;
@@ -53,12 +60,19 @@ internal static class ContinuationKeyRingPlacement
             return RevocationRecordPlacement.Unknown;
         }
 
-        if (HoldsMarker(ring, id))
+        if (!File.Exists(Path.Combine(ring, ContinuationKeyRingRepository.MarkerFileName)))
+        {
+            return RevocationRecordPlacement.RingNotProvisioned;
+        }
+
+        string realRing = RealPath(ring);
+        string realRecord = RealPath(record);
+        if (IsWithin(realRecord, realRing) || HoldsMarker(ring, id))
         {
             return RevocationRecordPlacement.InsideRing;
         }
 
-        return OnSameStorage(ring, record) ? RevocationRecordPlacement.SameShare : RevocationRecordPlacement.Separate;
+        return OnSameStorage(realRing, realRecord) ? RevocationRecordPlacement.SameShare : RevocationRecordPlacement.Separate;
     }
 
     private static bool HoldsMarker(string ring, string id)
@@ -91,10 +105,8 @@ internal static class ContinuationKeyRingPlacement
     // Linux: the filesystem each path's mount comes from (its device, or for a network share, the share), from
     // /proc/self/mountinfo. Windows: the volume or UNC share root. Elsewhere, or when neither is available: the longest
     // mount point DriveInfo lists. A snapshot of one backing volume exposed as two shares can't be seen from here.
-    private static bool OnSameStorage(string ring, string record)
+    private static bool OnSameStorage(string realRing, string realRecord)
     {
-        string realRing = RealPath(ring);
-        string realRecord = RealPath(record);
         if (OperatingSystem.IsLinux() && MountOf(realRing) is { } ringMount && MountOf(realRecord) is { } recordMount)
         {
             return ringMount.SameStorage(recordMount);

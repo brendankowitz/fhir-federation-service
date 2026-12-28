@@ -177,6 +177,7 @@ internal static class KeyRingRig
     /// puts back the ring it had cached, for about 2 minutes at a time.
     /// </param>
     /// <param name="frameworkRefreshDelay">Slows only Data Protection's own ring refreshes by this much, as a slow share would.</param>
+    /// <param name="afterCycleRead">Runs after each of the key ring cycle's own reads has returned, not Data Protection's.</param>
     public static Action<IServiceCollection> GateKeyReads(
         ManualResetEventSlim open,
         Func<bool>? failWrites = null,
@@ -184,11 +185,12 @@ internal static class KeyRingRig
         Action? onRead = null,
         ManualResetEventSlim? frameworkRefreshesOpen = null,
         Func<bool>? failFrameworkRefreshes = null,
-        TimeSpan? frameworkRefreshDelay = null) => services =>
+        TimeSpan? frameworkRefreshDelay = null,
+        Action? afterCycleRead = null) => services =>
     {
         ServiceDescriptor ring = services.Last(d => d.ServiceType == typeof(IKeyManager));
         services.AddSingleton<IKeyManager>(sp => new GatedKeyManager(
-            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay));
+            (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay, afterCycleRead));
     };
 
     /// <summary>
@@ -214,6 +216,11 @@ internal static class KeyRingRig
         {
             using (gate.Enter())
             {
+                if (gate.WriteDelay is { } delay)
+                {
+                    Thread.Sleep(delay);
+                }
+
                 inner.Write(entry);
             }
         }
@@ -227,7 +234,8 @@ internal static class KeyRingRig
         Action? onRead,
         ManualResetEventSlim? frameworkRefreshesOpen,
         Func<bool>? failFrameworkRefreshes,
-        TimeSpan? frameworkRefreshDelay) : IKeyManager
+        TimeSpan? frameworkRefreshDelay,
+        Action? afterCycleRead) : IKeyManager
     {
         public IKey CreateNewKey(DateTimeOffset activationDate, DateTimeOffset expirationDate)
         {
@@ -256,7 +264,13 @@ internal static class KeyRingRig
                 }
             }
 
-            return inner.GetAllKeys();
+            IReadOnlyCollection<IKey> keys = inner.GetAllKeys();
+            if (afterCycleRead is not null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal))
+            {
+                afterCycleRead();
+            }
+
+            return keys;
         }
 
         public CancellationToken GetCacheExpirationToken() => inner.GetCacheExpirationToken();
@@ -277,6 +291,9 @@ internal sealed class RecordGate : IDisposable
     private int _mostAtOnce;
 
     public int Started => Volatile.Read(ref _started);
+
+    /// <summary>Gets or sets how long every record write takes, standing in for slow record storage.</summary>
+    public TimeSpan? WriteDelay { get; set; }
 
     public int MostAtOnce => Volatile.Read(ref _mostAtOnce);
 

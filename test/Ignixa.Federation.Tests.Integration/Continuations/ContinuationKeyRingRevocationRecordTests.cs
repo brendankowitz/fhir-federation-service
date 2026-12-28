@@ -86,25 +86,26 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         (await replica.FollowAsync(await FirstNextAsync(replica))).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
-    // Astra's second criterion.
+    // Astra's second criterion. An entry is known by its name, so a record is incomplete when a file that looks like an
+    // entry has a name that can't be read: whatever it revokes is unknown.
     [Theory]
     [InlineData("missing-marker")]
-    [InlineData("corrupt-entry")]
-    [InlineData("misnamed-entry")]
+    [InlineData("unparseable-key-name")]
+    [InlineData("unparseable-date-name")]
     public async Task Readiness_StaysBlocked_WhileTheRecordIsMissingOrIncomplete(string fault)
     {
         using var ring = new RingDirectory();
-        string bad = Path.Combine(ring.Record.Path, $"revoked-{Guid.NewGuid():N}.json");
+        string bad = Path.Combine(ring.Record.Path, fault == "unparseable-date-name" ? "revoked-before-soon.json" : "revoked-not-a-key-id.json");
         switch (fault)
         {
             case "missing-marker":
                 File.Delete(ring.Record.MarkerPath);
                 break;
-            case "corrupt-entry":
-                await File.WriteAllTextAsync(bad, "{\"v\":1,\"key\":", TestContext.Current.CancellationToken);
+            case "unparseable-key-name":
+                await File.WriteAllBytesAsync(bad, RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow).Content.ToArray(), TestContext.Current.CancellationToken);
                 break;
             default:
-                await File.WriteAllBytesAsync(bad, RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow).Content.ToArray(), TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(bad, "{\"v\":1,\"before\":", TestContext.Current.CancellationToken);
                 break;
         }
 
@@ -133,20 +134,18 @@ public sealed class ContinuationKeyRingRevocationRecordTests
     }
 
     [Theory]
-    [InlineData("corrupt-entry")]
-    [InlineData("misnamed-entry")]
-    public async Task EntryThatCantBeTrusted_ClosesTheGateOnARunningReplica_UntilItIsFixed(string fault)
+    [InlineData("revoked-not-a-key-id.json")]
+    [InlineData("revoked-before-soon.json")]
+    [InlineData("revoked-0123456789abcdef0123456789abcde.json")]
+    public async Task EntryWhoseNameCantBeRead_ClosesTheGateOnARunningReplica_UntilItIsFixed(string name)
     {
         using var ring = new RingDirectory();
         using SearchHost replica = Replica(ring, timing: Fast);
         (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
         string issued = await FirstNextAsync(replica);
 
-        string bad = Path.Combine(ring.Record.Path, $"revoked-{Guid.NewGuid():N}.json");
-        await File.WriteAllBytesAsync(
-            bad,
-            fault == "corrupt-entry" ? "not json"u8.ToArray() : RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow).Content.ToArray(),
-            TestContext.Current.CancellationToken);
+        string bad = Path.Combine(ring.Record.Path, name);
+        await File.WriteAllBytesAsync(bad, RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow).Content.ToArray(), TestContext.Current.CancellationToken);
 
         (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Description.ShouldNotBeNull().ShouldContain("revocation record");
 
@@ -175,7 +174,7 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         {
             ring.Revoke(revoked);
             HealthCheckResult health = await WaitForHealthAsync(
-                replica, h => h.Description?.Contains("revocation record can't be written", StringComparison.Ordinal) == true);
+                replica, h => h.Description?.Contains("RevocationsPath) can't be written", StringComparison.Ordinal) == true);
             health.Status.ShouldBe(HealthStatus.Degraded);
             (await replica.FollowAsync(underRevoked)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
             (await replica.FollowAsync(underReplacement)).StatusCode.ShouldBe(HttpStatusCode.OK);
@@ -947,21 +946,24 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         gate.MostAtOnce.ShouldBe(2, "the stuck call and its one replacement");
     }
 
+    // Juniper, 3: a record that never answers costs at most one replacement, ever: two calls outstanding in total.
     [Fact]
-    public async Task RecordThatNeverAnswers_GetsExactlyOneReplacementCallPerCeiling()
+    public async Task RecordThatNeverAnswers_NeverHasMoreThanTwoCallsOutstanding()
     {
         using var gate = new RecordGate();
         using var ring = new RingDirectory();
-        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromMilliseconds(300), RecordStuckCeiling = TimeSpan.FromSeconds(3) };
+        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromMilliseconds(300), RecordStuckCeiling = TimeSpan.FromSeconds(2) };
         using SearchHost replica = Replica(ring, timing: timing, configureServices: GateRecord(gate));
         (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
 
         int startedBefore = gate.Started;
         gate.Close();
         await UntilAsync(() => Task.FromResult(gate.Started - startedBefore >= 2), "the stuck call is replaced after the ceiling");
-        await Task.Delay(TimeSpan.FromSeconds(1.5), TestContext.Current.CancellationToken);
 
-        (gate.Started - startedBefore).ShouldBe(2, "one replacement, and no other until it too has been stuck past the ceiling");
+        // Through a third ceiling and more: both calls are still stuck, and no third one starts.
+        await Task.Delay(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        (gate.Started - startedBefore).ShouldBe(2);
+        gate.MostAtOnce.ShouldBe(2);
         (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Degraded);
     }
 
@@ -994,6 +996,180 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         {
             File.Move(hidden, ring.MarkerPath);
         }
+    }
+
+    // Round 4, 2: an entry is known by its name. Damaged content with a readable name is honoured from the name, never
+    // repaired, and leaves the replica ready but Degraded, naming the file.
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("garbage")]
+    [InlineData("other-key")]
+    public async Task DamagedKeyEntry_IsHonouredFromItsName_AndTheReplicaStaysReady(string damage)
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        Guid first = KeyOf(ring.KeyFiles.Single());
+        string underFirst = await FirstNextAsync(replica);
+        Guid second = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underSecond = await IssuedUnderAsync(replica, second);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+
+        string name = $"revoked-{first:N}.json";
+        string path = Path.Combine(ring.Record.Path, name);
+        byte[] content = damage switch
+        {
+            "empty" => [],
+            "garbage" => "{\"v\":1,\"key\":"u8.ToArray(),
+            _ => RevocationEntry.ForKey(second, DateTimeOffset.UtcNow).Content.ToArray(),
+        };
+        await File.WriteAllBytesAsync(path, content, TestContext.Current.CancellationToken);
+
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Status == HealthStatus.Degraded && h.Description?.Contains(name, StringComparison.Ordinal) == true);
+        health.Description.ShouldNotBeNull().ShouldContain("honoured from its name");
+        health.Description.ShouldNotContain(ring.Record.Path);
+        await UntilAsync(async () => await RefusedAsync(replica, underFirst), "the key the file's name gives is refused");
+
+        // The content names another key: both are refused, the one from the content only here, never recorded or
+        // revoked on the share on the strength of a damaged file.
+        (await replica.FollowAsync(underSecond)).StatusCode.ShouldBe(damage == "other-key" ? HttpStatusCode.BadRequest : HttpStatusCode.OK);
+        (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        await replica.WaitForReadinessAsync();
+
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken);
+        (await File.ReadAllBytesAsync(path, TestContext.Current.CancellationToken)).ShouldBe(content, "the damaged file is never rewritten");
+        File.Exists(ring.Record.EntryFor(second)).ShouldBeFalse();
+        ring.IsRevokedOnTheShare(second).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("garbage")]
+    public async Task DamagedRevokeAllEntry_IsHonouredFromItsName_AndTheReplicaStaysReady(string damage)
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        Guid first = KeyOf(ring.KeyFiles.Single());
+        string underFirst = await FirstNextAsync(replica);
+        DateTimeOffset created;
+        using (ServiceProvider reader = ring.Writer())
+        {
+            created = reader.GetRequiredService<IKeyManager>().GetAllKeys().Single(k => k.KeyId == first).CreationDate;
+        }
+
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+
+        string name = $"revoked-before-{created.AddTicks(1).UtcTicks}.json";
+        await File.WriteAllBytesAsync(
+            Path.Combine(ring.Record.Path, name), damage == "empty" ? [] : "not json"u8.ToArray(), TestContext.Current.CancellationToken);
+
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded && h.Description?.Contains(name, StringComparison.Ordinal) == true);
+        await UntilAsync(async () => await RefusedAsync(replica, underFirst), "keys created before the name's date are refused");
+        (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task DamagedRevokeAllEntryNamingADateBeyondTheClock_ClosesTheGate()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        string issued = await FirstNextAsync(replica);
+
+        string name = $"revoked-before-{(DateTimeOffset.UtcNow + TimeSpan.FromHours(1)).UtcTicks}.json";
+        await File.WriteAllBytesAsync(Path.Combine(ring.Record.Path, name), "not json"u8.ToArray(), TestContext.Current.CancellationToken);
+
+        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        health.Description.ShouldNotBeNull().ShouldContain(ContinuationKeyRingSettings.SectionName + ":RevocationsPath");
+        ShouldBeOutcome(await replica.FollowAsync(issued), HttpStatusCode.ServiceUnavailable, "transient");
+        ring.KeyFiles.Length.ShouldBe(1);
+    }
+
+    // Round 4, 1: a power loss can't be simulated here; what can be checked is that an entry is complete under its final
+    // name, no temporary file is left, and an existing file (even a damaged one) is never overwritten.
+    [Fact]
+    public void WrittenEntry_IsCompleteUnderItsName_LeavesNoTemporaryFile_AndNeverOverwrites()
+    {
+        using var directory = new RecordDirectory();
+        var record = new ContinuationRevocationRecord(new DirectoryInfo(directory.Path));
+        RevocationEntry entry = RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow);
+        record.Write(entry);
+        File.ReadAllBytes(Path.Combine(directory.Path, entry.FileName)).ShouldBe(entry.Content.ToArray());
+
+        RevocationEntry damaged = RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow);
+        string damagedPath = Path.Combine(directory.Path, damaged.FileName);
+        File.WriteAllText(damagedPath, "not json");
+        record.Write(damaged);
+        File.ReadAllText(damagedPath).ShouldBe("not json");
+        Directory.GetFiles(directory.Path, "*.tmp").ShouldBeEmpty();
+    }
+
+    // Juniper, 4: record writes come after the ring's own work and share one time budget per check, so slow record
+    // storage never delays a successor key; the writes left over finish in later checks.
+    [Fact]
+    public async Task SlowRecordWrites_NeverDelayTheSuccessor_AndFinishInLaterChecks()
+    {
+        using var gate = new RecordGate { WriteDelay = TimeSpan.FromSeconds(1) };
+        using var ring = new RingDirectory();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        Guid[] revoked = [.. Enumerable.Range(0, 5).Select(_ => ring.CreateKey(now - TimeSpan.FromDays(10), now + TimeSpan.FromDays(80)).KeyId)];
+        foreach (Guid key in revoked)
+        {
+            ring.Revoke(key);
+        }
+
+        // Expires within the 3-day lead, so the first check must write a successor.
+        ring.CreateKey(now - TimeSpan.FromDays(1), now + TimeSpan.FromDays(1));
+        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromSeconds(1.5) };
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: timing, configureServices: GateRecord(gate));
+
+        await UntilAsync(() => Task.FromResult(ring.KeyFiles.Length == 7), "the successor is written");
+        ring.Record.Entries.Length.ShouldBeLessThan(revoked.Length, "the successor didn't wait for the record writes");
+        await UntilAsync(() => Task.FromResult(revoked.All(k => File.Exists(ring.Record.EntryFor(k)))), "every revocation is recorded in later checks", seconds: 60);
+    }
+
+    // Juniper, 5: a shared ring without a record still reports the ring's own warnings.
+    [Fact]
+    public async Task SharedRingWithoutARecord_StillReportsTheRingsOwnWarnings()
+    {
+        using var ring = new RingDirectory();
+        ring.CreateKey(DateTimeOffset.UtcNow - TimeSpan.FromDays(1), DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
+        await using FileStream peer = ring.HoldLock();
+        using SearchHost replica = SearchHost.Start(setup =>
+        {
+            Shared(setup, ring);
+            setup.Settings.Remove($"{ContinuationKeyRingSettings.SectionName}:RevocationsPath");
+            setup.ConfigureServices = services => services.AddSingleton(Fast);
+        });
+
+        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Description?.Contains("ring lock", StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Degraded);
+        health.Description.ShouldNotBeNull().ShouldContain("RevocationsPath");
+    }
+
+    // Juniper, 6: reading the record alone doesn't reconcile it; the same check must also read the ring.
+    [Fact]
+    public async Task RecordReadWhileTheRingCantBe_IsNotReconciled()
+    {
+        using var ring = new RingDirectory();
+        string ringHidden = ring.MarkerPath + ".hidden";
+        string recordHidden = ring.Record.MarkerPath + ".hidden";
+        File.Move(ring.MarkerPath, ringHidden);
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
+        await WaitForHealthAsync(replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
+
+        // The record was read in every check so far, the ring in none: losing the record now keeps the replica out.
+        File.Move(ring.Record.MarkerPath, recordHidden);
+        File.Move(ringHidden, ring.MarkerPath);
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Description?.Contains(ContinuationRevocationRecord.MarkerFileName, StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Unhealthy);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+
+        File.Move(recordHidden, ring.Record.MarkerPath);
+        await replica.WaitForReadinessAsync();
     }
 
     private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);

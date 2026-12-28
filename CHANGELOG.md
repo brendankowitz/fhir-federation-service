@@ -18,7 +18,13 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   entry is Unhealthy. The record's marker holds a random id: startup refuses a record whose marker is found in the ring,
   and warns when it shares the ring's storage; a shared ring without one is Degraded with a startup warning. Recording
   needs no ring lock; only re-revoking on the share does. While the ring has no usable key, searches and `next` GETs
-  answer 503 `transient` instead of 500 or 400, except a link under a revoked key (400).
+  answer 503 `transient` instead of 500 or 400, except a link under a revoked key (400). An entry is known by its name:
+  damaged content is honoured from the name (Degraded, naming the file, never repaired); only a `revoked-*` file whose
+  name can't be read closes the gate, until a clean read. Once a replica has seen a revocation, in the ring (including a
+  key revoked while its key file is absent, and a revoke-all covering no current key) or the record, no later read,
+  outage or restore makes the key acceptable there, and it is recorded for restarts. Record writes come after the ring's
+  own work under one per-check budget, entries are flushed to disk before their rename, and at most two record calls are
+  ever outstanding.
 - **Caller signing-key refresh metrics and alerts (#133).** Each replica exports
   `federation.caller_signing.refresh_failures`, one per failed fetch of the authority's discovery document or JWKS, from
   zero, and `federation.caller_signing.last_success`, the time of its last successful fetch. `FederationCallerSigningRefreshFailing`

@@ -35,12 +35,12 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
     /// </summary>
     public const string MarkerFileName = "ignixa-revocations.id";
 
-    private const string EntryPrefix = "revoked-";
-    private const string EntryExtension = ".json";
+    /// <summary>The setting that names the record, for messages that must not name its path.</summary>
+    public const string Setting = $"{ContinuationKeyRingSettings.SectionName}:RevocationsPath";
 
     /// <summary>Why the record can't be used; it names the setting, not the path.</summary>
     public const string NotProvisioned =
-        $"The revocation record isn't provisioned: {ContinuationKeyRingSettings.SectionName}:RevocationsPath has no {MarkerFileName} marker holding an id. Mount its storage, or create the marker there once with a random id, for example a GUID.";
+        $"The revocation record isn't provisioned: {Setting} has no {MarkerFileName} marker holding an id. Mount its storage, or create the marker there once with a random id, for example a GUID.";
 
     private const UnixFileMode WritableByOthers = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
 
@@ -55,11 +55,16 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
         return File.Exists(marker) && File.ReadAllText(marker).Trim() is { Length: > 0 } id ? id : null;
     }
 
-    /// <summary>Reads the marker and every entry.</summary>
+    /// <summary>
+    /// Reads the marker and every entry. An entry is known by its name: one whose content is unreadable, or doesn't match
+    /// its name, is honoured from its name (and, when its content is a valid entry for something else, from that too) and
+    /// reported as damaged, never repaired.
+    /// </summary>
     /// <returns>
     /// The entries; or <see cref="RevocationRecordStatus.Unavailable"/> when the marker is missing or holds no id, the
-    /// directory can't be read or an entry is a symbolic link; or <see cref="RevocationRecordStatus.Invalid"/> when an
-    /// entry can't be parsed, its name doesn't match its content, or it is a revoke-all dated beyond this replica's clock.
+    /// directory can't be read or an entry is a symbolic link; or <see cref="RevocationRecordStatus.Invalid"/> when a file
+    /// that looks like an entry has a name that can't be read as one, or an entry revokes every key created before a date
+    /// beyond this replica's clock.
     /// </returns>
     public RevocationRecordReading Read()
     {
@@ -73,44 +78,70 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
             // A fresh object, because FileSystemInfo caches its first stat and an operator's chmod must be seen next time.
             var current = new DirectoryInfo(directory.FullName);
             bool writableByOthers = !OperatingSystem.IsWindows() && (current.UnixFileMode & WritableByOthers) != 0;
-            DateTimeOffset latest = DateTimeOffset.UtcNow + ContinuationKeyRing.MaxClockSkew;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset latest = now + ContinuationKeyRing.MaxClockSkew;
             var entries = new List<RevocationEntry>();
-            foreach (FileInfo file in current.EnumerateFiles(EntryPrefix + "*" + EntryExtension, SearchOption.TopDirectoryOnly))
+            var doubtful = new List<RevocationEntry>();
+            var damaged = new List<string>();
+            foreach (FileInfo file in current.EnumerateFiles(RevocationEntry.NamePattern, SearchOption.TopDirectoryOnly))
             {
                 // Entries hold only key ids and dates, so who can read them doesn't matter, and an SMB mount fixes every
                 // file's mode anyway. A link could lead anywhere; the gateway never writes one.
                 if (ContinuationKeyRingRepository.ExposureOf(file) == FileExposure.Link)
                 {
                     return RevocationRecordReading.Failed(
-                        RevocationRecordStatus.Unavailable, "A revocation record entry is a symbolic link; keep real entries in the record's directory.");
+                        RevocationRecordStatus.Unavailable, $"A revocation record entry ({file.Name}, in {Setting}) is a symbolic link; keep real entries in the record's directory.");
+                }
+
+                // Whatever such a file revokes is unknown, so nothing can be honoured until it is removed or renamed.
+                if (RevocationEntry.FromName(file.Name, now) is not { } named)
+                {
+                    return RevocationRecordReading.Failed(
+                        RevocationRecordStatus.Invalid,
+                        $"A file in the revocation record ({Setting}) looks like an entry but its name, {file.Name}, can't be read as one; no key is honoured until it is removed or renamed.");
                 }
 
                 writableByOthers |= !OperatingSystem.IsWindows() && (file.UnixFileMode & WritableByOthers) != 0;
-                if (RevocationEntry.Parse(file.Name, File.ReadAllBytes(file.FullName)) is not { } entry)
+                RevocationEntry? content = RevocationEntry.ParseContent(File.ReadAllBytes(file.FullName));
+                RevocationEntry entry = named;
+                if (content is not null && string.Equals(content.FileName, file.Name, StringComparison.Ordinal))
                 {
-                    return RevocationRecordReading.Failed(
-                        RevocationRecordStatus.Invalid,
-                        "A revocation record entry can't be read as a revocation, or its name doesn't match its content; no key is honoured until it is fixed.");
+                    entry = content;
+                }
+                else
+                {
+                    // Honoured from its name; a valid entry for something else in its content is honoured as well.
+                    damaged.Add(file.Name);
+                    if (content is not null)
+                    {
+                        doubtful.Add(content);
+                    }
                 }
 
                 // Every key created before it, including any key this replica could create now, would be revoked.
-                if (entry.Before > latest)
+                if (entry.Before > latest || (content is not null && content != entry && content.Before > latest))
                 {
                     return RevocationRecordReading.Failed(
                         RevocationRecordStatus.Invalid,
-                        "A revocation record entry revokes every key created before a date beyond this replica's clock; no key is honoured until it is removed or the clock is fixed.");
+                        $"A revocation record entry ({file.Name}, in {Setting}) revokes every key created before a date beyond this replica's clock; no key is honoured until it is removed or the clock is fixed.");
                 }
 
                 entries.Add(entry);
             }
 
-            return new RevocationRecordReading(RevocationRecordStatus.Read, entries, null) { WritableByOthers = writableByOthers };
+            return new RevocationRecordReading(RevocationRecordStatus.Read, entries, null)
+            {
+                WritableByOthers = writableByOthers,
+                Doubtful = doubtful,
+                Damaged = damaged,
+            };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, "The revocation record can't be read.");
+            return RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, $"The revocation record ({Setting}) can't be read.");
         }
     }
+
     /// <summary>Writes an entry owner-only under its final name in one step; an entry a peer already wrote is kept.</summary>
     /// <param name="entry">The entry to write.</param>
     /// <exception cref="IOException">The record isn't provisioned or can't be written.</exception>
@@ -129,6 +160,9 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
             using (FileStream stream = ContinuationKeyRingRepository.CreateOwnerOnly(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 stream.Write(entry.Content.Span);
+
+                // On disk before it gets its final name: after a power loss the name must never hold a partial entry.
+                stream.Flush(flushToDisk: true);
             }
 
             try
@@ -137,7 +171,7 @@ internal sealed class ContinuationRevocationRecord(DirectoryInfo directory) : IC
             }
             catch (IOException) when (File.Exists(final))
             {
-                // A peer recorded the same revocation first.
+                // A peer recorded the same revocation first, or a damaged entry holds the name: neither is overwritten.
             }
         }
         finally
@@ -157,17 +191,33 @@ internal sealed record RevocationRecordReading(RevocationRecordStatus Status, IR
     /// <summary>Gets a value indicating whether users other than the owner may write the directory or an entry (Linux).</summary>
     public bool WritableByOthers { get; init; }
 
+    /// <summary>Gets the valid entries found in damaged files' content, naming something else: refused, never recorded.</summary>
+    public IReadOnlyList<RevocationEntry> Doubtful { get; init; } = [];
+
+    /// <summary>Gets the names of the damaged entries, each honoured from its name.</summary>
+    public IReadOnlyList<string> Damaged { get; init; } = [];
+
     public static RevocationRecordReading Failed(RevocationRecordStatus status, string problem) => new(status, [], problem);
 }
 
 /// <summary>
 /// One revocation in the record: a key (<c>revoked-&lt;key id, N format&gt;.json</c>), or a revoke-all
 /// (<c>revoked-before-&lt;UTC ticks&gt;.json</c>) that revokes every key created before its date, as Data Protection's
-/// <c>RevokeAllKeys</c> does. Its name always matches its content.
+/// <c>RevokeAllKeys</c> does. The name is what identifies it: a file whose content is damaged is still honoured from its
+/// name.
 /// </summary>
 internal sealed class RevocationEntry
 {
+    /// <summary>
+    /// The pattern of every file that looks like an entry, whatever its extension: <c>revoked-x.jsn</c> is an entry whose
+    /// name can't be read, not a stray file to ignore.
+    /// </summary>
+    public const string NamePattern = Prefix + "*";
+
     private const int Version = 1;
+    private const string Prefix = "revoked-";
+    private const string BeforePrefix = "before-";
+    private const string Extension = ".json";
 
     private RevocationEntry(string fileName, Guid? key, DateTimeOffset? before, byte[] content)
     {
@@ -200,9 +250,41 @@ internal sealed class RevocationEntry
     /// </summary>
     public bool Revokes(Guid key, DateTimeOffset created) => Key == key || created < Before;
 
-    /// <summary>Parses an entry read from the record.</summary>
-    /// <returns>The entry, or <see langword="null"/> when it isn't one, or its name doesn't match its content.</returns>
-    public static RevocationEntry? Parse(string fileName, byte[] content)
+    /// <summary>
+    /// The revocation an entry's file name gives: <c>revoked-&lt;key id, N format&gt;.json</c> or
+    /// <c>revoked-before-&lt;UTC ticks&gt;.json</c>. Its content, written back only if the file disappears, is the
+    /// canonical one for that name.
+    /// </summary>
+    /// <param name="fileName">The file's name.</param>
+    /// <param name="seen">When this replica first saw it.</param>
+    /// <returns>The entry, or <see langword="null"/> when the name isn't an entry's.</returns>
+    public static RevocationEntry? FromName(string fileName, DateTimeOffset seen)
+    {
+        if (!fileName.StartsWith(Prefix, StringComparison.Ordinal) || !fileName.EndsWith(Extension, StringComparison.Ordinal)
+            || fileName.Length <= Prefix.Length + Extension.Length)
+        {
+            return null;
+        }
+
+        string body = fileName[Prefix.Length..^Extension.Length];
+        if (body.StartsWith(BeforePrefix, StringComparison.Ordinal))
+        {
+            string ticks = body[BeforePrefix.Length..];
+            return ticks.Length > 0 && ticks.All(char.IsAsciiDigit)
+                && long.TryParse(ticks, NumberStyles.None, CultureInfo.InvariantCulture, out long utcTicks) && utcTicks <= DateTimeOffset.MaxValue.UtcTicks
+                && new DateTimeOffset(utcTicks, TimeSpan.Zero) is var before
+                ? new RevocationEntry(fileName, null, before, Serialize(writer => writer.WriteString("before", Utc(before)), seen))
+                : null;
+        }
+
+        return Guid.TryParseExact(body, "N", out Guid key)
+            ? new RevocationEntry(fileName, key, null, Serialize(writer => writer.WriteString("key", key.ToString("D")), seen))
+            : null;
+    }
+
+    /// <summary>Parses an entry's content.</summary>
+    /// <returns>The entry it describes, under its canonical name, or <see langword="null"/> when the content isn't one.</returns>
+    public static RevocationEntry? ParseContent(byte[] content)
     {
         try
         {
@@ -232,25 +314,25 @@ internal sealed class RevocationEntry
             if (fields.TryGetValue("key", out JsonElement key))
             {
                 return key.ValueKind == JsonValueKind.String && Guid.TryParseExact(key.GetString(), "D", out Guid id)
-                    && string.Equals(fileName, KeyFileName(id), StringComparison.Ordinal)
-                    ? new RevocationEntry(fileName, id, null, content)
+                    ? new RevocationEntry(KeyFileName(id), id, null, content)
                     : null;
             }
 
             return fields.TryGetValue("before", out JsonElement before) && ParseUtc(before) is { } date
-                && string.Equals(fileName, BeforeFileName(date), StringComparison.Ordinal)
-                ? new RevocationEntry(fileName, null, date, content)
+                ? new RevocationEntry(BeforeFileName(date), null, date, content)
                 : null;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
         {
+            // Malformed JSON, or strings that can't be decoded (invalid UTF-8, a lone surrogate): damaged content, not a
+            // failure of the read.
             return null;
         }
     }
 
-    private static string KeyFileName(Guid key) => $"revoked-{key:N}.json";
+    private static string KeyFileName(Guid key) => $"{Prefix}{key:N}{Extension}";
 
-    private static string BeforeFileName(DateTimeOffset before) => string.Create(CultureInfo.InvariantCulture, $"revoked-before-{before.UtcTicks}.json");
+    private static string BeforeFileName(DateTimeOffset before) => string.Create(CultureInfo.InvariantCulture, $"{Prefix}{BeforePrefix}{before.UtcTicks}{Extension}");
 
     private static string Utc(DateTimeOffset value) => value.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
 

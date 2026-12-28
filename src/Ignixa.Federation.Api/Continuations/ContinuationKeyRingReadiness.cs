@@ -74,6 +74,12 @@ internal sealed record RevocationRecordState(RevocationRecordStatus Status, bool
     /// <summary>Gets the state of a shared ring without a revocation record.</summary>
     public static RevocationRecordState NotConfigured { get; } = new(RevocationRecordStatus.NotConfigured, false, null);
 
+    /// <summary>
+    /// Gets what is damaged in the record's entries, each honoured from its name, or <see langword="null"/>. It changes
+    /// nothing about what is refused; it needs an operator.
+    /// </summary>
+    public string? Damaged { get; init; }
+
     /// <summary>Gets a value indicating whether the record keeps the gate closed: invalid, or not yet reconciled since start.</summary>
     public bool ClosesGate => Status == RevocationRecordStatus.Invalid
         || (Status != RevocationRecordStatus.NotConfigured && !ReconciledSinceStart);
@@ -94,7 +100,8 @@ internal static class ContinuationKeyRingReadiness
         $"No revocation record: set {ContinuationKeyRingSettings.SectionName}:RevocationsPath, or a ring restored from a backup reinstates every key revoked since.";
 
     /// <summary>The readiness description before the revocation record has been reconciled since start.</summary>
-    public const string RecordNotReconciledMessage = "The revocation record hasn't been reconciled with the continuation key ring since this replica started.";
+    public const string RecordNotReconciledMessage =
+        $"The revocation record ({ContinuationKeyRingSettings.SectionName}:RevocationsPath) hasn't been reconciled with the continuation key ring since this replica started: no check has yet read both.";
 
     /// <summary>Decides readiness at <paramref name="now"/>, and the gate's deadline, from what the cycle knows.</summary>
     /// <param name="state">What the cycle knows.</param>
@@ -119,21 +126,50 @@ internal static class ContinuationKeyRingReadiness
             {
                 KeyRingOutcome.NotProvisioned => ContinuationKeyRingRepository.NotProvisioned,
                 KeyRingOutcome.Checked when state.Record.ClosesGate => RecordNotReconciledMessage,
-                KeyRingOutcome.Failed when gateUntil is null => "The continuation key ring can't be read or used.",
+                KeyRingOutcome.Failed when gateUntil is null => state.Problem ?? "The continuation key ring can't be read or used.",
                 _ => "The loaded continuation key has expired and the ring hasn't been read since.",
             }),
 
             // Known to lag: peers issue links it can't redeem. Only a probe that shows it has caught up clears this; an
             // outage doesn't.
             { Behind: { } behind } => HealthCheckResult.Unhealthy(behind),
-            { Outcome: KeyRingOutcome.NotProvisioned } => HealthCheckResult.Degraded($"{ContinuationKeyRingRepository.NotProvisioned} Serving with the keys already loaded."),
-            { Outcome: KeyRingOutcome.Failed } => HealthCheckResult.Degraded("The continuation key ring can't be read; serving with the keys already loaded."),
-            { Record.Status: RevocationRecordStatus.Unavailable } => HealthCheckResult.Degraded(
-                $"{state.Record.Problem ?? "The revocation record can't be read."} Refusing the revocations already known; new revocations in the ring still apply."),
-            { Record.Status: RevocationRecordStatus.NotConfigured } => HealthCheckResult.Degraded(RecordNotConfiguredMessage),
-            { Warnings: [var warning, ..] } => HealthCheckResult.Degraded(warning),
+
+            // Ready. Every condition that needs an operator is named, so one never hides another.
+            _ when DegradedReasons(state) is { Count: > 0 } reasons => HealthCheckResult.Degraded(string.Join(" ", reasons)),
             _ => HealthCheckResult.Healthy(),
         };
         return (readiness, gateUntil);
+    }
+
+    private static List<string> DegradedReasons(KeyRingState state)
+    {
+        var reasons = new List<string>();
+        switch (state.Outcome)
+        {
+            case KeyRingOutcome.NotProvisioned:
+                reasons.Add($"{ContinuationKeyRingRepository.NotProvisioned} Serving with the keys already loaded.");
+                break;
+            case KeyRingOutcome.Failed:
+                reasons.Add("The continuation key ring can't be read; serving with the keys already loaded.");
+                break;
+        }
+
+        switch (state.Record.Status)
+        {
+            case RevocationRecordStatus.Unavailable:
+                reasons.Add($"{state.Record.Problem ?? "The revocation record can't be read."} Refusing the revocations already known; new revocations in the ring still apply.");
+                break;
+            case RevocationRecordStatus.NotConfigured:
+                reasons.Add(RecordNotConfiguredMessage);
+                break;
+        }
+
+        if (state.Record.Damaged is { } damaged)
+        {
+            reasons.Add(damaged);
+        }
+
+        reasons.AddRange(state.Warnings);
+        return reasons;
     }
 }
