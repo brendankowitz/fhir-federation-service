@@ -1515,12 +1515,13 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
         }
     }
 
-    // A3.3c-1: the unit derives n from its frozen manifest, so a unit with a Placement member must allocate exactly n
-    // versions. Since A3.3c-2a it does, at its attempt insert (version 1 here), and is then refused by R2 just before COMMIT:
-    // the rollback leaves no SQL row and the counter unchanged. R2 now runs after the appends, so the unit's record and
-    // manifest stay in the store as orphans, noncanonical because no attempt row refers to them.
+    // A3.3c-2b: a Placement-stream change registered with no catalog write recorded beside it, as a catalog write that
+    // forgot to record its rows would leave, is refused at the freeze-time read-back: the recorded writes must be exactly
+    // what the unit's Placement-stream changes say it wrote. Nothing is appended, no range is allocated, and the rollback
+    // leaves no SQL row and the counter unchanged. (Before A3.3c-2b this unit reached R2 after allocating version 1; a real
+    // catalog write still does, in ACatalogChange_IsRefused_LeavesNoRow_AndConsumesNoVersion.)
     [Fact]
-    public async Task AUnitWithACatalogMember_IsRefusedBeforeCommit()
+    public async Task APlacementChangeWithNoRecordedCatalogWrite_IsRefusedAtTheReadBack()
     {
         await using TestDatabase db = await ActivatedAsync();
         var store = new DurableEvidenceStore();
@@ -1549,12 +1550,12 @@ public sealed class CommitSequenceTests(SqlServerContainer sql)
             return 0;
         }, Ct));
 
-        allocated.ShouldBe(1L, "the attempt insert allocated the range before R2 refused it");
-        refusedAt.ShouldBe(SqlUnitStage.CatalogCommitRefusal, "R2, after every earlier step passed");
+        allocated.ShouldBeNull("refused before the attempt insert");
+        refusedAt.ShouldBe(SqlUnitStage.CatalogReadBack, "the change names a write no catalog call recorded");
         (await RowsAsync(db)).ShouldBe(NoRows, "as before the unit");
         (await CounterAsync(db)).ShouldBe(counterBefore);
-        store.Count(Boundary.Record).ShouldBe(1, "the orphan record R2 leaves behind");
-        store.Count(Boundary.Manifest).ShouldBe(1, "the orphan manifest R2 leaves behind");
+        store.Count(Boundary.Record).ShouldBe(0, "the read-back runs before any append");
+        store.Count(Boundary.Manifest).ShouldBe(0);
     }
 
     // At freeze, before any evidence append, a reserved create pair recorded with the unit aborts it: rolled back, 503.

@@ -368,6 +368,31 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         _commitStarted = true;
         EvidenceDraft[] frozen = [.. evidence];
 
+        // At freeze, before the pair match and any evidence append (A3.3c-2b): every catalog row the unit wrote reads back,
+        // under F and K and before C, exactly as the catalog recorded it, and the recorded writes are exactly what the
+        // unit's Placement-stream changes say it wrote. A write is decided by the keys its OUTPUT returns, which a trigger
+        // that alters the stored row does not change; this is where such a row is refused.
+        try
+        {
+            CatalogRowsVerified = await CatalogReadBack.VerifyAsync(
+                    _connection, _transaction, _units.CommandTimeoutSeconds, _catalogWrites, _changes, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            // A store failure or the caller's cancellation, before COMMIT: payload-free, as every staging failure is.
+            RefusedAt = SqlUnitStage.CatalogReadBack;
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
+        if (!CatalogRowsVerified.Value)
+        {
+            RefusedAt = SqlUnitStage.CatalogReadBack;
+            await RollBackAsync().ConfigureAwait(false);
+            throw new PlacementUnavailableException();
+        }
+
         // At freeze, before any evidence append (Addendum 9 R3): the newly reserved pairs equal, as whole pairs (target and
         // epoch, sentinel, key, owner), exactly the pairs CreateEvidence.PairsOf derives from the claims this unit won. A
         // missing, extra, duplicate or differing pair aborts the unit.
