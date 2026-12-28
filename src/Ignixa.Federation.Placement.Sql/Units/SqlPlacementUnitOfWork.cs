@@ -18,8 +18,9 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// caller's drafts to those changes, appends every record and the manifest through <see cref="IEvidenceWriter"/> while
 /// F and K are held, persists the attempt, receipts, chain heads and pending membership in the same transaction,
 /// commits once, and settles its own attempt in a fresh transaction; only a verified seal makes the unit
-/// <see cref="PlacementUnitOutcome.CommittedAndSealed"/>. A change the unit cannot seal yet, a catalog change or an
-/// identity reservation (<see cref="RecordEffectiveChange"/>), is still refused: the unit rolls back without COMMIT.
+/// <see cref="PlacementUnitOutcome.CommittedAndSealed"/>. A catalog change (<see cref="RecordEffectiveChange"/>) commits
+/// only as far as a rebuild restores it: the per-kind rule (A3.3c-2c-2) refuses any other, and the unit rolls back without
+/// COMMIT.
 /// </para>
 /// <para>
 /// <b>Settle before any write.</b> An ordinary unit that found an unsettled attempt on one of its keys when it opened
@@ -701,14 +702,18 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
         _stage = SqlUnitStage.CatalogCommitRefusal;
 
-        // The catalog commit refusal (Addendum 9 R2), the last staging rule: only CommitTransactionAsync's preflight (the
-        // caller's cancellation and the liveness probe, RefusedAt = CommitPreflight), which writes nothing, runs between
-        // it and COMMIT. Its failure rolls everything back, the attempt, its allocated range and the counter included. A
-        // catalog unit has appended its evidence by now, which stays in the store as orphans, noncanonical because no
-        // attempt row refers to them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can
-        // rebuild commits (Assigned and Reserved members explained by a winning single create), and transitions and
-        // standalone assignments stay refused individually (Addendum 9 R2).
-        if (manifest.CatalogMutations.Count != 0 || _effectiveChanges.Count != 0)
+        // The per-kind rule (A3.3c-2c-2), in the slot of the catalog commit refusal it replaces (Addendum 9 R2), the last
+        // staging rule: only CommitTransactionAsync's preflight (the caller's cancellation and the liveness probe,
+        // RefusedAt = CommitPreflight), which writes nothing, runs between it and COMMIT. A unit with a placement member or
+        // an effective change commits only what RebuildUnit restores: genesis Assigned and Reserved placement members,
+        // genesis ClaimFacts and Claimed ledger members of no census claim, and effective changes matching the placement
+        // members one to one by record key (UnitChanges.CatalogCommitAllowed); the freeze-time match and placement coverage
+        // have already tied those members to the winning creates. Transitions, later members and anything unmatched stay
+        // refused. Its failure rolls everything back, the attempt, its allocated range and the counter included; the unit's
+        // evidence is appended by now and stays in the store as orphans, noncanonical because no attempt row refers to
+        // them. Under WORM storage they cannot be removed, so whether this rule moves to freeze, before any append, is
+        // decided with #168.
+        if (!UnitChanges.CatalogCommitAllowed(bound, _effectiveChanges))
         {
             throw new PlacementUnavailableException();
         }
