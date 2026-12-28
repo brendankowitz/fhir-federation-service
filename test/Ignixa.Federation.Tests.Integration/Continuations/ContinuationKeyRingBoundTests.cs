@@ -341,6 +341,65 @@ public sealed class ContinuationKeyRingBoundTests
         stalled.Status.ShouldBe(HealthStatus.Unhealthy, Describe(replica, stalled));
     }
 
+    // #191, point 5 (Copilot, :1185). The record capture is not ring work: a check whose record writes take longer than the
+    // whole ring budget still probes and reports, rather than ending in "ran out" every check.
+    [Fact]
+    public async Task SlowRecordCapture_DoesNotSpendTheRingBudget()
+    {
+        using var ring = new RingDirectory();
+        using var gate = new RecordGate();
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Bound with { RecordTimeout = TimeSpan.FromSeconds(6) }, configureServices: GateRecord(gate));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        ContinuationKeyGate keyGate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+
+        // Every check now has a revocation to record, and each write takes longer than the ring budget, then fails.
+        gate.WriteDelay = TimeSpan.FromSeconds(4.5);
+        gate.WriteFault = () => new IOException("The record's storage is full.");
+        ring.Revoke(Guid.NewGuid());
+        int attempted = Volatile.Read(ref gate.WritesAttempted);
+        await UntilAsync(replica, () => Task.FromResult(Volatile.Read(ref gate.WritesAttempted) >= attempted + 2), "two checks have each spent 4.5 s on the record", seconds: 60);
+        await UntilAsync(
+            replica,
+            () => Task.FromResult(keyGate.State.Outcome == KeyRingOutcome.Checked && Volatile.Read(ref gate.WritesAttempted) >= attempted + 3),
+            "a check that spent 4.5 s on the record still reports the ring checked",
+            seconds: 60);
+        string.Join(" ", keyGate.State.Warnings).ShouldNotContain("ran out", customMessage: Describe(replica));
+    }
+
+    // #191, point 5. The settle wait is not ring work either: a check that waits out the whole settle for Data Protection to
+    // load the current key (longer than the ring budget) reports the lag, rather than "ran out".
+    [Fact]
+    public async Task SettleWaitLongerThanTheRingBudget_DoesNotSpendIt()
+    {
+        using var ring = new RingDirectory();
+        using var open = new ManualResetEventSlim(initialState: true);
+        using var probes = new StuckProbes();
+        using SearchHost replica = Replica(
+            ring,
+            timing: Bound with { Settle = TimeSpan.FromSeconds(6) },
+            configureServices: services =>
+            {
+                GateKeyReads(open)(services);
+                ServiceDescriptor framework = services.Last(d => d.ServiceType == typeof(IKeyRingProvider));
+                services.AddSingleton<IKeyRingProvider>(sp => new StuckProbeRing(
+                    (IKeyRingProvider)(framework.ImplementationInstance ?? framework.ImplementationFactory?.Invoke(sp)
+                        ?? ActivatorUtilities.CreateInstance(sp, framework.ImplementationType!)),
+                    probes));
+            });
+        await FirstNextAsync(replica);
+        await CaughtUpAsync(replica);
+        ContinuationKeyGate keyGate = replica.Services.GetRequiredService<ContinuationKeyGate>();
+
+        // The probes never see the new key, so every check waits out the whole 6 s settle.
+        probes.ServeTheRingServedNow();
+        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+        await UntilAsync(
+            replica,
+            () => Task.FromResult(keyGate.State is { Outcome: KeyRingOutcome.Checked, Behind: not null }),
+            "a check that waited out the settle reports the lag, the ring checked",
+            seconds: 60);
+    }
+
     // 7. A read of the ring that hangs after reading a peer's revocation: that revocation is refused within the check, and
     // recorded, while the read is still stuck.
     [Fact]

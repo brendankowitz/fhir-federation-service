@@ -123,13 +123,14 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private ContinuationKeyRingRepository? _repository;
 
     // The ring part of a check (#176). Each ring call runs off the cycle and is waited for at most a call limit within one
-    // budget per check, which starts here. A call that overruns is given up on: counted until it returns, in a box of its
-    // own that its continuation decrements (the only state another thread writes), and while any is counted no ring write is
-    // made. Never more than two are outstanding: one more is allowed only once the latest given up on has been stuck for
-    // the ceiling. Reads given up on are kept with their sinks, so each later check refuses what they found.
+    // budget per check, which only the waits for ring calls spend. A call that overruns is given up on: counted until it
+    // returns, in a box of its own that its continuation decrements (the only state another thread writes), and while any is
+    // counted no ring write is made. Never more than two are outstanding: one more is allowed only once the latest given up
+    // on has been stuck for the ceiling. Reads given up on are kept with their sinks, so each later check refuses what they
+    // found.
     private const int MaxOutstandingRingCalls = 2;
     private readonly System.Runtime.CompilerServices.StrongBox<int> _ringCallsOutstanding = new();
-    private long _ringBudgetStarted;
+    private TimeSpan _ringBudgetLeft;
     private long _stuckRingCallStarted;
     private string? _stuckRingCall;
     private long _loggedStuckRingCall;
@@ -477,7 +478,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         // The ring's part of the check is bounded (#176): every ring call below waits at most a call limit, within this
         // budget. First, whatever reads given up on earlier have found since is refused; then, while one of them (or any
         // ring call given up on) is outstanding, the ring isn't called at all.
-        _ringBudgetStarted = Stopwatch.GetTimestamp();
+        _ringBudgetLeft = _timing.RingBudget;
         TakeInPendingReads();
         if (RingBusy() is { } busy)
         {
@@ -1225,7 +1226,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     /// <exception cref="RingStalled">The call overran, or the budget was spent before it could start.</exception>
     private T CallRing<TState, T>(string what, TState state, Func<TState, T> call, TimeSpan? limit, Func<Task<T>, Task>? overrun = null)
     {
-        TimeSpan left = _timing.RingBudget - Stopwatch.GetElapsedTime(_ringBudgetStarted);
+        // Only the time spent waiting for ring calls is spent from the budget: the record's capture, the settle wait for
+        // Data Protection's refresh and the cycle's own work between calls are not ring work.
+        TimeSpan left = _ringBudgetLeft;
         TimeSpan wait = limit is { } most && most < left ? most : left;
         if (wait <= TimeSpan.Zero)
         {
@@ -1242,6 +1245,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         catch (AggregateException)
         {
             returned = true;
+        }
+        finally
+        {
+            _ringBudgetLeft -= Stopwatch.GetElapsedTime(started);
         }
 
         if (!returned)
