@@ -87,8 +87,18 @@ public sealed class EvidenceManifestCodecTests
         string dependency = "{\"attemptId\":\"cccccccc-cccc-4ccc-8ccc-cccccccccccc\",\"contentHash\":\"" + new string('5', 64) + "\"}";
         string externalPredecessor = ",\"predecessor\":{\"blobName\":\"attempts/cccccccc-cccc-4ccc-8ccc-cccccccccccc/placement/"
             + new string('e', 64) + "/0000000002.json\",\"contentHash\":\"" + new string('2', 64) + "\"}";
+
+        // Reserved control keys (#180, Addendum 14): a well-formed class-5 and class-6 entry, so that where each is placed,
+        // and not its shape, is all the decoder can refuse. Each case below changes the known-answer bytes in one place.
+        string control5 = "{\"class\":5,\"keyed\":\"" + new string('4', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
+        string control6 = "{\"class\":6,\"keyed\":\"" + new string('4', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
+        string lastAffected = "{\"class\":4,\"keyed\":\"" + new string('3', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
         return new()
         {
+            { "controlKeys after dependencies", Kat[..^1] + ",\"controlKeys\":[" + control5 + "]}" },
+            { "controlKeys at the reserved position, with a well-formed class 5 entry", Kat.Replace(",\"dependencies\"", ",\"controlKeys\":[" + control5 + "],\"dependencies\"", StringComparison.Ordinal) },
+            { "an empty controlKeys at the reserved position", Kat.Replace(",\"dependencies\"", ",\"controlKeys\":[],\"dependencies\"", StringComparison.Ordinal) },
+            { "a class 6 entry in affectedKeys", Kat.Replace(lastAffected + "]", lastAffected + "," + control6 + "]", StringComparison.Ordinal) },
             { "a raw 0xFF byte in a blob name", StoredDocumentTheoryData.WithRawByte(Kat, "/ledger/", 0xFF) },
             { "whitespace between tokens", Kat.Replace("\"members\":[", "\"members\": [", StringComparison.Ordinal) },
             { "a trailing newline", Kat + "\n" },

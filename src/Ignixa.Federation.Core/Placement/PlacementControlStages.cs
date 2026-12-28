@@ -27,10 +27,12 @@ namespace Ignixa.Federation.Core.Placement;
 /// nonempty; duplicate shards are collapsed into one stage. <see cref="Union"/> keeps the stronger mode of each stage.
 /// </para>
 /// <para>
-/// A unit holds its stages only for its own transaction, but a control change is sealed later in a fresh unit. So a
-/// unit that changes control state persists its pending-seal membership under control keys (classes 5 and 6, never
-/// mutation locks) in the same transaction, and a unit that relies on control state reads that membership latest
-/// committed only after its stages are held, settling any unsealed control attempt instead of refusing.
+/// A unit holds its stages only for its own transaction, but a control change would be sealed later in a fresh unit.
+/// So a unit that changes control state will persist its pending-seal membership under control keys (classes 5 and 6,
+/// never mutation locks) in the same transaction, and a unit that relies on control state will read that membership
+/// latest committed only after its stages are held, settling any unsealed control attempt instead of refusing. The
+/// Part 1 candidate excludes control-bearing units: its manifest has no <c>controlKeys</c> member, which is reserved
+/// for control evidence (#187).
 /// </para>
 /// <para>Instances are immutable and safe to share across threads. Shard aliases are log labels, not secrets.</para>
 /// </remarks>

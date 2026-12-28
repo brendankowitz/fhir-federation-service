@@ -78,11 +78,11 @@ internal sealed class BlobEvidenceWriter : IEvidenceWriter
 
     /// <summary>Initializes a writer over an existing, operator-provisioned container.</summary>
     /// <param name="container">
-    /// The evidence container. It is used as given: never created, configured or deleted. Its client must read from the
-    /// primary only, built with no <see cref="BlobClientOptions.GeoRedundantSecondaryUri"/>: a client with a secondary
-    /// can answer a retried read from a lagging copy, whose 404 <c>BlobNotFound</c> this writer would take as absent
-    /// evidence. The SDK does not expose a client's options, so this writer cannot check it; the host wiring that builds
-    /// the client must (#113).
+    /// The evidence container. It is used as given: never created, configured or deleted. The host must build this
+    /// client without <see cref="BlobClientOptions.GeoRedundantSecondaryUri"/> (#113), so every read comes from the
+    /// primary: a client with a secondary can answer a retried read from a lagging copy, whose 404 <c>BlobNotFound</c>
+    /// this writer would take as absent evidence. The SDK does not expose a client's options, so this writer cannot
+    /// check it.
     /// </param>
     public BlobEvidenceWriter(BlobContainerClient container)
     {
