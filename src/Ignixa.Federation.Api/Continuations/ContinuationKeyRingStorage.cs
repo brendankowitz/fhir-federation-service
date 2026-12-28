@@ -113,18 +113,39 @@ internal sealed class ContinuationKeyRingRepository(DirectoryInfo directory, ILo
     }
 
     /// <summary>
-    /// The dates of the ring's revoke-alls (Data Protection's <c>RevokeAllKeys</c>: a <c>revocation</c> element naming key
-    /// <c>*</c>), which <see cref="IKey"/> doesn't expose: each revokes every key created before it.
+    /// The ring's revocation elements, which <see cref="IKey"/> doesn't tell apart: the dates of its revoke-alls (Data
+    /// Protection's <c>RevokeAllKeys</c>, a <c>revocation</c> naming key <c>*</c>, which revokes every key created before
+    /// it) and the keys revoked one by one.
     /// </summary>
     /// <exception cref="IOException">The ring can't be read.</exception>
-    /// <exception cref="FormatException">A revoke-all's date is malformed.</exception>
-    public IReadOnlyList<DateTimeOffset> RevokeAllDates() =>
-        [.. GetAllElements()
-            .Where(e => e.Name.LocalName == "revocation"
-                && e.Elements().Any(k => k.Name.LocalName == "key" && (string?)k.Attribute("id") == "*"))
-            .Select(e => System.Xml.XmlConvert.ToDateTimeOffset(
-                (string?)e.Elements().FirstOrDefault(d => d.Name.LocalName == "revocationDate") ?? throw new FormatException("A revoke-all has no date.")))];
+    /// <exception cref="FormatException">A revocation is malformed.</exception>
+    public RingRevocations Revocations()
+    {
+        var all = new List<DateTimeOffset>();
+        var keys = new HashSet<Guid>();
+        foreach (XElement revocation in GetAllElements().Where(e => e.Name.LocalName == "revocation"))
+        {
+            string id = (string?)revocation.Elements().FirstOrDefault(k => k.Name.LocalName == "key")?.Attribute("id")
+                ?? throw new FormatException("A revocation names no key.");
+            if (id == "*")
+            {
+                all.Add(System.Xml.XmlConvert.ToDateTimeOffset(
+                    (string?)revocation.Elements().FirstOrDefault(d => d.Name.LocalName == "revocationDate") ?? throw new FormatException("A revoke-all has no date.")));
+            }
+            else
+            {
+                keys.Add(Guid.Parse(id));
+            }
+        }
+
+        return new RingRevocations(all, keys);
+    }
 }
+
+/// <summary>The ring's revocation elements.</summary>
+/// <param name="RevokeAll">The date of each revoke-all; each revokes every key created strictly before it.</param>
+/// <param name="Keys">The keys revoked one by one.</param>
+internal sealed record RingRevocations(IReadOnlyList<DateTimeOffset> RevokeAll, IReadOnlySet<Guid> Keys);
 
 /// <summary>Who besides its owner can reach a file in the ring or the revocation record (Linux modes; links everywhere).</summary>
 internal enum FileExposure
@@ -280,18 +301,20 @@ internal sealed class ContinuationKeyGate(IDataProtectionProvider inner) : IData
     {
         public IDataProtector CreateProtector(string purpose) => new GatedProtector(inner.CreateProtector(purpose), gate);
 
+        // The serving provider issuing under a revoked key, or a closed gate, is retryable: a successor or a usable ring
+        // comes back. Neither ever issues a link.
         public byte[] Protect(byte[] plaintext)
         {
-            byte[] protectedData = gate.Usable ? inner.Protect(plaintext) : throw new InvalidOperationException("The continuation key ring has no usable key.");
-            return gate.IsRevoked(protectedData)
-                ? throw new InvalidOperationException("Data Protection protected with a revoked continuation key.")
-                : protectedData;
+            byte[] protectedData = gate.Usable ? inner.Protect(plaintext) : throw new ContinuationKeysUnavailableException();
+            return gate.IsRevoked(protectedData) ? throw new ContinuationKeysUnavailableException() : protectedData;
         }
 
-        // A payload without a readable header goes to the framework, which refuses it.
+        // A link under a revoked key is refused for good (400), whatever the gate's state; any other link while the gate is
+        // closed may still be good, so it is retryable (503). A payload without a readable header goes to the framework,
+        // which refuses it.
         public byte[] Unprotect(byte[] protectedData) =>
-            !gate.Usable ? throw new CryptographicException("The continuation key ring has no usable key.")
-            : gate.IsRevoked(protectedData) ? throw new CryptographicException("The continuation key has been revoked.")
+            gate.IsRevoked(protectedData) ? throw new CryptographicException("The continuation key has been revoked.")
+            : !gate.Usable ? throw new ContinuationKeysUnavailableException()
             : inner.Unprotect(protectedData);
     }
 

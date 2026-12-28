@@ -34,7 +34,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     // Data Protection's internal constants: a replica refreshes its cached ring at least daily, and a successor must reach
     // every replica 2 days before it activates. Its resolver accepts a key activating up to 5 minutes in the future.
     private static readonly TimeSpan SuccessorLead = TimeSpan.FromDays(1) + TimeSpan.FromDays(2);
-    private static readonly TimeSpan MaxClockSkew = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan MaxClockSkew = TimeSpan.FromMinutes(5);
 
     /// <summary>How long startup waits for the permission check before leaving it to the cycle.</summary>
     private static readonly TimeSpan StartupCheckLimit = TimeSpan.FromSeconds(10);
@@ -48,7 +48,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private readonly IServiceProvider _services;
     private readonly ContinuationKeyRingTiming _timing;
     private readonly ILogger<ContinuationKeyRing> _logger;
-    private readonly ContinuationRevocationRecord? _record;
+    private readonly IContinuationRevocationRecord? _record;
     private System.Runtime.CompilerServices.StrongBox<HealthCheckResult>? _fixed;
 
     // Owned by the cycle, which runs one pass at a time.
@@ -62,8 +62,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     private readonly Dictionary<string, RevocationEntry> _known = new(StringComparer.Ordinal);
     private readonly HashSet<Guid> _revoked = [];
     private bool _reconciled;
-    private bool _recordPlaced;
-    private int _recordLockMisses;
+    private volatile bool _recordPlaced;
+    private bool _warnedWritable;
+    private int _reRevokeLockMisses;
+    private Task? _recordCall;
     private RevocationRecordState _recordState;
 
     // Lag a probe showed in the cycle under way, before it published: a failure later in that cycle must keep it.
@@ -77,7 +79,7 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         _services = services;
         _timing = timing;
         _logger = logger;
-        _record = settings.Revocations is { } revocations ? new ContinuationRevocationRecord(revocations) : null;
+        _record = settings.Revocations is null ? null : services.GetRequiredService<IContinuationRevocationRecord>();
         _recordState = _record is null
             ? RevocationRecordState.NotConfigured
             : new RevocationRecordState(RevocationRecordStatus.Unavailable, false, "The revocation record hasn't been read yet.");
@@ -109,6 +111,11 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                     new ContinuationKeyRingRepository(settings.Directory!, loggers),
                     settings.Certificate is { } certificate ? new CertificateXmlEncryptor(certificate, loggers) : null);
             });
+            if (settings.Revocations is { } revocations)
+            {
+                services.AddSingleton<IContinuationRevocationRecord>(new ContinuationRevocationRecord(revocations));
+            }
+
             services.AddOptions<KeyManagementOptions>().Configure<SharedRing>((options, ring) =>
             {
                 ring.Replaced |= options.XmlRepository is not null || options.XmlEncryptor is not null;
@@ -337,6 +344,12 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             Observe(all);
         }
 
+        if (need == Need.First && clock is null && FutureRevokeAll(repository, DateTimeOffset.UtcNow) is { } future)
+        {
+            NoUsableKey($"A revoke-all in the continuation key ring or its revocation record is dated {future:O}, after this replica's clock ({DateTimeOffset.UtcNow:O}): it revokes every key created before then, so no key is created until it passes. Remove it, or check clock synchronisation.");
+            return;
+        }
+
         bool successorWaiting = false;
         if (need != Need.Nothing && clock is null && writable)
         {
@@ -527,23 +540,25 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     /// <summary>
-    /// Step one of each check (#134): reads the revocation record, and remembers every entry it holds.
+    /// Step one of each check (#134): reads the revocation record, and remembers every entry it holds. Every call to the
+    /// record is bounded, so a hung record mount never holds up the ring.
     /// </summary>
     /// <param name="record">The configured record.</param>
     /// <param name="missing">Entries this process has seen that the record no longer holds, to write back.</param>
     /// <returns>Whether the check goes on to the ring; when it doesn't, the state is already published.</returns>
-    private bool ReadRecord(ContinuationRevocationRecord record, out IReadOnlyList<RevocationEntry> missing)
+    private bool ReadRecord(IContinuationRevocationRecord record, out IReadOnlyList<RevocationEntry> missing)
     {
         missing = [];
-        if (!_recordPlaced && !PlaceRecord(startup: false))
-        {
-            return false;
-        }
-
-        RevocationRecordReading reading = record.Read();
+        RevocationRecordReading reading = ReadBounded(record);
         if (reading.Status != RevocationRecordStatus.Read && !string.Equals(reading.Problem, _recordState.Problem, StringComparison.Ordinal))
         {
             LogRecordRefused(_logger, reading.Problem!);
+        }
+
+        if (reading.WritableByOthers && !_warnedWritable)
+        {
+            _warnedWritable = true;
+            LogRecordWritableByOthers(_logger);
         }
 
         switch (reading.Status)
@@ -556,7 +571,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                 Apply(_state with { Record = _recordState });
                 return false;
             case RevocationRecordStatus.Unavailable:
-                // Reconciled before: the revoked set stands and only grows from the ring; captures wait for the record.
+                // Reconciled before: the revoked set stands and only grows from the ring, which this check still reads;
+                // revocations wait to be recorded until the record answers.
                 _recordState = new RevocationRecordState(RevocationRecordStatus.Unavailable, true, reading.Problem);
                 return true;
         }
@@ -572,10 +588,78 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         return true;
     }
 
+    /// <summary>Places the record if startup couldn't, then reads it; each call bounded by the record timeout.</summary>
+    private RevocationRecordReading ReadBounded(IContinuationRevocationRecord record)
+    {
+        if (!_recordPlaced)
+        {
+            RevocationRecordPlacement placement;
+            try
+            {
+                if (CallRecord(() => ContinuationKeyRingPlacement.Place(_settings.Directory!.FullName, _settings.Revocations!.FullName), out placement) is { } stuck)
+                {
+                    return RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, stuck);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, "The revocation record can't be read.");
+            }
+
+            if (!Placed(placement))
+            {
+                return RevocationRecordReading.Failed(RevocationRecordStatus.Invalid, RecordInsideRingMessage);
+            }
+        }
+
+        return CallRecord(record.Read, out RevocationRecordReading reading) is { } problem
+            ? RevocationRecordReading.Failed(RevocationRecordStatus.Unavailable, problem)
+            : reading;
+    }
+
     /// <summary>
-    /// Brings the ring and the record into line, under the ring lock and only when something needs writing: records each
-    /// revocation the record lacks, writes back each entry that disappeared from it, and revokes on the share each key the
-    /// record revokes but the ring holds unrevoked. None of this decides what the gate refuses, which was published before.
+    /// Runs one call to the revocation record off the cycle, for at most the record timeout. A call that overruns is
+    /// abandoned, and no other starts until it returns, so a hung mount never piles up calls or threads.
+    /// </summary>
+    /// <returns><see langword="null"/> when the call returned (its exception, if any, propagates); otherwise why not.</returns>
+    private string? CallRecord<T>(Func<T> call, out T result)
+    {
+        result = default!;
+        if (_recordCall is { IsCompleted: false })
+        {
+            return "The revocation record didn't answer: an earlier call to it hasn't returned yet.";
+        }
+
+        Task<T> task = Task.Run(call, CancellationToken.None);
+        _recordCall = task;
+        bool returned;
+        try
+        {
+            returned = task.Wait(_timing.RecordTimeout, CancellationToken.None);
+        }
+        catch (AggregateException)
+        {
+            returned = true;
+        }
+
+        if (!returned)
+        {
+            // Never awaited again: observe a later fault so it can't surface as an unobserved task exception.
+            _ = task.ContinueWith(
+                static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return $"The revocation record didn't answer within {_timing.RecordTimeout.TotalSeconds:0.#} s.";
+        }
+
+        result = task.GetAwaiter().GetResult();
+        return null;
+    }
+
+    /// <summary>
+    /// Brings the ring and the record into line, only when something needs doing. Records each revocation the record
+    /// lacks and writes back each entry that disappeared from it, without the ring lock: entries are created only when
+    /// absent, in one step, so replicas writing the same one agree. Revokes on the share, under the ring lock, each key
+    /// the record revokes but the ring holds unrevoked. None of this decides what the gate refuses, which was published
+    /// before.
     /// </summary>
     /// <returns>Warnings for readiness: work that couldn't be done this check and is retried on the next.</returns>
     private List<string> Reconcile(
@@ -591,64 +675,32 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         Dictionary<Guid, IKey> ring = all.ToDictionary(k => k.KeyId);
         bool Recorded(Guid id) => _known.Values.Any(e => e.Key == id || (ring.TryGetValue(id, out IKey? key) && e.Revokes(id, key.CreationDate)));
         bool capture = _revoked.Any(id => !Recorded(id));
-        IKey[] reinstated = [.. all.Where(k => !k.IsRevoked && _revoked.Contains(k.KeyId))];
-        if (!capture && missing.Count == 0 && reinstated.Length == 0)
+        if (_recordState.Status == RevocationRecordStatus.Read && (capture || missing.Count > 0)
+            && WriteRecord(_record, repository, ring, missing, capture, Recorded) is { } unwritten)
         {
-            _recordLockMisses = 0;
+            warnings.Add($"{Waiting}: {unwritten}");
+        }
+
+        IKey[] reinstated = [.. all.Where(k => !k.IsRevoked && _revoked.Contains(k.KeyId))];
+        if (reinstated.Length == 0 || !writable)
+        {
+            // A read-only ring refuses the key here and is already reported; a writable peer revokes it on the share.
+            _reRevokeLockMisses = 0;
             return warnings;
         }
 
-        const string Waiting = "A revocation waits to be recorded or applied to the ring; this replica refuses it meanwhile";
-        Created refused = Created.Unwritable;
-        using FileStream? held = writable ? TryLock(out refused) : null;
+        using FileStream? held = TryLock(out Created refused);
         if (held is null)
         {
-            // A read-only ring can't be locked; its replica refuses the keys locally and a writable peer records them.
-            if (refused == Created.Unwritable)
+            if (refused == Created.Busy && ++_reRevokeLockMisses >= SuccessorLockMissesReported)
             {
-                warnings.Add($"{Waiting}: the ring is read-only, so its lock can't be taken here.");
-            }
-            else if (++_recordLockMisses >= SuccessorLockMissesReported)
-            {
-                warnings.Add($"{Waiting}: the ring lock has been unavailable for {_recordLockMisses} checks.");
+                warnings.Add($"{Waiting}: the ring lock has been unavailable for {_reRevokeLockMisses} checks.");
             }
 
             return warnings;
         }
 
-        _recordLockMisses = 0;
-        if (_recordState.Status == RevocationRecordStatus.Read)
-        {
-            try
-            {
-                DateTimeOffset seen = DateTimeOffset.UtcNow;
-                if (capture)
-                {
-                    // A revoke-all is recorded as one, so a key a restore brings back that it covers is refused too.
-                    foreach (DateTimeOffset before in repository.RevokeAllDates().Where(d => !_known.Values.Any(e => e.Before == d)).Distinct())
-                    {
-                        Remember(_record, RevocationEntry.ForBefore(before, seen));
-                    }
-
-                    foreach (Guid id in _revoked.Where(id => !Recorded(id)).ToList())
-                    {
-                        Remember(_record, RevocationEntry.ForKey(id, seen));
-                    }
-                }
-
-                foreach (RevocationEntry entry in missing)
-                {
-                    _record.Write(entry);
-                    LogEntryWrittenBack(_logger, entry.FileName);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
-            {
-                LogRecordWriteFailed(_logger, ex.GetType().Name);
-                warnings.Add($"{Waiting}: the revocation record can't be written; retried every check.");
-            }
-        }
-
+        _reRevokeLockMisses = 0;
         foreach (IKey key in reinstated)
         {
             try
@@ -667,62 +719,120 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         return warnings;
     }
 
-    private void Remember(ContinuationRevocationRecord record, RevocationEntry entry)
-    {
-        record.Write(entry);
-        _known.TryAdd(entry.FileName, entry);
-        LogRevocationRecorded(_logger, entry.FileName);
-    }
+    private const string Waiting = "A revocation waits to be recorded or applied to the ring; this replica refuses it meanwhile";
 
-    /// <summary>Judges where the record sits at startup; one that can't be judged in time is left to the cycle.</summary>
-    /// <exception cref="InvalidOperationException">The record is the ring directory, inside it, or reaches it through a link.</exception>
-    private async Task PlaceRecordAtStartupAsync(CancellationToken cancellationToken)
+    /// <summary>Records the ring's new revocations and writes back missing entries, each write bounded.</summary>
+    /// <returns><see langword="null"/> when everything was written; otherwise why not, for readiness.</returns>
+    private string? WriteRecord(
+        IContinuationRevocationRecord record,
+        ContinuationKeyRingRepository repository,
+        Dictionary<Guid, IKey> ring,
+        IReadOnlyList<RevocationEntry> missing,
+        bool capture,
+        Func<Guid, bool> recorded)
     {
         try
         {
-            if (!await Task.Run(() => PlaceRecord(startup: true), CancellationToken.None).WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false))
+            var writes = new List<(RevocationEntry Entry, bool WrittenBack)>();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (capture)
             {
-                throw new InvalidOperationException($"{ContinuationKeyRingSettings.SectionName}: {RecordInsideRingMessage}");
+                // A revoke-all is recorded as one, so a key a restore brings back that it covers is refused too. One dated
+                // beyond the clock is a mistake, not a revocation to keep: neither it nor the keys only it revokes are
+                // recorded, and no key is created while it stands.
+                RingRevocations revocations = repository.Revocations();
+                DateTimeOffset latest = now + MaxClockSkew;
+                var dated = revocations.RevokeAll.Where(d => d <= latest).Distinct().ToList();
+                writes.AddRange(dated.Where(d => !_known.Values.Any(e => e.Before == d)).Select(d => (RevocationEntry.ForBefore(d, now), false)));
+                bool OnlyByAFutureRevokeAll(Guid id) =>
+                    ring.TryGetValue(id, out IKey? key) && key.IsRevoked && !revocations.Keys.Contains(id) && !dated.Any(d => key.CreationDate < d);
+                writes.AddRange(_revoked.Where(id => !recorded(id) && !OnlyByAFutureRevokeAll(id)
+                        && !dated.Any(d => ring.TryGetValue(id, out IKey? key) && key.CreationDate < d))
+                    .Select(id => (RevocationEntry.ForKey(id, now), false)));
             }
+
+            writes.AddRange(missing.Select(e => (e, true)));
+            foreach ((RevocationEntry entry, bool writtenBack) in writes)
+            {
+                if (CallRecord(() => { record.Write(entry); return true; }, out _) is { } stuck)
+                {
+                    return stuck;
+                }
+
+                _known.TryAdd(entry.FileName, entry);
+                if (writtenBack)
+                {
+                    LogEntryWrittenBack(_logger, entry.FileName);
+                }
+                else
+                {
+                    LogRevocationRecorded(_logger, entry.FileName);
+                }
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
+        {
+            LogRecordWriteFailed(_logger, ex.GetType().Name);
+            return "the revocation record can't be written; retried every check.";
+        }
+    }
+
+    /// <summary>
+    /// A revoke-all, in the ring or the record, dated after this replica's clock: it revokes every key created before
+    /// then, so a key created now would be revoked at once, and the next check would create another.
+    /// </summary>
+    private DateTimeOffset? FutureRevokeAll(ContinuationKeyRingRepository repository, DateTimeOffset now) =>
+        repository.Revocations().RevokeAll.Concat(_known.Values.Select(e => e.Before).OfType<DateTimeOffset>())
+            .Where(d => d > now).Max(d => (DateTimeOffset?)d);
+
+    /// <summary>Judges where the record sits at startup; one that can't be judged in time is left to the cycle.</summary>
+    /// <exception cref="InvalidOperationException">The record is the ring directory, or inside it.</exception>
+    private async Task PlaceRecordAtStartupAsync(CancellationToken cancellationToken)
+    {
+        RevocationRecordPlacement placement;
+        try
+        {
+            placement = await Task.Run(() => ContinuationKeyRingPlacement.Place(_settings.Directory!.FullName, _settings.Revocations!.FullName), CancellationToken.None)
+                .WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
         {
             // The cycle judges it before the record is first read, and the replica isn't ready until it has.
             LogCycleFailed(_logger, ex.GetType().Name);
+            return;
+        }
+
+        if (!Placed(placement))
+        {
+            throw new InvalidOperationException($"{ContinuationKeyRingSettings.SectionName}: {RecordInsideRingMessage}");
         }
     }
 
     /// <summary>
-    /// Judges where the record sits relative to the ring, after resolving links. Inside the ring is refused: the ring's
-    /// backups would hold it, and restoring one would roll it back too. On the ring's share it is allowed, with a warning.
+    /// Takes in where the record sits. Inside the ring is refused: the ring's backups would hold it, and restoring one
+    /// would roll it back too. On the ring's storage it is allowed, with a warning. A marker without an id can't be placed
+    /// yet; the record isn't provisioned until it has one, and it is placed then.
     /// </summary>
-    /// <returns>Whether the record may be used; when it may not and this isn't startup, the gate is closed.</returns>
-    private bool PlaceRecord(bool startup)
+    /// <returns>Whether the record may be used.</returns>
+    private bool Placed(RevocationRecordPlacement placement)
     {
-        RevocationRecordPlacement placement = ContinuationKeyRingPlacement.Place(_settings.Directory!.FullName, _settings.Revocations!.FullName);
-        if (placement == RevocationRecordPlacement.InsideRing)
+        switch (placement)
         {
-            if (!startup)
-            {
-                _recordState = new RevocationRecordState(RevocationRecordStatus.Invalid, _reconciled, RecordInsideRingMessage);
-                Apply(_state with { Record = _recordState });
-            }
-
-            return false;
+            case RevocationRecordPlacement.InsideRing:
+                return false;
+            case RevocationRecordPlacement.SameShare:
+                LogRecordOnRingShare(_logger);
+                break;
         }
 
-        if (placement == RevocationRecordPlacement.SameShare)
-        {
-            LogRecordOnRingShare(_logger);
-        }
-
-        _recordPlaced = true;
+        _recordPlaced = placement != RevocationRecordPlacement.Unknown;
         return true;
     }
 
     private const string RecordInsideRingMessage =
-        "RevocationsPath must not be the ring directory, inside it, or reach it through a link: the ring's backups would hold the record.";
-
+        "RevocationsPath must not be the ring directory or inside it (its ignixa-revocations.id marker was found in the ring): the ring's backups would hold the record.";
     private Created TryCreateUnderLock(IKeyManager keys, IDefaultKeyResolver resolver)
     {
         // Checked again just before the lock file may be created: the share may have been unmounted since the first look.
@@ -934,6 +1044,9 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The revocation record is on the same share as the key ring: restoring that whole share rolls the record back with the ring and defeats it. Keep it on separate storage.")]
     private static partial void LogRecordOnRingShare(ILogger logger);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "The revocation record's directory or an entry can be written by users other than the gateway's: whoever can write there can remove a revocation before a restart. Restrict it to the gateway's user where the storage allows.")]
+    private static partial void LogRecordWritableByOthers(ILogger logger);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "The revocation record can't be used: {Problem}")]
     private static partial void LogRecordRefused(ILogger logger, string problem);

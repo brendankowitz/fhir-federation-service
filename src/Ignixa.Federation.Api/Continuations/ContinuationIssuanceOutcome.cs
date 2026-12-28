@@ -25,4 +25,10 @@ internal enum ContinuationIssuanceOutcome
 
     /// <summary>The selected token cannot be published by the caller (503); no store operation was performed.</summary>
     TokenRejected,
+
+    /// <summary>
+    /// The continuation key ring has no usable key right now, or Data Protection still serves a revoked one (503); no
+    /// token was issued and the caller retries later.
+    /// </summary>
+    KeysUnavailable,
 }

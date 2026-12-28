@@ -790,6 +790,8 @@ internal sealed class PrimarySearch
                 return SearchOutcome.Invalid("The continuation is not valid.");
             case ContinuationRedemptionOutcome.StoreUnavailable:
                 return ContinuationStoreUnavailable();
+            case ContinuationRedemptionOutcome.KeysUnavailable:
+                return ContinuationKeysUnavailable();
             default:
                 throw new InvalidOperationException("Unhandled continuation redemption outcome.");
         }
@@ -1198,9 +1200,18 @@ internal sealed class PrimarySearch
             if (_continuations is null)
             {
                 byte[] bytes = frame.ToArray();
-                ContinuationIssue issue = predecessor is null
-                    ? _protector.Issue(binding, dependencies, bytes)
-                    : _protector.IssueSuccessor(predecessor, bytes);
+                ContinuationIssue issue;
+                try
+                {
+                    issue = predecessor is null
+                        ? _protector.Issue(binding, dependencies, bytes)
+                        : _protector.IssueSuccessor(predecessor, bytes);
+                }
+                catch (ContinuationKeysUnavailableException)
+                {
+                    return ContinuationKeysUnavailable();
+                }
+
                 if (issue.InlineToken is not { } inline)
                 {
                     return NextTooLarge();
@@ -1231,6 +1242,7 @@ internal sealed class PrimarySearch
                         ContinuationIssuanceOutcome.Gone => SearchOutcome.Gone(),
                         ContinuationIssuanceOutcome.StoreUnavailable => ContinuationStoreUnavailable(),
                         ContinuationIssuanceOutcome.TokenRejected => NextTooLarge(),
+                        ContinuationIssuanceOutcome.KeysUnavailable => ContinuationKeysUnavailable(),
                         _ => throw new InvalidOperationException("Unhandled continuation issuance outcome."),
                     };
                 }
@@ -1262,6 +1274,9 @@ internal sealed class PrimarySearch
         SearchOutcome.Error(StatusCodes.Status500InternalServerError, "exception", "The next page exceeds the continuation storage limit.");
 
     private static IResult ContinuationStoreUnavailable() => SearchOutcome.Unavailable("The continuation store is unavailable.");
+
+    // The key ring check found no usable key, or Data Protection still serves a revoked one: retryable, never a 500.
+    private static IResult ContinuationKeysUnavailable() => SearchOutcome.Unavailable("The continuation keys are unavailable; retry later.");
 
     /// <summary>
     /// Stages the includes of exactly the emitted page, on the request's own client and within what its budget has left:

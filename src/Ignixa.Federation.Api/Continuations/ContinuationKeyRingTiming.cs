@@ -9,6 +9,13 @@ internal sealed record ContinuationKeyRingTiming(TimeSpan Check, TimeSpan Retry)
     public static ContinuationKeyRingTiming Default { get; } = new(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(2));
 
     /// <summary>
+    /// Gets how long one read or write of the revocation record may take before the check treats the record as
+    /// unavailable and carries on with the ring. A call that overruns is abandoned, and no other record call starts until
+    /// it returns, so a hung mount never piles up calls.
+    /// </summary>
+    public TimeSpan RecordTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// Gets how long one cycle waits for Data Protection to load the current key after its cache is expired. The framework
     /// refreshes in the background and serves its old ring meanwhile, so without this wait every replica would report not
     /// ready at once at each rotation.

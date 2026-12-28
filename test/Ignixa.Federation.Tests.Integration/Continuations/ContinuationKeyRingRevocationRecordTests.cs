@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Shouldly;
 using static Ignixa.Federation.Tests.Integration.Continuations.KeyRingRig;
+using static Ignixa.Federation.Tests.Integration.Drills.DrillChecks;
 
 namespace Ignixa.Federation.Tests.Integration.Continuations;
 
@@ -148,8 +149,11 @@ public sealed class ContinuationKeyRingRevocationRecordTests
             TestContext.Current.CancellationToken);
 
         (await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy)).Description.ShouldNotBeNull().ShouldContain("revocation record");
-        (await replica.FollowAsync(issued)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
-        (await replica.GetAsync(PagedQuery)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+
+        // The gate is closed but the key isn't revoked: the link is still good, so the caller is told to retry, not to
+        // discard it; and no link is issued meanwhile.
+        ShouldBeOutcome(await replica.FollowAsync(issued), HttpStatusCode.ServiceUnavailable, "transient");
+        ShouldBeOutcome(await replica.GetAsync(PagedQuery), HttpStatusCode.ServiceUnavailable, "transient");
 
         File.Delete(bad);
         await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
@@ -246,8 +250,10 @@ public sealed class ContinuationKeyRingRevocationRecordTests
 
             await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
             CloseRefreshWindow(replica);
-            (await replica.FollowAsync(underCurrent)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
-            (await replica.GetAsync(PagedQuery)).StatusCode.ShouldNotBe(HttpStatusCode.OK);
+
+            // A link under the revoked key is refused for good; no new link can be issued yet, which is retryable.
+            (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            ShouldBeOutcome(await replica.GetAsync(PagedQuery), HttpStatusCode.ServiceUnavailable, "transient");
             ring.KeyFiles.Length.ShouldBe(1);
         }
 
@@ -344,24 +350,24 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         })).Message.ShouldContain("RevocationsPath must not be the ring directory");
     }
 
+    // Placement is judged by the marker's id, not by paths: the record reached through a link (a junction on Windows,
+    // which needs no privilege) that leads into the ring is found there, wherever the configured path seems to point.
     [Fact]
-    public void RecordReachingTheRingThroughALink_RefusesStartup_OnLinux()
+    public void RecordReachingTheRingThroughALinkOrJunction_RefusesStartup()
     {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "Symbolic links need no privilege on Linux only.");
         using var ring = new RingDirectory();
         DirectoryInfo elsewhere = Directory.CreateTempSubdirectory("ignixa-linked-record-");
         try
         {
             string inside = Directory.CreateDirectory(Path.Combine(ring.Path, "revocations")).FullName;
-            File.WriteAllText(Path.Combine(inside, ContinuationRevocationRecord.MarkerFileName), "record");
+            File.WriteAllText(Path.Combine(inside, ContinuationRevocationRecord.MarkerFileName), Guid.NewGuid().ToString());
+            string link = Path.Combine(elsewhere.FullName, "record");
+            CreateDirectoryLink(link, inside);
 
-            // configured -> elsewhere/link/revocations, with link -> the ring: lexically outside, really inside.
-            string link = Path.Combine(elsewhere.FullName, "link");
-            Directory.CreateSymbolicLink(link, ring.Path);
             Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
             {
                 Shared(setup, ring);
-                setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:RevocationsPath"] = Path.Combine(link, "revocations");
+                setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:RevocationsPath"] = link;
             })).Message.ShouldContain("RevocationsPath must not be the ring directory");
         }
         finally
@@ -370,6 +376,20 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         }
     }
 
+    [Fact]
+    public void RecordInsideTheRingSpelledInAnotherCase_RefusesStartup_OnWindows()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsWindows(), "Windows paths are case-insensitive.");
+        using var ring = new RingDirectory();
+        string inside = Directory.CreateDirectory(Path.Combine(ring.Path, "revocations")).FullName;
+        File.WriteAllText(Path.Combine(inside, ContinuationRevocationRecord.MarkerFileName), Guid.NewGuid().ToString());
+
+        Should.Throw<InvalidOperationException>(() => SearchHost.Start(setup =>
+        {
+            Shared(setup, ring);
+            setup.Settings[$"{ContinuationKeyRingSettings.SectionName}:RevocationsPath"] = inside.ToUpperInvariant();
+        })).Message.ShouldContain("RevocationsPath must not be the ring directory");
+    }
     [Fact]
     public async Task RecordReachedThroughALinkedDirectory_IsUsedWhereItReallyIs_OnLinux()
     {
@@ -402,40 +422,74 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         }
     }
 
-    [Theory]
-    [InlineData("readable-by-others")]
-    [InlineData("symbolic-link")]
-    public async Task EntryRefusedByTheFileRules_KeepsAFreshReplicaNotReady_OnLinux(string fault)
+    [Fact]
+    public async Task EntryThatIsASymbolicLink_KeepsAFreshReplicaNotReady_OnLinux()
     {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes and unprivileged symbolic links apply on Linux only.");
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unprivileged symbolic links apply on Linux only.");
         using var ring = new RingDirectory();
         using var elsewhere = new RecordDirectory(provisioned: false);
         RevocationEntry entry = RevocationEntry.ForKey(Guid.NewGuid(), DateTimeOffset.UtcNow);
         string path = Path.Combine(ring.Record.Path, entry.FileName);
-        if (fault == "symbolic-link")
-        {
-            string target = Path.Combine(elsewhere.Path, entry.FileName);
-            await File.WriteAllBytesAsync(target, entry.Content.ToArray(), TestContext.Current.CancellationToken);
-            File.CreateSymbolicLink(path, target);
-        }
-        else
-        {
-            WriteEntry(ring.Record, entry);
-            if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(path, OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
-            }
-        }
+        string target = Path.Combine(elsewhere.Path, entry.FileName);
+        await File.WriteAllBytesAsync(target, entry.Content.ToArray(), TestContext.Current.CancellationToken);
+        File.CreateSymbolicLink(path, target);
 
         using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
         HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Description?.Contains("revocation record entry", StringComparison.Ordinal) == true);
         health.Status.ShouldBe(HealthStatus.Unhealthy);
-        health.Description.ShouldNotBeNull().ShouldContain(fault == "symbolic-link" ? "symbolic link" : "readable by other users");
+        health.Description.ShouldNotBeNull().ShouldContain("symbolic link");
 
         File.Delete(path);
         await replica.WaitForReadinessAsync();
     }
 
+    // Entries hold only key ids and dates. On an SMB mount the mount fixes every file's mode (often 0777) and chmod does
+    // nothing, so refusing a readable entry would keep every restarting replica out of readiness for good.
+    [Fact]
+    public async Task EntryReadableByOthers_IsAccepted_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        string underRecorded;
+        Guid recorded;
+        using (SearchHost seed = Replica(ring, timing: Fast))
+        {
+            recorded = KeyOf(ring.KeyFiles.Single());
+            underRecorded = await FirstNextAsync(seed);
+        }
+
+        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+        WriteEntry(ring.Record, RevocationEntry.ForKey(recorded, DateTimeOffset.UtcNow));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.Record.EntryFor(recorded), OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        }
+
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        (await replica.FollowAsync(underRecorded)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+    }
+
+    // Whoever can write the record can remove a revocation before a restart: warned, never refused or degraded.
+    [Fact]
+    public async Task RecordWritableByOthers_StartsWithOneWarning_AndStaysHealthy_OnLinux()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes apply on Linux only.");
+        using var ring = new RingDirectory();
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(ring.Record.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+        }
+
+        using var warnings = new LogCapture();
+        using SearchHost replica = Replica(ring, timing: Fast, configureServices: services => services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(warnings));
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+
+        warnings.Messages.Count(m => m.Contains("can be written by users other than", StringComparison.Ordinal)).ShouldBe(1);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+    }
     [Fact]
     public void OwnEntries_AreOwnerOnlyWhateverTheUmask_OnLinux()
     {
@@ -636,7 +690,231 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         (await restarted.FollowAsync(await FirstNextAsync(restarted))).StatusCode.ShouldBe(HttpStatusCode.OK);
     }
 
+    // Fix 2: a revoke-all dated beyond the clock would revoke every key this replica could create, so none is created.
+    [Fact]
+    public async Task FutureRevokeAllEntry_ClosesTheGate_AndNoKeyIsCreated()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+        string issued = await FirstNextAsync(replica);
+
+        WriteEntry(ring.Record, RevocationEntry.ForBefore(DateTimeOffset.UtcNow + TimeSpan.FromHours(1), DateTimeOffset.UtcNow));
+
+        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Unhealthy);
+        health.Description.ShouldNotBeNull().ShouldContain("revocation record");
+        for (int check = 0; check < 10; check++)
+        {
+            ring.KeyFiles.Length.ShouldBe(1);
+            await Task.Delay(100, TestContext.Current.CancellationToken);
+        }
+
+        ShouldBeOutcome(await replica.FollowAsync(issued), HttpStatusCode.ServiceUnavailable, "transient");
+    }
+
+    [Fact]
+    public async Task FutureRevokeAllInTheRing_IsNotRecorded_AndNoKeyIsCreated()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        (await WaitForCheckedHealthAsync(replica)).Status.ShouldBe(HealthStatus.Healthy);
+
+        using (ServiceProvider writer = ring.Writer())
+        {
+            writer.GetRequiredService<IKeyManager>().RevokeAllKeys(DateTimeOffset.UtcNow + TimeSpan.FromHours(1), "test");
+        }
+
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Description?.Contains("after this replica's clock", StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Unhealthy);
+        for (int check = 0; check < 10; check++)
+        {
+            ring.KeyFiles.Length.ShouldBe(1);
+            ring.Record.Entries.ShouldBeEmpty();
+            await Task.Delay(100, TestContext.Current.CancellationToken);
+        }
+
+        ShouldBeOutcome(await replica.GetAsync(PagedQuery), HttpStatusCode.ServiceUnavailable, "transient");
+    }
+
+    // Fix 4: re-revoking on the share still takes the ring lock; a lock that stays busy is reported after three checks.
+    [Fact]
+    public async Task RecordedKeyWaitingOnABusyRingLock_IsRefused_AndDegradedAfterThreeChecks()
+    {
+        using var ring = new RingDirectory();
+        string underRecorded;
+        Guid recorded;
+        using (SearchHost seed = Replica(ring, timing: Fast))
+        {
+            recorded = KeyOf(ring.KeyFiles.Single());
+            underRecorded = await FirstNextAsync(seed);
+        }
+
+        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+        WriteEntry(ring.Record, RevocationEntry.ForKey(recorded, DateTimeOffset.UtcNow));
+        SearchHost replica;
+        await using (FileStream peer = ring.HoldLock())
+        {
+            replica = Replica(ring, timing: Fast);
+            HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
+            health.Description.ShouldNotBeNull().ShouldContain("ring lock has been unavailable for");
+            (await replica.FollowAsync(underRecorded)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            ring.IsRevokedOnTheShare(recorded).ShouldBeFalse();
+        }
+
+        using (replica)
+        {
+            await UntilAsync(() => Task.FromResult(ring.IsRevokedOnTheShare(recorded)), "the lock frees and the key is revoked on the share");
+            await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+        }
+    }
+
+    [Fact]
+    public async Task RecordOutageWhileTheRingLockIsHeld_IsDegraded_AndKeepsServing()
+    {
+        using var ring = new RingDirectory();
+        using SearchHost replica = Replica(ring, timing: Fast);
+        Guid revoked = KeyOf(ring.KeyFiles.Single());
+        string underRevoked = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+        ring.Revoke(revoked);
+        await UntilExistsAsync(ring.Record.EntryFor(revoked));
+
+        await using FileStream peer = ring.HoldLock();
+        Action end = Outage(ring.Record, "marker-hidden");
+        try
+        {
+            HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Degraded);
+            health.Description.ShouldNotBeNull().ShouldContain(ContinuationRevocationRecord.MarkerFileName);
+            (await replica.FollowAsync(underRevoked)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+        finally
+        {
+            end();
+        }
+    }
+
+    // Decision A: record I/O never holds up the ring. A record that never answers is an outage for a reconciled replica,
+    // which keeps refusing what it knows, keeps learning new revocations from the ring, and never piles up record calls.
+    [Fact]
+    public async Task RecordThatNeverAnswers_LeavesAReconciledReplicaDegraded_StillLearningRevocationsFromTheRing()
+    {
+        using var gate = new RecordGate();
+        using var ring = new RingDirectory();
+        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromMilliseconds(300) };
+        using SearchHost replica = Replica(ring, timing: timing, configureServices: GateRecord(gate));
+        Guid earlier = KeyOf(ring.KeyFiles.Single());
+        string underEarlier = await FirstNextAsync(replica);
+        Guid later = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underLater = await IssuedUnderAsync(replica, later);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        string underCurrent = await IssuedUnderAsync(replica, current);
+        ring.Revoke(earlier);
+        await UntilExistsAsync(ring.Record.EntryFor(earlier));
+
+        gate.Close();
+        int startedBefore = gate.Started;
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Status == HealthStatus.Degraded && h.Description?.Contains("revocation record", StringComparison.Ordinal) == true);
+        health.Description.ShouldNotBeNull().ShouldContain("didn't answer");
+        (await replica.FollowAsync(underEarlier)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        (await replica.FollowAsync(underCurrent)).StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        ring.Revoke(later);
+        await UntilAsync(async () => await RefusedAsync(replica, underLater), "a revocation made while the record hangs is refused");
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        (gate.Started - startedBefore).ShouldBeLessThanOrEqualTo(1, "no record call starts while the last one is stuck");
+        gate.MostAtOnce.ShouldBe(1);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Degraded);
+
+        gate.Open();
+        await UntilExistsAsync(ring.Record.EntryFor(later));
+        await WaitForHealthAsync(replica, h => h.Status == HealthStatus.Healthy);
+    }
+
+    [Fact]
+    public async Task RecordThatNeverAnswers_KeepsAFreshReplicaNotReady()
+    {
+        using var gate = new RecordGate();
+        using var ring = new RingDirectory();
+        gate.Close();
+        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromMilliseconds(300) };
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: timing, configureServices: GateRecord(gate));
+
+        HealthCheckResult health = await WaitForHealthAsync(replica, h => h.Description?.Contains("didn't answer", StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Unhealthy);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        (await KeyRingHealthAsync(replica)).Status.ShouldBe(HealthStatus.Unhealthy);
+        gate.Started.ShouldBe(1);
+
+        gate.Open();
+        await replica.WaitForReadinessAsync();
+    }
+
+    // Decision A: recording needs no ring lock, so a replica whose ring is read-only still records what the ring revokes.
+    [Fact]
+    public async Task ReadOnlyRing_StillRecordsItsRevocations()
+    {
+        using var ring = new RingDirectory();
+        using var elsewhere = new RecordDirectory();
+        Guid revoked;
+        using (SearchHost seed = Replica(ring, timing: Fast, record: elsewhere))
+        {
+            revoked = KeyOf(ring.KeyFiles.Single());
+        }
+
+        ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90));
+        ring.Revoke(revoked);
+        ring.MakeReadOnly();
+        try
+        {
+            using SearchHost replica = Replica(ring, timing: Fast);
+            await UntilExistsAsync(ring.Record.EntryFor(revoked));
+        }
+        finally
+        {
+            ring.Restore();
+        }
+    }
+
+    // Decision B: the marker carries the record's identity; an empty one is no marker.
+    [Fact]
+    public async Task MarkerWithoutAnId_IsNotProvisioned()
+    {
+        using var ring = new RingDirectory();
+        await File.WriteAllTextAsync(ring.Record.MarkerPath, "  ", TestContext.Current.CancellationToken);
+
+        using SearchHost replica = Replica(ring, waitForReadiness: false, timing: Fast);
+        HealthCheckResult health = await WaitForHealthAsync(
+            replica, h => h.Description?.Contains(ContinuationRevocationRecord.MarkerFileName, StringComparison.Ordinal) == true);
+        health.Status.ShouldBe(HealthStatus.Unhealthy);
+
+        await File.WriteAllTextAsync(ring.Record.MarkerPath, Guid.NewGuid().ToString(), TestContext.Current.CancellationToken);
+        await replica.WaitForReadinessAsync();
+    }
+
     private static Guid KeyOf(string keyFile) => Guid.Parse(Path.GetFileNameWithoutExtension(keyFile)["key-".Length..]);
+
+    // A directory link any user can create: a junction on Windows, a symbolic link elsewhere.
+    private static void CreateDirectoryLink(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateSymbolicLink(link, target);
+            return;
+        }
+
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe")
+        {
+            ArgumentList = { "/c", "mklink", "/J", link, target },
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+        })!;
+        mklink.WaitForExit(TimeSpan.FromSeconds(30)).ShouldBeTrue();
+        mklink.ExitCode.ShouldBe(0);
+    }
 
     private static void WriteEntry(RecordDirectory record, RevocationEntry entry) =>
         File.WriteAllBytes(Path.Combine(record.Path, entry.FileName), entry.Content.ToArray());

@@ -22,7 +22,7 @@ internal static class KeyRingRig
     public const string PagedQuery = "/Patient?name=Orchid&_count=1";
 
     /// <summary>A cycle fast enough for a test to watch several passes.</summary>
-    public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100));
+    public static readonly ContinuationKeyRingTiming Fast = new(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100)) { RecordTimeout = TimeSpan.FromSeconds(2) };
 
     public static SearchHost Replica(
         RingDirectory ring,
@@ -191,6 +191,34 @@ internal static class KeyRingRig
             (IKeyManager)ring.ImplementationFactory!(sp), open, failWrites ?? (() => false), writesOpen, onRead, frameworkRefreshesOpen, failFrameworkRefreshes, frameworkRefreshDelay));
     };
 
+    /// <summary>
+    /// Replaces the revocation record's storage with one whose every call can be held, standing in for a hung record mount.
+    /// </summary>
+    public static Action<IServiceCollection> GateRecord(RecordGate gate) => services =>
+    {
+        ServiceDescriptor record = services.Last(d => d.ServiceType == typeof(IContinuationRevocationRecord));
+        services.AddSingleton<IContinuationRevocationRecord>(new GatedRecord((IContinuationRevocationRecord)record.ImplementationInstance!, gate));
+    };
+
+    private sealed class GatedRecord(IContinuationRevocationRecord inner, RecordGate gate) : IContinuationRevocationRecord
+    {
+        public RevocationRecordReading Read()
+        {
+            using (gate.Enter())
+            {
+                return inner.Read();
+            }
+        }
+
+        public void Write(RevocationEntry entry)
+        {
+            using (gate.Enter())
+            {
+                inner.Write(entry);
+            }
+        }
+    }
+
     private sealed class GatedKeyManager(
         IKeyManager inner,
         ManualResetEventSlim open,
@@ -236,6 +264,48 @@ internal static class KeyRingRig
         public void RevokeAllKeys(DateTimeOffset revocationDate, string? reason = null) => inner.RevokeAllKeys(revocationDate, reason);
 
         public void RevokeKey(Guid keyId, string? reason = null) => inner.RevokeKey(keyId, reason);
+    }
+}
+
+/// <summary>Holds revocation record calls while closed, and counts how many started and how many ran at once.</summary>
+internal sealed class RecordGate : IDisposable
+{
+    private readonly ManualResetEventSlim _open = new(initialState: true);
+    private int _started;
+    private int _running;
+    private int _mostAtOnce;
+
+    public int Started => Volatile.Read(ref _started);
+
+    public int MostAtOnce => Volatile.Read(ref _mostAtOnce);
+
+    /// <summary>Makes every record call from now on hang until <see cref="Open"/>.</summary>
+    public void Close() => _open.Reset();
+
+    public void Open() => _open.Set();
+
+    public IDisposable Enter()
+    {
+        Interlocked.Increment(ref _started);
+        int running = Interlocked.Increment(ref _running);
+        int most;
+        while (running > (most = Volatile.Read(ref _mostAtOnce)) && Interlocked.CompareExchange(ref _mostAtOnce, running, most) != most)
+        {
+        }
+
+        _open.Wait();
+        return new Exit(this);
+    }
+
+    public void Dispose()
+    {
+        _open.Set();
+        _open.Dispose();
+    }
+
+    private sealed class Exit(RecordGate gate) : IDisposable
+    {
+        public void Dispose() => Interlocked.Decrement(ref gate._running);
     }
 }
 
@@ -450,7 +520,7 @@ internal sealed class RecordDirectory : TemporaryDirectory
     {
         if (provisioned)
         {
-            File.WriteAllText(MarkerPath, "test record");
+            File.WriteAllText(MarkerPath, Guid.NewGuid().ToString());
         }
     }
 

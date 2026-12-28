@@ -1,26 +1,42 @@
+using System.Globalization;
+using System.Text;
+
 namespace Ignixa.Federation.Api.Continuations;
 
 /// <summary>Where the revocation record sits relative to the key ring (design §7.4.1, #134).</summary>
 internal enum RevocationRecordPlacement
 {
-    /// <summary>On a different mount from the ring: a restore of the ring's share leaves the record alone.</summary>
+    /// <summary>The record's marker has no id yet, so it can't be placed; the record isn't provisioned either.</summary>
+    Unknown,
+
+    /// <summary>On different storage from the ring, as far as this host can tell.</summary>
     Separate,
 
-    /// <summary>On the ring's mount: allowed, but a restore of that whole share also rolls the record back.</summary>
+    /// <summary>On the ring's storage: allowed, but restoring that whole share also rolls the record back.</summary>
     SameShare,
 
-    /// <summary>The ring directory itself, or inside it once links are resolved: the ring's backups would hold it.</summary>
+    /// <summary>The ring directory itself, or inside it: the ring's backups would hold the record.</summary>
     InsideRing,
 }
 
 /// <summary>
-/// Judges the record's directory against the ring's where both really are, after resolving every symbolic link in either
-/// path as the system would (a <c>..</c> after a link climbs out of the link's target, not out of the link).
+/// Judges the record's directory against the ring's. "Inside" is decided by identity, not by paths: the record's marker
+/// holds a random id, and the ring directory is searched for a marker with that id, so a record reached through a link, a
+/// junction or another spelling of the path is still found. "Same share" compares the storage each path really lives on.
 /// </summary>
 internal static class ContinuationKeyRingPlacement
 {
+    // The ring is a flat directory of key files; a deeper search is bounded so a ring holding something large can't stall
+    // startup. Links and junctions under the ring aren't followed: a backup normally stores a link, not what it leads to.
+    private const int MaxSearchDepth = 8;
+    private const int MaxMarkersExamined = 100;
+
     // As Linux's own limit on links followed while resolving one path.
     private const int MaxLinks = 40;
+
+    private static readonly string[] NetworkFileSystems = ["cifs", "smb3", "smbfs", "nfs", "nfs4"];
+
+    private static readonly System.Buffers.SearchValues<char> OctalDigits = System.Buffers.SearchValues.Create("01234567");
 
     private static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
@@ -28,17 +44,68 @@ internal static class ContinuationKeyRingPlacement
     /// <param name="ring">The ring's configured directory.</param>
     /// <param name="record">The record's configured directory.</param>
     /// <returns>Where the record sits.</returns>
-    /// <exception cref="IOException">A path can't be resolved, for example through a loop of links.</exception>
+    /// <exception cref="IOException">A path or marker can't be read.</exception>
+    /// <exception cref="UnauthorizedAccessException">A marker can't be read.</exception>
     public static RevocationRecordPlacement Place(string ring, string record)
     {
-        string realRing = RealPath(ring);
-        string realRecord = RealPath(record);
-        if (IsWithin(realRecord, realRing))
+        if (ContinuationRevocationRecord.MarkerId(record) is not { } id)
+        {
+            return RevocationRecordPlacement.Unknown;
+        }
+
+        if (HoldsMarker(ring, id))
         {
             return RevocationRecordPlacement.InsideRing;
         }
 
-        return string.Equals(MountOf(realRing), MountOf(realRecord), PathComparison) ? RevocationRecordPlacement.SameShare : RevocationRecordPlacement.Separate;
+        return OnSameStorage(ring, record) ? RevocationRecordPlacement.SameShare : RevocationRecordPlacement.Separate;
+    }
+
+    private static bool HoldsMarker(string ring, string id)
+    {
+        if (!Directory.Exists(ring))
+        {
+            return false;
+        }
+
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            MaxRecursionDepth = MaxSearchDepth,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = true,
+            MatchType = MatchType.Simple,
+            MatchCasing = MatchCasing.PlatformDefault,
+        };
+        foreach (string marker in Directory.EnumerateFiles(ring, ContinuationRevocationRecord.MarkerFileName, options).Take(MaxMarkersExamined))
+        {
+            if (string.Equals(ContinuationRevocationRecord.MarkerId(Path.GetDirectoryName(marker)!), id, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Linux: the filesystem each path's mount comes from (its device, or for a network share, the share), from
+    // /proc/self/mountinfo. Windows: the volume or UNC share root. Elsewhere, or when neither is available: the longest
+    // mount point DriveInfo lists. A snapshot of one backing volume exposed as two shares can't be seen from here.
+    private static bool OnSameStorage(string ring, string record)
+    {
+        string realRing = RealPath(ring);
+        string realRecord = RealPath(record);
+        if (OperatingSystem.IsLinux() && MountOf(realRing) is { } ringMount && MountOf(realRecord) is { } recordMount)
+        {
+            return ringMount.SameStorage(recordMount);
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return string.Equals(Path.GetPathRoot(realRing), Path.GetPathRoot(realRecord), StringComparison.OrdinalIgnoreCase);
+        }
+
+        return string.Equals(DriveRootOf(realRing), DriveRootOf(realRecord), PathComparison);
     }
 
     /// <summary>
@@ -102,9 +169,74 @@ internal static class ContinuationKeyRingPlacement
         return string.Equals(path, directory, PathComparison) || path.StartsWith(root, PathComparison);
     }
 
-    // The longest mount point holding the path, as the system lists them; a path under none (a UNC share on Windows) is
-    // judged by its own root.
-    private static string MountOf(string realPath) =>
+    private static string DriveRootOf(string realPath) =>
         DriveInfo.GetDrives().Select(d => d.RootDirectory.FullName).Where(root => IsWithin(realPath, root)).MaxBy(root => root.Length)
         ?? Path.GetPathRoot(realPath)!;
+
+    // The mount holding the path: the longest mount point it falls under. Null when mountinfo can't be read.
+    private static Mount? MountOf(string realPath)
+    {
+        string[] lines;
+        try
+        {
+            lines = File.ReadAllLines("/proc/self/mountinfo");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        return lines.Select(Mount.Parse).OfType<Mount>().Where(m => IsWithin(realPath, m.Point)).MaxBy(m => m.Point.Length);
+    }
+
+    /// <summary>One line of <c>/proc/self/mountinfo</c>: the mount point, its device, filesystem type and source.</summary>
+    private sealed record Mount(string Point, string Device, string Type, string Source)
+    {
+        // Fields: id, parent, major:minor, root, mount point, options, optional fields..., "-", type, source, options.
+        public static Mount? Parse(string line)
+        {
+            string[] fields = line.Split(' ');
+            int separator = Array.IndexOf(fields, "-");
+            return separator > 4 && fields.Length > separator + 2
+                ? new Mount(Unescape(fields[4]), fields[2], fields[separator + 1], Unescape(fields[separator + 2]))
+                : null;
+        }
+
+        // One device is one filesystem, wherever it is mounted. Two mounts of one network share can carry different
+        // devices, so for those the share itself is compared: an SMB share by its //server/share root.
+        public bool SameStorage(Mount other) =>
+            Device == other.Device
+            || (string.Equals(Type, other.Type, StringComparison.Ordinal) && NetworkFileSystems.Contains(Type)
+                && string.Equals(ShareRoot(), other.ShareRoot(), StringComparison.OrdinalIgnoreCase));
+
+        private string ShareRoot() =>
+            Source.StartsWith("//", StringComparison.Ordinal) && Source[2..].Split('/') is [var server, var share, ..]
+                ? $"//{server}/{share}"
+                : Source;
+
+        // The kernel escapes space, tab, newline and backslash as three octal digits.
+        private static string Unescape(string field)
+        {
+            if (!field.Contains('\\', StringComparison.Ordinal))
+            {
+                return field;
+            }
+
+            var text = new StringBuilder(field.Length);
+            for (int i = 0; i < field.Length; i++)
+            {
+                if (field[i] == '\\' && i + 3 < field.Length && !field.AsSpan(i + 1, 3).ContainsAnyExcept(OctalDigits))
+                {
+                    text.Append((char)Convert.ToInt32(field.Substring(i + 1, 3), 8));
+                    i += 3;
+                }
+                else
+                {
+                    text.Append(field[i]);
+                }
+            }
+
+            return text.ToString();
+        }
+    }
 }

@@ -104,7 +104,8 @@ See [configure the key ring](server-paging.md#configure-the-key-ring) for the se
 **Detection.**
 - Rotation raises no alert. A replica creates the successor 3 days before the current key expires, and every replica issues under it once it becomes current.
 - A lost, unreadable or unprovisioned ring makes the `continuation-keys` check Unhealthy (or Degraded while a loaded key is still valid). `FederationReplicaNotReady` fires with `check="continuation-keys"`.
-- A revocation record (`RevocationsPath`) that a replica hasn't read since it started, or that holds an entry it can't parse, makes the check Unhealthy; one it can't read after that is Degraded. The health description names the record and its setting.
+- A revocation record (`RevocationsPath`) that a replica hasn't read since it started (marker missing or without an id, unreadable, or not answering within 5 s), or that holds an entry it can't parse or that is dated beyond the clock, makes the check Unhealthy; one it can't read after that is Degraded. The health description names the record and its setting.
+- A search or `next` GET that needs the key ring while it has no usable key answers **503 `transient`**; only a link under a revoked key is 400.
 - Clients start getting 400 `invalid` on `next` links that worked before.
 
 **Impact.**
@@ -125,8 +126,8 @@ See [configure the key ring](server-paging.md#configure-the-key-ring) for the se
    3. **Repeat every revocation made since the backup was taken.** The record covers every revocation a replica saw, but not one made and rolled back before any replica's next check.
    4. Start replicas. If the restored keys are all expired, revoked or undecryptable, one replica creates a new key under the lock and the others take it.
 4. **No backup.** Provision a new directory and its marker, and start the replicas. Tell clients to restart their searches.
-5. **Removing a mistaken revocation record entry.** Running replicas write a deleted entry back, which is the safe direction. To remove one: stop every replica, delete the entry file (`revoked-<key id>.json` or `revoked-before-<ticks>.json`), then start them. If the key was also revoked on the share, that revocation stays.
-6. **Revocation record unreadable** (marker missing, storage unmounted or denied). Running replicas stay ready (Degraded) and keep refusing what they know; a replica that restarts meanwhile stays not ready. Restore access to the record; no restart is needed. A corrupt or misnamed entry makes every replica not ready: fix or remove that one file.
+5. **Removing a mistaken revocation record entry.** Running replicas write a deleted entry back, which is the safe direction. To remove one: stop every replica, delete the entry file (`revoked-<key id>.json` or `revoked-before-<ticks>.json`), then start them. If the key was also revoked on the share, that revocation stays. The same steps are all anyone needs, so **whoever can write the record's directory can remove a revocation before a restart**: keep it writable by the gateway's user only where the storage allows (replicas warn once when it isn't).
+6. **Revocation record unreadable** (marker missing or without an id, storage unmounted, denied or hung). Running replicas stay ready (Degraded), keep refusing what they know and keep reading the ring; a replica that restarts meanwhile stays not ready. Restore access to the record; no restart is needed. A corrupt or misnamed entry, or a revoke-all dated beyond the clock, makes every replica not ready: fix or remove that one file. A revoke-all in the ring dated beyond the clock leaves every replica without a usable key, creating none, until it is removed or the date passes.
 
 **Verification.**
 - `continuation-keys` is Healthy on every replica, and `/health/ready` is 200.

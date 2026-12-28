@@ -14,8 +14,11 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   ring or the record revokes, records the ring's new revocations (one owner-only file per key, or per revoke-all), writes
   back an entry that disappears, and revokes a recorded key on the share again, so restoring the ring from a backup taken
   before a revocation no longer brings the key back. A replica is not ready until it has read the record since start;
-  later, an unreadable record is Degraded and a corrupt entry is Unhealthy. Startup refuses a record inside the ring and
-  warns when it shares the ring's mount; a shared ring without one is Degraded with a startup warning.
+  later, an unreadable or hung record is Degraded (every record call is bounded) and a corrupt, misnamed or future-dated
+  entry is Unhealthy. The record's marker holds a random id: startup refuses a record whose marker is found in the ring,
+  and warns when it shares the ring's storage; a shared ring without one is Degraded with a startup warning. Recording
+  needs no ring lock; only re-revoking on the share does. While the ring has no usable key, searches and `next` GETs
+  answer 503 `transient` instead of 500 or 400, except a link under a revoked key (400).
 - **High-availability drills A2, A3 and A4, and the recovery runbook.** `test/Ignixa.Federation.Tests.Integration/Drills`
   runs, in the normal suite, a lost and restored continuation store, a caller signing-key rotation and discovery
   outage, a continuation key-ring rotation, revocation, backup and restore, and a slow, flaky, down or unauthorised
