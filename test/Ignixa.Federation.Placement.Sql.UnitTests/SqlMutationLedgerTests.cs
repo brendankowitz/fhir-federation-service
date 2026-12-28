@@ -352,7 +352,7 @@ public sealed class SqlMutationLedgerTests
     {
         string recordKey = new('2', 64);
         ProtectedPayload payload = claim.Seal(BindingProtector.Instance, recordKey, ClaimActivation, image);
-        return (ClaimFactsRecord(recordKey, ClaimActivation, payload), image.WithClaimFactsHash(payload.ComputeCiphertextHash()));
+        return (ClaimFactsRecord(recordKey, ClaimActivation, payload), image.WithClaimFactsHash(payload.ComputePayloadHash()));
     }
 
     private static EvidenceRecord ClaimFactsRecord(string recordKey, Guid activation, ProtectedPayload payload) =>
@@ -374,7 +374,7 @@ public sealed class SqlMutationLedgerTests
     private static (SqlMutationLedger.StoredIntent Stored, LedgerReplayFacts Facts, EvidenceRecord Claimed, EvidenceRecord ClaimFacts) AgreeingClaim()
     {
         ProtectedPayload payload = ProtectedPayload.Seal(PassThrough.Instance, 1, "claim facts"u8, "associated data"u8);
-        string claimFactsHash = payload.ComputeCiphertextHash();
+        string claimFactsHash = payload.ComputePayloadHash();
         var facts = new LedgerReplayFacts(
             StableCaller, "update", Token, new string('b', 64), new string('c', 64), new string('d', 64), Admission, [Identity], claimFactsHash);
         (SqlMutationLedger.StoredIntent stored, _) = Row("update");

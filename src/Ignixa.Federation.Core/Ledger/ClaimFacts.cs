@@ -256,7 +256,7 @@ public sealed class ClaimFacts
     /// <param name="recordKey">The claim-facts chain's record key.</param>
     /// <param name="activationId">The activation the record is written under.</param>
     /// <param name="replay">The claim's replay facts as the admission built them, before the claim-facts hash is known.</param>
-    /// <returns>The payload; its <see cref="ProtectedPayload.ComputeCiphertextHash"/> is the claim-facts hash.</returns>
+    /// <returns>The payload; its <see cref="ProtectedPayload.ComputePayloadHash"/> is the claim-facts hash.</returns>
     /// <exception cref="ArgumentException">
     /// The replay facts already carry a claim-facts hash, or describe another admission, interaction kind or set of
     /// identities; or the encoding exceeds <see cref="ProtectedPayload.MaxPlaintextBytes"/>. The protector is not called.

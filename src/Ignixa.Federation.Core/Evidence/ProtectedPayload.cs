@@ -195,13 +195,13 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// In addition to every condition of the general adoption rule (see <see cref="IEvidenceWriter"/>), the payload
     /// adopts only when the stored payload equals the candidate (<see cref="Equals(ProtectedPayload)"/>: the same
     /// segments, key version and byte-identical ciphertext) and the SHA-256 of the stored payload's canonical text
-    /// (lowercase hex, see <see cref="ComputeCiphertextHash"/>) equals <paramref name="claimFactsHash"/>. Differing
+    /// (lowercase hex, see <see cref="ComputePayloadHash"/>) equals <paramref name="claimFactsHash"/>. Differing
     /// ciphertexts never adopt, whatever they decrypt to. The hash covers every segment's scope, key id and key version
     /// as well as its ciphertext, so equality and the hash refuse a relabelled payload independently.
     /// </para>
     /// <para>
     /// <paramref name="claimFactsHash"/> is the expected hash. The writer passes the candidate's frozen payload's
-    /// <see cref="ComputeCiphertextHash"/>: the payload is sealed once, before the freeze, and every retry within the
+    /// <see cref="ComputePayloadHash"/>: the payload is sealed once, before the freeze, and every retry within the
     /// attempt writes those frozen bytes, so that hash equals the frozen <see cref="EvidenceTransitions.Claimed"/>
     /// draft's <c>claimFactsHash</c>, which the placement unit checks before the first append. It is never recomputed
     /// from the stored blob, which would make the check vacuous, and never read from a stored <c>Claimed</c> record.
@@ -230,7 +230,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     /// freeze.
     /// </param>
     /// <param name="claimFactsHash">
-    /// The expected hash: the writer passes the candidate's frozen payload's <see cref="ComputeCiphertextHash"/>, which
+    /// The expected hash: the writer passes the candidate's frozen payload's <see cref="ComputePayloadHash"/>, which
     /// equals the frozen <c>Claimed</c> draft's <c>claimFactsHash</c>.
     /// </param>
     /// <returns>
@@ -246,7 +246,7 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
         ArgumentNullException.ThrowIfNull(candidate);
         EvidenceGuard.Sha256Hex(claimFactsHash, nameof(claimFactsHash));
         return stored.Equals(candidate)
-            && string.Equals(stored.ComputeCiphertextHash(), claimFactsHash, StringComparison.Ordinal);
+            && string.Equals(stored.ComputePayloadHash(), claimFactsHash, StringComparison.Ordinal);
     }
 
     /// <summary>Authenticates and decrypts the payload's service segment.</summary>
@@ -274,12 +274,13 @@ public sealed class ProtectedPayload : IEquatable<ProtectedPayload>
     }
 
     /// <summary>
-    /// Computes the SHA-256 of the payload's canonical stored text (<see cref="WriteTo"/>) as 64 lowercase hex characters:
-    /// the <c>claimFactsHash</c> a <see cref="EvidenceTransitions.Claimed"/> record carries for this payload. It covers
-    /// every segment's scope, key id, key version and ciphertext (addendum 11, T1).
+    /// Computes the SHA-256 of the whole canonical payload, the segment array's canonical stored text
+    /// (<see cref="WriteTo"/>), as 64 lowercase hex characters: the <c>claimFactsHash</c> a
+    /// <see cref="EvidenceTransitions.Claimed"/> record carries for this payload. It hashes the segments, not the
+    /// ciphertext alone, so it covers every segment's scope, key id, key version and ciphertext (addendum 11, T1).
     /// </summary>
     /// <returns>The lowercase hex digest.</returns>
-    public string ComputeCiphertextHash() => Convert.ToHexStringLower(SHA256.HashData(CanonicalBytes()));
+    public string ComputePayloadHash() => Convert.ToHexStringLower(SHA256.HashData(CanonicalBytes()));
 
     /// <summary>
     /// Writes the canonical <c>protectedPayload</c> value: an array of one segment,

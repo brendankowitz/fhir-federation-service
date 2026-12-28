@@ -164,7 +164,7 @@ public sealed class UnitChangesTests
     {
         ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
 
-        UnitChanges.ClaimFactsAgree([ClaimFactsDraft(payload), ClaimedDraft(payload.ComputeCiphertextHash())]).ShouldBeTrue();
+        UnitChanges.ClaimFactsAgree([ClaimFactsDraft(payload), ClaimedDraft(payload.ComputePayloadHash())]).ShouldBeTrue();
         UnitChanges.ClaimFactsAgree([Draft(KeyA, 1, EvidenceTransitions.Dispatched)]).ShouldBeTrue("no claim, nothing to pair");
     }
 
@@ -176,10 +176,10 @@ public sealed class UnitChangesTests
     public void ClaimFactsAgree_RefusesAnyOtherPairing(string disagreement)
     {
         ProtectedPayload payload = TestPayloads.Sealed(1, 1, 2, 3);
-        string hash = payload.ComputeCiphertextHash();
+        string hash = payload.ComputePayloadHash();
         EvidenceDraft[] drafts = disagreement switch
         {
-            "another hash" => [ClaimFactsDraft(payload), ClaimedDraft(TestPayloads.Sealed(1, 9).ComputeCiphertextHash())],
+            "another hash" => [ClaimFactsDraft(payload), ClaimedDraft(TestPayloads.Sealed(1, 9).ComputePayloadHash())],
             "Claimed first" => [ClaimedDraft(hash), ClaimFactsDraft(payload)],
             "ClaimFacts alone" => [ClaimFactsDraft(payload)],
             "Claimed alone" => [ClaimedDraft(hash)],

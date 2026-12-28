@@ -249,7 +249,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             if (sealedClaimFacts is not null)
             {
                 unit.RecordChange(ClaimFactsChange(intent, sealedClaimFacts));
-                unit.RecordChange(ClaimChange(intent, sealedClaimFacts.ComputeCiphertextHash()));
+                unit.RecordChange(ClaimChange(intent, sealedClaimFacts.ComputePayloadHash()));
             }
         }
         catch (SqlException sql) when (!cancellationToken.IsCancellationRequested
@@ -403,7 +403,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
         try
         {
             claimFacts = intent.ClaimFacts.Seal(counted, ClaimFactsRecordKey(intent.Facts), activationId, intent.Facts);
-            envelope = intent.Facts.WithClaimFactsHash(claimFacts.ComputeCiphertextHash()).Seal(counted, binding.LedgerKey, binding.Target);
+            envelope = intent.Facts.WithClaimFactsHash(claimFacts.ComputePayloadHash()).Seal(counted, binding.LedgerKey, binding.Target);
         }
         catch (CryptographicException)
         {
@@ -791,7 +791,7 @@ internal sealed class SqlMutationLedger : IMutationLedger
             claimed.Facts.TryGetValue(name, out string? value) && string.Equals(value, expected, StringComparison.Ordinal);
 
         return envelope.Payload is { } payload
-            && Names(ClaimedFactNames.ClaimFactsHash, payload.ComputeCiphertextHash())
+            && Names(ClaimedFactNames.ClaimFactsHash, payload.ComputePayloadHash())
             && facts.ClaimFactsHash is { } sealedHash && Names(ClaimedFactNames.ClaimFactsHash, sealedHash)
             && stored.AdmissionId == facts.AdmissionId
             && Names(ClaimedFactNames.AdmissionId, facts.AdmissionId.ToString("D"))

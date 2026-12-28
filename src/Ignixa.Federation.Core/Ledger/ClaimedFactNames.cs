@@ -23,7 +23,7 @@ public static class ClaimedFactNames
     public const string InteractionKind = "interactionKind";
 
     /// <summary>
-    /// The SHA-256 (lowercase hex) of the claim's sealed claim facts, as <see cref="Evidence.ProtectedPayload.ComputeCiphertextHash"/>
+    /// The SHA-256 (lowercase hex) of the claim's sealed claim facts, as <see cref="Evidence.ProtectedPayload.ComputePayloadHash"/>
     /// computes it. <c>Claimed</c> only.
     /// </summary>
     public const string ClaimFactsHash = "claimFactsHash";

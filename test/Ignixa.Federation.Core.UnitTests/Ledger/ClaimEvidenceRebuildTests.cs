@@ -236,7 +236,7 @@ public sealed class ClaimEvidenceRebuildTests
                 LedgerFixture.Keys, ClaimedKeyFor is { } other ? ClaimEvidence.LedgerFrame(LedgerFixture.Federation, other) : frame);
             Guid recordActivation = RecordActivation ?? Activation;
             ProtectedPayload payload = Fixture.ClaimFactsFor().Seal(Protector, claimFactsKey, PayloadActivation ?? recordActivation, replay);
-            string hash = payload.ComputeCiphertextHash();
+            string hash = payload.ComputePayloadHash();
 
             var common = new Dictionary<string, string>(StringComparer.Ordinal)
             {

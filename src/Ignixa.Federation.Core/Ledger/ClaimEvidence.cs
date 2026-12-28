@@ -163,7 +163,7 @@ public static class ClaimEvidence
             EvidenceRecord envelope = Genesis(claimFactsBytes, claimFactsReceipt, EvidenceTransitions.ClaimFacts, manifest);
             if (claimed.Target != envelope.Target
                 || envelope.Payload is not { } payload
-                || !Names(claimed, ClaimedFactNames.ClaimFactsHash, payload.ComputeCiphertextHash())
+                || !Names(claimed, ClaimedFactNames.ClaimFactsHash, payload.ComputePayloadHash())
                 || !claimed.Facts.TryGetValue(ClaimedFactNames.AdmissionId, out string? admission)
                 || !Guid.TryParseExact(admission, "D", out Guid admissionId)
                 || !string.Equals(admissionId.ToString("D"), admission, StringComparison.Ordinal))
@@ -184,7 +184,7 @@ public static class ClaimEvidence
                 throw new PlacementUnavailableException();
             }
 
-            LedgerReplayFacts facts = image.WithClaimFactsHash(payload.ComputeCiphertextHash());
+            LedgerReplayFacts facts = image.WithClaimFactsHash(payload.ComputePayloadHash());
             return LedgerRecord.Restore(
                 federation,
                 keys.ProtectLedgerLookup(frame),

@@ -35,7 +35,7 @@ namespace Ignixa.Federation.Core.Evidence;
 /// refused as unsupported, never ignored (addendum 11, T1). It is never written as null. The record's content hash is
 /// the SHA-256 of its canonical bytes, as for every record, so it covers the whole payload; there is no separate payload
 /// hash in the record. The <see cref="EvidenceTransitions.Claimed"/> record's <c>claimFactsHash</c> is the SHA-256 of
-/// the canonical payload bytes (<see cref="ProtectedPayload.ComputeCiphertextHash"/>), so it binds every segment's
+/// the canonical payload bytes (<see cref="ProtectedPayload.ComputePayloadHash"/>), so it binds every segment's
 /// scope, key ID, key version and ciphertext.
 /// </para>
 /// <para>

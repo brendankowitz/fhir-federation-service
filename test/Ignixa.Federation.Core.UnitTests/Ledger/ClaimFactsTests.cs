@@ -215,12 +215,12 @@ public sealed class ClaimFactsTests
         var protector = new CountingProtector(keyVersion: 2);
 
         ProtectedPayload payload = facts.Seal(protector, RecordKey, ActivationId, replay);
-        LedgerReplayFacts sqlCopy = replay.WithClaimFactsHash(payload.ComputeCiphertextHash());
+        LedgerReplayFacts sqlCopy = replay.WithClaimFactsHash(payload.ComputePayloadHash());
         sqlCopy.Seal(protector, Fixture.LedgerKey, Target);
 
         protector.Seals.ShouldBe(2);
         (_, LedgerReplayFacts image) = ClaimFacts.Open(protector, payload, RecordKey, ActivationId, facts.AdmissionId);
-        image.WithClaimFactsHash(payload.ComputeCiphertextHash()).Encode().ShouldBe(sqlCopy.Encode());
+        image.WithClaimFactsHash(payload.ComputePayloadHash()).Encode().ShouldBe(sqlCopy.Encode());
     }
 
     // Seal refuses, before calling the protector, replay facts that already carry a claim-facts hash (the hash is of this

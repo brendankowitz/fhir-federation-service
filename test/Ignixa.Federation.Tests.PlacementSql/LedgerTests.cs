@@ -1307,7 +1307,7 @@ public sealed class LedgerTests(SqlServerContainer sql)
             "a pair the replay facts do not name" => new ReplacingEvidence(store, record => record.Transition switch
             {
                 EvidenceTransitions.ClaimFacts => WithPayload(record, other),
-                EvidenceTransitions.Claimed => WithFact(record, "claimFactsHash", other.ComputeCiphertextHash()),
+                EvidenceTransitions.Claimed => WithFact(record, "claimFactsHash", other.ComputePayloadHash()),
                 _ => record,
             }),
             _ => store,

@@ -82,7 +82,7 @@ internal static class UnitChanges
                     return false;
                 }
 
-                pending.Enqueue(draft.Payload.ComputeCiphertextHash());
+                pending.Enqueue(draft.Payload.ComputePayloadHash());
             }
             else if (draft.Transition == EvidenceTransitions.Claimed)
             {

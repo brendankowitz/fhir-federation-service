@@ -470,9 +470,9 @@ public sealed class ProtectedPayloadTests
 
         // Addendum 11, T1: the claimFactsHash binds the entire canonical payload (every segment's scope, key id, key
         // version and ciphertext), exactly the bytes the record stores.
-        first.ComputeCiphertextHash().ShouldBe(RecordHash(first));
-        sameBytesV1.ComputeCiphertextHash().ShouldNotBe(sameBytesV2.ComputeCiphertextHash());
-        first.ComputeCiphertextHash().ShouldNotBe(resealed.ComputeCiphertextHash());
+        first.ComputePayloadHash().ShouldBe(RecordHash(first));
+        sameBytesV1.ComputePayloadHash().ShouldNotBe(sameBytesV2.ComputePayloadHash());
+        first.ComputePayloadHash().ShouldNotBe(resealed.ComputePayloadHash());
     }
 
     [Fact]
@@ -523,14 +523,14 @@ public sealed class ProtectedPayloadTests
         // The writer's call: the expected hash is the candidate's, the frozen ClaimFacts draft's.
         var aes = new TestReplayFactProtector();
         ProtectedPayload candidate = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        string claimFactsHash = candidate.ComputeCiphertextHash();
+        string claimFactsHash = candidate.ComputePayloadHash();
         byte[] storedBytes = candidate.Ciphertext.ToArray();
         ProtectedPayload stored = Read(Document(1, Convert.ToBase64String(storedBytes)));
 
         ProtectedPayload.CanAdoptClaimFacts(stored, candidate, claimFactsHash).ShouldBeTrue();
 
         stored.Ciphertext.ToArray().ShouldBe(storedBytes);
-        stored.ComputeCiphertextHash().ShouldBe(claimFactsHash);
+        stored.ComputePayloadHash().ShouldBe(claimFactsHash);
     }
 
     [Fact]
@@ -540,12 +540,12 @@ public sealed class ProtectedPayloadTests
         byte[] ciphertext = [.. Facts, .. new byte[StubProtector.DefaultOverhead]];
         ProtectedPayload underV1 = Fixed(1, ciphertext);
         ProtectedPayload underV2 = Read(Document(2, Convert.ToBase64String(ciphertext)));
-        string claimFactsHash = underV1.ComputeCiphertextHash();
-        underV2.ComputeCiphertextHash().ShouldNotBe(claimFactsHash);
+        string claimFactsHash = underV1.ComputePayloadHash();
+        underV2.ComputePayloadHash().ShouldNotBe(claimFactsHash);
 
         ProtectedPayload.CanAdoptClaimFacts(underV2, underV1, claimFactsHash).ShouldBeFalse();
         ProtectedPayload.CanAdoptClaimFacts(underV1, underV2, claimFactsHash).ShouldBeFalse();
-        ProtectedPayload.CanAdoptClaimFacts(underV2, underV1, underV2.ComputeCiphertextHash()).ShouldBeFalse();
+        ProtectedPayload.CanAdoptClaimFacts(underV2, underV1, underV2.ComputePayloadHash()).ShouldBeFalse();
     }
 
     [Fact]
@@ -562,8 +562,8 @@ public sealed class ProtectedPayloadTests
 
         foreach (ProtectedPayload candidate in new[] { resealed, rotated })
         {
-            ProtectedPayload.CanAdoptClaimFacts(stored, candidate, candidate.ComputeCiphertextHash()).ShouldBeFalse();
-            ProtectedPayload.CanAdoptClaimFacts(stored, candidate, stored.ComputeCiphertextHash()).ShouldBeFalse();
+            ProtectedPayload.CanAdoptClaimFacts(stored, candidate, candidate.ComputePayloadHash()).ShouldBeFalse();
+            ProtectedPayload.CanAdoptClaimFacts(stored, candidate, stored.ComputePayloadHash()).ShouldBeFalse();
         }
     }
 
@@ -577,7 +577,7 @@ public sealed class ProtectedPayloadTests
 
         ProtectedPayload.CanAdoptClaimFacts(stored, candidate, new string('0', 64)).ShouldBeFalse();
         ProtectedPayload.CanAdoptClaimFacts(
-            stored, candidate, ProtectedPayload.Seal(aes, 1, Facts, Aad).ComputeCiphertextHash()).ShouldBeFalse();
+            stored, candidate, ProtectedPayload.Seal(aes, 1, Facts, Aad).ComputePayloadHash()).ShouldBeFalse();
     }
 
     [Fact]
@@ -585,7 +585,7 @@ public sealed class ProtectedPayloadTests
     {
         var aes = new TestReplayFactProtector();
         ProtectedPayload payload = ProtectedPayload.Seal(aes, 1, Facts, Aad);
-        string hash = payload.ComputeCiphertextHash();
+        string hash = payload.ComputePayloadHash();
 
         Should.Throw<ArgumentException>(() => ProtectedPayload.CanAdoptClaimFacts(payload, payload, new string('A', 64)));
         Should.Throw<ArgumentNullException>(() => ProtectedPayload.CanAdoptClaimFacts(payload, payload, null!));

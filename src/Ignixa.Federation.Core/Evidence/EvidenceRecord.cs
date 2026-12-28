@@ -90,7 +90,7 @@ public sealed record EvidenceRecord
         bool payloadAdopts = (stored.Payload, candidate.Payload) switch
         {
             (null, null) => true,
-            ({ } kept, { } frozen) => ProtectedPayload.CanAdoptClaimFacts(kept, frozen, frozen.ComputeCiphertextHash()),
+            ({ } kept, { } frozen) => ProtectedPayload.CanAdoptClaimFacts(kept, frozen, frozen.ComputePayloadHash()),
             _ => false,
         };
 
