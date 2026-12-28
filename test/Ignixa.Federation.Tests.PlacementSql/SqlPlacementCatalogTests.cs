@@ -1472,10 +1472,11 @@ public sealed class SqlPlacementCatalogTests(SqlServerContainer sql)
         QualifiedIdentity created = new(East, Patient, ResourceId.Parse("p2"));
 
         // Every operation runs, and each mutating unit is refused at a named stage, never by a grant (a denied statement
-        // would fail at an earlier stage): the claim by the placement coverage at freeze (a standalone assignment; the attempt
-        // insert under these grants is shown by UnitOfWorkTests.TheRuntimeIdentity_OpensAndCommitsUnits_WithTheDocumentedGrants),
-        // the reservation at the freeze-time match, and the transition at the head read, its
-        // seeded chain head having no receipt row. Each leaves the rows and the counter as it found them.
+        // would fail at an earlier stage): the claim by the placement coverage at freeze (a standalone assignment), the
+        // reservation at the freeze-time match, and the transition at the head read, its seeded chain head having no
+        // receipt row. Each leaves the rows and the counter as it found them. Until A3.3c-2c-2, this test therefore runs no
+        // catalog unit through the attempt insert and its range allocation: the procedure under exactly the runtime's grants
+        // is shown by InsertAttemptTests.TheRuntimeIdentity_InsertsAttemptsOnlyThroughTheProcedure.
         (await catalog.ReadAsync(new ReplacePlacement(Target, KeyA), cancellationToken: Ct)).Identities.ShouldBe([committed]);
         (await catalog.FindIdentityAsync(Target, cancellationToken: Ct)).ShouldBe(committed);
         string before = await SqlStateAsync(db);
