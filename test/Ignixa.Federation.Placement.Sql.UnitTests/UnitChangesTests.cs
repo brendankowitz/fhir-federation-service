@@ -78,6 +78,18 @@ public sealed class UnitChangesTests
         Should.Throw<ArgumentException>(() => UnitChanges.Bind(changes, drafts, activation));
     }
 
+    // The member cap holds where the unit freezes: more changes than a manifest has members are refused before any append.
+    [Fact]
+    public void Bind_RefusesMoreChangesThanTheMemberCap()
+    {
+        UnitChange[] changes = [.. Enumerable.Range(1, EvidenceManifest.MaxMembers + 1).Select(s => Change(KeyA, s, EvidenceTransitions.Dispatched))];
+        EvidenceDraft[] drafts = [.. Enumerable.Range(1, EvidenceManifest.MaxMembers + 1).Select(s => Draft(KeyA, s, EvidenceTransitions.Dispatched))];
+
+        UnitChanges.Bind(changes[..EvidenceManifest.MaxMembers], drafts[..EvidenceManifest.MaxMembers], Activation).Length
+            .ShouldBe(EvidenceManifest.MaxMembers);
+        Should.Throw<ArgumentException>(() => UnitChanges.Bind(changes, drafts, Activation));
+    }
+
     // The sealed claim facts reach the appended record: Bind used to rebuild the draft without them.
     [Fact]
     public void Bind_CarriesTheRegisteredPayload()

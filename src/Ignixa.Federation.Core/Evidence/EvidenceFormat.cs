@@ -1,6 +1,6 @@
 namespace Ignixa.Federation.Core.Evidence;
 
-/// <summary>The format version of every durable evidence document.</summary>
+/// <summary>The format version of every durable evidence document, and the version 1 text rules.</summary>
 /// <remarks>
 /// <para>
 /// The member record (<see cref="EvidenceRecord"/>, addressed by <see cref="EvidenceReceipt"/>), the manifest
@@ -16,6 +16,15 @@ namespace Ignixa.Federation.Core.Evidence;
 /// readable after a later version ships, and any change to their shape ships as version 2. Keyed identifiers and digest
 /// domains are versioned separately, through
 /// <see cref="Placement.PlacementLockKey.FormatVersion"/> and their <c>/v1</c> purpose domains.
+/// </para>
+/// <para>
+/// The text rules of the record, manifest and seal: each is canonical JSON in UTF-8 with no byte order mark, every
+/// byte printable ASCII (0x20 to 0x7E), and no insignificant whitespace, escapes or nulls. Members
+/// appear in the one fixed order each document defines, and an optional member is omitted, never written as null.
+/// Integers are plain decimal digits, GUIDs use the lowercase <c>D</c> form and times are UTC with seven fractional
+/// digits (<c>yyyy-MM-ddTHH:mm:ss.fffffffZ</c>). Every string is printable ASCII without <c>"</c> or <c>\</c>, so it
+/// is written byte for byte. A decoder refuses any byte outside printable ASCII before reading, and accepts the stored
+/// bytes only when they equal the canonical re-encoding of the document it read.
 /// </para>
 /// <para>
 /// A ledger <see cref="EvidenceTransitions.ClaimFacts"/> record, and no other, carries one more top-level member,
