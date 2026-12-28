@@ -1,3 +1,4 @@
+using System.Data.SqlTypes;
 using System.Globalization;
 using System.Text;
 using Ignixa.Federation.Core.Evidence;
@@ -32,12 +33,17 @@ public sealed class EvidenceManifestCodecTests
     private static readonly Guid Attempt = Guid.Parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     private static readonly Guid Activation = Guid.Parse("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
     private static readonly Guid Prior = Guid.Parse("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+
+    // Two predecessor attempts that SQL Server's uniqueidentifier order (last six bytes first) puts the other way round.
+    private static readonly Guid FirstPredecessor = Guid.Parse("10000000-0000-4000-8000-000000000002");
+    private static readonly Guid SecondPredecessor = Guid.Parse("20000000-0000-4000-8000-000000000001");
     private static readonly string Binding = string.Concat(Enumerable.Repeat("0123456789abcdef", 4));
 
     [Fact]
     public void Caps_AreTheRuledBounds()
     {
         EvidenceManifest.MaxMembers.ShouldBe(8192);
+        EvidenceManifest.MaxReliedOnDependencies.ShouldBe(64);
         EvidenceManifest.MaxAffectedKeys.ShouldBe(8192);
         PlacementLockSet.MaxKeys.ShouldBe(EvidenceManifest.MaxAffectedKeys);
     }
@@ -141,7 +147,7 @@ public sealed class EvidenceManifestCodecTests
     }
 
     [Fact]
-    public void Decode_RefusesALongerDocument_BeforeReadingIt()
+    public void Decode_RefusesADocumentOverTheCap()
     {
         byte[] bytes = new byte[EvidenceManifest.MaxManifestBytes + 1];
 
@@ -153,18 +159,79 @@ public sealed class EvidenceManifestCodecTests
         Should.Throw<ArgumentNullException>(() => EvidenceManifest.Decode(Encoding.UTF8.GetBytes(Kat), null!));
 
     [Fact]
-    public void Constructor_RefusesMoreMembersOrDependenciesThanTheCap()
+    public void Constructor_RefusesMoreMembersThanTheCap()
     {
         ManifestMember[] members = [.. Enumerable.Range(0, EvidenceManifest.MaxMembers + 1).Select(i => new ManifestMember(Genesis(i), null))];
-        ManifestReceipt[] dependencies = [.. Enumerable.Range(1, EvidenceManifest.MaxMembers + 1).Select(i => new ManifestReceipt(AttemptOf(i), KatHash))];
         PlacementLockKey[] keys = [Key(PlacementLockClass.Ledger, 0)];
 
-        new EvidenceManifest(Attempt, Activation, Binding, members[..EvidenceManifest.MaxMembers], keys, dependencies[..EvidenceManifest.MaxMembers])
+        new EvidenceManifest(Attempt, Activation, Binding, members[..EvidenceManifest.MaxMembers], keys, [])
             .Members.Count.ShouldBe(EvidenceManifest.MaxMembers);
         Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Binding, members, keys, []))
             .ParamName.ShouldBe("members");
-        Should.Throw<ArgumentException>(() => new EvidenceManifest(Attempt, Activation, Binding, members[..1], keys, dependencies))
-            .ParamName.ShouldBe("dependencies");
+    }
+
+    [Theory]
+    [InlineData("exact predecessors", null)]
+    [InlineData("predecessors and relied-on, sorted", null)]
+    [InlineData("64 relied-on", null)]
+    [InlineData("Guid.CompareTo order", null)]
+    [InlineData("65 relied-on", "dependencies")]
+    [InlineData("unsorted", "dependencies")]
+    [InlineData("SQL Server uniqueidentifier order", "dependencies")]
+    [InlineData("a duplicate", "dependencies")]
+    [InlineData("a missing predecessor", "members")]
+    [InlineData("a missing predecessor, replaced by a relied-on attempt", "members")]
+    public void Dependencies_AreOneCanonicalSet_ThroughTheConstructorAndDecode(string dependencyCase, string? refusedParam)
+    {
+        ManifestReceipt[] dependencies = DependencyCase(dependencyCase);
+        byte[] bytes = WithDependencies(dependencies);
+        var receipt = new ManifestReceipt(Attempt, Hash(bytes));
+
+        if (refusedParam is null)
+        {
+            new EvidenceManifest(Attempt, Activation, Binding, TwoChainMembers(), TwoChainKeys(), dependencies)
+                .Dependencies.ShouldBe(dependencies);
+            EvidenceManifest decoded = EvidenceManifest.Decode(bytes, receipt);
+            decoded.Dependencies.ShouldBe(dependencies);
+            decoded.Encode().ShouldBe(bytes);
+        }
+        else
+        {
+            Should.Throw<ArgumentException>(() =>
+                    new EvidenceManifest(Attempt, Activation, Binding, TwoChainMembers(), TwoChainKeys(), dependencies))
+                .ParamName.ShouldBe(refusedParam);
+            ShouldBeMalformed(() => EvidenceManifest.Decode(bytes, receipt), dependencyCase);
+        }
+    }
+
+    [Fact]
+    public void CanonicalDependencyOrder_SortsByTheOrdinalDForm_WhichSqlServerOrderDoesNot()
+    {
+        ManifestReceipt[] sqlOrder = [Dependency(SecondPredecessor), Dependency(FirstPredecessor)];
+        new SqlGuid(SecondPredecessor).CompareTo(new SqlGuid(FirstPredecessor)).ShouldBeLessThan(0);
+
+        EvidenceManifest.CanonicalDependencyOrder(sqlOrder).ShouldBe([Dependency(FirstPredecessor), Dependency(SecondPredecessor)]);
+        EvidenceManifest.CanonicalDependencyOrder([]).ShouldBeEmpty();
+        Should.Throw<ArgumentNullException>(() => EvidenceManifest.CanonicalDependencyOrder(null!));
+        Should.Throw<ArgumentNullException>(() => EvidenceManifest.CanonicalDependencyOrder([Dependency(FirstPredecessor), null!]));
+    }
+
+    [Fact]
+    public void GuidCompareTo_AgreesWithTheCanonicalOrder_SoNoListSortedByItIsRefused()
+    {
+        // Guid.CompareTo compares the fields unsigned in printed order, so it cannot disagree with the ordinal D form;
+        // this pins that, over Guids that differ in each field and across the sign bit of each.
+        Guid[] guids =
+        [
+            Guid.Parse("7fffffff-0000-4000-8000-000000000000"), Guid.Parse("80000000-0000-4000-8000-000000000000"),
+            Guid.Parse("00000000-7fff-4000-8000-000000000000"), Guid.Parse("00000000-8000-4000-8000-000000000000"),
+            Guid.Parse("00000000-0000-7fff-8000-000000000000"), Guid.Parse("00000000-0000-8000-8000-000000000000"),
+            Guid.Parse("00000000-0000-4000-7f00-000000000000"), Guid.Parse("00000000-0000-4000-8000-000000000080"),
+            Guid.Parse("00000000-0000-4000-8000-00000000007f"),
+            .. Enumerable.Range(0, 64).Select(_ => Guid.NewGuid()),
+        ];
+
+        guids.Order().Select(g => g.ToString("D")).ShouldBe(guids.Select(g => g.ToString("D")).Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -195,13 +262,16 @@ public sealed class EvidenceManifestCodecTests
     public void TheLargestLegalManifest_AndItsSeal_EncodeWithinTheirByteCaps_AndDecode()
     {
         // Every member a placement mutation on its own chain at a 19-digit sequence (the longest blob name), with a
-        // predecessor another attempt wrote, so the dependencies are at their cap too, and every key with a 64-character
-        // lineage. Its seal maps every member, so it is also the largest legal seal.
+        // predecessor another attempt wrote, so it has as many predecessor dependencies as members, plus the most
+        // relied-on dependencies; and every key with a 64-character lineage. Its seal maps every member, so it is also
+        // the largest legal seal.
         const long sequence = 9_000_000_000_000_000_001;
         string lineage = new('k', 64);
         ManifestMember[] members = [.. Enumerable.Range(0, EvidenceManifest.MaxMembers).Select(i => new ManifestMember(
             Receipt(Attempt, "placement", i, sequence), Receipt(AttemptOf(i + 1), "placement", i, sequence - 1)))];
-        ManifestReceipt[] dependencies = [.. Enumerable.Range(1, EvidenceManifest.MaxMembers).Select(i => new ManifestReceipt(AttemptOf(i), KatHash))];
+        ManifestReceipt[] dependencies = EvidenceManifest.CanonicalDependencyOrder(Enumerable
+            .Range(1, EvidenceManifest.MaxMembers + EvidenceManifest.MaxReliedOnDependencies)
+            .Select(i => new ManifestReceipt(AttemptOf(i), KatHash)));
         PlacementLockKey[] keys = [.. Enumerable.Range(0, EvidenceManifest.MaxAffectedKeys).Select(i => Key(PlacementLockClass.EvidenceHead, i, lineage))];
         var manifest = new EvidenceManifest(Attempt, Activation, Binding, members, keys, dependencies);
 
@@ -211,6 +281,7 @@ public sealed class EvidenceManifestCodecTests
         var receipt = new ManifestReceipt(Attempt, Hash(bytes));
         EvidenceManifest decoded = EvidenceManifest.Decode(bytes, receipt);
         decoded.Members.Count.ShouldBe(EvidenceManifest.MaxMembers);
+        decoded.Dependencies.Count.ShouldBe(EvidenceManifest.MaxMembers + EvidenceManifest.MaxReliedOnDependencies);
         decoded.Encode().ShouldBe(bytes);
         var seal = new CommitSeal(decoded, receipt, new VersionRange(Activation, long.MaxValue - EvidenceManifest.MaxMembers, EvidenceManifest.MaxMembers));
         byte[] sealBytes = seal.Encode();
@@ -283,6 +354,50 @@ public sealed class EvidenceManifestCodecTests
     }
 
     private static string Hex(int value) => value.ToString("x64", CultureInfo.InvariantCulture);
+
+    private static Guid ReliedOn(int value) => Guid.Parse(FormattableString.Invariant($"30000000-0000-4000-8000-{value:x12}"));
+
+    private static ManifestReceipt Dependency(Guid attempt) => new(attempt, new string('5', 64));
+
+    // One placement member on each of two chains, each continuing a chain the other predecessor attempt wrote.
+    private static ManifestMember[] TwoChainMembers() =>
+    [
+        new ManifestMember(Receipt(Attempt, "placement", 1, 2), Receipt(FirstPredecessor, "placement", 1, 1)),
+        new ManifestMember(Receipt(Attempt, "placement", 2, 2), Receipt(SecondPredecessor, "placement", 2, 1)),
+    ];
+
+    private static PlacementLockKey[] TwoChainKeys() => [Key(PlacementLockClass.EvidenceHead, 1), Key(PlacementLockClass.EvidenceHead, 2)];
+
+    private static ManifestReceipt[] DependencyCase(string dependencyCase)
+    {
+        ManifestReceipt first = Dependency(FirstPredecessor), second = Dependency(SecondPredecessor);
+        ManifestReceipt[] reliedOn(int count) => [.. Enumerable.Range(1, count).Select(i => Dependency(ReliedOn(i)))];
+        return dependencyCase switch
+        {
+            "exact predecessors" => [first, second],
+            "predecessors and relied-on, sorted" => EvidenceManifest.CanonicalDependencyOrder([.. reliedOn(2), second, first]),
+            "64 relied-on" => [first, second, .. reliedOn(EvidenceManifest.MaxReliedOnDependencies)],
+            "Guid.CompareTo order" => [.. reliedOn(2).Append(second).Append(first).OrderBy(d => d.AttemptId)],
+            "65 relied-on" => [first, second, .. reliedOn(EvidenceManifest.MaxReliedOnDependencies + 1)],
+            "unsorted" => [first, .. reliedOn(1), second],
+            "SQL Server uniqueidentifier order" => [.. new[] { first, second }.OrderBy(d => new SqlGuid(d.AttemptId))],
+            "a duplicate" => [first, second, second],
+            "a missing predecessor" => [first],
+            "a missing predecessor, replaced by a relied-on attempt" => [first, .. reliedOn(1)],
+            _ => throw new ArgumentOutOfRangeException(nameof(dependencyCase), dependencyCase, null),
+        };
+    }
+
+    // The two-chain manifest's canonical bytes with its dependencies array replaced, as a writer that broke the rule
+    // would store it.
+    private static byte[] WithDependencies(IEnumerable<ManifestReceipt> dependencies)
+    {
+        string valid = Encoding.UTF8.GetString(new EvidenceManifest(
+            Attempt, Activation, Binding, TwoChainMembers(), TwoChainKeys(), [Dependency(FirstPredecessor), Dependency(SecondPredecessor)]).Encode());
+        string prefix = valid[..(valid.IndexOf("\"dependencies\":[", StringComparison.Ordinal) + "\"dependencies\":[".Length)];
+        return Encoding.UTF8.GetBytes(prefix + string.Join(',', dependencies.Select(d =>
+            FormattableString.Invariant($"{{\"attemptId\":\"{d.AttemptId:D}\",\"contentHash\":\"{d.ContentHash}\"}}"))) + "]}");
+    }
 
     private static Guid AttemptOf(int value) => new(value, 0, 0, [0x40, 0, 0, 0, 0, 0, 0, 0]);
 

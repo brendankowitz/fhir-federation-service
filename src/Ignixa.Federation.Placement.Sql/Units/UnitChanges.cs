@@ -106,7 +106,8 @@ internal static class UnitChanges
     /// </summary>
     /// <exception cref="ArgumentException">
     /// The lists differ in length, a draft's stream, key, sequence, transition, target, activation or payload differs
-    /// from its change, or a supplied fact is unknown or conflicts.
+    /// from its change, a supplied fact is unknown or conflicts, or there are more than
+    /// <see cref="EvidenceManifest.MaxMembers"/> (8,192) changes, the most one manifest holds.
     /// </exception>
     public static EvidenceDraft[] Bind(IReadOnlyList<UnitChange> changes, IReadOnlyList<EvidenceDraft> drafts, Guid activationId)
     {

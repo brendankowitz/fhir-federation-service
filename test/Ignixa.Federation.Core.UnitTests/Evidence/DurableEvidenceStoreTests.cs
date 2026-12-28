@@ -132,11 +132,14 @@ public sealed class DurableEvidenceStoreTests
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => store.AppendSealAsync(seal, Ct));
         SealReceipt original = (await store.VerifySealAsync(Attempt, Ct)).ShouldNotBeNull();
+        byte[] originalBytes = store.SealBytes(Attempt).ShouldNotBeNull();
         SealReceipt adopted = await store.AppendSealAsync(seal, Ct);
 
         adopted.ShouldBe(original);
         original.ContentHash.ShouldBe(Convert.ToHexStringLower(SHA256.HashData(seal.Encode())));
+        store.SealBytes(Attempt).ShouldBe(originalBytes);
         store.Count(DurableEvidenceStore.Boundary.Seal).ShouldBe(1);
+        store.Writes(DurableEvidenceStore.Boundary.Seal).ShouldBe(1, "the retry adopted; it wrote nothing");
         (await store.VerifySealAsync(Guid.NewGuid(), Ct)).ShouldBeNull();
     }
 

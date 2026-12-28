@@ -34,7 +34,7 @@ public sealed class SealEqualityTests
         SealReceipt baseline = Build();
         SealReceipt[] variants =
         [
-            Build(manifestHash: OtherHash),
+            Build(unitBinding: OtherHash),
             Build(first: 12),
             Build(mutationHash: OtherHash),
             Build(contentHash: OtherHash),
@@ -58,27 +58,31 @@ public sealed class SealEqualityTests
     {
         EvidenceReceipt a = Member(1, Hash);
         EvidenceReceipt b = Member(2, Hash);
-        var two = new CommitSeal(Manifest([new(a, null), new(b, a)]), new ManifestReceipt(Attempt, Hash), new VersionRange(Activation, 11, 2));
+        EvidenceManifest twoMembers = Manifest([new(a, null), new(b, a)]);
+        var two = new CommitSeal(twoMembers, ReceiptOf(twoMembers), new VersionRange(Activation, 11, 2));
         EvidenceReceipt otherKey = Member(1, Hash, OtherHash);
-        var three = new CommitSeal(
-            Manifest([new(otherKey, null), new(a, null), new(b, a)]),
-            new ManifestReceipt(Attempt, Hash),
-            new VersionRange(Activation, 11, 3));
+        EvidenceManifest threeMembers = Manifest([new(otherKey, null), new(a, null), new(b, a)]);
+        var three = new CommitSeal(threeMembers, ReceiptOf(threeMembers), new VersionRange(Activation, 11, 3));
 
         two.ShouldNotBe(three);
     }
 
-    private static SealReceipt Build(string? manifestHash = null, long first = 11, string? mutationHash = null, string? contentHash = null)
+    // A manifest receipt differs only with the manifest, so that variant changes the unit binding, which no other
+    // component of the seal reflects.
+    private static SealReceipt Build(string? unitBinding = null, long first = 11, string? mutationHash = null, string? contentHash = null)
     {
         EvidenceReceipt one = Member(1, mutationHash ?? Hash);
         EvidenceReceipt two = Member(2, Hash);
-        EvidenceManifest manifest = Manifest([new(one, null), new(two, one)]);
-        var seal = new CommitSeal(manifest, new ManifestReceipt(Attempt, manifestHash ?? Hash), new VersionRange(Activation, first, 2));
+        EvidenceManifest manifest = Manifest([new(one, null), new(two, one)], unitBinding);
+        var seal = new CommitSeal(manifest, ReceiptOf(manifest), new VersionRange(Activation, first, 2));
         return new SealReceipt(seal, contentHash ?? Hash);
     }
 
-    private static EvidenceManifest Manifest(ManifestMember[] members) =>
-        new(Attempt, Activation, Hash, members, [PlacementKeyProtectorTests.Parse(PlacementLockClass.Placement, 'a')], []);
+    private static ManifestReceipt ReceiptOf(EvidenceManifest manifest) =>
+        new(manifest.AttemptId, EvidenceRecordCodecTests.Hash(manifest.Encode()));
+
+    private static EvidenceManifest Manifest(ManifestMember[] members, string? unitBinding = null) =>
+        new(Attempt, Activation, unitBinding ?? Hash, members, [PlacementKeyProtectorTests.Parse(PlacementLockClass.Placement, 'a')], []);
 
     private static EvidenceReceipt Member(int sequence, string contentHash, string? key = null) =>
         new(FormattableString.Invariant($"attempts/{Attempt:D}/placement/{key ?? Hash}/{sequence:D10}.json"), contentHash);

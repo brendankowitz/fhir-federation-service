@@ -163,7 +163,7 @@ public sealed class EvidenceRecordCodecTests
     }
 
     [Fact]
-    public void Decode_RefusesAnOverCapDocument_BeforeReadingIt()
+    public void Decode_RefusesADocumentOverTheCap()
     {
         byte[] bytes = new byte[EvidenceRecord.MaxRecordBytes + 1];
         Encoding.UTF8.GetBytes(PlacementKat).CopyTo(bytes, 0);
