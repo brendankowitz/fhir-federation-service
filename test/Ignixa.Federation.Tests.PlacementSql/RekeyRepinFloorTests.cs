@@ -346,10 +346,10 @@ public sealed class RekeyRepinFloorTests(SqlServerContainer sql)
         (await TransitionsAsync(db)).Count.ShouldBe(4);
     }
 
-    // The lineage is kept in the history (unit/0007_gate_transition_predecessor): each Rekey records its predecessor, so an
-    // activation id never comes back, even the first one of an upgraded pre-gate row that was already Closed, which no
-    // transition records as an ActivationId (an Open one's MigrationClose records it). A -> B -> C -> A is refused on an upgraded row at GateVersion 0, a migrated row at 1, and a
-    // bootstrapped row, with the row and the history unchanged.
+    // The lineage is kept in the history (unit/0007_gate_transition_predecessor): each Rekey records its predecessor, so
+    // an activation id never comes back, even the first one of an upgraded pre-gate row that was already Closed, which no
+    // transition records as an ActivationId (an Open one's MigrationClose records it). A -> B -> C -> A is refused on an
+    // upgraded row at GateVersion 0, a migrated row at 1, and a bootstrapped row, with the row and the history unchanged.
     [Theory]
     [InlineData("upgraded at version 0")]
     [InlineData("migrated at version 1")]

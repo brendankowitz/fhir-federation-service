@@ -39,7 +39,7 @@
     {
       "name": "unit",
       "lastScript": "unit/0010_raise_seal_key_floor",
-      "scriptsSha256": "80e342f4c796f980393f9bbcb903df7c88dbf9147acab8c029ec53e99d606a12",
+      "scriptsSha256": "2b88c14bc45ecc76f1f51bd8d2e7352d26487231e4b566b44b61a0acfc720840",
       "objects": [
         {
           "name": "Activation",
