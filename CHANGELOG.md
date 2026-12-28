@@ -265,6 +265,15 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   so any other range leaves the attempt pending. `ReservationOwners.OfLedgerEntry` derives a ledger entry's reservation
   owner, and `CreatePairs.MatchAtFreeze` matches a unit's reserved create pairs to its winning claims at freeze (Addendum 9
   R3); a SQL unit aborts with 503 on a mismatch.
+- **Placement SQL: the freeze-time catalog read-back (vNext A3.3c-2b; catalog commits still refused).** At freeze,
+  before the create pair match and before any evidence append, a unit reads back every catalog row it wrote. That covers
+  assignment inserts, identity rows from reservations and transitions, and create pair rows. It reads on its own
+  transaction under F and K, with `READCOMMITTEDLOCK`, in batches of at most 2,000 keys. Each row must be exactly what
+  the catalog recorded when it wrote, under the keyed ids it already held, so no protector call is added. The recorded
+  writes must also be exactly the unit's Placement-stream changes. A trigger that alters a stored row while `OUTPUT`
+  still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition
+  is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
+  no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
   row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
