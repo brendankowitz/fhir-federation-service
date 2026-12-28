@@ -266,9 +266,11 @@ public sealed class HttpShardClientCredentialStallTests
     // A regression leaves the call pending until a test releases a held callback, so a short bound makes it fail promptly.
     private static Task<T> RegressionBound<T>(Task<T> call) => call.WaitAsync(RegressionWait, Ct);
 
-    // Starts a call on a pool thread, so a client that runs the stalled provider on its caller's thread blocks that thread
-    // rather than the test.
-    private static Task<T> OffTheTestThread<T>(Func<Task<T>> call) => Task.Run(call, Ct);
+    // Starts a call on a dedicated thread, so a client that runs the stalled provider on its caller's thread blocks that
+    // thread rather than the test, and the test's callers take no pool threads. (The client itself runs each acquisition on
+    // the pool, so the stalls there are the client's.)
+    private static Task<T> OffTheTestThread<T>(Func<Task<T>> call) =>
+        Task.Factory.StartNew(call, Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
 
     // Longer than a stall's own safety bound, so a client that waits for the provider fails an ordering assertion first.
     private static Task<T> Guard<T>(Task<T> call) => call.WaitAsync(SynchronousStall.SafetyBound * 2, Ct);
@@ -374,7 +376,9 @@ public sealed class HttpShardClientCredentialStallTests
         Justification = "A released provider thread may still be using the semaphores after the test ends; they hold no wait handle.")]
     private sealed class SynchronousStall : IDisposable
     {
-        public static readonly TimeSpan SafetyBound = TimeSpan.FromSeconds(20);
+        // Only frees a stall a failing test never released. Long, so a starved runner still fills every slot well within it:
+        // a stall that gives up early surfaces its fault where the test expects a timeout.
+        public static readonly TimeSpan SafetyBound = TimeSpan.FromMinutes(2);
 
         private readonly SemaphoreSlim _entered = new(0);
         private readonly SemaphoreSlim _release = new(0);
