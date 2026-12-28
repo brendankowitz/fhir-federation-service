@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography.X509Certificates;
 using System.Xml;
 using System.Xml.Linq;
@@ -204,6 +205,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     }
 
     /// <inheritdoc />
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+        Justification = "Any cycle failure leaves the host running and retrying; while the host stops, it ends the loop quietly.")]
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _stopping = stoppingToken;
@@ -218,13 +221,15 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             try
             {
                 // Off the host's start path, and abandoned at shutdown: a share call can hang, and neither may wait on it.
-                await Task.Run(Cycle, CancellationToken.None).WaitAsync(stoppingToken).ConfigureAwait(false);
+                await ObserveIfAbandoned(Task.Run(Cycle, CancellationToken.None)).WaitAsync(stoppingToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            catch (Exception) when (stoppingToken.IsCancellationRequested)
             {
+                // Stopping: whether the wait was cancelled or a cycle failed as the host stopped, the loop ends quietly. A
+                // failure here no longer matters, and must not fault the service and make the host's StopAsync throw it.
                 return;
             }
-            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            catch (Exception ex)
             {
                 // Any failure, including a malformed element another writer left in the ring, must leave the host running
                 // and retrying. The exception can name the share or describe key material; its type is enough.
@@ -239,6 +244,21 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
             bool soon = ContinuationKeyRingReadiness.Decide(_state, DateTimeOffset.UtcNow).Readiness.Status == HealthStatus.Unhealthy;
             await Task.Delay(soon ? _timing.Retry : _timing.Check, stoppingToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Observes the fault of work a caller may stop waiting for (at shutdown or a time limit). What it meets after that,
+    /// such as the host's disposed container, is moot, and must never surface as an unobserved task exception.
+    /// </summary>
+    private static T ObserveIfAbandoned<T>(T work)
+        where T : Task
+    {
+        _ = work.ContinueWith(
+            static ended => _ = ended.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return work;
     }
 
     private static DateTime CertificateWarningAt => DateTime.UtcNow + ContinuationKeyRingSettings.CertificateWarningLead;
@@ -551,7 +571,8 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         string? exposed;
         try
         {
-            exposed = await Task.Run(FindExposedKey, CancellationToken.None).WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
+            exposed = await ObserveIfAbandoned(Task.Run(FindExposedKey, CancellationToken.None))
+                .WaitAsync(StartupCheckLimit, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException)
         {
