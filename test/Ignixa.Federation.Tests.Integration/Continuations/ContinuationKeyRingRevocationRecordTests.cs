@@ -1256,6 +1256,54 @@ public sealed class ContinuationKeyRingRevocationRecordTests
         }
     }
 
+    // Item 2 (Juniper): the capture at the end of a check that returned early (here, the ring unmounted) reports what it
+    // couldn't write, in the state that check already published, without changing its status.
+    [Fact]
+    public async Task UnwrittenRevocation_IsReported_WhenTheCheckReturnedEarly()
+    {
+        using var ring = new RingDirectory();
+        using var gate = new RecordGate();
+        ContinuationKeyRingTiming timing = Fast with { RecordTimeout = TimeSpan.FromMilliseconds(300) };
+        using SearchHost replica = Replica(ring, timing: timing, configureServices: GateRecord(gate));
+        Guid old = KeyOf(ring.KeyFiles.Single());
+        string underOld = await FirstNextAsync(replica);
+        Guid current = ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(90)).KeyId;
+        await IssuedUnderAsync(replica, current);
+
+        string hidden = ring.MarkerPath + ".hidden";
+        File.Move(ring.MarkerPath, hidden);
+        try
+        {
+            HealthCheckResult unmounted = await WaitForHealthAsync(
+                replica, h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true);
+            File.Move(hidden, ring.MarkerPath);
+
+            // Seen while the ring is mounted, never written: every write overruns the record timeout, then fails.
+            gate.WriteDelay = TimeSpan.FromMilliseconds(500);
+            gate.WriteFault = () => new IOException("The record's storage timed out.");
+            ring.Revoke(old);
+            await UntilAsync(async () => await RefusedAsync(replica, underOld), "the replica refuses the revoked key");
+
+            // A check has seen it and couldn't write it (Data Protection's own refresh may refuse the link first).
+            await WaitForHealthAsync(replica, h => h.Description?.Contains("waits to be recorded", StringComparison.Ordinal) == true);
+            File.Move(ring.MarkerPath, hidden);
+
+            HealthCheckResult health = await WaitForHealthAsync(
+                replica,
+                h => h.Description?.Contains(ContinuationKeyRingRepository.MarkerFileName, StringComparison.Ordinal) == true
+                    && h.Description.Contains("waits to be recorded", StringComparison.Ordinal));
+            health.Status.ShouldBe(unmounted.Status, "the warning changes nothing about the ring's outcome");
+            File.Exists(ring.Record.EntryFor(old)).ShouldBeFalse();
+        }
+        finally
+        {
+            if (File.Exists(hidden))
+            {
+                File.Move(hidden, ring.MarkerPath);
+            }
+        }
+    }
+
     // Item 3 (Juniper): whatever the record store throws on a write is an unwritten revocation, retried next check; it
     // never fails the check.
     [Fact]

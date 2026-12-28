@@ -142,6 +142,14 @@ internal static class ContinuationKeyRingReadiness
             _ when DegradedReasons(state) is { Count: > 0 } reasons => HealthCheckResult.Degraded(string.Join(" ", reasons)),
             _ => HealthCheckResult.Healthy(),
         };
+
+        // A not-ready replica names the conditions that need an operator too (a revocation waiting to be recorded, say), so
+        // one never hides behind another. They never change the status.
+        if (readiness.Status == HealthStatus.Unhealthy && state.Warnings.Count > 0)
+        {
+            readiness = HealthCheckResult.Unhealthy(string.Join(" ", [readiness.Description, .. state.Warnings]));
+        }
+
         return (readiness, gateUntil);
     }
 

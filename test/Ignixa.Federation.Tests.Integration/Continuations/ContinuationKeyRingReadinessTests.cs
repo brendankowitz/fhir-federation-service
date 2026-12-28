@@ -92,6 +92,12 @@ public sealed class ContinuationKeyRingReadinessTests
         if (expected != HealthStatus.Healthy)
         {
             readiness.Description.ShouldNotBeNullOrWhiteSpace();
+
+            // Every condition that needs an operator is named whatever the status; it never changes the status.
+            if (warned)
+            {
+                readiness.Description.ShouldContain("certificate");
+            }
         }
 
         // Degraded names every reason, so one condition never hides another (an unset record, a ring warning, a damaged entry).

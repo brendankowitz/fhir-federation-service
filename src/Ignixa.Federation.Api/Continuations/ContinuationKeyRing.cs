@@ -108,6 +108,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
     // still work once the container is disposed. Set before the loop starts and never changed.
     private ContinuationKeyGate? _gate;
 
+    // What the capture at the end of a check that then threw couldn't write; the failure handler reports it. Written by the
+    // cycle before its task completes, read after it is awaited.
+    private List<string> _failedCheckWarnings = [];
+
     // The shared ring's repository, taken with the gate for the same reason; the revocation paths use it inside the loop.
     private ContinuationKeyRingRepository? _repository;
 
@@ -312,9 +316,10 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
                         Behind = _state.Behind ?? _observedLag,
                         Outcome = KeyRingOutcome.Failed,
                         Problem = _state.LoadedUntil is null ? _state.Problem : null,
-                        Warnings = [],
+                        Warnings = _failedCheckWarnings,
                         Record = _recordState,
                     });
+                    _failedCheckWarnings = [];
                 }
 
                 // Retry quickly while there's no usable key, or while the provider hasn't loaded the current one yet.
@@ -382,21 +387,41 @@ internal sealed partial class ContinuationKeyRing : BackgroundService, IHealthCh
         // restart can't lose it after that. A check that gets that far captures before reporting, so its warnings reach
         // readiness; the ring's outcome is never changed by the capture.
         bool captured = false;
+        List<string> pending = [];
         List<string> Capture()
         {
             captured = true;
-            return RecordRevocations(missing);
+            pending = RecordRevocations(missing);
+            return pending;
         }
 
+        bool ringChecked = false;
         try
         {
             CheckRing(Capture);
+            ringChecked = true;
         }
         finally
         {
             if (!captured)
             {
-                _ = RecordRevocations(missing);
+                pending = RecordRevocations(missing);
+            }
+
+            // What the capture couldn't write is reported with whatever the check published: merged into its warnings when
+            // the check returned (early or not), or handed to the failure handler when it threw. The outcome and status are
+            // the ring's.
+            if (ringChecked)
+            {
+                string[] unreported = [.. pending.Where(w => !_state.Warnings.Contains(w))];
+                if (unreported.Length > 0)
+                {
+                    Apply(_state with { Warnings = [.. _state.Warnings, .. unreported] });
+                }
+            }
+            else
+            {
+                _failedCheckWarnings = pending;
             }
         }
     }
