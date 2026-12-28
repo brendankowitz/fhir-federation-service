@@ -846,18 +846,30 @@ public sealed class ContinuationKeyRingBoundTests
 
             // Reads under this replica's lock hang (the lock is free whenever no check holds it, and no peer takes it), as
             // does every release of the lock; then a key that expires within the lead makes the next check take the lock.
+            // Waited for by these flags, not by the health text: under load the first read of a check, outside the lock, can
+            // overrun too and name the same call (#191, load runs).
+            int hungUnderTheLock = 0;
+            int releaseHung = 0;
             ContinuationKeyRingRepository repository = RingRepositoryOf(replica);
             repository.Reading = file =>
             {
                 if (file is null && !Environment.StackTrace.Contains("KeyRingProvider", StringComparison.Ordinal) && !LockIsFree(ring))
                 {
+                    Volatile.Write(ref hungUnderTheLock, 1);
                     hold.Wait();
                 }
             };
-            repository.Releasing = () => hold.Wait();
+            repository.Releasing = () =>
+            {
+                Volatile.Write(ref releaseHung, 1);
+                hold.Wait();
+            };
             ring.CreateKey(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow + TimeSpan.FromDays(1));
 
-            await WaitForHealthAsync(replica, h => h.Description?.Contains("reading its keys", StringComparison.Ordinal) == true);
+            await UntilAsync(
+                replica,
+                () => Task.FromResult(Volatile.Read(ref hungUnderTheLock) == 1 && Volatile.Read(ref releaseHung) == 1),
+                "a read under the lock hangs, and then the lock's release");
             gate.WriteFault = null;
             await UntilAsync(replica, () => Task.FromResult(File.Exists(ring.Record.EntryFor(seen))), "the record is still written");
             Guid peers = Guid.NewGuid();
