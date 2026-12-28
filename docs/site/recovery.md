@@ -132,6 +132,7 @@ See [configure the key ring](server-paging.md#configure-the-key-ring) for the se
    - `revoked-<key id, 32 hex digits>.json` holds `{"v":1,"key":"<the same key id with hyphens, for example 3f2c0a1e-…>","seen":"<a UTC time, for example 2026-12-28T00:00:00.0000000Z>"}`.
    - `revoked-before-<ticks>.json` holds `{"v":1,"before":"<the ticks as a UTC time>","seen":"<a UTC time>"}`, the time written with 7 fractional digits and a `Z`; in PowerShell, `[DateTime]::new(<ticks>, 'Utc').ToString('o')`.
    - Write it to a temporary name in the same directory and rename it over the damaged file. The next check reads it, and the replica turns Healthy.
+   - If its content names a different key or date, the replica refuses that too. Before you repair or remove the entry, revoke on the ring any key the entry was meant to revoke. Such an entry naming the key in use can leave the replica Unhealthy until it is repaired (#163).
    - Delete the file instead only after confirming that the key or date it names is revoked on the share or no longer matters, and then with every replica stopped (step 5).
 
 **Verification.**
