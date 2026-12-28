@@ -36,7 +36,7 @@ public sealed class ControlStageRefusalTests
     public void AStagedUnit_IsRefused_BeforeAnythingIsOpened(string shape, PlacementControlStages stages)
     {
         var catalog = new SqlPlacementCatalog(
-            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys.KeyId, TimeSpan.FromSeconds(5), new NoWriter()),
+            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), new NoWriter()),
             Keys,
             Registry,
             policyVersion: 1);

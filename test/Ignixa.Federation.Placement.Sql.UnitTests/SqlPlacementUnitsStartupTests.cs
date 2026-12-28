@@ -12,12 +12,13 @@ namespace Ignixa.Federation.Placement.Sql.UnitTests;
 public sealed class SqlPlacementUnitsStartupTests
 {
     private const string ConnectionString = "Server=127.0.0.1,1;Database=placement;User ID=runtime;Password=unused;";
+    private static readonly HmacPlacementKeyProtector Keys = new(new byte[32], "federation-key-1");
 
     [Fact]
     public void WithoutAnEvidenceWriter_TheStoreRefusesToStart()
     {
         InvalidOperationException refused = Should.Throw<InvalidOperationException>(() =>
-            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), writer: null));
+            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), writer: null));
 
         refused.Message.ShouldBe(SqlPlacementUnits.NoEvidenceWriter);
     }
@@ -26,7 +27,7 @@ public sealed class SqlPlacementUnitsStartupTests
     public void WithAnEvidenceWriter_TheStoreStarts()
     {
         Should.NotThrow(() =>
-            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter()));
+            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), new NoWriter()));
     }
 
     [Theory]
@@ -38,14 +39,14 @@ public sealed class SqlPlacementUnitsStartupTests
     [InlineData(6_000_000_000L, 600_000)] // the ten-minute ceiling
     public void TheLockTimeout_IsWholeMilliseconds_RoundedUp(long ticks, int milliseconds)
     {
-        new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromTicks(ticks), new NoWriter())
+        new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromTicks(ticks), new NoWriter())
             .LockTimeoutMilliseconds.ShouldBe(milliseconds);
     }
 
     [Fact]
     public async Task AnEvidenceCallThatNeverFinishes_IsAbandonedAtTheBound_As503()
     {
-        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMilliseconds(200));
+        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMilliseconds(200));
         var never = new TaskCompletionSource<int>();
 
         // The call ignores its token, as a hung store would: the bound still returns.
@@ -55,7 +56,7 @@ public sealed class SqlPlacementUnitsStartupTests
     [Fact]
     public async Task TheCallersCancellation_OfABoundedEvidenceCall_Propagates()
     {
-        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMinutes(1));
+        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMinutes(1));
         using var caller = new CancellationTokenSource();
         Task<int> call = units.BoundedAsync(_ => new TaskCompletionSource<int>().Task, caller.Token);
 
@@ -103,7 +104,7 @@ public sealed class SqlPlacementUnitsStartupTests
     // In its own method, so nothing on the test's stack keeps the abandoned call alive for the collection above.
     private static async Task AbandonALateFaultingCallAsync(string marker)
     {
-        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMilliseconds(50));
+        var units = new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromMilliseconds(50));
         var late = new TaskCompletionSource<int>();
         await Should.ThrowAsync<PlacementUnavailableException>(() => units.BoundedAsync(_ => late.Task, TestContext.Current.CancellationToken));
         late.SetException(new InvalidOperationException(marker));
@@ -116,7 +117,7 @@ public sealed class SqlPlacementUnitsStartupTests
     public void AnEvidenceTimeoutThatIsNotPositiveOrOverTenMinutes_IsRefused(long ticks)
     {
         Should.Throw<ArgumentOutOfRangeException>(() =>
-            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), "federation-key-1", TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromTicks(ticks)));
+            new SqlPlacementUnits(ConnectionString, "placement", Guid.NewGuid(), Keys, TimeSpan.FromSeconds(5), new NoWriter(), TimeSpan.FromTicks(ticks)));
     }
 
     // Only construction is under test; nothing is ever appended.

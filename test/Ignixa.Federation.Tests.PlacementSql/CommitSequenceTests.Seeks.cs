@@ -124,7 +124,7 @@ public sealed partial class CommitSequenceTests
 
         (object? result, PlacementUnavailableException? failure, TimeSpan elapsed) = await TimedAsync<object?>(async () => read == "a lookup"
             ? await catalog.FindIdentityAsync(CatalogTarget, unit, Ct)
-            : await catalog.ReserveCreateAsync(reserved, sentinel, CatalogKey, ReservationOwner.Parse(new string('a', 64)), unit, Ct));
+            : await catalog.ReserveCreateAsync(reserved, sentinel, CatalogKey, 1, ReservationOwner.Parse(new string('a', 64)), unit, Ct));
 
         failure.ShouldBeNull(string.Create(CultureInfo.InvariantCulture, $"the read failed after {elapsed}: it waited on the other transaction's rows"));
         if (read == "a lookup")
@@ -506,7 +506,7 @@ public sealed partial class CommitSequenceTests
 
     // Units whose lock waits end after ShortLockWait. Not the shared opener: its waits are long.
     private static SqlPlacementUnits SeekUnits(TestDatabase db, DurableEvidenceStore store) =>
-        new(db.ConnectionString, db.Name, Activation, LedgerFixture.KeyId, ShortLockWait, store);
+        new(db.ConnectionString, db.Name, Activation, LedgerFixture.Keys, ShortLockWait, store);
 
     // The read under test, and its time for a failure message. A read that waited on the other transaction fails as the
     // payload-free 503; the time is not asserted.
