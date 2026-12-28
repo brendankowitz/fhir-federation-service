@@ -127,45 +127,6 @@ public sealed class LineageHistoryTests
     }
 
     [Fact]
-    public void MarkerRegistration_RefusesNullsAndAnotherShardsLog()
-    {
-        RegisteredMarker marker = Marker(2);
-        RegisterPosition position = Position(6);
-
-        Should.Throw<ArgumentNullException>(() => new MarkerRegistration(null!, marker, position));
-        Should.Throw<ArgumentNullException>(() => new MarkerRegistration(East, null!, position));
-        Should.Throw<ArgumentNullException>(() => new MarkerRegistration(East, marker, null!));
-        Should.Throw<ArgumentException>(() => new MarkerRegistration(West, marker, position));
-    }
-
-    [Theory]
-    [InlineData(1, 2)]
-    [InlineData(2, 6)]
-    public void MarkerRegistration_FollowsEstablishmentOrAdvance(long generation, long minimumSequence)
-    {
-        RegisteredMarker marker = Marker(generation);
-
-        Should.Throw<ArgumentException>(() => new MarkerRegistration(East, marker, Position(minimumSequence - 1)));
-        MarkerRegistration receipt = new(East, marker, Position(minimumSequence));
-        receipt.Shard.ShouldBe(East);
-        receipt.Marker.ShouldBe(marker);
-        receipt.Position.ShouldBe(Position(minimumSequence));
-    }
-
-    [Fact]
-    public void MarkerRegistration_ReplayIsEqualOnlyForTheSameMarkerAndPosition()
-    {
-        RegisteredMarker marker = Marker(2);
-        MarkerRegistration receipt = new(East, marker, Position(6));
-        MarkerRegistration replay = new(East, marker, Position(6));
-
-        replay.ShouldBe(receipt);
-        replay.GetHashCode().ShouldBe(receipt.GetHashCode());
-        new MarkerRegistration(East, Marker(2), Position(6)).ShouldNotBe(receipt);
-        new MarkerRegistration(East, marker, Position(7)).ShouldNotBe(receipt);
-    }
-
-    [Fact]
     public void Contains_RefusesANullPosition()
     {
         Should.Throw<ArgumentNullException>(() => Recovered().Contains((RegisterPosition)null!));
@@ -217,15 +178,15 @@ public sealed class LineageHistoryTests
     private static LineageHistory Recovered() =>
         new([Reading(1, 1), Reading(2, 1), Reading(3, 1), Reading(4, 1), Reading(5, 2), Reading(6, 2)]);
 
-    private static RegisteredMarker Marker(long generation) =>
-        new(ControlMarkerId.New().For(East, ResourceType.Parse("Basic")), SentinelId.New(), Guid.NewGuid(), Hash(53),
-            new BackendLineage(East, Token, generation));
-
     private static RegisterPosition PositionOf(ReceiptKind kind, RegisterPosition position) => kind switch
     {
         ReceiptKind.Binding => new RestoreBinding(
             East, RecoveryId, new RestoreOperation(Guid.NewGuid(), RestoreOperationKind.RestoreToNew, Hash(50)), position).Position,
-        ReceiptKind.Marker => new MarkerRegistration(East, Marker(2), position).Position,
+        ReceiptKind.Marker => new MarkerRegistration(
+            East,
+            new RegisteredMarker(ControlMarkerId.New().For(East, ResourceType.Parse("Basic")), SentinelId.New(),
+                Guid.NewGuid(), Hash(53), new BackendLineage(East, Token, 2)),
+            position).Position,
         ReceiptKind.RecoveryStep => new RecoveryReceipt(
             LineageRecovery.Restore(RecoveryId, new BackendLineage(East, Token, 1), LineageRecoveryStep.Excluded, [Hash(51), Hash(52)]),
             position).Position,

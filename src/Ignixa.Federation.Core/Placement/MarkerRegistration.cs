@@ -6,7 +6,11 @@ namespace Ignixa.Federation.Core.Placement;
 /// The register's receipt for a marker registration. An identical replay returns the original marker and position,
 /// even after retirement. The receipt does not establish that the marker is still current.
 /// </summary>
-public sealed class MarkerRegistration : IEquatable<MarkerRegistration>
+/// <remarks>
+/// A receipt is history, not permission. The caller relies on it only after sealing it. Constructing one proves
+/// nothing; only <see cref="IBackendLineageAuthority"/> returns authoritative receipts.
+/// </remarks>
+public sealed record MarkerRegistration
 {
     /// <summary>Creates a marker registration receipt.</summary>
     /// <param name="shard">The shard whose log contains the position.</param>
@@ -43,13 +47,4 @@ public sealed class MarkerRegistration : IEquatable<MarkerRegistration>
 
     /// <summary>Gets the position of the registration in the shard's log.</summary>
     public RegisterPosition Position { get; }
-
-    /// <inheritdoc/>
-    public bool Equals(MarkerRegistration? other) => other is not null && Marker == other.Marker && Position == other.Position;
-
-    /// <inheritdoc/>
-    public override bool Equals(object? obj) => Equals(obj as MarkerRegistration);
-
-    /// <inheritdoc/>
-    public override int GetHashCode() => HashCode.Combine(Marker, Position);
 }
