@@ -89,4 +89,12 @@ internal static class OpenActivation
     /// <summary>Sets the existing row's gate to <c>Open</c> without touching any other column, to show the CHECK refusing it.</summary>
     public static Task ReopenAsync(TestDatabase db) =>
         db.ExecuteAsync("UPDATE [unit].[Activation] SET [GateState] = 'Open' WHERE [Singleton] = 1;");
+
+    /// <summary>
+    /// Pads an <c>Open</c> row's gate to <c>'Open '</c>. SQL Server pads varchar operands for <c>IN</c> and <c>=</c>
+    /// even under BIN2, so the row's CHECKs read it as <c>Open</c> (every column is still required); the fence must
+    /// still refuse it, because it accepts only exactly <c>"Open"</c>.
+    /// </summary>
+    public static Task PadGateAsync(TestDatabase db) =>
+        db.ExecuteAsync("UPDATE [unit].[Activation] SET [GateState] = 'Open ' WHERE [Singleton] = 1;");
 }

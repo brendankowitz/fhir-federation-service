@@ -113,7 +113,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
 
     internal const string LockSetFromAnotherLineage = "a lock set from another lineage";
 
-    internal static readonly string[] FenceFaultNames = ["another expected database", "stored name in another case", "stored name with a trailing space", "another activation", "a closed gate", "no activation row", "another stored key lineage", LockSetFromAnotherLineage, "delayed durability forced"];
+    internal static readonly string[] FenceFaultNames = ["another expected database", "stored name in another case", "stored name with a trailing space", "another activation", "a closed gate", "an open gate with a trailing space", "no activation row", "another stored key lineage", LockSetFromAnotherLineage, "delayed durability forced"];
 
     public static TheoryData<string> FenceFaults => [.. FenceFaultNames];
 
@@ -130,6 +130,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             case "stored name with a trailing space": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [DatabaseName] = [DatabaseName] + N' ';"); break;
             case "another activation": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [ActivationId] = NEWID();"); break;
             case "a closed gate": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [GateState] = 'Closed';"); break;
+            case "an open gate with a trailing space": await OpenActivation.PadGateAsync(db); break;
             case "no activation row": await db.ExecuteAsync("DELETE FROM [unit].[Activation];"); break;
             case "another stored key lineage": await db.ExecuteAsync("UPDATE [unit].[Activation] SET [KeyId] = 'federation-key-2';"); break;
             case "delayed durability forced": await db.ExecuteAsync("ALTER DATABASE CURRENT SET DELAYED_DURABILITY = FORCED;"); break;

@@ -267,7 +267,7 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
     }
 
     [Fact]
-    public async Task EachGateVersion_HasAtMostOneTransition_AndPublicationIsASingleton()
+    public async Task EachGateVersion_HasAtMostOneTransition_AndPublicationHoldsOneRow()
     {
         await using TestDatabase db = await MigratedAsync();
         const string Transition = "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 1, 'Close', NEWID(), NEWID(), NULL);";
@@ -277,7 +277,47 @@ public sealed class ActivationGateTests(SqlServerContainer sql)
         await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(Transition));
         await db.ExecuteAsync(Publication);
         await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(Publication));
-        await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync("UPDATE [unit].[Publication] SET [Watermark] = -1;"));
+    }
+
+    // Each lower bound and the Publication key, by an explicit value, refused by its own named CHECK.
+    [Theory]
+    [InlineData("CK_Publication_Singleton", "INSERT INTO [unit].[Publication] ([Singleton], [ActivationId], [Watermark]) VALUES (2, NEWID(), 0);")]
+    [InlineData("CK_Publication_Singleton", "INSERT INTO [unit].[Publication] ([Singleton], [ActivationId], [Watermark]) VALUES (0, NEWID(), 0);")]
+    [InlineData("CK_Publication_Watermark", "INSERT INTO [unit].[Publication] ([Singleton], [ActivationId], [Watermark]) VALUES (1, NEWID(), -1);")]
+    [InlineData(
+        "CK_Activation_GateVersion",
+        "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId], [GateVersion]) VALUES (NEWID(), DB_NAME(), 'Closed', 0, 'k', -1);")]
+    [InlineData(
+        "CK_Activation_SealKeyFloor",
+        "INSERT INTO [unit].[Activation] ([ActivationId], [DatabaseName], [GateState], [PublishedWatermark], [KeyId], [SealKeyFloor]) VALUES (NEWID(), DB_NAME(), 'Closed', 0, 'k', 0);")]
+    [InlineData(
+        "CK_GateTransition_GateVersion",
+        "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), 0, 'Bootstrap', NULL, NEWID(), NULL);")]
+    [InlineData(
+        "CK_GateTransition_GateVersion",
+        "INSERT INTO [unit].[GateTransition] ([TransitionId], [GateVersion], [Kind], [RecoveryId], [ActivationId], [EvidenceDigest]) VALUES (NEWID(), -1, 'Bootstrap', NULL, NEWID(), NULL);")]
+    public async Task AValueOutsideItsBound_IsRefusedByItsCheck(string constraint, string insert)
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        SqlException error = await Should.ThrowAsync<SqlException>(() => db.ExecuteAsync(insert));
+        error.Number.ShouldBe(ConstraintViolation);
+        error.Message.ShouldContain(constraint);
+    }
+
+    // SQL Server pads varchar operands for IN and =, even under BIN2, so a padded kind passes CK_GateTransition_Kind and
+    // CK_GateTransition_Recovery; CK_GateTransition_KindCanonical refuses its bytes.
+    [Theory]
+    [InlineData("Close ", true)]
+    [InlineData("MigrationClose ", false)]
+    public async Task APaddedKind_IsRefusedAsNotCanonical(string kind, bool withRecovery)
+    {
+        await using TestDatabase db = await MigratedAsync();
+
+        SqlException error = await Should.ThrowAsync<SqlException>(() => InsertTransitionAsync(db, kind, withRecovery));
+        error.Number.ShouldBe(ConstraintViolation);
+        error.Message.ShouldContain("CK_GateTransition_KindCanonical");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[GateTransition];")).ShouldBe(0);
     }
 
     private static Task InsertTransitionAsync(TestDatabase db, string kind, bool withRecovery) =>
