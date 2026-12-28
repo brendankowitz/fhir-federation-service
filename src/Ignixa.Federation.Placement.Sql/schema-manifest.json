@@ -458,9 +458,208 @@
     },
     {
       "name": "placement",
-      "lastScript": "placement/0001_placement_schema",
-      "scriptsSha256": "ab7defb7aa571a0789620234d53d2f3ffd1ee20aa2d0fddb8781cf4262ee0d87",
-      "objects": []
+      "lastScript": "placement/0002_catalog",
+      "scriptsSha256": "b55c8e0c3e27a43b2a71b406c9e8b89c641262c64475b5ae19d81d3804e438c5",
+      "objects": [
+        {
+          "name": "Assignment",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [PlacementEpoch]": "bigint NOT NULL",
+            "column [PlacementKeyId]": "binary(32) NOT NULL",
+            "column [PlacementKey]": "varbinary(256) NOT NULL",
+            "column [ShardAlias]": "varchar(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [Version]": "bigint NOT NULL",
+            "column order": "[PlacementKeyId], [PlacementKey], [ShardAlias], [PlacementEpoch], [Version]",
+            "index [PK_Assignment]": "PRIMARY KEY CLUSTERED ([PlacementKeyId] ASC)"
+          }
+        },
+        {
+          "name": "CK_Assignment_PlacementEpoch",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([PlacementEpoch]>=(1))",
+            "table": "[Assignment]"
+          }
+        },
+        {
+          "name": "CK_Assignment_PlacementKey",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (datalength([PlacementKey])>=(1) AND datalength([PlacementKey])<=(256))",
+            "table": "[Assignment]"
+          }
+        },
+        {
+          "name": "CK_Assignment_ShardAlias",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (len([ShardAlias])>=(1))",
+            "table": "[Assignment]"
+          }
+        },
+        {
+          "name": "CK_Assignment_Version",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Version]>=(1))",
+            "table": "[Assignment]"
+          }
+        },
+        {
+          "name": "CK_CatalogCounter_Singleton",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Singleton]=(1))",
+            "table": "[CatalogCounter]"
+          }
+        },
+        {
+          "name": "CK_CatalogCounter_Value",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([Value]>=(0))",
+            "table": "[CatalogCounter]"
+          }
+        },
+        {
+          "name": "CK_CreatePair_Distinct",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([TargetKeyId]<>[SentinelKeyId])",
+            "table": "[CreatePair]"
+          }
+        },
+        {
+          "name": "CK_Identity_Name",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (len([ShardAlias])>=(1) AND len([ResourceType])>=(1) AND len([ResourceId])>=(1))",
+            "table": "[Identity]"
+          }
+        },
+        {
+          "name": "CK_Identity_PlacementEpoch",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([PlacementEpoch]>=(1))",
+            "table": "[Identity]"
+          }
+        },
+        {
+          "name": "CK_Identity_Root",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK (NOT lower([ResourceId]) like 'ixfed-%' OR [ResourceId] like 'ixfed-s-%' AND datalength([ResourceId])=(40) AND NOT substring([ResourceId],(9),(32)) like '%[^0-9a-f]%' AND [State]=(0))",
+            "table": "[Identity]"
+          }
+        },
+        {
+          "name": "CK_Identity_State",
+          "type": "CHECK_CONSTRAINT",
+          "parts": {
+            "definition": "CHECK ([State]>=(0) AND [State]<=(3))",
+            "table": "[Identity]"
+          }
+        },
+        {
+          "name": "CatalogCounter",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [Singleton]": "tinyint NOT NULL",
+            "column [Value]": "bigint NOT NULL",
+            "column order": "[Singleton], [Value]",
+            "index [PK_CatalogCounter]": "PRIMARY KEY CLUSTERED ([Singleton] ASC)"
+          }
+        },
+        {
+          "name": "CreatePair",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [ExpectedOwner]": "binary(32) NOT NULL",
+            "column [SentinelKeyId]": "binary(32) NOT NULL",
+            "column [TargetKeyId]": "binary(32) NOT NULL",
+            "column order": "[TargetKeyId], [SentinelKeyId], [ExpectedOwner]",
+            "index [PK_CreatePair]": "PRIMARY KEY CLUSTERED ([TargetKeyId] ASC)",
+            "index [UQ_CreatePair_Sentinel]": "UNIQUE CONSTRAINT NONCLUSTERED ([SentinelKeyId] ASC)"
+          }
+        },
+        {
+          "name": "FK_CreatePair_Sentinel",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([SentinelKeyId]) REFERENCES [placement].[Identity] ([IdentityKeyId]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[CreatePair]"
+          }
+        },
+        {
+          "name": "FK_CreatePair_Target",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([TargetKeyId]) REFERENCES [placement].[Identity] ([IdentityKeyId]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[CreatePair]"
+          }
+        },
+        {
+          "name": "FK_Identity_Assignment",
+          "type": "FOREIGN_KEY_CONSTRAINT",
+          "parts": {
+            "definition": "FOREIGN KEY ([PlacementKeyId]) REFERENCES [placement].[Assignment] ([PlacementKeyId]) ON DELETE NO ACTION ON UPDATE NO ACTION",
+            "table": "[Identity]"
+          }
+        },
+        {
+          "name": "Identity",
+          "type": "USER_TABLE",
+          "parts": {
+            "column [IdentityKeyId]": "binary(32) NOT NULL",
+            "column [PlacementEpoch]": "bigint NOT NULL",
+            "column [PlacementKeyId]": "binary(32) NOT NULL",
+            "column [ReservationOwner]": "binary(32) NOT NULL",
+            "column [ResourceId]": "varchar(64) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [ResourceType]": "varchar(64) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [ShardAlias]": "varchar(32) COLLATE Latin1_General_100_BIN2_UTF8 NOT NULL",
+            "column [State]": "tinyint NOT NULL",
+            "column order": "[IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner]",
+            "index [PK_Identity]": "PRIMARY KEY CLUSTERED ([IdentityKeyId] ASC)"
+          }
+        },
+        {
+          "name": "PK_Assignment",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Assignment]"
+          }
+        },
+        {
+          "name": "PK_CatalogCounter",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[CatalogCounter]"
+          }
+        },
+        {
+          "name": "PK_CreatePair",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[CreatePair]"
+          }
+        },
+        {
+          "name": "PK_Identity",
+          "type": "PRIMARY_KEY_CONSTRAINT",
+          "parts": {
+            "table": "[Identity]"
+          }
+        },
+        {
+          "name": "UQ_CreatePair_Sentinel",
+          "type": "UNIQUE_CONSTRAINT",
+          "parts": {
+            "table": "[CreatePair]"
+          }
+        }
+      ]
     }
   ]
 }
