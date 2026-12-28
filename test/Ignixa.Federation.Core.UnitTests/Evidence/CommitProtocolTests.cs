@@ -99,7 +99,10 @@ public sealed class CommitProtocolTests
         // so the attempt is purely a relied-on dependency and only `!_dependencies.Contains` (AttemptSettlement.cs, CanExclude)
         // can block exclusion; a RecoveryCut that considered only predecessors would fail this test.
         Guid next = Guid.NewGuid();
-        var dependent = new EvidenceManifest(next, Activation, Hash, [new ManifestMember(Member("ledger", 1, next), null)], Locks, [Receipt]);
+        string otherKey = new('b', 64);
+        var entry = new EvidenceReceipt($"attempts/{next:D}/ledger/{otherKey}/0000000001.json", Hash);
+        var dependent = new EvidenceManifest(next, Activation, Hash,
+            [new ManifestMember(entry, null)], [PlacementKeyProtectorTests.Parse(PlacementLockClass.Ledger, 'b')], [Receipt]);
         dependent.Dependencies.Single().AttemptId.ShouldBe(Attempt);
 
         var cut = new RecoveryCut(Fence, Hash, [Attempt], [], [dependent], Prefix, Prefix.Position);
