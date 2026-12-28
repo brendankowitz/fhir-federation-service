@@ -27,7 +27,8 @@ public sealed class PlacementLockSet : IEquatable<PlacementLockSet>
     /// The most distinct keys a set may hold: 8,192, the affected-key cap of an evidence manifest
     /// (<see cref="Evidence.EvidenceManifest.MaxAffectedKeys"/>). A set is a unit's K, which its manifest persists, so
     /// bounding it here refuses an oversized unit before it takes a lock or appends any evidence. The largest supported
-    /// unit, a bundle of 1,000 creates, needs at most 6,003.
+    /// unit, a bundle of 1,000 creates, needs 6,003 under the current catalog and ledger lock derivations, and at most
+    /// 7,003 even if its claim's identities did not overlap its targets.
     /// </summary>
     public const int MaxKeys = 8192;
 

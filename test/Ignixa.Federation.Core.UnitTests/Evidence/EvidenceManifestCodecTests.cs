@@ -217,10 +217,14 @@ public sealed class EvidenceManifestCodecTests
     [Fact]
     public void ABundleOfOneThousandCreates_FitsTheCaps()
     {
-        // The largest supported unit. Each create of an unassigned key writes three records (its placement record and
-        // its two identity records) under six locks: its placement key, two identities and three evidence heads. The
-        // bundle's claim writes Claimed and ClaimFacts under the ledger lock and two evidence heads. So 3,002 members
-        // and 1 + 1,000 + 2,000 + 3,002 = 6,003 affected keys; a create of an assigned key needs fewer.
+        // The largest supported unit. These counts are hard-coded from the current derivations, not from a contract:
+        // SqlPlacementCatalog.ReserveInAsync and ClaimInAsync (each create of an unassigned key writes three records,
+        // its placement record and two identity records, under six locks: its placement key, two identities and three
+        // evidence heads) and SqlMutationLedger.ClaimLocks (the claim writes Claimed and ClaimFacts under the ledger lock,
+        // its identity locks and two evidence heads). Its identities are capped at 1,000, so with 1,000 creates they are
+        // the targets, already counted. So 3,002 members and 1 + 1,000 + 2,000 + 3,002 = 6,003 affected keys; a create of
+        // an assigned key needs fewer, and even identities that did not overlap the targets would make only 7,003. C2
+        // rebuilds this test on the derivation itself once it moves into Core.
         const int creates = 1000;
         ManifestMember[] members =
         [

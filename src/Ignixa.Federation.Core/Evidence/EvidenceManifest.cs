@@ -42,7 +42,8 @@ public sealed class EvidenceManifest
 {
     /// <summary>
     /// The most members, and so the most changes in one unit: 8,192. The largest supported unit, a bundle of 1,000
-    /// creates, has at most 3,002. It also bounds <see cref="Dependencies"/>, since each prior manifest a unit relies on
+    /// creates, has 3,002 under the current catalog and ledger derivations (three per create, two for the claim). It
+    /// also bounds <see cref="Dependencies"/>, since each prior manifest a unit relies on
     /// is named by a member's predecessor.
     /// </summary>
     public const int MaxMembers = 8192;
