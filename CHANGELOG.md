@@ -9,23 +9,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
 
 ### Added
 
-- **Census and import placement contract, `Registered`, `Administered` and the evidence sequence rule (#169).** Two
-  evidence transitions join the closed sets: placement `Registered`, a census genesis that enters an identity already on
-  the shard directly as committed with no sentinel (named and decodable; nothing writes it yet), and ledger
-  `Administered`, the census claim's terminal. The census kind and `Administered` go together both ways:
-  `AdministeredClaims.AgreeAtFreeze` refuses, at freeze before any append, a census claim not administered in its own
-  unit and an `Administered` on any other kind (refusal stage `AdministeredAgreement`, `503`); `DispatchState.Restore`
-  refuses `Administered`, so it can never be authorized. `census` and `import` claims stay inadmissible.
-  `EvidenceDraft`, and so the decoder, now refuses placement `Reserved` and `Registered` after sequence 1, placement
-  `Committed`, `Retired`, `Quarantined` and `QuarantineCleared` at sequence 1, and `Administered` anywhere but sequence
-  2; `Assigned` is exempt, because rebalancing moves an assignment on its existing chain. write-placement.md records
-  Addendum 12 (census runs as chunked ledger entries, and the separate census-owner derivation is retired), the tag 2
-  `Register` and tag 3 `ReserveExplicit` bodies with the genesis-coverage and count rules as contract only, and the
-  two-part completion: the outer evidence format becomes a stable candidate,
-  the claim-facts plaintext layout completes once the census and import codecs exist, and both harden together in one
-  final freeze before any production evidence. Until both parts have passed and the final freeze is explicitly recorded,
-  v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
-  and passing compatibility and recovery tests.
+- **Placement.Sql: the activation gate's schema, closed on upgrade (vNext A3.4a-1).** `unit/0004_activation_gate` adds
+  the gate version, the global pins, the seal key floor, the active recovery and phase, the approval and the incarnation
+  to `[unit].[Activation]`, and creates the insert-only `[unit].[GateTransition]` history and an empty
+  `[unit].[Publication]`. It closes an `Open` activation (`GateVersion` + 1, one `MigrationClose` transition), leaves a
+  `Closed` one and an empty table unchanged, and adds `CK_Activation_Open`, which refuses `Open` without every pin, the
+  floor, the incarnation and a live approval, or with a recovery active; three more CHECKs keep the recovery and its
+  phase, the approval's id and digest, and the incarnation's two columns present or absent together. **A migrated database stays `Closed` until
+  A3.4c**; upgrade offline, with writers drained (see placement-sql.md, "Upgrading to the activation gate"). No runtime
+  grant changes. A new build gate refuses any migration script, procedure bodies included, that writes `GateState`
+  anything but the literal `'Closed'`.
+
 - **Reusable evidence-writer contract suite (vNext D1).** `EvidenceWriterContract` holds the behaviour every
   `IEvidenceWriter` must show, written against the interface alone so another implementation can link it and run the
   same tests; the in-memory fake runs it in CI. `IEvidenceWriter.AppendSealAsync` now documents its precondition (the
@@ -282,6 +276,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   so any other range leaves the attempt pending. `ReservationOwners.OfLedgerEntry` derives a ledger entry's reservation
   owner, and `CreatePairs.MatchAtFreeze` matches a unit's reserved create pairs to its winning claims at freeze (Addendum 9
   R3); a SQL unit aborts with 503 on a mismatch.
+- **Placement SQL: the freeze-time catalog read-back (vNext A3.3c-2b; catalog commits still refused).** At freeze,
+  before the create pair match and before any evidence append, a unit reads back every catalog row it wrote. That covers
+  assignment inserts, identity rows from reservations and transitions, and create pair rows. It reads on its own
+  transaction under F and K, seeking each row by primary key (`READCOMMITTEDLOCK, FORCESEEK`), in batches of at most
+  2,000 keys. The seek avoids scanning unrelated rows; SQL Server chooses the lock granularity, so page or table locks,
+  or lock escalation, can still make it wait, up to the command timeout, which is then a 503. Each row must be exactly what
+  the catalog recorded when it wrote, under the keyed ids it already held, so no protector call is added. The recorded
+  writes must also be exactly the unit's Placement-stream changes. A trigger that alters a stored row while `OUTPUT`
+  still reports its key, a missing, extra or duplicate row, a row written twice in one unit (so reserve-then-transition
+  is refused), or an unrecorded write rolls the unit back with a payload-free 503 and nothing appended. No migration and
+  no grant change. See [write placement](docs/vnext/write-placement.md#a33c-2b-implementation-freeze-time-catalog-read-back-refusal-kept).
 - **Placement SQL: the attempt insert procedure (vNext A3.3c-2a; catalog commits still refused).** Migration
   `placement/0004_insert_attempt` adds `[placement].[InsertAttempt]`, the runtime's only way to insert a `[unit].[Attempt]`
   row: it inserts the attempt with an empty range and, for a catalog count of at least 1, allocates its range in the same
@@ -402,6 +407,23 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   is written until then, freezing v1 before any shard is write-activated or any `IEvidenceWriter` ships is listed as a
   provider obligation, and after the freeze a shape change ships as v2. See
   [Protected claim-facts payload](docs/vnext/write-placement.md#protected-claim-facts-payload).
+- **Census and import placement contract, `Registered`, `Administered` and the evidence sequence rule (#169).** Two
+  evidence transitions join the closed sets: placement `Registered`, a census genesis that enters an identity already on
+  the shard directly as committed with no sentinel (named and decodable; nothing writes it yet), and ledger
+  `Administered`, the census claim's terminal. The census kind and `Administered` go together both ways:
+  `AdministeredClaims.AgreeAtFreeze` refuses, at freeze before any append, a census claim not administered in its own
+  unit and an `Administered` on any other kind (refusal stage `AdministeredAgreement`, `503`); `DispatchState.Restore`
+  refuses `Administered`, so it can never be authorized. `census` and `import` claims stay inadmissible.
+  `EvidenceDraft`, and so the decoder, now refuses placement `Reserved` and `Registered` after sequence 1, placement
+  `Committed`, `Retired`, `Quarantined` and `QuarantineCleared` at sequence 1, and `Administered` anywhere but sequence
+  2; `Assigned` is exempt, because rebalancing moves an assignment on its existing chain. write-placement.md records
+  Addendum 12 (census runs as chunked ledger entries, and the separate census-owner derivation is retired), the tag 2
+  `Register` and tag 3 `ReserveExplicit` bodies with the genesis-coverage and count rules as contract only, and the
+  two-part completion: the outer evidence format becomes a stable candidate,
+  the claim-facts plaintext layout completes once the census and import codecs exist, and both harden together in one
+  final freeze before any production evidence. Until both parts have passed and the final freeze is explicitly recorded,
+  v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
+  and passing compatibility and recovery tests.
 
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled
