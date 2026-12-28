@@ -13,14 +13,11 @@ public sealed class EvidenceBlobIsolationTests
 {
     private const string BlobProject = "Ignixa.Federation.Evidence.Blob";
 
-    // The root build files apply to every project, so a reference there would reach every host.
-    private static readonly string[] RootBuildFiles = ["Directory.Build.props", "Directory.Build.targets"];
-
     [Fact]
     public void NoSourceSampleOrRootBuildFile_ReferencesTheBlobEvidenceWriter()
     {
-        string root = RepositoryRoot();
-        string[] referencing = ProductionBuildFiles(root)
+        string root = RepositoryBuildFiles.RepositoryRoot();
+        string[] referencing = RepositoryBuildFiles.Production(root)
             .Where(path => Path.GetFileNameWithoutExtension(path) != BlobProject)
             .Where(path => File.ReadAllText(path).Contains(BlobProject, StringComparison.OrdinalIgnoreCase))
             .Select(path => Path.GetRelativePath(root, path))
@@ -33,8 +30,8 @@ public sealed class EvidenceBlobIsolationTests
     [Fact]
     public void NoSourceSampleOrRootBuildFile_ReferencesProjectsByWildcard()
     {
-        string root = RepositoryRoot();
-        string[] wildcards = ProductionBuildFiles(root)
+        string root = RepositoryBuildFiles.RepositoryRoot();
+        string[] wildcards = RepositoryBuildFiles.Production(root)
             .SelectMany(path => XDocument.Load(path).Descendants()
                 .Where(element => element.Name.LocalName == "ProjectReference")
                 .Select(reference => (string?)reference.Attribute("Include") ?? string.Empty)
@@ -43,34 +40,5 @@ public sealed class EvidenceBlobIsolationTests
             .ToArray();
 
         wildcards.ShouldBeEmpty();
-    }
-
-    private static IEnumerable<string> ProductionBuildFiles(string root) =>
-        ProjectFiles(Path.Combine(root, "src"))
-            .Concat(ProjectFiles(Path.Combine(root, "samples")))
-            .Concat(RootBuildFiles.Select(name => Path.Combine(root, name)).Where(File.Exists));
-
-    private static IEnumerable<string> ProjectFiles(string directory) =>
-        Directory.EnumerateFiles(directory, "*.*proj", SearchOption.AllDirectories)
-            .Concat(Directory.EnumerateFiles(directory, "*.props", SearchOption.AllDirectories))
-            .Concat(Directory.EnumerateFiles(directory, "*.targets", SearchOption.AllDirectories))
-            .Where(path => !IsBuildOutput(directory, path));
-
-    // bin/ and obj/ hold build output, such as restore's generated .props and .targets, not files the project declares.
-    private static bool IsBuildOutput(string directory, string path) =>
-        Path.GetRelativePath(directory, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            .Any(segment => segment is "bin" or "obj");
-
-    private static string RepositoryRoot()
-    {
-        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-        {
-            if (File.Exists(Path.Combine(directory.FullName, "Ignixa.Federation.slnx")))
-            {
-                return directory.FullName;
-            }
-        }
-
-        throw new FileNotFoundException($"Ignixa.Federation.slnx was not found above {AppContext.BaseDirectory}.");
     }
 }
