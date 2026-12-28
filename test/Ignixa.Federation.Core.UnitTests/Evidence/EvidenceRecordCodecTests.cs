@@ -127,7 +127,7 @@ public sealed class EvidenceRecordCodecTests
         { "a non-string fact value", PlacementKat.Replace("\"note\":\"a+b<c>&'`~ z\"", "\"note\":1", StringComparison.Ordinal) },
         { "a fact outside the character set", PlacementKat.Replace("a+b<c>", "a+b\u00e9c>", StringComparison.Ordinal) },
         { "a fact with a raw control character", PlacementKat.Replace("a+b<c>", "a+b\tc>", StringComparison.Ordinal) },
-        { "a payload on a record that is not ClaimFacts", PlacementKat[..^1] + ",\"protectedPayload\":{\"keyVersion\":1,\"ciphertext\":\"AQID\"}}" },
+        { "a payload on a record that is not ClaimFacts", PlacementKat[..^1] + ",\"protectedPayload\":[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":1,\"ciphertext\":\"AQID\"}]}" },
         { "a record key that is not the path's", PlacementKat.Replace("0123456789abcdef0123", "f123456789abcdef0123", StringComparison.Ordinal) },
         { "an attempt that is not the path's", PlacementKat.Replace("5a4b3c2d-1e0f", "6a4b3c2d-1e0f", StringComparison.Ordinal) },
         { "a sequence that is not the path's", PlacementKat.Replace("\"sequence\":2,", "\"sequence\":3,", StringComparison.Ordinal) },
@@ -232,6 +232,23 @@ public sealed class EvidenceRecordCodecTests
         string text = Encoding.UTF8.GetString(record.Encode());
         text.ShouldContain(find);
         byte[] bytes = Encoding.UTF8.GetBytes(text.Replace(find, replace, StringComparison.Ordinal));
+
+        ShouldBeMalformed(() => EvidenceRecord.Decode(bytes, LedgerReceipt(Hash(bytes))), reason);
+    }
+
+    // Addendum 11, T1: a reserved subject segment, or a second segment, fails the record closed; it is never skipped.
+    [Theory]
+    [InlineData("a subject segment")]
+    [InlineData("a second segment")]
+    public void Decode_RefusesAClaimFactsPayloadWithAnUnsupportedSegment(string reason)
+    {
+        EvidenceRecord record = ClaimFactsRecord(DateTimeOffset.UnixEpoch, Payload(1, 2, 3));
+        string payload = Encoding.UTF8.GetString(record.Payload!.CanonicalBytes());
+        const string Subject = "{\"scope\":\"subject\",\"keyId\":\"k1\",\"keyVersion\":1,\"ciphertext\":\"AQID\"}";
+        string replacement = reason == "a subject segment" ? "[" + Subject + "]" : payload[..^1] + "," + Subject + "]";
+        string text = Encoding.UTF8.GetString(record.Encode());
+        text.ShouldContain(payload);
+        byte[] bytes = Encoding.UTF8.GetBytes(text.Replace(payload, replacement, StringComparison.Ordinal));
 
         ShouldBeMalformed(() => EvidenceRecord.Decode(bytes, LedgerReceipt(Hash(bytes))), reason);
     }

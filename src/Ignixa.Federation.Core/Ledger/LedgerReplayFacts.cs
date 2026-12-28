@@ -65,7 +65,8 @@ public sealed class LedgerReplayFacts
     /// <param name="admissionId">The fresh admission ID.</param>
     /// <param name="identities">The exact identities the admission froze, 1 to <see cref="MaxIdentities"/>, all distinct.</param>
     /// <param name="claimFactsHash">
-    /// The SHA-256 of the sealed claim facts' ciphertext (#118), 64 lowercase hex characters; absent (null) in the facts an
+    /// The SHA-256 of the sealed claim facts' canonical stored payload (#118, addendum 11 T1), 64 lowercase hex
+    /// characters; absent (null) in the facts an
     /// admission builds, and set by the store with <see cref="WithClaimFactsHash"/> once it has sealed the claim facts.
     /// Required to seal; always present in sealed facts.
     /// </param>
@@ -128,8 +129,8 @@ public sealed class LedgerReplayFacts
     public FrozenSet<QualifiedIdentity> Identities { get; }
 
     /// <summary>
-    /// Gets the SHA-256 of the sealed claim facts' ciphertext as 64 lowercase hex characters, or null before the store has
-    /// sealed them. Replay requires the <c>Claimed</c> record's <c>claimFactsHash</c> to equal it.
+    /// Gets the SHA-256 of the sealed claim facts' canonical stored payload as 64 lowercase hex characters, or null before
+    /// the store has sealed them. Replay requires the <c>Claimed</c> record's <c>claimFactsHash</c> to equal it.
     /// </summary>
     public string? ClaimFactsHash { get; }
 
@@ -347,18 +348,22 @@ public sealed class LedgerReplayFacts
             throw new InvalidDataException("Malformed ledger replay facts.");
         }
     }
+
     /// <summary>
-    /// The associated data sealed facts are bound to: the versioned domain, the ledger key L, the pinned target (shard
-    /// alias, routing generation and placement epoch, which the store keeps in plain columns) and the key version.
+    /// The associated data sealed facts are bound to (addendum 11, T1): the record binding (the versioned domain, the
+    /// ledger key L and the pinned target's shard alias, routing generation and placement epoch, which the store keeps in
+    /// plain columns), followed by the service-segment frame a claim-facts payload carries, which holds the key version.
     /// </summary>
     private static byte[] AssociatedData(string ledgerKey, Target target, int keyVersion) =>
-        PlacementFraming.Frame(
+    [
+        .. PlacementFraming.Frame(
             AssociatedDomain,
             Encoding.ASCII.GetBytes(EvidenceGuard.Sha256Hex(ledgerKey, nameof(ledgerKey))),
             Encoding.UTF8.GetBytes(target.ShardAlias.Value),
             BigEndian((ulong)target.Generation),
-            BigEndian((ulong)target.PlacementEpoch),
-            BigEndian((uint)keyVersion));
+            BigEndian((ulong)target.PlacementEpoch)),
+        .. ProtectedPayload.ServiceSegmentBinding(keyVersion),
+    ];
 
     private static byte[] BigEndian(ulong value)
     {

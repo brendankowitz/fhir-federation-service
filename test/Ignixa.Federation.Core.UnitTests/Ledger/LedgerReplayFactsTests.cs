@@ -334,4 +334,49 @@ public sealed class LedgerReplayFactsTests
 
         public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => LastPlaintext = sealedFacts.ToArray();
     }
+
+    // Addendum 11, T1: the SQL copy's associated data is its record binding (domain, L, alias, generation, epoch)
+    // followed by the same service-segment frame a claim-facts payload carries, so the key version sits in the segment
+    // part. Pinned as hex; the same bytes reach the protector on seal and open.
+    [Fact]
+    public void TheSqlCopysAssociatedData_IsTheRecordBindingThenTheServiceSegment()
+    {
+        var fixture = new LedgerFixture();
+        var protector = new CapturingProtector(keyVersion: 2);
+        ReplayFactsEnvelope envelope = fixture.Facts(claimFactsHash: LedgerFixture.ClaimFactsHash).Seal(protector, fixture.LedgerKey, fixture.Target);
+        LedgerReplayFacts.Open(protector, fixture.LedgerKey, fixture.Target, envelope);
+
+        byte[] expected =
+        [
+            .. Convert.FromHexString("0000002049676e6978612e46656465726174696f6e2f7265706c617946616374732f7631"),
+            .. Convert.FromHexString("00000040"), .. Encoding.ASCII.GetBytes(fixture.LedgerKey),
+            .. Convert.FromHexString(
+                "000000046b377132" + "00000008" + "0000000000000003" + "00000008" + "0000000000000007"
+                + "00000007" + "73657276696365" + "00000007" + "73657276696365"
+                + "00000004" + "00000002" + "00000004" + "00000000" + "00000004" + "00000001"),
+        ];
+        protector.AssociatedData.Count.ShouldBe(2);
+        protector.AssociatedData[0].ShouldBe(expected);
+        protector.AssociatedData[1].ShouldBe(expected);
+    }
+
+    // Seals by copying, and records the associated data of every call.
+    private sealed class CapturingProtector(int keyVersion) : IReplayFactProtector
+    {
+        public List<byte[]> AssociatedData { get; } = [];
+
+        public int CurrentKeyVersion => keyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData)
+        {
+            AssociatedData.Add(associatedData.ToArray());
+            return plaintext.ToArray();
+        }
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
+        {
+            AssociatedData.Add(associatedData.ToArray());
+            return sealedFacts.ToArray();
+        }
+    }
 }

@@ -58,8 +58,8 @@ namespace Ignixa.Federation.Core.Evidence;
 /// every retry within the attempt writes those frozen bytes, and resealing requires a new attempt. In addition to every
 /// condition of the general adoption rule above, the payload adopts only when
 /// <see cref="ProtectedPayload.CanAdoptClaimFacts"/> permits it: the stored payload must equal the candidate (the same
-/// key version and byte-identical ciphertext) and the stored ciphertext's SHA-256 (lowercase hex) must equal the
-/// expected hash. Otherwise the conflict is refused; differing ciphertexts never adopt, whatever they decrypt to, and
+/// segments, key versions and byte-identical ciphertext) and the SHA-256 (lowercase hex) of the stored canonical
+/// payload must equal the expected hash. Otherwise the conflict is refused; differing ciphertexts never adopt, whatever they decrypt to, and
 /// adoption decrypts nothing. The writer receives only the record, so it takes the expected hash from the candidate it
 /// is appending, <c>record.Payload.ComputeCiphertextHash()</c>. The candidate is the frozen
 /// <see cref="EvidenceTransitions.ClaimFacts"/> draft, so that hash equals the frozen

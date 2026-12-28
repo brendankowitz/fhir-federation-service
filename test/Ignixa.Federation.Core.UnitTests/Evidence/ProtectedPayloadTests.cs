@@ -37,7 +37,7 @@ public sealed class ProtectedPayloadTests
         var stub = new StubProtector();
         ProtectedPayload payload = ProtectedPayload.Seal(stub, 3, Facts, Aad);
 
-        stub.Seals.ShouldBe([(3, Facts.Length, Aad.Length)]);
+        stub.Seals.Select(seal => (seal.KeyVersion, seal.PlaintextLength)).ShouldBe([(3, Facts.Length)]);
         payload.KeyVersion.ShouldBe(3);
         payload.Ciphertext.ToArray().ShouldBe(stub.LastOutput);
 
@@ -117,6 +117,24 @@ public sealed class ProtectedPayloadTests
         Should.Throw<CryptographicException>(() => ProtectedPayload.Seal(overLimit, 1, [], Aad));
     }
 
+    // Addendum 11, T1: the associated data the protector sees is the record binding followed by the segment's own frame
+    // (scope, keyId, key version, index, count), on seal and on open alike.
+    [Fact]
+    public void Seal_AndOpen_BindTheSegmentAfterTheRecordBinding()
+    {
+        byte[] expected = [.. Aad, .. Convert.FromHexString(
+            "00000007" + "73657276696365" + "00000007" + "73657276696365" + "00000004" + "00000003" + "00000004" + "00000000" + "00000004" + "00000001")];
+        var stub = new StubProtector();
+
+        ProtectedPayload payload = ProtectedPayload.Seal(stub, 3, Facts, Aad);
+        payload.Open(stub, Aad).ShouldBe(Facts);
+
+        stub.Seals.Single().AssociatedData.ShouldBe(expected);
+        stub.Opens.Single().ShouldBe(expected);
+        ProtectedPayload.ServiceScope.ShouldBe("service");
+        ProtectedPayload.ServiceKeyId.ShouldBe("service");
+    }
+
     [Fact]
     public void WriteTo_EmitsTheCanonicalMemberAndReadFromRoundTripsIt()
     {
@@ -124,17 +142,20 @@ public sealed class ProtectedPayloadTests
         ProtectedPayload payload = Fixed(7, [0xFB, 0xFF]);
         byte[] json = Write(payload);
 
-        Encoding.UTF8.GetString(json).ShouldBe("""{"keyVersion":7,"ciphertext":"+/8="}""");
+        Encoding.UTF8.GetString(json).ShouldBe("""[{"scope":"service","keyId":"service","keyVersion":7,"ciphertext":"+/8="}]""");
         ProtectedPayload read = Read(json);
         read.ShouldBe(payload);
         read.KeyVersion.ShouldBe(7);
         read.Ciphertext.ToArray().ShouldBe(new byte[] { 0xFB, 0xFF });
 
-        // The same document split across buffer segments reads the same.
-        var reader = new Utf8JsonReader(Split(json, 20));
-        reader.Read();
-        ProtectedPayload.ReadFrom(ref reader).ShouldBe(payload);
-        reader.TokenType.ShouldBe(JsonTokenType.EndObject);
+        // The same document split across buffer segments, anywhere, reads the same.
+        for (int at = 1; at < json.Length; at++)
+        {
+            var reader = new Utf8JsonReader(Split(json, at));
+            reader.Read();
+            ProtectedPayload.ReadFrom(ref reader).ShouldBe(payload);
+            reader.TokenType.ShouldBe(JsonTokenType.EndArray);
+        }
     }
 
     [Fact]
@@ -211,7 +232,7 @@ public sealed class ProtectedPayloadTests
         // A key version thousands of digits long, split across many segments, is refused on its length before it is
         // parsed: parsing a multi-segment number would first copy the whole token.
         ReadOnlySequence<byte> huge = SplitEvery(
-            Encoding.UTF8.GetBytes($$"""{"keyVersion":{{new string('9', 100_000)}},"ciphertext":"AAAA"}"""), 1_000);
+            Encoding.UTF8.GetBytes($$"""[{"scope":"service","keyId":"service","keyVersion":{{new string('9', 100_000)}},"ciphertext":"AAAA"}]"""), 1_000);
         Should.Throw<InvalidDataException>(() => ReadSegmented(huge)).Message.ShouldBe(ProtectedPayload.MalformedMessage);
         long before = GC.GetAllocatedBytesForCurrentThread();
         Should.Throw<InvalidDataException>(() => ReadSegmented(huge));
@@ -238,47 +259,112 @@ public sealed class ProtectedPayloadTests
     }
 
     [Theory]
-    [InlineData("""{"keyVersion":1,"ciphertext":""}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"AB=="}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"AA"}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"AAAA AAAA"}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"\u002B/8="}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"%%%="}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":null}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":7}""")]
-    [InlineData("""{"keyVersion":0,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":-1,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":1.0,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":1e0,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":2147483648,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":"1","ciphertext":"AAAA"}""")]
-    [InlineData("""{"ciphertext":"AAAA","keyVersion":1}""")]
-    [InlineData("""{"keyVersion":1}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"AAAA","extra":1}""")]
-    [InlineData("""{"key\u0056ersion":1,"ciphertext":"AAAA"}""")]
-    [InlineData("""["keyVersion",1]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":""}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AB=="}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"\u002B/8="}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"%%%="}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":null}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":7}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":0,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":-1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1.0,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1e0,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":2147483648,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":"1","ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","ciphertext":"AAAA","keyVersion":1}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA","extra":1}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","key\u0056ersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"},]""")]
+    [InlineData("""{"keyVersion":1,"ciphertext":"AAAA"}""")]
+    [InlineData("""{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}""")]
+    [InlineData("""[]""")]
+    [InlineData("""[null]""")]
+    [InlineData("""[["scope","service"]]""")]
+    [InlineData("""[{"keyId":"service","scope":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"other","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"Service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"servic\u0065","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"subject\u0000","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":7,"keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"servic\u0065","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":null,"keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"},{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"},{"scope":"service","keyId":"a","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"},{"scope":"other","keyId":"k","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"},null]""")]
     [InlineData("null")]
     public void ReadFrom_RefusesAnythingButTheCanonicalStoredForm(string json) =>
-        Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
+        Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json))).Message.ShouldBe(ProtectedPayload.MalformedMessage);
+
+    // Addendum 11, T1: a segment this build recognises but cannot open, a subject segment or a service segment under
+    // another key id, fails closed with its own message; it is never skipped. The ordering check runs first, so a second
+    // segment out of order is malformed (above), and one in order is unsupported.
+    [Theory]
+    [InlineData("""[{"scope":"subject","keyId":"k1","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"other","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"},{"scope":"subject","keyId":"k1","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"},{"scope":"service","keyId":"t","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    public void ReadFrom_RefusesAnUnsupportedSegmentAsUnsupported(string json)
+    {
+        InvalidDataException error = Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
+
+        error.Message.ShouldBe(ProtectedPayload.UnsupportedMessage);
+        error.Message.ShouldNotBe(ProtectedPayload.MalformedMessage);
+        error.InnerException.ShouldBeNull();
+    }
+
+    [Fact]
+    public void ReadFrom_BoundsTheKeyIdBeforeComparingIt()
+    {
+        string longest = new('k', ProtectedPayload.MaxKeyIdLength);
+        Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(
+            $$"""[{"scope":"service","keyId":"{{longest}}","keyVersion":1,"ciphertext":"AAAA"}]""")))
+            .Message.ShouldBe(ProtectedPayload.UnsupportedMessage);
+        Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(
+            $$"""[{"scope":"service","keyId":"{{longest}}k","keyVersion":1,"ciphertext":"AAAA"}]""")))
+            .Message.ShouldBe(ProtectedPayload.MalformedMessage);
+    }
 
     [Theory]
-    [InlineData("""{ "keyVersion":1,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion" :1,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion": 1,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":1 ,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":1, "ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext" :"AAAA"}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext": "AAAA"}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"AAAA" }""")]
-    [InlineData("{\"keyVersion\":1,\n\"ciphertext\":\"AAAA\"}")]
+    [InlineData("""[ {"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{ "scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope" :"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope": "service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service" ,"keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service", "keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId" :"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId": "service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service" ,"keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service", "keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion" :1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion": 1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1 ,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1, "ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext" :"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext": "AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA" }]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"} ]""")]
+    [InlineData("[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":1,\n\"ciphertext\":\"AAAA\"}]")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}, {"scope":"subject","keyId":"k","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"} ,{"scope":"subject","keyId":"k","keyVersion":1,"ciphertext":"AAAA"}]""")]
     public void ReadFrom_RefusesWhitespaceBetweenTokens(string json) =>
-        Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
+        Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json))).Message.ShouldBe(ProtectedPayload.MalformedMessage);
 
     // A comment the caller's reader skips is invisible to the token stream, but it moves the next token.
     [Theory]
-    [InlineData("""{/**/"keyVersion":1,"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":1,/**/"ciphertext":"AAAA"}""")]
-    [InlineData("""{"keyVersion":1,"ciphertext":"AAAA"/**/}""")]
+    [InlineData("""[/**/{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{/**/"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service",/**/"keyId":"service","keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service",/**/"keyVersion":1,"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,/**/"ciphertext":"AAAA"}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"/**/}]""")]
+    [InlineData("""[{"scope":"service","keyId":"service","keyVersion":1,"ciphertext":"AAAA"}/**/]""")]
     public void ReadFrom_RefusesACommentTheReaderSkips(string json)
     {
         Should.Throw<InvalidDataException>(() =>
@@ -313,18 +399,18 @@ public sealed class ProtectedPayloadTests
                 reader.Read();
             }
 
-            reader.TokenType.ShouldBe(JsonTokenType.StartObject);
+            reader.TokenType.ShouldBe(JsonTokenType.StartArray);
             ProtectedPayload.ReadFrom(ref reader).ShouldBe(payload);
-            reader.TokenType.ShouldBe(JsonTokenType.EndObject);
+            reader.TokenType.ShouldBe(JsonTokenType.EndArray);
         }
     }
 
     [Theory]
-    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA")]
-    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA\"")]
-    [InlineData("{\"keyVersion\":1,\"ciph")]
-    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA\u0001AAA\"}")]
-    [InlineData("{\"keyVersion\":1,\"ciphertext\":\"AAAA\",}")]
+    [InlineData("[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":1,\"ciphertext\":\"AAAA")]
+    [InlineData("[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":1,\"ciphertext\":\"AAAA\"")]
+    [InlineData("[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":1,\"ciph")]
+    [InlineData("[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":1,\"ciphertext\":\"AAAA\u0001AAA\"}")]
+    [InlineData("[{\"scope\":\"service\",\"keyId\":\"service\",\"keyVersion\":1,\"ciphertext\":\"AAAA\",}")]
     public void ReadFrom_TurnsMalformedJsonIntoTheFixedErrorWithoutTheReadersDetail(string json)
     {
         InvalidDataException error = Should.Throw<InvalidDataException>(() => Read(Encoding.UTF8.GetBytes(json)));
@@ -370,7 +456,7 @@ public sealed class ProtectedPayloadTests
     }
 
     [Fact]
-    public void ContentHash_CoversTheCiphertextAndTheKeyVersion()
+    public void ContentHash_CoversTheWholeCanonicalPayload()
     {
         var aes = new TestReplayFactProtector();
         ProtectedPayload first = ProtectedPayload.Seal(aes, 1, Facts, Aad);
@@ -382,9 +468,10 @@ public sealed class ProtectedPayloadTests
         RecordHash(first).ShouldNotBe(RecordHash(resealed));
         RecordHash(sameBytesV1).ShouldNotBe(RecordHash(sameBytesV2));
 
-        // The claimFactsHash binds the ciphertext alone.
-        first.ComputeCiphertextHash().ShouldBe(Convert.ToHexStringLower(SHA256.HashData(first.Ciphertext)));
-        sameBytesV1.ComputeCiphertextHash().ShouldBe(sameBytesV2.ComputeCiphertextHash());
+        // Addendum 11, T1: the claimFactsHash binds the entire canonical payload (every segment's scope, key id, key
+        // version and ciphertext), exactly the bytes the record stores.
+        first.ComputeCiphertextHash().ShouldBe(RecordHash(first));
+        sameBytesV1.ComputeCiphertextHash().ShouldNotBe(sameBytesV2.ComputeCiphertextHash());
         first.ComputeCiphertextHash().ShouldNotBe(resealed.ComputeCiphertextHash());
     }
 
@@ -449,15 +536,16 @@ public sealed class ProtectedPayloadTests
     [Fact]
     public void Adoption_RefusesIdenticalCiphertextUnderAnotherKeyVersion()
     {
-        // The ciphertext hash does not cover the key version, so this pair passes the hash check; equality refuses it.
+        // The hash covers the key version, so this pair fails it; equality refuses it as well, under either hash.
         byte[] ciphertext = [.. Facts, .. new byte[StubProtector.DefaultOverhead]];
         ProtectedPayload underV1 = Fixed(1, ciphertext);
         ProtectedPayload underV2 = Read(Document(2, Convert.ToBase64String(ciphertext)));
         string claimFactsHash = underV1.ComputeCiphertextHash();
-        underV2.ComputeCiphertextHash().ShouldBe(claimFactsHash);
+        underV2.ComputeCiphertextHash().ShouldNotBe(claimFactsHash);
 
         ProtectedPayload.CanAdoptClaimFacts(underV2, underV1, claimFactsHash).ShouldBeFalse();
         ProtectedPayload.CanAdoptClaimFacts(underV1, underV2, claimFactsHash).ShouldBeFalse();
+        ProtectedPayload.CanAdoptClaimFacts(underV2, underV1, underV2.ComputeCiphertextHash()).ShouldBeFalse();
     }
 
     [Fact]
@@ -574,7 +662,7 @@ public sealed class ProtectedPayloadTests
     private static string RecordHash(ProtectedPayload payload) => Convert.ToHexStringLower(SHA256.HashData(Write(payload)));
 
     private static byte[] Document(int keyVersion, string ciphertext) =>
-        Encoding.UTF8.GetBytes($$"""{"keyVersion":{{keyVersion}},"ciphertext":"{{ciphertext}}"}""");
+        Encoding.UTF8.GetBytes($$"""[{"scope":"service","keyId":"service","keyVersion":{{keyVersion}},"ciphertext":"{{ciphertext}}"}]""");
 
     private static ProtectedPayload Read(byte[] json)
     {
@@ -633,7 +721,9 @@ public sealed class ProtectedPayloadTests
     {
         public const int DefaultOverhead = 28;
 
-        public List<(int KeyVersion, int PlaintextLength, int AadLength)> Seals { get; } = [];
+        public List<(int KeyVersion, int PlaintextLength, byte[] AssociatedData)> Seals { get; } = [];
+
+        public List<byte[]> Opens { get; } = [];
 
         public byte[]? LastOutput { get; private set; }
 
@@ -641,7 +731,7 @@ public sealed class ProtectedPayloadTests
 
         public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData)
         {
-            Seals.Add((keyVersion, plaintext.Length, associatedData.Length));
+            Seals.Add((keyVersion, plaintext.Length, associatedData.ToArray()));
             byte[] sealedBytes = output is not null
                 ? output(plaintext.ToArray())
                 : [.. plaintext, .. Enumerable.Repeat(fill, overhead)];
@@ -649,8 +739,11 @@ public sealed class ProtectedPayloadTests
             return sealedBytes;
         }
 
-        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) =>
-            sealedFacts[..^overhead].ToArray();
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
+        {
+            Opens.Add(associatedData.ToArray());
+            return sealedFacts[..^overhead].ToArray();
+        }
     }
 
     /// <summary>TEST ONLY. Throws the given exception from every seal and open.</summary>
