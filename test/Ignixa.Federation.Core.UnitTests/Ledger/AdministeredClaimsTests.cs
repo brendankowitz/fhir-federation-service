@@ -132,6 +132,15 @@ public sealed class AdministeredClaimsTests
         AdministeredClaims.AgreeAtFreeze([Claimed(L1, kind: null), Administered(L1)]).ShouldBeFalse();
     }
 
+    // EvidenceDraft permits an empty fact value, but an empty kind classifies nothing, as a missing one does
+    // (EvidenceRecord treats an empty fact as absent), so it fails closed rather than reading as non-census.
+    [Fact]
+    public void AClaimWithAnEmptyKind_DoesNotAgree()
+    {
+        AdministeredClaims.AgreeAtFreeze([Claimed(L1, kind: string.Empty)]).ShouldBeFalse();
+        AdministeredClaims.AgreeAtFreeze([Claimed(L1, kind: string.Empty), Administered(L1)]).ShouldBeFalse();
+    }
+
     [Fact]
     public void NullDrafts_AreAnArgumentError() =>
         Should.Throw<ArgumentNullException>(() => AdministeredClaims.AgreeAtFreeze(null!));

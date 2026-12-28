@@ -28,8 +28,8 @@ public static class AdministeredClaims
     /// <summary>
     /// Returns whether the unit's ledger drafts bind census to Administered both ways. Census to Administered: every
     /// in-unit census Claimed is followed, on its own chain, by exactly one Administered and nothing else. Administered
-    /// to census: every Administered follows an in-unit census Claimed on its chain. A Claimed that carries no
-    /// interaction kind cannot be classified and fails the unit. Placement drafts are not claims; a unit with no census
+    /// to census: every Administered follows an in-unit census Claimed on its chain. A Claimed whose interaction kind is
+    /// missing or empty cannot be classified and fails the unit. Placement drafts are not claims; a unit with no census
     /// claim and no Administered agrees.
     /// </summary>
     /// <param name="drafts">The unit's bound drafts, in manifest order.</param>
@@ -63,7 +63,7 @@ public static class AdministeredClaims
             }
             else if (draft.Transition == EvidenceTransitions.Claimed)
             {
-                if (!draft.Facts.TryGetValue(ClaimedFactNames.InteractionKind, out string? kind))
+                if (!draft.Facts.TryGetValue(ClaimedFactNames.InteractionKind, out string? kind) || kind.Length == 0)
                 {
                     return false;
                 }
