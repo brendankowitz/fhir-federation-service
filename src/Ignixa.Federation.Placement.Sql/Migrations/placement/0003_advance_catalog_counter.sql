@@ -57,12 +57,12 @@ BEGIN
         THROW 51004, N''The attempt is missing, sealed, or its catalog range is already set.'', 1;
 
     IF NOT EXISTS (
-        SELECT 1 FROM [placement].[CatalogCounter] WITH (READCOMMITTEDLOCK, ROWLOCK)
+        SELECT 1 FROM [placement].[CatalogCounter] WITH (READCOMMITTEDLOCK)
         WHERE [Singleton] = 1 AND [Value] = @first - 1 + @catalogCount)
         THROW 51005, N''The catalog counter did not advance.'', 1;
 
     IF NOT EXISTS (
-        SELECT 1 FROM [unit].[Attempt] WITH (READCOMMITTEDLOCK, ROWLOCK)
+        SELECT 1 FROM [unit].[Attempt] WITH (READCOMMITTEDLOCK)
         WHERE [AttemptId] = @attemptId AND [CatalogCount] = @catalogCount AND [CatalogFirst] = @first)
         THROW 51006, N''The catalog range of the attempt was not set.'', 1;
 
