@@ -22,9 +22,14 @@
 --     bootstrap, and a database reached by mistake is refused rather than recorded. It is a routing check, so it comes
 --     before a retry is resolved: a retry sent to the wrong database fails rather than reporting success;
 --   * @keyId must be 1 to 64 characters of the alphabet CK_Activation_KeyId allows (A-Z, a-z, 0-9, '.', '_', '-'),
---     checked on the nvarchar argument by its byte length first and then with a binary collation, so trailing spaces,
---     look-alike letters, a letter a varchar code page would best-fit to ASCII (an a with a macron becomes a under
---     CP1252) and anything longer are refused (51028) before it is converted to the column's varchar;
+--     checked on the nvarchar argument by its byte length first and then code unit by code unit: UNICODE of each
+--     UTF-16 code unit (under Latin1_General_100_BIN2, which is not supplementary-character aware, so a surrogate pair
+--     is two code units, both outside the alphabet) must be 65-90, 97-122, 48-57, 45, 46 or 95. Comparing integers does
+--     not depend on any collation, unlike a LIKE character class: in #184's first container run the class
+--     '%[^A-Za-z0-9._-]%' on an nvarchar operand under Latin1_General_100_BIN2 refused 'federation-identity.1'
+--     (KeyIdPatternProbeTests records how each class form behaves). So trailing spaces, look-alike letters, a letter a
+--     varchar code page would best-fit to ASCII (an a with a macron becomes a under CP1252) and anything longer are
+--     refused (51028) before it is converted to the column's varchar;
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Bootstrap', RecoveryId NULL, the same ActivationId
 --     and EvidenceDigest NULL. Any other recorded row under that id is refused (51025). It is never resolved by
@@ -92,8 +97,15 @@ BEGIN
     IF DATALENGTH(@keyId) < 2 OR DATALENGTH(@keyId) > 128
         THROW 51028, N''The key id is not 1 to 64 characters of A-Z, a-z, 0-9, period, underscore or hyphen.'', 1;
 
-    IF @keyId COLLATE Latin1_General_100_BIN2 LIKE N''%[^A-Za-z0-9._-]%''
-        THROW 51028, N''The key id is not 1 to 64 characters of A-Z, a-z, 0-9, period, underscore or hyphen.'', 1;
+    DECLARE @position int = 1, @code int;
+    WHILE @position <= DATALENGTH(@keyId) / 2
+    BEGIN
+        SET @code = UNICODE(SUBSTRING(@keyId COLLATE Latin1_General_100_BIN2, @position, 1));
+        IF @code IS NULL
+           OR NOT (@code BETWEEN 65 AND 90 OR @code BETWEEN 97 AND 122 OR @code BETWEEN 48 AND 57 OR @code IN (45, 46, 95))
+            THROW 51028, N''The key id is not 1 to 64 characters of A-Z, a-z, 0-9, period, underscore or hyphen.'', 1;
+        SET @position = @position + 1;
+    END;
 
     DECLARE @key varchar(64) = CONVERT(varchar(64), @keyId);
 
