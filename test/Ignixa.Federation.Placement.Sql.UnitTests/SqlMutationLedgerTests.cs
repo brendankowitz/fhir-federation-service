@@ -181,6 +181,39 @@ public sealed class SqlMutationLedgerTests
         error.ShouldBeAssignableTo<OperationCanceledException>();
     }
 
+    // #161: a store that fails with the payload-free 503 after the caller has cancelled still surfaces as the caller's
+    // cancellation: the caller's token is checked before any failure is mapped, the store's own 503 included.
+    [Fact]
+    public async Task AnEvidenceReadThatFailsUnavailable_AfterTheCallerCancelled_IsCancellation()
+    {
+        using var caller = new CancellationTokenSource();
+
+        // The store's task is already faulted with the 503 when it returns, so the bound's wait sees that failure, not the
+        // cancelled token.
+        Exception error = await Should.ThrowAsync<Exception>(() => SqlMutationLedger.ReadEvidenceBoundedAsync(
+            _ =>
+            {
+#pragma warning disable CA1849 // Cancelled synchronously, inside the store call, so the task it returns is already faulted.
+                caller.Cancel();
+#pragma warning restore CA1849
+                return Task.FromException<int>(new PlacementUnavailableException());
+            },
+            Long,
+            caller.Token).WaitAsync(Long, Ct));
+        error.ShouldBeAssignableTo<OperationCanceledException>();
+    }
+
+    // Without the caller's cancellation, the store's own 503 passes through unchanged, the same instance.
+    [Fact]
+    public async Task AnEvidenceReadThatFailsUnavailable_PassesThroughUnchanged()
+    {
+        var unavailable = new PlacementUnavailableException();
+
+        (await Should.ThrowAsync<PlacementUnavailableException>(
+            () => SqlMutationLedger.ReadEvidenceBoundedAsync<int>(_ => Task.FromException<int>(unavailable), Long, Ct)))
+            .ShouldBeSameAs(unavailable);
+    }
+
     // #151: a read abandoned at the bound that faults afterwards is still observed, so its fault never surfaces as an
     // UnobservedTaskException once the task is collected.
     [Fact]
