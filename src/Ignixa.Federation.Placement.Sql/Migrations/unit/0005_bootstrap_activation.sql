@@ -17,7 +17,8 @@
 --     before a retry is resolved: a retry sent to the wrong database fails rather than reporting success;
 --   * @keyId must be 1 to 64 characters of the alphabet CK_Activation_KeyId allows (A-Z, a-z, 0-9, '.', '_', '-'),
 --     checked on the nvarchar argument with a binary collation and its byte length, so trailing spaces, look-alike
---     letters and anything longer are refused (51028) before it is converted to the column's varchar;
+--     letters, a letter a varchar code page would best-fit to ASCII (an a with a macron becomes a under CP1252) and
+--     anything longer are refused (51028) before it is converted to the column's varchar;
 --   * a lost reply: when @transitionId is already recorded, the call returns that transition's GateVersion, changing
 --     nothing, only if the recorded row is exactly this call's: Kind 'Bootstrap', RecoveryId NULL, the same ActivationId
 --     and EvidenceDigest NULL. Any other recorded row under that id is refused (51025). It is never resolved by
