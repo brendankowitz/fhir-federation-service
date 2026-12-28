@@ -64,7 +64,7 @@ jobs:
         run: >-
           dotnet test --project test/Ignixa.Federation.Placement.Sql.UnitTests/Ignixa.Federation.Placement.Sql.UnitTests.csproj
           --configuration Release --no-build --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 572
+          --minimum-expected-tests 699
 
       # When the embedded schema manifest differs from a clean install, the freshness test writes the regenerated one
       # here and still fails; the next step publishes it for review, so it can be committed without a local Docker run.
@@ -77,7 +77,7 @@ jobs:
         run: >-
           dotnet run --project test/Ignixa.Federation.Tests.PlacementSql/Ignixa.Federation.Tests.PlacementSql.csproj
           --configuration Release --no-build -- --show-live-output on --progress off --fail-skips on
-          --minimum-expected-tests 451
+          --minimum-expected-tests 511
 
       - name: Upload the regenerated schema manifest
         if: failure()
