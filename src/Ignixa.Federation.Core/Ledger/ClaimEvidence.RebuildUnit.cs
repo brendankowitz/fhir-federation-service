@@ -92,6 +92,10 @@ public static partial class ClaimEvidence
 
             // No census code writes a unit yet (#164 part 2), so its claim, its Administered terminal and any Registered
             // genesis are refused here, ahead of the rules below that would also refuse them, which census code will change.
+            // Only the census clause is pinned by outcome (the census claim is refused here before any claim facts are
+            // opened; LedgerRecord.Restore refuses the kind only after the open). The Registered and Administered clauses
+            // are not distinguishable by outcome: the PlacementGenesis whitelist and coverage refuse Registered, and the
+            // sequence-1 rule below refuses Administered (EvidenceDraft admits it only at sequence 2), also before any open.
             if (records.Any(record => record.Transition == EvidenceTransitions.Registered
                 || (record.Stream == EvidenceStream.Ledger
                     && (record.Transition == EvidenceTransitions.Administered

@@ -88,9 +88,10 @@ public sealed class PlacementCoverageTests
     }
 
     [Fact]
-    public void ARegisteredGenesisWithNoRegisterEntry_IsRefused()
+    public void ARegisteredGenesis_IsRefusedUntilPart2()
     {
-        // Beside a complete create: a Registered genesis on another identity's chain, which no entry of the unit names.
+        // Beside a complete create: a Registered genesis on another identity's chain. Any Registered is refused, whatever
+        // entries the unit has, until Part 2 brings the Register codec and its coverage.
         UnitClaim create = UnitClaim.Create("1");
         ReservedCreate stranger = UnitClaim.Create("9").Pair();
         GenesisChange reserved = CreateEvidence.Reserved(LedgerFixture.Keys, stranger).Target;

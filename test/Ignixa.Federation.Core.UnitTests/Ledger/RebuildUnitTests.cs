@@ -127,9 +127,10 @@ public sealed class RebuildUnitTests
     }
 
     [Fact]
-    public void RebuildUnit_ARegisteredMember_IsRefused()
+    public void RebuildUnit_ARegisteredMember_IsRefusedUntilPart2()
     {
-        // A Registered genesis on the create target's own chain, in place of its Reserved: no census code writes one yet.
+        // A Registered genesis on the create target's own chain, in place of its Reserved: refused whatever the unit holds,
+        // since no census code writes one before Part 2.
         UnitClaim create = UnitClaim.Create("1");
         var unit = new SealedUnit(create)
         {
@@ -145,10 +146,17 @@ public sealed class RebuildUnitTests
     [InlineData(false)]
     public void RebuildUnit_TheCensusChain_IsRefusedUntilTheCensusCodeExists(bool administered)
     {
-        // A census claim (Claimed of kind census) and, when administered, its Administered terminal in the same unit.
+        // A census claim (Claimed of kind census) and, when administered, its Administered terminal in the same unit. It is
+        // refused before any claim facts are opened: the later rule that also refuses the census kind (LedgerRecord.Restore)
+        // runs after the open, and census code will change it.
         var unit = new SealedUnit(UnitClaim.Of("1", AdministeredClaims.CensusKind)) { Administer = administered };
+        SealedInputs inputs = unit.Commit();
+        var opener = new CountingOpener(unit.Protector);
 
-        ShouldBeRefused(unit);
+        PlacementUnavailableException failure = Should.Throw<PlacementUnavailableException>(() => Rebuild(inputs, opener));
+
+        failure.InnerException.ShouldBeNull();
+        opener.Opens.ShouldBe(0);
     }
 
     [Fact]
@@ -199,6 +207,9 @@ public sealed class RebuildUnitTests
     [InlineData("claimed-tampered:fingerprint")]
     [InlineData("claimed-tampered:claimFactsHash")]
     [InlineData("ledger-after-claimed:Dispatched")]
+    [InlineData("claimed-after-genesis:create")]
+    [InlineData("claimed-after-genesis:update")]
+    [InlineData("claimed-after-administered")]
     [InlineData("manifest-tampered")]
     [InlineData("manifest-receipt-of-another-unit")]
     [InlineData("seal-of-another-unit")]
@@ -329,6 +340,12 @@ public sealed class RebuildUnitTests
             "claim-facts-without-claimed" => (unit with { OmitLedger = (1, EvidenceTransitions.Claimed) }).Commit(),
             "claimed-tampered" => (unit with { ClaimedFacts = (i, facts) => facts[parts[1]] = i == 0 ? new string('0', 64) : facts[parts[1]] }).Commit(),
             "ledger-after-claimed" => (unit with { AfterClaimed = parts[1] }).Commit(),
+
+            // The claim's Claimed record follows a head another attempt wrote: create (index 0) or update (index 1).
+            "claimed-after-genesis" => (unit with { ClaimedSequence = (parts[1] == "create" ? 0 : 1, 2) }).Commit(),
+
+            // The update's Claimed record at sequence 3, after an in-unit Administered at sequence 2.
+            "claimed-after-administered" => (unit with { Administer = true, ClaimedSequence = (1, 3) }).Commit(),
             "manifest-tampered" => own with { Manifest = Flipped(own.Manifest) },
             "manifest-receipt-of-another-unit" => own with { ManifestReceipt = (unit with { Activation = Guid.NewGuid() }).Commit().ManifestReceipt },
             "seal-of-another-unit" => own with { Seal = (unit with { Activation = Guid.NewGuid() }).Commit().Seal },
@@ -405,5 +422,22 @@ public sealed class RebuildUnitTests
             inner.Seal(keyVersion, plaintext, associatedData);
 
         public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData) => throw cancellation;
+    }
+
+    // An opener that counts its opens and opens through the inner one.
+    private sealed class CountingOpener(IReplayFactProtector inner) : IReplayFactProtector
+    {
+        public int Opens { get; private set; }
+
+        public int CurrentKeyVersion => inner.CurrentKeyVersion;
+
+        public byte[] Seal(int keyVersion, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> associatedData) =>
+            inner.Seal(keyVersion, plaintext, associatedData);
+
+        public byte[] Open(int keyVersion, ReadOnlySpan<byte> sealedFacts, ReadOnlySpan<byte> associatedData)
+        {
+            Opens++;
+            return inner.Open(keyVersion, sealedFacts, associatedData);
+        }
     }
 }
