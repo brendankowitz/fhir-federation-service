@@ -277,6 +277,9 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   associated data appends its frame (scope, key id, key version, index, count), and so does the SQL copy of the replay
   facts (no schema change). A claim still spends two counted encryptions, one per segment of each copy (SQL and
   evidence). The erasure gate (Unapproved by default) and its enforcement belong to the admission and recovery PRs.
+  A SQL container test now proves the acceptance end to end: an update and a delete are claimed and sealed through
+  `SqlMutationLedger`, every SQL row they wrote is deleted, and each rebuilds from the evidence store's bytes and the
+  protector to the same encoded replay facts, L, identity keys and locks.
   See [Claim facts](docs/vnext/write-placement.md#claim-facts).
 - **Core ledger: `IMutationLedger` is read-only (vNext A3.3a).** `TryClaimAsync` is removed: a claim is written only
   enlisted in a placement unit of work and sealed with it, never committed on its own connection.
