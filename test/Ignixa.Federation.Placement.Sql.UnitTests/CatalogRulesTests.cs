@@ -78,6 +78,7 @@ public sealed class CatalogRulesTests
     [InlineData("undefined state")]
     [InlineData("short owner")]
     [InlineData("committed sentinel")]
+    [InlineData("retired sentinel")]
     [InlineData("control marker")]
     [InlineData("case-variant root")]
     public void AStoredIdentityThatCannotBeTrustedIsUnavailable(string defect)
@@ -91,6 +92,9 @@ public sealed class CatalogRulesTests
             "undefined state" => row with { State = 9 },
             "short owner" => row with { ReservationOwner = new byte[31] },
             "committed sentinel" => RootRow(Sentinel.Id.Value, IdentityState.Committed),
+
+            // #190: a stored retired sentinel is inconsistent data, read as unavailable, never as a retired row.
+            "retired sentinel" => RootRow(Sentinel.Id.Value, IdentityState.Retired),
             "control marker" => RootRow("ixfed-c-" + new string('0', 32), IdentityState.Reserved),
             _ => RootRow("IXFED-s-" + Sentinel.Id.Value[8..], IdentityState.Reserved),
         };
@@ -252,6 +256,23 @@ public sealed class CatalogRulesTests
             .ShouldBe(PlacementRejectReason.Occupied);
     }
 
+    // #190: a complete pair already held, its sentinel Reserved with the target row's key, owner and epoch and the pair
+    // row naming it, takes the target's ordinary outcome and writes nothing: Retired for a retired target, Occupied for a
+    // reserved one, never the half-pair 503.
+    [Theory]
+    [InlineData(IdentityState.Retired, PlacementRejectReason.Retired)]
+    [InlineData(IdentityState.Reserved, PlacementRejectReason.Occupied)]
+    public void ACompletePairTakesItsTargetsOutcome(IdentityState state, PlacementRejectReason reason)
+    {
+        Assignment assignment = new(ResourceKey(), East, 1, 1);
+        CatalogIdentity target = Trusted(
+            Record(Target, state, ResourceKey(), owner: OtherOwner), new CatalogPair(SentinelKeyId, OtherOwner), assignment);
+        CatalogIdentity sentinel = Trusted(Record(Sentinel, IdentityState.Reserved, ResourceKey(), owner: OtherOwner), keyAssignment: assignment);
+
+        Reject(() => CatalogRules.DecideReserve(Target, assignment, target, sentinel, SentinelKeyId, Owner, Registry))
+            .ShouldBe(reason);
+    }
+
     [Theory]
     [InlineData("sentinel without target")]
     [InlineData("sentinel with another owner")]
@@ -280,6 +301,7 @@ public sealed class CatalogRulesTests
                 sentinel = sentinel with { Record = Record(Sentinel, IdentityState.Reserved, key, epoch: 2) };
                 break;
             case "sentinel with another key":
+                // #190: the sentinel found at sentinel.For(target) carries a resource key other than its target's.
                 PlacementKey other = PlacementKey.CreateResource(PlacementScope.Parse("east"), Target.Type, ResourceId.Parse("p2"));
                 sentinel = Trusted(Record(Sentinel, IdentityState.Reserved, other), keyAssignment: new Assignment(other, East, 1, 1));
                 break;

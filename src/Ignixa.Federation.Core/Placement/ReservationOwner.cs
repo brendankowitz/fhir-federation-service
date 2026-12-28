@@ -12,7 +12,8 @@ namespace Ignixa.Federation.Core.Placement;
 /// The owner is the SHA-256 of the framed ledger kind and the ledger lookup L (from
 /// <see cref="IPlacementKeyProtector.ProtectLedgerLookup"/>), never a raw caller key and never random, so a replay of
 /// the same ledger entry derives the same owner and recognises its own reservation. A batch
-/// child derives its owner from its stable keyed child key; census rows use domain-separated deterministic census owners.
+/// child derives its owner from its stable keyed child key; a census chunk's identities are owned by
+/// <c>ReservationOwners.OfLedgerEntry(L)</c> of the chunk's ledger entry (Addendum 12, #169).
 /// This type only carries and parses the owner; the derivation belongs to the ledger.
 /// </para>
 /// <para>

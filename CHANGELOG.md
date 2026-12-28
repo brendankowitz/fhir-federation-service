@@ -355,6 +355,17 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   it; no create claim could be won then, so a unit with a reservation was refused at that match (since #164 a single
   standalone create can be claimed, and its own pair passes the match). A ledger claim in a unit of another key lineage is documented as what it is since #154,
   a foreign unit (`ArgumentException`, not doomed).
+  - **Placement SQL: tests for the remaining create reservation rules (#190; tests only).** Five rules that were
+    implemented but had no tests now do:
+    - a reserve whose K misses either identity or either chain head asks to widen and dooms the unit before any write;
+    - a complete pair with a retired target is a `Retired` conflict and writes nothing;
+    - a stored retired sentinel reads as unavailable, never as retired;
+    - a stored sentinel at `sentinel.For(target)` whose resource key names another id is a `503` at reserve, never
+      `Occupied`;
+    - a sentinel transition is refused as an argument error naming the expected row, for every next state and both key
+      kinds, even when the offered row exactly matches the stored sentinel and its chain head.
+
+    No product code changes.
 - **Core ledger: a claim rebuilds from its sealed evidence alone (#152; evidence format v1 still NOT FROZEN).** A
   claim's `ClaimFacts` payload now embeds the image of its replay facts (`ILRI`: their encoding without
   `claimFactsHash`), so the stable caller and idempotency token survive the loss of SQL. `ClaimEvidence.Rebuild` (Core,
@@ -455,6 +466,20 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   final freeze before any production evidence. Until both parts have passed and the final freeze is explicitly recorded,
   v1 may change only by an explicit design ruling accompanied by an impact assessment, updated canonical vectors
   and passing compatibility and recovery tests.
+- **A whole committed unit rebuilds from sealed evidence with no SQL (#164).** `ClaimEvidence.RebuildUnit` (Core) takes
+  a unit's stored manifest, its receipt, its stored seal and every member as stored (`StoredMember`), and returns a
+  `RebuiltUnit`: every claim at version 0, single creates included, the assignments and reserved pairs the creates
+  derive, each catalog member's version from the seal's range, and the counter floor that range sets. The unit's
+  placement geneses must be exactly the ones its `CreatePair` entries explain, each once, and its affected keys must
+  cover their locks. Unsupported operations fail closed with the payload-free `PlacementUnavailableException`: any
+  `Registered` member, the census chain (any `Administered`, any `census` claim), any ledger or placement record after
+  genesis, an `Assigned` after sequence 1, and a transaction or batch claim. So do a unit binding other than the one its
+  members compute in manifest order, and two claims sharing an admission id, which `[ledger].[Intent]` cannot hold.
+  `ClaimEvidence.Rebuild` now refuses any unit with a catalog member. write-placement.md and `EvidenceFormat` carry
+  Astra Addendum 13: evidence format v1 has two stabilization milestones (Part 1, the outer-format candidate; Part 2,
+  the claim-facts plaintext layouts and their recovery) and one final compatibility freeze, the structural sequence
+  rules (`Assigned` structurally legal at any positive sequence, accepted only at 1), and the open producer that must
+  fit or be excluded before the final freeze (#181); control evidence (#187) is mandatory for that freeze.
 
 - **Internal Azure Blob evidence writer (vNext D2, #113).** `Ignixa.Federation.Evidence.Blob` implements
   `IEvidenceWriter` over an operator-provisioned Blob container: every append is a conditional create
@@ -468,6 +493,18 @@ All notable changes to Ignixa Federation are recorded here. The format follows
   unit test and the writer's test project guard that. The production erasure profile (#157) still blocks production
   evidence. `.github/workflows/evidence-blob.yml` runs the contract suite and the writer's race, oversized-blob and
   missing-container tests against Azurite, and its stub-transport tests.
+
+- **Control-bearing units are excluded from the Part 1 candidate; control evidence is a prerequisite of the final v1
+  freeze (Addendum 14, #180, #187).** A ruling and its contract text, no behaviour change and no golden vector changed.
+  Evidence format v1 stays NOT FROZEN: the Part 1 candidate excludes control-bearing units, so it carries no control
+  keys, the pending-membership `CHECK` stays at key classes 1-4 and `SqlPlacementCatalog` still refuses control stages M
+  and E (the message now names the ruling). The manifest reserves an optional `controlKeys` member, after `affectedKeys`
+  and before `dependencies`, omitted when empty, for classes 5 and 6; the Part 1 decoder refuses it wherever it occurs,
+  an empty array included, and now has tests pinning that and the refusal of a class 5 or 6 lock key. Control evidence
+  (#187), with the `CHECK`-widening migration, is mandatory before the final v1 freeze and before any provider takes
+  stages M or E. Production dispatch stays off until then, and Joined is required for every backend send, a
+  single-replica preview included. See
+  [the ruling](docs/vnext/decisions.md#v4-ruling-control-evidence-and-the-final-v1-freeze-addendum-14-180).
 
 - **Sealed fence initiation and lineage read under the stages (vNext #127, docs and XML only, dispatch still
   disabled).** `IDispatchFence.VerifyAsync` refuses a proof until the fence's initiating control attempt is settled

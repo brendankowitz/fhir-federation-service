@@ -6,15 +6,15 @@ namespace Ignixa.Federation.Core.Ledger;
 
 /// <summary>
 /// The evidence a ledger claim writes, derived once for both the ledger that writes it and the recovery that rebuilds the
-/// claim from it without SQL (<see cref="Rebuild"/>): the claim's ledger frame, the record keys of its two chains and the
-/// locks it writes under.
+/// claim from it without SQL (<see cref="Rebuild"/>, and <see cref="RebuildUnit"/> for a whole unit): the claim's ledger
+/// frame, the record keys of its two chains and the locks it writes under.
 /// </summary>
 /// <remarks>
 /// Every derivation takes the federation and the key protector from trusted configuration, never from the intent or a
 /// stored record, so a claim cannot name locks or keys of its own. The claim-facts chain is over the same ledger frame
 /// the ledger key L is derived from, so its record key fixes L (#118).
 /// </remarks>
-public static class ClaimEvidence
+public static partial class ClaimEvidence
 {
     /// <summary>Gets the claim's ledger frame: the frame L, the ledger lock and both chains are derived from.</summary>
     /// <param name="federation">The federation, from trusted configuration.</param>
@@ -91,7 +91,8 @@ public static class ClaimEvidence
     /// </para>
     /// <list type="number">
     /// <item>the seal is the one the manifest, its receipt and the seal's range derive, so the receipt is the manifest's
-    /// attempt and the hash of its canonical bytes; and both record receipts are members of the manifest, so of its
+    /// attempt and the hash of its canonical bytes; the unit has no catalog member, as a unit that wrote placement records
+    /// rebuilds whole through <see cref="RebuildUnit"/>; and both record receipts are members of the manifest, so of its
     /// attempt;</item>
     /// <item>each record decodes against its receipt (its hash, path and position) as genesis of its ledger chain with its
     /// transition, under the manifest's activation, and carries the manifest's unit binding
@@ -105,7 +106,8 @@ public static class ClaimEvidence
     /// <item>both records' fingerprint, caller scope hash, grant digest and interaction kind are the image's;</item>
     /// <item>the manifest's affected keys cover every lock the claim writes under (<see cref="ClaimLocks"/>);</item>
     /// <item><see cref="LedgerRecord.Restore"/> accepts the result, which rechecks L, the admission, the identity keys
-    /// and that the claim facts belong to the admission and the target.</item>
+    /// and that the claim facts belong to the admission and the target; and the claim creates nothing, as a create's pair
+    /// is in the catalog records of its unit.</item>
     /// </list>
     /// <para>
     /// The replay facts are the image with the claim-facts hash, so they encode to the same bytes the ledger sealed into
@@ -155,8 +157,10 @@ public static class ClaimEvidence
         try
         {
             // The seal derived again from the manifest equals the one given only if the receipt is the manifest's and the
-            // seal names it. A member receipt is of the manifest's attempt (EvidenceManifest).
+            // seal names it. A member receipt is of the manifest's attempt (EvidenceManifest). A unit with catalog
+            // members also wrote placement records this rebuild does not restore; RebuildUnit rebuilds such a unit whole.
             if (!new CommitSeal(manifest, manifestReceipt, seal.Range).Equals(seal)
+                || manifest.CatalogMutations.Count != 0
                 || !IsMember(manifest, claimedReceipt) || !IsMember(manifest, claimFactsReceipt))
             {
                 throw new PlacementUnavailableException();
@@ -164,47 +168,11 @@ public static class ClaimEvidence
 
             EvidenceRecord claimed = Genesis(claimedBytes, claimedReceipt, EvidenceTransitions.Claimed, manifest);
             EvidenceRecord envelope = Genesis(claimFactsBytes, claimFactsReceipt, EvidenceTransitions.ClaimFacts, manifest);
-            if (claimed.Target != envelope.Target
-                || envelope.Payload is not { } payload
-                || !Names(claimed, ClaimedFactNames.ClaimFactsHash, payload.ComputePayloadHash())
-                || !claimed.Facts.TryGetValue(ClaimedFactNames.AdmissionId, out string? admission)
-                || !Guid.TryParseExact(admission, "D", out Guid admissionId)
-                || !string.Equals(admissionId.ToString("D"), admission, StringComparison.Ordinal))
-            {
-                throw new PlacementUnavailableException();
-            }
+            LedgerRecord claim = Claim(federation, keys, opener, manifest, claimed, envelope);
 
-            (ClaimFacts claim, LedgerReplayFacts image) = ClaimFacts.Open(opener, payload, envelope.RecordKey, envelope.ActivationId, admissionId);
-
-            // A create claim's evidence is rebuilt only with the reserved pair its catalog records hold; that rebuild is
-            // #164 PR2, so until then a create claim does not rebuild from its ledger records alone.
-            if (claim.Placements.Count != 0)
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            PlacementFrame frame = LedgerFrame(federation, image);
-            if (!string.Equals(LedgerRecordKey(keys, frame), claimed.RecordKey, StringComparison.Ordinal)
-                || !string.Equals(ClaimFactsRecordKey(keys, frame), envelope.RecordKey, StringComparison.Ordinal)
-                || !NamesImageFacts(claimed, image)
-                || !NamesImageFacts(envelope, image)
-                || !ClaimLocks(federation, keys, image).All(manifest.AffectedKeys.Covers))
-            {
-                throw new PlacementUnavailableException();
-            }
-
-            LedgerReplayFacts facts = image.WithClaimFactsHash(payload.ComputePayloadHash());
-            return LedgerRecord.Restore(
-                federation,
-                keys.ProtectLedgerLookup(frame),
-                EvidenceTransitions.Claimed,
-                claimed.Target,
-                admissionId,
-                facts,
-                claim,
-                LedgerIntent.IdentityKeysOf(facts, keys),
-                version: 0,
-                keys);
+            // A create claim's evidence is rebuilt only with the reserved pair its catalog records hold (RebuildUnit), so a
+            // create claim does not rebuild from its ledger records alone.
+            return claim.ClaimFacts.Placements.Count == 0 ? claim : throw new PlacementUnavailableException();
         }
         catch (Exception e) when (e is CryptographicException or InvalidDataException or ArgumentException or OperationCanceledException)
         {
@@ -212,6 +180,47 @@ public static class ClaimEvidence
             // cancelling its own work (a timeout, say), and fails like any other open.
             throw new PlacementUnavailableException();
         }
+    }
+
+    // The claim a Claimed record and its ClaimFacts record hold, both already genesis of their chains in the unit (Genesis):
+    // steps 2 to 8 of Rebuild, shared with RebuildUnit. Throws PlacementUnavailableException, or an exception the caller
+    // turns into one, when they disagree.
+    private static LedgerRecord Claim(
+        string federation, IPlacementKeyProtector keys, IReplayFactProtector opener, EvidenceManifest manifest, EvidenceRecord claimed, EvidenceRecord envelope)
+    {
+        if (claimed.Target != envelope.Target
+            || envelope.Payload is not { } payload
+            || !Names(claimed, ClaimedFactNames.ClaimFactsHash, payload.ComputePayloadHash())
+            || !claimed.Facts.TryGetValue(ClaimedFactNames.AdmissionId, out string? admission)
+            || !Guid.TryParseExact(admission, "D", out Guid admissionId)
+            || !string.Equals(admissionId.ToString("D"), admission, StringComparison.Ordinal))
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        (ClaimFacts claim, LedgerReplayFacts image) = ClaimFacts.Open(opener, payload, envelope.RecordKey, envelope.ActivationId, admissionId);
+        PlacementFrame frame = LedgerFrame(federation, image);
+        if (!string.Equals(LedgerRecordKey(keys, frame), claimed.RecordKey, StringComparison.Ordinal)
+            || !string.Equals(ClaimFactsRecordKey(keys, frame), envelope.RecordKey, StringComparison.Ordinal)
+            || !NamesImageFacts(claimed, image)
+            || !NamesImageFacts(envelope, image)
+            || !ClaimLocks(federation, keys, image).All(manifest.AffectedKeys.Covers))
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        LedgerReplayFacts facts = image.WithClaimFactsHash(payload.ComputePayloadHash());
+        return LedgerRecord.Restore(
+            federation,
+            keys.ProtectLedgerLookup(frame),
+            EvidenceTransitions.Claimed,
+            claimed.Target,
+            admissionId,
+            facts,
+            claim,
+            LedgerIntent.IdentityKeysOf(facts, keys),
+            version: 0,
+            keys);
     }
 
     private static bool IsMember(EvidenceManifest manifest, EvidenceReceipt receipt) =>

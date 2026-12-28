@@ -8,12 +8,13 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 
 /// <summary>The seal's canonical bytes (<see cref="CommitSeal.Encode"/>) and its strict decoder.</summary>
 /// <remarks>
-/// The known-answer vector is evidence format version 1, which is NOT FROZEN: it may change until v1 freeze, and is
+/// The known-answer vector is evidence format version 1, a stable candidate (see <see cref="EvidenceFormat"/>): until the
+/// final freeze it changes only by an explicit design ruling with an updated vector and an impact assessment, and it is
 /// immutable after it.
 /// </remarks>
 public sealed class CommitSealCodecTests
 {
-    // KAT (may change until v1 freeze): the seal of EvidenceManifestCodecTests' known-answer manifest, whose two
+    // KAT (changes only by an explicit v1 ruling): the seal of EvidenceManifestCodecTests' known-answer manifest, whose two
     // placement members take versions 7 and 8.
     private const string Kat =
         """{"formatVersion":1,"attemptId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","manifest":{"name":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/manifest.json","contentHash":"58a79a7f6f76c9b35965466f39801ea2c7d079ee0413dfd2e22f750299a74c60"},"range":{"first":7,"count":2},"mutations":["attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000003.json","attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000004.json"]}""";

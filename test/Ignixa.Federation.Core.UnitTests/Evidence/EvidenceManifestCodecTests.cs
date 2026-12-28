@@ -16,12 +16,13 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// The manifest's canonical bytes (<see cref="EvidenceManifest.Encode"/>), its strict decoder and the unit caps.
 /// </summary>
 /// <remarks>
-/// The known-answer vector is evidence format version 1, which is NOT FROZEN: it may change until v1 freeze, and is
+/// The known-answer vector is evidence format version 1, a stable candidate (see <see cref="EvidenceFormat"/>): until the
+/// final freeze it changes only by an explicit design ruling with an updated vector and an impact assessment, and it is
 /// immutable after it.
 /// </remarks>
 public sealed class EvidenceManifestCodecTests
 {
-    // KAT (may change until v1 freeze): a ledger genesis member, a placement member whose predecessor another attempt
+    // KAT (changes only by an explicit v1 ruling): a ledger genesis member, a placement member whose predecessor another attempt
     // wrote (so that attempt is a dependency) and the next placement member on the same chain.
     private const string Kat =
         """{"formatVersion":1,"attemptId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","unitBinding":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","members":[{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/ledger/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/0000000001.json","contentHash":"1111111111111111111111111111111111111111111111111111111111111111"},{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000003.json","contentHash":"3333333333333333333333333333333333333333333333333333333333333333","predecessor":{"blobName":"attempts/cccccccc-cccc-4ccc-8ccc-cccccccccccc/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000002.json","contentHash":"2222222222222222222222222222222222222222222222222222222222222222"}},{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000004.json","contentHash":"4444444444444444444444444444444444444444444444444444444444444444","predecessor":{"blobName":"attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/placement/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/0000000003.json","contentHash":"3333333333333333333333333333333333333333333333333333333333333333"}}],"affectedKeys":[{"class":1,"keyed":"1111111111111111111111111111111111111111111111111111111111111111","keyId":"lineage-1","keyFormatVersion":1},{"class":2,"keyed":"2222222222222222222222222222222222222222222222222222222222222222","keyId":"lineage-1","keyFormatVersion":1},{"class":4,"keyed":"3333333333333333333333333333333333333333333333333333333333333333","keyId":"lineage-1","keyFormatVersion":1}],"dependencies":[{"attemptId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","contentHash":"5555555555555555555555555555555555555555555555555555555555555555"}]}""";
@@ -86,8 +87,18 @@ public sealed class EvidenceManifestCodecTests
         string dependency = "{\"attemptId\":\"cccccccc-cccc-4ccc-8ccc-cccccccccccc\",\"contentHash\":\"" + new string('5', 64) + "\"}";
         string externalPredecessor = ",\"predecessor\":{\"blobName\":\"attempts/cccccccc-cccc-4ccc-8ccc-cccccccccccc/placement/"
             + new string('e', 64) + "/0000000002.json\",\"contentHash\":\"" + new string('2', 64) + "\"}";
+
+        // Reserved control keys (#180, Addendum 14): a well-formed class-5 and class-6 entry, so that where each is placed,
+        // and not its shape, is all the decoder can refuse. Each case below changes the known-answer bytes in one place.
+        string control5 = "{\"class\":5,\"keyed\":\"" + new string('4', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
+        string control6 = "{\"class\":6,\"keyed\":\"" + new string('4', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
+        string lastAffected = "{\"class\":4,\"keyed\":\"" + new string('3', 64) + "\",\"keyId\":\"lineage-1\",\"keyFormatVersion\":1}";
         return new()
         {
+            { "controlKeys after dependencies", Kat[..^1] + ",\"controlKeys\":[" + control5 + "]}" },
+            { "controlKeys at the reserved position, with a well-formed class 5 entry", Kat.Replace(",\"dependencies\"", ",\"controlKeys\":[" + control5 + "],\"dependencies\"", StringComparison.Ordinal) },
+            { "an empty controlKeys at the reserved position", Kat.Replace(",\"dependencies\"", ",\"controlKeys\":[],\"dependencies\"", StringComparison.Ordinal) },
+            { "a class 6 entry in affectedKeys", Kat.Replace(lastAffected + "]", lastAffected + "," + control6 + "]", StringComparison.Ordinal) },
             { "a raw 0xFF byte in a blob name", StoredDocumentTheoryData.WithRawByte(Kat, "/ledger/", 0xFF) },
             { "whitespace between tokens", Kat.Replace("\"members\":[", "\"members\": [", StringComparison.Ordinal) },
             { "a trailing newline", Kat + "\n" },

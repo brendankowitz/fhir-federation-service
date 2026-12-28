@@ -12,19 +12,21 @@ namespace Ignixa.Federation.Core.UnitTests.Evidence;
 /// The record's canonical bytes (<see cref="EvidenceRecord.Encode"/>), its strict decoder and adoption by decoded fields.
 /// </summary>
 /// <remarks>
-/// The known-answer vectors are evidence format version 1, which is NOT FROZEN: they may change until v1 freeze, and
-/// are immutable after it. No vector pins the protected payload's shape, which may still change before the freeze; a
-/// ClaimFacts record is covered by round-trip, strict-decode and adoption tests only.
+/// The known-answer vectors are evidence format version 1, a stable candidate (see <see cref="EvidenceFormat"/>): until
+/// the final freeze they change only by an explicit design ruling with updated vectors and an impact assessment, and they
+/// are immutable after it. No record vector carries a protected payload: the envelope's canonical bytes are pinned by
+/// <see cref="ProtectedPayloadTests"/>, and the ClaimFacts plaintext inside it is Part 2's. A ClaimFacts record is
+/// covered by round-trip, strict-decode and adoption tests only.
 /// </remarks>
 public sealed class EvidenceRecordCodecTests
 {
-    // KAT (may change until v1 freeze): a placement record at sequence 2, with a fact value an encoder would escape.
+    // KAT (changes only by an explicit v1 ruling): a placement record at sequence 2, with a fact value an encoder would escape.
     private const string PlacementKat =
         """{"formatVersion":1,"attemptId":"5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d","stream":"placement","recordKey":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","sequence":2,"transition":"Committed","target":{"alias":"k7q2","generation":3,"placementEpoch":7},"activationId":"0e7d2c1b-6a59-4f48-8e37-2d1c0b9a8f76","prevHash":"abababababababababababababababababababababababababababababababab","utc":"2026-03-04T05:06:07.1234567Z","facts":{"note":"a+b<c>&'`~ z","unitBinding":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}""";
 
     private const string PlacementKatHash = "3a7b9f9408a3e368904ed96eac24ea71c412234e5ca145e0236bdbfccb0534ed";
 
-    // KAT (may change until v1 freeze): a ledger genesis record with no facts.
+    // KAT (changes only by an explicit v1 ruling): a ledger genesis record with no facts.
     private const string LedgerKat =
         """{"formatVersion":1,"attemptId":"5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d","stream":"ledger","recordKey":"3333333333333333333333333333333333333333333333333333333333333333","sequence":1,"transition":"Claimed","target":{"alias":"k7q2","generation":3,"placementEpoch":7},"activationId":"0e7d2c1b-6a59-4f48-8e37-2d1c0b9a8f76","prevHash":"0000000000000000000000000000000000000000000000000000000000000000","utc":"1970-01-01T00:00:00.0000000Z","facts":{}}""";
 
@@ -229,6 +231,34 @@ public sealed class EvidenceRecordCodecTests
 
     private static EvidenceReceipt PlacementReceiptAt(long sequence, string hash) =>
         EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Placement, Convert.FromHexString(PlacementKey), sequence, hash);
+
+    // A ledger Administered is a census claim's terminal, directly after its Claimed, so it is sequence 2 only (#169,
+    // Addendum 12). The ledger KAT's bytes with that transition at another sequence, under its own hash and path.
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public void Decode_ReadsAnAdministeredLedgerRecordAtSequenceTwoOnly(long sequence, bool decodes)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(LedgerKat
+            .Replace("\"sequence\":1,", $"\"sequence\":{sequence},", StringComparison.Ordinal)
+            .Replace("\"transition\":\"Claimed\"", "\"transition\":\"Administered\"", StringComparison.Ordinal)
+            .Replace(new string('0', 64), sequence == 1 ? new string('0', 64) : new string('a', 64), StringComparison.Ordinal));
+        EvidenceReceipt receipt = EvidenceReceipt.ForRecord(Attempt, EvidenceStream.Ledger, Convert.FromHexString(LedgerKey), sequence, Hash(bytes));
+
+        if (decodes)
+        {
+            EvidenceRecord decoded = EvidenceRecord.Decode(bytes, receipt);
+
+            decoded.Transition.ShouldBe(EvidenceTransitions.Administered);
+            decoded.Sequence.ShouldBe(2);
+            decoded.Encode().ShouldBe(bytes);
+        }
+        else
+        {
+            ShouldBeMalformed(() => EvidenceRecord.Decode(bytes, receipt), $"Administered at {sequence}");
+        }
+    }
 
     [Fact]
     public void TheLargestLegalRecord_FitsTheCap_AndRoundTrips()
