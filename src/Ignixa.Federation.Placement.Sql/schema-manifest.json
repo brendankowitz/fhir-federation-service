@@ -458,8 +458,8 @@
     },
     {
       "name": "placement",
-      "lastScript": "placement/0003_advance_catalog_counter",
-      "scriptsSha256": "415ec60463e78e460e58aa72de5a818219c19615de64b596f2b2b663652cb207",
+      "lastScript": "placement/0004_insert_attempt",
+      "scriptsSha256": "d9b30dde23cd969b0ff23eb626cd02a9bdf3f6dac3aa8cc746932f15aa221da7",
       "objects": [
         {
           "name": "AdvanceCatalogCounter",
@@ -629,6 +629,13 @@
             "column [State]": "tinyint NOT NULL",
             "column order": "[IdentityKeyId], [ShardAlias], [ResourceType], [ResourceId], [PlacementKeyId], [PlacementEpoch], [State], [ReservationOwner]",
             "index [PK_Identity]": "PRIMARY KEY CLUSTERED ([IdentityKeyId] ASC)"
+          }
+        },
+        {
+          "name": "InsertAttempt",
+          "type": "SQL_STORED_PROCEDURE",
+          "parts": {
+            "definition": "\nCREATE PROCEDURE [placement].[InsertAttempt]\n    @attemptId uniqueidentifier,\n    @activationId uniqueidentifier,\n    @unitBinding binary(32),\n    @manifestContentHash binary(32),\n    @catalogCount int,\n    @attemptSeq bigint OUTPUT,\n    @catalogFirst bigint OUTPUT\nAS\nBEGIN\n    SET NOCOUNT ON;\n    SET XACT_ABORT ON;\n    SET ROWCOUNT 0;\n    SET @attemptSeq = NULL;\n    SET @catalogFirst = NULL;\n\n    IF @@TRANCOUNT = 0\n        THROW 51011, N'An attempt is inserted only inside a transaction.', 1;\n\n    IF @catalogCount IS NULL OR @catalogCount < 0\n        THROW 51012, N'A catalog count is at least 0.', 1;\n\n    DECLARE @inserted TABLE ([AttemptSeq] bigint NULL);\n    INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])\n    OUTPUT [inserted].[AttemptSeq] INTO @inserted ([AttemptSeq])\n    VALUES (@attemptId, @activationId, @unitBinding, @manifestContentHash, 0, NULL);\n\n    IF (SELECT COUNT(*) FROM @inserted WHERE [AttemptSeq] IS NOT NULL) <> 1\n        THROW 51013, N'The attempt was not inserted.', 1;\n\n    DECLARE @seq bigint = (SELECT [AttemptSeq] FROM @inserted WHERE [AttemptSeq] IS NOT NULL);\n    DECLARE @first bigint = NULL;\n    IF @catalogCount > 0\n    BEGIN\n        EXEC [placement].[AdvanceCatalogCounter] @attemptId = @attemptId, @catalogCount = @catalogCount, @catalogFirst = @first OUTPUT;\n        IF @first IS NULL\n            THROW 51014, N'The catalog range was not allocated.', 1;\n    END;\n\n    IF NOT EXISTS (\n        SELECT 1 FROM [unit].[Attempt] WITH (READCOMMITTEDLOCK)\n        WHERE [AttemptId] = @attemptId AND [AttemptSeq] = @seq AND [ActivationId] = @activationId\n          AND [UnitBinding] = @unitBinding AND [ManifestContentHash] = @manifestContentHash\n          AND [CatalogCount] = @catalogCount\n          AND (([CatalogFirst] IS NULL AND @first IS NULL) OR [CatalogFirst] = @first))\n        THROW 51015, N'The attempt row does not read back.', 1;\n\n    SET @attemptSeq = @seq;\n    SET @catalogFirst = @first;\nEND;\n"
           }
         },
         {

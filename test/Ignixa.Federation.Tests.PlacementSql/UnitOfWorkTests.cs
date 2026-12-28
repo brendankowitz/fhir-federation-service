@@ -69,7 +69,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(1);
     }
 
-    // No switch or seam lets a catalog change commit: A3.3a seals ledger changes only.
+    // No switch or seam lets a catalog change commit. An effective change registered with no evidence is refused at freeze
+    // by the permanent guard (A3.3c-2a), before any append or attempt insert: nothing is appended, no SQL row is left and
+    // the counter is unchanged; R2, which now runs after the appends, is never reached.
     [Fact]
     public async Task AUnitWithAnEffectiveChange_IsRefused_RolledBack_AndNeverRestarted()
     {
@@ -77,6 +79,9 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         int attempts = 0;
         bool commitStarted = false;
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
+        SqlUnitStage? refusedAt = null;
+        int attemptsBefore = await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];");
+        long counterBefore = await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;");
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
         {
@@ -91,6 +96,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             {
                 commitStarted = unit.CommitStarted;
                 commit = unit.Commit;
+                refusedAt = unit.RefusedAt;
             }
 
             return 1;
@@ -99,7 +105,10 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         attempts.ShouldBe(1);
         commitStarted.ShouldBeTrue();
         commit.ShouldBe(SqlUnitCommit.RolledBack);
+        refusedAt.ShouldBe(SqlUnitStage.EffectiveChangeWithoutEvidence, "the freeze guard, not R2");
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [unit].[Attempt];")).ShouldBe(attemptsBefore);
+        (await db.ScalarAsync<long>("SELECT [Value] FROM [placement].[CatalogCounter] WHERE [Singleton] = 1;")).ShouldBe(counterBefore);
     }
 
     internal const string LockSetFromAnotherLineage = "a lock set from another lineage";
@@ -402,7 +411,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         SqlPlacementUnits units = Units(db);
         var firstHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondHolds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var victims = new List<(SqlUnitCommit Commit, PlacementUnitOutcome Outcome)>();
+        var victims = new List<(SqlUnitCommit Commit, PlacementUnitOutcome Outcome, SqlUnitStage? RefusedAt)>();
         int bodies = 0;
 
         Task<int> Run(PlacementLockKey key, int mine, int theirs, TaskCompletionSource held, TaskCompletionSource other) =>
@@ -432,7 +441,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
                     {
                         lock (victims)
                         {
-                            victims.Add((unit.Commit, unit.Outcome));
+                            victims.Add((unit.Commit, unit.Outcome, unit.RefusedAt));
                         }
                     }
                 }
@@ -449,7 +458,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
 
         runs.Count(run => run.IsCompletedSuccessfully).ShouldBe(1);
         runs.Single(run => !run.IsCompletedSuccessfully).Exception!.InnerException.ShouldBeOfType<PlacementUnavailableException>();
-        victims.ShouldBe([(SqlUnitCommit.RolledBack, PlacementUnitOutcome.NotFinished)]);
+        victims.ShouldBe([(SqlUnitCommit.RolledBack, PlacementUnitOutcome.NotFinished, (SqlUnitStage?)SqlUnitStage.CommitPreflight)], "the liveness probe found the transaction gone");
         bodies.ShouldBe(2, "a swallowed deadlock is not a restart");
     }
 
@@ -695,6 +704,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         int bodies = 0;
         SqlUnitCommit commit = SqlUnitCommit.NotSent;
         PlacementUnitOutcome outcome = PlacementUnitOutcome.CommittedAndSealed;
+        SqlUnitStage? refusedAt = null;
 
         await Should.ThrowAsync<PlacementUnavailableException>(() => Units(db).RunAsync<int>(Set(Key(PlacementLockClass.Ledger, '1')), async (unit, token) =>
         {
@@ -715,6 +725,7 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
             {
                 commit = unit.Commit;
                 outcome = unit.Outcome;
+                refusedAt = unit.RefusedAt;
             }
 
             return 0;
@@ -723,6 +734,30 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         bodies.ShouldBe(1);
         commit.ShouldBe(SqlUnitCommit.RolledBack);
         outcome.ShouldBe(PlacementUnitOutcome.NotFinished);
+        refusedAt.ShouldBe(SqlUnitStage.CommitPreflight, "the liveness probe found the session gone before COMMIT was sent");
+        (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
+    }
+
+    /// <summary>
+    /// A unit with no effective change whose caller cancels before it commits: COMMIT is never sent, so the unit rolls back
+    /// with 503 (not a cancellation) and records the commit preflight as the step that refused it.
+    /// </summary>
+    [Fact]
+    public async Task ACancelledNoChangeUnit_IsRolledBack_AtTheCommitPreflight()
+    {
+        await using TestDatabase db = await ActivatedAsync();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        await using (SqlPlacementUnitOfWork unit = await Units(db).BeginAsync(Set(Key(PlacementLockClass.Ledger, '1')), Ct))
+        {
+            await ProbeAsync(unit, 1, Ct);
+            await caller.CancelAsync();
+
+            await Should.ThrowAsync<PlacementUnavailableException>(() => unit.CommitAsync([], caller.Token));
+            unit.Commit.ShouldBe(SqlUnitCommit.RolledBack);
+            unit.RefusedAt.ShouldBe(SqlUnitStage.CommitPreflight);
+        }
+
         (await db.ScalarAsync<int>("SELECT COUNT(*) FROM [dbo].[UnitProbe];")).ShouldBe(0);
     }
 
@@ -808,7 +843,8 @@ public sealed class UnitOfWorkTests(SqlServerContainer sql)
         // A3.3a's grants.
         await db.ExecuteAsync(
             $"""
-            GRANT SELECT, INSERT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT SELECT ON OBJECT::[unit].[Attempt] TO [{Runtime}];
+            GRANT EXECUTE ON OBJECT::[placement].[InsertAttempt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[Receipt] TO [{Runtime}];
             GRANT SELECT, INSERT ON OBJECT::[unit].[ChainHead] TO [{Runtime}];
             GRANT UPDATE ([Sequence], [ContentHash], [AttemptId]) ON OBJECT::[unit].[ChainHead] TO [{Runtime}];

@@ -49,12 +49,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         WHERE h.[Stream] = @stream AND h.[RecordKey] = @key;
         """;
 
-    private const string InsertAttempt =
-        """
-        INSERT INTO [unit].[Attempt] ([AttemptId], [ActivationId], [UnitBinding], [ManifestContentHash], [CatalogCount], [CatalogFirst])
-        OUTPUT INSERTED.[AttemptSeq]
-        VALUES (@attempt, @activation, @binding, @manifest, 0, NULL);
-        """;
+    // The runtime's only way to insert an attempt (placement/0004): the row and, for a catalog count of at least 1, its
+    // range in the same call, which takes C. Its results are OUTPUT parameters, never a result set.
+    private const string InsertAttempt = "[placement].[InsertAttempt]";
 
     private const string InsertReceipt =
         """
@@ -104,6 +101,9 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private bool _hasEffectiveChange;
     private bool _deadlockVictim;
     private bool _commitStarted;
+
+    // The step StageAsync is in, so a failure there records which step refused the unit (RefusedAt).
+    private SqlUnitStage _stage;
     private PlacementUnitOutcome _outcome;
 
     internal SqlPlacementUnitOfWork(
@@ -163,6 +163,19 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     /// the later catalog commit refusal are the same payload-free 503, so this tells which one refused the unit.
     /// </summary>
     internal bool? CreatePairsMatched { get; private set; }
+
+    /// <summary>
+    /// Gets the first catalog version <c>[placement].[InsertAttempt]</c> allocated to this unit's attempt: <see langword="null"/>
+    /// until the attempt is inserted, and for an attempt with no catalog member. A unit refused by the catalog commit refusal
+    /// (R2) after its insert rolls the allocation back, so this tells that refusal apart from one before the insert.
+    /// </summary>
+    internal long? AllocatedCatalogFirst { get; private set; }
+
+    /// <summary>
+    /// Gets the step that refused the unit before COMMIT, or <see langword="null"/> while none has; see
+    /// <see cref="SqlUnitStage"/>.
+    /// </summary>
+    internal SqlUnitStage? RefusedAt { get; private set; }
 
     /// <summary>Gets what happened to COMMIT; <see cref="SqlUnitCommit.NotSent"/> until <see cref="CommitAsync"/> decides.</summary>
     internal SqlUnitCommit Commit { get; private set; }
@@ -327,13 +340,16 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         CreatePairsMatched = CreatePairs.MatchAtFreeze(_winningClaims, _reservedCreates);
         if (!CreatePairsMatched.Value)
         {
+            RefusedAt = SqlUnitStage.PairMatch;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
 
-        if (_hasEffectiveChange)
+        if (_hasEffectiveChange && _changes.Count == 0)
         {
-            // A catalog change or identity reservation needs a catalog range in its seal, which A3.3a cannot allocate.
+            // A permanent guard, not the catalog commit refusal: an effective change registered without its evidence
+            // would otherwise take the no-change commit path below and commit unsealed.
+            RefusedAt = SqlUnitStage.EffectiveChangeWithoutEvidence;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -342,6 +358,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         {
             if (frozen.Length > 0)
             {
+                RefusedAt = SqlUnitStage.DraftMatch;
                 await RollBackAsync().ConfigureAwait(false);
                 throw new ArgumentException("A unit with no effective change takes an empty evidence list.", nameof(evidence));
             }
@@ -359,11 +376,13 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         catch (ArgumentException)
         {
             // The caller's drafts do not match what the unit changed: invalid evidence, nothing appended.
+            RefusedAt = SqlUnitStage.DraftMatch;
             await RollBackAsync().ConfigureAwait(false);
             throw;
         }
         catch (Exception failure) when (failure is not OutOfMemoryException)
         {
+            RefusedAt = SqlUnitStage.DraftMatch;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -372,6 +391,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // disagreement is the unit's fault: 503, nothing appended.
         if (!UnitChanges.ClaimFactsAgree(bound))
         {
+            RefusedAt = SqlUnitStage.ClaimFactsAgreement;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -386,6 +406,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             // Before COMMIT every failure rolls back: a failed or uncertain append, a stale head, a store error or the
             // caller's cancellation. Payload-free: a SQL error can quote key values. Durable evidence of the attempt
             // stays noncanonical: no SQL attempt row refers to it.
+            RefusedAt = _stage;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -430,11 +451,14 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         await _connection.DisposeAsync().ConfigureAwait(false);
     }
 
-    // Sends COMMIT once the unit is known live and the caller has not cancelled; the unit is Committing.
+    // Sends COMMIT once the unit is known live and the caller has not cancelled; the unit is Committing. Each exit before
+    // COMMIT is sent records the commit preflight as the step that refused the unit; once COMMIT is sent, RefusedAt stays
+    // unset, because the outcome is unknown, not a refusal.
     private async Task CommitTransactionAsync(CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
+            RefusedAt = SqlUnitStage.CommitPreflight;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -445,6 +469,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             // swallowed, or the session's death. It is known not committed only because nothing else may end it: a
             // provider never commits, rolls back or replaces the unit's transaction (ISqlUnitContext). So a rollback,
             // never an unknown outcome and never success.
+            RefusedAt = SqlUnitStage.CommitPreflight;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -453,6 +478,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         // COMMIT has not been sent.
         if (cancellationToken.IsCancellationRequested)
         {
+            RefusedAt = SqlUnitStage.CommitPreflight;
             await RollBackAsync().ConfigureAwait(false);
             throw new PlacementUnavailableException();
         }
@@ -486,6 +512,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
     private async Task StageAsync(Guid attemptId, EvidenceDraft[] bound, CancellationToken cancellationToken)
     {
         IEvidenceWriter writer = _units.Writer;
+        _stage = SqlUnitStage.ChainHeadRead;
         var heads = new Dictionary<(EvidenceStream Stream, string RecordKey), StoredHead>();
         foreach ((EvidenceStream Stream, string RecordKey) chain in bound.Select(d => (d.Stream, d.RecordKey)).Distinct())
         {
@@ -496,6 +523,7 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         }
 
         HeadStep[] steps = UnitChanges.PlanHeads(bound, heads.ToDictionary(h => h.Key, h => h.Value.Sequence));
+        _stage = SqlUnitStage.EvidenceAppend;
         var members = new ManifestMember[bound.Length];
         var dependencies = new Dictionary<Guid, ManifestReceipt>();
         var inUnit = new Dictionary<(EvidenceStream, string), EvidenceReceipt>();
@@ -548,15 +576,19 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
             throw new PlacementUnavailableException();
         }
 
-        // n, derived from the frozen manifest (its Placement-stream members), is what the attempt row's committed range must
-        // cover exactly, or settlement can never seal it. No catalog range is allocated yet (A3.3c-1 keeps the refusal), so
-        // a unit with catalog members cannot commit, and the ledger-only 0/NULL range persisted below must give the seal.
-        if (manifest.CatalogMutations.Count != 0 || CommitSeal.FromCommitted(manifest, manifestReceipt, 0, null) is null)
+        await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
+        _stage = SqlUnitStage.CatalogCommitRefusal;
+
+        // The catalog commit refusal (Addendum 9 R2), last before COMMIT: nothing runs between it and COMMIT, and its
+        // failure rolls everything back, the attempt, its allocated range and the counter included. A catalog unit has
+        // appended its evidence by now, which stays in the store as orphans, noncanonical because no attempt row refers to
+        // them. A3.3c-2c replaces this check with one by member kind: only what RebuildUnit can rebuild commits (Assigned
+        // and Reserved members explained by a winning single create), and transitions and standalone assignments stay
+        // refused individually (Addendum 9 R2).
+        if (manifest.CatalogMutations.Count != 0 || _hasEffectiveChange)
         {
             throw new PlacementUnavailableException();
         }
-
-        await PersistAsync(manifest, manifestReceipt, bound, steps, cancellationToken).ConfigureAwait(false);
     }
 
     // The same manifest: attempt, activation, binding, ordered members with their predecessors, affected keys and dependencies.
@@ -600,18 +632,42 @@ internal sealed class SqlPlacementUnitOfWork : IPlacementUnitOfWork, ISqlUnitCon
         EvidenceManifest manifest, ManifestReceipt manifestReceipt, EvidenceDraft[] bound, HeadStep[] steps, CancellationToken cancellationToken)
     {
         Guid attemptId = manifest.AttemptId;
+
+        // The attempt and, for n >= 1, its range in one call: n is derived from the frozen manifest (its Placement-stream
+        // members), never supplied by a caller, so the range covers exactly the members settlement will seal. C, taken
+        // inside the call for n >= 1, is held until COMMIT or rollback; after it the unit takes only row locks on its own
+        // new rows and on chain heads its own K guards. ExecuteNonQuery reads past any result set a trigger returns; a
+        // NULL sequence is a failure.
+        _stage = SqlUnitStage.AttemptInsert;
+        int catalogCount = manifest.CatalogMutations.Count;
         long attemptSeq;
+        long? catalogFirst;
         await using (SqlCommand attempt = Command(InsertAttempt))
         {
-            attempt.Parameters.Add(new SqlParameter("@attempt", SqlDbType.UniqueIdentifier) { Value = attemptId });
-            attempt.Parameters.Add(new SqlParameter("@activation", SqlDbType.UniqueIdentifier) { Value = ActivationId });
-            attempt.Parameters.Add(Hash("@binding", manifest.UnitBinding));
-            attempt.Parameters.Add(Hash("@manifest", manifestReceipt.ContentHash));
-            attemptSeq = await attempt.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is long seq
-                ? seq
-                : throw new PlacementUnavailableException();
+            attempt.CommandType = CommandType.StoredProcedure;
+            attempt.Parameters.Add(new SqlParameter("@attemptId", SqlDbType.UniqueIdentifier) { Value = attemptId });
+            attempt.Parameters.Add(new SqlParameter("@activationId", SqlDbType.UniqueIdentifier) { Value = ActivationId });
+            attempt.Parameters.Add(Hash("@unitBinding", manifest.UnitBinding));
+            attempt.Parameters.Add(Hash("@manifestContentHash", manifestReceipt.ContentHash));
+            attempt.Parameters.Add(new SqlParameter("@catalogCount", SqlDbType.Int) { Value = catalogCount });
+            SqlParameter seq = attempt.Parameters.Add(new SqlParameter("@attemptSeq", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+            SqlParameter first = attempt.Parameters.Add(new SqlParameter("@catalogFirst", SqlDbType.BigInt) { Direction = ParameterDirection.Output });
+            await attempt.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            attemptSeq = seq.Value is long inserted ? inserted : throw new PlacementUnavailableException();
+            catalogFirst = first.Value as long?;
         }
 
+        AllocatedCatalogFirst = catalogFirst;
+        _stage = SqlUnitStage.CommittedRange;
+
+        // The persisted range must give the seal settlement expects: exactly n versions for the manifest's n catalog
+        // members (none for a ledger-only unit), and the manifest's own receipt (checked first, before the range).
+        if (CommitSeal.FromCommitted(manifest, manifestReceipt, catalogCount, catalogFirst) is null)
+        {
+            throw new PlacementUnavailableException();
+        }
+
+        _stage = SqlUnitStage.Bookkeeping;
         for (int i = 0; i < manifest.Members.Count; i++)
         {
             ManifestMember member = manifest.Members[i];

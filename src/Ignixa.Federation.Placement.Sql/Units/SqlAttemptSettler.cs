@@ -16,8 +16,9 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// K locks, never C) it reads the attempt row, its pending membership and its receipts latest-committed, and requires
 /// each to match the manifest, every external predecessor to be the canonical receipt at its position, and every
 /// dependency to be the canonical manifest of its attempt. Only then does it finish the original seal: it adopts a
-/// verified seal already in the store, or writes one, and requires it to equal the seal derived from the manifest
-/// with an empty range. It records the seal row, which clears the attempt's pending membership, in the same
+/// verified seal already in the store, or writes one, and requires it to equal the seal derived from the manifest and
+/// the attempt row's committed range (<see cref="CommitSeal.FromCommitted"/>: exactly the manifest's n catalog members,
+/// an empty range for a ledger-only attempt). It records the seal row, which clears the attempt's pending membership, in the same
 /// transaction, and commits.
 /// </para>
 /// <para>
@@ -26,8 +27,8 @@ namespace Ignixa.Federation.Placement.Sql.Units;
 /// <see cref="AttemptOutcome.Uncertain"/>: in v1 absence stays uncertain, because nothing proves an intact primary,
 /// so this settler never returns <see cref="AttemptOutcome.ProvenRolledBack"/>. Only fenced recovery exclusion sets
 /// such an attempt aside, and that is not a rollback (see "Single-attempt settlement" in
-/// <c>docs/vnext/write-placement.md</c>). A catalog range is not verified yet, so an attempt with one is
-/// <see cref="AttemptOutcome.Uncertain"/>.
+/// <c>docs/vnext/write-placement.md</c>). An attempt whose committed range does not cover exactly its manifest's catalog
+/// members is <see cref="AttemptOutcome.Uncertain"/>; one that does seals with that range.
 /// </para>
 /// <para>
 /// Store failures are payload-free <see cref="PlacementUnavailableException"/>, and so is a deadlock: only
